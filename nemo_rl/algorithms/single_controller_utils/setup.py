@@ -165,6 +165,7 @@ from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -547,10 +548,26 @@ def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
         )
     if backend == "sglang":
         return generation_config["sglang_cfg"].get("gpus_per_server", 1)
+    if backend == "trtllm":
+        trtllm_cfg = generation_config["trtllm_cfg"]
+        disagg = trtllm_cfg.get("disaggregation") or {}
+        engine_tp = trtllm_cfg["tensor_parallel_size"]
+        if disagg.get("enabled"):
+            engine_tp = max(
+                int(
+                    (disagg.get(f"{role}_trtllm_kwargs") or {}).get(
+                        "tensor_parallel_size", engine_tp
+                    )
+                )
+                for role in ("ctx", "gen")
+            )
+        # Match TRT-LLM placement: a tied actor group is one engine,
+        # not the sum of the prefill/decode widths in a PD replica.
+        return engine_tp * trtllm_cfg.get("pipeline_parallel_size", 1)
     if backend == "megatron":
         return MegatronGeneration.nvlink_domain_span(master_config.policy)
     raise ValueError(
-        "single_controller_utils.setup only supports vllm, sglang, "
+        "single_controller_utils.setup only supports vllm, sglang, trtllm, "
         f"or megatron generation; got {backend!r}"
     )
 
@@ -835,7 +852,7 @@ def _build_generation(
     tokenizer: Optional[PreTrainedTokenizerBase] = None,
     processor: Optional[AutoProcessor] = None,
 ) -> tuple[Any, float]:
-    """Spin up the generation backend (vLLM, SGLang, or Megatron).
+    """Spin up the generation backend (vLLM, SGLang, TRT-LLM, or Megatron).
 
     Args:
         inference_cluster: Ray virtual cluster the generation workers run on.
@@ -863,6 +880,14 @@ def _build_generation(
             cluster=inference_cluster,
             config=vllm_config,
             defer_model_load=defer_model_load,
+        )
+
+    elif backend == "trtllm":
+        if defer_model_load:
+            raise ValueError("TRT-LLM does not support deferred model loading")
+        gen = TrtllmGeneration(
+            cluster=inference_cluster,
+            config=cast(TrtllmConfig, generation_config),
         )
 
     elif backend == "sglang":
@@ -900,8 +925,8 @@ def _build_generation(
 
     else:
         raise ValueError(
-            "single_controller_utils.setup only supports vllm, sglang, or megatron "
-            f"generation; got {backend!r}"
+            "single_controller_utils.setup only supports vllm, sglang, trtllm, "
+            f"or megatron generation; got {backend!r}"
         )
 
     if not defer_model_load:
@@ -1083,11 +1108,14 @@ def _generation_max_seq_len(generation_config) -> int:
 
     vllm uses vllm_cfg.max_model_len;
     sglang uses sglang_cfg.context_length; megatron uses
-    mcore_generation_config.max_model_len.
+    mcore_generation_config.max_model_len;
+    trtllm uses trtllm_cfg.max_model_len.
     """
     backend = generation_config["backend"]
     if backend == "vllm":
         return generation_config["vllm_cfg"]["max_model_len"]
+    if backend == "trtllm":
+        return generation_config["trtllm_cfg"]["max_model_len"]
     if backend == "sglang":
         return generation_config["sglang_cfg"]["context_length"]
     if backend == "megatron":
@@ -2027,9 +2055,13 @@ def setup_single_controller(
         )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
-    if use_nemo_gym and generation_config["backend"] not in ("vllm", "megatron"):
+    if use_nemo_gym and generation_config["backend"] not in (
+        "vllm",
+        "megatron",
+        "trtllm",
+    ):
         raise NotImplementedError(
-            "SC NeMo-Gym integration currently supports the vllm and megatron backends only; got "
+            "SC NeMo-Gym integration supports vllm, megatron, and trtllm; got "
             f"{generation_config['backend']!r}"
         )
     # Backend settings checks are pure config: run them before anything builds.
@@ -2197,6 +2229,7 @@ def setup_single_controller(
     generation = None
     defer_generation_model_load = False
     gen_reserve_time = 0.0
+    gen_load_time = 0.0
     # Started inside the use_nemo_gym branch below, not here: main's parallel-build
     # restructure leaves `generation` as None at this point, and the router needs a
     # live generation to front. None is also the correct value whenever the router
@@ -2428,6 +2461,14 @@ def setup_single_controller(
                 flush=True,
             )
             gym_base_urls: list[Optional[str]] = list(megatron_reserved_urls)
+        elif generation_config["backend"] == "trtllm":
+            # TRT-LLM publishes its PD frontend URLs only after engine startup.
+            # Build once, then start Gym and the trainer in parallel. This first
+            # implementation does not pretend TRT-LLM supports vLLM's deferred load.
+            generation, gen_load_time = _build_generation(
+                inference_cluster, master_config=master_config
+            )
+            gym_base_urls = generation.dp_openai_server_base_urls
         else:
             # defer generation, only get base_urls for nemo_gym spinup
             generation, gen_reserve_time = _build_generation(
@@ -2483,7 +2524,7 @@ def setup_single_controller(
                 _finish_deferred_generation,
                 generation=generation,
             )
-        else:
+        elif generation is None:
             build_tasks["generation"] = partial(
                 _build_generation,
                 inference_cluster=inference_cluster,
@@ -2650,17 +2691,19 @@ def setup_single_controller(
                 ].result()
                 gen_load_time = time_metrics["gen_time"]
             else:
-                gen_f, trainer_f = submitted["generation"], submitted["trainer"]
+                trainer_f = submitted["trainer"]
                 refs = None
-                if warmup_kwargs is not None:
-                    # Only while generation still loads; otherwise the controller
-                    # runs the warm-up beside the first rollouts.
-                    wait([gen_f, trainer_f], return_when=FIRST_COMPLETED)
-                    if trainer_f.done() and not gen_f.done():
-                        refs = trainer_f.result()[0].start_warmup_first_pass(
-                            loss_fn, **warmup_kwargs
-                        )
-                generation, gen_load_time = gen_f.result()
+                if "generation" in submitted:
+                    gen_f = submitted["generation"]
+                    if warmup_kwargs is not None:
+                        # Only while generation still loads; otherwise the controller
+                        # runs the warm-up beside the first rollouts.
+                        wait([gen_f, trainer_f], return_when=FIRST_COMPLETED)
+                        if trainer_f.done() and not gen_f.done():
+                            refs = trainer_f.result()[0].start_warmup_first_pass(
+                                loss_fn, **warmup_kwargs
+                            )
+                    generation, gen_load_time = gen_f.result()
                 trainer, value, time_metrics = trainer_f.result()
                 if refs is not None:
                     print(
