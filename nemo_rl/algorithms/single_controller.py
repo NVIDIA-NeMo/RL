@@ -3491,7 +3491,7 @@ class SingleControllerActor:
                     else:
                         if not no_op_trainer:
                             await self._run_policy_logprobs(
-                                train_meta, step_open=False
+                                train_meta, step_open=step_open
                             )
                     # Compute advantages
                     if no_op_trainer:
