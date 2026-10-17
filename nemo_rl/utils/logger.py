@@ -41,7 +41,9 @@ from rich.box import ROUNDED
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.panel import Panel
+from tensorboard.compat.proto.summary_pb2 import Summary
 from torch.utils.tensorboard import SummaryWriter
+from torch.utils.tensorboard.summary import scalar as tensorboard_scalar
 
 from nemo_rl.data.interfaces import LLMMessageLogType, VLMMessageLogType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -207,7 +209,7 @@ class TensorboardLogger(LoggerInterface):
         step_metric: Optional[str] = None,  # ignored in TensorBoard
         step_finished: bool = False,  # ignored in TensorBoard
     ) -> None:
-        """Log metrics to Tensorboard.
+        """Write the valid scalars from this call as one TensorBoard event.
 
         Args:
             metrics: Dict of metrics to log
@@ -215,6 +217,7 @@ class TensorboardLogger(LoggerInterface):
             prefix: Optional prefix for metric names
             step_metric: Optional step metric name (ignored in TensorBoard)
         """
+        summary = Summary()
         for name, value in metrics.items():
             if prefix:
                 name = f"{prefix}/{name}"
@@ -228,10 +231,19 @@ class TensorboardLogger(LoggerInterface):
                 continue
 
             try:
-                self.writer.add_scalar(name, scalar, step)
+                summary.value.extend(tensorboard_scalar(name, scalar).value)
             except Exception as e:
                 print(f"Warning: Failed to log metric '{name}' to TensorBoard: {e}")
                 continue
+
+        if summary.value:
+            try:
+                # Use one queue slot per call, even for a long list of metrics.
+                self.writer._get_file_writer().add_summary(summary, step)
+            except Exception as e:
+                print(
+                    f"Warning: Failed to log {len(summary.value)} metrics to TensorBoard: {e}"
+                )
 
     def finish(self) -> None:
         """Flush queued TensorBoard events before a worker or actor exits."""

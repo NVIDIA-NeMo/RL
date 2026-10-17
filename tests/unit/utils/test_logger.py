@@ -25,6 +25,8 @@ import numpy as np
 import pytest
 import torch
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+from tensorboard.backend.event_processing.event_file_loader import LegacyEventFileLoader
+from torch.utils.tensorboard import SummaryWriter
 
 from nemo_rl.telemetry.vocabulary import TELEMETRY_WALL_TIME_METRIC
 from nemo_rl.utils.logger import (
@@ -206,11 +208,84 @@ class TestTensorboardLogger:
         step = 10
         logger.log_metrics(metrics, step)
 
-        # Check that add_scalar was called for each metric
-        mock_writer = mock_summary_writer.return_value
-        assert mock_writer.add_scalar.call_count == 2
-        mock_writer.add_scalar.assert_any_call("loss", 0.5, 10)
-        mock_writer.add_scalar.assert_any_call("accuracy", 0.8, 10)
+        mock_writer = mock_summary_writer.return_value._get_file_writer.return_value
+        mock_writer.add_summary.assert_called_once()
+        summary, logged_step = mock_writer.add_summary.call_args.args
+        assert logged_step == step
+        assert {v.tag: v.simple_value for v in summary.value} == pytest.approx(metrics)
+
+    def test_log_metrics_writes_one_record_per_call(self, tmp_path: Path) -> None:
+        """Compare tags, steps and values with separate add_scalar calls."""
+        metrics = {
+            "loss": 0.5,
+            "grad_norm": np.float32(1.25),
+            "count": 7,
+            "lr": torch.tensor(2.5e-4),
+            "skipped": [1, 2],
+        }
+        logger = TensorboardLogger(
+            TensorboardConfig(), log_dir=str(tmp_path / "batched")
+        )
+        with SummaryWriter(log_dir=str(tmp_path / "single")) as reference_writer:
+            for step in (1, 2):
+                logger.log_metrics(metrics, step, prefix="train")
+                for name, value in metrics.items():
+                    if name != "skipped":
+                        reference_writer.add_scalar(f"train/{name}", value, step)
+        logger.finish()
+
+        scalars, records = {}, {}
+        for mode in ("single", "batched"):
+            log_dir = tmp_path / mode
+            accumulator = EventAccumulator(str(log_dir), size_guidance={"scalars": 0})
+            accumulator.Reload()
+            scalars[mode] = {
+                (tag, event.step): event.value
+                for tag in accumulator.Tags()["scalars"]
+                for event in accumulator.Scalars(tag)
+            }
+            (event_file,) = log_dir.glob("events.out.tfevents.*")
+            records[mode] = sum(
+                1 for _ in LegacyEventFileLoader(str(event_file)).Load()
+            )
+
+        assert len(scalars["single"]) == 8
+        assert scalars["batched"] == scalars["single"]
+        # One file_version record, then one record per scalar or per call.
+        assert records["single"] == 1 + 8
+        assert records["batched"] == 1 + 2
+
+    def test_log_metrics_write_error_prints_a_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An error from the event writer should warn once for the whole batch."""
+        logger = TensorboardLogger(TensorboardConfig(), log_dir=str(tmp_path))
+        writer = logger.writer._get_file_writer().event_writer
+        with patch.object(
+            writer, "add_event", side_effect=OSError(28, "No space left on device")
+        ):
+            logger.log_metrics({"loss": 0.5, "lr": 1e-4}, 2)
+        logger.finish()
+
+        assert capsys.readouterr().out.splitlines()[-1] == (
+            "Warning: Failed to log 2 metrics to TensorBoard: [Errno 28] No space left on device"
+        )
+
+    @patch("nemo_rl.utils.logger.SummaryWriter")
+    def test_log_metrics_skips_invalid_values(self, mock_writer: MagicMock) -> None:
+        """A bad scalar must not drop its neighbors or produce an empty event."""
+        logger = TensorboardLogger(TensorboardConfig())
+        writer = mock_writer.return_value._get_file_writer.return_value
+        logger.log_metrics({"skipped": [], "invalid": "oops"}, step=1)
+        writer.add_summary.assert_not_called()
+        logger.log_metrics({"loss": 0.5, "invalid": "oops", "count": 2}, step=2)
+        writer.add_summary.assert_called_once()
+        summary, step = writer.add_summary.call_args.args
+        assert step == 2
+        assert [(v.tag, v.simple_value) for v in summary.value] == [
+            ("loss", 0.5),
+            ("count", 2),
+        ]
 
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_log_histogram(self, mock_summary_writer, temp_dir):
@@ -239,8 +314,6 @@ class TestTensorboardLogger:
 
     def test_json_dump_requires_tag_prefix_across_plugin_categories(self, tmp_path):
         """The functional gate accepts image tags and rejects missing prefixes."""
-        from torch.utils.tensorboard import SummaryWriter
-
         log_dir = tmp_path / "tensorboard"
         writer = SummaryWriter(log_dir=str(log_dir))
         writer.add_image(
@@ -282,8 +355,6 @@ class TestTensorboardLogger:
 
     def test_json_dump_allow_conflicts_prefix(self, tmp_path):
         """A timer-logged prefix may conflict; every other tag still errors."""
-        from torch.utils.tensorboard import SummaryWriter
-
         log_dir = tmp_path / "tensorboard"
         writer = SummaryWriter(log_dir=str(log_dir))
         writer.add_scalar("rollout/committed_total", 2.0, global_step=2)
@@ -341,11 +412,13 @@ class TestTensorboardLogger:
         prefix = "train"
         logger.log_metrics(metrics, step, prefix)
 
-        # Check that add_scalar was called for each metric with prefix
-        mock_writer = mock_summary_writer.return_value
-        assert mock_writer.add_scalar.call_count == 2
-        mock_writer.add_scalar.assert_any_call("train/loss", 0.5, 10)
-        mock_writer.add_scalar.assert_any_call("train/accuracy", 0.8, 10)
+        mock_writer = mock_summary_writer.return_value._get_file_writer.return_value
+        mock_writer.add_summary.assert_called_once()
+        summary, logged_step = mock_writer.add_summary.call_args.args
+        assert logged_step == step
+        assert {v.tag: v.simple_value for v in summary.value} == pytest.approx(
+            {f"train/{name}": value for name, value in metrics.items()}
+        )
 
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_log_hyperparams(self, mock_summary_writer, temp_dir):
@@ -449,12 +522,15 @@ class TestTensorboardLogger:
         }
         logger.log_metrics(metrics, step=1)
 
-        mock_writer = mock_summary_writer.return_value
+        mock_writer = mock_summary_writer.return_value._get_file_writer.return_value
         # Should log 6 scalars, skip 3 incompatible
-        assert mock_writer.add_scalar.call_count == 6
+        mock_writer.add_summary.assert_called_once()
+        summary, logged_step = mock_writer.add_summary.call_args.args
+        assert logged_step == 1
+        assert len(summary.value) == 6
 
         # Verify each scalar was logged with correct value
-        calls = {c[0][0]: c[0][1] for c in mock_writer.add_scalar.call_args_list}
+        calls = {v.tag: v.simple_value for v in summary.value}
         assert calls["python_float"] == 1.0
         assert calls["numpy_float32"] == pytest.approx(2.0)
         assert calls["numpy_float64"] == pytest.approx(3.0)
