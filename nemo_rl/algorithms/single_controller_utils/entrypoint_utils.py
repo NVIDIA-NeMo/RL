@@ -148,8 +148,8 @@ def _load_config(
     if simulator is not None:
         # After the CLI overrides, so the simulator's step count wins over the recipe.
         apply_simulator_overrides(raw_config, simulator)
-    check_unsupported_feature(raw_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     master_config = MasterConfig.model_validate(raw_config)
+    check_unsupported_feature(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     # Keep the processor, dataset and vLLM MediaIO on one frame-count contract.
     # Without this, vLLM's VideoMediaIO silently falls back to 32 frames even
     # when a video recipe requests (and caches) 64 frames.
