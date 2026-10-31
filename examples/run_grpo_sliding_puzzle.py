@@ -26,6 +26,7 @@ from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.grpo import MasterConfig, grpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer, set_seed
+from nemo_rl.config.validation import check_unsupported_feature
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.games.sliding_puzzle import (
@@ -218,6 +219,7 @@ def main():
 
         config = OmegaConf.to_container(config, resolve=True)
         check_outdated_config(config)
+        check_unsupported_feature(config)
         config = MasterConfig.model_validate(config)
         print("Applied CLI overrides")
 

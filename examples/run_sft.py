@@ -23,6 +23,7 @@ from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.sft import MasterConfig, setup, sft_train
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.validation import check_unsupported_feature
 from nemo_rl.data import DataConfig
 from nemo_rl.data.datasets import (
     AllTaskProcessedDataset,
@@ -209,6 +210,7 @@ def main(is_vlm: bool = False):
 
     config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(config)
+    check_unsupported_feature(config)
     config = MasterConfig.model_validate(config)
     print("Applied CLI overrides")
 

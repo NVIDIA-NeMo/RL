@@ -44,6 +44,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.validation import check_unsupported_feature
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
@@ -147,6 +148,7 @@ def _load_config(
     if simulator is not None:
         # After the CLI overrides, so the simulator's step count wins over the recipe.
         apply_simulator_overrides(raw_config, simulator)
+    check_unsupported_feature(raw_config)
     master_config = MasterConfig.model_validate(raw_config)
     # Keep the processor, dataset and vLLM MediaIO on one frame-count contract.
     # Without this, vLLM's VideoMediaIO silently falls back to 32 frames even

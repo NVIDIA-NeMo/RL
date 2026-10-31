@@ -22,6 +22,7 @@ from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.mpo import MasterConfig, mpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.validation import check_unsupported_feature
 from nemo_rl.data.processors import vlm_preference_preprocessor
 from nemo_rl.data.utils import setup_preference_data
 from nemo_rl.distributed.virtual_cluster import init_ray
@@ -56,6 +57,7 @@ def main() -> None:
         config = parse_hydra_overrides(config, overrides)
     resolved = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(resolved)
+    check_unsupported_feature(resolved)
     master_config = MasterConfig.model_validate(resolved)
     pprint.pprint(master_config.model_dump())
 

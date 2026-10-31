@@ -27,6 +27,7 @@ from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     setup,
     xtoken_off_policy_distillation_train,
 )
+from nemo_rl.config.validation import check_unsupported_feature
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.utils.config import (
@@ -66,6 +67,7 @@ def main() -> None:
 
     config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(config)
+    check_unsupported_feature(config)
 
     config = MasterConfig.model_validate(config)
     # Per-teacher same-vocab vs cross-tokenizer is determined solely by
