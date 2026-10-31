@@ -1702,28 +1702,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "settings"
         )
 
-    # An enabled one here describes shaping this run does not do. length_penalty is
-    # implemented for GRPO, so it only appears here for PPO; overlong_filtering is
-    # applied in the advantage stage from the raw completion flags in the TransferQueue.
-    unsupported = [
-        name
-        for name, enabled in (
-            (
-                "ppo.length_penalty",
-                master_config.ppo is not None
-                and getattr(algo_cfg, "length_penalty", None) is not None,
-            ),
-        )
-        if enabled
-    ]
-    if unsupported:
-        names = ", ".join(unsupported)
-        raise NotImplementedError(
-            f"{names} not supported for PPO on the SingleController path -- the "
-            "run would silently skip the shaping. Disable them. GRPO supports "
-            "grpo.length_penalty."
-        )
-
     if algo_cfg.adv_estimator.name == "gdpo" and master_config.token_capture.enabled:
         raise NotImplementedError(
             "GDPO requires per-component rewards, which token capture does not "

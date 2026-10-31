@@ -835,12 +835,6 @@ class TestPPOValidation:
 
         validate_single_controller_config(mc)
 
-    def test_ppo_rejects_length_penalty_extra(self):
-        mc = _ppo_master_config()
-        mc.ppo = mc.ppo.model_copy(update={"length_penalty": LengthPenaltyConfig()})
-        with pytest.raises(NotImplementedError, match="length_penalty"):
-            validate_single_controller_config(mc)
-
     def test_forest_rejects_length_penalty(self):
         # Forest discards the scored response before length is measured, so
         # grpo.length_penalty is deferred to a follow-up and rejected at setup.
