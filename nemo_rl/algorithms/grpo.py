@@ -965,14 +965,6 @@ def setup(
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )
-    if (
-        router_replay_enabled(policy_config)
-        and generation_config["backend"] == "megatron"
-    ):
-        raise NotImplementedError(
-            "Megatron-generation router replay is only supported on the "
-            "SingleController token-capture path"
-        )
     configure_lora_refit(policy_config)
     # Refuse before any cluster, logger or data side effect.
     reject_megatron_dynamo_outside_single_controller(generation_config)
@@ -2162,20 +2154,6 @@ def setup(
     )
     if nccl_reshard_refit_enabled:
         check_nccl_reshard_refit_support(master_config)
-
-    refit_transport = generation_config.get("refit_transport")
-    if refit_transport is not None and not (
-        backend == "vllm"
-        or (backend == "megatron" and refit_transport in ("mcore", "nccl_reshard"))
-        or (backend == "trtllm" and refit_transport == "nccl_reshard")
-    ):
-        raise NotImplementedError(
-            f"refit_transport={refit_transport!r} is not supported for "
-            f"policy.generation.backend={backend!r}. "
-            "Set policy.generation.refit_transport=null. Megatron generation "
-            "supports refit_transport='mcore' or 'nccl_reshard'; TRT-LLM "
-            "generation supports 'nccl_reshard'."
-        )
 
     if backend == "megatron":
         if policy_generation.weight_synchronizer is None:

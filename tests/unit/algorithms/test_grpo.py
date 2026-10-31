@@ -4346,32 +4346,6 @@ def test_setup_automodel_fp8_kv_cache_guard(
     policy_init.assert_not_called()
 
 
-def test_setup_rejects_megatron_router_replay_before_side_effects(
-    mock_grpo_components,
-):
-    from nemo_rl.algorithms.grpo import setup
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["router_replay"] = {"enabled": True}
-    master_config.policy["generation"]["backend"] = "megatron"
-
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        pytest.raises(
-            NotImplementedError,
-            match="only supported on the SingleController token-capture path",
-        ),
-    ):
-        setup(
-            master_config,
-            tokenizer=MagicMock(),
-            dataset=MagicMock(),
-            val_dataset=None,
-        )
-
-    mock_logger.assert_not_called()
-
-
 def test_setup_rejects_agent_overrides_before_side_effects(mock_grpo_components):
     """Only the SingleController advantage stage applies grpo.agent_overrides."""
     from nemo_rl.algorithms.grpo import setup
