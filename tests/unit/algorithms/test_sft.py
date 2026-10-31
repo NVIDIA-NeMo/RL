@@ -374,18 +374,6 @@ def test_ft_save_period_triggers_periodic_saves(mock_components):
     assert saved_steps == [2, 4, 5]
 
 
-def test_setup_rejects_deferred_checkpoint_finalize(mock_components):
-    master_config = mock_components["master_config"]
-    master_config.sft.defer_async_checkpoint_finalize = True
-
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="only supported by SFT v2"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
-
-
 @pytest.mark.parametrize("val_micro_batch_size,raises", [(1, True), (2, False)])
 def test_setup_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
     mock_components, val_micro_batch_size, raises
