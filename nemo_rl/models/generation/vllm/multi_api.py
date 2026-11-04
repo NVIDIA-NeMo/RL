@@ -49,11 +49,17 @@ class MultiAPIServerPool:
         self._failure: BaseException | None = None
 
     def raise_if_unavailable(self) -> None:
-        """Reject operations after the first failure."""
+        """Raise if the pool already failed or any HTTP frontend process exited."""
         if self._failure is not None:
             raise RuntimeError(
                 f"HTTP API pool failed: {self._failure}"
             ) from self._failure
+        for process in self.children:
+            if not process.is_alive():
+                raise RuntimeError(
+                    f"HTTP API process {process.name} (pid {process.pid}) exited "
+                    f"with code {process.exitcode}"
+                )
 
     def create_engine(self, engine_args: Any, stat_loggers: list[Any]) -> Any:
         """Launch one shared engine and attach its frontend clients.
@@ -185,8 +191,14 @@ class MultiAPIServerPool:
                 parent_thread.start()
                 launch.watched_frontend_processes = self.children
             engine = parent_result.result(timeout=600)
-            for connection in self.connections:
+            for index, (process, connection) in enumerate(
+                zip(self.children, self.connections, strict=True), 1
+            ):
                 self.receive_reply(connection)
+                print(
+                    f"NRL HTTP frontend ready: owner_pid={os.getpid()} index={index} pid={process.pid}",
+                    flush=True,
+                )
             print(f"NRL HTTP API pool ready: {self.count} processes, one engine")
             return engine
         except BaseException as error:

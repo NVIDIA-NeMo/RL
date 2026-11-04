@@ -7051,3 +7051,19 @@ def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache()
     worker.reset_prefix_cache()
 
     assert events == ["step", "reset with 0 queued"]
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_async_worker_liveness_includes_http_frontends(alive):
+    pool = MultiAPIServerPool(types.SimpleNamespace(), 2)
+    pool.children = [
+        types.SimpleNamespace(
+            name="NRL-HTTP-1", pid=1234, exitcode=-9, is_alive=lambda: alive
+        )
+    ]
+    worker = types.SimpleNamespace(_api_server_pool=pool)
+    if alive:
+        assert VllmAsyncGenerationWorkerImpl.is_alive(worker)
+    else:
+        with pytest.raises(RuntimeError, match="NRL-HTTP-1.*exited"):
+            VllmAsyncGenerationWorkerImpl.is_alive(worker)

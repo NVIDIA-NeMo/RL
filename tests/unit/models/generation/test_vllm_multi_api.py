@@ -516,6 +516,19 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(pool._failure)
         self.assertEqual(await pool.command("stop"), [])
 
+    def test_health_detects_an_exited_frontend(self):
+        pool = module.MultiAPIServerPool(SimpleNamespace(), 2)
+        pool.children = [
+            Mock(
+                name="frontend",
+                pid=1234,
+                exitcode=-9,
+                is_alive=Mock(return_value=False),
+            )
+        ]
+        with self.assertRaisesRegex(RuntimeError, "exited"):
+            pool.raise_if_unavailable()
+
 
 if __name__ == "__main__":
     unittest.main()

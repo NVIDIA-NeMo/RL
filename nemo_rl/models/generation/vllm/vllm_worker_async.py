@@ -559,6 +559,12 @@ class VllmAsyncGenerationWorkerImpl(
         # captured call's delta; 0 leaves captured calls as they are.
         self._capture_top_logprobs = 0
 
+    def is_alive(self) -> bool:
+        """Report HTTP frontend exits to the generation fleet's liveness probe."""
+        if self._api_server_pool is not None:
+            self._api_server_pool.raise_if_unavailable()
+        return True
+
     async def start_gpu_profiling(self) -> None:
         """Start GPU profiling on the inner TP workers.
 
