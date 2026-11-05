@@ -335,7 +335,7 @@ trtllm = [
 ]
 modelopt = ["nvidia-modelopt"]
 nvrx = [
-  "nvidia-resiliency-ext==0.7.0",
+  "nvidia-resiliency-ext==0.7.1",
 ] # for ft_launcher (fault-tolerant training launcher)
 nemo_gym = ["nemo_gym"]
 
@@ -445,7 +445,7 @@ flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd545
 # AnyQuantizer containers when toggling DDP hooks. Also finds GroupedLinear expert
 # weights on Transformer Engine 2.21+, which passes no bias inputs when bias=False.
 nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "4bfb2a595cfea5d62f132b56b540912505098e5f" }
-nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", rev = "ebf0352a82ca5699148ea10bec2b8eedd121e382" }
+nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", rev = "19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130" }
@@ -801,7 +801,7 @@ requires-dist = ["torch", "packaging", "ninja"]
 # Its build backend (poetry-dynamic-versioning) is not installed for --no-build-isolation runs, so uv must not need
 # to call it for metadata. Keep the version and requires-dist equal to the tag in [tool.uv.sources].
 name = "nvidia-resiliency-ext"
-version = "0.7.0"
+version = "0.7.1"
 requires-dist = [
   "defusedxml",
   "fastapi>=0.100",
