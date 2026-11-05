@@ -2046,10 +2046,27 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     algo_cfg = algo_config(master_config)
     async_cfg = master_config.async_rl
     sampler = async_cfg.sampler
+    streaming = async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
+    if streaming and not is_ppo_run(master_config):
+        if isinstance(sampler, InOrderSamplerConfig) and (
+            sampler.max_lookahead_versions != 0
+            or sampler.warmup_lookahead_versions is not None
+        ):
+            raise ValueError(
+                "AutoModel SC streaming requires in_order with max_lookahead_versions=0"
+            )
+        if master_config.grpo.adv_estimator.name != "grpo":
+            raise ValueError(
+                "AutoModel SC streaming requires the per-prompt GRPO advantage estimator"
+            )
+        if master_config.loss_fn.positive_example_nll_weight != 0:
+            raise ValueError("AutoModel SC streaming requires positive_example_nll_weight=0")
+        if master_config.loss_fn.resolved_normalization == "group_token_mean":
+            raise ValueError("AutoModel SC streaming requires token or sequence normalization")
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
-    # The worker needs a complete batch; reject everything that can close a step short.
+    # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
         "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
@@ -2057,7 +2074,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "token_capture.enabled": master_config.token_capture.enabled,
         "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
         "async_rl.min_groups_for_streaming_train": (
-            async_cfg.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step
+            not 1 <= async_cfg.min_groups_for_streaming_train <= algo_cfg.num_prompts_per_step
         ),
         "async_rl.rollout_failure.max_skipped_prompts": bool(
             async_cfg.rollout_failure.max_skipped_prompts
@@ -2099,7 +2116,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
     if rejected:
         raise ValueError(
-            "AutoModel SC supports text GRPO on in_order sampling, full-batch "
+            "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
