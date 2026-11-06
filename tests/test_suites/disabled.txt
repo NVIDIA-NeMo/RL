@@ -110,3 +110,6 @@ research/flow_grpo/tests/test_suites/flow_grpo_qwen_image_ocr.sh
 # Mixed MXFP8-attention / NVFP4-MLP real-quant comparison against the W4A16
 # control. A manual qualification run, not worth nightly budget.
 tests/test_suites/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-mxfp8-nvfp4-mixed.sh
+
+# SpeechLM GSPO requires an ASR audio consumer Parquet that CI does not provide.
+research/speechlm_gspo/tests/test_suites/gspo-nemotron-3.5-transcribe-30b-a4b-4n8g-automodel-ep8.sh
