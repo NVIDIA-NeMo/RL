@@ -97,6 +97,8 @@ Completed attempt receipts retain unselected records for cleanup. Before publica
 
 ## Configuration and supported scope
 
+For a coordinator/child configuration with a paired-runtime 20-step validation, see the [Claude Code subagent-training example](../../examples/nemo_gym/subagent_training/README.md). Its README lists runtime requirements and qualification limits.
+
 Enable `token_capture.enabled: true` and `token_capture.forest.enabled: true` on a SingleController GRPO or PPO configuration. The Forest keys live in the `token_capture.forest` block and apply only while it is enabled. The former `token_capture.context_compaction` and `token_capture.forest_training` keys are now `token_capture.forest.enabled`, and `token_capture.selection_policy` is now `token_capture.forest.selection_policy`; the old keys are rejected with a migration message. For the included example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`. RL also enables Gym's `allow_system_suffix` gate for this backend. This requires Gym's system-suffix support (Gym PR #5771); older Gym versions reject the automatically enabled gate at startup.
 
 Appended system messages reuse captured tokens only when the full rendered prompt starts with the separately rendered historical prefix; otherwise capture starts a new root with the complete prompt. A harness that adds system messages after an answer needs a chat template that keeps them in place. Captured calls whose template drops or moves such an instruction are rejected with HTTP 400 and `system_message_reordered`, in both forest and ordinary token-in capture.
