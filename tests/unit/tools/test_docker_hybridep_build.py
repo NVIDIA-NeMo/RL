@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).parents[3]
 DOCKERFILES = (
@@ -172,6 +175,35 @@ def test_docker_image_keeps_uv_cache_by_default() -> None:
         assert "STRIP_UV_CACHE" in line, (
             f"deletes the uv cache without the opt-in: {line}"
         )
+
+
+@pytest.mark.parametrize(
+    ("strip_cache", "expected"),
+    [(None, "symlink"), ("", "symlink"), ("0", "hardlink"), ("1", "hardlink")],
+)
+def test_gym_prefetch_link_mode(strip_cache: str | None, expected: str) -> None:
+    """Check the mode passed to the outer uv run without starting Gym."""
+    dockerfile = (REPO_ROOT / "docker/Dockerfile").read_text()
+    # Run just the prefetch command between writing and removing its override file.
+    _, start, prefetch = dockerfile.partition('> "${GYM_VLLM_OVERRIDE}"\n')
+    command, end, _ = prefetch.partition('rm -f "${GYM_VLLM_OVERRIDE}"')
+    assert start and end and "examples/nemo_gym/prefetch_venvs.py" in command
+    env = {
+        "NEMO_GYM_CUDA": "cu130",
+        "GYM_VLLM_OVERRIDE": "",
+        "NEMO_GYM_PREFETCH_CONFIGS": "test.yaml",
+    }
+    if strip_cache is not None:
+        env["STRIP_UV_CACHE"] = strip_cache
+    result = subprocess.run(
+        ["bash", "-eu", "-c", 'uv() { echo "$UV_LINK_MODE"; }\n' + command],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.stdout.strip() == expected
 
 
 def test_uv_cache_mount_id_matches_build_container_workflow() -> None:
