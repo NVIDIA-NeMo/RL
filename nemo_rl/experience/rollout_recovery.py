@@ -48,7 +48,8 @@ if TYPE_CHECKING:
 # Version 9 adds each sealed attempt's ``failure_kind``. Older ledgers
 # predate it and load with ``failure_kind=None``. Version 11 adds the Forest
 # selection's ``max_rows_per_rollout``; older selections load uncapped.
-ROLLOUT_RECOVERY_SCHEMA_VERSION = 11
+# Version 12 records the reward components of each sealed attempt.
+ROLLOUT_RECOVERY_SCHEMA_VERSION = 12
 # Schemas 2 to 5 predate turn-level recovery; they load through
 # _upgrade_pre_turn_recovery_groups.
 _PRE_TURN_RECOVERY_SCHEMA_VERSIONS = frozenset({2, 3, 4, 5})
@@ -61,6 +62,7 @@ SUPPORTED_ROLLOUT_RECOVERY_SCHEMA_VERSIONS = {
     8,
     9,
     10,
+    11,
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
 }
 ROLLOUT_RECOVERY_STATE_FILENAME = "rollout_recovery.pt"
@@ -116,6 +118,7 @@ _ATTEMPT_STATE_FIELDS = frozenset(
         "failure_kind",
         "reward_checks",
         "reward_log_context",
+        "reward_components",
         "staging_keys",
         "logical_selection",
         "environment_task_index",
@@ -396,6 +399,7 @@ class RolloutAttemptRecord:
     failure_kind: Optional[str] = None
     reward_checks: RewardChecks | None = None
     reward_log_context: RewardLogContext | None = None
+    reward_components: Optional[dict[str, float]] = None
     staging_keys: list[str] = field(default_factory=list)
     logical_selection: RolloutSelection | None = None
     environment_instance_id: Optional[str] = None
@@ -558,6 +562,7 @@ class SiblingSealResult:
     logical_selection: RolloutSelection | None = None
     resolved_agent_name: Optional[str] = field(default=None, kw_only=True)
     attribution_key: Optional[str] = field(default=None, kw_only=True)
+    reward_components: Optional[dict[str, float]] = field(default=None, kw_only=True)
 
 
 class UnresolvedCaptureAcknowledgement(ValueError):
@@ -1036,6 +1041,7 @@ class RolloutRecoveryLedger:
             attempt.failure_kind = None
             attempt.reward_checks = None
             attempt.reward_log_context = None
+            attempt.reward_components = None
             attempt.staging_keys.clear()
         record.status = PromptGroupStatus.GENERATING
 
@@ -1481,6 +1487,7 @@ class RolloutRecoveryLedger:
         reward_log_context: RewardLogContext | None = None,
         failure_kind: Optional[str] = None,
         logical_selection: RolloutSelection | None = None,
+        reward_components: Optional[dict[str, float]] = None,
     ) -> None:
         """Record one streamed sibling receipt as soon as the row arrives."""
         cut.require_live()
@@ -1520,6 +1527,7 @@ class RolloutRecoveryLedger:
                 and attempt.failure_kind == failure_kind
                 and attempt.reward_checks == reward_checks
                 and attempt.reward_log_context == reward_log_context
+                and attempt.reward_components == reward_components
                 and attempt.staging_keys == staging_keys
             ):
                 return
@@ -1543,6 +1551,7 @@ class RolloutRecoveryLedger:
         attempt.failure_kind = failure_kind
         attempt.reward_checks = reward_checks
         attempt.reward_log_context = reward_log_context
+        attempt.reward_components = copy.deepcopy(reward_components)
         attempt.staging_keys = staging_keys
         attempt.status = RolloutAttemptStatus.SEALED
         self._record_environment_forget_if_restored(record, generation_index)
@@ -1651,6 +1660,7 @@ class RolloutRecoveryLedger:
             attempt.failure_kind = result.failure_kind
             attempt.reward_checks = result.reward_checks
             attempt.reward_log_context = result.reward_log_context
+            attempt.reward_components = copy.deepcopy(result.reward_components)
             attempt.staging_keys = staging_keys
             attempt.status = RolloutAttemptStatus.SEALED
             self._record_environment_forget_if_restored(record, generation_index)
@@ -1924,6 +1934,9 @@ class RolloutRecoveryLedger:
                                     )
                                     if attempt.reward_log_context is not None
                                     else None,
+                                    "reward_components": copy.deepcopy(
+                                        attempt.reward_components
+                                    ),
                                     "staging_keys": list(attempt.staging_keys),
                                     # Old key names, kept so checkpoints
                                     # written before the rename still restore.
@@ -2108,6 +2121,8 @@ class RolloutRecoveryLedger:
                     expected_attempt_fields -= {"logical_selection"}
                 if schema_version < _ENVIRONMENT_TASK_INDEX_SCHEMA_VERSION:
                     expected_attempt_fields -= {"environment_task_index"}
+                if schema_version < 12:
+                    expected_attempt_fields -= {"reward_components"}
                 _reject_unknown_fields(
                     attempt_state,
                     expected=expected_attempt_fields,
@@ -2172,6 +2187,20 @@ class RolloutRecoveryLedger:
                     )
                 log_context = parse_reward_log_context(
                     attempt_state.get("reward_log_context")
+                )
+                if schema_version >= 12 and "reward_components" not in attempt_state:
+                    raise ValueError(
+                        f"recovery attempt is missing reward_components: gate_id={base_gate_id!r}"
+                    )
+                raw_components = attempt_state.get("reward_components")
+                if raw_components is not None and not isinstance(raw_components, dict):
+                    raise ValueError(
+                        "recovery attempt reward_components must be a mapping or None"
+                    )
+                reward_components = (
+                    {str(name): float(value) for name, value in raw_components.items()}
+                    if raw_components is not None
+                    else None
                 )
                 staging_keys = attempt_state.get("staging_keys")
                 # The writer always records both, and None/0 are valid values,
@@ -2258,6 +2287,7 @@ class RolloutRecoveryLedger:
                     or failure_kind is not None
                     or checks is not None
                     or log_context is not None
+                    or reward_components is not None
                     or staging_keys
                 ):
                     raise ValueError("only sealed attempts may retain receipt data")
@@ -2272,6 +2302,7 @@ class RolloutRecoveryLedger:
                         failure_kind=failure_kind,
                         reward_checks=checks,
                         reward_log_context=log_context,
+                        reward_components=reward_components,
                         staging_keys=list(staging_keys),
                         environment_instance_id=environment_instance_id,
                         environment_attempt=environment_attempt,
