@@ -43,6 +43,9 @@ from pydantic import BaseModel, Field
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
+from nemo_rl.algorithms.loss.cross_tokenizer.base import (
+    CrossTokenizerDistillationLossFn,
+)
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     XTokenLossConfig,
     XTokenLossFn,
@@ -84,7 +87,7 @@ from nemo_rl.utils.timer import TimeoutChecker, Timer
 # alignment_student_chunk_id is [B, T_s] and DOES follow the student-seq
 # invariant, so it is NOT listed.
 def xtoken_non_student_seq_keys(
-    loss_fn: "XTokenLossFn",
+    loss_fn: "CrossTokenizerDistillationLossFn",
 ) -> frozenset[str]:
     """Build the set of ``train_data`` keys whose dim 1 is NOT the student seq axis.
 
@@ -117,7 +120,7 @@ def xtoken_non_student_seq_keys(
 # value per step. With a draft model, the worker's loss wrapper also adds
 # ``total_loss`` and the draft model's ``draft_*`` loss shares and counts, which
 # are summed. Every other metric comes from the loss fn, which declares its
-# reduction in ``XTokenLossFn.METRIC_REDUCTIONS``.
+# reduction in its ``METRIC_REDUCTIONS``.
 _WORKER_METRIC_REDUCTIONS = {
     LEARNING_RATE_KEY: "mean",
     "draft_lr": "mean",
@@ -128,7 +131,9 @@ _WORKER_METRIC_REDUCTIONS = {
 }
 
 
-def reduce_mb_metric(key: str, values: Any, loss_fn: XTokenLossFn) -> float:
+def reduce_mb_metric(
+    key: str, values: Any, loss_fn: CrossTokenizerDistillationLossFn
+) -> float:
     """Reduce one metric's per-(microbatch, DP rank) list to its per-step scalar."""
     rule = _WORKER_METRIC_REDUCTIONS.get(key)
     if rule is None:
@@ -357,7 +362,7 @@ def setup(
     list[Policy],  # teachers
     StatefulDataLoader,
     Optional[StatefulDataLoader],
-    XTokenLossFn,
+    CrossTokenizerDistillationLossFn,
     Logger,
     CheckpointManager,
     OffPolicyDistillationSaveState,
@@ -674,7 +679,7 @@ def setup(
 
 def export_teacher_logits_and_pack(
     teacher_policies: list[Policy],
-    loss_fn: XTokenLossFn,
+    loss_fn: CrossTokenizerDistillationLossFn,
     batch: BatchedDataDict[Any],
     teacher_mbs: list[int],
     *,
@@ -757,7 +762,7 @@ def xtoken_off_policy_distillation_train(
     teacher_policies: list[Policy],
     dataloader: StatefulDataLoader,
     val_dataloader: Optional[StatefulDataLoader],
-    loss_fn: XTokenLossFn,
+    loss_fn: CrossTokenizerDistillationLossFn,
     logger: Logger,
     checkpointer: CheckpointManager,
     off_policy_distillation_state: OffPolicyDistillationSaveState,
@@ -1079,7 +1084,7 @@ def validate(
     student_policy: Policy,
     teacher_policies: list[Policy],
     val_dataloader: StatefulDataLoader,
-    loss_fn: XTokenLossFn,
+    loss_fn: CrossTokenizerDistillationLossFn,
     master_config: MasterConfig,
     skip_keys: frozenset[str],
     timer: Optional[Timer] = None,
