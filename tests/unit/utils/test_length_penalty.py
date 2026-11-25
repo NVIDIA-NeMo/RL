@@ -879,6 +879,15 @@ class TestProfiledLengthZeroOverMax:
                 "profiled_length_allow_non_binary_rewards",
                 id="override_constant_inherits_allow_non_binary",
             ),
+            pytest.param(
+                {
+                    "profiled_length_penalty_type": "zero_over_max",
+                    "profiled_length_allow_non_binary_rewards": True,
+                },
+                {"correct_reward_threshold": 0.5},
+                "correct_reward_threshold already applies",
+                id="override_threshold_under_default_allow_non_binary",
+            ),
         ],
     )
     def test_profiled_settings_rejected_when_merged(self, default, override, match):
@@ -1769,11 +1778,14 @@ class TestCorrectRewardThreshold:
         for r in results:
             r["profiled_rewards"] = [1, 1]
             r["profiled_output_lengths"] = [5, 5]
-        apply(
+        metrics = apply(
             results,
             self.cfg(threshold=0.5, profiled_length_penalty_type="zero_over_max"),
         )
         assert rewards_of(results) == [0.0, 0.0, -0.1, 0.0]
+        # Only the two rollouts above the threshold were correct; the capped 0.3
+        # was not, so it is not a wiped correct rollout.
+        assert metrics["length_penalty/wiped_correct_frac"] == 0.5
 
     def test_near_zero_binary_reward_still_clamped_without_threshold(self):
         # _is_binary_reward accepts |r| <= 1e-6, so -1e-7 is a binary 0; the

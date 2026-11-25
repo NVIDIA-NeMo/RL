@@ -488,7 +488,8 @@ class GRPOConfig(BaseModel, extra="allow"):
     # Emit exact-boundary and logical-vs-physical payload metrics.
     debug_payload_metrics: bool = False
     # Optional per-prompt-group length penalties/bonuses applied to NeMo-Gym
-    # training rollout rewards (binary single-reward envs only); see
+    # training rollout rewards (binary single-reward envs, or graded ones with
+    # correct_reward_threshold); see
     # docs/guides/length-penalty.md. None/absent disables the feature.
     length_penalty: Optional[LengthPenaltyConfig] = None
 

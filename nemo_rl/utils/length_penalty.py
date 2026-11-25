@@ -184,9 +184,10 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
         return self
 
 
-# Length adjustments are defined for binary (0/1) single-reward env rewards
-# only. Agents already warned about non-binary or multi-component rewards
-# (warn once per agent, then skip their prompt groups).
+# Length adjustments are defined for binary (0/1) single-reward env rewards,
+# or graded ones that correct_reward_threshold cuts to 0/1. Agents already
+# warned about non-binary or multi-component rewards (warn once per agent,
+# then skip their prompt groups).
 _NON_BINARY_WARNED_AGENTS: set[str] = set()
 _BINARY_REWARD_TOL = 1e-6
 
@@ -348,6 +349,16 @@ def _validate_resolved_params(name: str, params: dict[str, Any]) -> None:
             "profiled_length_penalty_type: zero_over_max; every other length "
             "penalty requires binary (0/1) rewards. Set it to false, or use "
             "zero_over_max."
+        )
+    if (
+        params["profiled_length_allow_non_binary_rewards"]
+        and params["correct_reward_threshold"] is not None
+    ):
+        raise ValueError(
+            f"{name}: correct_reward_threshold already applies every length "
+            "setting, the zero_over_max cap included, to graded rewards, so "
+            "profiled_length_allow_non_binary_rewards would be ignored. Set it "
+            "to false."
         )
     if params["length_type"] == "all_generated_tokens":
         in_use = _split_length_settings_in_use(params)
@@ -610,8 +621,9 @@ def apply_group_length_penalties(
                 "sum(reward_components). Turn it off for this agent under "
                 "grpo.length_penalty.agent_overrides."
             )
-        # Adjustments assume binary single-reward rows; see docs/guides/length-penalty.md for the zero_over_max exception.
-        threshold = params.get("correct_reward_threshold")
+        # Adjustments assume binary single-reward rows, or graded ones cut to 0/1 by
+        # correct_reward_threshold; see docs/guides/length-penalty.md for the zero_over_max exception.
+        threshold = params["correct_reward_threshold"]
         thresholded = threshold is not None and not has_reward_components
         if thresholded:
             for k in range(group_size):
@@ -944,7 +956,8 @@ def apply_group_length_penalties(
             1
             for i in range(n)
             # No binary_ok guard: this must also count capped non-binary rollouts.
-            if original_rewards[i] > 0 and final_rewards[i] <= 0.0
+            # selection_rewards: "correct" is reward > correct_reward_threshold when set.
+            if selection_rewards[i] > 0 and final_rewards[i] <= 0.0
         )
         / n,
         "length_penalty/adjusted_frac": sum(
@@ -1036,7 +1049,8 @@ def _stacked_profiled_adj(*, profiled_adj: float, group_adj: float) -> float:
     adjustments are non-negative: a rollout already penalized by the
     group-relative channels is not double-penalized for the same excess
     length. The ``zero_over_max`` penalty (``-inf``) always applies, so a
-    capped rollout's reward is clamped to exactly 0.
+    capped rollout's reward is clamped to 0, or keeps its env reward if that
+    was already below 0.
 
     Args:
         profiled_adj: The rollout's profiled-length adjustment from phase 1.

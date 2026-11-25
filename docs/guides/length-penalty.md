@@ -12,12 +12,12 @@ All algorithms are resolved per prompt group. Unless otherwise stated, only roll
 
 ## Binary Rewards Requirement
 
-Length adjustments are defined for **binary (0/1), single-reward environment rewards** only.
+Length adjustments are defined for **binary (0/1), single-reward environment rewards**, with the two exceptions below.
 Every algorithm and the final clamp assume it, and a multi-reward verifier must keep `reward == sum(reward_components)`, which an adjustment to the scalar alone would break. At rollout time each prompt group's rewards are checked: a group containing any graded or negative reward, or any `reward_components`, is skipped entirely — no adjustment, no clamp, rewards pass through untouched — and a warning is logged once per agent. An agent disabled under `agent_overrides` with `enabled: false` is skipped before this check, so a deliberately graded agent (e.g. a genrm judge) produces no warning.
 
-The one exception is the `zero_over_max` profiled cap: with `profiled_length_allow_non_binary_rewards: true` it also caps groups with graded (non-negative) scalar rewards instead of skipping them, and a negative reward is then an error rather than a skip. Independently of that option, `zero_over_max` raises on `reward_components` instead of skipping the group. See [Profiled Length Penalty](#5-profiled-length-penalty).
+The first exception is the `zero_over_max` profiled cap: with `profiled_length_allow_non_binary_rewards: true` it also caps groups with graded (non-negative) scalar rewards instead of skipping them, and a negative reward is then an error rather than a skip. Independently of that option, `zero_over_max` raises on `reward_components` instead of skipping the group. See [Profiled Length Penalty](#5-profiled-length-penalty).
 
-Graded single-reward environments can opt in with `correct_reward_threshold` (default `null`, off), set under `default` or per agent. With it set, an agent's groups are not skipped for graded rewards: a rollout counts as correct when its reward is strictly greater than the threshold, every setting selects, compares and pass-rates rollouts by that 0/1 cut exactly as it does binary rewards, and the resulting adjustment is added to the environment's own graded reward. Rollouts at or below the threshold keep their reward (apart from the profiled penalty, which acts on every rollout by length, as for binary rewards). Groups with `reward_components` are still skipped. A reward that is already negative is not raised by the clamp. Binary rewards give the same result with or without the threshold when it lies in [0, 1). Example: a rubric environment whose `reward` is `0.5 * criteria_fraction + 0.5 * all_pass` scores 1.0 only when every criterion passes and below 0.5 otherwise, so `correct_reward_threshold: 0.5` makes "correct" mean all-pass:
+The second exception: graded single-reward environments can opt in with `correct_reward_threshold` (default `null`, off), set under `default` or per agent. With it set, an agent's groups are not skipped for graded rewards: a rollout counts as correct when its reward is strictly greater than the threshold, every setting selects, compares and pass-rates rollouts by that 0/1 cut exactly as it does binary rewards, and the resulting adjustment is added to the environment's own graded reward. Rollouts at or below the threshold keep their reward (apart from the profiled penalty, which acts on every rollout by length, as for binary rewards). Groups with `reward_components` are still skipped. A reward that is already negative is not raised by the clamp. Wherever this guide says `reward > 0` (the rollouts that take part in length comparisons, the profile band, the pass rate `rho_q`, `wiped_correct_frac`), it means `reward > correct_reward_threshold` when the threshold is set. `top_percentile` stays inert as with binary rewards: every correct rollout counts as 1, so correct rollouts tie whatever their graded reward. The threshold cannot be combined with `profiled_length_allow_non_binary_rewards`, which it would make redundant; that pair is rejected at config load. Binary rewards give the same result with or without the threshold when it lies in [0, 1). Example: a rubric environment whose `reward` is `0.5 * criteria_fraction + 0.5 * all_pass` scores 1.0 only when every criterion passes and below 0.5 otherwise, so `correct_reward_threshold: 0.5` makes "correct" mean all-pass:
 
 ```yaml
 grpo:
@@ -135,7 +135,7 @@ A materialized Gym task row carries no agent, so key its entry in `agent_overrid
 | `total_zmad_threshold` | Modified-Z threshold for flagging long total-length outliers. |
 | `total_zmad_penalty` | Flat penalty applied to total lengths above the zMAD threshold. |
 | `profiled_length_penalty` | Constant subtracted from rollouts past the `constant_over_n_std` threshold; 0 disables that type. |
-| `profiled_length_penalty_type` | Profiled-length algorithm: `constant_over_n_std` (default) subtracts `profiled_length_penalty` at or past `mean + n_std * std`; `zero_over_max` sets the reward to exactly 0 past the longest passing profiled length. |
+| `profiled_length_penalty_type` | Profiled-length algorithm: `constant_over_n_std` (default) subtracts `profiled_length_penalty` at or past `mean + n_std * std`; `zero_over_max` sets the reward to 0 past the longest passing profiled length (or keeps an env reward already below 0). |
 | `profiled_length_n_std` | Number of standard deviations used in `mean + n_std * std` (`constant_over_n_std` only). |
 | `profiled_length_min_samples` | Minimum PASSING profiled rollouts required; below this no profiled penalty of either type is applied. |
 | `profiled_reward_correct_threshold` | A profiled rollout is PASSING (correct) when its `profiled_rewards` entry is strictly greater than this; default `0.0` (i.e. `r > 0`). |
@@ -348,7 +348,7 @@ This uses per-prompt profiling metadata:
 | Type | Threshold | Rollouts hit | Effect | Turned on by |
 | --- | --- | --- | --- | --- |
 | `constant_over_n_std` (default) | `mean + n_std * std` of passing lengths | length `>=` threshold | subtract `profiled_length_penalty` | `profiled_length_penalty > 0` |
-| `zero_over_max` (Kimi-style) | `max` of passing lengths | length `>` threshold | reward set to exactly `0.0` | selecting the type |
+| `zero_over_max` (Kimi-style) | `max` of passing lengths | length `>` threshold | reward set to `0.0` (an env reward already below 0 is kept) | selecting the type |
 
 For each prompt group:
 
@@ -361,9 +361,9 @@ For each prompt group:
    zero_over_max:        threshold = max(profiled_lengths)
    ```
 
-4. `constant_over_n_std` subtracts `profiled_length_penalty` from rollouts whose total generated length is greater than or equal to the threshold. `zero_over_max` sets the reward to `0.0` for rollouts whose total generated length is strictly greater than the threshold: a rollout exactly as long as the longest passing profiled rollout keeps its reward.
+4. `constant_over_n_std` subtracts `profiled_length_penalty` from rollouts whose total generated length is greater than or equal to the threshold. `zero_over_max` sets the reward to `0.0` (or keeps an env reward already below 0) for rollouts whose total generated length is strictly greater than the threshold: a rollout exactly as long as the longest passing profiled rollout keeps its reward.
 
-`zero_over_max` subtracts the whole reward (an unbounded penalty that the 0-clamp floors at exactly `0.0`), so a capped rollout ends at exactly `0.0` whatever bonus or group-relative adjustment it received, and profile-band multipliers leave it there. Unlike `constant_over_n_std`, which is not stacked on a rollout the group-relative channels already penalized, it always applies.
+`zero_over_max` subtracts the whole reward (an unbounded penalty that the 0-clamp floors at `0.0`), so a capped rollout ends at `0.0`, or at its env reward if that was already below 0, whatever bonus or group-relative adjustment it received, and profile-band multipliers leave it there. Unlike `constant_over_n_std`, which is not stacked on a rollout the group-relative channels already penalized, it always applies.
 
 Non-binary rewards and `zero_over_max`:
 
@@ -376,7 +376,7 @@ Non-binary rewards and `zero_over_max`:
 
 The negative-reward error fires for any negative reward in the group, not only an over-cap one, so whether a run fails does not depend on rollout lengths. Multi-component rewards are always an error with `zero_over_max`, because zeroing the scalar alone would break `reward == sum(reward_components)`; turn the cap off for such agents under `agent_overrides`.
 Low-effort groups are skipped before the negative-reward check, as for every other length penalty; the `reward_components` check runs first, so it raises for them too.
-`profiled_length_allow_non_binary_rewards` is rejected at config load unless the type is `zero_over_max`, since every other length penalty requires binary rewards.
+`profiled_length_allow_non_binary_rewards` is rejected at config load unless the type is `zero_over_max`, since every other length penalty requires binary rewards. It is also rejected together with `correct_reward_threshold`, which already applies the cap to graded rewards.
 
 `zero_over_max` ignores `profiled_length_penalty` and `profiled_length_n_std`. A nonzero `profiled_length_penalty` together with `profiled_length_penalty_type: zero_over_max` is rejected when the config is loaded.
 
@@ -438,7 +438,7 @@ length >= b:     multiplier = f
 
 So the multiplier interpolates linearly from `1` at `a` down to `f` at `b`, then stays at `f` for all lengths past `b`.
 
-Profile-band multipliers are applied only to rollouts whose original environment reward is positive.
+Profile-band multipliers are applied only to correct rollouts: original environment reward `> 0`, or `> correct_reward_threshold` when it is set.
 
 Example:
 
@@ -551,7 +551,7 @@ Implements the MAI-paper length penalty `- w_len * R_len(y_i)` with
 R_len(y_i) = rho_q * |y_i| / l_max
 ```
 
-where `rho_q` is the prompt group's pass rate (fraction of rollouts with `reward > 0`), `|y_i|` is the rollout's total generated length (reasoning + answer, in `length_type` units), and `l_max` is the longest total length among the group's CORRECT rollouts (not a hyperparameter — the penalty is self-normalizing over the set it applies to; long wrong rollouts do not dilute it).
+where `rho_q` is the prompt group's pass rate (fraction of rollouts with `reward > 0`, or `> correct_reward_threshold` when it is set), `|y_i|` is the rollout's total generated length (reasoning + answer, in `length_type` units), and `l_max` is the longest total length among the group's CORRECT rollouts (not a hyperparameter — the penalty is self-normalizing over the set it applies to; long wrong rollouts do not dilute it).
 
 Properties:
 
@@ -578,7 +578,7 @@ When `grpo.length_penalty` is set, the rollout postprocessor reports, next to th
 | --- | --- |
 | `length_penalty/env_reward_mean` | Mean environment reward before length adjustments (the pass rate for binary envs). |
 | `length_penalty/reward_delta_mean` | Mean `adjusted - env` reward over the rollouts. |
-| `length_penalty/wiped_correct_frac` | Fraction of rollouts that were correct and whose reward the penalties clamped to 0. |
+| `length_penalty/wiped_correct_frac` | Fraction of rollouts that were correct (`reward > 0`, or `> correct_reward_threshold` when it is set) and whose reward the penalties clamped to 0. |
 | `length_penalty/adjusted_frac` | Fraction of rollouts whose reward changed. |
 | `length_penalty/skipped_non_binary_frac` | Fraction of rollouts in groups skipped for non-binary or multi-component rewards. |
 
