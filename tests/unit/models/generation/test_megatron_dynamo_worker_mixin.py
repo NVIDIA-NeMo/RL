@@ -128,42 +128,15 @@ def test_engine_state_reset_clears_the_event_reporter_and_endpoint():
     worker = _bare_worker(role="prefill")
     worker._dynamo_event_reporter = MagicMock()
     worker._dynamo_endpoint_future = MagicMock()
-    worker._dynamo_endpoint_metadata = {"event_port": 1, "handoff_owner": "o"}
+    worker._dynamo_endpoint_metadata = {"event_port": 1}
 
     worker._init_inference_engine_state()
 
     assert worker._dynamo_event_reporter is None
     assert worker._dynamo_endpoint_future is None
     assert worker._dynamo_endpoint_metadata is None
-    assert worker.dynamo_endpoint_metadata() is None
     assert worker.dynamic_inference_engine is None
     assert worker.coordinator_addr is None
-    assert worker.dynamo_coordinator_address() is None
-
-
-def test_pinned_handoff_block_count_is_zero_without_an_engine():
-    worker = _bare_worker(role="prefill")
-    worker._init_inference_engine_state()
-    worker._inference_loop = None
-
-    assert worker.pinned_handoff_block_count() == 0
-
-
-def test_pinned_handoff_block_count_is_read_on_the_inference_loop(dynamo_endpoint_env):
-    env = dynamo_endpoint_env
-    reads = []
-
-    class Engine:
-        @property
-        def pinned_handoff_block_count(self):
-            reads.append(asyncio.get_running_loop())
-            return 3
-
-    env.worker.dynamic_inference_engine = Engine()
-
-    assert env.worker.pinned_handoff_block_count() == 3
-    # Read on the loop the engine mutates the pinned map from.
-    assert reads == [env.worker._inference_loop]
 
 
 def test_attach_dynamo_events_needs_a_built_engine():
@@ -215,9 +188,7 @@ def dynamo_endpoint_env(monkeypatch):
         engines=[],
         workers=[],
         fetched=[],
-        attested=[],
         run_started=None,
-        run_cancelled=False,
         reporters=[],
     )
     control = SimpleNamespace(finish=None, fail=None)
@@ -245,12 +216,8 @@ def dynamo_endpoint_env(monkeypatch):
 
         async def run(self):
             records.run_started = asyncio.get_running_loop()
-            try:
-                while control.finish is None and control.fail is None:
-                    await asyncio.sleep(0.01)
-            except asyncio.CancelledError:
-                records.run_cancelled = True
-                raise
+            while control.finish is None and control.fail is None:
+                await asyncio.sleep(0.01)
             if control.fail is not None:
                 raise control.fail
             return None
@@ -288,11 +255,6 @@ def dynamo_endpoint_env(monkeypatch):
         def to_dict(self):
             return {"coordinator_address": self.address}
 
-    async def confirm_terminated(address, owner, timeout=30.0):
-        records.attested.append((address, owner, timeout))
-        if address.endswith(":dead"):
-            raise ConnectionError(address)
-
     def module(name, **attrs):
         mod = types.ModuleType(name)
         mod.__dict__.update(attrs)
@@ -309,10 +271,6 @@ def dynamo_endpoint_env(monkeypatch):
     module(
         "megatron.inference.integrations.dynamo.llm_engine",
         MegatronLLMEngine=MegatronLLMEngine,
-    )
-    module(
-        "megatron.inference.integrations.dynamo.handoff_recovery",
-        confirm_terminated=confirm_terminated,
     )
     module(
         "megatron.inference.integrations.dynamo.telemetry",
@@ -353,7 +311,8 @@ def dynamo_endpoint_env(monkeypatch):
     worker.dynamic_inference_engine = MagicMock()
     worker._inference_loop = loop_thread.loop
     yield SimpleNamespace(worker=worker, records=records, control=control)
-    worker.stop_dynamo_endpoint()
+    if worker._dynamo_endpoint_future is not None:
+        worker._dynamo_endpoint_future.cancel()
     loop_thread.close()
 
 
@@ -417,7 +376,6 @@ def test_start_dynamo_endpoint_hosts_the_adapter_on_the_inference_loop(
     # It runs on the inference loop, the loop the engine itself will use.
     assert env.records.run_started is env.worker._inference_loop
     assert not env.worker._dynamo_endpoint_future.done()
-    assert env.worker.dynamo_endpoint_metadata() == metadata
 
     # A repeat start hands back the same endpoint and launches no second adapter.
     assert _start(env, role=role, excluded_ports=[]) == metadata
@@ -454,31 +412,6 @@ def test_dynamo_endpoint_registers_the_model_with_the_adapter(
     assert dynamo_worker.config == _WorkerConfig(
         "prefill", engine.registration_model, configure_logging=False
     )
-
-
-def test_stop_dynamo_endpoint_cancels_the_adapter_task(dynamo_endpoint_env):
-    env = dynamo_endpoint_env
-    metadata = _start(env)
-    future = env.worker._dynamo_endpoint_future
-    _wait_until(lambda: env.records.run_started is not None)
-
-    env.worker.attach_dynamo_events(
-        parent_event_address=metadata["parent_event_address"]
-    )
-    (reporter,) = env.records.reporters
-
-    env.worker.stop_dynamo_endpoint()
-
-    # Worker.run itself is cancelled on the inference loop.
-    _wait_until(lambda: env.records.run_cancelled)
-    assert reporter.stopped and env.worker._dynamo_event_reporter is None
-    assert env.worker.dynamo_endpoint_error() == "cancelled"
-    # The stopped task stays recorded: Dynamo's runtime serves one Worker per
-    # process, so a second start in this process is refused.
-    assert env.worker._dynamo_endpoint_future is future
-    with pytest.raises(RuntimeError, match=r"\(cancelled\).*restart the engine"):
-        _start(env, excluded_ports=[])
-    assert len(env.records.configs) == 1
 
 
 def test_a_failed_endpoint_reports_its_error_and_refuses_a_restart(
@@ -592,24 +525,3 @@ def test_attach_dynamo_events_on_a_non_leader_rank_sends_no_ready(
     (reporter,) = env.records.reporters
     assert reporter.events == []
     assert env.worker._dynamo_event_reporter is reporter
-
-
-@pytest.mark.parametrize(
-    ("addresses", "confirmed"),
-    [
-        pytest.param([], True, id="no_prefill_coordinators"),
-        pytest.param(
-            ["tcp://10.0.0.1:5555", "tcp://10.0.0.2:5555"], True, id="every_one"
-        ),
-        # One unreachable coordinator makes the attestation False, not an exception.
-        pytest.param(
-            ["tcp://10.0.0.1:5555", "tcp://10.0.0.3:dead"], False, id="unreachable"
-        ),
-    ],
-)
-def test_confirm_decode_terminated_attests_to_every_prefill_coordinator(
-    dynamo_endpoint_env, addresses, confirmed
-):
-    env = dynamo_endpoint_env
-    assert env.worker.confirm_decode_terminated(addresses, "owner-1", 3.0) is confirmed
-    assert env.records.attested == [(address, "owner-1", 3.0) for address in addresses]

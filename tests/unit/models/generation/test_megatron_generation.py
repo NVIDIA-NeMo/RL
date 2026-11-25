@@ -1863,75 +1863,11 @@ def serving_worker(monkeypatch):
 
 
 @pytest.mark.mcore
-def test_pause_then_suspend_does_not_pause_twice(serving_worker):
-    worker, engine = serving_worker
-    worker.pause_for_refit()
-    worker.pause_for_refit()
-    assert engine.log == ["pause"]
-
-    worker.suspend_for_refit()
-    assert engine.log == ["pause", "suspend"]
-    assert worker._inference_engine_asleep
-    assert not worker._inference_engine_paused
-
-    worker.resume_after_refit()
-    assert engine.log == ["pause", "suspend", "resume", "unpause"]
-    assert engine.state == engine.states.RUNNING
-
-
-@pytest.mark.mcore
-def test_abandoned_pause_unpauses(serving_worker):
-    worker, engine = serving_worker
-    worker.pause_for_refit()
-    worker.resume_after_refit()
-    assert engine.log == ["pause", "unpause"]
-    assert engine.state == engine.states.RUNNING
-
-    # A full suspend/wake cycle still works afterwards.
-    worker.suspend_for_refit()
-    worker.resume_after_refit()
-    assert engine.state == engine.states.RUNNING
-
-
-@pytest.mark.mcore
-def test_pause_after_suspend_is_a_noop(serving_worker):
-    worker, engine = serving_worker
-    worker.suspend_for_refit()
-    worker.pause_for_refit()
-    assert engine.log == ["pause", "suspend"]
-
-
-@pytest.mark.mcore
-def test_untagged_prepare_wakes_a_paused_engine(serving_worker, monkeypatch):
-    from nemo_rl.models.generation.megatron import megatron_worker as worker_module
-
-    worker, engine = serving_worker
-    monkeypatch.setattr(worker_module, "log_gpu_memory", lambda tag: None)
-    worker.cfg = {
-        "generation": {"mcore_generation_config": {"cuda_graph_impl": "none"}}
-    }
-    worker._colocated_reshard_plan = None
-    worker.is_generation_colocated = False
-    worker.inference_model = None
-    inference_model = torch.nn.Module()
-    inference_model.config = SimpleNamespace()
-    worker._inference_model_and_media_parts = lambda: (inference_model, None)
-
-    worker.pause_for_refit()
-    worker.prepare_for_generation()
-
-    assert engine.log == ["pause", "unpause"]
-    assert engine.state == engine.states.RUNNING
-    assert not worker._inference_engine_paused
-
-
-@pytest.mark.mcore
 def test_failed_barrier_after_suspend_leaves_the_engine_asleep(
     serving_worker, monkeypatch
 ):
-    """The flags follow the engine, not the barrier that aligns the ranks."""
+    """The flag follows the engine, not the barrier that aligns the ranks."""
     worker, engine = serving_worker
-    worker.pause_for_refit()
 
     def failing_barrier(*args, **kwargs):
         raise RuntimeError("barrier failed")
@@ -1941,9 +1877,8 @@ def test_failed_barrier_after_suspend_leaves_the_engine_asleep(
         worker.suspend_for_refit()
     assert engine.state == engine.states.SUSPENDED
     assert worker._inference_engine_asleep
-    assert not worker._inference_engine_paused
 
-    # The wake resumes the suspended engine instead of unpausing it.
+    # The wake resumes the suspended engine.
     monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **k: None)
     worker.resume_after_refit()
     assert engine.log == ["pause", "suspend", "resume", "unpause"]

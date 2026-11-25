@@ -55,7 +55,7 @@ _IDS = ["prefill-0", "decode-0", "decode-1"]
 # Short names for the refit log: instance id -> entry prefix.
 _SHORT = {"prefill-0": "p0", "decode-0": "d0", "decode-1": "d1"}
 _NAMES = list(_SHORT.values())
-_CONTROL_TIMEOUT_S = 600.0
+_TIMEOUT_S = 600.0
 
 # The fakes the module under test is patched with; set by the ``env`` fixture.
 # Workers reach it by name so they stay picklable.
@@ -184,14 +184,14 @@ class _FakeEngine:
         self.name = kwargs["name_prefix"].removeprefix("dynamo_")
         self.short = _SHORT.get(self.name, self.name)
         self.env = env
+        self.cluster = kwargs["cluster"]
         self.alive = True
         # The probe raises RayActorError, as Ray does for a dead actor.
         self.actor_dead = False
-        self.coordinator = None
         self.fail_shutdown = False
         self.unclean_shutdown = False
-        self.fail_calls = False
-        self.reject_attestation = False
+        # Runs at the start of shutdown(), on the thread that stops this engine.
+        self.before_shutdown = None
         self.shutdown_calls = 0
         # (rank, parent_event_address) per attach_dynamo_events call.
         self.attached: list[tuple[int, str]] = []
@@ -199,8 +199,8 @@ class _FakeEngine:
         self.endpoint_kwargs = None
         # What rank zero's dynamo_endpoint_error reports; None while serving.
         self.endpoint_error = None
-        # Refit fakes: rank zero's calls land in the log. ``faults`` maps a worker method to an exception, or "hang", or (for
-        # an endpoint method) "disconnected", which raises from ``.remote()``.
+        # Refit fakes: rank zero's calls land in the log. ``faults`` maps a
+        # worker method to an exception, or "hang".
         self.faults: dict[str, object] = {}
         # Every method rank zero was called with, in call order.
         self.calls: list[str] = []
@@ -223,16 +223,9 @@ class _FakeEngine:
         if method in (
             "start_dynamo_endpoint",
             "attach_dynamo_events",
-            "dynamo_endpoint_metadata",
-            "stop_dynamo_endpoint",
-            "confirm_decode_terminated",
-            "dynamo_coordinator_address",
             "dynamo_endpoint_error",
         ):
             fault = self.faults.get(method)
-            if fault == "disconnected":
-                # Ray gone: issuing the call raises, as after ray.shutdown().
-                raise AttributeError("'Worker' object has no attribute 'core_worker'")
             if fault == "hang":
                 return _Ref(hang=True)
             if fault is not None:
@@ -309,38 +302,14 @@ class _FakeEngine:
             self.log.append(f"attach {self.name}")
         return True
 
-    def _dynamo_endpoint_metadata(self, rank):
-        if self.fail_calls:
-            raise ray.exceptions.RayActorError()
-        return self.metadata
-
-    def _stop_dynamo_endpoint(self, rank):
-        assert rank == 0
-        if self.fail_calls:
-            raise RuntimeError(f"engine {self.name} is gone")
-        self.log.append(f"stop-endpoint {self.name}")
-
     def _dynamo_endpoint_error(self, rank):
         assert rank == 0
         return self.endpoint_error
 
-    def _confirm_decode_terminated(
-        self, rank, *, coordinator_addresses, owner, timeout_s
-    ):
-        assert rank == 0
-        if self.fail_calls:
-            raise RuntimeError(f"engine {self.name} is gone")
-        self.log.append(
-            f"confirm {self.name} {owner} {coordinator_addresses} {timeout_s}"
-        )
-        return not self.reject_attestation
-
-    def _dynamo_coordinator_address(self, rank):
-        assert rank == 0
-        return self.coordinator
-
     def shutdown(self):
         self.shutdown_calls += 1
+        if self.before_shutdown is not None:
+            self.before_shutdown()
         if self.fail_shutdown:
             raise RuntimeError(f"engine {self.name} shutdown failed")
         self.log.append(f"engine {self.name} down")
@@ -402,12 +371,15 @@ class _Env:
         self.bundle_nodes: dict[int, list[str]] = {}
         self.log: list[str] = []
         self.clusters: list[_FakeCluster] = []
-        self.engines: list[_FakeEngine] = []
+        # Every engine built, in completion order; ``engines`` is launch order.
+        self._built: list[_FakeEngine] = []
         self.engines_by_short: dict[str, _FakeEngine] = {}
         # Engines whose rank zero started its Dynamo endpoint, in start order.
         self.endpoints: list[_FakeEngine] = []
         self.runtimes: list[_FakeRuntime] = []
-        self.fail_engine_at = None
+        # Name of the engine whose build raises; the engines build on threads
+        # of their own, so it is picked by name, not by build order.
+        self.fail_engine: str | None = None
         self.fail_endpoint_at = None
         self.ray = _FakeRay()
         # Every generation built here; torn down by close().
@@ -419,10 +391,10 @@ class _Env:
             return cluster
 
         def make_engine(**kwargs):
-            if self.fail_engine_at == len(self.engines):
+            if kwargs["name_prefix"] == f"dynamo_{self.fail_engine}":
                 raise RuntimeError("engine failed to start")
             engine = _FakeEngine(self, kwargs)
-            self.engines.append(engine)
+            self._built.append(engine)
             self.engines_by_short[engine.short] = engine
             return engine
 
@@ -434,9 +406,6 @@ class _Env:
 
         # The per-engine MegatronGeneration is looked up by name at build time.
         monkeypatch.setattr(generation_module, "MegatronGeneration", make_engine)
-        # One build at a time keeps the fakes' engine order (and
-        # fail_engine_at) deterministic; the concurrent build has its own test.
-        monkeypatch.setattr(MegatronDynamoGeneration, "_engine_build_concurrency", 1)
         monkeypatch.setattr(generation_module, "RayVirtualCluster", make_cluster)
         monkeypatch.setattr(generation_module, "cluster_node_ip", _NodeIpTask())
         monkeypatch.setattr(generation_module, "ray", self.ray)
@@ -481,6 +450,13 @@ class _Env:
         self.ray.get_timeouts.clear()
         return generation
 
+    @property
+    def engines(self) -> list[_FakeEngine]:
+        """Every engine built, in launch order (the order of their clusters)."""
+        return sorted(
+            self._built, key=lambda engine: self.clusters.index(engine.cluster)
+        )
+
     def engine(self, short: str) -> _FakeEngine:
         return self.engines_by_short[short]
 
@@ -492,9 +468,8 @@ class _Env:
     def refit_timeouts(self) -> list:
         """Timeouts of every bounded get since they were last cleared.
 
-        Liveness probes are included: the pin wait probes every engine on each
-        poll that finds pins, and the first resume's readiness wait probes them
-        too.
+        A get without a deadline (timeout None) is left out. Liveness probes
+        are included: the first resume's readiness wait probes every engine.
         """
         return [t for t in self.ray.get_timeouts if t is not None]
 
@@ -511,23 +486,6 @@ class _Env:
 @pytest.fixture
 def env(monkeypatch):
     env = _Env(monkeypatch, _NODES)
-    yield env
-    env.close()
-
-
-# One replica of two prefill and two decode engines, TP 2 each.
-_TWO_PREFILL_NODES = ["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.2"]
-
-
-def _two_prefill_config() -> dict:
-    config = _megatron_config()
-    config["disaggregation"]["num_prefill_engines"] = 2
-    return config
-
-
-@pytest.fixture
-def env2(monkeypatch):
-    env = _Env(monkeypatch, _TWO_PREFILL_NODES)
     yield env
     env.close()
 
@@ -576,14 +534,17 @@ def test_builds_one_cluster_and_engine_per_role(env):
     assert generation.get_inference_world_size() == 6
     assert generation.num_engines == 3
     assert generation.expected_components() == {"prefill": 1, "backend": 2}
-    # Every engine's cluster is placed before any engine is built; then the
-    # engines, then the runtime from their environment, as for vLLM. No
-    # endpoint yet: the engines have no weights until the first refit.
-    expected_log = []
+    # Clusters first, in launch order; then every engine is placed and built at
+    # once; then the runtime. No endpoint until the first refit gives weights.
+    clusters_up = [f"cluster {name} up" for name in _IDS]
+    builds = env.log[len(_IDS) : -1]
+    assert env.log[: len(_IDS)] == clusters_up and env.log[-1] == "runtime up"
+    assert sorted(builds) == sorted(
+        line for name in _IDS for line in (f"placement {name}", f"engine {name} up")
+    )
     for name in _IDS:
-        expected_log += [f"cluster {name} up", f"placement {name}"]
-    expected_log += [f"engine {name} up" for name in _IDS]
-    assert env.log == expected_log + ["runtime up"] and env.endpoints == []
+        assert builds.index(f"placement {name}") < builds.index(f"engine {name} up")
+    assert env.endpoints == []
     assert env.runtime.frontend_python == "/venvs/mcore/bin/python"
     assert env.runtime.model_name == "Qwen/Qwen3-0.6B"
     # Frontends go on the engines' nodes, never the parent cluster's.
@@ -841,31 +802,27 @@ def test_too_few_pinned_nodes_for_the_engines_is_rejected(
     assert env.log == []
 
 
-@pytest.mark.parametrize("concurrency", [2, 8])
-def test_engines_built_concurrently_keep_the_refit_rank_order(
-    env, monkeypatch, concurrency
-):
-    monkeypatch.setattr(
-        MegatronDynamoGeneration, "_engine_build_concurrency", concurrency
-    )
-    release = threading.Event()
-    started: list[str] = []
+def test_every_engine_is_built_at_once_in_the_refit_rank_order(env, monkeypatch):
+    # Each build waits until every engine's build has started, so building
+    # one at a time, or in rounds smaller than the fleet, breaks the barrier.
+    all_building = threading.Barrier(len(_IDS), timeout=5)
+    others_built = threading.Semaphore(0)
     make_engine = generation_module.MegatronGeneration
 
-    def slow_first_engine(**kwargs):
-        # The first engine finishes last, so completion order is not launch order.
-        name = kwargs["name_prefix"]
-        started.append(name)
-        if name == "dynamo_prefill-0":
-            assert release.wait(timeout=5)
-        elif len(started) >= min(concurrency, len(_IDS)):
-            release.set()
-        return make_engine(**kwargs)
+    def build(**kwargs):
+        all_building.wait()
+        if kwargs["name_prefix"] == "dynamo_prefill-0":
+            # The first engine finishes last, so completion order is not
+            # launch order.
+            for _ in range(len(_IDS) - 1):
+                assert others_built.acquire(timeout=5)
+            return make_engine(**kwargs)
+        engine = make_engine(**kwargs)
+        others_built.release()
+        return engine
 
-    slow_first_engine.init_cluster_placement_groups = (
-        make_engine.init_cluster_placement_groups
-    )
-    monkeypatch.setattr(generation_module, "MegatronGeneration", slow_first_engine)
+    build.init_cluster_placement_groups = make_engine.init_cluster_placement_groups
+    monkeypatch.setattr(generation_module, "MegatronGeneration", build)
 
     generation = env.generation()
 
@@ -873,46 +830,46 @@ def test_engines_built_concurrently_keep_the_refit_rank_order(
     assert [r.role for r in generation.engine_records] == _ROLES
 
 
-def test_a_failed_build_round_submits_no_more_engines(env, monkeypatch):
-    monkeypatch.setattr(MegatronDynamoGeneration, "_engine_build_concurrency", 2)
-    env.fail_engine_at = 0
+@pytest.mark.parametrize("failed", ["prefill-0", "decode-1"])
+def test_a_failed_build_stops_every_engine_that_did_build(env, failed):
+    env.fail_engine = failed
     with pytest.raises(RuntimeError, match="failed to start"):
         env.generation()
-    # The first round held prefill-0 (failed) and decode-0; decode-1 never ran.
-    assert "engine decode-1 up" not in env.log
-    assert "cluster decode-1 down" in env.log
-
-
-def test_start_failure_tears_down_what_exists(env, caplog):
-    # The third engine fails to come up.
-    env.fail_engine_at = 2
-    with caplog.at_level("ERROR"), pytest.raises(RuntimeError, match="failed to start"):
-        env.generation()
-    down = [line for line in env.log if line.endswith(" down")]
-    assert set(down) == {
-        "engine prefill-0 down",
-        "engine decode-0 down",
-        "cluster prefill-0 down",
-        "cluster decode-0 down",
-        "cluster decode-1 down",
-    }
-    # Decode first, then prefill.
-    assert [line for line in env.log if line.startswith("stop-endpoint")] == [
-        "stop-endpoint decode-0",
-        "stop-endpoint prefill-0",
+    # Every engine that built while the other failed is registered, so the
+    # teardown stops it, once; every cluster is removed and no service starts.
+    built = env.engines
+    assert built and failed not in [engine.name for engine in built]
+    assert [engine.shutdown_calls for engine in built] == [1] * len(built)
+    assert [line for line in env.log if line.startswith("cluster ")][-3:] == [
+        f"cluster {name} down" for name in _IDS
     ]
-    # Engines without a record are not mistaken for a broken set.
-    assert "prefill coordinator addresses" not in caplog.text
-    # No service was started for engines that never came up.
     assert env.runtimes == []
+
+
+def test_an_engine_whose_record_fails_is_stopped(env, monkeypatch):
+    """An engine built but never registered is stopped before the error propagates."""
+    make_record = MegatronDynamoEngine.of
+
+    def of(engine, **kwargs):
+        if kwargs["instance_id"] == "decode-0":
+            raise RuntimeError("no record")
+        return make_record(engine, **kwargs)
+
+    monkeypatch.setattr(MegatronDynamoEngine, "of", of)
+    with pytest.raises(RuntimeError, match="no record"):
+        env.generation()
+    assert [engine.name for engine in env.engines] == _IDS
+    assert [engine.shutdown_calls for engine in env.engines] == [1, 1, 1]
 
 
 def test_engine_split_across_nodes_is_rejected(env):
     env.bundle_nodes[1] = ["10.0.0.1", "10.0.0.2"]
     with pytest.raises(RuntimeError, match=r"decode-0 spans multiple nodes"):
         env.generation()
-    # Rejected while placing clusters, before any engine's workers exist.
-    assert env.engines == []
+    # Rejected while placing its cluster, before its workers exist; the
+    # engines built next to it are stopped.
+    assert "decode-0" not in [engine.name for engine in env.engines]
+    assert [engine.shutdown_calls for engine in env.engines] == [1, 1]
     assert "cluster decode-0 down" in env.log
 
 
@@ -937,14 +894,6 @@ def test_rejects_colocation_and_a_cluster_that_does_not_fit_the_replica(env):
     assert env.log == [] and env.runtimes == []
 
 
-_COORDINATOR = "tcp://10.0.0.1:5555"
-_DECODE_STOPS = [
-    "stop-endpoint decode-0",
-    "engine decode-0 down",
-    "stop-endpoint decode-1",
-    "engine decode-1 down",
-]
-_PREFILL_STOP = ["stop-endpoint prefill-0", "engine prefill-0 down"]
 _CLUSTERS_DOWN = [
     "cluster prefill-0 down",
     "cluster decode-0 down",
@@ -952,189 +901,45 @@ _CLUSTERS_DOWN = [
 ]
 
 
-def _confirm(owner: str) -> str:
-    return f"confirm prefill-0 {owner} ['{_COORDINATOR}'] {_CONTROL_TIMEOUT_S}"
-
-
-@pytest.mark.parametrize(
-    ("coordinator", "faults", "expected_log", "warnings"),
-    [
-        # Decode engines stop first; the prefill engine's rank zero attests the
-        # stopped decode owners before it stops itself; the services stop last.
-        pytest.param(
-            True,
-            {},
-            _DECODE_STOPS
-            + [_confirm("owner-decode-0"), _confirm("owner-decode-1")]
-            + _PREFILL_STOP
-            + _CLUSTERS_DOWN,
-            [],
-            id="clean",
-        ),
-        pytest.param(
-            False,
-            {},
-            _DECODE_STOPS + _PREFILL_STOP + _CLUSTERS_DOWN,
-            [
-                "No prefill coordinator address could be read; decode owners "
-                "['owner-decode-0', 'owner-decode-1'] are not attested as terminated"
-            ],
-            id="no_prefill_coordinator",
-        ),
-        # Ray is gone, so issuing the owner or address reads raises outright;
-        # every engine, cluster and the runtime still stop, unattested.
-        pytest.param(
-            True,
-            {"d0": {"faults": {"dynamo_endpoint_metadata": "disconnected"}}},
-            _DECODE_STOPS + _PREFILL_STOP + _CLUSTERS_DOWN,
-            ["Could not read the decode engines' handoff owners"],
-            id="owner_reads_cannot_be_issued",
-        ),
-        pytest.param(
-            True,
-            {"p0": {"faults": {"dynamo_coordinator_address": "disconnected"}}},
-            _DECODE_STOPS + _PREFILL_STOP + _CLUSTERS_DOWN,
-            ["Could not read prefill coordinator addresses"],
-            id="address_reads_cannot_be_issued",
-        ),
-        # The attester's endpoint calls raise and decode-0 fails to stop at all.
-        pytest.param(
-            True,
-            {
-                "p0": {"fail_calls": True},
-                "d0": {"fail_calls": True, "fail_shutdown": True},
-            },
-            ["stop-endpoint decode-1", "engine decode-1 down", "engine prefill-0 down"]
-            + _CLUSTERS_DOWN,
-            [
-                "Could not stop a Megatron engine's Dynamo endpoint",
-                "Could not stop a Megatron engine",
-                "Could not read the handoff owner of decode-0",
-                "Could not attest decode owner owner-decode-1 termination",
-            ],
-            id="continues_past_failures",
-        ),
-        # Only cleanly stopped decode engines are attested; a refused
-        # attestation is logged, not raised.
-        pytest.param(
-            True,
-            {"d0": {"unclean_shutdown": True}, "p0": {"reject_attestation": True}},
-            _DECODE_STOPS
-            + [_confirm("owner-decode-1")]
-            + _PREFILL_STOP
-            + _CLUSTERS_DOWN,
-            [
-                "did not shut down cleanly",
-                "Decode engine decode-0 did not stop cleanly",
-                "did not accept decode owner owner-decode-1",
-            ],
-            id="attests_only_clean_stops",
-        ),
-    ],
-)
-def test_shutdown_stops_decode_attests_owners_then_prefill_then_the_runtime(
-    env, caplog, coordinator, faults, expected_log, warnings
-):
+def test_shutdown_stops_every_engine_at_once_then_the_clusters_and_the_runtime(env):
     generation = env.started()
     _start_endpoints(generation)
-    if coordinator:
-        env.engine("p0").coordinator = _COORDINATOR
-    assert generation._prefill_coordinator_addresses() == (
-        {0: _COORDINATOR} if coordinator else {}
-    )
-    for short, flags in faults.items():
-        vars(env.engine(short)).update(flags)
     env.log.clear()
+    # Each engine's stop waits until every engine's stop has started, so
+    # stopping them one at a time breaks the barrier and fails the stop.
+    all_stopping = threading.Barrier(len(_IDS), timeout=5)
+    for engine in env.engines:
+        engine.before_shutdown = all_stopping.wait
+        engine.calls.clear()
 
-    with caplog.at_level("WARNING"):
-        assert generation.shutdown() is True
+    assert generation.shutdown() is True
 
-    assert env.log == expected_log + ["runtime down"]
-    for warning in warnings:
-        assert warning in caplog.text
+    assert sorted(env.log[: len(_IDS)]) == sorted(
+        f"engine {name} down" for name in _IDS
+    )
+    assert env.log[len(_IDS) :] == _CLUSTERS_DOWN + ["runtime down"]
+    # Killing the workers ends the endpoints too: no worker call at shutdown.
+    assert [engine.calls for engine in env.engines] == [[], [], []]
     assert generation.engine_records == [] and generation.num_engines == 0
     assert generation.expected_components() == {}
     env.log.clear()
     assert generation.shutdown() is True
     assert env.log == []
+    assert [engine.shutdown_calls for engine in env.engines] == [1, 1, 1]
 
 
-def test_shutdown_bounds_every_endpoint_call_and_still_stops_the_engines(env, caplog):
-    """A hung endpoint call is cut off at the control timeout; the engine still stops."""
+def test_shutdown_continues_past_engines_that_fail_to_stop(env, caplog):
     generation = env.started()
-    _start_endpoints(generation)
-    env.engine("p0").coordinator = _COORDINATOR
-    env.engine("d1").faults["dynamo_endpoint_metadata"] = "hang"
-    env.engine("d1").faults["stop_dynamo_endpoint"] = "hang"
-    env.engine("p0").faults["confirm_decode_terminated"] = "hang"
-    env.log.clear()
-    env.ray.get_timeouts.clear()
+    env.engine("d0").fail_shutdown = True
+    env.engine("p0").unclean_shutdown = True
 
     with caplog.at_level("WARNING"):
         assert generation.shutdown() is True
 
-    assert [line for line in env.log if line.startswith("engine ")] == [
-        "engine decode-0 down",
-        "engine decode-1 down",
-        "engine prefill-0 down",
-    ]
-    assert "Decode engine decode-1 did not stop cleanly" in caplog.text
-    assert "Could not read the handoff owner of decode-1" in caplog.text
-    # decode-0 stopped cleanly; the attestation of its owner hung and was cut
-    # off at the bound.
-    assert "Could not attest decode owner owner-decode-0 termination" in caplog.text
-    assert all(0 < t <= _CONTROL_TIMEOUT_S + 10.0 for t in env.ray.get_timeouts)
-    assert _CONTROL_TIMEOUT_S + 10.0 in env.ray.get_timeouts
-
-
-@pytest.mark.parametrize(
-    "fault",
-    ["hang", ray.exceptions.RayActorError()],
-    ids=["address_read_times_out", "address_read_fails"],
-)
-def test_shutdown_attests_through_the_prefill_engines_that_answered(
-    env2, caplog, fault
-):
-    """One prefill engine's unreadable address keeps no other from releasing pins."""
-    generation = env2.generation(_two_prefill_config(), world_size=8)
-    _start_endpoints(generation)
-    second = "tcp://10.0.0.2:5555"
-    env2.engine("p0").coordinator = _COORDINATOR
-    env2.engine("prefill-1").coordinator = second
-    env2.engine("p0").faults["dynamo_coordinator_address"] = fault
-    env2.log.clear()
-
-    with caplog.at_level("WARNING"):
-        assert generation.shutdown() is True
-
-    # prefill-1 answered, so its rank zero attests both stopped decode owners
-    # to its own coordinator; prefill-0 still stops normally.
-    assert env2.log == [
-        *_DECODE_STOPS,
-        f"confirm prefill-1 owner-decode-0 ['{second}'] {_CONTROL_TIMEOUT_S}",
-        f"confirm prefill-1 owner-decode-1 ['{second}'] {_CONTROL_TIMEOUT_S}",
-        "stop-endpoint prefill-0",
-        "engine prefill-0 down",
-        "stop-endpoint prefill-1",
-        "engine prefill-1 down",
-        "cluster prefill-0 down",
-        "cluster prefill-1 down",
-        "cluster decode-0 down",
-        "cluster decode-1 down",
-        "runtime down",
-    ]
-    assert "Could not read the coordinator address of prefill-0" in caplog.text
-
-
-def test_shutdown_asks_no_prefill_engine_without_a_decode_owner(env):
-    """Before the first refit starts the endpoints there is no owner to attest."""
-    generation = env.started()
-    env.engine("p0").coordinator = _COORDINATOR
-
-    assert generation.shutdown() is True
-
-    assert "dynamo_coordinator_address" not in env.engine("p0").calls
-    assert env.log == _DECODE_STOPS + _PREFILL_STOP + _CLUSTERS_DOWN + ["runtime down"]
+    assert sorted(env.log[:2]) == ["engine decode-1 down", "engine prefill-0 down"]
+    assert env.log[2:] == _CLUSTERS_DOWN + ["runtime down"]
+    assert "Could not stop a Megatron engine" in caplog.text
+    assert "did not shut down cleanly" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1147,7 +952,7 @@ def _start_endpoints(generation) -> None:
         namespace="ns",
         engine_env={"ETCD_ENDPOINTS": "http://etcd:2379"},
         model_name="Qwen/Qwen3-0.6B",
-        timeout_s=_CONTROL_TIMEOUT_S,
+        timeout_s=_TIMEOUT_S,
     )
 
 
@@ -1225,13 +1030,18 @@ def test_check_alive_names_the_engine_whose_endpoint_stopped(env):
         RuntimeError,
         match=r"stopped serving: decode-1: RuntimeError\('adapter failed'\)",
     ):
-        generation.check_alive()
+        generation.check_alive(timeout_s=_TIMEOUT_S)
     timeouts = env.ray.get_timeouts
     assert len(timeouts) == 4
     # One deadline spans the three probes and the endpoint check, so every
     # later call gets strictly less of it.
-    assert all(0 < t < _CONTROL_TIMEOUT_S for t in timeouts)
+    assert all(0 < t < _TIMEOUT_S for t in timeouts)
     assert timeouts == sorted(timeouts, reverse=True)
+    # Without a timeout the probes wait without a deadline.
+    env.ray.get_timeouts.clear()
+    with pytest.raises(RuntimeError, match="stopped serving"):
+        generation.check_alive()
+    assert env.ray.get_timeouts == [None] * 4
 
 
 def test_check_alive_counts_a_dead_actor_as_dead(env):
@@ -1252,7 +1062,13 @@ def test_first_resume_starts_the_endpoints_and_awaits_the_frontend(env):
     generation.prepare_for_generation(tags=["kv_cache"])
     assert env.runtime.waits == [] and env.endpoints == []
     env.log.clear()
+    env.ray.get_timeouts.clear()
     generation.resume_after_refit()
+    # The resumes have no deadline (none given); the endpoint starts and the
+    # readiness wait's probes are bounded by the startup timeout.
+    timeouts = env.ray.get_timeouts
+    assert timeouts[: len(_NAMES)] == [None] * len(_NAMES)
+    assert all(0 < t <= _TIMEOUT_S for t in timeouts[len(_NAMES) :])
     # The first resume is the engines' startup: the refit built them, so their
     # endpoints start now, and the frontend must list both components. Every
     # engine resumes in one wave, in record order.
@@ -1315,7 +1131,7 @@ def test_pickled_copy_awaits_the_frontend_over_http(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# The refit side: fan-out, rank placement, ordered pause, one-wave resume
+# The refit side: fan-out, rank placement, one-wave suspend and resume
 # ---------------------------------------------------------------------------
 
 
@@ -1424,18 +1240,17 @@ def test_collective_fans_out_in_record_order_with_rank_prefixes(
         + [f"{name}.update" for name in _NAMES]
         + [f"{name}.set_rollout_weight_version(3)" for name in _NAMES]
     )
-    # prepare_refit_info is bounded by the control timeout.
-    timeouts = env.refit_timeouts()
-    assert timeouts and all(t <= _CONTROL_TIMEOUT_S for t in timeouts)
+    # prepare_refit_info and set_rollout_weight_version wait without a
+    # deadline, as VllmGeneration's do.
+    assert env.ray.get_timeouts == [None] * (2 * len(_NAMES))
     with pytest.raises(ValueError, match=f"does not match expected {world_size}"):
         generation.init_collective("10.0.0.9", 1234, world_size - 1, train_world_size=8)
     with pytest.raises(ValueError, match="must not be None"):
         generation.prepare_refit_info(None)
 
 
-# The two fleet shapes of the P/D A/B run, on 8 inference GPUs: arm C is one
-# prefill and three decode engines at TP 2; arm C2 is one prefill engine at TP 2
-# and six decode engines at TP 1.
+# Two fleet shapes on 8 inference GPUs: one TP 2 prefill engine with three TP 2
+# decode engines, and one TP 2 prefill engine with six TP 1 decode engines.
 _ARMS = {
     "tp2_tp2": dict(decode_tp=2, num_decode=3, widths=(2, 2, 2, 2)),
     "tp2_tp1": dict(decode_tp=1, num_decode=6, widths=(2, 1, 1, 1, 1, 1, 1)),
@@ -1444,7 +1259,7 @@ _TRAIN_WORLD_SIZE = 16
 
 
 def _native_refit_config(*, decode_tp: int, num_decode: int) -> dict[str, Any]:
-    """A P/D generation config on the native MCore refit, as the A/B run sets it."""
+    """A P/D generation config on the native MCore refit."""
     generation = _with_layout(
         {"tensor_model_parallel_size": 2}, {"tensor_model_parallel_size": decode_tp}
     )
@@ -1458,7 +1273,7 @@ def _native_refit_config(*, decode_tp: int, num_decode: int) -> dict[str, Any]:
 
 @pytest.fixture
 def arm_fleet(monkeypatch, arm) -> Iterator[tuple[_Env, MegatronDynamoGeneration]]:
-    """A started fleet of one arm, one engine per fake node."""
+    """A started fleet of one shape, one engine per fake node."""
     shape = _ARMS[arm]
     nodes = [f"10.0.1.{index}" for index in range(len(shape["widths"]))]
     arm_env = _Env(monkeypatch, nodes)
@@ -1544,7 +1359,6 @@ def test_megatron_synchronizer_drives_the_native_refit_over_the_fleet(
     monkeypatch.setattr(megatron_weight_synchronizer, "ray", arm_env.ray)
     widths = _ARMS[arm]["widths"]
     shorts = [engine.short for engine in arm_env.engines]
-    prefill, decode = shorts[0], shorts[1:]
 
     policy = SimpleNamespace(
         init_calls=[],
@@ -1590,9 +1404,9 @@ def test_megatron_synchronizer_drives_the_native_refit_over_the_fleet(
 
     synchronizer.sync_weights()
     expected = (
-        # Prefill is suspended before decode, with no wait for its handoff pins.
-        [f"{prefill}.suspend"]
-        + [f"{short}.suspend" for short in decode]
+        # Every engine suspends in one wave, with no wait for prefill's
+        # handoff pins.
+        [f"{short}.suspend" for short in shorts]
         + [f"{short}.prepare_for_generation(['weights'])" for short in shorts]
         # Every engine is waiting to receive before the trainers send.
         + [f"{short}.swap(source=False)" for short in shorts]
@@ -1607,20 +1421,15 @@ def test_megatron_synchronizer_drives_the_native_refit_over_the_fleet(
     assert not synchronizer.is_stale
 
 
-def test_refit_sequence_suspends_prefill_then_decode(env):
+def test_refit_sequence_suspends_every_engine_in_one_wave(env):
     """The Megatron weight synchronizer's sequence, phase by phase."""
     generation = env.started()
     log = env.log
     generation.suspend_for_refit()
-    # Prefill is suspended straight away: the refit never waits for decode to
-    # pull the KV blocks prefill pins for handoffs, so neither the pins nor
-    # the engines' liveness are read.
+    # The refit never waits for decode to pull the KV blocks prefill pins for
+    # handoffs, so no engine's liveness is read.
     assert log == ["p0.suspend", "d0.suspend", "d1.suspend"]
-    assert not any(
-        method in engine.calls
-        for engine in env.engines
-        for method in ("pause_for_refit", "pinned_handoff_block_count", "is_alive")
-    )
+    assert not any("is_alive" in engine.calls for engine in env.engines)
     log.clear()
     generation.prepare_for_generation(tags=["weights"])
     generation.prepare_for_generation(tags=["kv_cache"])
@@ -1629,33 +1438,36 @@ def test_refit_sequence_suspends_prefill_then_decode(env):
         for tags in (["weights"], ["kv_cache"])
         for name in _NAMES
     ]
+    # No timeout_s: as GenerationInterface says, the waits have no deadline.
+    assert env.ray.get_timeouts == [None] * (3 * len(_NAMES))
     log.clear()
     generation.resume_after_refit()
     assert log[: len(_NAMES)] == _RESUMED
-    # Every wait on an engine is bounded by the control timeout.
-    assert all(t <= _CONTROL_TIMEOUT_S for t in env.refit_timeouts())
 
 
-@pytest.mark.parametrize(
-    ("engine", "method", "restored"),
-    [
-        ("p0", "suspend_for_refit", ["p0.resume"]),
-        ("d1", "suspend_for_refit", _RESUMED),
-    ],
-    ids=["prefill_suspend", "decode_suspend"],
-)
-def test_any_suspend_failure_resumes_every_engine_it_reached(
-    env, engine, method, restored
-):
+def test_the_callers_timeout_bounds_every_refit_wait(env):
     generation = env.started()
-    env.engine(engine).faults[method] = ConnectionError("engine gone")
+    generation._dynamo_fleet_ready = True  # the readiness wait is covered above
+    generation.suspend_for_refit(timeout_s=30.0)
+    generation.prepare_for_generation(tags=["weights"], timeout_s=30.0)
+    generation.resume_after_refit(timeout_s=30.0)
+    timeouts = env.ray.get_timeouts
+    assert len(timeouts) == 3 * len(_NAMES)
+    assert all(0 < t <= 30.0 for t in timeouts)
+
+
+@pytest.mark.parametrize("engine", ["p0", "d1"], ids=["prefill", "decode"])
+def test_any_suspend_failure_resumes_every_engine(env, engine):
+    generation = env.started()
+    env.engine(engine).faults["suspend_for_refit"] = ConnectionError("engine gone")
     with pytest.raises(ConnectionError, match="engine gone") as caught:
         generation.suspend_for_refit()
     instance_id = env.engine(engine).name
     assert f"failed on engine {instance_id}" in "".join(caught.value.__notes__)
-    # Every engine the suspend reached is resumed, in record order, as after a
-    # refit.
-    assert [entry for entry in env.log if entry.endswith(".resume")] == restored
+    # Every engine was sent the suspend, so every engine is resumed, in record
+    # order, as after a refit; with no timeout_s, without a deadline.
+    assert [entry for entry in env.log if entry.endswith(".resume")] == _RESUMED
+    assert env.refit_timeouts() == []
 
 
 def test_a_hung_engine_call_times_out_and_the_engines_are_resumed(env):
@@ -1668,10 +1480,11 @@ def test_a_hung_engine_call_times_out_and_the_engines_are_resumed(env):
     )
     assert [entry for entry in env.log if entry.endswith(".resume")] == _RESUMED
     # The suspend waits share one deadline no longer than timeout_s; the
-    # restore that follows gets a fresh control-timeout deadline.
+    # restore that follows gets a fresh deadline of the same length.
     timeouts = env.refit_timeouts()
-    suspend_waits = timeouts[: -len(_NAMES)]
+    suspend_waits, restore_waits = timeouts[: -len(_NAMES)], timeouts[-len(_NAMES) :]
     assert suspend_waits and all(0 < t < 0.5 for t in suspend_waits)
+    assert all(0 < t <= 0.5 for t in restore_waits)
 
 
 def test_failed_restore_is_reported_on_the_original_error(env):
