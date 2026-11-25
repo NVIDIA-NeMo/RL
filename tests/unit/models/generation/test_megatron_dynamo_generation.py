@@ -802,32 +802,61 @@ def test_too_few_pinned_nodes_for_the_engines_is_rejected(
     assert env.log == []
 
 
-def test_every_engine_is_built_at_once_in_the_refit_rank_order(env, monkeypatch):
-    # Each build waits until every engine's build has started, so building
-    # one at a time, or in rounds smaller than the fleet, breaks the barrier.
-    all_building = threading.Barrier(len(_IDS), timeout=5)
+# More engines than any fixed-size build pool smaller than the fleet holds.
+_WIDE_FLEET = 9
+
+
+def test_every_engine_is_built_at_once_in_the_refit_rank_order(monkeypatch):
+    """Placement, node discovery and the build all run at once, one thread per engine."""
+    nodes = [f"10.0.2.{index}" for index in range(_WIDE_FLEET)]
+    wide_env = _Env(monkeypatch, nodes)
+    generation_config = _with_layout(
+        {"tensor_model_parallel_size": 1}, {"tensor_model_parallel_size": 1}
+    )
+    generation_config["disaggregation"]["num_decode_engines"] = _WIDE_FLEET - 1
+    ids = ["prefill-0"] + [f"decode-{index}" for index in range(_WIDE_FLEET - 1)]
+    # Each step waits until it has started for every engine, so running a step
+    # in the serial loop, or in a pool smaller than the fleet, breaks its barrier.
+    all_placing = threading.Barrier(_WIDE_FLEET, timeout=5)
+    all_locating = threading.Barrier(_WIDE_FLEET, timeout=5)
+    all_building = threading.Barrier(_WIDE_FLEET, timeout=5)
     others_built = threading.Semaphore(0)
     make_engine = generation_module.MegatronGeneration
+    place = make_engine.init_cluster_placement_groups
+    locate = generation_module.cluster_node_ip
+
+    def placing(cluster, config):
+        all_placing.wait()
+        place(cluster, config)
+
+    class _Locating:
+        def options(self, **kwargs):
+            remote = locate.options(**kwargs)
+            return SimpleNamespace(
+                remote=lambda: (all_locating.wait(), remote.remote())[1]
+            )
 
     def build(**kwargs):
         all_building.wait()
         if kwargs["name_prefix"] == "dynamo_prefill-0":
             # The first engine finishes last, so completion order is not
             # launch order.
-            for _ in range(len(_IDS) - 1):
+            for _ in range(_WIDE_FLEET - 1):
                 assert others_built.acquire(timeout=5)
             return make_engine(**kwargs)
         engine = make_engine(**kwargs)
         others_built.release()
         return engine
 
-    build.init_cluster_placement_groups = make_engine.init_cluster_placement_groups
+    build.init_cluster_placement_groups = placing
     monkeypatch.setattr(generation_module, "MegatronGeneration", build)
-
-    generation = env.generation()
-
-    assert [r.instance_id for r in generation.engine_records] == _IDS
-    assert [r.role for r in generation.engine_records] == _ROLES
+    monkeypatch.setattr(generation_module, "cluster_node_ip", _Locating())
+    try:
+        generation = wide_env.generation(generation_config, world_size=_WIDE_FLEET)
+        assert [r.instance_id for r in generation.engine_records] == ids
+        assert [r.node_ip for r in generation.engine_records] == nodes
+    finally:
+        wide_env.close()
 
 
 @pytest.mark.parametrize("failed", ["prefill-0", "decode-1"])
@@ -1421,28 +1450,43 @@ def test_megatron_synchronizer_drives_the_native_refit_over_the_fleet(
     assert not synchronizer.is_stale
 
 
-def test_refit_sequence_suspends_every_engine_in_one_wave(env):
+def _log_waits(env: _Env, monkeypatch) -> None:
+    """Put every ray.get in the refit log, next to the calls it waits on."""
+    get = env.ray.get
+
+    def logged_get(item, timeout=None):
+        env.log.append("wait")
+        return get(item, timeout=timeout)
+
+    monkeypatch.setattr(env.ray, "get", logged_get)
+
+
+def test_refit_sequence_suspends_every_engine_in_one_wave(env, monkeypatch):
     """The Megatron weight synchronizer's sequence, phase by phase."""
     generation = env.started()
+    _log_waits(env, monkeypatch)
     log = env.log
     generation.suspend_for_refit()
+    # Every suspend is sent before the first wait: no engine waits on another.
     # The refit never waits for decode to pull the KV blocks prefill pins for
     # handoffs, so no engine's liveness is read.
-    assert log == ["p0.suspend", "d0.suspend", "d1.suspend"]
+    assert log == ["p0.suspend", "d0.suspend", "d1.suspend"] + ["wait"] * 3
     assert not any("is_alive" in engine.calls for engine in env.engines)
     log.clear()
     generation.prepare_for_generation(tags=["weights"])
     generation.prepare_for_generation(tags=["kv_cache"])
     assert log == [
-        f"{name}.prepare_for_generation({tags!r})"
+        entry
         for tags in (["weights"], ["kv_cache"])
-        for name in _NAMES
+        for entry in [f"{name}.prepare_for_generation({tags!r})" for name in _NAMES]
+        + ["wait"] * len(_NAMES)
     ]
     # No timeout_s: as GenerationInterface says, the waits have no deadline.
     assert env.ray.get_timeouts == [None] * (3 * len(_NAMES))
     log.clear()
     generation.resume_after_refit()
-    assert log[: len(_NAMES)] == _RESUMED
+    # Every resume is sent before the first wait, too.
+    assert log[: 2 * len(_NAMES)] == _RESUMED + ["wait"] * len(_NAMES)
 
 
 def test_the_callers_timeout_bounds_every_refit_wait(env):
@@ -1470,21 +1514,33 @@ def test_any_suspend_failure_resumes_every_engine(env, engine):
     assert env.refit_timeouts() == []
 
 
-def test_a_hung_engine_call_times_out_and_the_engines_are_resumed(env):
+def test_a_hung_engine_call_times_out_and_the_engines_are_resumed(env, monkeypatch):
     generation = env.started()
+    # A clock that moves only when a hung wait runs out, so the suspend has
+    # used up its whole deadline by the time the restore starts.
+    clock = [1000.0]
+    monkeypatch.setattr(
+        generation_module, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    get = env.ray.get
+
+    def get_that_waits_out(item, timeout=None):
+        refs = item if isinstance(item, list) else [item]
+        if any(isinstance(ref, _Ref) and ref.hang for ref in refs):
+            clock[0] += timeout
+        return get(item, timeout=timeout)
+
+    monkeypatch.setattr(env.ray, "get", get_that_waits_out)
     env.engine("d0").faults["suspend_for_refit"] = "hang"
     with pytest.raises(GetTimeoutError) as caught:
         generation.suspend_for_refit(timeout_s=0.5)
-    assert "suspend_for_refit failed on engine decode-0" in "".join(
-        caught.value.__notes__
-    )
+    notes = "".join(caught.value.__notes__)
+    assert "suspend_for_refit failed on engine decode-0" in notes
+    # The restore gets a fresh deadline of timeout_s, not what the suspend
+    # left (nothing), so every engine resumes.
+    assert "also failed" not in notes
     assert [entry for entry in env.log if entry.endswith(".resume")] == _RESUMED
-    # The suspend waits share one deadline no longer than timeout_s; the
-    # restore that follows gets a fresh deadline of the same length.
-    timeouts = env.refit_timeouts()
-    suspend_waits, restore_waits = timeouts[: -len(_NAMES)], timeouts[-len(_NAMES) :]
-    assert suspend_waits and all(0 < t < 0.5 for t in suspend_waits)
-    assert all(0 < t <= 0.5 for t in restore_waits)
+    assert env.ray.get_timeouts == [0.5, 0.5] + [0.5] * len(_NAMES)
 
 
 def test_failed_restore_is_reported_on_the_original_error(env):
