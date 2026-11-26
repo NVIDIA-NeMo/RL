@@ -627,10 +627,19 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             export_plan=plan,
         )
         # Every rank must finish consuming a group before any rank exports the next.
+        # ``real_quant_refit_sync_every`` thins that rendezvous to every k-th group
+        # (1 = every group). Every rank consumes the same group sequence, so all ranks
+        # agree on where the barriers fall; the end of the stream always has one.
+        sync_every = int(generation_cfg.get("real_quant_refit_sync_every", 1))
         self._sync_real_quant_refit()
+        consumed = 0
         for group in groups:
             yield group
             del group  # release this group before the next one is exported
+            consumed += 1
+            if consumed % sync_every == 0:
+                self._sync_real_quant_refit()
+        if consumed % sync_every != 0:
             self._sync_real_quant_refit()
 
     def _sync_real_quant_refit(self) -> None:
