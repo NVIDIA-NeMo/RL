@@ -10,7 +10,7 @@ defaults: grpo_math_1B.yaml
 grpo:
   # SC uses async_rl instead of the legacy async_grpo configuration.
   async_grpo: null
-  # Evaluation is not supported by the SC training loop yet.
+  # Enable periodic validation with a positive period and a validation dataset.
   val_period: 0
 
 policy:
@@ -52,7 +52,7 @@ async_rl:
 checkpointing:
   enabled: false
   checkpoint_dir: results/grpo-automodel-single-controller
-  # No validation metric is available in the SC loop.
+  # Rank by val:accuracy or val:pass_k when validation is enabled.
   metric_name: null
   # When checkpointing is enabled, retain optimizer and native TQ replay state.
   save_optimizer: true
