@@ -34,6 +34,7 @@ pre-publication ``route_assembly:<reason>`` rejection.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 from collections import Counter
@@ -56,6 +57,8 @@ from nemo_rl.data_plane.schema import (
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
     ROUTE_PLAN_TAG,
     SAMPLER_TOPK_LOGPROBS_FIELD,
     SAMPLER_TOPK_TOKEN_IDS_FIELD,
@@ -1455,6 +1458,14 @@ class RolloutReassembler:
             group_id=group_id,
             prompt_idx=prompt_idx,
         )
+        for tag, row in zip(tags, rows, strict=True):
+            # Another row may hold this row's prompt only if the prompt carries no loss.
+            shareable = row.valid and not any(row.token_mask[: row.prompt_len])
+            prompt = torch.tensor(row.token_ids[: row.prompt_len if shareable else 0])
+            tag[PROMPT_LENGTH_TAG] = len(prompt)
+            tag[PROMPT_DIGEST_TAG] = int.from_bytes(
+                hashlib.blake2b(prompt.numpy().tobytes(), digest_size=7).digest(), "big"
+            )
         if self._defer_routed_experts_to_policy:
             encoded_sizes = 0
             span_count = 0

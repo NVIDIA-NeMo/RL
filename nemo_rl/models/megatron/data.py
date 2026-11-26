@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import lcm
 from typing import Any, Iterator, Optional, Sequence, Tuple
 
@@ -37,7 +37,11 @@ from nemo_rl.data.megatron_sft_packed import (
 )
 from nemo_rl.data.multimodal_utils import PACKED_MULTIMODAL_FIELDS, PackedTensor
 from nemo_rl.data_plane.codec import pad_field
-from nemo_rl.data_plane.schema import MICROBATCH_PADDED_FIELDS, OPD_FULL_FIELDS
+from nemo_rl.data_plane.schema import (
+    MICROBATCH_PADDED_FIELDS,
+    OPD_FULL_FIELDS,
+    SHARED_PREFIX,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
 from nemo_rl.models.megatron.alignment import get_fp8_token_alignment
@@ -271,6 +275,19 @@ def make_processed_microbatch_iterator(
         # Move to GPU
         data_dict = data_dict.to("cuda")
 
+        shared_prefix = data_dict[SHARED_PREFIX] if SHARED_PREFIX in data_dict else None
+        if shared_prefix is not None:
+            if delegate_pack_to_model:
+                raise NotImplementedError(
+                    "Shared prefixes require NeMo-owned sequence packing."
+                )
+            # A row starts at the first token that no other row holds for it.
+            shape = data_dict["input_ids"].shape
+            for key, value in list(data_dict.items()):
+                if torch.is_tensor(value) and value.shape[:2] == shape:
+                    data_dict[key] = shift_rows(value, shared_prefix)
+            data_dict[seq_length_key] = data_dict[seq_length_key] - shared_prefix
+
         # Process the microbatch
         processed_inputs = process_microbatch(
             data_dict=data_dict,
@@ -289,6 +306,21 @@ def make_processed_microbatch_iterator(
             prepad_packed_seq_for_hybridep=prepad_packed_seq_for_hybridep,
             mtp_enabled=mtp_enabled,
         )
+        packed_seq_params = processed_inputs.packed_seq_params
+        if shared_prefix is not None:
+            rows = torch.arange(len(shared_prefix), device=shared_prefix.device)
+            holds = torch.cummax(rows * (shared_prefix == 0), dim=0).values
+            # Rotary positions run to the end of a row, past what the row stores.
+            reach = int((shared_prefix + packed_seq_params.cu_seqlens_q.diff()).max())
+            packed_seq_params = replace(
+                packed_seq_params,
+                max_seqlen_q=reach,
+                max_seqlen_kv=reach,
+                seq_prefix=torch.where(shared_prefix > 0, holds, -1),
+                seq_prefix_len=shared_prefix,
+                # As the driver packed (Policy.sequence_packing_args).
+                seq_prefix_halo=(cfg["megatron_cfg"].get("mtp_num_layers") or 0) + 1,
+            )
 
         yield ProcessedMicrobatch(
             data_dict=data_dict,
@@ -296,7 +328,7 @@ def make_processed_microbatch_iterator(
             input_ids_cp_sharded=processed_inputs.input_ids_cp_sharded,
             attention_mask=processed_inputs.attention_mask,
             position_ids=processed_inputs.position_ids,
-            packed_seq_params=processed_inputs.packed_seq_params,
+            packed_seq_params=packed_seq_params,
             cu_seqlens_padded=processed_inputs.cu_seqlens_padded,
             mtp_loss_mask=processed_inputs.mtp_loss_mask,
             padding_mask=processed_inputs.padding_mask,
@@ -325,6 +357,14 @@ def _get_non_packed_sequence_pad_factor(cfg: dict[str, Any]) -> int:
     ):
         factor = lcm(factor, megatron_cfg["tensor_model_parallel_size"])
     return factor
+
+
+def shift_rows(value: torch.Tensor, by: torch.Tensor) -> torch.Tensor:
+    """Shift row ``r`` of ``value`` left by ``by[r]`` columns (right if negative), filling with zeros."""
+    columns = torch.arange(value.shape[1], device=value.device) + by.unsqueeze(1)
+    columns = columns.view(*columns.shape, *[1] * (value.ndim - 2)).expand_as(value)
+    inside = (columns >= 0) & (columns < value.shape[1])
+    return value.gather(1, columns.clamp(0, value.shape[1] - 1)) * inside
 
 
 def _pad_sequence_aligned_tensors(
@@ -1234,6 +1274,10 @@ def process_microbatch(
                         .unsqueeze(0)
                         .expand(original_batch_size, -1)
                     )
+                    if SHARED_PREFIX in data_dict:
+                        position_ids_source = position_ids_source + data_dict[
+                            SHARED_PREFIX
+                        ].unsqueeze(1)
                     (
                         packed_position_ids,
                         local_position_ids,

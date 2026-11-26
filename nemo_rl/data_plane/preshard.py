@@ -36,7 +36,10 @@ from nemo_rl.data_plane.schema import (
     META_IDX,
     MICRO_BATCH_INDICES,
     MICRO_BATCH_LENGTHS,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
     SAMPLE_MASK,
+    SHARED_PREFIX,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -112,6 +115,9 @@ def shard_meta_for_dp(
             META_IDX: torch.arange(n, dtype=torch.int64),
         }
     )
+    if meta.tags and all(PROMPT_DIGEST_TAG in tag for tag in meta.tags):
+        for key in (PROMPT_LENGTH_TAG, PROMPT_DIGEST_TAG):
+            skeleton[key] = torch.tensor([tag[key] for tag in meta.tags])
 
     if dynamic_batching_args is not None:
         sharded, _ = skeleton.shard_by_batch_size(
@@ -151,6 +157,9 @@ def shard_meta_for_dp(
             val = getattr(shard, attr, None)
             if val is not None:
                 rank_extra[attr] = val
+        if SHARED_PREFIX in shard:
+            # pyrefly: ignore  # missing-attribute
+            rank_extra[SHARED_PREFIX] = shard[SHARED_PREFIX].tolist()
         # ``subset`` owns per-sample projection: it slices ``sample_ids``,
         # ``sequence_lengths`` and ``tags`` together, so a sidecar added to
         # ``KVBatchMeta`` later cannot go missing on the presharded path.

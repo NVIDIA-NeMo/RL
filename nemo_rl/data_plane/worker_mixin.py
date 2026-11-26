@@ -56,6 +56,7 @@ from nemo_rl.data_plane.schema import (
     ROUTED_EXPERTS_FIELD,
     ROUTED_EXTRAS_METADATA_FIELD,
     SAMPLE_MASK,
+    SHARED_PREFIX,
     Layout,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SequencePackingArgs
@@ -910,6 +911,8 @@ class TQWorkerMixin:
             data.micro_batch_lengths = extra[MICRO_BATCH_LENGTHS]
             if ELEM_COUNTS_PER_GB in extra:
                 data.elem_counts_per_gb = extra[ELEM_COUNTS_PER_GB]
+            if SHARED_PREFIX in extra:
+                data[SHARED_PREFIX] = torch.tensor(extra[SHARED_PREFIX])
             return data, None
         return self._apply_packing_prep_with_order(data)
 

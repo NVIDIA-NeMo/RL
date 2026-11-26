@@ -541,6 +541,11 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 self.sequence_packing_args["max_sequences_per_bin"] = (
                     max_sequences_per_bin
                 )
+            if config["sequence_packing"].get("share_prefixes"):
+                # MTP depth k predicts k + 1 tokens ahead from the row's own tokens.
+                self.sequence_packing_args["shared_prefix_halo"] = (
+                    config["megatron_cfg"].get("mtp_num_layers") or 0
+                ) + 1
             assert not config["dynamic_batching"]["enabled"], (
                 "Sequence Packing is exclusive of Dynamic Batching. Please disable Dynamic Batching"
             )

@@ -57,6 +57,7 @@ from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.loss.utils import _pack_input_ids
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.data.megatron_sft_packed import is_direct_packed_row
+from nemo_rl.data_plane.schema import SHARED_PREFIX
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
     allgather_cp_sharded_tensor,
@@ -65,7 +66,7 @@ from nemo_rl.distributed.model_utils import (
     from_parallel_logits_to_logprobs_packed_sequences,
 )
 from nemo_rl.models.megatron.config import MegatronModule
-from nemo_rl.models.megatron.data import ProcessedMicrobatch
+from nemo_rl.models.megatron.data import ProcessedMicrobatch, shift_rows
 from nemo_rl.models.megatron.draft.hidden_capture import (
     get_capture_context,
 )
@@ -991,6 +992,9 @@ class LogprobsPostProcessor:
                 )
 
             token_logprobs = token_logprobs[:, :original_seq_length]
+            if SHARED_PREFIX in data_dict:
+                # Back to the row's own columns; the tokens another row holds get 0.
+                token_logprobs = shift_rows(token_logprobs, -data_dict[SHARED_PREFIX])
             result_dict = {"logprobs": token_logprobs}
 
             return torch.tensor(0.0, device=token_logprobs.device), result_dict
