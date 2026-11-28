@@ -1,7 +1,7 @@
 ---
 name: cicd
-description: CI/CD reference for NeMo-RL. Covers GitHub Actions pipeline structure, CI triggering via /ok to test and /nightly-ci, and CI failure investigation.
-when_to_use: Investigating a CI failure; understanding the pipeline structure; triggering CI; re-running CI; 'CI is red', 'how do I trigger CI', '/ok to test', 'nightly CI', '/nightly-ci', 'PR workflow', 'where are the logs', 'CI did not run', 'copy-pr-bot', 're-run', 'rerun', 'retry CI', 'flaky test'.
+description: CI/CD reference for NeMo-RL. Covers GitHub Actions pipeline structure, CI triggering via /ok to test and /nightly-ci, choosing a CI:* label and what each one costs, and CI failure investigation.
+when_to_use: Investigating a CI failure; understanding the pipeline structure; triggering CI; re-running CI; choosing or changing a CI label; 'CI is red', 'how do I trigger CI', '/ok to test', 'nightly CI', '/nightly-ci', 'PR workflow', 'where are the logs', 'CI did not run', 'copy-pr-bot', 're-run', 'rerun', 'retry CI', 'flaky test', 'which CI label', 'CI:L1', 'CI:L2', 'CI cost'.
 ---
 
 # CI/CD Guide
@@ -43,16 +43,24 @@ With `run_as: requester`, the pipeline runs as the commenter. NVIDIA employees m
 
 Every PR **must** have exactly one `CI:*` label — the quality-check job stays red until one is attached. A bot sets it (see below). Labels control which test tier runs and whether a new container image is built.
 
-| Label | What runs | Container |
-|-------|-----------|-----------|
-| `CI:docs` | Lint + Sphinx docs build only | None (no GPU) |
-| `CI:Lfast` | Fast test subset | Reuses main container (PRs to a release branch such as `r0.8.0` reuse that branch's container, published only by pushes to that branch after merges) |
-| `CI:L0` | Unit tests + docs + lint | Builds new image |
-| `CI:L1` | L0 + functional tests | Builds new image |
-| `CI:L2` | Same as L1 today (plan to add convergence tests) | Builds new image |
-| `Skip CICD` | Nothing (skips all tests) | — |
+| Label | What runs | Container | Cost |
+|-------|-----------|-----------|------|
+| `CI:docs` | Lint + Sphinx docs build only | None (no GPU) | Lowest |
+| `CI:Lfast` | Fast test subset | Reuses main container (PRs to a release branch such as `r0.8.0` reuse that branch's container, published only by pushes to that branch after merges) | Low |
+| `CI:L0` | Unit tests + docs + lint | Builds new image | Medium |
+| `CI:L1` | L0 + functional tests | Builds new image | High |
+| `CI:L2` | Same as L1 today (plan to add convergence tests) | Builds new image | High (highest once convergence tests land) |
+| `Skip CICD` | Nothing (skips all tests) | — | None |
 
 **Default on merge group / push to main**: L1.
+
+### Pick the cheapest label that covers the change
+
+Every step up the table costs more: `CI:L0` and up build a new container image, and `CI:L1` and up add the GPU functional tests. Every commit you run CI on pays that again. Choose with care:
+
+- `CI:Lfast` is enough for most code changes. `main` runs L1 after every merge and every night, so functional tests still cover the change.
+- `CI:L1` is for dependency or container changes (the bot picks it for those) and broad changes to core code.
+- `CI:L2` is rare: only very significant changes, such as a rework of core training, loss or distributed code. Today it runs the same jobs as `CI:L1` and adds nothing on top. Once convergence tests land it will be by far the most expensive label.
 
 **The label is set automatically.** The `Set CI label` workflow (`.github/scripts/ci_label.py`) picks it from the changed files on every push, first match wins:
 
