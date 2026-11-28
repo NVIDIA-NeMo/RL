@@ -22,6 +22,7 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    aged_turn_priority,
     enable_vllm_turn_priority,
     merge_vllm_hf_overrides,
     resolve_vllm_kv_cache_dtype,
@@ -440,3 +441,59 @@ def test_hf_overrides_without_policy_key() -> None:
     vllm_kwargs = {}
     merge_vllm_hf_overrides(vllm_kwargs, {})
     assert vllm_kwargs == {"hf_overrides": {}}
+
+
+def test_turn_priority_aging_is_validated_with_turn_priority() -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {
+                "prioritize_later_turns": True,
+                "turn_priority_aging_s": 2.0,
+            },
+            "vllm_kwargs": {"scheduling_policy": "priority"},
+        },
+    )
+
+    validate_vllm_async_actor_settings(config)
+
+
+def test_turn_priority_aging_without_turn_priority_is_rejected() -> None:
+    config = cast(VllmConfig, {"vllm_cfg": {"turn_priority_aging_s": 2.0}})
+
+    with pytest.raises(ValueError, match="prioritize_later_turns, which is not set"):
+        validate_vllm_async_actor_settings(config)
+
+
+@pytest.mark.parametrize("aging_s", [0, -1.0])
+def test_turn_priority_aging_must_be_positive(aging_s: float) -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {
+                "prioritize_later_turns": True,
+                "turn_priority_aging_s": aging_s,
+            },
+            "vllm_kwargs": {"scheduling_policy": "priority"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="must be positive"):
+        validate_vllm_async_actor_settings(config)
+
+
+def test_aged_turn_priority_orders_by_turns_then_time_waited() -> None:
+    def key(turns: int, arrival_s: float) -> int:
+        return aged_turn_priority(
+            -turns, aging_s=2.0, arrival_ms=round((1_700_000_000 + arrival_s) * 1000)
+        )
+
+    # Arriving together, the later turn goes first.
+    assert key(10, 0) < key(0, 0)
+    # A first turn that has waited 2 s per turn of difference ties a later turn
+    # arriving now; one that has waited longer goes first.
+    assert key(0, 0) == key(10, 20)
+    assert key(0, 0) < key(10, 21)
+    assert key(10, 21) < key(0, 22)
+    # It stays within vLLM's int64 priority bounds.
+    assert -(2**63) <= key(1000, 0) < key(0, 10**6) <= 2**63 - 1

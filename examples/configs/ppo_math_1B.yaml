@@ -356,6 +356,7 @@ policy:
       prioritize_later_turns: false # NeMo-Gym only. true: serve vLLM with vllm_kwargs.scheduling_policy=priority and have Gym's policy model server send each model call's priority from its turn, so later turns of rollouts in flight are scheduled before the first turns of new ones
       expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
     # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
+      turn_priority_aging_s: null # With prioritize_later_turns: a waiting request gains one turn of priority per this many seconds in the queue, so first turns of new rollouts are not starved. null keeps strict turn priority
     vllm_kwargs: {}
     colocated:
       enabled: true

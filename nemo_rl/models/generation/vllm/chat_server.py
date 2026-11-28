@@ -25,6 +25,7 @@ import asyncio
 import copy
 import logging
 import secrets
+import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -82,6 +83,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
 )
+from nemo_rl.models.generation.vllm.config import aged_turn_priority
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     register_generation_cut_route,
 )
@@ -950,6 +952,7 @@ def register_routes(
     """Add /v1/chat/completions and /tokenize to ``app``."""
     openai_serving_chat = server.serving_chat
     openai_serving_tokenization = server.serving_tokenization
+    turn_priority_aging_s = generation_config["vllm_cfg"].get("turn_priority_aging_s")
 
     @app.exception_handler(VLLMClientError)
     async def refuse_unparsed_request(raw_request: Request, error: VLLMClientError):
@@ -1020,6 +1023,12 @@ def register_routes(
                 )
                 for field, value in sampling.items():
                     setattr(request, field, value)
+            if turn_priority_aging_s is not None:
+                request.priority = aged_turn_priority(
+                    request.priority,
+                    aging_s=turn_priority_aging_s,
+                    arrival_ms=time.time_ns() // 1_000_000,
+                )
             generator = await openai_serving_chat.create_chat_completion(
                 request, raw_request
             )
