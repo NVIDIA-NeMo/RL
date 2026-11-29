@@ -5400,9 +5400,10 @@ class SingleControllerActor:
         """Pad a Forest training batch once to the policy and critic row multiple.
 
         Pad rows copy the last row under new sample IDs with ``sample_mask``
-        zeroed, so they extend the last group: the advantage stage splits a batch
-        by group only when each group's rows are contiguous. Returns the padded
-        meta and the pad rows' meta for post-step cleanup, or ``(meta, None)``.
+        zeroed and router-excluded, so they extend the last group: the advantage
+        stage splits a batch by group only when each group's rows are contiguous.
+        Returns the padded meta and the pad rows' meta for post-step cleanup, or
+        ``(meta, None)``.
         """
         num_pad = -meta.size % self._forest_step_row_multiple
         if num_pad == 0:
@@ -5420,6 +5421,9 @@ class SingleControllerActor:
             select_fields=list(meta.fields or []),
         )
         fields["sample_mask"] = torch.zeros_like(fields["sample_mask"])
+        # Copies are not data, so routers skip them even when the source is real.
+        if ROUTER_EXCLUDED_ROWS in fields.keys():
+            fields[ROUTER_EXCLUDED_ROWS] = torch.ones_like(fields[ROUTER_EXCLUDED_ROWS])
         # Ownerless padding of the source's dispatch group.
         tag = (
             dict(meta.tags[source])

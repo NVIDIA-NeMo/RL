@@ -1064,10 +1064,12 @@ class _UniqueIdRowStore(_RowStore):
         super().put_samples(sample_ids=sample_ids, **kwargs)
 
 
-def _step_padded(multiple: int = 4):
+def _step_padded(multiple: int = 4, *, router_rows: bool = False):
     """Five real rows in two groups, padded once for the whole batch."""
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)]), ("b", [(2.0, 1), (3.0, 1)])])
     data = _with_values(data, seed=2)
+    if router_rows:
+        data[ROUTER_EXCLUDED_ROWS] = torch.zeros(meta.size, dtype=torch.bool)
     meta = KVBatchMeta(
         "train", "train", meta.sample_ids, fields=list(data.keys()), tags=meta.tags
     )
@@ -1109,6 +1111,13 @@ def test_forest_step_padding_copies_rows_once_per_batch() -> None:
     # A batch already at the multiple is left alone.
     _, unpadded, none, _ = _step_padded(multiple=5)
     assert none is None and unpadded.size == 5
+
+
+def test_forest_step_padding_copies_are_router_excluded() -> None:
+    meta, _, pad_meta, store = _step_padded(router_rows=True)
+    for pad_id in pad_meta.sample_ids:
+        assert store.rows[pad_id][ROUTER_EXCLUDED_ROWS].all()
+    assert not store.rows[meta.sample_ids[-1]][ROUTER_EXCLUDED_ROWS].any()
 
 
 def test_forest_step_padding_whitening_excludes_padding_copies() -> None:
