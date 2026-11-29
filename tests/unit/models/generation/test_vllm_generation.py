@@ -693,44 +693,33 @@ async def test_async_vllm_worker_gpu_profiling_leaves_outer_profiler_alone(
     stop.assert_not_called()
 
 
-def test_in_process_nsight_patch_installs_the_plugin_config(monkeypatch):
-    """An EngineCore in the worker's own process (sync engine) gets the same inner
-    nsight config as the plugin installs in a spawned EngineCore: stop + wait=primary."""
+@pytest.mark.parametrize(
+    "installed,vllm_plugins,error",
+    [
+        (["nemo_rl_nsight_inner"], None, None),
+        (["other_plugin"], None, "is not installed"),
+        (["nemo_rl_nsight_inner"], "other_plugin", "excludes"),
+        (["nemo_rl_nsight_inner"], "other_plugin,nemo_rl_nsight_inner", None),
+    ],
+)
+def test_vllm_nsight_plugin_check(installed, vllm_plugins, error, monkeypatch):
+    """Profiling the inner TP workers fails at engine startup unless vLLM will load the
+    nemo_rl_nsight_inner plugin: installed, and not excluded by VLLM_PLUGINS."""
 
-    class RayExecutorV2:
-        # read by build_executor_nsight_config (per-worker GPU metrics)
-        parallel_config = types.SimpleNamespace(
-            ray_workers_use_nsight=True, world_size=2
-        )
+    def fake_entry_points(group):
+        assert group == "vllm.general_plugins"
+        return [types.SimpleNamespace(name=name) for name in installed]
 
-        def _build_runtime_env(self):
-            return {"env_vars": {"KEEP": "1"}}
-
-    v2_module = types.ModuleType("vllm.v1.executor.ray_executor_v2")
-    v2_module.RayExecutorV2 = RayExecutorV2
-    # A fresh stub class: the real executor is never patched, nothing leaks.
-    monkeypatch.setitem(sys.modules, "vllm.v1.executor.ray_executor_v2", v2_module)
-    monkeypatch.setenv("NRL_NSYS_WORKER_PATTERNS", "*vllm*")
-    monkeypatch.setattr("nemo_rl.utils.nsys.NRL_NSYS_PROFILE_STEP_RANGE", "2:4")
-    monkeypatch.setattr(
-        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS",
-        {"t": "cuda-sw,nvtx", "cuda-graph-trace": None},
-    )
-
-    VllmGenerationWorkerImpl._patch_vllm_nsight_config()
-    patched = RayExecutorV2._build_runtime_env
-    VllmGenerationWorkerImpl._patch_vllm_nsight_config()  # must not re-wrap
-    assert RayExecutorV2._build_runtime_env is patched
-
-    runtime_env = RayExecutorV2()._build_runtime_env()
-    assert runtime_env["env_vars"] == {"KEEP": "1"}
-    nsight = runtime_env["nsight"]
-    assert nsight["o"] == "'vllm_tp_worker_2:4_%p'"
-    assert nsight["capture-range"] == "cudaProfilerApi"
-    assert nsight["capture-range-end"] == "stop"
-    assert nsight["wait"] == "primary"
-    assert nsight["t"] == "cuda-sw,nvtx"
-    assert "cuda-graph-trace" not in nsight
+    monkeypatch.setattr("importlib.metadata.entry_points", fake_entry_points)
+    if vllm_plugins is None:
+        monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PLUGINS", vllm_plugins)
+    if error is None:
+        VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
 
 
 @pytest.mark.asyncio

@@ -38,10 +38,7 @@ class _FakeRay:
     def __init__(self):
         self.options = []
 
-    def remote(self, *args, **kwargs):
-        if kwargs:  # decorator form: ray.remote(**options)(cls)
-            self.options.append(kwargs)
-            return lambda cls: cls
+    def remote(self, *args):
         recorded = self.options  # RayExecutorV2: ray.remote(cls).options(**options)
         return types.SimpleNamespace(options=lambda **kw: recorded.append(kw))
 
@@ -150,9 +147,8 @@ def test_bad_extra_options_fail_at_executor_startup_not_at_plugin_load(
     import nemo_rl.utils.nsys as nsys_module
 
     monkeypatch.setenv("NRL_NSYS_EXTRA_OPTIONS", "not-json")
-    # nemo_rl.utils.nsys parses the variable at import time. Drop the cached module so the
-    # plugin's lazy import re-parses it; monkeypatch restores the module and the package
-    # attribute afterwards (the failed import leaves neither behind).
+    # nemo_rl.utils.nsys parses the variable at import: drop the cached module so the
+    # plugin's import re-parses it (monkeypatch restores the module and the attribute).
     monkeypatch.delitem(sys.modules, "nemo_rl.utils.nsys")
     monkeypatch.setattr(nemo_rl.utils, "nsys", nsys_module)
 
@@ -268,7 +264,7 @@ def test_inherited_outer_config_gets_worker_gpu_metrics(fake_v2, monkeypatch):
         }
 
 
-def test_worker_gpu_metrics_ray_resolves_decorator_options_and_delegates():
+def test_worker_gpu_metrics_ray_resolves_actor_options_and_delegates():
     """Only marked options are rewritten; unpinned workers do not sample; other calls pass through."""
     fake_ray = _FakeRay()
     wrapped = _WorkerGpuMetricsRay(fake_ray)
@@ -277,16 +273,17 @@ def test_worker_gpu_metrics_ray_resolves_decorator_options_and_delegates():
         patch("nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", WORKER_GPU_METRICS),
         patch("nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id", return_value=1),
     ):
-        wrapped.remote(
+        actor_cls = wrapped.remote(object)
+        actor_cls.options(
             num_gpus=0.5, scheduling_strategy=_strategy(1), runtime_env=shared
         )
         # Not pinned to a bundle: the GPU is unknown, so no GPU metrics.
-        wrapped.remote(num_gpus=0.5, runtime_env=shared)
+        actor_cls.options(num_gpus=0.5, runtime_env=shared)
         # Options without the marker pass through as they are.
         plain = {"runtime_env": {"nsight": {"t": "cuda"}}}
-        wrapped.remote(**plain)
+        actor_cls.options(**plain)
         # Ray's "any bundle" index: not pinned, so the GPU is unknown -> no GPU metrics.
-        wrapped.remote(
+        actor_cls.options(
             num_gpus=0.5, scheduling_strategy=_strategy(-1), runtime_env=shared
         )
     assert fake_ray.options[0]["runtime_env"]["nsight"] == {
@@ -300,23 +297,17 @@ def test_worker_gpu_metrics_ray_resolves_decorator_options_and_delegates():
 
 
 @pytest.mark.vllm
-@pytest.mark.parametrize(
-    "module_name,method",
-    [
-        ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2._init_executor"),
-    ],
-)
-def test_real_executors_create_workers_through_module_ray(module_name, method):
+def test_real_executor_creates_workers_through_module_ray():
     """_WorkerGpuMetricsRay relies on vLLM creating each inner worker through the
     executor module's ``ray`` with a per-worker scheduling strategy and the shared
     runtime_env; fail at the vLLM bump if that changes."""
-    import importlib
     import inspect
 
-    module = importlib.import_module(module_name)
-    cls_name, func_name = method.split(".")
-    source = inspect.getsource(getattr(getattr(module, cls_name), func_name))
-    assert hasattr(module, "ray")
+    from vllm.v1.executor import ray_executor_v2
+
+    source = inspect.getsource(ray_executor_v2.RayExecutorV2._init_executor)
+    assert hasattr(ray_executor_v2, "ray")
     assert "ray.remote(" in source
+    assert ".options(" in source
     assert "PlacementGroupSchedulingStrategy(" in source
     assert "placement_group_bundle_index=" in source

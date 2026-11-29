@@ -548,26 +548,23 @@ def test_apply_nsys_extra_options_null_for_absent_key_is_noop():
     assert apply_nsys_extra_options(cfg, {"cuda-graph-trace": None}) == {"t": "cuda"}
 
 
-@pytest.mark.parametrize("end,wait", [("repeat", None), ("stop", "primary")])
-def test_build_inner_nsight_config_exact_defaults(end, wait):
+def test_build_inner_nsight_config_exact_defaults():
     """Inner-worker analogue of the outer key-set test: pins the default flags."""
     with (
         patch("nemo_rl.utils.nsys.NRL_NSYS_PROFILE_STEP_RANGE", "2:5"),
         patch("nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {}),
     ):
-        cfg = build_inner_nsight_config(capture_range_end=end, wait=wait)
-    expected = {
+        cfg = build_inner_nsight_config()
+    assert cfg == {
         "t": "cuda,cudnn,cublas,nvtx",
         "o": "'vllm_tp_worker_2:5_%p'",
         "stop-on-exit": "true",
         "s": "none",
         "capture-range": "cudaProfilerApi",
-        "capture-range-end": end,
+        "capture-range-end": "stop",
         "cuda-graph-trace": "node",
+        "wait": "primary",
     }
-    if wait is not None:
-        expected["wait"] = wait
-    assert cfg == expected
 
 
 def test_build_inner_nsight_config_applies_extra_options():
@@ -579,7 +576,7 @@ def test_build_inner_nsight_config_applies_extra_options():
             {"t": "cuda-sw,nvtx", "cuda-graph-trace": None},
         ),
     ):
-        cfg = build_inner_nsight_config(capture_range_end="stop")
+        cfg = build_inner_nsight_config()
     assert cfg["t"] == "cuda-sw,nvtx"
     assert "cuda-graph-trace" not in cfg
 
@@ -591,8 +588,8 @@ def test_build_inner_nsight_config_does_not_mutate_module_options():
         patch("nemo_rl.utils.nsys.NRL_NSYS_PROFILE_STEP_RANGE", "1:2"),
         patch("nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", extras),
     ):
-        first = build_inner_nsight_config(capture_range_end="stop")
-        second = build_inner_nsight_config(capture_range_end="stop")
+        first = build_inner_nsight_config()
+        second = build_inner_nsight_config()
     assert first == second and first is not second
     assert extras == {"t": "cuda-sw,nvtx", "cuda-graph-trace": None}
 
@@ -656,8 +653,6 @@ def test_build_inner_nsight_config_worker_gpu_metrics_marker(per_worker):
             {"gpu-metrics-devices": "worker", "cuda-memory-usage": "true"},
         ),
     ):
-        cfg = build_inner_nsight_config(
-            capture_range_end="stop", gpu_metrics_per_worker=per_worker
-        )
+        cfg = build_inner_nsight_config(gpu_metrics_per_worker=per_worker)
     assert cfg["cuda-memory-usage"] == "true"
     assert cfg.get("gpu-metrics-devices") == ("worker" if per_worker else None)

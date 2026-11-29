@@ -698,7 +698,7 @@ class BaseVllmGenerationWorker:
                 "profiling is deferred until start_gpu_profiling() is called."
             )
             vllm_kwargs["ray_workers_use_nsight"] = True
-            self._patch_vllm_nsight_config()
+            self._check_vllm_nsight_plugin()
 
         # Call init_fp8 when precision is fp8
         # (kv_cache_dtype can be fp8/fp8_e4m3 or auto, validated in init_fp8)
@@ -970,24 +970,35 @@ class BaseVllmGenerationWorker:
         return max_new_tokens
 
     @staticmethod
-    def _patch_vllm_nsight_config() -> None:
-        """Override vLLM's nsight config for internal TP workers to use deferred capture.
+    def _check_vllm_nsight_plugin() -> None:
+        """Fail at engine startup unless vLLM loads the nemo_rl_nsight_inner plugin.
 
         vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
-        (no capture-range, cuda-graph-trace=node). This installs NeMo RL's config, which
-        uses capture-range=cudaProfilerApi so tracing waits until start_gpu_profiling()
-        triggers cudaProfilerStart() on each internal worker via collective_rpc.
-
-        This covers an EngineCore that runs in this process (sync engine). A spawned
-        EngineCore (async engine) gets the same patch from the ``vllm.general_plugins``
-        entry point in ``nemo_rl.utils.vllm_nsight_plugin``. Either way the patch is
-        installed once per process.
+        (no capture-range, cuda-graph-trace=node). The ``vllm.general_plugins`` entry
+        point ``nemo_rl_nsight_inner`` (``nemo_rl.utils.vllm_nsight_plugin``) installs
+        NeMo RL's config, which uses capture-range=cudaProfilerApi so tracing waits
+        until start_gpu_profiling() triggers cudaProfilerStart() on each internal worker
+        via collective_rpc. vLLM loads the plugin in every process it starts, including
+        a spawned EngineCore, which runs in this worker's venv: this checks the same
+        entry points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads.
         """
-        from nemo_rl.utils.vllm_nsight_plugin import (
-            register_nsight_inner_worker_profiling,
-        )
+        from importlib.metadata import entry_points
 
-        register_nsight_inner_worker_profiling()
+        name = "nemo_rl_nsight_inner"
+        if not any(
+            ep.name == name for ep in entry_points(group="vllm.general_plugins")
+        ):
+            raise RuntimeError(
+                f"NRL_NSYS_WORKER_PATTERNS is set but the vLLM plugin {name!r} is not "
+                "installed in this venv; rebuild it with NRL_FORCE_REBUILD_VENVS=true."
+            )
+        # Parsed as vllm.envs.VLLM_PLUGINS: unset loads every plugin.
+        allowed_plugins = os.environ.get("VLLM_PLUGINS")
+        if allowed_plugins is not None and name not in allowed_plugins.split(","):
+            raise RuntimeError(
+                f"VLLM_PLUGINS={allowed_plugins} excludes {name!r}; add it to profile "
+                "the inner TP workers."
+            )
 
     def _get_raw_spec_counters(self) -> dict[str, float | list[float]]:
         """Get the vLLM engine's Prometheus counters.

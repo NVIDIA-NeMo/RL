@@ -1478,6 +1478,39 @@ def test_create_worker_resolves_worker_gpu_metrics(
     assert options["num_gpus"] == num_gpus
 
 
+class _OuterVllmWorkerAtTpAbove1(_RecordingWorker):
+    """Like the outer vLLM actor at TP>1: configure_worker gives up the GPU."""
+
+    @staticmethod
+    def configure_worker(num_gpus, bundle_indices=None, num_gpus_per_node=None):
+        return {"num_gpus": 0}, None, None, None
+
+
+def test_create_worker_gpu_metrics_follow_configure_worker_num_gpus(monkeypatch):
+    """The outer vLLM actor at TP>1 asks for a GPU, but configure_worker drops it;
+    it must not sample the GPU its inner TP worker runs on."""
+    from unittest.mock import patch
+
+    initializer_cls = (
+        RayWorkerBuilder.IsolatedWorkerInitializer.__ray_metadata__.modified_class
+    )
+    worker_cls = _OuterVllmWorkerAtTpAbove1
+    initializer = initializer_cls(f"{worker_cls.__module__}.{worker_cls.__name__}")
+    monkeypatch.setattr(
+        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+    )
+    with patch("nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id") as probe:
+        options = initializer.create_worker(
+            placement_group=object(),
+            placement_group_bundle_index=3,
+            num_gpus=1,
+            runtime_env={"nsight": {"t": "cuda,nvtx"}},
+        )
+    assert "gpu-metrics-devices" not in options["runtime_env"]["nsight"]
+    probe.assert_not_called()
+    assert options["num_gpus"] == 0
+
+
 def test_large_init_args_reach_every_worker_through_the_object_store(
     register_test_actor, virtual_cluster_4_bundles
 ):

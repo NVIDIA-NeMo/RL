@@ -27,8 +27,8 @@ config (``build_inner_nsight_config``), so tracing is gated by the
 ``cudaProfilerStart/Stop`` NeMo-RL fires over ``NRL_NSYS_PROFILE_STEP_RANGE``, and
 ``capture-range-end=stop`` makes nsys write each inner worker's report while the
 worker is still running rather than at teardown. It is a no-op unless
-``NRL_NSYS_WORKER_PATTERNS`` is set. ``vllm_worker.py`` installs the same patch
-in-process, for an EngineCore that runs in the worker's own process.
+``NRL_NSYS_WORKER_PATTERNS`` is set. ``vllm_worker.py`` checks at engine startup
+that vLLM will load it.
 """
 
 import logging
@@ -50,32 +50,20 @@ def _engine_owns_its_gpus(world_size: int) -> bool:
     return per_worker_gpus * world_size >= 1 - 1e-6
 
 
-def _samples_worker_gpu_metrics(executor_cls: type, parallel_config: Any) -> bool:
+def _samples_worker_gpu_metrics(parallel_config: Any) -> bool:
     """Whether the inner workers of this engine sample their own GPU's metrics.
 
     True when ``{"gpu-metrics-devices": "worker"}`` is requested and the engine is not
-    colocated with the training workers (they already sample the shared GPUs). vLLM
-    gives all inner workers of an engine one runtime_env, so this also wraps the
-    executor module's ``ray`` to resolve the ``"worker"`` marker per actor creation.
+    colocated with the training workers (they already sample the shared GPUs).
     """
     from nemo_rl.utils.nsys import worker_gpu_metrics_flag
 
-    if worker_gpu_metrics_flag() is None or not _engine_owns_its_gpus(
+    return worker_gpu_metrics_flag() is not None and _engine_owns_its_gpus(
         parallel_config.world_size
-    ):
-        return False
-    module = sys.modules[executor_cls.__module__]
-    if not isinstance(module.ray, _WorkerGpuMetricsRay):
-        module.ray = _WorkerGpuMetricsRay(module.ray)
-    return True
+    )
 
 
-def build_executor_nsight_config(
-    executor_cls: type,
-    parallel_config: Any,
-    capture_range_end: str,
-    wait: str | None = None,
-) -> dict[str, Any]:
+def build_executor_nsight_config(parallel_config: Any) -> dict[str, Any]:
     """Inner-worker nsight config for vLLM's Ray executor.
 
     With ``{"gpu-metrics-devices": "worker"}`` in NRL_NSYS_EXTRA_OPTIONS, each inner
@@ -84,11 +72,7 @@ def build_executor_nsight_config(
     from nemo_rl.utils.nsys import build_inner_nsight_config
 
     return build_inner_nsight_config(
-        capture_range_end=capture_range_end,
-        wait=wait,
-        gpu_metrics_per_worker=_samples_worker_gpu_metrics(
-            executor_cls, parallel_config
-        ),
+        gpu_metrics_per_worker=_samples_worker_gpu_metrics(parallel_config)
     )
 
 
@@ -135,9 +119,8 @@ class _WorkerGpuMetricsRay:
     """``ray`` as used by a vLLM Ray executor module, resolving per-worker GPU metrics.
 
     Every actor creation (``ray.remote(cls).options(**options)``, as RayExecutorV2
-    creates its inner workers, or the decorator form ``ray.remote(**options)(cls)``)
-    gets ``_resolve_worker_gpu_metrics`` applied to its options. Everything else is
-    passed to ``ray`` unchanged.
+    creates its inner workers) gets ``_resolve_worker_gpu_metrics`` applied to its
+    options. Everything else is passed to ``ray`` unchanged.
     """
 
     def __init__(self, ray_module: Any):
@@ -146,9 +129,7 @@ class _WorkerGpuMetricsRay:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._ray, name)
 
-    def remote(self, *args: Any, **kwargs: Any) -> Any:
-        if kwargs:
-            return self._ray.remote(*args, **_resolve_worker_gpu_metrics(kwargs))
+    def remote(self, *args: Any) -> Any:
         return _ActorClassWithWorkerGpuMetrics(self._ray.remote(*args))
 
 
@@ -165,9 +146,8 @@ class _ActorClassWithWorkerGpuMetrics:
 
 def register_nsight_inner_worker_profiling() -> None:
     """Entry point for vLLM's ``vllm.general_plugins`` group; run by ``load_general_plugins()``."""
-    # Only act when NeMo-RL nsys profiling is requested (same gate as the workers).
-    # This runs in every vLLM process, so check the raw env var instead of importing
-    # nemo_rl.utils.nsys (torch, rich) when profiling is off.
+    # Runs in every vLLM process: check the raw env var (the workers' gate) instead of
+    # importing nemo_rl.utils.nsys (torch, rich) when profiling is off.
     if not os.environ.get("NRL_NSYS_WORKER_PATTERNS"):
         return
 
@@ -184,22 +164,11 @@ def register_nsight_inner_worker_profiling() -> None:
         runtime_env = _orig_build_runtime_env(self)
         if self.parallel_config.ray_workers_use_nsight:
             # Built here so a bad NRL_NSYS_EXTRA_OPTIONS raises at executor startup.
-            # capture-range-end=stop ends collection at the end of the profile range
-            # and nsys writes the report while the worker keeps running.
-            # wait=primary: nsys waits only for the profiled worker process, not for
-            # the child processes it spawns; without it, some inner reports were
-            # never written.
-            runtime_env["nsight"] = build_executor_nsight_config(
-                RayExecutorV2,
-                self.parallel_config,
-                capture_range_end="stop",
-                wait="primary",
-            )
+            runtime_env["nsight"] = build_executor_nsight_config(self.parallel_config)
         elif isinstance(runtime_env.get("_nsight"), dict) and (
-            _samples_worker_gpu_metrics(RayExecutorV2, self.parallel_config)
+            _samples_worker_gpu_metrics(self.parallel_config)
         ):
-            # Only the outer async vLLM worker is profiled (pattern matching
-            # vllm_async_generation_worker alone): the inner workers inherit its nsight
+            # Only the outer async vLLM worker is profiled; inner workers inherit its
             # config through vLLM's ray_runtime_env. Give them their own GPU's metrics.
             from nemo_rl.utils.nsys import GPU_METRICS_WORKER, worker_gpu_metrics_flag
 
@@ -207,6 +176,13 @@ def register_nsight_inner_worker_profiling() -> None:
                 **runtime_env.pop("_nsight"),
                 str(worker_gpu_metrics_flag()): GPU_METRICS_WORKER,
             }
+        else:
+            return runtime_env
+        if _samples_worker_gpu_metrics(self.parallel_config):
+            # The inner workers share this runtime_env: resolve "worker" per actor.
+            module = sys.modules[RayExecutorV2.__module__]
+            if not isinstance(module.ray, _WorkerGpuMetricsRay):
+                module.ray = _WorkerGpuMetricsRay(module.ray)
         return runtime_env
 
     RayExecutorV2._build_runtime_env = _patched_build_runtime_env

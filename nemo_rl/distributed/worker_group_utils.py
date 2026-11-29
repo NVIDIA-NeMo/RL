@@ -70,7 +70,6 @@ def get_nsight_config_if_pattern_matches(worker_name: str) -> dict[str, Any]:
             # User-supplied flags from NRL_NSYS_EXTRA_OPTIONS override the defaults
             # above. Use this to add flags like gpu-metrics-device, cuda-memory-usage,
             # cpuctxsw, or to swap capture-range for a non-cudaProfilerApi mode.
-            # A null value removes a default, e.g. {"cuda-graph-trace": null}.
             if NRL_NSYS_EXTRA_OPTIONS:
                 logging.info(
                     f"Merging NRL_NSYS_EXTRA_OPTIONS into nsight config for worker "

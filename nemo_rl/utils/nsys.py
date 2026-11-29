@@ -106,16 +106,14 @@ def apply_nsys_extra_options(
     return nsight_config
 
 
-def build_inner_nsight_config(
-    capture_range_end: str,
-    wait: str | None = None,
-    gpu_metrics_per_worker: bool = False,
-) -> dict[str, Any]:
+def build_inner_nsight_config(gpu_metrics_per_worker: bool = False) -> dict[str, Any]:
     """Deferred-capture nsight config for vLLM's internal TP workers.
 
-    Used by the executor plugin (``vllm_nsight_plugin.py``), which passes
-    ``capture_range_end`` and ``wait``. Tracing starts/stops on the
+    Used by the executor plugin (``vllm_nsight_plugin.py``). Tracing starts/stops on the
     cudaProfilerStart/Stop that ``start/stop_gpu_profiling`` send to every inner worker.
+    ``capture-range-end=stop`` makes nsys write the report at the end of the profile
+    range while the worker keeps running; ``wait=primary`` makes nsys wait only for the
+    worker process, not for the child processes it spawns.
     With ``gpu_metrics_per_worker``, a ``"worker"`` GPU-metrics request stays in the
     config as a marker that ``vllm_nsight_plugin`` resolves for each inner worker.
     """
@@ -125,11 +123,10 @@ def build_inner_nsight_config(
         "stop-on-exit": "true",
         "s": "none",
         "capture-range": "cudaProfilerApi",
-        "capture-range-end": capture_range_end,
+        "capture-range-end": "stop",
         "cuda-graph-trace": "node",
+        "wait": "primary",
     }
-    if wait is not None:
-        nsight_config["wait"] = wait
     apply_nsys_extra_options(nsight_config, NRL_NSYS_EXTRA_OPTIONS)
     flag = worker_gpu_metrics_flag()
     if gpu_metrics_per_worker and flag is not None:
