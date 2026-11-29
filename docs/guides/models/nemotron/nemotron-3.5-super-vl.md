@@ -113,9 +113,9 @@ Settings specific to this recipe, on top of the model-specific settings above:
 | Learning rates | Policy 1e-6; critic 2e-5; LR warmup 0 for both | Policy 1e-6 |
 | Checkpoints and validation | Checkpoint every 10 steps, retain all; separate held-out evaluation | Inline validation at start and every 10 steps |
 
-Both PPO roles initialize from the same Super VL checkpoint, with a value head for the critic. Full activation recomputation is enabled; sequence packing and overlapping gradient/parameter communication are disabled. The recipe uses a refit buffer ratio of 0.006 with one buffer, disables prefix caching, and preserves in-flight request state across weight updates. It uses the checkpoint's chat template, the `qwen3_coder` tool parser and the `nemotron_v3` reasoning parser with thinking retained in history. Critic-only warmup is separate from learning-rate warmup: policy updates begin at step 21, with no LR ramp for either optimizer.
+Both PPO roles initialize from the same Super VL checkpoint, with a value head for the critic. They share the training allocation (`value.dedicated: false`) and use global batch 360, microbatch 1, and one PPO epoch per update. Full activation recomputation and sequence parallelism are enabled; sequence packing and overlapping gradient/parameter communication are disabled. The recipe uses a refit buffer ratio of 0.006 with one buffer, disables prefix caching, and preserves in-flight request state across weight updates. It uses the checkpoint's chat template, the `qwen3_coder` tool parser and the `nemotron_v3` reasoning parser with thinking retained in history. The context limit is 16,384 tokens, with up to 8,192 generated tokens per model call. The inherited `ppo.max_rollout_turns: 1` counts one outer NeMo RL rollout; Gym owns the inner tool-use loop. Critic-only warmup is separate from learning-rate warmup: policy updates begin at step 21, with no LR ramp for either optimizer.
 
-See the [PPO recipe README](../../../../examples/nemo_gym/nemotron-3.5-super-vl/README.md) for data collation, shared Megatron conversion storage, launch and resume instructions. SingleController inline validation is disabled; the held-out results below come from separate evaluations of saved policies.
+Prepare the [collated data](#data) and follow the [PPO launch instructions](#ppo-singlecontroller) below. SingleController inline validation is disabled; the held-out results below come from separate evaluations of saved policies.
 
 #### Data
 
@@ -126,7 +126,24 @@ uvx --from huggingface-hub hf download nvidia/Nemotron-RL-agent-workplace_assist
   --repo-type dataset --local-dir $DATA_DIR/workplace_assistant
 ```
 
-For the PPO SingleController recipe, use the Gym **collation** command in the [recipe README](../../../../examples/nemo_gym/nemotron-3.5-super-vl/README.md#prepare-and-launch) to prepare routing metadata for `workplace_assistant_simple_agent`; downloading the raw JSONL files alone is insufficient. At 360 prompts per batch, the training dataloader uses three full batches per shuffled epoch and drops the remaining 175 tasks.
+For the PPO SingleController recipe, prepare the pinned Gym environment and **collate** the data to add routing metadata for `workplace_assistant_simple_agent`:
+
+```bash
+git submodule update --init --recursive 3rdparty/Gym-workspace/Gym
+(
+  cd 3rdparty/Gym-workspace/Gym
+  uv sync
+  uv run gym dataset collate \
+    --config resources_servers/workplace_assistant/configs/workplace_assistant.yaml \
+    --mode train_preparation \
+    --output-dir data/workplace_assistant \
+    --download \
+    +data_source=huggingface \
+    '+hf_token=${oc.env:HF_TOKEN}'
+)
+```
+
+Use these collated files for PPO. At 360 prompts per batch, the training dataloader uses three full batches per shuffled epoch and drops the remaining 175 tasks.
 
 ## Launch
 
@@ -149,7 +166,31 @@ uv run examples/nemo_gym/run_grpo_nemo_gym.py \
 ```
 
 For launching on a multi-node Slurm or Kubernetes cluster, see the [cluster guide](../../../cluster.md); keep `cluster.num_nodes` and `cluster.gpus_per_node` in step with the allocation. Interrupted runs resume automatically from the latest checkpoint in `checkpointing.checkpoint_dir`.
-For PPO, follow the separate [prepare and launch instructions](../../../../examples/nemo_gym/nemotron-3.5-super-vl/README.md#prepare-and-launch), which use the SingleController entrypoint. See the [GRPO guide](../../grpo.md) for GRPO algorithm and common configuration details.
+See the [GRPO guide](../../grpo.md) for GRPO algorithm and common configuration details.
+
+### PPO (SingleController)
+
+Make the downloaded model directory, [collated data](#data), and checkpoint storage accessible at the same paths to the workers that use them. Keep runtime caches, environments, and logs on storage appropriate for the cluster. Give both Megatron roles an explicit shared initial-conversion directory so every training rank can access the converted checkpoint.
+
+Run from the repository root in the allocated Ray cluster:
+
+```bash
+export MODEL_DIR=/path/to/prepared/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
+export DATA_DIR=/path/to/collated/workplace_assistant
+export CHECKPOINT_DIR=/path/to/shared/ppo-super-vl-b360
+export NRL_MEGATRON_CHECKPOINT_DIR=/path/to/shared/megatron-initial-super-vl
+
+uv run examples/run_grpo_single_controller.py \
+  --config examples/nemo_gym/nemotron-3.5-super-vl/workplace_assistant_ppo_megatron.yaml \
+  policy.model_name="$MODEL_DIR" \
+  data.train.data_path="$DATA_DIR/train.jsonl" \
+  data.validation.data_path="$DATA_DIR/validation.jsonl" \
+  checkpointing.checkpoint_dir="$CHECKPOINT_DIR" \
+  +policy.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR" \
+  +value.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR"
+```
+
+Use an empty checkpoint directory for a fresh run. Reusing the directory resumes policy, critic, optimizers, scheduler, and replay state. The recipe saves checkpoints every 10 steps and retains all of them. Its checkpoint deadline is 3 h 50 min; adjust `checkpointing.checkpoint_must_save_by` for the allocation's time limit. The reference run reached step 62 in one allocation and resumed through step 100 without repeating critic warmup.
 
 ## Reference Results
 
@@ -205,3 +246,10 @@ The published GRPO figure labels validation at steps 0/10/20/30/40 as 80.4%/85.7
 PPO training points are exact saved W&B history. GRPO training traces are approximate digitizations of the original figure; GRPO validation points use its rounded labels, with no inferred integer success counts. Reward, generated tokens and turns show trailing five-step means with faint raw traces; KL and token probability mismatch are unsmoothed. Missing PPO policy diagnostics in steps 1–20 remain missing. The [training CSV](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-training-metrics.csv), [validation CSV](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-validation-metrics.csv), [provenance and evaluation links](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-provenance.json), and [plot script](../../../assets/nemotron/plot_super_vl_workplace_ppo.py) make the comparison reproducible without model checkpoints.
 
 The measured PPO run used NeMo RL [`da067f13`](https://github.com/NVIDIA-NeMo/RL/commit/da067f1331683b136022ab39172673fc05702dfe), launch configuration, and a Ray initializer workaround that explicitly passed the worker Python executable. The recipe port preserves the measured hyperparameters, but has not been rerun on GPUs at this documentation revision. These figures describe the historical run.
+
+Regenerate the comparison figures from the retained CSVs:
+
+```bash
+uv run --no-project --with matplotlib \
+  docs/assets/nemotron/plot_super_vl_workplace_ppo.py
+```
