@@ -478,19 +478,12 @@ def scored_text_checks(result: dict[str, Any]) -> tuple[bool, bool]:
 
 
 def compute_reward_checks(
-    result: dict[str, Any],
     row: dict[str, Any],
     effort_config: EffortLevelsConfig | None,
-    text_checks: tuple[bool, bool] | None = None,
+    text_checks: tuple[bool, bool],
 ) -> RewardChecks:
-    """Evaluate available checks before sealing, without changing the raw reward.
-
-    ``text_checks`` comes from ``scored_text_checks`` when the caller no longer
-    holds the scored response (Forest results carry scalar fields only).
-    """
-    duplicated, empty = (
-        text_checks if text_checks is not None else scored_text_checks(result)
-    )
+    """Combine the scored-response text checks with the prompt's effort check."""
+    duplicated, empty = text_checks
     return RewardChecks(
         duplicated,
         empty,
