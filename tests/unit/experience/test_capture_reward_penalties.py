@@ -90,6 +90,15 @@ def test_text_detector_contract(output, duplicated, empty):
     assert has_empty_final_answer(output) is empty
 
 
+@pytest.mark.parametrize("output,duplicated,empty", OUTPUTS)
+def test_scored_text_checks_flatten_transition_snapshots(output, duplicated, empty):
+    # Each transition snapshot repeats the items before it.
+    items = [dict(item, id=f"item-{index}") for index, item in enumerate(output)]
+    snapshots = [items[: end + 1] for end in range(len(items))]
+    response = {"output": snapshots, "contains_transitions": True}
+    assert scored_text_checks({"response": response}) == (duplicated, empty)
+
+
 @pytest.mark.parametrize("flags", list(product([False, True], repeat=3)))
 @pytest.mark.parametrize("reward", [-2.0, 0.0, 1.5])
 @pytest.mark.parametrize("output,duplicated,empty", OUTPUTS)
