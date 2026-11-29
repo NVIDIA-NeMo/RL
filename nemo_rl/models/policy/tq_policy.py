@@ -35,6 +35,7 @@ import warnings
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import replace
+from math import lcm
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -797,10 +798,12 @@ class TQPolicy(TQDriverMixin, Policy):
             if dynamic_args is not None
             else 1
         )
-        pad_multiple = max(
-            [int(meta.extra_info.get("pad_to_multiple", 1)) for meta in dp_metas]
+        pad_multiple = lcm(
+            int(self.cfg["make_sequence_length_divisible_by"]),
+            sequence_round,
+            *(int(meta.extra_info.get("pad_to_multiple", 1)) for meta in dp_metas),
         )
-        target = round_up(max(sequence_lengths), max(pad_multiple, sequence_round))
+        target = round_up(max(sequence_lengths), pad_multiple)
         return [
             replace(
                 meta,
@@ -883,3 +886,43 @@ class TQPolicy(TQDriverMixin, Policy):
 
         if self.flops_tracker is not None:
             self.flops_tracker.reset()
+
+    def start_warmup_first_pass(
+        self,
+        loss_fn: LossFunction,
+        *,
+        train_fields: tuple[str, ...],
+        run_logprobs: bool,
+        seqlens: Optional[list[int]],
+    ) -> list[ray.ObjectRef]:
+        """Start ``warmup_first_pass`` on every worker; returns one future per rank.
+
+        Resolve the futures before anything else uses the trainer.
+        """
+        return self.worker_group.run_all_workers_single_data(
+            "warmup_first_pass",
+            loss_fn=loss_fn,
+            train_fields=train_fields,
+            run_logprobs=run_logprobs,
+            seqlens=seqlens,
+        )
+
+    def warmup_first_pass(
+        self,
+        loss_fn: LossFunction,
+        *,
+        train_fields: tuple[str, ...],
+        run_logprobs: bool,
+        seqlens: Optional[list[int]],
+    ) -> dict[str, Any]:
+        """Run the synthetic warm-up pass on every worker; returns rank 0's summary.
+
+        Must not overlap a train step.
+        """
+        futures = self.start_warmup_first_pass(
+            loss_fn,
+            train_fields=train_fields,
+            run_logprobs=run_logprobs,
+            seqlens=seqlens,
+        )
+        return ray.get(futures)[0]

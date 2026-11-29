@@ -113,9 +113,8 @@ def build_inner_nsight_config(
 ) -> dict[str, Any]:
     """Deferred-capture nsight config for vLLM's internal TP workers.
 
-    Shared by the v1 executor patch (``vllm_worker.py``) and the v2 executor plugin
-    (``vllm_nsight_plugin.py``); each passes its executor-specific
-    ``capture_range_end`` and ``wait``. Tracing starts/stops on the
+    Used by the executor plugin (``vllm_nsight_plugin.py``), which passes the
+    executor-specific ``capture_range_end`` and ``wait``. Tracing starts/stops on the
     cudaProfilerStart/Stop that ``start/stop_gpu_profiling`` send to every inner worker.
     With ``gpu_metrics_per_worker``, a ``"worker"`` GPU-metrics request stays in the
     config as a marker that ``vllm_nsight_plugin`` resolves for each inner worker.

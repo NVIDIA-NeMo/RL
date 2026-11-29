@@ -299,53 +299,11 @@ def test_worker_gpu_metrics_ray_resolves_v1_options_and_delegates():
     assert wrapped.get("ref") == "ref"
 
 
-def test_v1_executor_inner_workers_sample_their_own_gpu(monkeypatch):
-    """v1 (in-process patch): each inner worker samples its bundle's GPU."""
-    from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
-
-    v1_module_name = "vllm.v1.executor.ray_executor"
-
-    class RayDistributedExecutor:
-        def __init__(self):
-            self.parallel_config = types.SimpleNamespace(world_size=2)
-
-    RayDistributedExecutor.__module__ = v1_module_name
-    module = types.ModuleType(v1_module_name)
-    module.RayDistributedExecutor = RayDistributedExecutor
-    module.ray = _FakeRay()
-    fake_ray = module.ray
-    monkeypatch.setitem(sys.modules, v1_module_name, module)
-    monkeypatch.setenv("VLLM_RAY_PER_WORKER_GPUS", "0.5")
-    with (
-        patch("nemo_rl.utils.nsys.NRL_NSYS_PROFILE_STEP_RANGE", "1:3"),
-        patch("nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", WORKER_GPU_METRICS),
-        patch(
-            "nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id",
-            side_effect=lambda pg, bundle: bundle,
-        ),
-    ):
-        BaseVllmGenerationWorker._patch_vllm_nsight_config()
-        kwargs = RayDistributedExecutor()._configure_ray_workers_use_nsight({})
-        # v1 creates each inner worker with ray.remote(**shared_kwargs)(cls).
-        for bundle in (0, 1):
-            module.ray.remote(
-                num_gpus=0.5, scheduling_strategy=_strategy(bundle), **kwargs
-            )
-    nsight = kwargs["runtime_env"]["nsight"]
-    assert nsight["capture-range-end"] == "repeat"
-    assert nsight["o"] == "'vllm_tp_worker_1:3_%p'"
-    devices = [
-        o["runtime_env"]["nsight"]["gpu-metrics-devices"] for o in fake_ray.options
-    ]
-    assert devices == ["0", "1"]
-
-
 @pytest.mark.vllm
 @pytest.mark.parametrize(
     "module_name,method",
     [
         ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2._init_executor"),
-        ("vllm.v1.executor.ray_executor", "RayDistributedExecutor._init_workers_ray"),
     ],
 )
 def test_real_executors_create_workers_through_module_ray(module_name, method):

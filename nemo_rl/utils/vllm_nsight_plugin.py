@@ -27,8 +27,8 @@ config (``build_inner_nsight_config``), so tracing is gated by the
 ``cudaProfilerStart/Stop`` NeMo-RL fires over ``NRL_NSYS_PROFILE_STEP_RANGE``, and
 ``capture-range-end=stop`` makes nsys write each inner worker's report while the
 worker is still running rather than at teardown. It is a no-op unless
-``NRL_NSYS_WORKER_PATTERNS`` is set. The v1 executor is patched in-process in
-``vllm_worker.py``; both executors share ``build_executor_nsight_config``.
+``NRL_NSYS_WORKER_PATTERNS`` is set. ``vllm_worker.py`` installs the same patch
+in-process, for an EngineCore that runs in the worker's own process.
 """
 
 import logging
@@ -76,7 +76,7 @@ def build_executor_nsight_config(
     capture_range_end: str,
     wait: str | None = None,
 ) -> dict[str, Any]:
-    """Inner-worker nsight config for a vLLM Ray executor (v1 patch and v2 plugin).
+    """Inner-worker nsight config for vLLM's Ray executor.
 
     With ``{"gpu-metrics-devices": "worker"}`` in NRL_NSYS_EXTRA_OPTIONS, each inner
     worker samples the GPU it runs on (see ``_samples_worker_gpu_metrics``).
