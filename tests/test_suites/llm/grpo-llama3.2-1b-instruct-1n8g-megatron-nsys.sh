@@ -74,7 +74,7 @@ START_MARKER=$EXP_DIR/.nsys_start_marker
 touch "$START_MARKER"
 
 list_reports() {  # extra args are passed to find
-    find "${REPORT_ROOTS[@]}" -path '*/logs/nsight/*' -name '*.nsys-rep' -newer "$START_MARKER" "$@" 2>/dev/null
+    find "${REPORT_ROOTS[@]}" -path '*/logs/nsight/*' -name '*.nsys-rep' -newer "$START_MARKER" "$@" 2>/dev/null || true
 }
 count_reports() {
     list_reports | grep -c "/${1}_${NRL_NSYS_PROFILE_STEP_RANGE}_[0-9]*\.nsys-rep$" || true
