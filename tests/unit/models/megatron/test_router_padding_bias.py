@@ -77,15 +77,17 @@ def test_forest_allows_bias_updates_but_keeps_other_router_guards(
     monkeypatch.setattr(
         common,
         "_unwrapped_chunks",
-        lambda _: [SimpleNamespace(modules=lambda: [router])],
+        lambda _: [SimpleNamespace(modules=lambda: [router], config=config)],
     )
-    worker = SimpleNamespace(model=object())
+    worker = SimpleNamespace(
+        model=object(), cfg={"sequence_packing": {"enabled": False}}
+    )
     validate = module.MegatronPolicyWorkerImpl.validate_forest_execution_padding
     if rejected:
         with pytest.raises(ValueError, match="dropless per-token MoE routing"):
-            validate(worker, exclude_padding_from_router_stats=False)
+            validate(worker)
     else:
-        validate(worker, exclude_padding_from_router_stats=False)
+        validate(worker)
     assert config.moe_router_bias_update_rate == overrides.get(
         "moe_router_bias_update_rate", 0.0
     )
@@ -99,12 +101,9 @@ def _unmaskable(*_args, **_kwargs):
 
 
 @pytest.mark.parametrize("critic", [False, True])
-@pytest.mark.parametrize("exclude", [False, True])
-def test_forest_router_exclusion_is_checked_only_when_requested(
-    monkeypatch, critic, exclude
-):
-    """Without the option, a model that cannot mask padding (e.g. chunkwise CP)
-    still runs; with it, setup fails instead of ignoring the option."""
+def test_forest_rejects_model_that_cannot_mask_router_padding(monkeypatch, critic):
+    """A policy or critic with live expert-bias updates that cannot take a padding
+    mask (e.g. chunkwise CP) fails Forest setup."""
     from nemo_rl.models.megatron import common
     from nemo_rl.models.policy.workers import megatron_policy_worker as policy
     from nemo_rl.models.value.workers import megatron_value_worker as value
@@ -124,17 +123,14 @@ def test_forest_router_exclusion_is_checked_only_when_requested(
         worker = SimpleNamespace(model=object(), cfg=packing)
         validate = policy.MegatronPolicyWorkerImpl.validate_forest_execution_padding
 
-    if exclude:
-        with pytest.raises(ValueError, match="exclude_padding_from_router_stats"):
-            validate(worker, exclude_padding_from_router_stats=True)
-    else:
-        validate(worker, exclude_padding_from_router_stats=False)
-        if critic:
-            assert worker._forest_router_padding_mask is False
+    with pytest.raises(ValueError, match="Forest training needs a router padding mask"):
+        validate(worker)
+    if critic:
+        assert worker._forest_router_padding_mask is False
 
 
 @pytest.mark.parametrize("needs_mask", [False, True])
-def test_forest_critic_masks_router_padding_when_requested(monkeypatch, needs_mask):
+def test_forest_critic_masks_router_padding_when_needed(monkeypatch, needs_mask):
     from nemo_rl.models.megatron import common
     from nemo_rl.models.value.workers import megatron_value_worker as value
 
@@ -148,9 +144,7 @@ def test_forest_critic_masks_router_padding_when_requested(monkeypatch, needs_ma
         _forest_router_padding_mask=False,
     )
 
-    value.MegatronValueWorkerImpl.configure_forest_router_padding(
-        worker, exclude_padding_from_router_stats=True
-    )
+    value.MegatronValueWorkerImpl.configure_forest_router_padding(worker)
 
     assert worker._forest_router_padding_mask is needs_mask
 

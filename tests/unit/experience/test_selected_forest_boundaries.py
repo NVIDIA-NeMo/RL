@@ -1309,25 +1309,41 @@ def test_forest_shaping_and_observations_are_per_owner(
         ].item() == pytest.approx(2.0 - (scored_index + 1) / 10)
 
 
-def test_forest_rows_flag_padding_for_router_statistics(forest: ForestCapture) -> None:
+def test_forest_rows_flag_borrowed_inputs_for_router_statistics(
+    forest: ForestCapture,
+) -> None:
     records, _ = forest.capture([None, 0, None])
+    failed, _ = forest.capture([None], owner="failed")
     result = forest.finalizer.finalize_group(
         "group",
-        ["attempt"],
-        [receipt(records, terminal=records[1])],
-        [1.0],
-        mask_sample=[False],
+        ["attempt", "failed"],
+        [
+            receipt(records, terminal=records[1]),
+            {
+                **receipt(failed, terminal=failed[-1]),
+                "capture_key": "failed",
+                "capture_poisoned": True,
+                "failure_reason": "logical_execution_failure",
+            },
+        ],
+        [1.0, 0.0],
+        mask_sample=[False, False],
         fallback_weight_version=7,
         prompt_idx=99,
-        canonical_sample_ids=["group_g0"],
-        logical_selections=[selection(records)],
-        execution_row_multiple=4,
+        canonical_sample_ids=["group_g0", "group_g1"],
+        logical_selections=[selection(records), RolloutSelection((), ())],
     )
+    # The failed owner's row borrows a verified row's input; routers skip it.
+    assert [tag["uses_borrowed_input"] for tag in result.meta.tags] == [
+        False,
+        False,
+        True,
+    ]
     flags = [
         forest.plane.rows["canonical", key][ROUTER_EXCLUDED_ROWS].item()
         for key in result.meta.sample_ids
     ]
-    assert flags == [False, False, True, True]
+    assert flags == [False, False, True]
 
 
 def test_ordinary_finalize_carries_nondefault_voting_fields(

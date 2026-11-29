@@ -233,8 +233,8 @@ def validate_forest_routers(model: Any) -> None:
     Padding rows and failed owners' borrowed inputs run through the model, so
     routing must be dropless and per-token.
     """
-    # By default, padding and borrowed inputs still count toward expert-bias
-    # updates; token_capture.exclude_padding_from_router_stats excludes them.
+    # Workers mask padding and borrowed inputs out of expert-bias statistics via
+    # require_router_padding_exclusion.
     # TODO: Exclude artificial inputs in general; see
     # https://github.com/NVIDIA-NeMo/RL/pull/4519.
     for chunk in _unwrapped_chunks(model):
@@ -291,16 +291,17 @@ def _model_has_chunkwise_cp(model: Any) -> bool:
 
 
 def require_router_padding_exclusion(model: Any, *, pack_sequences: bool) -> bool:
-    """Back token_capture.exclude_padding_from_router_stats on one model.
+    """Keep Forest's artificial rows out of one model's expert-bias statistics.
 
     Returns whether its expert-bias statistics need the padding mask, and
-    raises when the model cannot take one, so the option is never ignored.
+    raises when the model has live expert-bias updates but cannot take one.
     """
     try:
         return _model_needs_router_padding_mask(model, pack_sequences=pack_sequences)
     except ValueError as error:
         raise ValueError(
-            f"token_capture.exclude_padding_from_router_stats=true: {error}"
+            "Forest training needs a router padding mask to keep execution padding "
+            f"and borrowed inputs out of expert-bias statistics: {error}"
         ) from error
 
 

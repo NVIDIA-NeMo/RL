@@ -748,22 +748,19 @@ class MegatronPolicyWorkerImpl(
         """Return the route layout from the initialized Megatron model config."""
         return router_replay_layout(self._get_model_config())
 
-    def validate_forest_execution_padding(
-        self, *, exclude_padding_from_router_stats: bool
-    ) -> None:
+    def validate_forest_execution_padding(self) -> None:
         """Reject unqualified dummy-sensitive routers in the actual loaded model.
 
         Policy/reference logprobs and training use this same model (reference
         inference swaps weights only). Inspect nested routers, not just the outer
         VLM config, after checkpoint settings and provider overrides resolve.
-        With exclude_padding_from_router_stats, also require that the model can
-        mask those rows out of its expert-bias statistics.
+        Also require that the model can mask Forest's artificial rows out of its
+        expert-bias statistics.
         """
         validate_forest_routers(self.model)
-        if exclude_padding_from_router_stats:
-            require_router_padding_exclusion(
-                self.model, pack_sequences=self.cfg["sequence_packing"]["enabled"]
-            )
+        require_router_padding_exclusion(
+            self.model, pack_sequences=self.cfg["sequence_packing"]["enabled"]
+        )
 
     def _get_replica_group(self) -> Optional[Any]:
         """Replica group = TP × CP × PP siblings within this DP rank.

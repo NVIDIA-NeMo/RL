@@ -436,7 +436,6 @@ class SingleControllerActor:
         self._router_excluded_fields: tuple[str, ...] = (
             (ROUTER_EXCLUDED_ROWS,)
             if master_config.token_capture.forest_training
-            and master_config.token_capture.exclude_padding_from_router_stats
             else ()
         )
         self._train_fields += self._router_excluded_fields
