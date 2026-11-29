@@ -33,7 +33,9 @@ def test_release_jobs_get_the_release_key_from_the_protected_environment() -> No
     freeze = _load(GITHUB / "workflows/release-freeze.yml")["jobs"]["code-freeze"]
     for job in (freeze, release["bump"], release["finalize"]):
         assert job["with"]["release-environment"] == "rl-release"
-        assert "RELEASE_APP_PRIVATE_KEY" not in job.get("secrets", {})
+        bindings = job.get("secrets", {})
+        assert isinstance(bindings, dict)
+        assert "RELEASE_APP_PRIVATE_KEY" not in bindings
     assert freeze["with"]["freeze-source-branch"] == "main"
     docs = _load(GITHUB / "workflows/release-docs.yml")["jobs"]["publish-docs"]
     assert docs["environment"]["name"] == "rl-release"
