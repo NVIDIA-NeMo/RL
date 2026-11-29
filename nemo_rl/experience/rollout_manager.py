@@ -2330,7 +2330,6 @@ class RolloutManager:
         effort_config: Optional[EffortLevelsConfig] = None,
         log_full_result_tables: bool = False,
         forest_training: bool = False,
-        execution_row_multiple: int = 1,
         filter_zero_variance_groups: bool = False,
         # Which rows vote in a group's reward statistics. Read only when the filter
         # above is on or a step's rewards are tallied; setup always passes the run's
@@ -2362,7 +2361,6 @@ class RolloutManager:
         # while a colocated engine is in training mode.
         self._request_deadlines = RequestDeadlineRegistry()
         self._forest_training = forest_training
-        self._execution_row_multiple = execution_row_multiple
         if forest_training and not use_nemo_gym:
             raise ValueError("forest training requires the NeMo-Gym rollout path")
 
@@ -2419,11 +2417,6 @@ class RolloutManager:
         # deliberately: the question it answers -- "is the fleet still answering
         # anyone?" -- is about the fleet, not about one prompt's history.
         self._consecutive_infra_drops: int = 0
-
-    @property
-    def execution_row_multiple(self) -> int:
-        """Return the resolved row divisibility used to publish forest groups."""
-        return self._execution_row_multiple
 
     @property
     def stats(self) -> RolloutStats:
@@ -3430,7 +3423,6 @@ class RolloutManager:
                     if self._forest_training
                     else None
                 ),
-                execution_row_multiple=self._execution_row_multiple,
                 resolved_agent_name=resolved_agent_name,
                 attribution_key=attribution_key,
             )

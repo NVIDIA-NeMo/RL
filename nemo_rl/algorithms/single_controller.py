@@ -66,6 +66,7 @@ from typing import (
 )
 
 import ray
+import torch
 from ray.exceptions import RayActorError
 from wandb import Table
 
@@ -181,6 +182,7 @@ from nemo_rl.data_plane.schema import (
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTER_EXCLUDED_ROWS,
+    forest_step_padding_id,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted, is_refit_context_lost
@@ -359,6 +361,10 @@ class SingleControllerActor:
     # rather than raising out of the training loop.
     _tracer: Any = None
 
+    # Declared on the class, like _tracer, so an instance built without __init__ can still time an admission.
+    _admission_gate_wait_started: Optional[float] = None
+    _admission_gate_wait_seconds: float = 0.0
+
     def __init__(
         self,
         master_config: MasterConfig,
@@ -434,6 +440,7 @@ class SingleControllerActor:
             else ()
         )
         self._train_fields += self._router_excluded_fields
+        self._forest_step_row_multiple = actor_args.forest_step_row_multiple
         self._dp_client = actor_args.dp_client
         self._dp_backend = master_config.data_plane["backend"]
         if self._dp_backend == "mooncake_cpu":
@@ -1207,6 +1214,16 @@ class SingleControllerActor:
             assert group_id is not None, "a recorded prompt group has an ID"
             self._rollout_manager.discard_prompt_group(cut, group_id)
 
+    @contextlib.contextmanager
+    def _admission_gate_wait(self) -> Iterator[None]:
+        """Add a wait at the sampler's admission gate to the telemetry total."""
+        self._admission_gate_wait_started = started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._admission_gate_wait_seconds += time.monotonic() - started
+            self._admission_gate_wait_started = None
+
     async def _admit_step(
         self,
         group_ids: list[Optional[str]],
@@ -1218,11 +1235,12 @@ class SingleControllerActor:
             return await self._admit_reserved_prompt_groups(
                 cast(list[str], group_ids), wait_until_admissible=wait_until_admissible
             )
-        if wait_until_admissible is not None:
-            await wait_until_admissible()
-        target_step = await self._sampler.admit(
-            trainer_version_fn=lambda: self._trainer_version
-        )
+        with self._admission_gate_wait():
+            if wait_until_admissible is not None:
+                await wait_until_admissible()
+            target_step = await self._sampler.admit(
+                trainer_version_fn=lambda: self._trainer_version
+            )
         self._rollout_runtime.sampler_stamps_target_steps = True
         self._require_unoccupied_target_step(target_step)
         return target_step
@@ -1262,12 +1280,13 @@ class SingleControllerActor:
             return target_step
 
         if isinstance(self._sampler, TransactionalAdmissionSampler):
-            if wait_until_admissible is not None:
-                await wait_until_admissible()
-            else:
-                await self._sampler.wait_until_admissible(
-                    trainer_version_fn=lambda: self._trainer_version
-                )
+            with self._admission_gate_wait():
+                if wait_until_admissible is not None:
+                    await wait_until_admissible()
+                else:
+                    await self._sampler.wait_until_admissible(
+                        trainer_version_fn=lambda: self._trainer_version
+                    )
             async with self._data_plane_checkpoint_barrier.mutation(
                 "prompt_reservations"
             ) as cut:
@@ -1283,9 +1302,10 @@ class SingleControllerActor:
         async with self._data_plane_checkpoint_barrier.mutation(
             "prompt_reservations"
         ) as cut:
-            target_step = await self._sampler.admit(
-                trainer_version_fn=lambda: self._trainer_version
-            )
+            with self._admission_gate_wait():
+                target_step = await self._sampler.admit(
+                    trainer_version_fn=lambda: self._trainer_version
+                )
             return _commit(cut, target_step)
 
     async def _ray_get(self, obj_ref: Any) -> Any:
@@ -3116,6 +3136,13 @@ class SingleControllerActor:
                         self._rollout_manager.suspend_request_deadlines()
                         await asyncio.to_thread(self._gen.finish_generation)
 
+                    if self._forest_step_row_multiple > 1:
+                        with self._timer.time("data_processing"):
+                            train_meta, pad_meta = await self._pad_forest_step_rows(
+                                train_meta
+                            )
+                        if pad_meta is not None:
+                            consumed_metas.append(pad_meta)
                     if self._trainer_warmup_task is not None:
                         await self._finish_trainer_warmup()
 
@@ -4633,6 +4660,10 @@ class SingleControllerActor:
     ) -> None:
         """Compare generation-engine output with canonical TQ publication."""
         now = time.monotonic()
+        # Count a wait still in progress, so a long one shows before it ends.
+        admission_wait_seconds = self._admission_gate_wait_seconds
+        if self._admission_gate_wait_started is not None:
+            admission_wait_seconds += now - self._admission_gate_wait_started
         counters = self._rollout_manager.telemetry_snapshot()
         barrier = await self._data_plane_checkpoint_barrier.drain_telemetry()
         generation_metrics: dict[str, Any] = {}
@@ -4677,6 +4708,7 @@ class SingleControllerActor:
                 "controller_buffer_capacity_waiters": float(
                     self._buffer_capacity_waiters
                 ),
+                "admission_gate_wait_seconds_total": admission_wait_seconds,
                 "checkpoint_barrier_active": float(barrier.checkpoint_active),
                 "checkpoint_active_mutations": float(barrier.active_mutations),
                 "checkpoint_waiting_mutations": float(barrier.waiting_mutations),
@@ -4687,6 +4719,7 @@ class SingleControllerActor:
                     sum(barrier.blocked_by_kind.values())
                 ),
                 "buffer_occupancy_groups": float(len(self._buffer)),
+                "buffer_ready_groups": float(sum(self._buffer.ready_list)),
             }
         )
         for kind in CHECKPOINT_MUTATION_KINDS:
@@ -5361,6 +5394,68 @@ class SingleControllerActor:
         await asyncio.to_thread(self._value.get_values_from_meta, meta)
         await asyncio.to_thread(self._value.finish_inference)
         return meta.with_fields([self._advantage_cfg.values_field])
+
+    async def _pad_forest_step_rows(
+        self, meta: KVBatchMeta
+    ) -> tuple[KVBatchMeta, Optional[KVBatchMeta]]:
+        """Pad a Forest training batch once to the policy and critic row multiple.
+
+        Pad rows copy the last row under new sample IDs with ``sample_mask``
+        zeroed, so they extend the last group: the advantage stage splits a batch
+        by group only when each group's rows are contiguous. Returns the padded
+        meta and the pad rows' meta for post-step cleanup, or ``(meta, None)``.
+        """
+        num_pad = -meta.size % self._forest_step_row_multiple
+        if num_pad == 0:
+            return meta, None
+        assert meta.tags is not None
+        source = meta.size - 1
+        source_id = meta.sample_ids[source]
+        pad_ids = [forest_step_padding_id(source_id, index) for index in range(num_pad)]
+        # Fetch the source once and write it once per copy, so no data-plane
+        # call repeats a sample ID.
+        fields = await self._call_dp(
+            "get_samples",
+            sample_ids=[source_id],
+            partition_id=meta.partition_id,
+            select_fields=list(meta.fields or []),
+        )
+        fields["sample_mask"] = torch.zeros_like(fields["sample_mask"])
+        # Ownerless padding of the source's dispatch group.
+        tag = (
+            dict(meta.tags[source])
+            | {
+                "logical_rollout_id": None,
+                "logical_slot": None,
+                "segment_index": None,
+                "segment_count": 0,
+                "is_execution_padding": True,
+                "uses_borrowed_input": True,
+            }
+            | {key: 0 for key in VIOLATION_TAG_KEYS if key in meta.tags[source]}
+        )
+        async with self._data_plane_checkpoint_barrier.mutation("other"):
+            for pad_id in pad_ids:
+                await self._call_dp(
+                    "put_samples",
+                    sample_ids=[pad_id],
+                    partition_id=meta.partition_id,
+                    fields=fields,
+                    tags=[dict(tag)],
+                )
+        pad_meta = KVBatchMeta(
+            partition_id=meta.partition_id,
+            task_name=meta.task_name,
+            sample_ids=pad_ids,
+            fields=list(meta.fields or []),
+            sequence_lengths=(
+                [meta.sequence_lengths[source]] * num_pad
+                if meta.sequence_lengths is not None
+                else None
+            ),
+            tags=[dict(tag) for _ in pad_ids],
+        )
+        return meta.concat(pad_meta), pad_meta
 
     async def _value_train_epochs(
         self, metas: list[KVBatchMeta], *, num_epochs: int

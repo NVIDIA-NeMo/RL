@@ -1109,7 +1109,13 @@ class TestSetup:
 
         patched_factories["_build_generation"].side_effect = build_generation
 
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
+        # setup ordering.
+        with patch(
+            "nemo_rl.algorithms.single_controller_utils.config."
+            "_validate_automodel_single_controller_config"
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
@@ -4198,7 +4204,7 @@ def test_forest_router_is_validated_before_rollout_manager(
         trainer.worker_group.run_all_workers_single_data.assert_not_called()
 
 
-def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
+def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None:
     mc = _make_master_config(megatron_enabled=True)
     mc.policy.update(
         sequence_packing={"enabled": True},
@@ -4228,10 +4234,10 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
             return_value=[],
         ),
-        patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
+        patch.object(sc_setup_mod, "RolloutManager"),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert rollout_manager.call_args.kwargs["execution_row_multiple"] == 4
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert actor_args.forest_step_row_multiple == 4
 
 
 @pytest.mark.parametrize("exclude_router_stats", [False, True])
@@ -4257,7 +4263,7 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     events: list[Any] = []
 
     def rollout_manager(**kwargs):
-        events.append(("rollout_manager", kwargs["execution_row_multiple"]))
+        events.append("rollout_manager")
 
     with (
         patch.object(sc_setup_mod, "_build_value", return_value=(value, 0.0)),
@@ -4270,8 +4276,9 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
         ),
         patch.object(sc_setup_mod, "RolloutManager", side_effect=rollout_manager),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert events == [trainer_check, value_check, ("rollout_manager", 3)]
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert events == [trainer_check, value_check, "rollout_manager"]
+    assert actor_args.forest_step_row_multiple == 3
     for consumer, method in (
         (trainer, "validate_forest_execution_padding"),
         (value, "configure_forest_router_padding"),
@@ -5683,6 +5690,33 @@ def test_token_capture_media_dedup_guard_reads_only_the_grpo_config(
         mock_gate.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
+def test_mm_coding_capture_setup_accepts_inherited_visual_base(patched_factories, mode):
+    class _ReachedSeedInitialization(Exception):
+        pass
+
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / f"examples/nemo_gym/mm_coding/mm_coding_{mode}.yaml"
+    register_omegaconf_resolvers()
+    config = MasterConfig.model_validate(
+        OmegaConf.to_container(load_config(recipe), resolve=True)
+    )
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        patch.object(
+            sc_setup_mod, "set_seed", side_effect=_ReachedSeedInitialization
+        ) as seed,
+        pytest.raises(_ReachedSeedInitialization),
+    ):
+        setup_single_controller(
+            config, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    seed.assert_called_once()
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("processor_name", "message"),
     [
@@ -5829,20 +5863,6 @@ def test_minf_image_preprocessing_emits_float32_pixels():
 @pytest.mark.parametrize(
     "backend_cfg",
     [
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 2,
-                "context_parallel_size": 1,
-            }
-        },
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 1,
-                "context_parallel_size": 2,
-            }
-        },
         {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
         {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
     ],
