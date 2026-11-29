@@ -29,7 +29,7 @@ from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
-    from nemo_rl.models.policy import MegatronConfig, PolicyConfig
+    from nemo_rl.models.policy import MegatronConfig
 
 _OPTION = "policy.sequence_packing.share_prefixes"
 
@@ -118,26 +118,3 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
         raise ValueError(
             f"{_OPTION} requires on_policy_distillation.full.enabled=false."
         )
-
-
-def bound_by_full_length(policy_config: PolicyConfig, *, budget_key: str) -> bool:
-    """Whether forwards packed with ``budget_key`` must fit the budget at full length.
-
-    Rows that share a prompt have a packed length, which counts the prompt once, and a
-    full length, which counts it in every row. In a forward with shared prompts,
-    Megatron's multi-token prediction (MTP) runs only in training, and it processes
-    every row at its full length.
-
-    Args:
-        policy_config: The policy config, with the Megatron backend enabled.
-        budget_key: The ``policy.sequence_packing`` token budget the caller packs with:
-            ``"train_mb_tokens"`` or ``"logprob_mb_tokens"``.
-
-    Returns:
-        False for the logprob budget. For the train budget, False only when
-        ``policy.megatron_cfg.mtp_num_layers`` is 0.
-    """
-    if budget_key == "logprob_mb_tokens":
-        return False
-    # An absent key leaves the number of MTP layers to the checkpoint.
-    return policy_config["megatron_cfg"].get("mtp_num_layers") != 0

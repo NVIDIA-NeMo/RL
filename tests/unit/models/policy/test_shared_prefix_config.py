@@ -28,10 +28,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     TokenCaptureConfig,
 )
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
-from nemo_rl.models.policy.shared_prefix import (
-    bound_by_full_length,
-    validate_shared_prefix_config,
-)
+from nemo_rl.models.policy.shared_prefix import validate_shared_prefix_config
 
 OPTION = "policy.sequence_packing.share_prefixes"
 
@@ -237,27 +234,3 @@ def test_rejects_the_full_vocabulary_distillation_loss() -> None:
         ),
     )
     _assert_rejected(master_config, "on_policy_distillation.full.enabled=false.")
-
-
-@pytest.mark.parametrize(
-    ("megatron_cfg", "budget_key", "expected"),
-    [
-        ({"enabled": True, "mtp_num_layers": 2}, "logprob_mb_tokens", False),
-        ({"enabled": True}, "logprob_mb_tokens", False),
-        ({"enabled": True, "mtp_num_layers": 2}, "train_mb_tokens", True),
-        ({"enabled": True}, "train_mb_tokens", True),
-        ({"enabled": True, "mtp_num_layers": 0}, "train_mb_tokens", False),
-    ],
-    ids=[
-        "logprobs with MTP",
-        "logprobs, MTP left to the checkpoint",
-        "train with MTP",
-        "train, MTP left to the checkpoint",
-        "train without MTP",
-    ],
-)
-def test_bound_by_full_length(
-    megatron_cfg: dict[str, Any], budget_key: str, expected: bool
-) -> None:
-    policy_config = {"megatron_cfg": megatron_cfg}
-    assert bound_by_full_length(policy_config, budget_key=budget_key) is expected
