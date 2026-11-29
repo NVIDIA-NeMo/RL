@@ -39,7 +39,6 @@ import contextlib
 import dataclasses
 import hashlib
 import json
-import math
 import os
 import threading
 import time
@@ -82,7 +81,6 @@ from nemo_rl.algorithms.grpo import (
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
-from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.rollout_checkpointing import snapshots as snapshots_module
 from nemo_rl.algorithms.rollout_checkpointing.inventory import (
     capture_reward_settings,
@@ -117,7 +115,6 @@ from nemo_rl.algorithms.single_controller_utils import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     TokenCaptureConfig,
-    forest_execution_row_multiple,
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import SingleControllerActorArgs
@@ -565,7 +562,7 @@ class _FakeDPClient:
 
 @pytest.mark.parametrize("step_padding", ["reject", "allow", "clear"])
 def test_replay_inventory_step_padding(step_padding):
-    """forest_padding_scope=step copies are tolerated or cleared, nothing else."""
+    """Forest step-padding copies are tolerated or cleared, nothing else."""
     # Built with the controller's helper, so the parser must recognise its IDs.
     copies = [forest_step_padding_id("g0-0", index) for index in range(2)]
     dp_client = _FakeDPClient(sample_ids=["g0-0", "g0-1", *copies, "other_pad0"])
@@ -777,8 +774,6 @@ class _RefitRecordingTrainer(_FakeTrainer):
 
 
 class _FakeRolloutManager:
-    execution_row_multiple = 1
-
     def __init__(self, events: Optional[list[str]] = None) -> None:
         self.weight_versions: list[int] = []
         self.next_nemo_gym_task_index = 0
@@ -1176,7 +1171,7 @@ def _data_plane_checkpoint_metadata(
     [
         (True, False, 8, "forest_training mismatch: saved=True, current=False"),
         (False, True, None, "forest_training mismatch: saved=False, current=True"),
-        (True, True, 8, "forest execution padding mismatch: saved=8, current=4"),
+        (True, True, 8, "forest execution padding mismatch: saved=8, current=1"),
     ],
 )
 def test_replay_compatibility_is_checked_without_unfinished_groups(
@@ -1204,7 +1199,6 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
         ),
         SetupTimingMetrics(),
     )
-    actor._rollout_manager.execution_row_multiple = 4
     actor._buffer.load_state_dict = AsyncMock()
     try:
         assert actor._rollout_recovery_ledger.groups() == []
@@ -1283,58 +1277,19 @@ def test_forest_checkpoint_metadata_compatibility(
             )
 
 
-def _forest_consumer(**cfg: Any) -> dict[str, Any]:
-    """A fixed-batch Megatron trainer or critic config as Forest row sizing reads it."""
-    return {
-        "megatron_cfg": {"enabled": True},
-        "dynamic_batching": {"enabled": False},
-        "sequence_packing": {"enabled": False},
-        **cfg,
-    }
-
-
-@pytest.mark.parametrize(
-    ("critic", "current"),
-    [
-        ({}, 12),
-        ({"dp_size": 3}, 36),
-        ({"train_micro_batch_size": 5}, 20),
-        ({"logprob_batch_size": 5}, 60),
-    ],
-)
-def test_forest_ppo_checkpoint_pins_the_critic_row_multiple(
-    tmp_path: Path, critic: dict[str, int], current: int
+@pytest.mark.parametrize("saved_multiple", [1, 12])
+def test_forest_checkpoint_rejects_per_group_padding(
+    tmp_path: Path, saved_multiple: int
 ) -> None:
-    """A PPO checkpoint saves the policy/critic lcm; a critic reshape fails resume."""
+    """Forest saves row multiple 1; resume rejects groups saved with their own padding."""
     mc = _actor_master_config(tmp_path, max_num_steps=1, data_plane_checkpoint=True)
     mc.token_capture.forest_training = True
-    algo_cfg = PPOConfig.model_construct()
-    # Policy and reference forwards: DP 2 x lcm(train 2, logprob 2) = 4.
-    policy = _forest_consumer(train_micro_batch_size=2, logprob_batch_size=2)
-
-    def row_multiple(*, dp_size: int = 1, **cfg: int) -> int:
-        # Critic: DP x lcm(train MBS, logprob_batch_size when set); 1 x 3 by default.
-        value = _forest_consumer(**({"train_micro_batch_size": 3} | cfg))
-        ppo_mc = mc.model_copy(
-            update={"policy": policy, "value": value, "ppo": algo_cfg}
-        )
-        return forest_execution_row_multiple(
-            ppo_mc, algo_cfg, policy_dp=2, value_dp=dp_size
-        )
-
-    policy_only = forest_execution_row_multiple(
-        mc.model_copy(update={"policy": policy}), algo_cfg, policy_dp=2
-    )
-    assert policy_only == 4
-    saved = row_multiple()
-    assert saved == math.lcm(policy_only, 3) == 12
     dp_client = _FakeDPClient()
 
     async def _save() -> None:
         actor = _ACTOR_CLS(
             mc, _make_actor_args(dp_client=dp_client), SetupTimingMetrics()
         )
-        actor._rollout_manager.execution_row_multiple = saved
         try:
             await actor._rollout_snapshots._save_data_plane_checkpoint(
                 str(tmp_path / "tmp_step_1"),
@@ -1350,8 +1305,9 @@ def test_forest_ppo_checkpoint_pins_the_critic_row_multiple(
     asyncio.run(_save())
     metadata = dp_client.save_calls[0]["metadata"]
     assert metadata["forest_training"] is True
-    assert metadata["forest_execution_row_multiple"] == 12
+    assert metadata["forest_execution_row_multiple"] == 1
 
+    metadata["forest_execution_row_multiple"] = saved_multiple
     actor = _ACTOR_CLS(
         mc,
         _make_actor_args(
@@ -1359,15 +1315,13 @@ def test_forest_ppo_checkpoint_pins_the_critic_row_multiple(
         ),
         SetupTimingMetrics(),
     )
-    actor._rollout_manager.execution_row_multiple = row_multiple(**critic)
-    assert actor._rollout_manager.execution_row_multiple == current
     try:
-        if current == saved:
+        if saved_multiple == 1:
             actor._rollout_restorer._validate_forest_checkpoint_metadata()
         else:
             with pytest.raises(
                 ValueError,
-                match=f"forest execution padding mismatch: saved=12, current={current}",
+                match="forest execution padding mismatch: saved=12, current=1",
             ):
                 actor._rollout_restorer._validate_forest_checkpoint_metadata()
     finally:
@@ -2640,8 +2594,6 @@ class TestPeriodicRolloutCheckpoint:
     ) -> None:
         actor = self._actor(tmp_path)
         actor._master_config.token_capture.forest_training = True
-        if step_padding_copy:
-            actor._master_config.token_capture.forest_padding_scope = "step"
         actor._master_config.async_rl.sampler = InOrderSamplerConfig(
             max_lookahead_versions=0
         )
@@ -2711,10 +2663,7 @@ class TestPeriodicRolloutCheckpoint:
             "user_metadata"
         ]
         assert metadata["forest_training"] is True
-        assert (
-            metadata["forest_execution_row_multiple"]
-            == actor._rollout_manager.execution_row_multiple
-        )
+        assert metadata["forest_execution_row_multiple"] == 1
         restored = TQReplayBuffer(
             actor._dp_client,
             _PARTITION_ID,
@@ -4543,7 +4492,6 @@ class TestDataPlaneCheckpoint:
         # mutable controller fields after checkpoint I/O has started.
         actor._trainer_version = 11
         actor._current_epoch = 5
-        actor._rollout_manager.execution_row_multiple = 4
         try:
             metadata = actor._rollout_snapshots._data_plane_checkpoint_metadata(
                 train_steps=3,
@@ -4559,7 +4507,7 @@ class TestDataPlaneCheckpoint:
         assert metadata["loss_normalization"] == "global_token_mean"
         assert metadata["forest_training"] is forest_training
         assert metadata["forest_execution_row_multiple"] == (
-            4 if forest_training else None
+            1 if forest_training else None
         )
 
     def test_saves_authoritative_tq_state_and_metadata_only_replay_index(
@@ -4668,10 +4616,6 @@ class TestDataPlaneCheckpoint:
             buffer_checkpoint=True,
             data_plane_checkpoint=True,
         )
-        # Full checkpoints reject step copies even under scope=step. forest_training
-        # stays False (the validator rejects this pairing) so the fake pump needs no
-        # Forest tags.
-        mc.token_capture.forest_padding_scope = "step"
         sample_ids = ["g0-0", "g0-1"]
         replay_metadata = {
             "schema_version": REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
@@ -6149,10 +6093,6 @@ class TestReplayBufferPersistence:
             buffer_checkpoint=True,
             data_plane_checkpoint=True,
         )
-        # A full checkpoint restore rejects step copies even under scope=step.
-        # forest_training stays False (the validator rejects this pairing) so the
-        # fake run needs no Forest tags.
-        mc.token_capture.forest_padding_scope = "step"
         dp_client = _FakeDPClient(sample_ids=actual_sample_ids)
 
         with pytest.raises(RuntimeError, match=error_fragment):

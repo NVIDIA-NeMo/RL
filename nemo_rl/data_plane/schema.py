@@ -253,23 +253,13 @@ def forest_segment_id(owner_id: str, segment_index: int) -> str:
 
 
 def forest_row_ids(
-    group_id: str,
-    owner_ids: Sequence[str],
-    segment_counts: Sequence[int],
-    *,
-    execution_row_multiple: int,
+    owner_ids: Sequence[str], segment_counts: Sequence[int]
 ) -> tuple[str, ...]:
-    """One publication/cleanup plan: owner segments followed by execution padding."""
-    if type(execution_row_multiple) is not int or execution_row_multiple < 1:
-        raise ValueError("execution_row_multiple must be a positive integer")
-    real_ids = tuple(
+    """One publication/cleanup plan: each owner's segment row IDs, in order."""
+    return tuple(
         forest_segment_id(owner, index)
         for owner, count in zip(owner_ids, segment_counts, strict=True)
         for index in range(count)
-    )
-    return real_ids + tuple(
-        f"{group_id}_pad{index}"
-        for index in range(-len(real_ids) % execution_row_multiple)
     )
 
 

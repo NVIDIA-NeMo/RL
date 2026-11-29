@@ -467,7 +467,7 @@ def test_forest_step_padding_trains_and_clears_copies(monkeypatch, streaming):
     """Step padding: both models see the copies; step cleanup deletes them."""
     ctrl, metas, _ = _ppo_setup(monkeypatch, streaming=streaming, padding=False)
     ctrl._master_config.token_capture = TokenCaptureConfig(
-        enabled=True, forest_training=True, forest_padding_scope="step"
+        enabled=True, forest_training=True
     )
     # Groups hold 3 and 5 real rows: full batch pads 8 to 9, streaming pads 5 to 6.
     ctrl._forest_step_row_multiple = 3

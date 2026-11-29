@@ -87,9 +87,9 @@ async def validate_replay_inventory(
     commits and clears cannot race this inventory read. Restore calls are
     also safe before the rollout and train pumps start any live writers.
 
-    With forest_padding_scope=step, a rollout snapshot taken mid-step also
-    holds that step's padding copies, which no replay group lists:
-    ``step_padding="allow"`` accepts them and ``"clear"`` deletes them.
+    Under Forest, a rollout snapshot taken mid-step also holds that step's
+    padding copies, which no replay group lists: ``step_padding="allow"``
+    accepts them and ``"clear"`` deletes them.
     """
     expected_sample_ids = {
         sample_id

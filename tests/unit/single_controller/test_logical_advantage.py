@@ -132,12 +132,6 @@ def test_forest_selection_config(policy):
         TokenCaptureConfig(forest_training=True, selection_policy="guess")
 
 
-def test_forest_padding_scope_requires_forest_training():
-    TokenCaptureConfig(forest_training=True, forest_padding_scope="step")
-    with pytest.raises(ValueError, match="forest_padding_scope.*forest_training"):
-        TokenCaptureConfig(forest_padding_scope="step")
-
-
 def _controller(
     meta, data, *, grpo=None, loss=None, policy_logprobs_required: bool = False
 ):
@@ -1085,9 +1079,7 @@ def _step_padded(multiple: int = 4):
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._forest_step_row_multiple = multiple
     ctrl._master_config = SimpleNamespace(
-        token_capture=TokenCaptureConfig(
-            forest_training=True, forest_padding_scope="step"
-        )
+        token_capture=TokenCaptureConfig(forest_training=True)
     )
     padded, pad_meta = asyncio.run(ctrl._pad_forest_step_rows(meta))
     return meta, padded, pad_meta, store

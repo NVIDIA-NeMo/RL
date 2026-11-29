@@ -221,7 +221,7 @@ class FinalizedGroup:
     dropped: bool = False
     # Which policy dropped the group, for the caller's log line.
     drop_reason: Optional[str] = None
-    # Real rows that verified vs. real rows in the group; padding is excluded.
+    # Rows that verified vs. all rows in the group.
     # Forest admission uses logical-owner metrics instead. 0/0 on a dropped
     # group (the caller does not read these when dropped is True).
     valid_row_count: int = 0
@@ -247,9 +247,9 @@ def _capture_token_metrics(
 ) -> dict[str, Any]:
     """Count verified output per logical owner, before sample-level filtering.
 
-    Called before execution padding. Invalid owners contribute zero; environment
-    masks do not erase verified generations. Shared ancestors already have zero
-    loss on later paths, and generation_lengths excludes those same owned calls.
+    Invalid owners contribute zero; environment masks do not erase verified
+    generations. Shared ancestors already have zero loss on later paths, and
+    generation_lengths excludes those same owned calls.
     """
     n = len(contexts)
     generated = [0] * n
@@ -885,7 +885,6 @@ class RolloutReassembler:
         loss_multiplier: float = 1.0,
         canonical_sample_ids: Optional[list[str]] = None,
         logical_selections: Optional[list[RolloutSelection]] = None,
-        execution_row_multiple: int = 1,
         reward_checks: Optional[list[RewardChecks | None]] = None,
         reward_log_contexts: Optional[list[RewardLogContext | None]] = None,
     ) -> FinalizedGroup:
@@ -930,10 +929,6 @@ class RolloutReassembler:
         assert len(log_contexts) == len(rollout_ids), (
             "reward_log_contexts must be one per rollout"
         )
-        if type(execution_row_multiple) is not int or execution_row_multiple < 1:
-            raise ValueError("execution_row_multiple must be a positive integer")
-        if logical_selections is None and execution_row_multiple != 1:
-            raise ValueError("execution row padding requires logical Forest segments")
         if logical_selections is not None and loss_multiplier != 1.0:
             raise ValueError("Forest currently requires unit dataset loss_multiplier")
         _group_t0 = time.perf_counter()
@@ -1151,7 +1146,6 @@ class RolloutReassembler:
                     key = f"finalize/truncated_count/{context.agent_name}"
                     metrics[key] = metrics.get(key, 0.0) + truncated
 
-        # Compute before _publish_rows appends execution padding.
         token_metrics = _capture_token_metrics(
             rows,
             [tag["logical_slot"] for tag in logical.tags]
@@ -1167,7 +1161,6 @@ class RolloutReassembler:
         finalized = self._publish_rows(
             group_id,
             rows,
-            rollout_ids,
             slot_agent_names=slot_agent_names,
             mask_sample=mask_sample,
             fallback_weight_version=fallback_weight_version,
@@ -1180,7 +1173,6 @@ class RolloutReassembler:
             reward_truncated=reward_truncated,
             reward_original=reward_original,
             logical=logical,
-            execution_row_multiple=execution_row_multiple,
             canonical_sample_ids=canonical_sample_ids,
             loss_multiplier=loss_multiplier,
         )
@@ -1249,7 +1241,6 @@ class RolloutReassembler:
         self,
         group_id: str,
         rows: list[FinalizedRollout],
-        rollout_ids: list[str],
         *,
         slot_agent_names: Optional[list[Optional[str]]] = None,
         mask_sample: list[bool],
@@ -1263,13 +1254,11 @@ class RolloutReassembler:
         reward_truncated: list[bool],
         reward_original: list[float],
         logical: Optional[_LogicalRows],
-        execution_row_multiple: int,
         canonical_sample_ids: list[str],
         loss_multiplier: float,
     ) -> FinalizedGroup:
         """Shared ordinary/Forest tensorization, single publication, and cleanup."""
         valid_rows = [row for row in rows if row.valid]
-        real_row_count = len(rows)
         if logical is not None:
             if not valid_rows:
                 self._clear_staging(staging_keys)
@@ -1284,49 +1273,14 @@ class RolloutReassembler:
                     drop_reason="Forest group has no verified input layout for dummy rows",
                 )
             planned_ids = forest_row_ids(
-                group_id,
                 canonical_sample_ids,
                 [
                     tag["segment_count"]
                     for tag in logical.tags
                     if tag["segment_index"] == 0
                 ],
-                execution_row_multiple=execution_row_multiple,
             )
-            padding_count = len(planned_ids) - real_row_count
             dummy_layout = valid_rows[0]
-            for ordinal in range(padding_count):
-                rows.append(
-                    replace(
-                        dummy_layout,
-                        rollout_id=planned_ids[real_row_count + ordinal],
-                        valid=False,
-                        reward=0.0,
-                        staging_keys=[],
-                    )
-                )
-                logical.prompt_ids.append([self._pad_token_id])
-                logical.mask_sample.append(True)
-                logical.truncated.append(False)
-                logical.tags.append(
-                    asdict(
-                        LogicalRowTag(
-                            dispatch_group_id=group_id,
-                            logical_group_size=len(rollout_ids),
-                            logical_rollout_id=None,
-                            logical_slot=None,
-                            segment_index=None,
-                            segment_count=0,
-                            is_execution_padding=True,
-                        )
-                    )
-                    | {
-                        "num_invalid_tool_calls": 0,
-                        "num_malformed_thinking": 0,
-                        "num_assistant_messages": 0,
-                    }
-                )
-            metrics["finalize/execution_padding_rows"] = float(padding_count)
             # Failed owners retain their own reward/grouping identity, but
             # logprob forwards need a sound full input/media layout as well.
             layouts = [row if row.valid else dummy_layout for row in rows]
@@ -1494,8 +1448,8 @@ class RolloutReassembler:
                 tag.update(owner_tag)
         if slot_agent_names is not None:
             # grpo.agent_overrides: each row's tag names its rollout's agent
-            # (Forest rows by logical slot). Rows without one, e.g. execution
-            # padding, take the group's agent: a prompt group has one agent.
+            # (Forest rows by logical slot). Rows without one take the group's
+            # agent: a prompt group has one agent.
             group_agent = next((name for name in slot_agent_names if name), None)
             for index, tag in enumerate(tags):
                 slot = tag.get("logical_slot") if logical is not None else index
@@ -1552,7 +1506,7 @@ class RolloutReassembler:
             reward_original=reward_original,
             loss_multiplier=loss_multiplier,
             valid_row_count=len(valid_rows),
-            total_row_count=real_row_count,
+            total_row_count=len(rows),
         )
 
     # ── internals ───────────────────────────────────────────────────────────
@@ -1963,9 +1917,9 @@ class RolloutReassembler:
     ) -> torch.Tensor:
         """[n, max_len, L, K] int16 routes for the group; sentinel elsewhere.
 
-        Padding, placeholder rows, and valid rows whose rebuild carried no
-        routes are all-sentinel: Megatron's replay falls back to its own
-        router for exactly those positions. (L, K) is learned from the first
+        Placeholder rows and valid rows whose rebuild carried no routes are
+        all-sentinel: Megatron's replay falls back to its own router for
+        exactly those positions. (L, K) is learned from the first
         rebuilt row that carries routes and cached for placeholder-only
         groups; a group arriving before any routed row has been seen cannot
         be shaped and fails loudly (unreachable once the first real rollout

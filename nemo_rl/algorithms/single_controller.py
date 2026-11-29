@@ -5390,11 +5390,10 @@ class SingleControllerActor:
     ) -> tuple[KVBatchMeta, Optional[KVBatchMeta]]:
         """Pad a Forest training batch once to the policy and critic row multiple.
 
-        Used with ``token_capture.forest_padding_scope: step``. Pad rows copy
-        the last row under new sample IDs with ``sample_mask`` zeroed, so they
-        extend the last group: the advantage stage splits a batch by group only
-        when each group's rows are contiguous. Returns the padded meta and the
-        pad rows' meta for post-step cleanup, or ``(meta, None)``.
+        Pad rows copy the last row under new sample IDs with ``sample_mask``
+        zeroed, so they extend the last group: the advantage stage splits a batch
+        by group only when each group's rows are contiguous. Returns the padded
+        meta and the pad rows' meta for post-step cleanup, or ``(meta, None)``.
         """
         num_pad = -meta.size % self._forest_step_row_multiple
         if num_pad == 0:
@@ -5412,7 +5411,7 @@ class SingleControllerActor:
             select_fields=list(meta.fields or []),
         )
         fields["sample_mask"] = torch.zeros_like(fields["sample_mask"])
-        # Ownerless padding of the source's dispatch group, as in per-group padding.
+        # Ownerless padding of the source's dispatch group.
         tag = (
             dict(meta.tags[source])
             | {

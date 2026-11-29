@@ -267,10 +267,10 @@ class RolloutRestorer(_UsesRolloutParts):
             validate_forest_checkpoint_metadata(
                 self._resume.data_plane_metadata,
                 forest_training=self._master_config.token_capture.forest_training,
+                # Forest groups publish unpadded, so a checkpoint saved with
+                # per-group padding (multiple > 1) fails here.
                 execution_row_multiple=(
-                    self._rollout_manager.execution_row_multiple
-                    if self._master_config.token_capture.forest_training
-                    else None
+                    1 if self._master_config.token_capture.forest_training else None
                 ),
             )
 

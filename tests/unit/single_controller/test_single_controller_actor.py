@@ -511,8 +511,8 @@ def test_grpo_ignores_microbatch_sizes_when_the_consumer_bins_its_own(
     validate_grpo_chunk_cap_alignment(config, 2)
 
 
-def test_forest_is_exempt_because_its_groups_are_padded_to_execution_rows() -> None:
-    """Forest's producer pads each group to the policy execution row multiple.
+def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> None:
+    """Forest pads each training batch to the policy execution row multiple.
 
     Its logical group count is therefore not its physical row count, so the
     sample arithmetic this guard does would be measuring the wrong thing.

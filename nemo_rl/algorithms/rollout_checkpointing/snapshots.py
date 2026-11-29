@@ -364,10 +364,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
             "loss_normalization": self._master_config.loss_fn.resolved_normalization,
             "mode": "authoritative" if replay_metadata is not None else "shadow",
             "forest_training": self._master_config.token_capture.forest_training,
+            # Forest groups publish unpadded; restore rejects a saved multiple > 1.
             "forest_execution_row_multiple": (
-                self._rollout_manager.execution_row_multiple
-                if self._master_config.token_capture.forest_training
-                else None
+                1 if self._master_config.token_capture.forest_training else None
             ),
         }
         if replay_metadata is not None:
@@ -635,8 +634,7 @@ class RolloutSnapshotter(_UsesRolloutParts):
                     step_padding=(
                         "allow"
                         if snapshot
-                        and self._master_config.token_capture.forest_padding_scope
-                        == "step"
+                        and self._master_config.token_capture.forest_training
                         else "reject"
                     ),
                 )
