@@ -366,6 +366,28 @@ def test_offload_releases_moe_dispatcher_state_before_empty_cache(monkeypatch, e
 
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize("entry", ["offload_before_refit", "offload_after_refit"])
+def test_offload_empties_activation_host_cache(monkeypatch, entry):
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = nn.Linear(2, 2)
+    worker.optimizer = None
+    worker.move_to_cpu = lambda model: model
+    worker._activation_offload = MagicMock()
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: MagicMock())
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a, **k: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a, **k: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    getattr(AutomodelPolicyWorkerImpl, entry)(worker)
+
+    worker._activation_offload.empty_host_cache.assert_called_once_with()
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 def test_update_moe_gate_bias_called_when_supported():
     worker = object.__new__(AutomodelPolicyWorkerImpl)
     worker.model = MagicMock()

@@ -36,7 +36,8 @@ def _storage_key(tensor: torch.Tensor) -> int:
 def _is_offloadable(tensor: torch.Tensor) -> bool:
     """Return whether ``tensor`` is a plain CUDA tensor worth moving to the host.
 
-    Parameters and views of them, and tensor subclasses such as DTensor, are skipped.
+    Parameters and views of them, expanded views, and tensor subclasses such as
+    DTensor are skipped.
     """
     base = tensor._base if tensor._base is not None else tensor
     return (
@@ -44,7 +45,12 @@ def _is_offloadable(tensor: torch.Tensor) -> bool:
         and type(base) is torch.Tensor
         and tensor.is_cuda
         and tensor.layout == torch.strided
+        and not any(
+            size > 1 and stride == 0
+            for size, stride in zip(tensor.shape, tensor.stride())
+        )
         and tensor.numel() * tensor.element_size() >= MIN_OFFLOAD_BYTES
+        and tensor.untyped_storage().nbytes() >= MIN_OFFLOAD_BYTES
     )
 
 
@@ -101,14 +107,14 @@ class ActivationCpuOffload(saved_tensors_hooks):
         Args:
             model: Model whose parameters must not be offloaded.
         """
-        # FSDP swaps sharded and unsharded parameters in place under these names, so
-        # they are looked up again on every pack.
+        # FSDP swaps sharded and unsharded parameters in place inside _parameters, so
+        # each slot is read again on pack.
         self._parameter_slots = [
-            (module, name)
+            (module._parameters, name)
             for module in model.modules()
             for name, _ in module.named_parameters(recurse=False)
         ]
-        # id(parameter) -> (weak reference to it, its storage key).
+        # id(parameter) -> (weak reference to it, its storage key), cleared on exit.
         self._parameter_storage_keys: dict[
             int, tuple[weakref.ref[torch.Tensor], int]
         ] = {}
@@ -120,12 +126,14 @@ class ActivationCpuOffload(saved_tensors_hooks):
     def __enter__(self) -> None:
         """Start a forward pass with no host copies to reuse."""
         self._copies.clear()
+        self._parameter_storage_keys.clear()
         super().__enter__()
 
     def __exit__(self, *args: Any) -> None:
-        """Drop the references to this forward's host copies; autograd keeps its own."""
+        """Drop per-forward caches; autograd keeps its own references to host copies."""
         super().__exit__(*args)
         self._copies.clear()
+        self._parameter_storage_keys.clear()
 
     def empty_host_cache(self) -> None:
         """Return the process's cached, unused pinned host memory to the system.
@@ -136,12 +144,14 @@ class ActivationCpuOffload(saved_tensors_hooks):
         """
         # A cached block is released only once the copies that used it have finished.
         torch.cuda.synchronize()
-        torch.accelerator.empty_host_cache()
+        empty_cache = getattr(
+            torch.accelerator, "empty_host_cache", torch._C._host_emptyCache
+        )
+        empty_cache()
 
-    def _parameter_storages(self) -> set[int]:
-        keys = set()
-        for module, name in self._parameter_slots:
-            param = getattr(module, name)
+    def _is_parameter_storage(self, storage_key: int) -> bool:
+        for params, name in self._parameter_slots:
+            param = params.get(name)
             if param is None:
                 continue
             cached = self._parameter_storage_keys.get(id(param))
@@ -151,8 +161,9 @@ class ActivationCpuOffload(saved_tensors_hooks):
                     local = param.to_local() if isinstance(param, DTensor) else param
                 cached = (weakref.ref(param), _storage_key(local))
                 self._parameter_storage_keys[id(param)] = cached
-            keys.add(cached[1])
-        return keys
+            if cached[1] == storage_key:
+                return True
+        return False
 
     def _pack(self, tensor: torch.Tensor) -> torch.Tensor | _OffloadedTensor:
         """Copy ``tensor`` to the host once, unless it stays on the GPU."""
@@ -161,9 +172,8 @@ class ActivationCpuOffload(saved_tensors_hooks):
             tensor_ref, version, packed = cached
             if tensor_ref() is tensor and version == tensor._version:
                 return packed
-        if (
-            not _is_offloadable(tensor)
-            or _storage_key(tensor) in self._parameter_storages()
+        if not _is_offloadable(tensor) or self._is_parameter_storage(
+            _storage_key(tensor)
         ):
             return tensor
         packed = _copy_to_host(tensor)

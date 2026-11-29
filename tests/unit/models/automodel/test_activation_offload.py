@@ -142,6 +142,39 @@ def test_parameters_their_aliases_and_small_tensors_stay_on_gpu():
             assert offload.pack_hook(tensor) is tensor
 
 
+def test_expanded_views_stay_on_gpu_while_size_one_zero_stride_offloads():
+    small_expanded = torch.randn(1, 1024, device="cuda").expand(1024, 1024)
+    large_expanded = torch.randn(1, 512, 512, device="cuda").expand(4, 512, 512)
+    # A size-1 dim with stride 0 has no broadcasting and should still offload.
+    singleton_dim = torch.as_strided(
+        torch.randn(512, 512, device="cuda"),
+        size=(1, 512, 512),
+        stride=(0, 512, 1),
+    )
+    offload = ActivationCpuOffload(nn.Module())
+
+    with offload:
+        assert offload.pack_hook(small_expanded) is small_expanded
+        assert offload.pack_hook(large_expanded) is large_expanded
+        packed = offload.pack_hook(singleton_dim)
+
+    assert not isinstance(packed, torch.Tensor)
+    assert packed[1].is_pinned()
+    torch.testing.assert_close(_unpack(packed), singleton_dim, rtol=0, atol=0)
+
+
+def test_parameter_storage_cache_is_cleared_after_forward():
+    model = nn.Linear(1024, 1024, bias=False).cuda()
+    offload = ActivationCpuOffload(model)
+    activation = torch.randn(1024, 1024, device="cuda")
+
+    with offload:
+        offload.pack_hook(activation)
+        assert offload._parameter_storage_keys
+
+    assert not offload._parameter_storage_keys
+
+
 def test_a_parameter_registered_after_construction_stays_on_gpu():
     model = nn.Linear(1024, 1024, bias=False).cuda()
     offload = ActivationCpuOffload(model)

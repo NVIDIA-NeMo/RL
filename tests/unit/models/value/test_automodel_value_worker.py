@@ -118,6 +118,25 @@ def test_right_shift_loss_wrapper_shifts_logits_and_delegates_attributes():
     assert wrapper.aggregation_type == inner.aggregation_type
 
 
+def test_value_worker_finish_training_empties_activation_host_cache(monkeypatch):
+    from nemo_rl.models.value.workers.automodel_value_worker import (
+        AutomodelValueWorkerImpl,
+    )
+
+    worker = object.__new__(AutomodelValueWorkerImpl)
+    worker.model = torch.nn.Linear(2, 2)
+    worker.optimizer = None
+    worker.cpu_offload = False
+    worker.move_to_cpu = lambda model: model
+    worker._activation_offload = MagicMock()
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    AutomodelValueWorkerImpl.finish_training(worker)
+
+    worker._activation_offload.empty_host_cache.assert_called_once_with()
+
+
 def test_cp_value_postprocessors_gather_before_right_shift():
     """Inference and loss paths shift only after the CP sharder restores order."""
     from nemo_rl.models.automodel.train import LossPostProcessor, ScorePostProcessor

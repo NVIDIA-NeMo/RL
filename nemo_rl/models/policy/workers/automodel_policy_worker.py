@@ -433,6 +433,8 @@ class AutomodelPolicyWorkerImpl(
     AbstractPolicyWorker,
     ColocatablePolicyInterface,
 ):
+    _activation_offload: Optional[ActivationCpuOffload] = None
+
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs.
 
@@ -885,8 +887,6 @@ class AutomodelPolicyWorkerImpl(
             # dynamic batch and sequence dims causes alot of fragmentation, so clear
             # the memory allocator before moving on
             torch.cuda.empty_cache()
-            if self._activation_offload is not None:
-                self._activation_offload.empty_host_cache()
 
             # Aggregate training statistics across microbatches and ranks
             metrics = aggregate_training_statistics(
@@ -1653,6 +1653,8 @@ class AutomodelPolicyWorkerImpl(
         release_moe_dispatcher_state(self.model)
         gc.collect()
         torch.cuda.empty_cache()
+        if self._activation_offload is not None:
+            self._activation_offload.empty_host_cache()
 
     @torch.no_grad()
     @wrap_with_nvtx_name("automodel_policy_worker/offload_after_refit")

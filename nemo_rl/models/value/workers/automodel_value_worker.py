@@ -88,6 +88,8 @@ class RightShiftLossWrapper:
 # Classes with @ray.remote can't be inherited from, so we split the implementation out.
 # This is useful when using worker extension classes.
 class AutomodelValueWorkerImpl(AbstractPolicyWorker):
+    _activation_offload: Optional[ActivationCpuOffload] = None
+
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs."""
         if torch.distributed.is_initialized():
@@ -410,8 +412,6 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
                 self.scheduler.step()
             # Clear cache
             torch.cuda.empty_cache()
-            if self._activation_offload is not None:
-                self._activation_offload.empty_host_cache()
 
             # Aggregate training statistics
             metrics = aggregate_training_statistics(
@@ -530,6 +530,8 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
 
         gc.collect()
         torch.cuda.empty_cache()
+        if self._activation_offload is not None:
+            self._activation_offload.empty_host_cache()
 
     def finish_inference(self) -> None:
         """Offload value model parameters after inference."""
