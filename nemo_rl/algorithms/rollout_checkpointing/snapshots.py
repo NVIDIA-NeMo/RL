@@ -363,10 +363,15 @@ class RolloutSnapshotter(_UsesRolloutParts):
             "sampler_name": self._async_cfg.sampler.name,
             "loss_normalization": self._master_config.loss_fn.resolved_normalization,
             "mode": "authoritative" if replay_metadata is not None else "shadow",
-            "forest_training": self._master_config.token_capture.forest_training,
+            "forest_training": self._master_config.token_capture.forest.enabled,
             "forest_execution_row_multiple": (
                 self._rollout_manager.execution_row_multiple
-                if self._master_config.token_capture.forest_training
+                if self._master_config.token_capture.forest.enabled
+                else None
+            ),
+            "forest_penalty_scope": (
+                self._master_config.token_capture.forest.penalty_scope
+                if self._master_config.token_capture.forest.enabled
                 else None
             ),
         }

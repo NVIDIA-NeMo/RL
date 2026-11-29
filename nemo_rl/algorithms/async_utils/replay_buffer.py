@@ -148,6 +148,9 @@ class DataPlaneCheckpointMetadata(TypedDict):
     rollout_recovery_group_count: NotRequired[int]
     forest_training: NotRequired[bool]
     forest_execution_row_multiple: NotRequired[int | None]
+    # token_capture.forest.penalty_scope; None without Forest. Absent from
+    # checkpoints written before the field existed.
+    forest_penalty_scope: NotRequired[str | None]
     # opd_full only: checkpoint path per teacher_index.
     opd_full_teacher_checkpoints: NotRequired[list[str]]
     # Resolved loss_fn normalization the buffered rows were prepared for.
@@ -160,8 +163,9 @@ def validate_forest_checkpoint_metadata(
     *,
     forest_training: bool,
     execution_row_multiple: int | None,
+    penalty_scope: str | None,
 ) -> None:
-    """Reject changes to the interpretation or padding of restored rollout rows."""
+    """Reject changes to the interpretation, padding or rewards of restored rows."""
     schema = metadata.get("rollout_recovery_schema_version")
     if forest_training and type(schema) is int and schema < 5:
         raise ValueError(
@@ -192,6 +196,16 @@ def validate_forest_checkpoint_metadata(
         raise ValueError(
             "Checkpoint forest execution padding mismatch: "
             f"saved={saved_multiple!r}, current={execution_row_multiple!r}"
+        )
+    # Forest checkpoints from before the key used the default scope.
+    saved_scope = metadata.get(
+        "forest_penalty_scope", "scored_segment" if saved_mode else None
+    )
+    if saved_scope != penalty_scope:
+        raise ValueError(
+            "Checkpoint forest penalty_scope mismatch: "
+            f"saved={saved_scope!r}, current={penalty_scope!r}; buffered rows "
+            "would keep the saved reward rule"
         )
 
 

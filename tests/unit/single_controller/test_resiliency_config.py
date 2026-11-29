@@ -37,6 +37,7 @@ from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     FleetHealthConfig,
+    ForestConfig,
     GenerationRouterConfig,
     MasterConfig,
     RefitActorConfig,
@@ -115,10 +116,10 @@ def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
 
 def test_single_forward_threshold_rejected_for_forest_training() -> None:
     cfg = _single_forward_config()
-    # enabled=True so the "forest_training requires token_capture.enabled"
+    # enabled=True so the "forest.enabled requires token_capture.enabled"
     # check cannot stand in for the in-loss rejection.
     cfg.token_capture = TokenCaptureConfig.model_construct(
-        enabled=True, forest_training=True
+        enabled=True, forest=ForestConfig(enabled=True)
     )
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
         validate_single_controller_config(cfg)

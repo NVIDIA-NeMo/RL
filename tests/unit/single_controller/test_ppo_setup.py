@@ -54,6 +54,7 @@ from nemo_rl.algorithms.single_controller_utils import (
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
     algo_config,
     logprob_passes_required,
     validate_single_controller_config,
@@ -724,7 +725,7 @@ class TestPPOValidation:
         }
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.token_capture.enabled = True
-        mc.token_capture.forest_training = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
         with pytest.raises(
             ValueError, match="Forest training does not support grpo.length_penalty"
         ):

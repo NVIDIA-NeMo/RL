@@ -46,7 +46,7 @@ import warnings
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -114,6 +114,8 @@ from nemo_rl.algorithms.single_controller_utils import (
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    ForestConfigDisabled,
     TokenCaptureConfig,
     forest_execution_row_multiple,
     validate_single_controller_config,
@@ -809,6 +811,7 @@ class _FakeTQBuffer:
         self.target_step_list = [
             group["target_step"] for group in self._metadata_state["groups"]
         ]
+        self.ready_list: list[bool] = []
         self.load_return = load_return
         self.metadata_state_dict_calls: list[int] = []
         self.load_calls: list[dict[str, Any]] = []
@@ -1116,7 +1119,9 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 ) -> None:
     """Finished replay groups must not bypass validation through an empty ledger."""
     config = _actor_master_config(tmp_path, token_capture_enabled=capture_enabled)
-    config.token_capture.forest_training = current_mode
+    config.token_capture.forest = (
+        ForestConfig(enabled=True) if current_mode else ForestConfigDisabled()
+    )
     metadata = _data_plane_checkpoint_metadata(group_count=1)
     metadata.update(
         rollout_recovery_schema_version=ROLLOUT_RECOVERY_SCHEMA_VERSION,
@@ -1199,14 +1204,63 @@ def test_forest_checkpoint_metadata_compatibility(
     multiple: int | None,
     error: str | None,
 ) -> None:
+    scope = "scored_segment" if mode else None
     if error is None:
         validate_forest_checkpoint_metadata(
-            metadata, forest_training=mode, execution_row_multiple=multiple
+            metadata,
+            forest_training=mode,
+            execution_row_multiple=multiple,
+            penalty_scope=scope,
         )
     else:
         with pytest.raises(ValueError, match=error):
             validate_forest_checkpoint_metadata(
-                metadata, forest_training=mode, execution_row_multiple=multiple
+                metadata,
+                forest_training=mode,
+                execution_row_multiple=multiple,
+                penalty_scope=scope,
+            )
+
+
+@pytest.mark.parametrize(
+    ("saved", "current", "error"),
+    [
+        ({}, "scored_segment", None),
+        ({}, "all_segments", "saved='scored_segment', current='all_segments'"),
+        ({"forest_penalty_scope": "all_segments"}, "all_segments", None),
+        (
+            {"forest_penalty_scope": "scored_segment"},
+            "all_segments",
+            "saved='scored_segment', current='all_segments'",
+        ),
+        (
+            {"forest_penalty_scope": "all_segments"},
+            "scored_segment",
+            "saved='all_segments', current='scored_segment'",
+        ),
+    ],
+)
+def test_forest_checkpoint_rejects_a_changed_penalty_scope(
+    saved: dict[str, str], current: str, error: str | None
+) -> None:
+    metadata = cast(
+        DataPlaneCheckpointMetadata,
+        {"forest_training": True, "forest_execution_row_multiple": 4, **saved},
+    )
+    if error is None:
+        validate_forest_checkpoint_metadata(
+            metadata,
+            forest_training=True,
+            execution_row_multiple=4,
+            penalty_scope=current,
+        )
+    else:
+        with pytest.raises(ValueError, match=f"penalty_scope mismatch: {error}"):
+            validate_forest_checkpoint_metadata(
+                metadata,
+                forest_training=True,
+                execution_row_multiple=4,
+                penalty_scope=current,
             )
 
 
@@ -1234,7 +1288,7 @@ def test_forest_ppo_checkpoint_pins_the_critic_row_multiple(
 ) -> None:
     """A PPO checkpoint saves the policy/critic lcm; a critic reshape fails resume."""
     mc = _actor_master_config(tmp_path, max_num_steps=1, data_plane_checkpoint=True)
-    mc.token_capture.forest_training = True
+    mc.token_capture.forest = ForestConfig(enabled=True)
     algo_cfg = PPOConfig.model_construct()
     # Policy and reference forwards: DP 2 x lcm(train 2, logprob 2) = 4.
     policy = _forest_consumer(train_micro_batch_size=2, logprob_batch_size=2)
@@ -2565,7 +2619,7 @@ class TestPeriodicRolloutCheckpoint:
         self, tmp_path: Path, anchor_step: int, claimed: bool
     ) -> None:
         actor = self._actor(tmp_path)
-        actor._master_config.token_capture.forest_training = True
+        actor._master_config.token_capture.forest = ForestConfig(enabled=True)
         actor._master_config.async_rl.sampler = InOrderSamplerConfig(
             max_lookahead_versions=0
         )
@@ -3241,6 +3295,9 @@ class TestPeriodicRolloutCheckpoint:
 
         async def sample_twice() -> None:
             await actor._log_rollout_throughput_metrics(emit=False)
+            actor._admission_gate_wait_seconds = 7.0
+            actor._admission_gate_wait_started = 15.0
+            actor._buffer.ready_list = [True, False, True]
             actor._rollout_completion_durations_s.extend([2.0, 4.0])
             actor._rollout_queue_wait_durations_s.extend([1.0, 3.0])
             await actor._log_rollout_throughput_metrics()
@@ -3271,6 +3328,8 @@ class TestPeriodicRolloutCheckpoint:
         assert logged["group_completion_seconds_p50"] == pytest.approx(2.0)
         assert logged["group_completion_seconds_p95"] == pytest.approx(4.0)
         assert logged["group_queue_wait_seconds_p95"] == pytest.approx(3.0)
+        assert logged["admission_gate_wait_seconds_total"] == pytest.approx(12.0)
+        assert logged["buffer_ready_groups"] == 2
         assert "rollout_throughput_metrics=" not in capsys.readouterr().out
 
     @pytest.mark.parametrize(
@@ -4399,7 +4458,9 @@ class TestDataPlaneCheckpoint:
             ),
             SetupTimingMetrics(),
         )
-        actor._master_config.token_capture.forest_training = damage != "mode"
+        actor._master_config.token_capture.forest = (
+            ForestConfig(enabled=True) if damage != "mode" else ForestConfigDisabled()
+        )
         actor._dataloader = SimpleNamespace(dataset={7: {"idx": 7}})
         attach_rollout_checkpointing(actor)
         try:
@@ -4446,7 +4507,9 @@ class TestDataPlaneCheckpoint:
         save_state.trainer_version = 7
         save_state.current_epoch = 2
         dp_client = _FakeDPClient()
-        mc.token_capture.forest_training = forest_training
+        mc.token_capture.forest = (
+            ForestConfig(enabled=True) if forest_training else ForestConfigDisabled()
+        )
 
         actor = _ACTOR_CLS(
             mc,
@@ -4474,6 +4537,9 @@ class TestDataPlaneCheckpoint:
         assert metadata["forest_training"] is forest_training
         assert metadata["forest_execution_row_multiple"] == (
             4 if forest_training else None
+        )
+        assert metadata["forest_penalty_scope"] == (
+            "scored_segment" if forest_training else None
         )
 
     def test_saves_authoritative_tq_state_and_metadata_only_replay_index(

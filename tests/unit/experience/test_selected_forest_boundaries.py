@@ -825,12 +825,7 @@ def test_forest_text_checks_read_the_scored_response(forest, final_text, empty):
     )
     assert "response" not in processed["full_result"]
     assert processed["scored_text_checks"] == (False, empty)
-    checks = compute_reward_checks(
-        processed["full_result"],
-        {},
-        None,
-        text_checks=processed["scored_text_checks"],
-    )
+    checks = compute_reward_checks({}, None, processed["scored_text_checks"])
     assert checks.empty_final_answer is empty
     assert not checks.duplicated_reasoning
 

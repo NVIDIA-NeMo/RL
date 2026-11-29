@@ -26,6 +26,7 @@ from collections.abc import Callable, Container, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from nemo_rl.environments.call_selection import flatten_transition_snapshots
 from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
 from nemo_rl.experience.metric_utils import calculate_single_metric
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig, LengthPenaltyInput
@@ -474,23 +475,18 @@ def scored_text_checks(result: dict[str, Any]) -> tuple[bool, bool]:
     """Duplicated-reasoning and empty-final-answer checks on the scored response."""
     response = result.get("response")
     output = response.get("output", []) if isinstance(response, dict) else []
+    if isinstance(response, dict) and response.get("contains_transitions"):
+        output = flatten_transition_snapshots(output)
     return has_duplicated_reasoning(output), has_empty_final_answer(output)
 
 
 def compute_reward_checks(
-    result: dict[str, Any],
     row: dict[str, Any],
     effort_config: EffortLevelsConfig | None,
-    text_checks: tuple[bool, bool] | None = None,
+    text_checks: tuple[bool, bool],
 ) -> RewardChecks:
-    """Evaluate available checks before sealing, without changing the raw reward.
-
-    ``text_checks`` comes from ``scored_text_checks`` when the caller no longer
-    holds the scored response (Forest results carry scalar fields only).
-    """
-    duplicated, empty = (
-        text_checks if text_checks is not None else scored_text_checks(result)
-    )
+    """Combine the scored-response text checks with the prompt's effort check."""
+    duplicated, empty = text_checks
     return RewardChecks(
         duplicated,
         empty,

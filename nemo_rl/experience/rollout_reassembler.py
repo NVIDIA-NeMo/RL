@@ -426,9 +426,7 @@ class RolloutReassembler:
         thinking_tags: Sequence[str] | None = None,
         top_logprobs: int = 0,
         stamp_agent_names: bool = False,
-        forest_penalty_scope: Literal["scored_segment", "all_segments"] = (
-            "scored_segment"
-        ),
+        forest_penalty_scope: Literal["scored_segment", "all_segments"] | None = None,
     ) -> None:
         self._reward_penalty_config = reward_penalty_config
         self._forest_penalty_scope = forest_penalty_scope

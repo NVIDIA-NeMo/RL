@@ -149,8 +149,8 @@ class RolloutReassemblerActorConfig:
     # media rows in this geometry for groups without media), ``None`` otherwise.
     media_columns: Optional[MediaColumnSpec]
     top_logprobs: int
-    # ``token_capture.forest_penalty_scope``.
-    forest_penalty_scope: Literal["scored_segment", "all_segments"]
+    # ``token_capture.forest.penalty_scope``; None without Forest.
+    forest_penalty_scope: Literal["scored_segment", "all_segments"] | None
     # grpo.agent_overrides is set: stamp rows with their agent name.
     stamp_agent_names: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None

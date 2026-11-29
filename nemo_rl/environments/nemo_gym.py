@@ -1172,16 +1172,18 @@ class NemoGym(EnvironmentInterface):
         self.cfg = cfg
         capture_config = cfg.get("token_capture")
         self._forest_training = bool(
-            capture_config and capture_config.get("forest_training")
+            capture_config and capture_config["forest"]["enabled"]
         )
         if self._forest_training and not capture_config.get("enabled"):
             raise ValueError("forest training requires external token capture")
         # Setup passes the schema-resolved config; defaults live on that schema.
         self._selection_policy = (
-            capture_config["selection_policy"] if self._forest_training else None
+            capture_config["forest"]["selection_policy"]
+            if self._forest_training
+            else None
         )
         self._max_rows_per_rollout = (
-            capture_config["max_rows_per_rollout"]
+            capture_config["forest"]["max_rows_per_rollout"]
             if capture_config and self._forest_training
             else None
         )

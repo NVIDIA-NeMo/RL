@@ -239,7 +239,9 @@ def _controller(
     controller._master_config = SimpleNamespace(
         grpo=controller._algo_cfg,
         checkpointing=CheckpointingConfig.model_construct(load_replay_buffer=True),
-        token_capture=SimpleNamespace(enabled=False, forest_training=False),
+        token_capture=SimpleNamespace(
+            enabled=False, forest=SimpleNamespace(enabled=False)
+        ),
         loss_fn=SimpleNamespace(resolved_normalization="global_token_mean"),
     )
     controller._dataloader = loader

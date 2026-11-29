@@ -84,6 +84,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageStageConfig,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    ForestConfigDisabled,
     RolloutCheckpointConfig,
     RolloutRecoveryConfig,
     TokenCaptureConfig,
@@ -430,7 +432,8 @@ def _make_forest_master_config() -> MasterConfig:
         env={"should_use_nemo_gym": True},
         sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
     )
-    mc.token_capture.enabled = mc.token_capture.forest_training = True
+    mc.token_capture.enabled = True
+    mc.token_capture.forest = ForestConfig(enabled=True)
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.policy.update(
         sequence_packing={"enabled": False},
@@ -1109,7 +1112,13 @@ class TestSetup:
 
         patched_factories["_build_generation"].side_effect = build_generation
 
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
+        # setup ordering.
+        with patch(
+            "nemo_rl.algorithms.single_controller_utils.config."
+            "_validate_automodel_single_controller_config"
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
@@ -3382,6 +3391,7 @@ class TestSetup:
         assert actor_config.pad_token_id == 9
         assert actor_config.capture_media is with_processor
         assert actor_config.effort_config == effort
+        assert actor_config.forest_penalty_scope is None
         # Only the malformed-think-tag penalty needs a finalizer-side tokenizer.
         if think_tag_penalty:
             assert actor_config.reward_penalty_config.penalize_malformed_think_tag
@@ -4151,7 +4161,12 @@ def test_forest_router_is_validated_before_rollout_manager(
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=forest_training)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True,
+        forest=ForestConfig(enabled=True)
+        if forest_training
+        else ForestConfigDisabled(),
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4212,7 +4227,9 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True, penalty_scope="all_segments")
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4226,18 +4243,21 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
         patch(
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
             return_value=[],
-        ),
+        ) as create_finalizers,
         patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
     ):
         setup_single_controller(mc, MagicMock(pad_token_id=0))
     assert rollout_manager.call_args.kwargs["execution_row_multiple"] == 4
+    assert create_finalizers.call_args.args[1].forest_penalty_scope == "all_segments"
 
 
 def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     patched_factories,
 ) -> None:
     mc = _forest_ppo_config(_make_forest_master_config())
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
     trainer.sharding_annotations.get_axis_size.return_value = 1
@@ -5390,7 +5410,9 @@ def test_load_opd_full_teacher_lm_heads_loads_one_head_per_unique_teacher(monkey
 @pytest.fixture
 def forest_config():
     mc = _make_master_config(megatron_enabled=True)
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.env = {"should_use_nemo_gym": True}
     mc.policy.update(
@@ -5496,7 +5518,7 @@ def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
 )
 def test_forest_startup_accepts_reward_penalties(forest_config, scope, penalties):
     forest_config.reward_penalties = RewardPenaltyConfig(**penalties)
-    forest_config.token_capture.forest_penalty_scope = scope
+    forest_config.token_capture.forest.penalty_scope = scope
     validate_single_controller_config(forest_config)
 
 
@@ -5687,6 +5709,33 @@ def test_token_capture_media_dedup_guard_reads_only_the_grpo_config(
         mock_gate.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
+def test_mm_coding_capture_setup_accepts_inherited_visual_base(patched_factories, mode):
+    class _ReachedSeedInitialization(Exception):
+        pass
+
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / f"examples/nemo_gym/mm_coding/mm_coding_{mode}.yaml"
+    register_omegaconf_resolvers()
+    config = MasterConfig.model_validate(
+        OmegaConf.to_container(load_config(recipe), resolve=True)
+    )
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        patch.object(
+            sc_setup_mod, "set_seed", side_effect=_ReachedSeedInitialization
+        ) as seed,
+        pytest.raises(_ReachedSeedInitialization),
+    ):
+        setup_single_controller(
+            config, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    seed.assert_called_once()
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("processor_name", "message"),
     [
@@ -5833,20 +5882,6 @@ def test_minf_image_preprocessing_emits_float32_pixels():
 @pytest.mark.parametrize(
     "backend_cfg",
     [
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 2,
-                "context_parallel_size": 1,
-            }
-        },
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 1,
-                "context_parallel_size": 2,
-            }
-        },
         {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
         {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
     ],

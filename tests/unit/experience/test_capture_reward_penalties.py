@@ -32,6 +32,7 @@ from nemo_rl.experience.reward_penalties import (
     has_duplicated_reasoning,
     has_empty_final_answer,
     has_malformed_think_tag,
+    scored_text_checks,
 )
 from nemo_rl.experience.rollouts import (
     EffortLevelsConfig,
@@ -89,6 +90,15 @@ def test_text_detector_contract(output, duplicated, empty):
     assert has_empty_final_answer(output) is empty
 
 
+@pytest.mark.parametrize("output,duplicated,empty", OUTPUTS)
+def test_scored_text_checks_flatten_transition_snapshots(output, duplicated, empty):
+    # Each transition snapshot repeats the items before it.
+    items = [dict(item, id=f"item-{index}") for index, item in enumerate(output)]
+    snapshots = [items[: end + 1] for end in range(len(items))]
+    response = {"output": snapshots, "contains_transitions": True}
+    assert scored_text_checks({"response": response}) == (duplicated, empty)
+
+
 @pytest.mark.parametrize("flags", list(product([False, True], repeat=3)))
 @pytest.mark.parametrize("reward", [-2.0, 0.0, 1.5])
 @pytest.mark.parametrize("output,duplicated,empty", OUTPUTS)
@@ -113,7 +123,7 @@ def test_inline_and_capture_reward_parity(flags, reward, output, duplicated, emp
         ],
     }
     expected = apply_reward_penalties([result], resolved)
-    checks = compute_reward_checks(result["full_result"], {}, None)
+    checks = compute_reward_checks({}, None, scored_text_checks(result["full_result"]))
     actual_reward, counts, _ = finalize_capture_reward(
         reward,
         checks=checks,
@@ -337,7 +347,7 @@ def test_finalized_effort_matches_inline_formula_and_metrics(
         "full_result": {"reward": reward},
     }
     expected_metrics = _apply_effort_shaping([inline], [prompt], config)
-    checks = compute_reward_checks({}, prompt, config)
+    checks = compute_reward_checks(prompt, config, scored_text_checks({}))
     actual, _, metrics = finalize_capture_reward(
         reward,
         checks=checks,
@@ -400,7 +410,8 @@ def test_classification_retains_original_last_user_membership_rule(
             "task_id": {"taskset": "math:train", "task_id": "1"},
             "task_input": prompt,
         }
-    assert compute_reward_checks({}, prompt, CONFIG).low_effort is expected
+    checks = compute_reward_checks(prompt, CONFIG, scored_text_checks({}))
+    assert checks.low_effort is expected
 
 
 @pytest.mark.parametrize("bound", [0, -1])

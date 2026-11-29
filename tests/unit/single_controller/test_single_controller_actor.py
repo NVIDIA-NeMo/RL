@@ -72,6 +72,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     AsyncRLConfig,
+    ForestConfig,
+    ForestConfigDisabled,
     MasterConfig,
     TokenCaptureConfig,
     logprob_passes_required,
@@ -383,7 +385,9 @@ def test_ppo_chunk_alignment_skips_group_counts_under_forest(forest: bool) -> No
         policy=packed,
         value=packed,
         async_rl=AsyncRLConfig(min_groups_for_streaming_train=4),
-        token_capture=TokenCaptureConfig.model_construct(forest_training=forest),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
     )
     if forest:
         assert resolve_ppo_chunk_alignment(config, 4, 4) == (1, 2)
@@ -442,7 +446,9 @@ def _grpo_chunk_cap_config(
             "sequence_packing": {"enabled": sequence_packing},
         },
         token_capture=TokenCaptureConfig.model_construct(
-            forest_training=forest_training
+            forest=ForestConfig(enabled=True)
+            if forest_training
+            else ForestConfigDisabled()
         ),
         async_rl=AsyncRLConfig(
             min_groups_for_streaming_train=2,
@@ -5281,7 +5287,7 @@ def test_streaming_ppo_aligns_complete_groups_to_both_model_dp_sizes(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
-                token_capture=SimpleNamespace(forest_training=False),
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             policy_dp,
             value_dp,
@@ -5336,7 +5342,7 @@ def test_streaming_ppo_rejects_unshardable_full_batch_during_setup(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
-                token_capture=SimpleNamespace(forest_training=False),
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             8,
             4,

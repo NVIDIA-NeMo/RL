@@ -42,6 +42,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
+    ForestConfig,
+    ForestConfigDisabled,
     TokenCaptureConfig,
     validate_forest_objective,
 )
@@ -125,28 +127,21 @@ def _batch(
 
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
 def test_forest_selection_config(policy):
-    TokenCaptureConfig(forest_training=True, selection_policy=policy)
-    with pytest.raises(ValueError, match="requires forest_training"):
-        TokenCaptureConfig(selection_policy="all_captured")
+    ForestConfig(enabled=True, selection_policy=policy)
     with pytest.raises(ValueError, match="selection_policy"):
-        TokenCaptureConfig(forest_training=True, selection_policy="guess")
+        ForestConfig(enabled=True, selection_policy="guess")
 
 
-def test_forest_penalty_scope_requires_forest_training():
-    assert TokenCaptureConfig(forest_training=True, forest_penalty_scope="all_segments")
-    with pytest.raises(ValueError, match="forest_penalty_scope.*forest_training"):
-        TokenCaptureConfig(forest_penalty_scope="all_segments")
-
-
-@pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
-def test_max_rows_per_rollout_requires_forest_training(policy):
-    assert TokenCaptureConfig(
-        forest_training=True,
-        selection_policy=policy,
-        max_rows_per_rollout=16,
+def test_forest_block_is_inactive_while_disabled():
+    # Loaded YAML: the enabled flag picks the block; the other keys need it on.
+    loaded = TokenCaptureConfig.model_validate(
+        {"forest": {"enabled": True, "penalty_scope": "all_segments"}}
     )
-    with pytest.raises(ValueError, match="max_rows_per_rollout.*forest_training"):
-        TokenCaptureConfig(max_rows_per_rollout=16)
+    assert loaded.forest == ForestConfig(enabled=True, penalty_scope="all_segments")
+    disabled = TokenCaptureConfig.model_validate(
+        {"forest": {"enabled": False, "selection_policy": "all_captured"}}
+    )
+    assert disabled.forest == ForestConfigDisabled()
 
 
 def _controller(
@@ -1155,7 +1150,7 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
-        token_capture=TokenCaptureConfig(forest_training=True),
+        token_capture=TokenCaptureConfig(forest=ForestConfig(enabled=True)),
     )
     stage_config = AdvantageStageConfig.from_master_config(master_config)
     assert stage_config.is_ppo and not stage_config.shardable

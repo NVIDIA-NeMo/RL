@@ -26,6 +26,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
+    field_validator,
     model_validator,
 )
 
@@ -733,6 +734,38 @@ class AsyncRLConfig(BaseModel, extra="allow"):
         return self
 
 
+class ForestConfigDisabled(BaseModel):
+    enabled: Literal[False] = False
+
+
+class ForestConfig(BaseModel, extra="allow"):
+    """Reconstruct selected capture paths as rows of one logical rollout.
+
+    Recovery persists selections across retries and trainer/rollout checkpoints.
+    Requires unit dataset loss weights.
+    """
+
+    enabled: Literal[True]
+    # returned_history preserves the harness-selected trajectory (default).
+    # all_captured includes every captured call, including abandoned attempts.
+    # Custom policies use an importable package.module:function path.
+    selection_policy: str = "returned_history"
+    # Cap physical rows, retaining a scored-call row; None keeps all.
+    max_rows_per_rollout: Optional[PositiveInt] = None
+    # Which segments the token-level reward penalties (unwanted tokens,
+    # malformed think tags) check.
+    # scored_segment: only the segment holding the scored call (default).
+    # all_segments: every segment; a hit in any of them zeroes the owner's reward.
+    # Text penalties run once per rollout, on the scored response.
+    penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+
+    @field_validator("selection_policy")
+    @classmethod
+    def validate_selection_policy(cls, value: str) -> str:
+        resolve_selection_policy(value)
+        return value
+
+
 class TokenCaptureConfig(BaseModel, extra="allow"):
     """Ledger-authoritative token capture (token-in/token-out via NeMo-Gym).
 
@@ -770,39 +803,10 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     defer_routed_experts_to_policy: bool = False
     # Fixed CPU finalizer pool size; actors are never automatically replaced.
     num_reassembler_workers: PositiveInt = 2
-
-    # Reconstruct selected capture paths as rows of one logical rollout.
-    # Recovery persists selections across retries and trainer/rollout checkpoints.
-    # Requires unit dataset loss weights.
-    forest_training: bool = False
-    # returned_history preserves the harness-selected trajectory (default).
-    # all_captured includes every captured call, including abandoned attempts.
-    # Custom policies use an importable package.module:function path.
-    selection_policy: str = "returned_history"
-    # Forest only. Cap physical rows, retaining a scored-call row; None keeps all.
-    max_rows_per_rollout: Optional[PositiveInt] = None
-    # Which Forest segments the token-level reward penalties (unwanted tokens,
-    # malformed think tags) check.
-    # scored_segment: only the segment holding the scored call (default).
-    # all_segments: every segment; a hit in any of them zeroes the owner's reward.
-    # Text penalties run once per rollout, on the scored response.
-    forest_penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
-
-    @model_validator(mode="after")
-    def validate_selection_policy(self) -> "TokenCaptureConfig":
-        resolve_selection_policy(self.selection_policy)
-        if self.selection_policy != "returned_history" and not self.forest_training:
-            raise ValueError(
-                f"selection_policy={self.selection_policy} requires forest_training=true"
-            )
-        forest_only = {
-            "max_rows_per_rollout": self.max_rows_per_rollout is not None,
-            "forest_penalty_scope": self.forest_penalty_scope != "scored_segment",
-        }
-        if not self.forest_training and any(forest_only.values()):
-            names = ", ".join(name for name, set_ in forest_only.items() if set_)
-            raise ValueError(f"token_capture.{names} requires forest_training=true")
-        return self
+    # Forest training; its keys are inactive while it is disabled.
+    forest: ForestConfig | ForestConfigDisabled = Field(
+        default_factory=ForestConfigDisabled
+    )
 
 
 @dataclass(frozen=True)
@@ -1126,7 +1130,7 @@ def validate_forest_objective(
     bad = [name for name, enabled in unsupported.items() if enabled]
     if bad:
         raise ValueError(
-            "Forest training (token_capture.forest_training) requires token-level "
+            "Forest training (token_capture.forest.enabled) requires token-level "
             f"GRPO or PPO with GAE; unsupported settings: {', '.join(bad)}"
         )
 
@@ -1847,7 +1851,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     )
     # Forest critics train on the step's actual rows (gbs = its row count), so a
     # short step is fine there.
-    if drop_budget > 0 and not master_config.token_capture.forest_training:
+    if drop_budget > 0 and not master_config.token_capture.forest.enabled:
         raise ValueError(
             "PPO on the SingleController path without Forest training requires "
             "async_rl.rollout_failure.max_skipped_prompts=0 and "
@@ -1962,7 +1966,7 @@ def resolve_ppo_chunk_alignment(
     min_remaining_groups = (
         (min_groups + 1) // 2 if min_groups < ppo_config.num_prompts_per_step else 0
     )
-    if master_config.token_capture.forest_training:
+    if master_config.token_capture.forest.enabled:
         # Forest groups vary in row count, and execution padding already aligns
         # every chunk to both models, so any group count works.
         return 1, min_remaining_groups
@@ -2033,7 +2037,7 @@ def validate_grpo_chunk_cap_alignment(
     chunk_cap = master_config.async_rl.max_groups_for_streaming_train
     algo_cfg = algo_config(master_config)
     if (
-        master_config.token_capture.forest_training
+        master_config.token_capture.forest.enabled
         or chunk_cap is None
         or chunk_cap >= algo_cfg.num_prompts_per_step
     ):
@@ -2048,6 +2052,77 @@ def validate_grpo_chunk_cap_alignment(
             "times the train/logprob microbatch multiple when sequence packing "
             "and dynamic batching are both off -- so each capped chunk shards "
             "evenly across the training ranks and into complete microbatches"
+        )
+
+
+def _validate_automodel_single_controller_config(master_config: MasterConfig) -> None:
+    """Fail before allocating workers for unsupported AutoModel SC combinations."""
+    policy = master_config.policy
+    automodel = policy.get("automodel_cfg")
+    if automodel is None or not automodel["enabled"]:
+        return
+    automodel = cast(AutomodelConfig, automodel)
+    algo_cfg = algo_config(master_config)
+    async_cfg = master_config.async_rl
+    sampler = async_cfg.sampler
+    generation = policy["generation"]
+    lora = automodel.get("lora_cfg")
+    draft = policy.get("draft")
+    # The worker needs a complete batch; reject everything that can close a step short.
+    unsupported = {
+        "ppo": is_ppo_run(master_config),
+        "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
+        "grpo.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
+        "token_capture.enabled": master_config.token_capture.enabled,
+        "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
+        "async_rl.min_groups_for_streaming_train": (
+            async_cfg.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step
+        ),
+        "async_rl.rollout_failure.max_skipped_prompts": bool(
+            async_cfg.rollout_failure.max_skipped_prompts
+        ),
+        "async_rl.rollout_failure.max_consecutive_dropped_prompts": bool(
+            async_cfg.rollout_failure.max_consecutive_dropped_prompts
+        ),
+        "policy.generation.backend": generation["backend"] != "vllm",
+        "policy.generation.colocated.enabled": generation["colocated"]["enabled"],
+        "policy.generation.vllm_cfg.async_engine": (
+            generation["backend"] == "vllm"
+            and not cast(VllmConfig, generation)["vllm_cfg"]["async_engine"]
+        ),
+        "policy.sequence_packing.enabled": policy["sequence_packing"]["enabled"],
+        "policy.dynamic_batching.enabled": policy["dynamic_batching"]["enabled"],
+        "policy.automodel_cfg.tensor_parallel_size": (
+            automodel["tensor_parallel_size"] != 1
+        ),
+        "policy.automodel_cfg.context_parallel_size": (
+            automodel["context_parallel_size"] != 1
+        ),
+        "policy.automodel_cfg.dp_replicate_size": (
+            automodel.get("dp_replicate_size") not in (None, 1)
+        ),
+        "policy.automodel_cfg.cpu_offload": automodel["cpu_offload"],
+        "policy.automodel_cfg.custom_parallel_plan": (
+            automodel.get("custom_parallel_plan") is not None
+        ),
+        "policy.automodel_cfg.sequence_parallel": automodel["sequence_parallel"],
+        "policy.automodel_cfg.lora_cfg.enabled": lora is not None and lora["enabled"],
+        "policy.is_vlm": bool(policy.get("is_vlm")),
+        "policy.tokenizer.use_processor": bool(
+            policy["tokenizer"].get("use_processor")
+        ),
+        "policy.draft.enabled": draft is not None and draft.enabled,
+        "policy.quant_cfg": policy.get("quant_cfg") is not None,
+        "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
+    }
+    rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
+    if rejected:
+        raise ValueError(
+            "AutoModel SC supports text GRPO on in_order sampling, full-batch "
+            "streaming, no prompt drops, disaggregated async vLLM, fixed "
+            "microbatches, FSDP2 with "
+            "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
+            f"Unsupported: {', '.join(rejected)}"
         )
 
 
@@ -2072,6 +2147,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         seq_logprob_error_in_loss=loss_config.seq_logprob_error_in_loss,
     )
     _validate_algo_settings(master_config)
+    _validate_automodel_single_controller_config(master_config)
 
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
@@ -2207,18 +2283,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
             )
 
-        automodel_cfg = master_config.policy.get("automodel_cfg")
-        if automodel_cfg is not None and automodel_cfg["enabled"]:
-            enabled_automodel_cfg = cast(AutomodelConfig, automodel_cfg)
-            if (
-                enabled_automodel_cfg["tensor_parallel_size"] > 1
-                or enabled_automodel_cfg["context_parallel_size"] > 1
-            ):
-                raise ValueError(
-                    "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
-                    "support Automodel only with tensor_parallel_size=1 and "
-                    "context_parallel_size=1; use Megatron for TP/CP"
-                )
         megatron_cfg = master_config.policy.get("megatron_cfg") or {}
         if megatron_cfg.get("enabled") and megatron_cfg.get(
             "use_fused_linear_logprobs"
@@ -2306,11 +2370,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "token_capture.enabled=true; without token capture, unfinished Gym "
             "siblings have no durable receipts to recover"
         )
-    if token_capture_config.forest_training:
+    if token_capture_config.forest.enabled:
         forest_algo_cfg = algo_config(master_config)
         if not token_capture_config.enabled:
             raise ValueError(
-                "token_capture.forest_training requires token_capture.enabled=true"
+                "token_capture.forest.enabled requires token_capture.enabled=true"
             )
         if (
             forest_algo_cfg.invalid_tool_call_advantage is not None
