@@ -68,7 +68,7 @@ def test_model_alignment_applies_to_driver_and_all_dp_workers(
     assert dispatch.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] == expected_length
     fetched = driver.read_from_dataplane(dispatch, select_fields=list(batch))
     assert fetched["input_ids"].shape == (2, expected_length)
-    shards, _ = shard_meta_for_dp(dispatch, dp_world=2)
+    shards = shard_meta_for_dp(dispatch, dp_world=2)
     worker = TQWorkerMixin()
     worker._dp_client = client
     for shard in shards:
