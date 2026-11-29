@@ -1645,25 +1645,24 @@ class AutomodelPolicyWorkerImpl(
     def offload_before_refit(self) -> None:
         """Offload the optimizer to the CPU."""
         torch.randn(1).cuda()  # wake up torch allocator
-        if self.optimizer is not None:
-            self.move_optimizer_to_device("cpu")
-
         # Release recompute activations that MoE dispatch state keeps alive;
         # otherwise they pin cached segments and empty_cache() cannot free them.
         release_moe_dispatcher_state(self.model)
         gc.collect()
-        torch.cuda.empty_cache()
         if self._activation_offload is not None:
             self._activation_offload.empty_host_cache()
+        if self.optimizer is not None:
+            self.move_optimizer_to_device("cpu")
+            gc.collect()
+        torch.cuda.empty_cache()
 
     @torch.no_grad()
     @wrap_with_nvtx_name("automodel_policy_worker/offload_after_refit")
     def offload_after_refit(self) -> None:
         """Offload as much as possible on the CPU."""
+        self.offload_before_refit()  # rerun the old offload function
         self.model = self.move_to_cpu(self.model)
         self.model.eval()
-        torch.randn(1).cuda()  # wake up torch allocator
-        self.offload_before_refit()  # rerun the old offload function
 
         # Print memory stats after offloading
         allocated = torch.cuda.memory_allocated() / (1024**3)  # Convert to GB

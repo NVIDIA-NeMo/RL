@@ -118,23 +118,32 @@ def test_right_shift_loss_wrapper_shifts_logits_and_delegates_attributes():
     assert wrapper.aggregation_type == inner.aggregation_type
 
 
-def test_value_worker_finish_training_empties_activation_host_cache(monkeypatch):
+def test_value_worker_finish_training_empties_activation_host_cache_before_cpu_offload(
+    monkeypatch,
+):
     from nemo_rl.models.value.workers.automodel_value_worker import (
         AutomodelValueWorkerImpl,
     )
 
+    events = []
     worker = object.__new__(AutomodelValueWorkerImpl)
     worker.model = torch.nn.Linear(2, 2)
-    worker.optimizer = None
+    worker.optimizer = MagicMock()
     worker.cpu_offload = False
-    worker.move_to_cpu = lambda model: model
+    worker.move_to_cpu = lambda model: (events.append("model:cpu"), model)[1]
+    worker.move_optimizer_to_device = lambda device: events.append(
+        f"optimizer:{device}"
+    )
     worker._activation_offload = MagicMock()
+    worker._activation_offload.empty_host_cache.side_effect = lambda: events.append(
+        "empty_host_cache"
+    )
 
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
     AutomodelValueWorkerImpl.finish_training(worker)
 
-    worker._activation_offload.empty_host_cache.assert_called_once_with()
+    assert events == ["empty_host_cache", "model:cpu", "optimizer:cpu"]
 
 
 def test_cp_value_postprocessors_gather_before_right_shift():

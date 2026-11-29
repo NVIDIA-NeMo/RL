@@ -130,15 +130,30 @@ def singleton_mesh() -> DeviceMesh:
     return DeviceMesh("cuda", [0], mesh_dim_names=("dp",))
 
 
-def test_parameters_their_aliases_and_small_tensors_stay_on_gpu():
+def test_parameters_buffers_their_aliases_and_small_tensors_stay_on_gpu():
     model = nn.Linear(1024, 1024, bias=False).cuda()
+    model.register_buffer(
+        "freqs_cis", torch.randn(1024, 1024, device="cuda"), persistent=False
+    )
+    model.register_buffer("lazy_cache", None, persistent=False)
+    model.register_buffer("cpu_ids", torch.arange(16), persistent=False)
     weight = model.weight
     small = torch.randn(MIN_OFFLOAD_BYTES // 8, device="cuda")
     assert weight.numel() * weight.element_size() >= MIN_OFFLOAD_BYTES
     offload = ActivationCpuOffload(model)
+    model.lazy_cache = torch.randn(1024, 1024, device="cuda")
 
     with offload:
-        for tensor in (weight, weight.t(), weight.detach(), weight.data, small):
+        for tensor in (
+            weight,
+            weight.t(),
+            weight.detach(),
+            weight.data,
+            model.freqs_cis,
+            model.freqs_cis[:512],
+            model.lazy_cache,
+            small,
+        ):
             assert offload.pack_hook(tensor) is tensor
 
 
@@ -163,16 +178,16 @@ def test_expanded_views_stay_on_gpu_while_size_one_zero_stride_offloads():
     torch.testing.assert_close(_unpack(packed), singleton_dim, rtol=0, atol=0)
 
 
-def test_parameter_storage_cache_is_cleared_after_forward():
+def test_model_storage_cache_is_cleared_after_forward():
     model = nn.Linear(1024, 1024, bias=False).cuda()
     offload = ActivationCpuOffload(model)
     activation = torch.randn(1024, 1024, device="cuda")
 
     with offload:
         offload.pack_hook(activation)
-        assert offload._parameter_storage_keys
+        assert offload._model_storage_keys
 
-    assert not offload._parameter_storage_keys
+    assert not offload._model_storage_keys
 
 
 def test_a_parameter_registered_after_construction_stays_on_gpu():

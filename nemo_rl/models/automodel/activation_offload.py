@@ -14,6 +14,7 @@
 """Keep the activations autograd saves during a forward pass in pinned host memory."""
 
 import weakref
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -78,10 +79,12 @@ class ActivationCpuOffload(saved_tensors_hooks):
     autograd saves is copied to pinned host memory, and the GPU copy is released.
     Backward copies it back when it needs it. Both copies run on the current stream.
 
-    Tensors that share storage with a parameter of ``model`` stay on the GPU: FSDP
-    re-gathers parameters for backward, so a host copy would only add traffic. This
-    covers the unsharded parameters FSDP registers during forward and the plain local
-    tensors of DTensor parameters that compiled code or ``detach()`` hands to autograd.
+    Tensors that share storage with a parameter or buffer of ``model`` stay on the
+    GPU: parameters are re-gathered by FSDP for backward and buffers remain resident on
+    the model, so a host copy would only add traffic. This covers the unsharded
+    parameters FSDP registers during forward, registered buffers such as RoPE tables
+    and slices of them, and the plain local tensors of DTensor parameters that compiled
+    code or ``detach()`` hands to autograd.
 
     Use it with activation checkpointing: autograd then saves only each checkpointed
     block's input outside the checkpoint frames, and recomputation in backward runs
@@ -105,17 +108,18 @@ class ActivationCpuOffload(saved_tensors_hooks):
         """Register the pack and unpack hooks for the forward passes of ``model``.
 
         Args:
-            model: Model whose parameters must not be offloaded.
+            model: Model whose parameters and buffers must not be offloaded.
         """
-        # FSDP swaps sharded and unsharded parameters in place inside _parameters, so
-        # each slot is read again on pack.
-        self._parameter_slots = [
-            (module._parameters, name)
+        # FSDP swaps parameters in place and lazy buffers populate _buffers on forward,
+        # so each slot is read again on pack.
+        self._tensor_slots: list[tuple[Mapping[str, torch.Tensor | None], str]] = [
+            (tensors, name)
             for module in model.modules()
-            for name, _ in module.named_parameters(recurse=False)
+            for tensors in (module._parameters, module._buffers)
+            for name in tensors
         ]
-        # id(parameter) -> (weak reference to it, its storage key), cleared on exit.
-        self._parameter_storage_keys: dict[
+        # id(tensor) -> (weak reference to it, its storage key), cleared on exit.
+        self._model_storage_keys: dict[
             int, tuple[weakref.ref[torch.Tensor], int]
         ] = {}
         # id(tensor) -> cached copy, for the current forward only. The weak reference
@@ -126,14 +130,14 @@ class ActivationCpuOffload(saved_tensors_hooks):
     def __enter__(self) -> None:
         """Start a forward pass with no host copies to reuse."""
         self._copies.clear()
-        self._parameter_storage_keys.clear()
+        self._model_storage_keys.clear()
         super().__enter__()
 
     def __exit__(self, *args: Any) -> None:
         """Drop per-forward caches; autograd keeps its own references to host copies."""
         super().__exit__(*args)
         self._copies.clear()
-        self._parameter_storage_keys.clear()
+        self._model_storage_keys.clear()
 
     def empty_host_cache(self) -> None:
         """Return the process's cached, unused pinned host memory to the system.
@@ -149,18 +153,21 @@ class ActivationCpuOffload(saved_tensors_hooks):
         )
         empty_cache()
 
-    def _is_parameter_storage(self, storage_key: int) -> bool:
-        for params, name in self._parameter_slots:
-            param = params.get(name)
-            if param is None:
+    def _is_model_storage(self, storage_key: int) -> bool:
+        for tensors, name in self._tensor_slots:
+            tensor = tensors.get(name)
+            if tensor is None:
                 continue
-            cached = self._parameter_storage_keys.get(id(param))
-            if cached is None or cached[0]() is not param:
+            cached = self._model_storage_keys.get(id(tensor))
+            if cached is None or cached[0]() is not tensor:
                 # Without grad mode to_local() returns the local tensor itself.
                 with torch.no_grad():
-                    local = param.to_local() if isinstance(param, DTensor) else param
-                cached = (weakref.ref(param), _storage_key(local))
-                self._parameter_storage_keys[id(param)] = cached
+                    local = (
+                        tensor.to_local() if isinstance(tensor, DTensor) else tensor
+                    )
+                key = _storage_key(local) if local.is_cuda else -1
+                cached = (weakref.ref(tensor), key)
+                self._model_storage_keys[id(tensor)] = cached
             if cached[1] == storage_key:
                 return True
         return False
@@ -172,9 +179,7 @@ class ActivationCpuOffload(saved_tensors_hooks):
             tensor_ref, version, packed = cached
             if tensor_ref() is tensor and version == tensor._version:
                 return packed
-        if not _is_offloadable(tensor) or self._is_parameter_storage(
-            _storage_key(tensor)
-        ):
+        if not _is_offloadable(tensor) or self._is_model_storage(_storage_key(tensor)):
             return tensor
         packed = _copy_to_host(tensor)
         self._copies[id(tensor)] = (weakref.ref(tensor), tensor._version, packed)

@@ -522,6 +522,10 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
 
     def finish_training(self) -> None:
         """Offload value model and optimizer state after training."""
+        gc.collect()
+        if self._activation_offload is not None:
+            self._activation_offload.empty_host_cache()
+
         self.model = self.move_to_cpu(self.model)
         self.model.eval()
 
@@ -530,8 +534,6 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
 
         gc.collect()
         torch.cuda.empty_cache()
-        if self._activation_offload is not None:
-            self._activation_offload.empty_host_cache()
 
     def finish_inference(self) -> None:
         """Offload value model parameters after inference."""

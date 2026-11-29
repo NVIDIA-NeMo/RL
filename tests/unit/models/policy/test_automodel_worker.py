@@ -367,12 +367,19 @@ def test_offload_releases_moe_dispatcher_state_before_empty_cache(monkeypatch, e
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 @pytest.mark.parametrize("entry", ["offload_before_refit", "offload_after_refit"])
-def test_offload_empties_activation_host_cache(monkeypatch, entry):
+def test_offload_empties_activation_host_cache_before_cpu_offload(monkeypatch, entry):
+    events = []
     worker = object.__new__(AutomodelPolicyWorkerImpl)
     worker.model = nn.Linear(2, 2)
-    worker.optimizer = None
-    worker.move_to_cpu = lambda model: model
+    worker.optimizer = MagicMock()
+    worker.move_optimizer_to_device = lambda device: events.append(
+        f"optimizer:{device}"
+    )
+    worker.move_to_cpu = lambda model: (events.append("model:cpu"), model)[1]
     worker._activation_offload = MagicMock()
+    worker._activation_offload.empty_host_cache.side_effect = lambda: events.append(
+        "empty_host_cache"
+    )
 
     monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
     monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
@@ -383,7 +390,12 @@ def test_offload_empties_activation_host_cache(monkeypatch, entry):
 
     getattr(AutomodelPolicyWorkerImpl, entry)(worker)
 
-    worker._activation_offload.empty_host_cache.assert_called_once_with()
+    expected = (
+        ["empty_host_cache", "optimizer:cpu"]
+        if entry == "offload_before_refit"
+        else ["empty_host_cache", "optimizer:cpu", "model:cpu"]
+    )
+    assert events == expected
 
 
 @pytest.mark.automodel
