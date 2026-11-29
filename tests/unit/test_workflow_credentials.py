@@ -30,8 +30,8 @@ DISPATCH = "NVSKILLS_CI_DISPATCH_TOKEN"
 EXCEPTIONS = {
     "community-bot.yml": (
         "community-bot",
-        f"{TEMPLATES}/_community_label.yml",
-        {ROSTER: ROSTER},
+        f"{TEMPLATES}/_community_bot.yml",
+        {"BOT_KEY": "BOT_KEY"},
     ),
     "cicd-main.yml": (
         "org-member-pre-flight",
@@ -89,14 +89,22 @@ def _restricted_credentials(node: dict | list | str) -> Iterator[str]:
 
 
 def test_external_credentials_are_scoped_to_their_callers() -> None:
-    """Limit roster access, deployment approvals and NVSkills dispatch to their designated jobs."""
+    """Limit the legacy App and external credentials to their designated calls."""
     workflows = GITHUB / "workflows"
     definitions = {path: _load(path) for path in workflows.glob("*.y*ml")}
     for filename, (job_id, callee, bindings) in EXCEPTIONS.items():
-        job = definitions[workflows / filename]["jobs"][job_id]
+        path = workflows / filename
+        definition = definitions[path]
+        jobs = definition["jobs"]
+        job = jobs[job_id]
         assert job["uses"].split("@")[0] == callee
+        remaining = job["secrets"].copy()
         for parameter, secret in bindings.items():
-            assert job["secrets"].pop(parameter) == "${{ secrets." + secret + " }}"
+            assert remaining.pop(parameter) == "${{ secrets." + secret + " }}"
+        definitions[path] = {
+            **definition,
+            "jobs": {**jobs, job_id: {**job, "secrets": remaining}},
+        }
     definitions.update(
         {path: _load(path) for path in (GITHUB / "actions").rglob("action.y*ml")}
     )
@@ -106,6 +114,24 @@ def test_external_credentials_are_scoped_to_their_callers() -> None:
         for error in _restricted_credentials(doc)
     ]
     assert not violations, "\n".join(violations)
+
+
+def test_community_bot_preserves_project_intake() -> None:
+    """Preserve RL's issue and comment intake, membership checks and direct project write."""
+    workflow = _load(GITHUB / "workflows/community-bot.yml")
+    assert workflow["on"] == {
+        "issues": {"types": ["opened", "edited", "reopened", "closed", "deleted"]},
+        "issue_comment": {"types": ["created", "edited", "deleted"]},
+    }
+    job = workflow["jobs"]["community-bot"]
+    assert job["uses"] == (
+        f"{TEMPLATES}/_community_bot.yml@98ea77e930f3e1b0f97a1ce5255e12c407e9d0d4"
+    )
+    assert job["with"] == {
+        "community_project_id": "${{ vars.COMMUNITY_PROJECT_ID }}",
+        "app-id": "${{ vars.BOT_ID }}",
+    }
+    assert job["secrets"] == {"BOT_KEY": "${{ secrets.BOT_KEY }}"}
 
 
 def test_guardwords_uses_only_the_deploy_key_after_mirror_verification() -> None:
