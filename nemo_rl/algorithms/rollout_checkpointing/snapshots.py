@@ -369,6 +369,11 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 if self._master_config.token_capture.forest.enabled
                 else None
             ),
+            "forest_penalty_scope": (
+                self._master_config.token_capture.forest.penalty_scope
+                if self._master_config.token_capture.forest.enabled
+                else None
+            ),
         }
         if replay_metadata is not None:
             metadata["replay_metadata_schema_version"] = (

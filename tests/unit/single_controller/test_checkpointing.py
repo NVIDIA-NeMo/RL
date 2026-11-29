@@ -46,7 +46,7 @@ import warnings
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1204,14 +1204,63 @@ def test_forest_checkpoint_metadata_compatibility(
     multiple: int | None,
     error: str | None,
 ) -> None:
+    scope = "scored_segment" if mode else None
     if error is None:
         validate_forest_checkpoint_metadata(
-            metadata, forest_training=mode, execution_row_multiple=multiple
+            metadata,
+            forest_training=mode,
+            execution_row_multiple=multiple,
+            penalty_scope=scope,
         )
     else:
         with pytest.raises(ValueError, match=error):
             validate_forest_checkpoint_metadata(
-                metadata, forest_training=mode, execution_row_multiple=multiple
+                metadata,
+                forest_training=mode,
+                execution_row_multiple=multiple,
+                penalty_scope=scope,
+            )
+
+
+@pytest.mark.parametrize(
+    ("saved", "current", "error"),
+    [
+        ({}, "scored_segment", None),
+        ({}, "all_segments", "saved='scored_segment', current='all_segments'"),
+        ({"forest_penalty_scope": "all_segments"}, "all_segments", None),
+        (
+            {"forest_penalty_scope": "scored_segment"},
+            "all_segments",
+            "saved='scored_segment', current='all_segments'",
+        ),
+        (
+            {"forest_penalty_scope": "all_segments"},
+            "scored_segment",
+            "saved='all_segments', current='scored_segment'",
+        ),
+    ],
+)
+def test_forest_checkpoint_rejects_a_changed_penalty_scope(
+    saved: dict[str, str], current: str, error: str | None
+) -> None:
+    metadata = cast(
+        DataPlaneCheckpointMetadata,
+        {"forest_training": True, "forest_execution_row_multiple": 4, **saved},
+    )
+    if error is None:
+        validate_forest_checkpoint_metadata(
+            metadata,
+            forest_training=True,
+            execution_row_multiple=4,
+            penalty_scope=current,
+        )
+    else:
+        with pytest.raises(ValueError, match=f"penalty_scope mismatch: {error}"):
+            validate_forest_checkpoint_metadata(
+                metadata,
+                forest_training=True,
+                execution_row_multiple=4,
+                penalty_scope=current,
             )
 
 
@@ -4488,6 +4537,9 @@ class TestDataPlaneCheckpoint:
         assert metadata["forest_training"] is forest_training
         assert metadata["forest_execution_row_multiple"] == (
             4 if forest_training else None
+        )
+        assert metadata["forest_penalty_scope"] == (
+            "scored_segment" if forest_training else None
         )
 
     def test_saves_authoritative_tq_state_and_metadata_only_replay_index(
