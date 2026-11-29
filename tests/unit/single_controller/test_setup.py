@@ -3391,6 +3391,7 @@ class TestSetup:
         assert actor_config.pad_token_id == 9
         assert actor_config.capture_media is with_processor
         assert actor_config.effort_config == effort
+        assert actor_config.forest_penalty_scope is None
         # Only the malformed-think-tag penalty needs a finalizer-side tokenizer.
         if think_tag_penalty:
             assert actor_config.reward_penalty_config.penalize_malformed_think_tag
@@ -4227,7 +4228,7 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
         vllm_cfg={"async_engine": True},
     )
     mc.token_capture = TokenCaptureConfig(
-        enabled=True, forest=ForestConfig(enabled=True)
+        enabled=True, forest=ForestConfig(enabled=True, penalty_scope="all_segments")
     )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
@@ -4242,11 +4243,12 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
         patch(
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
             return_value=[],
-        ),
+        ) as create_finalizers,
         patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
     ):
         setup_single_controller(mc, MagicMock(pad_token_id=0))
     assert rollout_manager.call_args.kwargs["execution_row_multiple"] == 4
+    assert create_finalizers.call_args.args[1].forest_penalty_scope == "all_segments"
 
 
 def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(

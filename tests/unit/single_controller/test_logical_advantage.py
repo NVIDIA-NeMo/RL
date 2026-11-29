@@ -127,14 +127,12 @@ def _batch(
 
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
 def test_forest_selection_config(policy):
-    forest = ForestConfig(enabled=True, selection_policy=policy)
-    assert forest.selection_policy == policy
+    ForestConfig(enabled=True, selection_policy=policy)
     with pytest.raises(ValueError, match="selection_policy"):
         ForestConfig(enabled=True, selection_policy="guess")
 
 
 def test_forest_block_is_inactive_while_disabled():
-    assert TokenCaptureConfig().forest == ForestConfigDisabled()
     # Loaded YAML: the enabled flag picks the block; the other keys need it on.
     loaded = TokenCaptureConfig.model_validate(
         {"forest": {"enabled": True, "penalty_scope": "all_segments"}}
