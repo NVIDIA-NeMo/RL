@@ -157,11 +157,6 @@ name = "mamba-ssm"
 version = "2.3.2.post1"
 requires-dist = ["torch", "packaging", "ninja", "causal-conv1d"]
 
-[[manifest.dependency-metadata]]
-name = "nv-grouped-gemm"
-version = "1.1.4.post7"
-requires-dist = ["setuptools", "wheel", "torch", "numpy"]
-
 [[package]]
 name = "absl-py"
 version = "2.5.0"
