@@ -1391,7 +1391,7 @@ class SingleControllerActor:
         )
         if min_valid_fraction is None:
             return None
-        if self._master_config.token_capture.forest_training:
+        if self._master_config.token_capture.forest.enabled:
             # Compaction expands owners into unequal row counts; use the
             # finalizer's owner totals.
             valid_count = int(finalized.metrics["finalize/valid_logical_owner_count"])
@@ -2813,7 +2813,7 @@ class SingleControllerActor:
         policy_training_start_step = (
             self._algo_cfg.policy_training_start_step if self._is_ppo else 0
         )
-        forest_training = self._master_config.token_capture.forest_training
+        forest_training = self._master_config.token_capture.forest.enabled
         selection_kwargs = (
             {
                 "group_multiple": self._ppo_group_multiple,

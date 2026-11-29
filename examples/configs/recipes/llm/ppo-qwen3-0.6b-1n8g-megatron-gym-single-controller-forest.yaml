@@ -158,6 +158,7 @@ async_rl:
     min_step_batch_fraction: 1
 token_capture:
   enabled: true
-  forest_training: true
+  forest:
+    enabled: true
 cluster:
   gpus_per_node: 8

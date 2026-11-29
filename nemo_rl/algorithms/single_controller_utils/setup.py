@@ -402,7 +402,7 @@ def _register_single_controller_partitions(
     else:
         partition_fields = fields_with_optional_routed_experts(
             SC_ROLLOUT_SCHEMA_FIELDS
-            if token_capture_cfg.forest_training
+            if token_capture_cfg.forest.enabled
             else DP_TRAIN_FIELDS,
             enabled=r3_enabled and not token_capture_cfg.defer_routed_experts_to_policy,
         )
@@ -2638,7 +2638,11 @@ def setup_single_controller(
                     max_seq_len=_generation_max_seq_len(generation_config),
                     capture_media=capture_media,
                     media_columns=media_columns,
-                    forest_penalty_scope=token_capture_cfg.forest_penalty_scope,
+                    forest_penalty_scope=(
+                        token_capture_cfg.forest.penalty_scope
+                        if token_capture_cfg.forest.enabled
+                        else None
+                    ),
                     effort_config=_get_effort_config(
                         cast(GRPOMasterConfig, master_config)
                     ),
@@ -2716,7 +2720,7 @@ def setup_single_controller(
             + f" (concurrent; the tail waited {time.perf_counter() - tail_started:.1f}s)",
             flush=True,
         )
-    if token_capture_cfg.forest_training:
+    if token_capture_cfg.forest.enabled:
         # Padding or borrowed inputs may appear in any step. Validate the loaded
         # models before admitting rollouts, even if the first batch needs neither.
         ray.get(
@@ -2741,7 +2745,7 @@ def setup_single_controller(
                 else value.sharding_annotations.get_axis_size("data_parallel")
             ),
         )
-        if token_capture_cfg.forest_training
+        if token_capture_cfg.forest.enabled
         else 1
     )
     rollout_manager = RolloutManager(
@@ -2772,7 +2776,7 @@ def setup_single_controller(
             env_s=master_config.async_rl.rollout_failure.native.env_timeout_s,
         ),
         retry_policy=_build_retry_policy(master_config),
-        forest_training=token_capture_cfg.forest_training,
+        forest_training=token_capture_cfg.forest.enabled,
         execution_row_multiple=forest_row_multiple,
         effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
         filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,

@@ -84,6 +84,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageStageConfig,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    ForestConfigDisabled,
     RolloutCheckpointConfig,
     RolloutRecoveryConfig,
     TokenCaptureConfig,
@@ -430,7 +432,8 @@ def _make_forest_master_config() -> MasterConfig:
         env={"should_use_nemo_gym": True},
         sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
     )
-    mc.token_capture.enabled = mc.token_capture.forest_training = True
+    mc.token_capture.enabled = True
+    mc.token_capture.forest = ForestConfig(enabled=True)
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.policy.update(
         sequence_packing={"enabled": False},
@@ -4157,7 +4160,12 @@ def test_forest_router_is_validated_before_rollout_manager(
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=forest_training)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True,
+        forest=ForestConfig(enabled=True)
+        if forest_training
+        else ForestConfigDisabled(),
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4218,7 +4226,9 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4243,7 +4253,9 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     patched_factories,
 ) -> None:
     mc = _forest_ppo_config(_make_forest_master_config())
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
     trainer.sharding_annotations.get_axis_size.return_value = 1
@@ -5396,7 +5408,9 @@ def test_load_opd_full_teacher_lm_heads_loads_one_head_per_unique_teacher(monkey
 @pytest.fixture
 def forest_config():
     mc = _make_master_config(megatron_enabled=True)
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.env = {"should_use_nemo_gym": True}
     mc.policy.update(
@@ -5502,7 +5516,7 @@ def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
 )
 def test_forest_startup_accepts_reward_penalties(forest_config, scope, penalties):
     forest_config.reward_penalties = RewardPenaltyConfig(**penalties)
-    forest_config.token_capture.forest_penalty_scope = scope
+    forest_config.token_capture.forest.penalty_scope = scope
     validate_single_controller_config(forest_config)
 
 

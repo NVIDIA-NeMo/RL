@@ -266,10 +266,10 @@ class RolloutRestorer(_UsesRolloutParts):
         if self._resume.data_plane_metadata is not None:
             validate_forest_checkpoint_metadata(
                 self._resume.data_plane_metadata,
-                forest_training=self._master_config.token_capture.forest_training,
+                forest_training=self._master_config.token_capture.forest.enabled,
                 execution_row_multiple=(
                     self._rollout_manager.execution_row_multiple
-                    if self._master_config.token_capture.forest_training
+                    if self._master_config.token_capture.forest.enabled
                     else None
                 ),
             )

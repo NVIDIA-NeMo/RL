@@ -24,7 +24,10 @@ from tensordict import TensorDict
 from nemo_rl.algorithms.async_utils.replay_buffer import TQReplayBuffer
 from nemo_rl.algorithms.async_utils.staleness_sampler import BaseSampler, InOrderSampler
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import AdvantageComputer
-from nemo_rl.algorithms.single_controller_utils.config import TokenCaptureConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    TokenCaptureConfig,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
 from tests.unit.single_controller.test_logical_advantage import (
@@ -88,7 +91,7 @@ def _setup(
     ctrl._master_config.loss_fn = stage._master_config.loss_fn
     ctrl._master_config.policy = {"train_global_batch_size": 2 * num_prompts}
     ctrl._master_config.token_capture = TokenCaptureConfig(
-        enabled=True, forest_training=True
+        enabled=True, forest=ForestConfig(enabled=True)
     )
     ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 1
     ctrl._advantage_estimator = stage._advantage_estimator
