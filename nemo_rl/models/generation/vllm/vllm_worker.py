@@ -974,22 +974,19 @@ class BaseVllmGenerationWorker:
         """Override vLLM's nsight config for internal TP workers to use deferred capture.
 
         vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
-        (no capture-range, cuda-graph-trace=node) which causes significant
-        overhead and hangs Ray's compiled DAG. This patch replaces it with NeMo RL's
-        lighter config that uses capture-range=cudaProfilerApi, deferring actual
-        tracing until start_gpu_profiling() triggers cudaProfilerStart() on each
-        internal worker via collective_rpc.
+        (no capture-range, cuda-graph-trace=node). This installs NeMo RL's config, which
+        uses capture-range=cudaProfilerApi so tracing waits until start_gpu_profiling()
+        triggers cudaProfilerStart() on each internal worker via collective_rpc.
+
+        This covers an EngineCore that runs in this process (sync engine). A spawned
+        EngineCore (async engine) gets the same patch from the ``vllm.general_plugins``
+        entry point in ``nemo_rl.utils.vllm_nsight_plugin``. Either way the patch is
+        installed once per process.
         """
         from nemo_rl.utils.vllm_nsight_plugin import (
             register_nsight_inner_worker_profiling,
         )
 
-        # An EngineCore that runs in this process (sync engine) builds its
-        # RayExecutorV2 here. A spawned EngineCore subprocess (spawn -> pristine vLLM
-        # import) cannot be reached by an in-process monkey-patch; there the same
-        # patch is installed by the `vllm.general_plugins` entry point in
-        # nemo_rl.utils.vllm_nsight_plugin, which vLLM loads inside that subprocess.
-        # It is installed once per process, whichever runs first.
         register_nsight_inner_worker_profiling()
 
     def _get_raw_spec_counters(self) -> dict[str, float | list[float]]:

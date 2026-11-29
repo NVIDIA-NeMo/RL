@@ -143,7 +143,7 @@ dependencies = [
 # starts, including the spawned EngineCore subprocess where RayExecutorV2 builds the
 # inner-worker runtime_env -- which an in-process monkey-patch cannot reach. This
 # installs the deferred-capture nsight config for the inner vLLM TP workers so nsys
-# profiling produces per-rank traces on the v2 executor.
+# profiling produces per-rank traces.
 [project.entry-points."vllm.general_plugins"]
 nemo_rl_nsight_inner = "nemo_rl.utils.vllm_nsight_plugin:register_nsight_inner_worker_profiling"
 

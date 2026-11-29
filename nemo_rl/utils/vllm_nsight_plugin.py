@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""vLLM general plugin: deferred-capture nsight config for the v2 inner TP workers.
+"""vLLM general plugin: deferred-capture nsight config for vLLM's inner TP workers.
 
 vLLM loads plugins registered in the ``vllm.general_plugins`` entry-point group
 *early in every process it starts* -- including the spawned EngineCore subprocess
-where the v2 ``RayExecutorV2`` builds the runtime_env for the inner ``RayWorkerProc``
+where ``RayExecutorV2`` builds the runtime_env for the inner ``RayWorkerProc``
 workers. NeMo-RL cannot reach that subprocess with an in-process monkey-patch
 (``spawn`` = fresh interpreter, pristine vLLM import), so without this the inner
 workers launch with vLLM's stock always-on nsight config (``worker_process_%p``,
@@ -134,9 +134,10 @@ def _resolve_worker_gpu_metrics(options: dict[str, Any]) -> dict[str, Any]:
 class _WorkerGpuMetricsRay:
     """``ray`` as used by a vLLM Ray executor module, resolving per-worker GPU metrics.
 
-    Every actor creation (v1: ``ray.remote(**options)(cls)``, v2:
-    ``ray.remote(cls).options(**options)``) gets ``_resolve_worker_gpu_metrics``
-    applied to its options. Everything else is passed to ``ray`` unchanged.
+    Every actor creation (``ray.remote(cls).options(**options)``, as RayExecutorV2
+    creates its inner workers, or the decorator form ``ray.remote(**options)(cls)``)
+    gets ``_resolve_worker_gpu_metrics`` applied to its options. Everything else is
+    passed to ``ray`` unchanged.
     """
 
     def __init__(self, ray_module: Any):

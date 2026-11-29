@@ -39,10 +39,10 @@ class _FakeRay:
         self.options = []
 
     def remote(self, *args, **kwargs):
-        if kwargs:  # v1 executor: ray.remote(**options)(cls)
+        if kwargs:  # decorator form: ray.remote(**options)(cls)
             self.options.append(kwargs)
             return lambda cls: cls
-        recorded = self.options  # v2 executor: ray.remote(cls).options(**options)
+        recorded = self.options  # RayExecutorV2: ray.remote(cls).options(**options)
         return types.SimpleNamespace(options=lambda **kw: recorded.append(kw))
 
     def get(self, ref):
@@ -196,7 +196,7 @@ def _strategy(bundle_index):
 
 
 def test_inner_workers_sample_their_own_gpu(fake_v2, monkeypatch):
-    """v2: each inner worker created with the shared runtime_env samples its bundle's GPU."""
+    """Each inner worker created with the shared runtime_env samples its bundle's GPU."""
     # Non-colocated TP=2 engine: 2 x 0.5 GPU per inner worker = whole GPUs.
     monkeypatch.setenv("VLLM_RAY_PER_WORKER_GPUS", "0.5")
     module = sys.modules[V2_MODULE]
@@ -216,7 +216,7 @@ def test_inner_workers_sample_their_own_gpu(fake_v2, monkeypatch):
             world_size=2
         )._build_runtime_env()  # second executor in the same process
         assert not isinstance(module.ray._ray, _WorkerGpuMetricsRay)  # no double wrap
-        # v2 creates each inner worker with the one shared runtime_env.
+        # RayExecutorV2 creates each inner worker with the one shared runtime_env.
         for bundle in (4, 5):
             module.ray.remote(object).options(
                 runtime_env=runtime_env, scheduling_strategy=_strategy(bundle)
@@ -268,7 +268,7 @@ def test_inherited_outer_config_gets_worker_gpu_metrics(fake_v2, monkeypatch):
         }
 
 
-def test_worker_gpu_metrics_ray_resolves_v1_options_and_delegates():
+def test_worker_gpu_metrics_ray_resolves_decorator_options_and_delegates():
     """Only marked options are rewritten; unpinned workers do not sample; other calls pass through."""
     fake_ray = _FakeRay()
     wrapped = _WorkerGpuMetricsRay(fake_ray)
