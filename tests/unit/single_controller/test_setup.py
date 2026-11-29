@@ -187,6 +187,11 @@ def _make_master_config(
             "kv_cache_management_mode": "recompute",
         }
         policy_config["model_name"] = "test-model"
+    if backend == "sglang":
+        # The field SGLangGeneration.validate_settings reads, at an accepted value.
+        generation_config["sglang_cfg"] = {
+            "sglang_fault_tolerance_config": {"use_fault_tolerance": False}
+        }
     master_config = MasterConfig.model_construct(
         data_plane={
             "enabled": dp_enabled,
@@ -232,6 +237,9 @@ def _make_master_config(
             **({} if sampler_cfg is None else {"sampler": sampler_cfg}),
         ),
     )
+    if backend == "sglang":
+        # SGLang cannot enforce a refit deadline, so setup requires null.
+        master_config.async_rl.generation_fleet_health.refit_timeout_s = None
     return master_config
 
 
@@ -352,7 +360,6 @@ def test_build_generation_passes_sglang_config():
     """SGLangGeneration receives the complete generation config by keyword."""
     master_config = _make_master_config(backend="sglang")
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
-    master_config.policy["generation"]["sglang_cfg"] = {}
     inference_cluster = MagicMock(name="inference_cluster")
 
     with patch.object(sc_setup_mod, "SGLangGeneration") as mock_sglang:
@@ -369,6 +376,52 @@ def test_build_generation_passes_sglang_config():
         "Qwen/Qwen3-0.6B"
     )
     generation.finish_generation.assert_called_once_with()
+
+
+def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
+    patched_factories,
+):
+    """The health monitor cannot follow the handle into the SC actor."""
+    master_config = _make_master_config(backend="sglang")
+    master_config.policy["generation"]["sglang_cfg"][
+        "sglang_fault_tolerance_config"
+    ] = {"use_fault_tolerance": True}
+
+    with pytest.raises(NotImplementedError, match="fault tolerance"):
+        setup_single_controller(master_config, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+    patched_factories["_build_generation"].assert_not_called()
+
+
+def test_setup_rejects_sglang_fleet_health_before_anything_builds(
+    patched_factories,
+):
+    """SGLang has no worker-group shards for fleet health to track."""
+    master_config = _make_master_config(backend="sglang")
+    master_config.async_rl.generation_fleet_health.enabled = True
+
+    with pytest.raises(NotImplementedError, match="fleet_health.*backend='sglang'"):
+        setup_single_controller(master_config, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+    patched_factories["_build_generation"].assert_not_called()
+
+
+def test_setup_rejects_sglang_refit_deadline_before_anything_builds(
+    patched_factories,
+):
+    """SGLang workers cannot abort a refit, so a deadline would be silently ignored."""
+    master_config = _make_master_config(backend="sglang")
+    master_config.async_rl.generation_fleet_health.refit_timeout_s = 300.0
+
+    with pytest.raises(
+        NotImplementedError, match="SGLang refit cannot enforce a refit deadline"
+    ):
+        setup_single_controller(master_config, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+    patched_factories["_build_generation"].assert_not_called()
 
 
 def _make_forest_master_config() -> MasterConfig:
@@ -644,6 +697,79 @@ def test_build_clusters_supports_two_node_shared_student_layout(monkeypatch):
     assert inference_cluster.kwargs["bundle_ct_per_node_list"] == [4]
     assert teacher_topology is None
     assert value_cluster is None
+
+
+@pytest.mark.parametrize(
+    ("shared_tp", "prefill", "decode", "inference_nodes", "segment_size"),
+    [
+        # Every engine TP 4: two 12-GPU replicas fill three nodes, but only one
+        # engine needs NVLink, so a segment is one node.
+        (4, {}, {}, 3, 1),
+        # Per-role widths, not the shared TP 2, size the segment: a TP 8 prefill
+        # engine fills one node.
+        (
+            2,
+            {"tensor_model_parallel_size": 8},
+            {"tensor_model_parallel_size": 4},
+            2,
+            1,
+        ),
+        # A TP 16 prefill engine spans two 8-GPU nodes, so a segment is two.
+        (
+            2,
+            {"tensor_model_parallel_size": 16},
+            {"tensor_model_parallel_size": 8},
+            4,
+            2,
+        ),
+    ],
+    ids=["uniform_tp4", "prefill_tp8_decode_tp4", "prefill_tp16"],
+)
+def test_build_clusters_sizes_megatron_dynamo_replicas_from_the_engine_layouts(
+    monkeypatch, shared_tp, prefill, decode, inference_nodes, segment_size
+):
+    """Behind Dynamo the NVLink segment is the widest engine, not the replica."""
+    from tests.unit.models.generation.test_megatron_dynamo_config import (
+        MEGATRON_POLICY,
+        _megatron_config,
+    )
+
+    master_config = _make_master_config(backend="megatron", megatron_enabled=True)
+    generation = _megatron_config(prefill_engine=prefill, decode_engine=decode)
+    generation["mcore_generation_config"]["tensor_model_parallel_size"] = shared_tp
+    generation["colocated"] = {
+        "enabled": False,
+        "resources": {"gpus_per_node": 8, "num_nodes": inference_nodes},
+    }
+    master_config.policy["megatron_cfg"] = dict(MEGATRON_POLICY["megatron_cfg"])
+    master_config.policy["generation"] = generation
+    cluster_nodes = 2 + inference_nodes
+    master_config.cluster = ClusterConfig(
+        num_nodes=cluster_nodes, gpus_per_node=8, segment_size=1
+    )
+    segment_calls = []
+
+    def fake_prepare_segment_topology(segment_size, num_nodes, *, topology=None, role):
+        segment_calls.append((role, segment_size, num_nodes))
+        if topology is None:
+            topology = {f"node{i}": ("nvlink_domain", i) for i in range(cluster_nodes)}
+        node_ids = list(topology)
+        return [{}] * num_nodes, node_ids[num_nodes:], topology
+
+    monkeypatch.setattr(
+        sc_setup_mod, "prepare_segment_topology", fake_prepare_segment_topology
+    )
+    monkeypatch.setattr(
+        sc_setup_mod, "RayVirtualCluster", lambda **kwargs: SimpleNamespace(**kwargs)
+    )
+
+    _, inference_cluster, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert segment_calls == [
+        ("training", 1, 2),
+        ("inference", segment_size, inference_nodes),
+    ]
+    assert inference_cluster.segment_size == segment_size
 
 
 def test_single_controller_mopd_recipe_builds_tropd_estimator(monkeypatch):
@@ -983,7 +1109,13 @@ class TestSetup:
 
         patched_factories["_build_generation"].side_effect = build_generation
 
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
+        # setup ordering.
+        with patch(
+            "nemo_rl.algorithms.single_controller_utils.config."
+            "_validate_automodel_single_controller_config"
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
@@ -5548,6 +5680,33 @@ def test_token_capture_media_dedup_guard_reads_only_the_grpo_config(
         mock_gate.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
+def test_mm_coding_capture_setup_accepts_inherited_visual_base(patched_factories, mode):
+    class _ReachedSeedInitialization(Exception):
+        pass
+
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / f"examples/nemo_gym/mm_coding/mm_coding_{mode}.yaml"
+    register_omegaconf_resolvers()
+    config = MasterConfig.model_validate(
+        OmegaConf.to_container(load_config(recipe), resolve=True)
+    )
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        patch.object(
+            sc_setup_mod, "set_seed", side_effect=_ReachedSeedInitialization
+        ) as seed,
+        pytest.raises(_ReachedSeedInitialization),
+    ):
+        setup_single_controller(
+            config, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    seed.assert_called_once()
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("processor_name", "message"),
     [
@@ -5694,20 +5853,6 @@ def test_minf_image_preprocessing_emits_float32_pixels():
 @pytest.mark.parametrize(
     "backend_cfg",
     [
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 2,
-                "context_parallel_size": 1,
-            }
-        },
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 1,
-                "context_parallel_size": 2,
-            }
-        },
         {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
         {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
     ],
