@@ -335,6 +335,7 @@ guides/grpo-audio.md
 guides/grpo-audio-visual.md
 guides/rm.md
 guides/environments.md
+guides/mm-coding.md
 guides/deepseek.md
 guides/models/index.md
 model-quirks.md
@@ -400,6 +401,7 @@ design-docs/checkpoint-engines.md
 design-docs/checkpointing.md
 design-docs/loss-functions.md
 design-docs/automodel-parallel-plan.md
+design-docs/automodel-single-controller-full-batch.md
 design-docs/training-backends.md
 design-docs/sequence-packing-and-dynamic-batching.md
 design-docs/env-vars.md

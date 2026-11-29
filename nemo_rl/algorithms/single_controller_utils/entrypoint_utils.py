@@ -193,8 +193,8 @@ def _configure_generation(
         has_refit_draft_weights = draft_refit_enabled(config.policy.get("draft"))
         megatron_cfg = config.policy.get("megatron_cfg") or {}
         trains_mtp = bool(megatron_cfg.get("mtp_num_layers"))
-        # Only used by Automodel draft co-training; SC supports only the
-        # Megatron train backend today, so this is always False here.
+        # Only used by Automodel draft co-training; AutoModel SC rejects
+        # draft training at validation, so this is always False here.
         draft_full_refit = draft_full_refit_enabled(cast(dict[str, Any], config.policy))
     else:
         # First: configure_generation_config's nvfp4 check rejects such a recipe without saying why.
