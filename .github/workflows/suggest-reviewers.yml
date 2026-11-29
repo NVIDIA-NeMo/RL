@@ -43,7 +43,7 @@ permissions:
 
 jobs:
   suggest-reviewers:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@1ebb754bdbe6680cce2b3d81da4e63be7200380a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
     with:
       app-id: ${{ vars.PR_APP_ID }}
     secrets:

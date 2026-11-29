@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   validate-codeowners-membership:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@1ebb754bdbe6680cce2b3d81da4e63be7200380a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
     with:
       membership_app_id: ${{ vars.PR_APP_ID }}
     secrets:

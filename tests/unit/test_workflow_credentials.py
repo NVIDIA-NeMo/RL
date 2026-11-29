@@ -28,6 +28,11 @@ TEMPLATES = "NVIDIA-NeMo/FW-CI-templates/.github/workflows"
 ROSTER = "NVIDIA_MANAGEMENT_ORG_PAT"
 DISPATCH = "NVSKILLS_CI_DISPATCH_TOKEN"
 EXCEPTIONS = {
+    "community-bot.yml": (
+        "community-bot",
+        f"{TEMPLATES}/_community_label.yml",
+        {ROSTER: ROSTER},
+    ),
     "cicd-main.yml": (
         "org-member-pre-flight",
         f"{TEMPLATES}/_cicd_preflight.yml",
@@ -78,7 +83,7 @@ def _restricted_credentials(node: dict | list | str) -> Iterator[str]:
                 elif (
                     "PAT" in name.split("_")
                     or "PERSONAL_ACCESS_TOKEN" in name
-                    or name == DISPATCH
+                    or name in {DISPATCH, "BOT_KEY"}
                 ):
                     yield name
 

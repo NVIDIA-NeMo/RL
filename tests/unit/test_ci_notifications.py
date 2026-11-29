@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/cicd-main.yml"
-ACTION = "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@1ebb754bdbe6680cce2b3d81da4e63be7200380a"
+ACTION = "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4"
 
 
 def test_nightly_notification_reports_all_direct_job_results() -> None:
