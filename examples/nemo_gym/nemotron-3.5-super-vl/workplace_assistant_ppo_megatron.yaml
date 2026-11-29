@@ -1,5 +1,6 @@
 # Text-only PPO: 12 shared policy/critic nodes + 8 generation nodes, 4 GPUs each.
-# Launch with examples/run_grpo_single_controller.py; see README.md in this directory.
+# Launch with examples/run_grpo_single_controller.py.
+# Guide: docs/guides/models/nemotron/nemotron-3.5-super-vl.md
 # Batch 360 = 12 dense data-parallel ranks x 30 microbatches of one trajectory.
 defaults: ../../configs/recipes/llm/ppo-deepseek-r1-distill-qwen-7b-8n4g-megatron-noncolocated-async-single-controller.yaml
 ppo:
