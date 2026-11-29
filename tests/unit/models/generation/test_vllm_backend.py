@@ -3913,6 +3913,7 @@ def test_load_weights_routes_only_policy_weights_to_mtp_drafter(monkeypatch):
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -3922,6 +3923,7 @@ def test_load_weights_routes_only_policy_weights_to_mtp_drafter(monkeypatch):
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -3954,6 +3956,7 @@ def test_gemma4_refit_drops_multimodal_weights_only_for_unified_text_generation(
     weights = [
         ("model.language_model.layers.0.self_attn.q_proj.weight", "language"),
         ("model.embed_vision.pos_embedding", "vision"),
+        ("model.vision_embedder.patch_ln1.weight", "vision"),
         ("model.embed_audio.embedding_projection.weight", "audio"),
     ]
 
@@ -3977,6 +3980,7 @@ def test_gemma4_refit_drops_multimodal_weights_only_for_unified_text_generation(
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -3986,6 +3990,7 @@ def test_gemma4_refit_drops_multimodal_weights_only_for_unified_text_generation(
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -4015,6 +4020,7 @@ def test_prepare_reload_weight_iterator_filters_only_unified_text_generation(
         [
             ("model.language_model.layers.0.self_attn.q_proj.weight", "language"),
             ("model.embed_vision.pos_embedding", "vision"),
+            ("model.vision_embedder.patch_ln1.weight", "vision"),
             ("model.embed_audio.embedding_projection.weight", "audio"),
         ]
     )
@@ -4047,6 +4053,7 @@ def test_gemma4_unified_refit_logs_dropped_weights_once(monkeypatch):
     weights = [
         ("model.language_model.layers.0.self_attn.q_proj.weight", "language"),
         ("model.embed_vision.pos_embedding", "vision"),
+        ("model.vision_embedder.patch_ln1.weight", "vision"),
         ("model.embed_audio.embedding_projection.weight", "audio"),
     ]
 
@@ -4054,7 +4061,7 @@ def test_gemma4_unified_refit_logs_dropped_weights_once(monkeypatch):
     ext._load_weights(weights)
 
     log_info.assert_called_once_with(
-        "Gemma4 Unified text-only refit dropped %d frozen vision/audio weights", 2
+        "Gemma4 Unified text-only refit dropped %d frozen vision/audio weights", 3
     )
 
 
