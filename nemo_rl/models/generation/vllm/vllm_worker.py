@@ -535,6 +535,7 @@ class BaseVllmGenerationWorker:
         Split out from __init__ so it can be deferred (defer_model_load=True)
         and run after ports are reserved, overlapping with NeMo Gym init.
         """
+        from vllm.engine.arg_utils import EngineArgs
         from vllm.logger import init_logger
 
         logger = init_logger("vllm_load_model")
@@ -563,7 +564,8 @@ class BaseVllmGenerationWorker:
         # already shipped one silent-corruption fix for the device path
         # (vllm-project/vllm#55370, encoder cudagraphs). Users can opt back in via
         # policy.generation.vllm_kwargs.mm_device_do_normalize=true.
-        vllm_kwargs.setdefault("mm_device_do_normalize", False)
+        if "mm_device_do_normalize" in inspect.signature(EngineArgs).parameters:
+            vllm_kwargs.setdefault("mm_device_do_normalize", False)
         checkpoint_engine_config = checkpoint_engine_refit_config(self.cfg)
         if checkpoint_engine_config is not None:
             from nemo_rl.models.generation.vllm.checkpoint_engine import (

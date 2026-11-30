@@ -48,11 +48,12 @@ The retained Megatron recipes support async collection with the CLI override `gr
 
 ## Recipes and launch
 
-Four 32-GPU long-run recipes are published in `research/just_grpo/configs/recipes/`:
+Five 32-GPU long-run recipes are published in `research/just_grpo/configs/recipes/`:
 
 | Experiment | Recipe |
 | --- | --- |
 | Standard JustGRPO, TP=1/DP=32 | `just_grpo-sudoku6x6-4n8g-megatron-inference-long.yaml` |
+| Standard JustGRPO, Megatron training + colocated reference vLLM | `just_grpo-sudoku6x6-4n8g-megatron-vllm-long.yaml` |
 | Fast JustGRPO, 25% per block, TP=1/DP=32 | `just_grpo-sudoku6x6-4n8g-megatron-inference-fast-long.yaml` |
 | Async JustGRPO, TP=1/DP=32 | `just_grpo-sudoku6x6-4n8g-megatron-inference-async-long.yaml` |
 | Fast Async JustGRPO, 25% per block, TP=1/DP=32 | `just_grpo-sudoku6x6-4n8g-megatron-inference-fast-async-long.yaml` |
@@ -68,6 +69,8 @@ uv run --extra mcore python research/just_grpo/run_just_grpo.py \
   --model /path/to/Nemotron-Labs-Diffusion-3B \
   --output-dir /path/to/fresh/run
 ```
+
+The vLLM recipe inherits the standard training settings and switches generation to the reference diffusion fork with 32 sequences per engine, eager execution, and native colocated weight synchronization. It retains the 512-token output budget and reserves a 2048-token engine context for the prompt and diffusion canvas.
 
 For vLLM, `--generation-python` selects the native Ray generation worker interpreter; it must include the NeMo-RL worker dependencies as well as the reference fork. If omitted, the upstream vLLM actor environment is used. For Megatron generation, select its recipe and omit `--generation-python`. `tools/dfw_distributed.sbatch` handles both smoke and long runs; choose the allocation with `sbatch --nodes` and `--gpus-per-node`, matching the YAML cluster settings. Set `REPO_DIR`, `POLICY_PYTHON`, `MODEL`, `OUTPUT_DIR`, `CONFIG`, `CONTAINER_IMAGE`, and `CUDA_COMPAT_DIR`. `GENERATION_PYTHON` is optional. `POLICY_EXTRA_PYTHONPATH` supports a provisioned dependency overlay. The driver starts or connects to Ray; multi-node jobs use upstream `ray.sub`. Compilation caches use node-local storage. Native vLLM workers own port isolation. Megatron decoding executes inside the training workers.
 
