@@ -26,6 +26,11 @@ loop in one object, injected into both pumps:
   - ``is_on_policy`` / ``required_buffer_capacity`` (derived facts): what the
     weight-sync and capacity-validation paths need *without* re-reading raw
     knobs, so those consumers can't drift out of sync with the sampler.
+  - drop accounting (``charge_step_for_lost_group`` plus the
+    ``uses_pooled_replacements`` / ``closes_short_at_exhaustion`` /
+    ``requires_shortfall_reconciliation`` flags): what losing a prompt group for
+    good costs under this policy, i.e. which step it is charged to and whether a
+    spare pool replaces it.
 
 ``PromptGroupSampler`` is the interface; ``WindowedSampler`` /
 ``ReadyFirstSampler`` / ``WeightFifoSampler`` / ``InOrderSampler`` are the
@@ -97,12 +102,35 @@ class PromptGroupSampler(Protocol):
         current_train_weight: int,
         min_prompt_groups: int,
         max_prompt_groups: int,
+        group_multiple: int = 1,
+        min_remaining_groups: int = 0,
     ) -> tuple[Optional[KVBatchMeta], int]:
         """Pick up to ``max_prompt_groups`` eligible groups for training.
 
         Claim-aware samplers transfer the groups from ordinary replay-buffer
         selection into training ownership until the controller releases them.
         Legacy custom samplers may still remove selected groups immediately.
+
+        Args:
+            current_train_weight: Trainer version used by the staleness policy.
+            min_prompt_groups: Minimum groups needed to return a selection.
+            max_prompt_groups: Maximum selection size. For chunked training,
+                this is the groups remaining in the current batch, or
+                ``async_rl.max_groups_for_streaming_train`` when that is lower.
+            group_multiple: Align the capped selection to this many complete
+                groups, leaving any unaligned ready groups unclaimed.
+            min_remaining_groups: Defer a nonfinal selection if it would leave
+                fewer than this many groups in ``max_prompt_groups``. Under a
+                chunk cap that window is the capped chunk rather than the step,
+                so a floor close to the cap defers until the chunk can fill. A
+                complete
+                aligned remainder may be selected even when below this floor,
+                provided it meets ``min_prompt_groups``. Zero preserves greedy
+                selection. Custom streaming PPO samplers must honor this bound.
+
+        Returns:
+            Selected metadata and group count, or ``(None, 0)`` when the
+            eligible groups do not satisfy the selection bounds.
         """
         ...
 
@@ -129,6 +157,25 @@ class PromptGroupSampler(Protocol):
 
     supports_training_claims: ClassVar[bool]
     """Whether selected groups remain owned until the train step commits."""
+
+    uses_pooled_replacements: ClassVar[bool]
+    """Whether dropped groups are replaced from a dedicated spare pool."""
+
+    closes_short_at_exhaustion: ClassVar[bool]
+    """Whether the last step may close on the groups left once the data runs out."""
+
+    requires_shortfall_reconciliation: ClassVar[bool]
+    """Whether a loss charged during an awaited selection must be reconciled.
+
+    True for policies that charge against the assembling cursor (it can move while
+    selection awaits its claim); False for policies that stamp a fixed target step.
+    """
+
+    def charge_step_for_lost_group(
+        self, *, target_step: Optional[int], assembling_version: int
+    ) -> Optional[int]:
+        """Return the step a permanently lost group is charged to, or None."""
+        ...
 
     def required_buffer_capacity(self, groups_per_step: int) -> Optional[int]:
         """Buffer-capacity the policy needs, or ``None`` if unconstrained."""
@@ -174,11 +221,25 @@ class BaseSampler(abc.ABC):
     supports_buffer_checkpoint: ClassVar[bool] = False
     supports_training_claims: ClassVar[bool] = True
 
+    # Drop-accounting defaults, right for a gated sampler that does not stamp.
+    uses_pooled_replacements: ClassVar[bool] = True
+    closes_short_at_exhaustion: ClassVar[bool] = False
+
+    # Streaming/gated policies charge against the moving assembling cursor, so a loss
+    # that raced an awaited selection is reconciled once the result is known.
+    requires_shortfall_reconciliation: ClassVar[bool] = True
+
     def __init__(self, buffer: TQReplayBuffer) -> None:
         self._buffer = buffer
         # Pre-incremented before each admitted batch, so -1 lets the first
         # batch through a zero-staleness gate.
         self._dispatch_index: int = -1
+
+    def charge_step_for_lost_group(
+        self, *, target_step: Optional[int], assembling_version: int
+    ) -> Optional[int]:
+        """Charge the group's own step, or the one being assembled if it has none."""
+        return assembling_version if target_step is None else target_step
 
     @property
     def dispatch_index(self) -> int:
@@ -212,6 +273,16 @@ class BaseSampler(abc.ABC):
             )
         self._dispatch_index = dispatch_index
 
+    @property
+    @abc.abstractmethod
+    def requires_single_weight_batch(self) -> bool:
+        """Whether selection needs a complete batch from one weight version.
+
+        Concrete policies declare a boolean class attribute so setup can reject
+        incompatible drop policies before constructing the sampler.
+        """
+        ...
+
     # ── rollout-pump side ────────────────────────────────────────────────
     @abc.abstractmethod
     async def admit(
@@ -226,6 +297,8 @@ class BaseSampler(abc.ABC):
         current_train_weight: int,
         min_prompt_groups: int,
         max_prompt_groups: int,
+        group_multiple: int = 1,
+        min_remaining_groups: int = 0,
     ) -> tuple[Optional[KVBatchMeta], int]: ...
 
     async def evict(self, *, current_train_weight: int) -> int:
@@ -259,6 +332,11 @@ class BaseSampler(abc.ABC):
     def is_on_policy(self) -> bool:
         return self._eviction_window() == 0
 
+    @property
+    def eviction_window(self) -> int:
+        """Weight versions a group stays trainable for; older groups are evicted."""
+        return self._eviction_window()
+
     def required_buffer_capacity(self, groups_per_step: int) -> Optional[int]:
         return None
 
@@ -268,7 +346,16 @@ class BaseSampler(abc.ABC):
         return 0
 
     @staticmethod
-    def _validate_group_bounds(min_prompt_groups: int, max_prompt_groups: int) -> None:
+    def _validate_group_bounds(
+        min_prompt_groups: int,
+        max_prompt_groups: int,
+        *,
+        min_remaining_groups: int = 0,
+    ) -> None:
+        if min_remaining_groups < 0:
+            raise ValueError(
+                f"min_remaining_groups must be >= 0, got {min_remaining_groups}"
+            )
         if min_prompt_groups < 1:
             raise ValueError(f"min_prompt_groups must be >= 1, got {min_prompt_groups}")
         if max_prompt_groups < min_prompt_groups:
@@ -282,16 +369,39 @@ class BaseSampler(abc.ABC):
         valid_idxs: list[int],
         min_prompt_groups: int,
         max_prompt_groups: int,
+        *,
+        group_multiple: int = 1,
+        min_remaining_groups: int = 0,
     ) -> tuple[Optional[KVBatchMeta], int]:
-        """Cap, drop from the buffer, and concat the chosen groups.
+        """Cap, align, and claim the selected groups for training.
 
-        Greedy without waiting: returns all currently-eligible groups up to
-        ``max_prompt_groups`` (never fewer on purpose, never waits to fill it),
-        or ``(None, 0)`` below ``min_prompt_groups``.
+        Returns the largest aligned selection up to ``max_prompt_groups``,
+        or ``(None, 0)`` below ``min_prompt_groups``. Unaligned tail groups
+        stay unclaimed, preserving their rows and readiness for a later chunk.
+        A selection leaving a nonzero tail below ``min_remaining_groups`` is
+        also deferred before any groups are claimed.
         """
-        if len(valid_idxs) < min_prompt_groups:
-            return None, 0
+        if group_multiple < 1:
+            raise ValueError(f"group_multiple must be >= 1, got {group_multiple}")
+        if min_remaining_groups and max_prompt_groups % group_multiple:
+            # A dropped rollout can shrink the current target after setup.
+            # Waiting cannot produce an aligned flush of this remainder.
+            raise ValueError(
+                "Tail-aware selection requires max_prompt_groups "
+                f"({max_prompt_groups}) to be a multiple of {group_multiple}"
+            )
+        if max_prompt_groups // group_multiple * group_multiple < min_prompt_groups:
+            raise ValueError(
+                f"No multiple of {group_multiple} fits selection bounds "
+                f"[{min_prompt_groups}, {max_prompt_groups}]"
+            )
         requested_groups = min(len(valid_idxs), max_prompt_groups)
+        requested_groups -= requested_groups % group_multiple
+        if requested_groups < min_prompt_groups:
+            return None, 0
+        remaining_groups = max_prompt_groups - requested_groups
+        if 0 < remaining_groups < min_remaining_groups:
+            return None, 0
         selected_idxs = valid_idxs[:requested_groups]
         selected_metas = [self._buffer.meta_list[i] for i in selected_idxs]
         selected_rollout_metrics = [
@@ -316,6 +426,12 @@ class WindowedSampler(BaseSampler):
 
     # Ungated restored groups are ordinary in-window candidates.
     supports_buffer_checkpoint: ClassVar[bool] = True
+    requires_single_weight_batch: ClassVar[bool] = False
+
+    # Rollout never stops producing, so a lost group is made up by later ones: no spare
+    # pool is needed, and only the tail of the data can leave a step short.
+    uses_pooled_replacements: ClassVar[bool] = False
+    closes_short_at_exhaustion: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -341,6 +457,12 @@ class WindowedSampler(BaseSampler):
 
     def required_buffer_capacity(self, groups_per_step: int) -> Optional[int]:
         return self.min_groups_for_streaming_train
+
+    def charge_step_for_lost_group(
+        self, *, target_step: Optional[int], assembling_version: int
+    ) -> Optional[int]:
+        """Charge nothing: a step takes any ready groups, so none of them is missing."""
+        return None
 
     def should_abort_inflight(
         self,
@@ -375,8 +497,14 @@ class WindowedSampler(BaseSampler):
         current_train_weight: int,
         min_prompt_groups: int,
         max_prompt_groups: int,
+        group_multiple: int = 1,
+        min_remaining_groups: int = 0,
     ) -> tuple[Optional[KVBatchMeta], int]:
-        self._validate_group_bounds(min_prompt_groups, max_prompt_groups)
+        self._validate_group_bounds(
+            min_prompt_groups,
+            max_prompt_groups,
+            min_remaining_groups=min_remaining_groups,
+        )
         min_valid_version = max(0, current_train_weight - self.max_staleness_versions)
         valid_idxs = [
             i
@@ -392,7 +520,11 @@ class WindowedSampler(BaseSampler):
                 )
             )
         return await self._finalize_selection(
-            valid_idxs, min_prompt_groups, max_prompt_groups
+            valid_idxs,
+            min_prompt_groups,
+            max_prompt_groups,
+            group_multiple=group_multiple,
+            min_remaining_groups=min_remaining_groups,
         )
 
 
@@ -432,11 +564,15 @@ class _GatedSampler(BaseSampler):
             gate_window=self._gate_window,
         )
 
+    def can_admit(self, *, trainer_version: int) -> bool:
+        """Whether the gate permits admission without advancing the cursor."""
+        return self._dispatch_index < trainer_version + self._gate_window
+
     async def wait_until_admissible(
         self, *, trainer_version_fn: Callable[[], int]
     ) -> None:
         """Wait for the gate without advancing the durable dispatch cursor."""
-        while self._dispatch_index >= trainer_version_fn() + self._gate_window:
+        while not self.can_admit(trainer_version=trainer_version_fn()):
             await asyncio.sleep(_GATE_POLL_SECONDS)
 
     def commit_admission(self, cut: DataPlaneMutationCut) -> Optional[int]:
@@ -470,6 +606,7 @@ class ReadyFirstSampler(_GatedSampler):
 
     # Committed groups retain start_weight, which is sufficient for selection.
     supports_buffer_checkpoint: ClassVar[bool] = True
+    requires_single_weight_batch: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -486,15 +623,25 @@ class ReadyFirstSampler(_GatedSampler):
         current_train_weight: int,
         min_prompt_groups: int,
         max_prompt_groups: int,
+        group_multiple: int = 1,
+        min_remaining_groups: int = 0,
     ) -> tuple[Optional[KVBatchMeta], int]:
-        self._validate_group_bounds(min_prompt_groups, max_prompt_groups)
+        self._validate_group_bounds(
+            min_prompt_groups,
+            max_prompt_groups,
+            min_remaining_groups=min_remaining_groups,
+        )
         valid_idxs = [
             i
             for i, weight in enumerate(self._buffer.start_weight_list)
             if weight <= current_train_weight and self._buffer.ready_list[i]
         ]
         return await self._finalize_selection(
-            valid_idxs, min_prompt_groups, max_prompt_groups
+            valid_idxs,
+            min_prompt_groups,
+            max_prompt_groups,
+            group_multiple=group_multiple,
+            min_remaining_groups=min_remaining_groups,
         )
 
     async def evict(self, *, current_train_weight: int) -> int:
@@ -511,6 +658,13 @@ class WeightFifoSampler(_GatedSampler):
 
     # Committed groups retain start_weight, which is sufficient for selection.
     supports_buffer_checkpoint: ClassVar[bool] = True
+    requires_single_weight_batch: ClassVar[bool] = True
+    # A replacement is dispatched at whatever the weight version is once the original
+    # was given up on. Unless the trainer has not moved since, that is a newer version
+    # than the bucket the replacement is meant to fill, and select -- which waits on the
+    # oldest in-window bucket alone -- then waits on a bucket nothing can top up. A pool
+    # that only works when the timing happens to line up is not one worth having.
+    uses_pooled_replacements: ClassVar[bool] = False
 
     def __init__(self, buffer: TQReplayBuffer, *, max_staleness_versions: int) -> None:
         super().__init__(buffer, gate_window=max_staleness_versions)
@@ -522,8 +676,14 @@ class WeightFifoSampler(_GatedSampler):
         current_train_weight: int,
         min_prompt_groups: int,
         max_prompt_groups: int,
+        group_multiple: int = 1,
+        min_remaining_groups: int = 0,
     ) -> tuple[Optional[KVBatchMeta], int]:
-        self._validate_group_bounds(min_prompt_groups, max_prompt_groups)
+        self._validate_group_bounds(
+            min_prompt_groups,
+            max_prompt_groups,
+            min_remaining_groups=min_remaining_groups,
+        )
         min_valid_version = max(0, current_train_weight - self.max_staleness_versions)
         in_window = [
             weight
@@ -539,7 +699,11 @@ class WeightFifoSampler(_GatedSampler):
             if weight == target_version and self._buffer.ready_list[i]
         ]
         return await self._finalize_selection(
-            valid_idxs, min_prompt_groups, max_prompt_groups
+            valid_idxs,
+            min_prompt_groups,
+            max_prompt_groups,
+            group_multiple=group_multiple,
+            min_remaining_groups=min_remaining_groups,
         )
 
 
@@ -562,6 +726,13 @@ class InOrderSampler(_GatedSampler):
     # Committed groups retain target_step, which is sufficient for selection.
     # The controller checkpoints the exact dispatch cursor separately.
     supports_buffer_checkpoint: ClassVar[bool] = True
+    requires_single_weight_batch: ClassVar[bool] = False
+
+    uses_pooled_replacements: ClassVar[bool] = True
+    closes_short_at_exhaustion: ClassVar[bool] = False
+
+    # in_order stamps each group's fixed target step, so a loss needs no reconciliation.
+    requires_shortfall_reconciliation: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -573,6 +744,12 @@ class InOrderSampler(_GatedSampler):
         super().__init__(buffer, gate_window=max_lookahead_versions)
         self.max_lookahead_versions = max_lookahead_versions
         self.warmup_lookahead_versions = warmup_lookahead_versions
+
+    def charge_step_for_lost_group(
+        self, *, target_step: Optional[int], assembling_version: int
+    ) -> Optional[int]:
+        """Charge the group's own step: each batch is trained as exactly one step."""
+        return target_step
 
     def required_buffer_capacity(self, groups_per_step: int) -> Optional[int]:
         # Sized for the peak window: otherwise the buffer, not the gate, bounds
@@ -592,15 +769,25 @@ class InOrderSampler(_GatedSampler):
         current_train_weight: int,
         min_prompt_groups: int,
         max_prompt_groups: int,
+        group_multiple: int = 1,
+        min_remaining_groups: int = 0,
     ) -> tuple[Optional[KVBatchMeta], int]:
-        self._validate_group_bounds(min_prompt_groups, max_prompt_groups)
+        self._validate_group_bounds(
+            min_prompt_groups,
+            max_prompt_groups,
+            min_remaining_groups=min_remaining_groups,
+        )
         valid_idxs = [
             i
             for i, target in enumerate(self._buffer.target_step_list)
             if target == current_train_weight and self._buffer.ready_list[i]
         ]
         return await self._finalize_selection(
-            valid_idxs, min_prompt_groups, max_prompt_groups
+            valid_idxs,
+            min_prompt_groups,
+            max_prompt_groups,
+            group_multiple=group_multiple,
+            min_remaining_groups=min_remaining_groups,
         )
 
     async def evict(self, *, current_train_weight: int) -> int:
@@ -677,6 +864,8 @@ class CustomSamplerConfig(BaseModel, extra="allow"):
     # attribute so setup can validate recovery requirements before allocating
     # cluster resources. Periodic rollout snapshots additionally require an
     # explicit boolean ``supports_training_claims = True`` declaration.
+    # Dynamic sampling and nonzero drop budgets require a boolean
+    # ``requires_single_weight_batch = False`` class declaration.
     target: str
 
 
@@ -750,6 +939,39 @@ def _sampler_class_for_config(cfg: SamplerConfig) -> type:
         raise ValueError(f"unknown sampler config {type(cfg).__name__}") from None
 
 
+def sampler_supports_transactional_admission(cfg: SamplerConfig) -> bool:
+    """Whether admission can wait outside mutations while the pump refills prompts."""
+    return issubclass(_sampler_class_for_config(cfg), TransactionalAdmissionSampler)
+
+
+def sampler_requires_single_weight_batch(cfg: SamplerConfig) -> bool:
+    """Read the resolved policy's selection requirement without constructing it.
+
+    Custom subclasses inherit their selection policy's declaration. Missing or
+    instance-only declarations fail before a run can enable filtering or drops.
+    """
+    sampler_cls = _sampler_class_for_config(cfg)
+    capability = getattr(sampler_cls, "requires_single_weight_batch", None)
+    if not isinstance(capability, bool):
+        raise TypeError(
+            f"{sampler_cls.__name__}.requires_single_weight_batch must be a "
+            f"boolean class attribute, got {capability!r}"
+        )
+    return capability
+
+
+def sampler_uses_pooled_replacements(cfg: SamplerConfig) -> bool:
+    """Whether the configured sampler replaces lost groups from a spare pool.
+
+    Reads the resolved class without constructing it. Every sampler declares the
+    member: built-ins as a ClassVar, custom samplers enforced by
+    ``require_drop_accounting_members`` during config validation, which runs
+    before this reader, so the attribute is always present.
+    """
+    sampler_cls = _sampler_class_for_config(cfg)
+    return sampler_cls.uses_pooled_replacements
+
+
 def sampler_supports_buffer_checkpoint(cfg: SamplerConfig) -> bool:
     """Return a sampler class's static replay-checkpoint capability.
 
@@ -793,6 +1015,40 @@ def sampler_supports_training_claims(cfg: SamplerConfig) -> bool:
     return capability
 
 
+def require_drop_accounting_members(cfg: SamplerConfig) -> None:
+    """Reject a custom sampler that omits a drop-accounting class attribute.
+
+    Dynamic sampling (and nonzero drop budgets) read these members directly off the
+    sampler. A custom class that leaves any out — or sets them only in ``__init__``,
+    which is invisible to this pre-construction check — fails here rather than silently
+    getting gated defaults. Built-in samplers are skipped.
+    """
+    if not isinstance(cfg, CustomSamplerConfig):
+        return
+    sampler_cls = _custom_sampler_class(cfg)
+    missing = [m for m in _DROP_ACCOUNTING_MEMBERS if not hasattr(sampler_cls, m)]
+    if not missing:
+        return
+    raise ValueError(
+        f"{sampler_cls.__name__} is used with dynamic sampling but is missing the "
+        f"required drop-accounting class attribute(s) {missing}. Declare them as class "
+        "attributes (not in __init__, which runs after this check): "
+        "uses_pooled_replacements and closes_short_at_exhaustion (bool), "
+        "requires_shortfall_reconciliation (bool), and charge_step_for_lost_group "
+        "(method). A gated sampler that stamps no step typically uses "
+        "uses_pooled_replacements=True, closes_short_at_exhaustion=False; a "
+        "windowed-style producer uses False/True."
+    )
+
+
+_DROP_ACCOUNTING_MEMBERS = (
+    "uses_pooled_replacements",
+    "closes_short_at_exhaustion",
+    "requires_shortfall_reconciliation",
+    "charge_step_for_lost_group",
+)
+
+
 def create_sampler(
     buffer: TQReplayBuffer,
     cfg: SamplerConfig,
@@ -804,7 +1060,7 @@ def create_sampler(
     Args:
         buffer: Shared TQReplayBuffer holding the candidate slots.
         cfg: Discriminated sampler config selecting the policy.
-        min_groups_for_streaming_train: Streaming floor used by the windoweds sampler.
+        min_groups_for_streaming_train: Streaming floor used by the windowed sampler.
     """
     sampler_cls = _sampler_class_for_config(cfg)
     sampler: PromptGroupSampler

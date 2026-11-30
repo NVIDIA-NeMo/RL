@@ -22,7 +22,7 @@ refit transport remain BF16.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import MappingProxyType, new_class
 from typing import Any, Literal, Optional, cast
 
 import torch
@@ -40,6 +40,9 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
+)
+from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+    trtllm_nvfp4_hidden_alignment,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.utils import replace_parameter
@@ -491,7 +494,7 @@ class NvFp4PerTokenQuantizer:
             )
         missing: dict[str, list[tuple[str, str]]] = {}
         for target_id, target in self._targets.items():
-            target_missing = sorted(
+            target_missing: list[tuple[str, str]] = sorted(
                 target.expected_roles - self._seen_roles.get(target_id, set())
             )
             if target_missing:
@@ -512,6 +515,45 @@ class NvFp4PerTokenQuantizer:
             f"weight groups across {len(self._targets)} RoutedExperts containers",
             flush=True,
         )
+
+
+class _HostCapturedRoutingMixin:
+    """Report no in-kernel routing capture so vLLM binds it to the router."""
+
+    def supports_routing_replay_capture(self) -> bool:
+        return False
+
+
+_HOST_CAPTURED_EXPERTS_CLS: dict[type, type] = {}
+
+
+def host_captured_experts_cls(experts_cls: type) -> type:
+    """Return ``experts_cls`` with in-kernel routed-experts capture disabled.
+
+    For a monolithic kernel that reports ``supports_routing_replay_capture``,
+    vLLM gives the layer a ``RoutedExpertsSink`` and the FlashInfer launch fills
+    ``routing_replay_out`` itself. The per-token launch has not been validated
+    with a replay buffer attached. Reporting no in-kernel capture makes
+    NeMo-RL's binder fallback (``patches._patch_vllm_routed_experts_capture_router_fallback``)
+    attach the capture to the layer's router, where
+    ``patches._patch_vllm_moe_routed_experts_capture`` fires ``select_experts``
+    on the monolithic branch.
+    Non-monolithic experts classes already capture through the router and are
+    returned unchanged. The subclass keeps the original name as a suffix
+    because vLLM logs and duck-types on ``type(...).__name__``.
+    """
+    is_monolithic = getattr(experts_cls, "is_monolithic", None)
+    if not callable(is_monolithic) or not is_monolithic():
+        return experts_cls
+    cached = _HOST_CAPTURED_EXPERTS_CLS.get(experts_cls)
+    if cached is None:
+        cached = new_class(
+            f"HostCaptured{experts_cls.__name__}",
+            (_HostCapturedRoutingMixin, experts_cls),
+            exec_body=lambda namespace: namespace.update(__module__=__name__),
+        )
+        _HOST_CAPTURED_EXPERTS_CLS[experts_cls] = cached
+    return cached
 
 
 class ModelOptNvFp4PerTokenFusedMoE(ModelOptNvFp4FusedMoE):
@@ -546,6 +588,10 @@ class ModelOptNvFp4PerTokenFusedMoE(ModelOptNvFp4FusedMoE):
                 f"{NVFP4_PER_TOKEN_METHOD} requires the FlashInfer TRT-LLM MoE "
                 f"backend, got {self.nvfp4_backend}."
             )
+        # The per-token kernel is not validated with a routing replay buffer,
+        # so routed-experts capture goes through the router, not the kernel.
+        assert self.experts_cls is not None
+        self.experts_cls = host_captured_experts_cls(self.experts_cls)
 
     def process_weights_after_loading(self, layer) -> None:
         """Finalize reload-format weights for dynamic per-token activation FP4.
@@ -596,6 +642,10 @@ class ModelOptNvFp4PerTokenFusedMoE(ModelOptNvFp4FusedMoE):
             w2_scale_2=layer.w2_weight_scale_2,
             a2_scale=layer.w2_input_scale,
             is_act_and_mul=self.moe.is_act_and_mul,
+            trtllm_hidden_alignment=trtllm_nvfp4_hidden_alignment(
+                per_token_activation=True,
+                is_act_and_mul=self.moe.is_act_and_mul,
+            ),
         )
 
         # Stride-0 expanded scale views break layerwise-reload finalize
@@ -621,7 +671,6 @@ class ModelOptNvFp4PerTokenFusedMoE(ModelOptNvFp4FusedMoE):
             experts_cls=self.experts_cls,
             backend=self.nvfp4_backend,
             routing_tables=layer._expert_routing_tables(),
-            layer=layer,
             per_token_activation=True,
         )
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)

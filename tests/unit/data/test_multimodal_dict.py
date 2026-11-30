@@ -63,6 +63,7 @@ def test_packed_data_basic():
         "NemotronNanoVLV2Processor",
         "NemotronH_Nano_Omni_Reasoning_V3Processor",
         "NemotronH_Omni_Reasoning_V3Processor",
+        "NemotronH_Super_Omni_Reasoning_V3Processor",
     ],
 )
 def test_placeholder_processors_use_patchify(processor_name):
@@ -468,6 +469,29 @@ def test_dynamic_resolution_padding_is_cropped_before_radio_patchification():
     )
 
     torch.testing.assert_close(packed_patches, expected_patches)
+
+
+@pytest.mark.mcore
+def test_captured_media_pack_images_matches_bridge_patchify():
+    """The vLLM-side copy of Bridge's patchify must stay bit-exact with Bridge."""
+    from megatron.bridge.models.nemotron_omni.modeling_nemotron_omni import (
+        NemotronOmniModel,
+    )
+
+    from nemo_rl.data.captured_media import pack_images
+
+    class _Patchifier:
+        patch_dim = 16
+
+    pixels = torch.randn(2, 3, 64, 48, generator=torch.Generator().manual_seed(0))
+    # Crops smaller than the padded frame exercise the crop-then-patchify path.
+    sizes = torch.tensor([[32, 48], [64, 16]], dtype=torch.int32)
+    torch.testing.assert_close(
+        pack_images(pixels, sizes, patch_size=16),
+        NemotronOmniModel._patchify_dynamic_images(_Patchifier(), pixels, sizes),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize(
