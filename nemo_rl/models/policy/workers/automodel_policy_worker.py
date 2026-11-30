@@ -138,6 +138,13 @@ def _refit_tensor_dtype(
     state and must also stay FP32. SSM ``A_log`` parameters also remain FP32
     in the inference model; downcasting their refit payload loses precision
     before the inference loader copies them into FP32 storage.
+
+    The set below mirrors which parameters the inference engines (vLLM,
+    SGLang) allocate as FP32. It cannot be derived here: the trainer's
+    parameters are all FP32 master weights, so source dtype says nothing
+    about engine dtype. Add a leaf only when, at the pinned engine version
+    and for every architecture in scope, the engine stores it FP32 and
+    Automodel yields it FP32.
     """
     if not tensor.is_floating_point():
         return tensor.dtype
