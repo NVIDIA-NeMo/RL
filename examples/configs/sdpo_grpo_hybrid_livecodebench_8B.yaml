@@ -50,7 +50,7 @@ sdpo:
     normalize_rewards: false
 
 loss_fn:
-  grpo_weight: 0.0                   # λ ∈ [0,1]; 0 = pure SDPO, 1 = pure GRPO. Paper §4.5 /
+  grpo_weight: 0.9                   # λ ∈ [0,1]; 0 = pure SDPO, 1 = pure GRPO. Paper §4.5 /
                                      # Fig. 11 use λ = 0.9. NOTE Fig. 11's expected result at
                                      # Qwen3-8B: the hybrid SLIGHTLY UNDERPERFORMS pure SDPO —
                                      # a small deficit vs sdpo_livecodebench_8B.yaml is
