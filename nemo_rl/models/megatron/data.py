@@ -321,6 +321,7 @@ def make_processed_microbatch_iterator(
             holds = torch.cummax(rows * (shared_prefix == 0), dim=0).values
             # Rotary positions run to the end of a row, past what the row stores.
             reach = int((shared_prefix + packed_seq_params.cu_seqlens_q.diff()).max())
+            # pyrefly: ignore  # bad-specialization
             packed_seq_params = replace(
                 packed_seq_params,
                 max_seqlen_q=reach,

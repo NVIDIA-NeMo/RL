@@ -543,6 +543,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 )
             if config["sequence_packing"].get("share_prefixes"):
                 # MTP depth k predicts k + 1 tokens ahead from the row's own tokens.
+                # pyrefly: ignore  # unsupported-operation
                 self.sequence_packing_args["shared_prefix_halo"] = (
                     config["megatron_cfg"].get("mtp_num_layers") or 0
                 ) + 1
