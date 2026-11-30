@@ -37,7 +37,6 @@ import logging
 import math
 import os
 import pickle
-import time
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -72,7 +71,6 @@ from nemo_rl.models.generation.dynamo.vllm.chat_engine import (
 )
 from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
     CUT_PREFIXES_KEY,
-    CUT_REPLY_MARGIN_S,
     DEADLINE_KEY,
     GENERATION_CUT_ANNOTATION,
     INVENTORY_KEY,
@@ -80,6 +78,10 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
     extract_score_centering_samples,
+)
+from nemo_rl.models.generation.vllm.generation_cut_route import (
+    held_acks,
+    local_deadline,
 )
 from nemo_rl.models.generation.vllm.prompt_and_capture import (
     PreparedPrompt,
@@ -225,7 +227,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
 
         The frontend sends every engine the whole inventory
         (:mod:`~nemo_rl.models.generation.dynamo.vllm.generation_cut`), so the
-        answer names only the calls cut here.
+        answer names only the calls held here, cut or not.
         """
         del annotation, context
         # Deferred: Gym is optional outside framework-owned capture.
@@ -233,25 +235,16 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
 
         extra_args = request.get("extra_args") or {}
         inventory = GenerationCutInventory.model_validate(extra_args[INVENTORY_KEY])
-        deadline = extra_args.get(DEADLINE_KEY)
-        if deadline is not None:
-            # The frontend's wall-clock deadline on this host's monotonic clock,
-            # less the time the answer needs to get back.
-            deadline = time.monotonic() + (deadline - time.time()) - CUT_REPLY_MARGIN_S
         receipt = await self._host._prefix_recovery.run_cut(
-            inventory, deadline=deadline
+            inventory,
+            deadline=local_deadline(extra_args.get(DEADLINE_KEY)),
+            held_only=True,
         )
         yield {
             "token_ids": [],
             "index": 0,
             "finish_reason": "stop",
-            "engine_data": {
-                CUT_PREFIXES_KEY: [
-                    ack.model_dump(mode="json")
-                    for ack in receipt.prefixes
-                    if ack.disposition == "durable_prefix"
-                ]
-            },
+            "engine_data": {CUT_PREFIXES_KEY: held_acks(receipt)},
         }
 
     async def serve_rollout(
@@ -371,6 +364,9 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             }
         else:
             engine_prompt = TokensPrompt(prompt_token_ids=plan.prompt_token_ids)
+            if chat.cache_salt is not None:
+                # vLLM's render puts the request's salt on the engine prompt.
+                engine_prompt["cache_salt"] = chat.cache_salt
         await start_capture(
             host, chat, engine_prompt, plan, max_model_len=self._max_model_len
         )
@@ -465,6 +461,9 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             context.id(),
             reasoning_ended=wire["reasoning_ended"],
             reasoning_parser_kwargs=wire["reasoning_parser_kwargs"],
+            # As the native server does with the call's traceparent, so vLLM's
+            # span joins the caller's trace.
+            trace_headers=context.trace_headers(),
         ):
             # Recorded before asking for the next output, which releases
             # vLLM's finished state for this request.
@@ -593,9 +592,10 @@ def _wire_logprobs(logprobs: Any) -> Optional[list[dict[str, list[Any]]]]:
 def _refusal(status: int, message: str, *, acknowledge: bool = False) -> GenerateChunk:
     """A Gym call the engine refused before it ran, answered in the chunk.
 
-    Dynamo hands an error the engine raises to the frontend's chat engine
-    without its status, so it could only answer 500; the chat engine answers
-    this with ``status``, as the native server does.
+    An error the engine raises reaches the frontend's chat engine with its
+    status, but only a 400 keeps its message and none carries ``acknowledge``.
+    The chat engine answers this with ``status`` and ``acknowledge`` as the
+    native server does, and with ``message`` when the status is 400.
     """
     reply: GymEngineReply = {
         "refusal": {

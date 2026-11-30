@@ -342,19 +342,55 @@ def test_local_refit_names_require_safe_views_from_every_grouped_task() -> None:
     tasks = [
         SimpleNamespace(
             hf_param_names=(grouped_name,),
+            mapping=SimpleNamespace(),
             local_hf_param_specs=lambda: (object(),),
         ),
         SimpleNamespace(
             hf_param_names=(grouped_name,),
+            mapping=SimpleNamespace(),
             local_hf_param_specs=lambda: (),
         ),
         SimpleNamespace(
             hf_param_names=(safe_name,),
+            mapping=SimpleNamespace(),
             local_hf_param_specs=lambda: (object(),),
         ),
     ]
 
     assert _collect_local_refit_hf_names(tasks) == {safe_name}
+
+
+@pytest.mark.parametrize("projection", ["fc1", "fc2"])
+@pytest.mark.parametrize("transpose_on_export", [False, True])
+def test_local_refit_names_keep_transposed_grouped_experts_on_bridge_path(
+    projection: str, transpose_on_export: bool
+) -> None:
+    from megatron.bridge.models.conversion.param_mapping import (
+        FusedExpertMapping,
+        FusedGatedExpertMapping,
+    )
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        _collect_local_refit_hf_names,
+    )
+
+    hf_name = f"model.layers.0.mlp.experts.{'gate_up_proj' if projection == 'fc1' else 'down_proj'}"
+    mapping_cls = FusedGatedExpertMapping if projection == "fc1" else FusedExpertMapping
+    mapping = mapping_cls(
+        f"decoder.layers.0.mlp.experts.linear_{projection}.weight0",
+        hf_name,
+        transpose_on_export=transpose_on_export,
+    )
+    assert mapping.local_hf_param_specs()
+    task = SimpleNamespace(
+        mapping=mapping,
+        hf_param_names=(hf_name,),
+        local_hf_param_specs=mapping.local_hf_param_specs,
+    )
+
+    assert _collect_local_refit_hf_names([task]) == (
+        set() if transpose_on_export else {hf_name}
+    )
 
 
 def test_local_refit_names_are_expert_parallel_invariant(monkeypatch) -> None:
@@ -405,10 +441,12 @@ def test_local_refit_names_are_expert_parallel_invariant(monkeypatch) -> None:
     tasks = [
         SimpleNamespace(
             hf_param_names=(expert0,),
+            mapping=SimpleNamespace(),
             local_hf_param_specs=lambda: (object(),),
         ),
         SimpleNamespace(
             hf_param_names=(unsafe,),
+            mapping=SimpleNamespace(),
             local_hf_param_specs=lambda: (),
         ),
     ]
@@ -2486,7 +2524,8 @@ def test_megatron_finish_inference_evals_before_model_offload(monkeypatch):
     assert move_kwargs == [{"move_params": True, "move_grads": False}]
 
 
-def test_megatron_save_checkpoint_onloads_model_before_save(monkeypatch):
+@pytest.mark.parametrize("hook_enabled", [False, True])
+def test_megatron_save_checkpoint_onloads_model_before_save(monkeypatch, hook_enabled):
     """Params offloaded by colocated generation must be onloaded before the save walks them."""
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
@@ -2501,7 +2540,10 @@ def test_megatron_save_checkpoint_onloads_model_before_save(monkeypatch):
     worker.optimizer = object()
     worker.scheduler = None
     worker.optimizer_cpu_offload = False
-    worker.should_disable_forward_pre_hook = False
+    worker.should_disable_forward_pre_hook = True
+    worker._forward_pre_hook_enabled = lambda: hook_enabled
+    worker.disable_forward_pre_hook = lambda: events.append("disable_hook")
+    worker.enable_forward_pre_hook = lambda: events.append("enable_hook")
     worker.checkpointing_context = None
     worker.mcore_state = SimpleNamespace(
         cfg=SimpleNamespace(
@@ -2533,6 +2575,9 @@ def test_megatron_save_checkpoint_onloads_model_before_save(monkeypatch):
     assert events.index("move_model_cuda") < events.index("mcore_save")
     assert events.index("move_optimizer_cuda") < events.index("mcore_save")
     assert events.index("synchronize") < events.index("mcore_save")
+    assert [event for event in events if event.endswith("_hook")] == (
+        ["disable_hook", "enable_hook"] if hook_enabled else []
+    )
     assert worker.mcore_state.cfg.checkpoint.save == "original_path"
 
 
@@ -3515,6 +3560,30 @@ def test_disable_forward_pre_hook_until_next_step_uses_worker_override(
     assert worker._first_train_step_forward_pre_hook_disabled is True
 
 
+@pytest.mark.parametrize("hook_enabled", [False, True])
+def test_use_reference_model_preserves_forward_pre_hook_state(hook_enabled) -> None:
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.should_disable_forward_pre_hook = True
+    worker._forward_pre_hook_enabled = lambda: hook_enabled
+    hook_events = []
+    worker.disable_forward_pre_hook = lambda: hook_events.append("disable")
+    worker.enable_forward_pre_hook = lambda: hook_events.append("enable")
+    worker.model = SimpleNamespace(state_dict=lambda: {})
+    worker.reference_state_dict = {}
+    worker._apply_state_dict_to_model = lambda *_args, **_kwargs: None
+    worker.sampling_params = None
+    worker.cfg = {"megatron_cfg": {"empty_unused_memory_level": 0}}
+
+    with worker.use_reference_model():
+        pass
+
+    assert hook_events == (["disable", "enable"] if hook_enabled else [])
+
+
 @pytest.mark.parametrize("init_reference_model", [False, True])
 @pytest.mark.parametrize(
     ("load_rng", "finetune", "optimizer_path"),
@@ -3602,7 +3671,12 @@ def test_worker_initialization_preserves_only_restored_rng(
         setup_model_and_optimizer=MagicMock(return_value=components),
         setup_reference_model_state=MagicMock(side_effect=reference),
         finalize_megatron_setup=MagicMock(side_effect=finalize),
-        compile_cache=SimpleNamespace(seed=MagicMock()),
+        compile_cache=SimpleNamespace(
+            seed=MagicMock(),
+            ShapeProfiles=SimpleNamespace(load=MagicMock(return_value=None)),
+            warn_if_autotuning_is_shared=MagicMock(),
+        ),
+        _SHAPE_PROFILE_LAYOUT=(),
     )
     exec(
         compile(
@@ -3629,7 +3703,11 @@ def test_worker_initialization_preserves_only_restored_rng(
         torch.set_rng_state(before)
         namespace["__init__"](
             worker,
-            {"megatron_cfg": {}, "sequence_packing": {"enabled": False}},
+            {
+                "model_name": "model",
+                "megatron_cfg": {},
+                "sequence_packing": {"enabled": False},
+            },
             SimpleNamespace(pad_token="pad"),
             weights_path="weights" if load_rng else None,
             optimizer_path=optimizer_path,
@@ -6843,3 +6921,200 @@ def test_reshard_group_rebuild_replaces_only_requested_layout(
     assert worker.pp_comm_group == {0: new_prefill, 1: decode}
     assert old_map == {0: old_prefill, 1: decode}
     assert events == ["init", "release"]
+
+
+class _GeneratorRngTracker:
+    """Holds torch.Generator states and, like TE's tracker, hands out a new dict."""
+
+    def __init__(self, states: dict[str, torch.Generator]):
+        self.states = states
+
+    def get_states(self) -> dict[str, torch.Generator]:
+        return dict(self.states)
+
+    def set_states(self, states: dict[str, torch.Generator]) -> None:
+        self.states = states
+
+
+class TestWarmupFirstPass:
+    """warmup_first_pass on a bare worker whose train step is mocked."""
+
+    def test_generator_rng_states_are_restored_in_place(self, monkeypatch):
+        import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+
+        generators = {
+            "model-parallel-rng": torch.Generator().manual_seed(1),
+            "expert-parallel-rng": torch.Generator().manual_seed(2),
+        }
+        saved = {name: g.get_state() for name, g in generators.items()}
+        tracker = _GeneratorRngTracker(dict(generators))
+
+        def train_microbatch(data):
+            for g in generators.values():
+                torch.rand(4, generator=g)
+
+        worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+        worker.cfg = {
+            "max_total_sequence_length": 32,
+            "make_sequence_length_divisible_by": 1,
+            "megatron_cfg": {"empty_unused_memory_level": 0},
+        }
+        worker.model = MagicMock(name="model")
+        worker.timer = MagicMock(name="step_timer")
+        worker._trainer_warmup_skip_reason = lambda: None
+        worker._apply_packing_prep = lambda data: data
+        worker.prepare_for_training = MagicMock()
+        worker.begin_train_step = MagicMock()
+        worker.train_microbatch = MagicMock(side_effect=train_microbatch)
+        worker.abort_train_step = MagicMock()
+        monkeypatch.setattr(worker_module, "get_cuda_rng_tracker", lambda: tracker)
+        monkeypatch.setattr(worker_module, "get_model_config", MagicMock())
+        monkeypatch.setattr(worker_module, "reset_model_temporary_tensors", MagicMock())
+        monkeypatch.setattr(worker_module, "clear_aux_losses_tracker", MagicMock())
+        monkeypatch.setattr(worker_module, "MTPLossLoggingHelper", MagicMock())
+        monkeypatch.setattr(
+            torch.cuda, "get_rng_state", lambda: torch.zeros(8, dtype=torch.uint8)
+        )
+        monkeypatch.setattr(torch.cuda, "set_rng_state", lambda state: None)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+        summary = worker.warmup_first_pass(
+            MagicMock(name="loss_fn"),
+            train_fields=("input_ids", "input_lengths", "sample_mask"),
+            run_logprobs=False,
+            seqlens=[16],
+        )
+
+        assert summary["seqlens"] == [16]
+        worker.train_microbatch.assert_called_once()
+        for name, g in generators.items():
+            # The same objects: CUDA graphs captured on them stay valid.
+            assert tracker.states[name] is g
+            assert torch.equal(g.get_state(), saved[name])
+
+    @pytest.mark.parametrize("is_leader", [True, False])
+    def test_logprob_pass_feeds_every_model_parallel_rank(self, monkeypatch, is_leader):
+        import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+
+        def get_logprobs(*, data, require_router_replay, keep_on_gpu=False):
+            # Stub of get_logprobs' return contract: without keep_on_gpu only the
+            # replica leader gets logprobs. The real gating is tested in
+            # TestReplicatedLogprobResult (test_megatron_split_state.py).
+            if not keep_on_gpu and not is_leader:
+                return {}
+            return {"logprobs": torch.full(data["input_ids"].shape, -0.5)}
+
+        seen = {}
+        worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+        worker.cfg = {
+            "max_total_sequence_length": 32,
+            "make_sequence_length_divisible_by": 1,
+            "megatron_cfg": {"empty_unused_memory_level": 0},
+        }
+        worker.model = MagicMock(name="model")
+        worker.timer = MagicMock(name="step_timer")
+        worker._trainer_warmup_skip_reason = lambda: None
+        worker._apply_packing_prep = lambda data: data
+        worker.prepare_for_lp_inference = MagicMock()
+        worker.get_logprobs = get_logprobs
+        worker.prepare_for_training = MagicMock()
+        worker.begin_train_step = MagicMock()
+        worker.train_microbatch = MagicMock(
+            side_effect=lambda data: seen.update(prev=data["prev_logprobs"].clone())
+        )
+        worker.abort_train_step = MagicMock()
+        monkeypatch.setattr(
+            worker_module, "get_cuda_rng_tracker", lambda: _GeneratorRngTracker({})
+        )
+        monkeypatch.setattr(worker_module, "get_model_config", MagicMock())
+        monkeypatch.setattr(worker_module, "reset_model_temporary_tensors", MagicMock())
+        monkeypatch.setattr(worker_module, "clear_aux_losses_tracker", MagicMock())
+        monkeypatch.setattr(worker_module, "MTPLossLoggingHelper", MagicMock())
+        monkeypatch.setattr(
+            torch.cuda, "get_rng_state", lambda: torch.zeros(8, dtype=torch.uint8)
+        )
+        monkeypatch.setattr(torch.cuda, "set_rng_state", lambda state: None)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+        summary = worker.warmup_first_pass(
+            MagicMock(name="loss_fn"),
+            train_fields=("input_ids", "input_lengths", "sample_mask", "prev_logprobs"),
+            run_logprobs=True,
+            seqlens=[16],
+        )
+
+        assert "logprobs_s" in summary
+        assert torch.all(seen["prev"] == -0.5)
+
+    @pytest.mark.parametrize(
+        ("attrs", "reason"),
+        [
+            ({"optimizer": None}, "no optimizer"),
+            (
+                {"model": SimpleNamespace(cuda_graph_impl="local")},
+                "CUDA graphs would be captured on the synthetic batch's shapes",
+            ),
+            (
+                {"_router_replay_enabled": True},
+                "router replay needs the routes recorded during generation",
+            ),
+            (
+                {"fp8_cfg": {"enabled": True, "fp8_recipe": "delayed"}},
+                "FP8 delayed scaling would keep the synthetic batch's amax history",
+            ),
+            (
+                {"cfg": {"megatron_cfg": {"fp4_cfg": {"enabled": True}}}},
+                "FP4 and per-module precision recipes are not covered",
+            ),
+            (
+                {"cfg": {"megatron_cfg": {"te_precision_config_file": "te.yaml"}}},
+                "FP4 and per-module precision recipes are not covered",
+            ),
+            (
+                {"cfg": {"megatron_cfg": {}, "draft": SimpleNamespace(enabled=True)}},
+                "draft-model training is not covered",
+            ),
+            (
+                {"delegate_pack_to_model": True},
+                "models that pack their own inputs are not covered",
+            ),
+            (
+                {"media_placeholder_token_id": 200},
+                "the synthetic batch could hold the media placeholder token",
+            ),
+        ],
+        ids=[
+            "no-optimizer",
+            "cuda-graphs",
+            "router-replay",
+            "fp8-delayed",
+            "fp4",
+            "te-precision-file",
+            "draft-model",
+            "model-packs-inputs",
+            "media-placeholder",
+        ],
+    )
+    def test_skipped_where_it_would_leave_state_behind(
+        self, monkeypatch, attrs, reason
+    ):
+        import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+
+        worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+        worker.cfg = {"megatron_cfg": {}}
+        worker.fp8_cfg = None
+        worker.optimizer = MagicMock(name="optimizer")
+        worker.model = SimpleNamespace(cuda_graph_impl="none")
+        worker._router_replay_enabled = False
+        worker.delegate_pack_to_model = False
+        worker.media_placeholder_token_id = None
+        monkeypatch.setattr(worker_module, "get_model_config", lambda model: model)
+        assert worker._trainer_warmup_skip_reason() is None
+
+        for name, value in attrs.items():
+            setattr(worker, name, value)
+        summary = worker.warmup_first_pass(
+            MagicMock(name="loss_fn"), train_fields=(), run_logprobs=False, seqlens=None
+        )
+
+        assert summary == {"skipped": reason}
