@@ -16,6 +16,7 @@
 
 import json
 import re
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -27,36 +28,49 @@ TEMPLATES = "NVIDIA-NeMo/FW-CI-templates/.github/workflows"
 ROSTER = "NVIDIA_MANAGEMENT_ORG_PAT"
 DISPATCH = "NVSKILLS_CI_DISPATCH_TOKEN"
 REVIEWER_KEY = "PR_AUTOMATION_SIGNING_KEY"
+MEMBERSHIP_ROUTE = "needs.select-credential.outputs.protected"
+MEMBERSHIP_SECRETS = {
+    REVIEWER_KEY: "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
+    "ROSTER_TOKEN": "${{ "
+    + MEMBERSHIP_ROUTE
+    + " == 'true' && secrets.NVIDIA_MANAGEMENT_ORG_PAT || '' }}",
+    ROSTER: "${{ "
+    + MEMBERSHIP_ROUTE
+    + " == 'false' && secrets.NVIDIA_MANAGEMENT_ORG_PAT || '' }}",
+}
 EXCEPTIONS = {
     "community-bot.yml": (
         "community-bot",
         f"{TEMPLATES}/_community_bot.yml",
-        {"BOT_KEY": "BOT_KEY"},
+        {"BOT_KEY": "${{ secrets.BOT_KEY }}"},
     ),
     "cicd-main.yml": (
         "org-member-pre-flight",
         f"{TEMPLATES}/_cicd_preflight.yml",
-        {ROSTER: ROSTER},
+        {ROSTER: "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"},
     ),
     "cicd-approve-test-queue.yml": (
         "approve-test-queue",
         f"{TEMPLATES}/_test_approval_queue.yml",
-        {ROSTER: ROSTER, "PAT": "PAT"},
+        {
+            ROSTER: "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+            "PAT": "${{ secrets.PAT }}",
+        },
     ),
     "suggest-reviewers.yml": (
         "suggest-reviewers",
         f"{TEMPLATES}/_suggest_reviewers.yml",
-        {REVIEWER_KEY: REVIEWER_KEY},
+        {REVIEWER_KEY: "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}"},
     ),
     "validate-codeowners-membership.yml": (
         "validate-codeowners-membership",
         f"{TEMPLATES}/_validate_codeowners_membership.yml",
-        {"ROSTER_TOKEN": ROSTER, REVIEWER_KEY: REVIEWER_KEY},
+        MEMBERSHIP_SECRETS,
     ),
     "request-nvskills-ci.yml": (
         "request",
         "NVIDIA/skills/.github/workflows/team-request.yml",
-        {DISPATCH: DISPATCH},
+        {DISPATCH: "${{ secrets.NVSKILLS_CI_DISPATCH_TOKEN }}"},
     ),
 }
 LEGACY_RELEASE_CALLS = {
@@ -147,8 +161,8 @@ def test_external_credentials_are_scoped_to_their_callers() -> None:
         job = jobs[job_id]
         assert job["uses"].split("@")[0] == callee
         remaining = job["secrets"].copy()
-        for parameter, secret in bindings.items():
-            assert remaining.pop(parameter) == "${{ secrets." + secret + " }}"
+        for parameter, expression in bindings.items():
+            assert remaining.pop(parameter) == expression
         definitions[path] = {
             **definition,
             "jobs": {**jobs, job_id: {**job, "secrets": remaining}},
@@ -273,16 +287,69 @@ def test_reviewer_operations_use_the_pr_app() -> None:
         "protected-pr-app": "true",
         "use-mirror-codeowners": "true",
     }
-    assert membership["with"] == {"protected-pr-app": "true"}
+    assert membership["needs"] == "select-credential"
+    assert membership["with"] == {
+        "protected-pr-app": "${{ " + MEMBERSHIP_ROUTE + " == 'true' }}",
+    }
     reviewer_secrets = {
         REVIEWER_KEY: "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
         "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
     }
     assert requests["secrets"] == reviewer_secrets
     assert membership["secrets"] == {
-        **reviewer_secrets,
-        "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+        **MEMBERSHIP_SECRETS,
+        "SLACK_TEAM_CHANNEL_WEBHOOK": reviewer_secrets["SLACK_TEAM_CHANNEL_WEBHOOK"],
     }
+
+
+@pytest.mark.parametrize(
+    ("event", "ref", "protected"),
+    [
+        ("schedule", "refs/heads/main", "true"),
+        ("workflow_dispatch", "refs/heads/main", "true"),
+        ("workflow_dispatch", "refs/heads/r0.8.0", "false"),
+        ("workflow_dispatch", "refs/heads/MAIN", "false"),
+        ("workflow_dispatch", "refs/tags/v0.8.0", "false"),
+        ("workflow_dispatch", "refs/tags/main", "false"),
+        ("schedule", "refs/heads/feature", None),
+        ("workflow_dispatch", "refs/pull/1/merge", None),
+        ("push", "refs/heads/main", None),
+    ],
+)
+def test_membership_credentials_follow_the_native_dispatch_ref(
+    tmp_path: Path, event: str, ref: str, protected: str | None
+) -> None:
+    """Only default-branch runs can use the PR App; manual branches and tags retain their roster check."""
+    workflow = _load(GITHUB / "workflows/validate-codeowners-membership.yml")
+    assert workflow["on"] == {
+        "schedule": [{"cron": "0 13 * * *"}],
+        "workflow_dispatch": "",
+    }
+    route = workflow["jobs"]["select-credential"]
+    assert (
+        route["permissions"] == {}
+        and "environment" not in route
+        and "secrets" not in route
+    )
+    assert route["outputs"] == {"protected": "${{ steps.select.outputs.protected }}"}
+    (step,) = route["steps"]
+    assert step["id"] == "select" and step["shell"] == "bash"
+    output = tmp_path / "output"
+    process = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_REF": ref,
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+    )
+    if protected is None:
+        assert process.returncode != 0 and not output.exists()
+    else:
+        assert (
+            process.returncode == 0 and output.read_text() == f"protected={protected}\n"
+        )
 
 
 @pytest.mark.parametrize(
