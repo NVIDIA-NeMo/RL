@@ -229,3 +229,16 @@ def test_microbatch_without_a_dependent_row_is_an_ordinary_pack() -> None:
     assert shared.packed_seq_params.seq_prefix.tolist() == [-1, 0, -1]
     assert SHARED_PREFIX not in ordinary.data_dict
     assert ordinary.packed_seq_params.seq_prefix is None
+
+
+def test_shift_rows_fills_with_zeros_beside_a_non_finite_value() -> None:
+    inf = float("inf")
+    value = torch.tensor([[-inf, -1.0, -2.0, -inf]]).expand(3, -1)
+
+    shifted = megatron_data.shift_rows(value, torch.tensor([1, -1, 0]))
+
+    assert shifted.tolist() == [
+        [-1.0, -2.0, -inf, 0.0],
+        [0.0, -inf, -1.0, -2.0],
+        [-inf, -1.0, -2.0, -inf],
+    ]

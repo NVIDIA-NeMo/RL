@@ -375,7 +375,8 @@ def shift_rows(value: torch.Tensor, by: torch.Tensor) -> torch.Tensor:
     columns = torch.arange(value.shape[1], device=value.device) + by.unsqueeze(1)
     columns = columns.view(*columns.shape, *[1] * (value.ndim - 2)).expand_as(value)
     inside = (columns >= 0) & (columns < value.shape[1])
-    return value.gather(1, columns.clamp(0, value.shape[1] - 1)) * inside
+    # Not a product with the mask: a non-finite value times zero is nan.
+    return value.gather(1, columns.clamp(0, value.shape[1] - 1)).masked_fill(~inside, 0)
 
 
 def _check_shared_prefix_rows(
