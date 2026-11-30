@@ -652,7 +652,7 @@ def test_student_optimizer_offloaded_after_each_step(mock_xtoken_components, off
     [
         ("weight_t0", 0.5),
         ("selected_teacher", 0.5),
-        ("kl_common", 0.5),
+        ("kl_common_t0", 0.5),
         ("proj_accuracy_t1", 0.5),
         ("kl_loss", 2.0),
         ("kl_loss_t0", 2.0),

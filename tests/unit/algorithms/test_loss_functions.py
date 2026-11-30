@@ -2914,6 +2914,50 @@ def test_cross_tokenizer_gold_loss_all_samples_masked_is_zero(tmp_path):
     assert torch.equal(loss.detach(), torch.zeros(()))
 
 
+def test_cross_tokenizer_gold_metrics_are_local_chunk_means(tmp_path, monkeypatch):
+    """kl_common / l1_uncommon are this rank's per-chunk means; the loss divides
+    by the WORLD valid-chunk count.
+
+    Doubling the all-reduced chunk count stands in for a second rank with as
+    many valid chunks: the loss halves, the reported metrics do not change.
+    """
+    torch.manual_seed(0)
+    path = _write_ct_projection(tmp_path)
+    loss_fn = CrossTokenizerDistillationLossFn(_ct_loss_cfg(path, gold_loss=True))
+    chunk_id = torch.tensor([[0, 0, 1]], dtype=torch.long)
+    data = _ct_gold_data(
+        chunk_id, chunk_id.clone(), torch.ones((1, 2), dtype=torch.bool), torch.ones(1)
+    )
+    logits = torch.randn(1, 3, _CT_V_STUDENT)
+    teacher_logits = torch.randn(1, 3, _CT_V_TEACHER)
+
+    def gold():
+        student_logits, align = _ct_gold_prep(logits, teacher_logits, data)
+        return loss_fn._compute_gold(
+            student_logits,
+            teacher_logits,
+            align,
+            projection_matrix_path=loss_fn.projection_matrix_paths[0],
+            teacher_vocab_size=loss_fn.teacher_vocab_sizes[0],
+            xtoken_loss=loss_fn.xtoken_loss,
+        )
+
+    # One process: the WORLD chunk count is this rank's count.
+    _, kl_local, l1_local, n_local, _ = gold()
+    monkeypatch.setattr(
+        "nemo_rl.algorithms.loss.cross_tokenizer.x_token.group_all_reduce_sum",
+        lambda x, group: 2 * x,
+    )
+    loss, kl_common, l1_uncommon, n_valid, _ = gold()
+
+    assert n_valid.item() == n_local.item() == 2
+    assert kl_local.item() > 0.0 and l1_local.item() > 0.0
+    torch.testing.assert_close(kl_common, kl_local)
+    torch.testing.assert_close(l1_uncommon, l1_local)
+    T = _CT_TEMPERATURE
+    torch.testing.assert_close(loss, (kl_local + l1_local) / 2 * (T * T))
+
+
 def test_cross_tokenizer_mismatched_per_teacher_lists_raises(tmp_path):
     """Unequal-length per-teacher lists fail loudly at construction."""
     cfg = _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
