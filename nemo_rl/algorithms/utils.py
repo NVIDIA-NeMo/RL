@@ -27,6 +27,11 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
 from nemo_rl.data.deepseek_v4_tokenizer import (
     get_deepseek_v4_tokenizer,
@@ -290,21 +295,6 @@ def compute_seq_logprob_errors(
     return errors, valid
 
 
-def masked_mean(
-    values: torch.Tensor,
-    mask: torch.Tensor,
-    dim: Optional[int] = None,
-    global_normalization_factor: Optional[torch.Tensor | float] = None,
-):
-    """Computes the mean of a microbatch, using a global statistic as the normalization factor."""
-    normalization_factor = (
-        torch.sum(mask, dim=dim)
-        if global_normalization_factor is None
-        else global_normalization_factor
-    )
-    return torch.sum(values * mask, dim=dim) / (normalization_factor + 1e-8)
-
-
 def mask_filtered_logprobs_outside_tokens(
     logprobs: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:
@@ -323,26 +313,6 @@ def mask_filtered_logprobs_outside_tokens(
         Log probabilities with zeros outside ``mask``.
     """
     return torch.where(mask.bool(), logprobs, 0.0)
-
-
-def masked_var(
-    values: torch.Tensor,
-    mask: torch.Tensor,
-    mean: Optional[torch.Tensor | float] = None,
-    unbiased: bool = True,
-) -> torch.Tensor:
-    if mean is None:
-        mean = masked_mean(values, mask)
-    centered_values = values - mean
-    variance = masked_mean(centered_values.pow(2), mask)
-
-    if unbiased:
-        normalization_factor = torch.sum(mask)
-        # A singleton has zero centered variance; avoid an undefined correction.
-        variance = variance * (
-            normalization_factor / (normalization_factor - 1).clamp(min=1)
-        )
-    return variance
 
 
 def set_seed(seed: int) -> None:
@@ -724,10 +694,6 @@ def print_performance_metrics(
                 break
             timeline = []
             length = len(metric_values)
-            if timeline_interval is not None:
-                count_zeros = lambda x: sum(v == 0 for v in x)
-                idle = count_zeros(metric_values) * timeline_interval
-                active = length * timeline_interval - idle
             if length > max_timeline_length:
                 resized_metric_values = resize_timeline(
                     metric_values, max_timeline_length
@@ -743,6 +709,9 @@ def print_performance_metrics(
                 )
                 timeline.append(m)
             if timeline_interval is not None:
+                count_zeros = lambda x: sum(v == 0 for v in x)
+                idle = count_zeros(metric_values) * timeline_interval
+                active = length * timeline_interval - idle
                 print(
                     f"    - Generation Worker {dp_idx:3.0f}: {''.join(timeline)} (Active: {active:.2f} s, Idle: {idle:.2f} s)"
                 )
@@ -837,7 +806,7 @@ def print_performance_metrics(
         exposed_generation_time = timing_metrics["exposed_generation"]
         training_worker_idle_time_ratio = (
             0
-            if exposed_generation_time > 0.1
+            if exposed_generation_time < 0.1
             else exposed_generation_time
             / (
                 policy_training_time
@@ -943,27 +912,26 @@ def print_performance_metrics(
     packing_enabled = master_config.policy.get("sequence_packing", {}).get(
         "enabled", False
     )
-    if "total_flops" in train_results and not packing_enabled:
-        # Prefer the CUDA-synchronized elapsed time recorded inside the Megatron worker
-        # over the driver-side policy_training timer, which returns as soon as the Ray
-        # future is submitted and can be much shorter than actual GPU compute time.
+    if TOTAL_FLOPS_KEY in train_results and not packing_enabled:
+        # Prefer the worker's CUDA-synchronized elapsed time: the driver-side
+        # policy_training timer also bills dispatch, collection and the slowest rank.
         train_elapsed_seconds = train_results.get(
             "train_elapsed_seconds", timing_metrics["policy_training"]
         )
-        total_tflops = train_results["total_flops"] / train_elapsed_seconds / 1e12
+        total_tflops = train_results[TOTAL_FLOPS_KEY] / train_elapsed_seconds / 1e12
         num_ranks = train_results["num_ranks"]
         print(
             f"  • Training FLOPS: {total_tflops:.2f} TFLOPS ({total_tflops / num_ranks:.2f} TFLOPS per rank)",
             flush=True,
         )
-        performance_metrics["train_flops_per_gpu"] = total_tflops / num_ranks
+        performance_metrics[TRAIN_FLOPS_PER_GPU_KEY] = total_tflops / num_ranks
         if "theoretical_tflops" in train_results:
             theoretical_tflops = train_results["theoretical_tflops"]
             print(
                 f"  • Training Model Floating Point Utilization: {100 * total_tflops / theoretical_tflops:.2f}%",
                 flush=True,
             )
-            performance_metrics["train_fp_utilization"] = (
+            performance_metrics[TRAIN_FP_UTILIZATION_KEY] = (
                 total_tflops / theoretical_tflops
             )
 

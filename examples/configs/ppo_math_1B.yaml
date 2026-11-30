@@ -92,7 +92,8 @@ loss_fn:
   truncated_importance_sampling_adaptive_k_max: 1.0
   truncated_importance_sampling_adaptive_outer_bound: 50.0
   sequence_level_importance_ratios: false
-  token_level_loss: true
+  # global_token_mean (default) or sequence_mean; group_token_mean needs SC GRPO/Megatron (not PPO).
+  normalization: null
   force_on_policy_ratio: false
   seq_logprob_error_in_loss: false  # Supported by Megatron GRPO trainers and SingleController PPO (ppo_epochs=1).
   use_kl_in_reward: false  # No KL in reward (KL penalty is 0 anyway)
@@ -147,6 +148,7 @@ policy:
     activation_checkpointing: false
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1
     custom_parallel_plan: null
     lora_cfg:
       enabled: False
@@ -360,6 +362,9 @@ policy:
 
 # Value Model with the Automodel Backend (for GAE in PPO)
 value:
+  dedicated: false
+  resources:
+    num_nodes: null
   model_name: ${policy.model_name}
   tokenizer:
     name: ${value.model_name}
@@ -389,6 +394,7 @@ value:
     activation_checkpointing: false
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1  # The Automodel value worker rejects PP > 1
     custom_parallel_plan: null
     lora_cfg:
       enabled: false
@@ -549,6 +555,7 @@ data:
 env:
   math:
     num_workers: 8
+    verifier_type: "math"
     math_verify_impl: "dapo_math_verify"
 
 logger:

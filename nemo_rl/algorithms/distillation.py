@@ -31,6 +31,11 @@ from nemo_rl.algorithms.loss import (
     DistillationLossDataDict,
     DistillationLossFn,
 )
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -65,13 +70,16 @@ from nemo_rl.models.generation.interfaces import (
     sampler_replay_enabled,
     should_use_async_rollouts,
 )
+from nemo_rl.models.generation.megatron.dynamo_config import (
+    reject_megatron_dynamo_outside_single_controller,
+)
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.utils import configure_lora_refit
@@ -259,11 +267,25 @@ def setup(
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
+    # The teacher's get_topk_logits has no pipeline-parallel implementation.
+    teacher_automodel_cfg = teacher_config.get("automodel_cfg")
+    if (
+        teacher_automodel_cfg is not None
+        and teacher_automodel_cfg["enabled"]
+        and cast(AutomodelConfig, teacher_automodel_cfg)["pipeline_parallel_size"] > 1
+    ):
+        raise ValueError(
+            "Distillation does not support "
+            "teacher.automodel_cfg.pipeline_parallel_size > 1."
+        )
+
     assert generation_config is not None, (
         "A generation config in the PolicyConfig is required for distillation"
     )
     checkpoint_engine_config = None
     configure_lora_refit(policy_config)
+    # Refuse before any cluster, logger or data side effect.
+    reject_megatron_dynamo_outside_single_controller(generation_config)
     if generation_config["backend"] == "vllm":
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
@@ -562,7 +584,7 @@ def setup(
             def init_nemo_gym():
                 shard_set = build_nemo_gym_actors(
                     env_configs,
-                    base_urls=cast(list[str], deferred_vllm.dp_openai_server_base_urls),
+                    base_urls=cast(list[str], deferred_vllm.client_base_urls),
                     model_name=generation_config["model_name"],
                     tokenizer=tokenizer,
                     # Distillation does not configure vLLM for router replay.
@@ -1171,9 +1193,9 @@ def _distillation_train_impl(
             print(
                 f"  • Mean Generation Length: {rollout_metrics['mean_gen_tokens_per_sample']:.4f}"
             )
-            if "total_flops" in train_results:
+            if TOTAL_FLOPS_KEY in train_results:
                 total_tflops = (
-                    train_results["total_flops"]
+                    train_results[TOTAL_FLOPS_KEY]
                     / timing_metrics["policy_training"]
                     / 1e12
                 )
@@ -1182,13 +1204,16 @@ def _distillation_train_impl(
                     f"  • Training FLOPS: {total_tflops:.2f} TFLOPS ({total_tflops / num_ranks:.2f} TFLOPS per rank)",
                     flush=True,
                 )
+                metrics[TRAIN_FLOPS_PER_GPU_KEY] = total_tflops / num_ranks
                 if "theoretical_tflops" in train_results:
                     theoretical_tflops = train_results["theoretical_tflops"]
                     print(
                         f"  • Training Model Floating Point Utilization: {100 * total_tflops / theoretical_tflops:.2f}%",
                         flush=True,
                     )
-                    metrics["train_fp_utilization"] = total_tflops / theoretical_tflops
+                    metrics[TRAIN_FP_UTILIZATION_KEY] = (
+                        total_tflops / theoretical_tflops
+                    )
 
             print("\n⏱️  Timing:", flush=True)
             # Display total time first, separately

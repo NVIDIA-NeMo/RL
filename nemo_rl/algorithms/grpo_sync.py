@@ -80,6 +80,7 @@ from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import (
     GRAD_NORM_KEY,
     LOSS_KEY,
+    PERFORMANCE_PREFIX,
     REWARD_KEY,
 )
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
@@ -101,6 +102,7 @@ from nemo_rl.data.utils import save_dataloader_state
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
 from nemo_rl.data_plane.interfaces import KVBatchMeta
 from nemo_rl.data_plane.observability import (
+    backend_health_metrics,
     log_step_metrics,
     metrics_never_fail_the_step,
 )
@@ -195,8 +197,8 @@ def _apply_dynamic_sampling(
             (rewards, masks, baseline/std, …).
         pending_meta: Survivors accumulated from prior iterations.
         pending_carry: ``driver_carry`` rows aligned to ``pending_meta``.
-        pending_unfiltered_rewards: All iterations' rewards pre-filter,
-            for legacy reward metric parity.
+        pending_unfiltered_rewards: Pre-filter rewards; only the first
+            ``train_prompts_size`` rows feed the ``unfiltered_reward`` metric.
         train_prompts_size: Target batch size.
         num_gen_batches: Iteration counter (1-based).
         max_gen_batches: Upper bound on iterations before raising.
@@ -206,8 +208,8 @@ def _apply_dynamic_sampling(
         ``(pending_meta, pending_carry, pending_rewards, is_complete,
         ds_metrics, unfiltered_for_log)``.
     """
-    # Cumulative unfiltered total_reward for legacy metrics["reward"]
-    # parity. Reference-only append (no copy) — slice tensors are
+    # Cumulative unfiltered total_reward for metrics["unfiltered_reward"].
+    # Reference-only append (no copy) — slice tensors are
     # produced fresh per iteration, not aliased to TQ-owned bulk.
     pending_unfiltered_rewards.append(driver_carry["total_reward"])
 
@@ -425,20 +427,25 @@ def _compute_seq_logprob_error_metrics(
 
 
 def _log_data_plane_metrics(
-    policy: Any, logger: Logger, step: int, total_step_time: float
+    policy: Any, logger: Logger, step: int, total_step_time: float, backend: str
 ) -> None:
     """Log this step's data-plane cost. Never raises.
 
     On by default, so this runs every step of every recipe.
     """
     with metrics_never_fail_the_step(step):
-        _log_data_plane_metrics_impl(policy, logger, step, total_step_time)
+        _log_data_plane_metrics_impl(policy, logger, step, total_step_time, backend)
 
 
 def _log_data_plane_metrics_impl(
-    policy: Any, logger: Logger, step: int, total_step_time: float
+    policy: Any, logger: Logger, step: int, total_step_time: float, backend: str
 ) -> None:
-    """Log this step's data-plane cost. No-op unless observability is enabled.
+    """Log this step's data-plane cost.
+
+    The backend's own counters (nixl unit memory and SSD spills, Mooncake
+    memory use and SSD offload) are logged whatever the observability setting,
+    and the first spill or offload of a run logs its warning from there; the
+    per-op cost below needs observability on.
 
     The policy computes both the metrics and the scope they cover, because
     the baselines they are differenced against belong with the client whose
@@ -450,6 +457,10 @@ def _log_data_plane_metrics_impl(
     rollout actor (registered via ``add_data_plane_snapshot_source``), so
     ``kv_first_write`` is in these totals.
     """
+    health = backend_health_metrics(backend)
+    if health:
+        prefix, backend_metrics = health
+        logger.log_metrics(backend_metrics, step, prefix=prefix)
     get_metrics = getattr(policy, "get_data_plane_step_metrics", None)
     if not callable(get_metrics):
         return  # not a data-plane policy
@@ -657,9 +668,8 @@ def grpo_train_sync(
         # until we have enough for a full training batch. The TQ
         # payload of pending uids remains alive until either consumed
         # by training (clear_samples at step end) or evicted on overflow.
-        # ``pending_unfiltered_rewards`` is logging-only — preserves
-        # legacy ``metrics["reward"]`` semantics (cumulative unfiltered
-        # total_reward across all contributing iterations).
+        # ``pending_unfiltered_rewards`` is logging-only; only its first
+        # ``train_prompts_size`` rows feed ``metrics["unfiltered_reward"]``.
         pending_meta = None
         pending_carry: Optional[BatchedDataDict] = None
         pending_unfiltered_rewards: list[torch.Tensor] = []
@@ -1277,19 +1287,14 @@ def grpo_train_sync(
                     metrics.update(
                         {f"moe/{k}": v for k, v in train_results["moe_metrics"].items()}
                     )
-                # Cumulative unfiltered total_reward across all DS iterations
-                # (sliced to train_prompts_size). Falls back to filtered
-                # rewards if apply_dynamic_sampling didn't provide it
-                # (mid-step path). Hoisted once for reuse in metrics, jsonl,
-                # and the per-step print below.
+                # Pre-filter total_reward, first train_prompts_size rows of the step.
                 unfiltered_rewards = (
                     unfiltered_rewards_for_logging
                     if unfiltered_rewards_for_logging is not None
                     else rewards
                 )
                 if master_config.grpo.use_dynamic_sampling:
-                    metrics["filtered_reward"] = rewards.numpy()
-                    metrics["reward"] = unfiltered_rewards.numpy()
+                    metrics["unfiltered_reward"] = unfiltered_rewards.numpy()
 
                 metrics.update(train_results["all_mb_metrics"])
                 metrics.update(gen_step_metrics)
@@ -1309,7 +1314,7 @@ def grpo_train_sync(
                         "draft_lr",
                         "wd",
                         "reward",
-                        "filtered_reward",
+                        "unfiltered_reward",
                         "global_valid_seqs",
                         "global_valid_toks",
                         "mean_prompt_length",
@@ -1439,13 +1444,7 @@ def grpo_train_sync(
                         log_data[key] = driver_carry[key]
                     elif key in repeated_batch:
                         log_data[key] = repeated_batch[key]
-                if master_config.grpo.use_dynamic_sampling:
-                    # Legacy semantics: ``rewards`` is unfiltered total_reward,
-                    # ``filtered_rewards`` is the kept slice that's trained on.
-                    log_data["rewards"] = unfiltered_rewards.tolist()
-                    log_data["filtered_rewards"] = rewards.tolist()
-                else:
-                    log_data["rewards"] = rewards.tolist()
+                log_data["rewards"] = rewards.tolist()
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_loss_mask"] = token_mask.tolist()
                 log_data["sample_loss_mask"] = sample_mask.tolist()
@@ -1514,13 +1513,11 @@ def grpo_train_sync(
                     else "not reported"
                 )
             )
+            print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             if master_config.grpo.use_dynamic_sampling:
-                print(f"  • Avg Filtered Reward: {np.mean(rewards.numpy()):.4f}")
                 print(
-                    f"  • Avg Total Reward: {np.mean(unfiltered_rewards.numpy()):.4f}"
+                    f"  • Avg Unfiltered Reward: {np.mean(unfiltered_rewards.numpy()):.4f}"
                 )
-            else:
-                print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             print(
                 f"  • Mean Generation Length: {metrics_logging_data['mean_gen_tokens_per_sample']:.4f}",
                 flush=True,
@@ -1561,12 +1558,18 @@ def grpo_train_sync(
 
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             # Before the step_finished=True log below, which commits the step:
             # anything logged against a committed step is dropped by wandb, so
             # these series were computed, printed, and silently discarded.
-            _log_data_plane_metrics(policy, logger, total_steps + 1, total_time)
+            _log_data_plane_metrics(
+                policy,
+                logger,
+                total_steps + 1,
+                total_time,
+                master_config.data_plane["backend"],
+            )
             logger.log_metrics(
                 timing_metrics,
                 total_steps + 1,

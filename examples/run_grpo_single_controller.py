@@ -116,7 +116,7 @@ def main() -> None:
 
     config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(config)
-    config = MasterConfig(**config)
+    config = MasterConfig.model_validate(config)
     # Keep the processor, dataset and vLLM MediaIO on one frame-count contract.
     # Without this, vLLM's VideoMediaIO silently falls back to 32 frames even
     # when a video recipe requests (and caches) 64 frames.
@@ -192,8 +192,8 @@ def main() -> None:
                     tokenizer,
                     has_refit_draft_weights=has_refit_draft_weights,
                     trains_mtp=trains_mtp,
-                    # Only used by Automodel draft co-training; SC supports only the
-                    # Megatron train backend today, so this is always False here.
+                    # Only used by Automodel draft co-training; AutoModel SC rejects
+                    # draft training at validation, so this is always False here.
                     draft_full_refit=draft_full_refit_enabled(config.policy),
                 )
 
