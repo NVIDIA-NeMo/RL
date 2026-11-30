@@ -412,6 +412,45 @@ def test_reward_shaping_preserves_unshaped_reward_stop_properly():
     )
 
 
+@pytest.mark.parametrize("length_mode", ["truncation", "dapo"])
+def test_loop_zeroing_composes_with_length_shaping(length_mode: str) -> None:
+    batch = create_mock_batch_with_responses(
+        num_samples=4,
+        response_lengths=[8, 8, 4, 4],
+        initial_rewards=[2.0] * 4,
+    )
+    batch["is_looping"] = [True, False, None, 1]
+    batch["truncated"] = torch.tensor([True, True, False, False])
+    batch["reward/a"] = torch.full((4,), 3.0)
+    batch["verifier_reward"] = torch.full((4,), 2.0)
+    batch["sample_mask"] = torch.tensor([1.0, 0.0, 1.0, 1.0])
+    batch["token_mask"] = torch.ones(4, 8)
+    preserved = {
+        key: batch[key].clone()
+        for key in ("verifier_reward", "sample_mask", "token_mask", "truncated")
+    }
+    config = RewardShapingConfig(
+        enabled=True,
+        zero_looping_rewards=True,
+        stop_properly_penalty_coef=0.5 if length_mode == "truncation" else None,
+        overlong_buffer_length=4 if length_mode == "dapo" else None,
+        overlong_buffer_penalty=1.0 if length_mode == "dapo" else None,
+        max_response_length=8 if length_mode == "dapo" else None,
+    )
+
+    result = apply_reward_shaping(batch, config)
+
+    # Both length modes leave reward 1 before zeroing the confirmed loop.
+    torch.testing.assert_close(
+        result["total_reward"], torch.tensor([0.0, 1.0, 2.0, 2.0])
+    )
+    torch.testing.assert_close(result["reward/a"], torch.tensor([0.0, 3.0, 3.0, 3.0]))
+    torch.testing.assert_close(result["unshaped_total_reward"], torch.full((4,), 2.0))
+    for key, value in preserved.items():
+        torch.testing.assert_close(result[key], value)
+    assert result["is_looping"] == [True, False, None, 1]
+
+
 def test_reward_shaping_disabled_does_not_save_unshaped_reward():
     """When shaping is disabled, the unshaped_total_reward field should not be added."""
     batch = create_mock_batch_with_responses(
