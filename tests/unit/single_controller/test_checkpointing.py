@@ -1171,7 +1171,7 @@ def _data_plane_checkpoint_metadata(
     [
         (True, False, 8, "forest_training mismatch: saved=True, current=False"),
         (False, True, None, "forest_training mismatch: saved=False, current=True"),
-        (True, True, 8, "forest execution padding mismatch: saved=8, current=1"),
+        (True, True, 8, "per-group Forest padding \\(row multiple 8\\)"),
     ],
 )
 def test_replay_compatibility_is_checked_without_unfinished_groups(
@@ -1321,7 +1321,7 @@ def test_forest_checkpoint_rejects_per_group_padding(
         else:
             with pytest.raises(
                 ValueError,
-                match="forest execution padding mismatch: saved=12, current=1",
+                match="per-group Forest padding \\(row multiple 12\\)",
             ):
                 actor._rollout_restorer._validate_forest_checkpoint_metadata()
     finally:

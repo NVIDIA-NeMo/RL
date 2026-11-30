@@ -462,15 +462,24 @@ def test_full_batch_ppo_trains_every_forest_row_per_epoch(monkeypatch):
     assert not ctrl._dp_client.list_sample_ids("train")
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_forest_step_padding_trains_and_clears_copies(monkeypatch, streaming):
+def _padded_chunks(chunks: list[list[str]], multiple: int) -> list[list[str]]:
+    """Each chunk followed by its copies of its last row, up to the multiple."""
+    return [
+        ids + [forest_step_padding_id(ids[-1], k) for k in range(-len(ids) % multiple)]
+        for ids in chunks
+    ]
+
+
+@pytest.mark.parametrize("streaming,multiple", [(False, 3), (True, 3), (True, 2)])
+def test_forest_step_padding_trains_and_clears_copies(monkeypatch, streaming, multiple):
     """Step padding: both models see the copies; step cleanup deletes them."""
     ctrl, metas, _ = _ppo_setup(monkeypatch, streaming=streaming, padding=False)
     ctrl._master_config.token_capture = TokenCaptureConfig(
         enabled=True, forest_training=True
     )
-    # Groups hold 3 and 5 real rows: full batch pads 8 to 9, streaming pads 5 to 6.
-    ctrl._forest_step_row_multiple = 3
+    # Groups hold 3 and 5 real rows. Multiple 3: full batch pads 8 to 9, streaming
+    # pads only the 5-row chunk; multiple 2 pads both streaming chunks.
+    ctrl._forest_step_row_multiple = multiple
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
 
     def get_values_from_meta(meta):
@@ -489,16 +498,41 @@ def test_forest_step_padding_trains_and_clears_copies(monkeypatch, streaming):
         call.args[0]
         for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
     ]
-    # One copy of the last row: of the batch, or of the 5-row chunk when streaming.
     a_ids, b_ids = metas[0].sample_ids, metas[1].sample_ids
-    pad = forest_step_padding_id(b_ids[-1], 0)
-    expected = [a_ids, b_ids + [pad]] if streaming else [a_ids + b_ids + [pad]]
+    expected = _padded_chunks(
+        [a_ids, b_ids] if streaming else [a_ids + b_ids], multiple
+    )
     assert [meta.sample_ids for meta in submitted] == expected
+    all_ids = [sid for ids in expected for sid in ids]
     critic = _critic_calls(ctrl)
     assert critic
     for call in critic:
-        assert call.args[0].sample_ids == [sid for ids in expected for sid in ids]
-        assert call.kwargs["gbs"] == 9
+        assert call.args[0].sample_ids == all_ids
+        assert call.kwargs["gbs"] == len(all_ids)
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["forest_padding_rows"] == len(all_ids) - 8
+    assert not ctrl._dp_client.list_sample_ids("train")
+
+
+def test_forest_step_padding_runs_on_grpo(monkeypatch):
+    ctrl, metas = _setup(monkeypatch, padding=False)
+    ctrl._forest_step_row_multiple = 3
+    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
+    submitted = [
+        meta.sample_ids
+        for meta in (
+            call.args[0]
+            for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
+        )
+    ]
+    real_ids = [sid for meta in metas for sid in meta.sample_ids]
+    assert [sid for ids in submitted for sid in ids if "_pad" not in sid] == real_ids
+    assert all(len(ids) % 3 == 0 for ids in submitted)
+    pads = sum(len(ids) for ids in submitted) - len(real_ids)
+    assert pads > 0
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["forest_padding_rows"] == pads
     assert not ctrl._dp_client.list_sample_ids("train")
 
 
