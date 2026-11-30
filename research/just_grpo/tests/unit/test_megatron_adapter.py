@@ -13,6 +13,8 @@
 # limitations under the License.
 """The upstream-worker adapter preserves trajectory coverage and gradients."""
 
+import random
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -365,6 +367,7 @@ def test_worker_preserves_fixed_model_canvas_for_short_rollouts():
     )
     worker.cfg = {"max_total_sequence_length": 32}
     worker.tokenizer = SimpleNamespace(pad_token_id=0)
+    worker.research_config = SimpleNamespace(grpo=SimpleNamespace(seed=42))
     schedule = worker._schedule(data)
     assert schedule.base["input_ids"].shape == (data.size, 32)
     assert schedule.num_steps == 1
@@ -402,3 +405,54 @@ def test_microbatch_keeps_original_context_and_response_logical_positions():
     assert microbatch.attention_mask[0, 0, 0, :4].all()
     assert microbatch.attention_mask[0, 0, 0, width]
     assert trajectory["token_mask"][0, 0]
+
+
+def test_generation_continues_from_restored_rng(monkeypatch):
+    from just_grpo.diffusion import megatron_diffusion_policy as module
+    from test_megatron_generation import params
+
+    worker = object.__new__(MegatronDiffusionPolicyWorkerImpl)
+    worker.diffusion = SimpleNamespace(
+        runtime="megatron",
+        sampling=params(),
+        schedule=SimpleNamespace(mask_token_id=31),
+    )
+    worker.cfg = {
+        "generation": {"stop_token_ids": [], "max_new_tokens": 8},
+        "logprob_batch_size": 1,
+        "max_total_sequence_length": 16,
+    }
+    worker.tokenizer = SimpleNamespace(pad_token_id=0)
+    worker.research_config = SimpleNamespace(grpo=SimpleNamespace(seed=42))
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(parallel_state, "get_data_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(parallel_state, "get_data_parallel_rank", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    seeds = []
+    monkeypatch.setattr(
+        module,
+        "generate_responses",
+        lambda *args, **kwargs: seeds.append(kwargs["seed"]),
+    )
+    monkeypatch.setattr(module, "pack_responses", lambda *args, **kwargs: {})
+    data = BatchedDataDict(
+        input_ids=torch.tensor([[1, 2]]), input_lengths=torch.tensor([2])
+    )
+    original_rng = random.getstate()
+    try:
+        random.seed(42)
+        worker.generate(data=data)
+        checkpoint_rng = random.getstate()
+        worker.generate(data=data)
+        random.setstate(checkpoint_rng)
+        worker.generate(data=data)
+        assert seeds[0] != seeds[1]
+        assert seeds[1] == seeds[2]
+        random.setstate(checkpoint_rng)
+        worker.research_config.grpo.seed += 1
+        worker.generate(data=data)
+        assert seeds[3] == (seeds[2] + 1) % 2**63
+    finally:
+        random.setstate(original_rng)
