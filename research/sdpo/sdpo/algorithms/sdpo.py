@@ -16,7 +16,7 @@
 Reference: Hübotter et al. (2026) "Reinforcement Learning via Self-Distillation"
            arXiv:2601.20802
 
-This module implements SDPO in NeMo-RL.  The key idea is:
+This module implements SDPO on NeMo-RL.  The key idea is:
  - Roll out the policy (same as GRPO).
  - For each prompt group find successful responses (reward >= threshold).
  - For every sample build a "teacher" input: original prompt prepended with a
@@ -48,13 +48,7 @@ from nemo_rl.algorithms.grpo import (
     refit_policy_generation,
     validate,
 )
-from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
-    SDPOHybridLossConfig,
-    SDPOHybridLossFn,
-    SDPOLossConfig,
-    SDPOLossFn,
-)
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.data import DataConfig
 from nemo_rl.data.datasets import AllTaskProcessedDataset
@@ -83,6 +77,12 @@ from nemo_rl.utils.logger import (
 )
 from nemo_rl.utils.nsys import maybe_gpu_profile_step
 from nemo_rl.utils.timer import TimeoutChecker, Timer
+from sdpo.algorithms.loss import (
+    SDPOHybridLossConfig,
+    SDPOHybridLossFn,
+    SDPOLossConfig,
+    SDPOLossFn,
+)
 
 # ============================================================================
 # Configuration

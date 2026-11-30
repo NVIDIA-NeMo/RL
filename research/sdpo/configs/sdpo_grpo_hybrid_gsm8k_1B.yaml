@@ -308,7 +308,7 @@ data:
     dataset_name: gsm8k
     split: "test"
   default:
-    prompt_file: "examples/prompts/gsm8k.txt"
+    prompt_file: "../../examples/prompts/gsm8k.txt"  # relative to research/sdpo
     system_prompt_file: null
     processor: "math_hf_data_processor"
     env_name: "math"

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import torch
 
-from nemo_rl.algorithms.sdpo import (
+from sdpo.algorithms.sdpo import (
     _extract_environment_output,
     align_teacher_topk,
     build_sdpo_teacher_data,

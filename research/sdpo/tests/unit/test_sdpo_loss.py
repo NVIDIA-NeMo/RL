@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nemo_rl.algorithms.loss import SDPOLossFn
+from sdpo.algorithms.loss import SDPOLossFn
 
 
 def _build_inputs(

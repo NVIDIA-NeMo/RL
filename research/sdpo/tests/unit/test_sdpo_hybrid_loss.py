@@ -31,12 +31,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
-    ClippedPGLossFn,
-    SDPOHybridLossFn,
-    SDPOLossFn,
-)
+from sdpo.algorithms.loss import SDPOHybridLossFn, SDPOLossFn
+
+from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import LossInputType
 
 

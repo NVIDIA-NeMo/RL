@@ -1,10 +1,26 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Entrypoint for SDPO training."""
+
 import argparse
 import os
 import pprint
 
 from omegaconf import OmegaConf
+from sdpo.actor_environments import register_actor_environments
+from sdpo.algorithms.sdpo import MasterConfig, sdpo_train, setup
 
-from nemo_rl.algorithms.sdpo import MasterConfig, sdpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
@@ -55,6 +71,8 @@ def main() -> None:
     config.logger.log_dir = get_next_experiment_dir(config.logger.log_dir)
     print(f"Using log directory: {config.logger.log_dir}")
 
+    # The SDPO losses are pickled to the policy workers, which must import them.
+    register_actor_environments()
     init_ray()
 
     tokenizer = get_tokenizer(config.policy["tokenizer"])
