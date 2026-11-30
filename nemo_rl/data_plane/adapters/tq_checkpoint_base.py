@@ -11,13 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Lifecycle shared by the Ray-backed two-phase captures (SimpleStorage, nixl).
+"""Persist, release and rollback shared by the SimpleStorage and nixl captures.
 
-Both backends capture the controller through ``tq_controller_checkpoint`` and
-then hold one view per storage actor. They differ only in what a storage actor
-holds, how it persists, and which files describe the result. This module owns
-the rest: the single-attempt ``persist``, the idempotent ``release``, the
-rollback of a failed capture, and the completion marker that is written last.
 A backend subclasses ``RayCheckpointCapture`` and fills in three hooks.
 """
 
@@ -73,7 +68,7 @@ def wait_all(
 
 
 def checked_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
-    """Copy the user metadata and prove it is JSON, before disk or actors are touched."""
+    """Copy the user metadata and check it is JSON, before anything is written."""
     captured = copy.deepcopy(metadata) if metadata is not None else {}
     json.dumps(captured)
     return captured
@@ -119,7 +114,6 @@ class RayCheckpointCapture(CheckpointCapture):
         default_factory=threading.Lock, init=False, repr=False
     )
 
-    # ------------------------------------------------------------ backend hooks
     @abstractmethod
     def _submit_unit_persists(self) -> Iterator[Any]:
         """Start the write of every storage actor's view; yield each ref at once."""
@@ -132,7 +126,6 @@ class RayCheckpointCapture(CheckpointCapture):
     def _release_methods(self) -> list[Any]:
         """The storage actors' release RPCs; each takes the token."""
 
-    # ---------------------------------------------------------------- lifecycle
     @contextlib.contextmanager
     def _operation(self) -> Iterator[float]:
         deadline = time.monotonic() + self.timeout_s

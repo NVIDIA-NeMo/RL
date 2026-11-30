@@ -1030,12 +1030,11 @@ class NixlStorageUnit:  # pragma: no cover
         """Dump every live blob back to back into ``path``, their index into ``path + ".index"``.
 
         Returns ``{"nblobs": n, "nbytes": total, "clears_during_save": n}``. The
-        index file (msgpack) maps ``blob_id`` to ``[off_in_file, nbytes, refs,
-        live_keys]``. The live keys are the ``gidx@field`` keys the row index
-        points at that blob with; a blob's own embedded index may still list
-        overwritten or cleared keys, which a restore must not bring back. The
-        index stays on this unit's disk: it can be large, so it never travels
-        through Ray.
+        msgpack index maps ``blob_id`` to ``[off_in_file, nbytes, refs,
+        live_keys]``. ``live_keys`` are the ``gidx@field`` keys the row index
+        points at the blob; its embedded index may still list overwritten or
+        cleared keys, which a restore must not bring back. The index can be
+        large, so it stays on this unit's disk and never travels through Ray.
 
         The snapshot is taken under the unit lock; the file I/O runs without it
         (blocking syscalls, design §2.5), so puts, reads and clears keep being

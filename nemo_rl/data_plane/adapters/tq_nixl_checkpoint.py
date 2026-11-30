@@ -201,10 +201,9 @@ def capture_nixl_checkpoint(
         unit_ids=list(storage.unit_ids),
         units=units,
     )
-    # A failed capture releases every unit: one that did not capture ignores the
-    # token. A unit runs one method at a time, in submission order (its actor sets
-    # no max_concurrency), so the release runs after a capture_shard that timed
-    # out but is still queued or running, and drops the hold it makes.
+    # Release on every unit: one that did not capture ignores the token. A unit
+    # runs one method at a time, in order (no max_concurrency), so the release
+    # follows a timed-out capture_shard and drops the hold it makes.
     with release_on_failure(capture, "nixl"):
         wait_all(
             [capture.controller.nrl_capture_snapshot.remote(capture.token)],
