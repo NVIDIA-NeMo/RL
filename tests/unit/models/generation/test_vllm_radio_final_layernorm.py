@@ -65,6 +65,7 @@ def patched_model(tmp_path, monkeypatch):
         "get_mm_mapping",
         "extract_feature",
         "extract_feature_dynamic",
+        "_normalize_pixel_values",
     }
     methods = [
         node
@@ -151,6 +152,7 @@ def patched_model(tmp_path, monkeypatch):
     model.mlp1 = nn.Identity()
     model.vision_model = SimpleNamespace(load_weights=lambda weights: None)
     model.sound_encoder = None
+    model.input_norm = None
     return model, target
 
 
