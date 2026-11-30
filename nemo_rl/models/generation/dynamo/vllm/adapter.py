@@ -124,6 +124,7 @@ def dynamo_kv_events_config(
     if llm_kwargs.get("data_parallel_size", 1) > 1:
         # One rank of a vLLM data-parallel group. vLLM offsets the endpoint by the
         # rank and takes only tcp there; port 0 binds a free port on the node's IP.
+        # TODO: back to ipc once the pinned vLLM has vllm-project/vllm#58339.
         endpoint = "tcp://*:0"
     else:
         # A random abstract-namespace socket per engine (dynamo-integration.md).
