@@ -337,7 +337,7 @@ jobs:
           echo "image_tag=$IMAGE_TAG" | tee -a "$GITHUB_OUTPUT"
 
   ephemeral-runner-routing:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
     with:
       lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
       legacy_label: ${{ vars.NON_NVIDIA_H100_RUNNER }}
@@ -346,7 +346,7 @@ jobs:
 
   org-member-pre-flight:
     needs: [ephemeral-runner-routing]
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
     with:
       default_runner_prefix: ${{ vars.DEFAULT_H100_RUNNER }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
@@ -566,7 +566,7 @@ jobs:
         ) &&
         !cancelled()
       }}
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_docs.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_docs.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
     with:
       fetch-depth: 1
       linkcheck-attempts: 1
@@ -1174,7 +1174,7 @@ jobs:
           github.ref_name == github.event.repository.default_branch }}
     steps:
       - name: Send Slack notification
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@7cd170039b236e6a92d5cfe8307c077f8c81c84a
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_GITHUB_CI_WEBHOOK }}
