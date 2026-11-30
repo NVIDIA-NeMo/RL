@@ -191,10 +191,10 @@ class RestoredHarnessChanged(RuntimeError):
 
 
 class UnsupportedOutputCap(ValueError):
-    """A per-sample ``max_output_tokens`` cap that the generation path cannot honor.
+    """A per-sample ``max_new_tokens_for_sample`` cap the generation path cannot honor.
 
-    Every capped request fails the same way, so it is terminal for the run: the
-    native multi-turn rollout re-raises it instead of ending only that sample.
+    Every capped request fails the same way, so it is terminal for the run:
+    rollouts re-raise it instead of ending, retrying or skipping only that sample.
     """
 
 

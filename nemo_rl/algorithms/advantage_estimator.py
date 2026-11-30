@@ -63,8 +63,8 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
     # GRPO specific
     normalize_rewards: bool = True
-    # Full valid-group sample SD, independent of a leave-one-out baseline.
-    full_group_std: bool = False
+    # Full valid-group sample SD; only valid with use_leave_one_out_baseline=true.
+    full_group_std: Optional[bool] = None
     use_leave_one_out_baseline: bool = True
     # GDPO specific: optional per-component weights w_n for the aggregation.
     reward_weights: list[float] | None = None
@@ -89,6 +89,11 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
             raise ValueError(
                 "adv_estimator.full_group_std requires normalize_rewards=true; "
                 "without normalization the group std is never applied."
+            )
+        if self.full_group_std is not None and not self.use_leave_one_out_baseline:
+            raise ValueError(
+                "adv_estimator.full_group_std requires use_leave_one_out_baseline=true; "
+                "without it the std already covers the whole group."
             )
         return self
 
@@ -137,7 +142,7 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
     ):
         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
         self.normalize_rewards = estimator_config.normalize_rewards
-        self.full_group_std = estimator_config.full_group_std
+        self.full_group_std = bool(estimator_config.full_group_std)
 
     @property
     def requires_global_batch(self) -> bool:

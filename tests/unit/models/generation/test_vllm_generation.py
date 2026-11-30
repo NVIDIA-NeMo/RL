@@ -3781,7 +3781,7 @@ def test_vllm_dynamo_rejects_per_sample_output_caps(monkeypatch):
     data = {"input_ids": torch.tensor([[5, 6, 0]]), "input_lengths": torch.tensor([2])}
 
     # A capped row would lose its cap at the frontend, so it is rejected before sending.
-    capped = BatchedDataDict({**data, "max_output_tokens": [4]})
+    capped = BatchedDataDict({**data, "max_new_tokens_for_sample": [4]})
     with pytest.raises(
         UnsupportedOutputCap, match="not supported through the Dynamo frontend"
     ):
@@ -3789,7 +3789,7 @@ def test_vllm_dynamo_rejects_per_sample_output_caps(monkeypatch):
     frontend.assert_not_called()
 
     # An uncapped row from a partly capped batch still goes through the frontend.
-    uncapped = BatchedDataDict({**data, "max_output_tokens": [None]})
+    uncapped = BatchedDataDict({**data, "max_new_tokens_for_sample": [None]})
     asyncio.run(anext(generation.generate_async(uncapped)))
     frontend.assert_awaited_once()
 
@@ -3810,7 +3810,7 @@ def test_vllm_dynamo_output_cap_rejection_stops_async_rollout():
         message_log=[
             [{"role": "user", "content": "hi", "token_ids": torch.tensor([5, 6])}]
         ],
-        extra_env_info=[{"max_output_tokens": 4}],
+        extra_env_info=[{"max_new_tokens_for_sample": 4}],
         task_name=["math"],
     )
 

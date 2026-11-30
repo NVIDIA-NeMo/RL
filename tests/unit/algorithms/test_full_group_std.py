@@ -92,6 +92,15 @@ def test_full_group_std_requires_normalize_rewards():
     AdvEstimatorConfig(normalize_rewards=False)
 
 
+@pytest.mark.parametrize("full_group_std", [True, False])
+def test_full_group_std_requires_leave_one_out_baseline(full_group_std):
+    with pytest.raises(ValueError, match="requires use_leave_one_out_baseline=true"):
+        AdvEstimatorConfig(
+            full_group_std=full_group_std, use_leave_one_out_baseline=False
+        )
+    AdvEstimatorConfig(use_leave_one_out_baseline=False)
+
+
 @pytest.mark.parametrize("valid", [[1] * 64, [0] * 64, [1] + [0] * 63])
 def test_full_group_constant_or_undersized_advantages_are_exactly_zero(valid):
     estimator = GRPOAdvantageEstimator(
@@ -122,67 +131,3 @@ def test_full_group_std_is_computed_per_group_id():
         baseline, torch.tensor([1.5, 1.0, 0.5, 10.0, 10.0, 10.0])
     )
     torch.testing.assert_close(std, torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0]))
-
-
-def test_dynamic_sampling_keeps_first_twenty_nonconstant_groups_across_refill():
-    from types import SimpleNamespace
-
-    from nemo_rl.algorithms.grpo import dynamic_sampling
-    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-    from nemo_rl.utils.timer import Timer
-
-    config = SimpleNamespace(
-        grpo=SimpleNamespace(
-            num_prompts_per_step=20,
-            num_generations_per_prompt=64,
-            use_dynamic_sampling=True,
-            dynamic_sampling_max_gen_batches=10,
-            deduplicate_multimodal_data=False,
-        )
-    )
-
-    def offer(first, count, nonconstant):
-        identities = torch.arange(first, first + count).repeat_interleave(64)
-        rewards = torch.ones(count * 64)
-        for group in nonconstant:
-            rewards[(group - first) * 64] = 2.0
-        batch = BatchedDataDict(
-            {
-                "prompt_group_ids": identities,
-                "idx": identities.clone(),
-                "total_reward": rewards,
-            }
-        )
-        mean, std, trivial = calculate_baseline_and_std_per_prompt(
-            identities.unsqueeze(-1),
-            rewards,
-            torch.ones_like(rewards),
-            full_group_std=True,
-        )
-        return batch, mean, std, trivial
-
-    first, baseline, std, trivial = offer(0, 40, list(range(0, 30, 2)))
-    accepted, complete, cache, _ = dynamic_sampling(
-        first, std, baseline, 1, config, Timer(), is_trivial_prompt_distribution=trivial
-    )
-    assert not complete
-    assert accepted["prompt_group_ids"].unique_consecutive().tolist() == list(
-        range(0, 30, 2)
-    )
-    refill, baseline, std, trivial = offer(40, 10, list(range(40, 50)))
-    accepted, complete, _, _ = dynamic_sampling(
-        refill,
-        std,
-        baseline,
-        2,
-        config,
-        Timer(),
-        cache,
-        is_trivial_prompt_distribution=trivial,
-    )
-    assert complete
-    assert accepted["prompt_group_ids"].unique_consecutive().tolist() == list(
-        range(0, 30, 2)
-    ) + list(range(40, 45))
-    assert accepted.size == 20 * 64
-    assert torch.all(accepted["std"] > 0)

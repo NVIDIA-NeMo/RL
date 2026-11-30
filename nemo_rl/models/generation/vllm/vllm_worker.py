@@ -91,18 +91,6 @@ from nemo_rl.weight_sync.checkpoint_engine_config import (
 logger = logging.getLogger(__name__)
 
 
-def _set_mm_normalization_default(vllm_kwargs: dict[str, Any]) -> None:
-    """Keep CPU image normalization when the engine exposes the device option.
-
-    Older vLLM releases already normalize on the CPU and reject this keyword.
-    Preserve explicit caller options so unsupported requests still fail visibly.
-    """
-    from vllm.engine.arg_utils import EngineArgs
-
-    if "mm_device_do_normalize" in inspect.signature(EngineArgs).parameters:
-        vllm_kwargs.setdefault("mm_device_do_normalize", False)
-
-
 def _maybe_enable_vllm_native_tracing(llm_kwargs: dict[str, Any]) -> None:
     """Optionally enable vLLM's native OpenTelemetry tracing on the engine.
 
@@ -596,7 +584,7 @@ class BaseVllmGenerationWorker:
         # already shipped one silent-corruption fix for the device path
         # (vllm-project/vllm#55370, encoder cudagraphs). Users can opt back in via
         # policy.generation.vllm_kwargs.mm_device_do_normalize=true.
-        _set_mm_normalization_default(vllm_kwargs)
+        vllm_kwargs.setdefault("mm_device_do_normalize", False)
         checkpoint_engine_config = checkpoint_engine_refit_config(self.cfg)
         if checkpoint_engine_config is not None:
             from nemo_rl.models.generation.vllm.checkpoint_engine import (
@@ -1207,7 +1195,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             "Attempting to generate with either an uninitialized vLLM or non-model-owner"
         )
         cap_to_context = bool(self.cfg["vllm_cfg"].get("cap_max_tokens_to_context"))
-        output_caps = data.get("max_output_tokens")
+        output_caps = data.get("max_new_tokens_for_sample")
         if cap_to_context or spec_lookahead > 0 or output_caps is not None:
             max_model_len = int(self.cfg["vllm_cfg"]["max_model_len"])
             configured_max_new_tokens = int(self.cfg["max_new_tokens"])

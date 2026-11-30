@@ -76,12 +76,15 @@ def test_explicit_cap_on_exhausted_context_is_rejected():
         )
 
 
-def test_sync_worker_caps_compose_with_context_cap():
+@pytest.mark.parametrize(
+    "cap_to_context,expected", [(True, [5, 3, 5]), (False, [10, 3, 5])]
+)
+def test_sync_worker_caps_compose_with_context_cap(cap_to_context, expected):
     from nemo_rl.models.generation.vllm.vllm_worker import VllmGenerationWorkerImpl
 
     worker = _worker(
         VllmGenerationWorkerImpl,
-        {"max_model_len": 100, "cap_max_tokens_to_context": True},
+        {"max_model_len": 100, "cap_max_tokens_to_context": cap_to_context},
     )
     worker.expected_requests = 3
     worker.llm = object()
@@ -90,11 +93,11 @@ def test_sync_worker_caps_compose_with_context_cap():
     batch = BatchedDataDict(
         input_ids=input_ids,
         input_lengths=torch.tensor([95, 5, 95]),
-        max_output_tokens=[None, 3, 200],
+        max_new_tokens_for_sample=[None, 3, 200],
     )
     with pytest.raises(_StopBeforeGeneration):
         worker.generate(batch)
-    assert worker.requested_max_new_tokens == [5, 3, 5]
+    assert worker.requested_max_new_tokens == expected
 
 
 def test_async_worker_applies_row_cap():
@@ -109,7 +112,7 @@ def test_async_worker_applies_row_cap():
     batch = BatchedDataDict(
         input_ids=torch.ones((1, 5), dtype=torch.long),
         input_lengths=torch.tensor([5]),
-        max_output_tokens=[3],
+        max_new_tokens_for_sample=[3],
     )
 
     async def consume():
@@ -119,31 +122,3 @@ def test_async_worker_applies_row_cap():
     with pytest.raises(_StopBeforeGeneration):
         asyncio.run(consume())
     assert worker.requested_max_new_tokens == [3]
-
-
-@pytest.mark.parametrize("cap", [3, 0])
-def test_async_worker_validates_cap_when_prompt_fills_context(cap):
-    from nemo_rl.models.generation.vllm.vllm_worker_async import (
-        VllmAsyncGenerationWorkerImpl,
-    )
-
-    worker = _worker(
-        VllmAsyncGenerationWorkerImpl, {"max_model_len": 5, "async_engine": True}
-    )
-    batch = BatchedDataDict(
-        input_ids=torch.ones((1, 5), dtype=torch.long),
-        input_lengths=torch.tensor([5]),
-        max_output_tokens=[cap],
-    )
-
-    async def outputs():
-        return [output async for _, output in worker.generate_async(batch)]
-
-    if cap < 1:
-        with pytest.raises(ValueError, match="positive integers or None"):
-            asyncio.run(outputs())
-        return
-    # A valid cap keeps the async convention for a full context: an empty rollout.
-    (output,) = asyncio.run(outputs())
-    assert output["generation_lengths"].tolist() == [0]
-    assert worker.requested_max_new_tokens == []

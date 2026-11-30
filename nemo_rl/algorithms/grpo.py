@@ -4116,7 +4116,6 @@ def _grpo_train_impl(
                             rewards.cuda(device_id),
                             valid_mask.cuda(device_id),
                             leave_one_out_baseline=master_config.grpo.use_leave_one_out_baseline,
-                            full_group_std=master_config.grpo.adv_estimator.full_group_std,
                             std_rewards=(
                                 std_rewards.cuda(device_id)
                                 if std_rewards is not None
@@ -4135,7 +4134,6 @@ def _grpo_train_impl(
                             rewards,
                             valid_mask,
                             leave_one_out_baseline=master_config.grpo.use_leave_one_out_baseline,
-                            full_group_std=master_config.grpo.adv_estimator.full_group_std,
                             std_rewards=std_rewards,
                         )
                     if "env_reward" in repeated_batch:

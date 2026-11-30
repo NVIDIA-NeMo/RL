@@ -414,11 +414,11 @@ def _add_r3_fallback_metrics(
 def _output_caps(
     extra_env_info: list[Any] | None, policy_generation: GenerationInterface
 ) -> list[int | None] | None:
-    """Return per-sample ``max_output_tokens`` caps, or None when no row sets one."""
+    """Return per-sample ``max_new_tokens_for_sample`` caps, or None when no row sets one."""
     if extra_env_info is None:
         return None
     caps = [
-        info.get("max_output_tokens") if isinstance(info, dict) else None
+        info.get("max_new_tokens_for_sample") if isinstance(info, dict) else None
         for info in extra_env_info
     ]
     if all(cap is None for cap in caps):
@@ -426,8 +426,8 @@ def _output_caps(
     generation_config = getattr(policy_generation, "cfg", None) or {}
     if generation_config.get("backend") != "vllm":
         raise UnsupportedOutputCap(
-            "Per-sample max_output_tokens caps are only supported by the vLLM "
-            "generation backend."
+            "Per-sample max_new_tokens_for_sample caps are only supported by the "
+            "vLLM generation backend."
         )
     return caps
 
@@ -437,10 +437,10 @@ def _attach_output_caps(
     batch: BatchedDataDict[DatumSpec],
     policy_generation: GenerationInterface,
 ) -> None:
-    """Forward per-sample ``extra_env_info["max_output_tokens"]`` caps to generation."""
+    """Forward per-sample ``extra_env_info["max_new_tokens_for_sample"]`` caps to generation."""
     caps = _output_caps(batch.get("extra_env_info"), policy_generation)
     if caps is not None:
-        generation_input_data["max_output_tokens"] = caps
+        generation_input_data["max_new_tokens_for_sample"] = caps
 
 
 def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
@@ -1341,7 +1341,7 @@ async def async_generate_response_for_sample_turn(
         deduplicate_multimodal_data: Avoid sending both vLLM-ready and policy-ready
             media through the async generation boundary.
         sample_extra_env_info: Environment metadata for this sample; carries the
-            optional ``max_output_tokens`` cap.
+            optional ``max_new_tokens_for_sample`` cap.
 
     Returns:
         Tuple of (updated_message_log, generated_tokens, input_lengths, generation_metrics)
@@ -1733,7 +1733,7 @@ async def _run_multi_turn_rollout_async(
 ) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
     """Run one native rollout batch and retain metrics at sample granularity."""
     batch_size = len(input_batch["message_log"])
-    # Validate before the sample tasks: a turn that raises only ends its sample.
+    # Reject unsupported caps before any generation starts.
     _output_caps(input_batch["extra_env_info"], policy_generation)
 
     sample_initial_states = []

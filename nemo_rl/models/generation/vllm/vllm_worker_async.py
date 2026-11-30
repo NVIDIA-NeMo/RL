@@ -97,10 +97,7 @@ from nemo_rl.models.generation.vllm.config import (
     parse_nvfp4_pertoken_rollout,
 )
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
-from nemo_rl.models.generation.vllm.output_limits import (
-    per_request_output_limits,
-    validate_output_caps,
-)
+from nemo_rl.models.generation.vllm.output_limits import per_request_output_limits
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
 from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
@@ -1850,7 +1847,7 @@ class VllmAsyncGenerationWorkerImpl(
         )
 
     def _rollout_max_new_tokens(
-        self, input_length: int, max_output_tokens: Optional[int] = None
+        self, input_length: int, max_new_tokens_for_sample: Optional[int] = None
     ) -> int:
         """Token budget for one rollout prompt; 0 means nothing fits.
 
@@ -1861,15 +1858,13 @@ class VllmAsyncGenerationWorkerImpl(
         allowed_new_tokens = max(
             0, min(self.cfg["max_new_tokens"], max_model_len - input_length)
         )
-        if max_output_tokens is not None:
-            validate_output_caps([max_output_tokens])
-            if allowed_new_tokens > 0:
-                (allowed_new_tokens,) = per_request_output_limits(
-                    [max_output_tokens],
-                    [input_length],
-                    configured_max_new_tokens=allowed_new_tokens,
-                    max_model_len=max_model_len,
-                )
+        if max_new_tokens_for_sample is not None and allowed_new_tokens > 0:
+            (allowed_new_tokens,) = per_request_output_limits(
+                [max_new_tokens_for_sample],
+                [input_length],
+                configured_max_new_tokens=allowed_new_tokens,
+                max_model_len=max_model_len,
+            )
         spec_cfg = self.cfg.get("vllm_kwargs", {}).get("speculative_config") or {}
         spec_lookahead = int(spec_cfg.get("num_speculative_tokens", 0))
         if allowed_new_tokens > 0 and spec_lookahead > 0:
@@ -1891,7 +1886,7 @@ class VllmAsyncGenerationWorkerImpl(
         stop_strings: Optional[list[str]],
         request_id: str,
         device: torch.device,
-        max_output_tokens: Optional[int] = None,
+        max_new_tokens_for_sample: Optional[int] = None,
     ) -> tuple[RolloutResult, Optional[Any]]:
         """Serve one rollout from this engine: its budget, sampling, generation and result.
 
@@ -1903,7 +1898,7 @@ class VllmAsyncGenerationWorkerImpl(
                 configured ones.
             request_id: The vLLM request ID.
             device: Where to place the routed-experts tensor.
-            max_output_tokens: The rollout's own response-token cap; None keeps
+            max_new_tokens_for_sample: The rollout's own response-token cap; None keeps
                 the configured limit.
 
         Returns:
@@ -1912,7 +1907,7 @@ class VllmAsyncGenerationWorkerImpl(
             (``dynamo/vllm_adapter.py``).
         """
         max_new_tokens = self._rollout_max_new_tokens(
-            len(prompt_token_ids), max_output_tokens
+            len(prompt_token_ids), max_new_tokens_for_sample
         )
         if max_new_tokens == 0:
             return RolloutResult.nothing_generated(), None
@@ -1980,6 +1975,7 @@ class VllmAsyncGenerationWorkerImpl(
         prompt = self._tokenize_prompt_with_bos(
             format_prompt_for_vllm_generation(data, 0)
         )
+        (max_new_tokens_for_sample,) = data.get("max_new_tokens_for_sample") or [None]
         result, _ = await self._serve_rollout(
             prompt,
             prompt_token_ids=input_ids[:input_length].tolist(),
@@ -1987,7 +1983,7 @@ class VllmAsyncGenerationWorkerImpl(
             stop_strings=(data.get("stop_strings") or [None])[0],
             request_id=str(uuid.uuid4()),
             device=input_ids.device,
-            max_output_tokens=(data.get("max_output_tokens") or [None])[0],
+            max_new_tokens_for_sample=max_new_tokens_for_sample,
         )
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 

@@ -31,15 +31,17 @@ def _attach(extra_env_info, backend="vllm"):
 
 
 def test_row_caps_are_forwarded_to_vllm():
-    data = _attach([{"max_output_tokens": 4}, {}, None])
-    assert data["max_output_tokens"] == [4, None, None]
+    data = _attach([{"max_new_tokens_for_sample": 4}, {}, None])
+    assert data["max_new_tokens_for_sample"] == [4, None, None]
 
 
 @pytest.mark.parametrize("extra_env_info", [None, [{}, None, {"other": 1}]])
 def test_no_caps_leave_generation_input_unchanged(extra_env_info):
-    assert "max_output_tokens" not in _attach(extra_env_info, backend="megatron")
+    assert "max_new_tokens_for_sample" not in _attach(
+        extra_env_info, backend="megatron"
+    )
 
 
 def test_caps_fail_loudly_on_backends_that_ignore_them():
     with pytest.raises(UnsupportedOutputCap, match="only supported by the vLLM"):
-        _attach([{"max_output_tokens": 4}], backend="megatron")
+        _attach([{"max_new_tokens_for_sample": 4}], backend="megatron")
