@@ -601,6 +601,28 @@ def test_reward_settings_persist_think_tag_rules():
     assert off == CaptureRewardSettings.from_configs(RewardPenaltyConfig(), None, None)
 
 
+def test_forest_penalty_scope_is_compared_only_while_a_token_penalty_runs():
+    def settings(scope, **penalties):
+        return CaptureRewardSettings.from_configs(
+            RewardPenaltyConfig(**penalties), None, None, forest_penalty_scope=scope
+        )
+
+    unwanted = {"penalize_unwanted_tokens": True, "token_ids": {"unwanted": [7]}}
+    saved = CaptureRewardSettings.from_state(
+        settings("all_segments", **unwanted).to_state()
+    )
+    assert saved.forest_penalty_scope == "all_segments"
+    saved.require_compatible(settings("all_segments", **unwanted))
+    with pytest.raises(ValueError, match="token_capture.forest.penalty_scope"):
+        saved.require_compatible(settings("scored_segment", **unwanted))
+    # Text checks read the scored call only, so the scope is not a rule there.
+    text_only = settings("all_segments", penalize_empty_final_answer=True)
+    assert "forest_penalty_scope" not in text_only.to_state()
+    CaptureRewardSettings.from_state(text_only.to_state()).require_compatible(
+        settings("scored_segment", penalize_empty_final_answer=True)
+    )
+
+
 @pytest.mark.parametrize("attribution_key", ["agent", "math:train"])
 def test_final_reward_distribution_and_agent_tables_are_pooled_exactly(attribution_key):
     # Unequal groups: averaging their medians (0 and 2) would incorrectly give 1.

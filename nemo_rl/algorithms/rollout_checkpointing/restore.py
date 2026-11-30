@@ -272,11 +272,6 @@ class RolloutRestorer(_UsesRolloutParts):
                     if self._master_config.token_capture.forest.enabled
                     else None
                 ),
-                penalty_scope=(
-                    self._master_config.token_capture.forest.penalty_scope
-                    if self._master_config.token_capture.forest.enabled
-                    else None
-                ),
             )
 
     async def _restore_replay_buffer(self) -> int:
