@@ -444,6 +444,40 @@ def test_worker_setup_stops_the_pipeline_when_the_writer_fails_to_start(
         asyncio.run(worker._prefix_recovery.aclose())
 
 
+@pytest.mark.parametrize("flush_fails", [False, True])
+def test_telemetry_flush_is_bounded_and_still_reaps_writer(
+    monkeypatch: pytest.MonkeyPatch, flush_fails: bool
+) -> None:
+    events: list[str] = []
+    actor = SimpleNamespace(
+        shutdown=SimpleNamespace(remote=MagicMock(return_value="flush")),
+    )
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.telemetry_enabled_in_env",
+        lambda: True,
+    )
+
+    def get(reference: object, *, timeout: float) -> None:
+        assert reference == "flush"
+        assert timeout == 5
+        events.append("flush")
+        if flush_fails:
+            raise ray.exceptions.GetTimeoutError("writer busy")
+
+    def kill(target: object, *, no_restart: bool) -> None:
+        assert target is actor
+        assert no_restart
+        events.append("kill")
+
+    monkeypatch.setattr(ray, "get", get)
+    monkeypatch.setattr(ray, "kill", kill)
+    client = RayPrefixWriterClient(actor, writer_pid=99)
+    client.close()
+    client.close()
+    assert events == ["flush", "kill"]
+    actor.shutdown.remote.assert_called_once()
+
+
 def test_close_unblocks_pending_call_without_ack(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

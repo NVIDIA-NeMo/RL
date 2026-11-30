@@ -25,6 +25,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+from nemo_rl.telemetry.checkpoint import (
+    checkpoint_details_enabled,
+    checkpoint_phase,
+    record_checkpoint_queue_wait,
+    record_prefix_batch,
+)
+from nemo_rl.telemetry.instrumentation import (
+    current_trace_carrier,
+    remote_trace_context,
+)
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -112,6 +123,8 @@ class _Job:
     deadline: float | None
     future: Future[Any]
     held_only: bool
+    queued_at: float | None
+    trace_carrier: Mapping[str, str] | None
     iterator: CutWrites | None = None
     request: PrefixWrite | None = None
     reservation: int = 0
@@ -175,7 +188,14 @@ class PrefixWritePipeline:
                 raise RuntimeError("Prefix pipeline inventory admission limit reached")
             future: Future[Any] = Future()
             future.set_running_or_notify_cancel()
-            job = _Job(inventory, deadline, future, held_only)
+            job = _Job(
+                inventory,
+                deadline,
+                future,
+                held_only,
+                time.perf_counter() if checkpoint_details_enabled() else None,
+                current_trace_carrier() if checkpoint_details_enabled() else None,
+            )
             self._jobs[key] = job
             self._incoming.append(job)
             self._condition.notify_all()
@@ -237,13 +257,21 @@ class PrefixWritePipeline:
         self._reserve(job, self._limits.max_batch_payload_bytes)
         try:
             if job.iterator is None:
+                if job.queued_at is not None:
+                    record_checkpoint_queue_wait(job.queued_at)
                 job.iterator = self._prepare(
                     job.inventory, deadline=job.deadline, held_only=job.held_only
                 )
                 self._busy.update(
                     prefix.model_call_id for prefix in job.inventory.active_prefixes
                 )
-            request = next(job.iterator)
+            with (
+                remote_trace_context(job.trace_carrier),
+                checkpoint_phase(
+                    "prefix.prepare", thread_cpu=True, generator_step=True
+                ),
+            ):
+                request = next(job.iterator)
             if not isinstance(request, PrefixWrite):
                 raise TypeError("Prefix preparation must yield a write request")
             if request.checkpoint_id != job.inventory.checkpoint_id:
@@ -264,6 +292,11 @@ class PrefixWritePipeline:
             # it). Its reservation may exceed the buffer; preparation then waits
             # until it is written.
             self._reserve(job, request.payload_bytes, allow_overflow=oversized)
+            record_prefix_batch(
+                request.records,
+                request.attachments,
+                payload_bytes=request.payload_bytes,
+            )
             self._prepared.append(job)
         except StopIteration as completed:
             self._finish(job, result=completed.value)
@@ -271,6 +304,15 @@ class PrefixWritePipeline:
             self._finish(job, error=error)
 
     def _write(self, jobs: list[_Job]) -> list[list[str | None] | BaseException]:
+        # A coalesced write can have several inventory parents; use the first
+        # owner's trace and keep work counts aggregated once for the batch.
+        with (
+            remote_trace_context(jobs[0].trace_carrier),
+            checkpoint_phase("prefix.write", thread_cpu=True),
+        ):
+            return self._write_batch(jobs)
+
+    def _write_batch(self, jobs: list[_Job]) -> list[list[str | None] | BaseException]:
         requests = [job.request for job in jobs]
         assert all(request is not None for request in requests)
         records = [record for request in requests for record in request.records]
@@ -350,7 +392,13 @@ class PrefixWritePipeline:
                 continue
             try:
                 assert job.iterator is not None
-                marker = job.iterator.send(keys)
+                with (
+                    remote_trace_context(job.trace_carrier),
+                    checkpoint_phase(
+                        "prefix.settle", thread_cpu=True, generator_step=True
+                    ),
+                ):
+                    marker = job.iterator.send(keys)
                 if not isinstance(marker, WriteSettled):
                     raise TypeError("Prefix owner must settle a completed write")
             except StopIteration as completed:

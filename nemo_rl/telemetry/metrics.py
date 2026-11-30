@@ -399,6 +399,74 @@ def _metric_specs() -> list[MetricSpec]:
         )
         for row in recorded_metrics()
     )
+    specs.extend(
+        MetricSpec(key, name, kind, unit=unit, description=description)
+        for key, name, kind, unit, description in (
+            (
+                "checkpoint_detail_wall_seconds",
+                "rl.checkpoint.detail.duration",
+                "histogram",
+                "s",
+                "One detailed phase; phases may nest and overlap.",
+            ),
+            (
+                "checkpoint_detail_thread_cpu_seconds",
+                "rl.checkpoint.detail.thread_cpu",
+                "histogram",
+                "s",
+                "Synchronous phase thread CPU; not a direct GIL-wait measurement.",
+            ),
+            (
+                "checkpoint_detail_rows",
+                "rl.checkpoint.detail.prepared_rows",
+                "counter",
+                "{row}",
+                "Prepared prefix rows, before durable PUT acknowledgement.",
+            ),
+            (
+                "checkpoint_detail_delta_positions",
+                "rl.checkpoint.detail.delta_positions",
+                "counter",
+                "{token}",
+                "Prepared delta positions, including prompt positions in first chunks.",
+            ),
+            (
+                "checkpoint_detail_cumulative_tokens",
+                "rl.checkpoint.detail.cumulative_tokens",
+                "counter",
+                "{token}",
+                "Generated prefix positions referenced by uncached durable receipts, including reused history.",
+            ),
+            (
+                "checkpoint_detail_payload_bytes",
+                "rl.checkpoint.detail.estimated_payload",
+                "counter",
+                "By",
+                "Prepared payload reservation estimate, not measured network traffic.",
+            ),
+            (
+                "checkpoint_detail_route_bytes",
+                "rl.checkpoint.detail.route_bytes",
+                "counter",
+                "By",
+                "Route attachment bytes of prepared prefix rows.",
+            ),
+            (
+                "checkpoint_detail_calls",
+                "rl.checkpoint.detail.calls",
+                "counter",
+                "{call}",
+                "Call dispositions in uncached prefix receipts.",
+            ),
+            (
+                "checkpoint_detail_failed_calls",
+                "rl.checkpoint.detail.failed_calls",
+                "counter",
+                "{call}",
+                "Failed model cuts by bounded source-owned reason.",
+            ),
+        )
+    )
     return specs
 
 

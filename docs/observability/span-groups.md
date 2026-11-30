@@ -1,5 +1,41 @@
 # Span Groups
 
+## Checkpoint detail diagnostics
+
+Add `checkpoint_detail` explicitly (for example,
+`telemetry.span_groups: "default,checkpoint_detail"`) to observe checkpoint
+control and prefix preparation without enabling per-prompt traces. It is absent
+from the `default` and `per_step` presets and included in `all`.
+
+Detail spans are named `rl.checkpoint.detail.<phase>`:
+
+| Phase | What it includes |
+|---|---|
+| `coordinator.prepare/commit/retire/forget/renew/restore/resume` | One coordinated operation, including dispatch, replies and local bookkeeping. |
+| `control.collect` | Waiting for the operation's replica replies. |
+| `control.reply` | One replica reply after submission; instance ID is trace-only. Includes admission, remote work and reply delivery, not a pure Ray queue measurement. |
+| `gym.prepare/commit/retire/forget/renew/restore/resume` | Actor-side operation through the Gym adapter, after Ray schedules the method. |
+| `controller.retire` | Retirement inventory, remote retirement and finished-rollout bookkeeping. |
+| `controller.reply_drain` | Waiting for replies Gym did not export. |
+| `prefix.prepare` | One synchronous generator advance: progress capture, record/digest construction and transaction preparation, until the next write is yielded. |
+| `prefix.settle` | Applying durable write replies and sealing transactions. |
+| `prefix.write` | A coalesced write, including retries/fallbacks handled by the existing pipeline. |
+| `prefix.encode` | Encoding rows into numeric columns and a TensorDict. |
+| `prefix.put` | The sink's PUT including writer handoff when configured. |
+| `writer.put` | Writer-side reconstruction plus backend PUT. |
+| `writer.reconstruct` | Rebuilding TensorDict views of the received columns. |
+| `writer.backend_put` | The writer's native data-plane client call. |
+
+These are umbrella spans, with no goodput bucket: phases nest, overlap, and run
+in different processes. Do not add them to derive blocking time. Keep using
+`gym_parked_seconds`, `exclusive_hold_seconds` and the existing snapshot timing
+metrics for end-to-end pause measurements.
+
+Trace context uses the existing Ray carrier helpers on coordinator-to-Gym and
+generation-to-writer calls. The prefix pipeline captures the submitting context
+and reattaches it in preparation and write threads. A coalesced write uses its
+first inventory's parent; its workload is counted once, not once per parent.
+
 Span granularity in NeMo-RL is controlled by `span_groups` in the [`telemetry:` config block](configuration.md). The spec accepts a preset keyword, a comma-separated list of individual group names, or a mix (e.g. `default,generation,reward`).
 
 For the general span-group mechanism — how gating works, why a disabled group costs ~nothing — see [lens: span groups](https://github.com/NVIDIA-NeMo/Lens). This page covers NeMo-RL's groups and the per-algorithm span hierarchy.

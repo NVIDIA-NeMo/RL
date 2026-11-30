@@ -64,6 +64,7 @@ from nemo_rl.models.generation.prefix_recovery.write_pipeline import (
     estimate_prefix_row_bytes,
 )
 from nemo_rl.models.generation.score_centering import extract_score_centering_slice
+from nemo_rl.telemetry.checkpoint import record_prefix_inventory
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
@@ -869,6 +870,7 @@ class PrefixRecovery:
         acknowledgements = yield from self._cut_batched(
             inventory, prefixes, uncut, route_pieces=route_pieces, deadline=deadline
         )
+        record_prefix_inventory(acknowledgements, uncut)
         if uncut:
             LOGGER.info(
                 "generation cut %s left %d of %d model calls uncut: %s",

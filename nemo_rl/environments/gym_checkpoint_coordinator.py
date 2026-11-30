@@ -37,6 +37,8 @@ from nemo_rl.environments.gym_checkpoint_adapter import (
 )
 from nemo_rl.environments.nemo_gym import NemoGymShardSet
 from nemo_rl.experience.failures import FailureClass, classify_rollout_failure
+from nemo_rl.telemetry.checkpoint import checkpoint_phase, checkpoint_timed
+from nemo_rl.telemetry.instrumentation import dispatch_with_trace_context
 
 GYM_CHECKPOINT_MANIFEST_FILENAME = "gym_checkpoint.json"
 # 2: records the participants that committed each instance.
@@ -333,6 +335,7 @@ class GymCheckpointCoordinator:
     def _deadline(self) -> float:
         return time.time() + self._control_timeout_s
 
+    @checkpoint_timed("control.collect")
     async def _collect(
         self,
         operation: str,
@@ -347,8 +350,15 @@ class GymCheckpointCoordinator:
         waited on forever. Giving up is safe: a Gym deployment left parked
         reopens by itself when its checkpoint lease expires.
         """
+
+        async def observed_reply(instance_id: str, reference: Any) -> Any:
+            with checkpoint_phase(
+                "control.reply", operation=operation, instance_id=instance_id
+            ):
+                return await reference
+
         tasks = {
-            instance_id: asyncio.ensure_future(reference)
+            instance_id: asyncio.ensure_future(observed_reply(instance_id, reference))
             for instance_id, reference in references.items()
         }
         grace_s = min(self._control_timeout_s, _MAX_REPLY_GRACE_S)
@@ -370,14 +380,15 @@ class GymCheckpointCoordinator:
                 )
             elif task.cancelled():
                 failures[instance_id] = asyncio.CancelledError()
-            elif task.exception() is not None:
-                failures[instance_id] = task.exception()
+            elif (error := task.exception()) is not None:
+                failures[instance_id] = error
             else:
                 results[instance_id] = task.result()
         if failures:
             raise GymCheckpointOperationError(operation, failures)
         return results
 
+    @checkpoint_timed("coordinator.prepare")
     async def prepare(
         self,
         checkpoint_id: str,
@@ -388,7 +399,8 @@ class GymCheckpointCoordinator:
         results = await self._collect(
             "prepare",
             {
-                instance_id: handle.checkpoint_prepare.remote(
+                instance_id: dispatch_with_trace_context(
+                    handle.checkpoint_prepare,
                     checkpoint_id,
                     deadline_ts=deadline_ts,
                 )
@@ -406,12 +418,14 @@ class GymCheckpointCoordinator:
             raise GymCheckpointNotReady(blockers)
         return summaries
 
+    @checkpoint_timed("coordinator.renew")
     async def renew(self, checkpoint_id: str) -> None:
         deadline_ts = self._deadline()
         await self._collect(
             "renew",
             {
-                instance_id: handle.checkpoint_renew.remote(
+                instance_id: dispatch_with_trace_context(
+                    handle.checkpoint_renew,
                     checkpoint_id,
                     deadline_ts=deadline_ts,
                 )
@@ -449,6 +463,7 @@ class GymCheckpointCoordinator:
             for instance_id in self._handles
         }
 
+    @checkpoint_timed("coordinator.commit")
     async def commit(
         self,
         checkpoint_id: str,
@@ -468,7 +483,8 @@ class GymCheckpointCoordinator:
         summaries: dict[str, GymCheckpointCommitSummary] = await self._collect(
             "commit",
             {
-                instance_id: self._handles[instance_id].checkpoint_commit.remote(
+                instance_id: dispatch_with_trace_context(
+                    self._handles[instance_id].checkpoint_commit,
                     checkpoint_id,
                     str(checkpoint_root),
                     episodes,
@@ -510,6 +526,7 @@ class GymCheckpointCoordinator:
             instances=summaries,
         )
 
+    @checkpoint_timed("coordinator.retire")
     async def retire(
         self,
         checkpoint_id: str,
@@ -521,7 +538,8 @@ class GymCheckpointCoordinator:
         await self._collect(
             "retire",
             {
-                instance_id: self._handles[instance_id].checkpoint_retire.remote(
+                instance_id: dispatch_with_trace_context(
+                    self._handles[instance_id].checkpoint_retire,
                     checkpoint_id,
                     episodes,
                     deadline_ts=deadline_ts,
@@ -531,6 +549,7 @@ class GymCheckpointCoordinator:
             deadline_ts=deadline_ts,
         )
 
+    @checkpoint_timed("coordinator.forget")
     async def forget(
         self,
         checkpoint_id: str,
@@ -550,7 +569,8 @@ class GymCheckpointCoordinator:
         await self._collect(
             "forget",
             {
-                instance_id: self._handles[instance_id].checkpoint_forget.remote(
+                instance_id: dispatch_with_trace_context(
+                    self._handles[instance_id].checkpoint_forget,
                     checkpoint_id,
                     tuple(sorted({episode.rollout_id for episode in episodes})),
                     deadline_ts=deadline_ts,
@@ -575,6 +595,7 @@ class GymCheckpointCoordinator:
             },
         )
 
+    @checkpoint_timed("coordinator.restore")
     async def restore(
         self,
         restore_id: str,
@@ -587,7 +608,8 @@ class GymCheckpointCoordinator:
             await self._collect(
                 "restore",
                 {
-                    instance_id: self._handles[instance_id].checkpoint_restore.remote(
+                    instance_id: dispatch_with_trace_context(
+                        self._handles[instance_id].checkpoint_restore,
                         restore_id,
                         str(checkpoint_root),
                         episodes,
@@ -653,6 +675,7 @@ class GymCheckpointCoordinator:
         else:
             await self.resume(restore_id)
 
+    @checkpoint_timed("coordinator.resume")
     async def resume(self, checkpoint_id: str) -> None:
         """Reopen every deployment, retrying the ones a transient failure left closed."""
         handles = dict(self._handles)
@@ -662,7 +685,8 @@ class GymCheckpointCoordinator:
                 await self._collect(
                     "resume",
                     {
-                        instance_id: handle.checkpoint_resume.remote(
+                        instance_id: dispatch_with_trace_context(
+                            handle.checkpoint_resume,
                             checkpoint_id,
                             deadline_ts=deadline_ts,
                         )

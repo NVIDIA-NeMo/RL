@@ -695,6 +695,7 @@ def test_the_u_aliases_are_the_same_groups_under_another_name():
         RLSpanGroup.U_ROLLOUT,
         RLSpanGroup.U_SETUP,
         RLSpanGroup.U_PER_PROMPT,
+        RLSpanGroup.U_CHECKPOINT_DETAIL,
     } == UMBRELLA_GROUPS
 
 

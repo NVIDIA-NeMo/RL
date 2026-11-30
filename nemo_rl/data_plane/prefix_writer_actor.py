@@ -35,6 +35,16 @@ from tensordict import TensorDict
 
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.observability import is_metrics_client
+from nemo_rl.telemetry.checkpoint import checkpoint_phase, checkpoint_timed
+from nemo_rl.telemetry.instrumentation import (
+    accepts_trace_context,
+    dispatch_with_trace_context,
+)
+from nemo_rl.telemetry.setup import (
+    init_telemetry_worker,
+    shutdown_telemetry,
+    telemetry_enabled_in_env,
+)
 
 G_LOGGER = logging.getLogger(__name__)
 # A writer hard-pinned to a node with no free CPU would otherwise wait forever.
@@ -85,6 +95,8 @@ class PrefixWriterService:
     def __init__(self, client: Any) -> None:
         self._client = client
 
+    @accepts_trace_context
+    @checkpoint_timed("writer.put")
     def put_samples(
         self,
         *,
@@ -94,13 +106,18 @@ class PrefixWriterService:
         tags: list[dict[str, Any]],
     ) -> None:
         """Write one batch; returns once TQ acknowledges it."""
-        fields = TensorDict(
-            {name: from_bytes(*column) for name, column in columns.items()},
-            batch_size=[len(sample_ids)],
-        )
-        self._client.put_samples(
-            sample_ids=sample_ids, partition_id=partition_id, fields=fields, tags=tags
-        )
+        with checkpoint_phase("writer.reconstruct", thread_cpu=True):
+            fields = TensorDict(
+                {name: from_bytes(*column) for name, column in columns.items()},
+                batch_size=[len(sample_ids)],
+            )
+        with checkpoint_phase("writer.backend_put", thread_cpu=True):
+            self._client.put_samples(
+                sample_ids=sample_ids,
+                partition_id=partition_id,
+                fields=fields,
+                tags=tags,
+            )
 
     def clear_samples(self, *, sample_ids: list[str], partition_id: str) -> None:
         self._client.clear_samples(sample_ids=sample_ids, partition_id=partition_id)
@@ -119,6 +136,7 @@ class PrefixWriterActor(PrefixWriterService):
         from nemo_rl.data_plane import build_data_plane_client
 
         torch.set_num_threads(1)
+        init_telemetry_worker(worker_group="prefix_writer")
         # Own no segment (mooncake_cpu only; ignored elsewhere): a save would
         # otherwise wait on this actor, as on the worker's capture client.
         super().__init__(
@@ -127,6 +145,10 @@ class PrefixWriterActor(PrefixWriterService):
 
     def ready(self) -> dict[str, Any]:
         return {"pid": os.getpid(), "node_id": ray.get_runtime_context().get_node_id()}
+
+    def shutdown(self) -> None:
+        """Flush this process's diagnostics before the owner kills the actor."""
+        shutdown_telemetry()
 
 
 class PrefixWriterDiedError(RuntimeError):
@@ -188,7 +210,8 @@ class RayPrefixWriterClient:
                 raise TypeError("Prefix writer requires flat tensor columns")
             columns[name] = to_bytes(tensor)
         self._get(
-            self._actor.put_samples.remote(
+            dispatch_with_trace_context(
+                self._actor.put_samples,
                 sample_ids=list(sample_ids),
                 partition_id=partition_id,
                 columns=columns,
@@ -226,6 +249,14 @@ class RayPrefixWriterClient:
             if self._closed:
                 return
             self._closed = True
+        if telemetry_enabled_in_env():
+            try:
+                ray.get(self._actor.shutdown.remote(), timeout=5)
+            except ray.exceptions.RayError:
+                # Teardown must still reap a dead or nonresponsive writer.
+                G_LOGGER.warning(
+                    "Could not flush prefix writer telemetry", exc_info=True
+                )
         ray.kill(self._actor, no_restart=True)
         G_LOGGER.info("prefix_writer event=closed writer_pid=%d", self._writer_pid)
 

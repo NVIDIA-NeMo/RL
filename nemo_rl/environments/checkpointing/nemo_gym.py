@@ -46,6 +46,7 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     write_gym_checkpoint_manifest,
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set
+from nemo_rl.telemetry.checkpoint import checkpoint_timed
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneMutationCut
@@ -357,6 +358,7 @@ class GymEnvironmentCheckpoint:
 
     # ── snapshot ──────────────────────────────────────────────────────────
 
+    @checkpoint_timed("controller.retire")
     async def _retire_dropped_episodes(self, checkpoint_id: str) -> None:
         """Retire episodes RL dropped while Gym may still be running them.
 
@@ -425,6 +427,7 @@ class GymEnvironmentCheckpoint:
             return
         ledger.mark_environment_forgotten(forgets)
 
+    @checkpoint_timed("controller.reply_drain")
     async def _drain_non_exported_candidates(
         self,
         candidates: dict[str, tuple[GymCheckpointEpisode, ...]],

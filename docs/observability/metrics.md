@@ -1,5 +1,49 @@
 # Metrics
 
+## Checkpoint detail
+
+The opt-in `checkpoint_detail` group adds the following Lens-registered series
+without changing the existing rollout checkpoint/recovery metrics:
+
+| Metric (`rl.checkpoint.detail.` prefix) | Type | Meaning |
+|---|---|---|
+| `duration` | Histogram, seconds | One phase's wall time; `prefix.queue` is admission-to-first-prepare latency. |
+| `thread_cpu` | Histogram, seconds | Collecting thread CPU for synchronous phases only. |
+| `prepared_rows` | Counter | Rows prepared before durable acknowledgement. |
+| `delta_positions` | Counter | Newly prepared token positions, including prompt positions on a first chunk. |
+| `cumulative_tokens` | Counter | Generated positions referenced by uncached durable receipts, including reused history and terminal-completion cuts. Not newly generated/staged tokens. |
+| `estimated_payload` | Counter, bytes | Existing pipeline reservation estimate, not wire traffic. |
+| `route_bytes` | Counter, bytes | Prepared route attachment sizes, obtained from tensor metadata. |
+| `calls` | Counter | Durable-prefix / durable-failure dispositions in uncached receipts. |
+| `failed_calls` | Counter | Failed cuts by bounded source-owned reason; unknown reasons map to `other`. |
+
+Metric attributes are limited to phase, outcome, control operation and failure
+reason. Actor identity comes from process resources; replica IDs appear only on
+spans, never on metric points. Prepared workload can exceed durable output if a
+write fails. Cached receipt retries do not count calls or cumulative tokens
+again. A call may be attempted in different inventories, so attempt counts are
+not a unique-call cardinality.
+
+Synchronous thread CPU is measured on the executing thread. Wall minus thread
+CPU can include scheduling, locks, I/O and GIL contention; it cannot identify
+which one occurred. Async Gym/control phases intentionally omit thread CPU,
+because their event-loop thread also executes unrelated coroutines.
+
+### Optional Lens GC correlation
+
+A Lens build with cyclic-GC diagnostics can be enabled separately with
+`NEMO_LENS_GC_DIAGNOSTICS_ENABLED=1` (and optionally
+`NEMO_LENS_GC_STACK_DEPTH=8`). Supply those environment variables to the driver
+and relevant Ray workers through your launch/runtime environment. The current
+RL Lens pin is unchanged: core checkpoint diagnostics work without
+the GC extension. Merely setting the variable on an older Lens build does not
+enable the new observer.
+
+The observer measures collections without changing GC policy. Correlate
+process-local GC time with checkpoint phases; do not add overlapping GC time to
+phase wall time or call the remainder GIL wait. Heavy TQ/vLLM monkeypatches,
+stack dumpers and backend-specific probes are intentionally not installed.
+
 NeMo-RL emits eight namespaces of metrics: async efficiency metrics (`rl.efficiency.*`), startup phase durations (`rl.setup.duration`), training scalars (`rl.reward.*`, `rl.policy.*`, …), FLOPs (`rl.flops.*`), vLLM engine metrics (`rl.vllm.*`), driver-side vLLM generation metrics (`gen_ai.*`, following the OTel GenAI semantic conventions), per-host memory (`rl.host.memory.*`), and rollout checkpoint metrics (`rl.checkpoint.*`).
 
 Metrics are emitted **only when telemetry is exporting**. Most pass through the metrics logger of the process that logs them, via its process-local telemetry handle: the driver in the v1 loops, and the Single-Controller actor in v2, which owns the Logger there and so emits the training scalars, `rl.setup.duration` and `rl.checkpoint.*`. `rl.host.memory.*` is scraped from every node by a driver-side monitor on its own timer. Resource attributes identify the producing process.

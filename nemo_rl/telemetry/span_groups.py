@@ -65,6 +65,9 @@ class RLSpanGroup:
     CHECKPOINT = "checkpoint"
     """Checkpoint save spans."""
 
+    CHECKPOINT_DETAIL = "checkpoint_detail"
+    """Opt-in per-replica/control and prefix preparation diagnostics."""
+
     EVALUATE = "evaluate"
     """Validation / evaluation spans."""
 
@@ -167,6 +170,7 @@ class RLSpanGroup:
     # spelling at a span call site.
 
     U_JOB = JOB
+    U_CHECKPOINT_DETAIL = CHECKPOINT_DETAIL
     U_STEP = STEP
     U_MODEL_INIT = MODEL_INIT
     U_EVALUATE = EVALUATE

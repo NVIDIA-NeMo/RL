@@ -433,6 +433,8 @@ def test_every_registered_group_has_an_emitter():
         "setup_span": RLSpanGroup.SETUP,
         "evaluate_span": RLSpanGroup.U_EVALUATE,
         "checkpoint_finalize_span": RLSpanGroup.CHECKPOINT,
+        "checkpoint_phase": RLSpanGroup.CHECKPOINT_DETAIL,
+        "checkpoint_timed": RLSpanGroup.CHECKPOINT_DETAIL,
         "efficiency_span": RLSpanGroup.EFFICIENCY,
         "traced_worker_init": RLSpanGroup.MODEL_INIT,
     }
