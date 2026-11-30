@@ -21,6 +21,7 @@ import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
 import yaml
 
 GITHUB = Path(__file__).resolve().parents[2] / ".github"
@@ -223,52 +224,50 @@ def test_docs_publishers_forward_only_named_production_credentials() -> None:
     }
 
 
-def test_merge_queue_retries_use_authenticated_paginated_records(
-    tmp_path: Path,
-) -> None:
-    """Exercise the actual read and write scripts against offline GitHub comment fixtures."""
+def _run_retry_step(tmp_path: Path, name: str, **env: str) -> str:
+    """Run a workflow shell step against the fixture comment pages and queue state."""
     workflow = _load(GITHUB / "workflows/merge-queue-retry.yml")
     retry = workflow["jobs"]["requeue-pr"]
-    assert retry["concurrency"] == {
-        "group": "merge-queue-retry-${{ github.event.pull_request.number }}",
-        "cancel-in-progress": "false",
-    }
     steps = {step["name"]: step for step in retry["steps"]}
-    assert (
-        steps["Requeue Pull Request"]["if"]
-        == "steps.check_retry.outputs.action == 'retry'"
-    )
-    assert (
-        steps["Add retry comment"]["if"]
-        == "steps.check_retry.outputs.action == 'retry'"
-    )
-    data = tmp_path / "pages.json"
-    env = {
+    environment = {
         **os.environ,
-        "COMMENTS": str(data),
+        **retry["env"],
+        "REQUEUE_MUTATION": steps["Requeue Pull Request"]["env"]["REQUEUE_MUTATION"],
+        "FIXTURE": str(tmp_path),
         "GITHUB_OUTPUT": str(tmp_path / "outputs"),
         "GITHUB_REPOSITORY": "fixture/rl",
         "GITHUB_RUN_ID": "10001",
         "PR_NUMBER": "1",
+        "PR_HEAD_SHA": "a" * 40,
+        "PR_NODE_ID": "PR_fixture",
+        "DEQUEUE_ID": "RMQE_timeout",
         "RETRY_COUNT": "3",
+        **env,
     }
     fixture_api = """
       gh() {
         case "$*" in
-          "api --paginate repos/fixture/rl/issues/1/comments?per_page=100") jq -c '.[]' "$COMMENTS" ;;
+          "api --paginate repos/fixture/rl/issues/1/comments?per_page=100") jq -c '.[]' "$FIXTURE/pages.json" ;;
           "api repos/fixture/rl/issues/1/comments --input - --silent") cat ;;
+          "api graphql -f id=$PR_NODE_ID -f query=$QUEUE_QUERY") cat "$FIXTURE/queue.json" ;;
+          "api graphql -f id=$PR_NODE_ID -f head=$PR_HEAD_SHA -f query=$REQUEUE_MUTATION")
+            echo enqueue >> "$FIXTURE/mutations"
+            cat "$FIXTURE/enqueue.json" ;;
           *) return 2 ;;
         esac
       }
     """
+    return subprocess.check_output(
+        ["bash", "-euo", "pipefail", "-c", fixture_api + steps[name]["run"]],
+        env=environment,
+        text=True,
+    ).strip()
 
-    def run_step(name: str) -> str:
-        """Run a workflow shell step with a local fixture in place of the GitHub CLI."""
-        return subprocess.check_output(
-            ["bash", "-euo", "pipefail", "-c", fixture_api + steps[name]["run"]],
-            env=env,
-            text=True,
-        ).strip()
+
+def test_merge_queue_retries_use_authenticated_paginated_records(
+    tmp_path: Path,
+) -> None:
+    """Accept only original App records, count each run once and enforce the budget."""
 
     def record(comment_id: int, user: int, app: int, body: str) -> dict:
         """Build an unedited issue comment with independent author and GitHub App identities."""
@@ -281,7 +280,7 @@ def test_merge_queue_retries_use_authenticated_paginated_records(
             "body": body,
         }
 
-    new_text = json.loads(run_step("Add retry comment"))["body"]
+    new_text = json.loads(_run_retry_step(tmp_path, "Add retry comment"))["body"]
     legacy_text = "🔄 Auto-retry attempt {}: PR was removed from merge queue, automatically requeuing..."
     pages = [
         [record(1, 220789390, 1605575, legacy_text.format(2))],
@@ -295,11 +294,98 @@ def test_merge_queue_retries_use_authenticated_paginated_records(
             record(8, 361102006, 5919753, new_text) | {"updated_at": "2026-11-02"},
         ],
     ]
+    data = tmp_path / "pages.json"
     data.write_text(json.dumps(pages))
-    assert run_step("Read authenticated retry records") == "action=retry\nretry_count=3"
+    read = "Read authenticated retry records"
+    assert _run_retry_step(tmp_path, read) == "action=retry\nretry_count=3"
 
     pages[1].append(record(9, 361102006, 5919753, new_text))
     data.write_text(json.dumps(pages))
-    assert run_step("Read authenticated retry records") == "action=recorded"
-    env["GITHUB_RUN_ID"] = "10002"
-    assert run_step("Read authenticated retry records") == "action=limit"
+    assert _run_retry_step(tmp_path, read) == "action=resume"
+    assert _run_retry_step(tmp_path, read, DEQUEUE_ID="later") == "action=superseded"
+    assert _run_retry_step(tmp_path, read, GITHUB_RUN_ID="10002") == "action=superseded"
+    assert (
+        _run_retry_step(tmp_path, read, GITHUB_RUN_ID="10002", DEQUEUE_ID="later")
+        == "action=limit"
+    )
+
+
+def test_retry_recovers_a_failed_enqueue_and_respects_later_transitions(
+    tmp_path: Path,
+) -> None:
+    """Resume the reserved attempt and leave later queue, removal and head changes intact."""
+    retry = _load(GITHUB / "workflows/merge-queue-retry.yml")["jobs"]["requeue-pr"]
+    steps = {step["name"]: step for step in retry["steps"]}
+    assert retry["concurrency"] == {
+        "group": "merge-queue-retry-${{ github.event.pull_request.number }}",
+        "cancel-in-progress": "false",
+    }
+    assert (
+        steps["Read authenticated retry records"]["if"]
+        == "steps.timeout.outputs.dequeue_id != 'none'"
+    )
+    assert (
+        steps["Add retry comment"]["if"]
+        == "steps.check_retry.outputs.action == 'retry'"
+    )
+    enqueue = "Requeue Pull Request"
+    assert (
+        steps[enqueue]["if"]
+        == "steps.check_retry.outputs.action == 'retry' || steps.check_retry.outputs.action == 'resume'"
+    )
+    assert "expectedHeadOid: $head" in steps[enqueue]["env"]["REQUEUE_MUTATION"]
+    timeout = {"id": "RMQE_timeout", "reason": "checks_timed_out"}
+    node = {
+        "state": "OPEN",
+        "headRefOid": "a" * 40,
+        "mergeQueueEntry": None,
+        "timelineItems": {"nodes": [timeout]},
+    }
+    queue = tmp_path / "queue.json"
+    queue.write_text(json.dumps({"data": {"node": node}}))
+    identify = "Identify the timed-out queue entry"
+    assert _run_retry_step(tmp_path, identify) == "dequeue_id=RMQE_timeout"
+
+    comments = tmp_path / "pages.json"
+    comments.write_text("[[]]")
+    read = "Read authenticated retry records"
+    assert _run_retry_step(tmp_path, read) == "action=retry\nretry_count=1"
+    announcement = json.loads(
+        _run_retry_step(tmp_path, "Add retry comment", RETRY_COUNT="1")
+    )
+    comment = {
+        **announcement,
+        "user": {"id": 361102006},
+        "performed_via_github_app": {"id": 5919753},
+        "created_at": "2026-11-01",
+        "updated_at": "2026-11-01",
+    }
+    comments.write_text(json.dumps([[comment]]))
+    response = tmp_path / "enqueue.json"
+    response.write_text('{"data":{"enqueuePullRequest":null}}')
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_retry_step(tmp_path, enqueue)
+    assert _run_retry_step(tmp_path, read) == "action=resume"
+    response.write_text(
+        '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"MQE_success"}}}}'
+    )
+    assert _run_retry_step(tmp_path, enqueue) == "MQE_success"
+
+    for transition in (
+        {"mergeQueueEntry": {"id": "MQE_success"}},
+        {"timelineItems": {"nodes": [{"id": "RMQE_manual", "reason": "manual"}]}},
+        {"timelineItems": {"nodes": [{}]}},
+        {"headRefOid": "b" * 40},
+        {"state": "CLOSED"},
+    ):
+        queue.write_text(json.dumps({"data": {"node": node | transition}}))
+        assert _run_retry_step(tmp_path, identify) == "dequeue_id=none"
+        assert _run_retry_step(tmp_path, enqueue) == ""
+
+    later = node | {"timelineItems": {"nodes": [timeout | {"id": "RMQE_later"}]}}
+    queue.write_text(json.dumps({"data": {"node": later}}))
+    assert _run_retry_step(tmp_path, enqueue) == ""
+    assert (
+        _run_retry_step(tmp_path, read, DEQUEUE_ID="RMQE_later") == "action=superseded"
+    )
+    assert (tmp_path / "mutations").read_text().splitlines() == ["enqueue", "enqueue"]

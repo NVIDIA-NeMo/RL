@@ -25,6 +25,8 @@ permissions: {}
 jobs:
   requeue-pr:
     if: github.repository == 'NVIDIA-NeMo/RL' && github.ref == 'refs/heads/main' && github.event.reason == 'CI_TIMEOUT'
+    permissions:
+      pull-requests: write
     concurrency:
       group: merge-queue-retry-${{ github.event.pull_request.number }}
       cancel-in-progress: false
@@ -34,13 +36,70 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      QUEUE_QUERY: |
+        query($id: ID!) {
+          node(id: $id) {
+            ... on PullRequest {
+              state headRefOid mergeQueueEntry { id }
+              timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+                nodes { ... on RemovedFromMergeQueueEvent { id reason } }
+              }
+            }
+          }
+        }
+      ELIGIBLE_DEQUEUE: |
+        .data.node | if .state == null then error("missing pull request")
+        elif .state == "OPEN" and .headRefOid == env.PR_HEAD_SHA and .mergeQueueEntry == null
+          and .timelineItems.nodes[0].reason == "checks_timed_out"
+        then .timelineItems.nodes[0].id else "none" end
     steps:
+      - name: Identify the timed-out queue entry
+        id: timeout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dequeue=$(gh api graphql -f id="$PR_NODE_ID" -f query="$QUEUE_QUERY" | jq -er "$ELIGIBLE_DEQUEUE")
+          echo "dequeue_id=$dequeue" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Read authenticated retry records
+        id: check_retry
+        if: steps.timeout.outputs.dequeue_id != 'none'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEQUEUE_ID: ${{ steps.timeout.outputs.dequeue_id }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" |
+            jq -ser --arg run "$GITHUB_RUN_ID" --arg dequeue "$DEQUEUE_ID" '
+              def attempt_message:
+                . as $text | any(range(1; 4); $text == "🔄 Auto-retry attempt \(.): PR was removed from merge queue, automatically requeuing...");
+              def authored_by($user; $app):
+                .user.id == $user and .performed_via_github_app.id == $app and .created_at == .updated_at;
+              [.[][] | (.body | split("\n\n")) as $parts
+                | select($parts[0] | attempt_message)
+                | if authored_by(220789390; 1605575) and ($parts | length) == 1 then
+                    {run: "legacy-\(.id)"}
+                  elif authored_by(361102006; 5919753) and ($parts | length) == 2 then
+                    $parts[1] | capture("\\A<!-- rl-merge-queue-retry:v1 run=(?<run>[1-9][0-9]*) dequeue=(?<dequeue>[^\\s]+) -->\\z")
+                  else empty end]
+              | unique_by(.run)
+              | if any(.[]; .run == $run and .dequeue == $dequeue) then "action=resume"
+                elif any(.[]; .run == $run or .dequeue == $dequeue) then "action=superseded"
+                elif length >= 3 then "action=limit"
+                else "action=retry\nretry_count=\(length + 1)" end
+            ' | tee -a "$GITHUB_OUTPUT"
+
       - name: Verify the configured release App
+        if: steps.check_retry.outputs.action == 'retry' || steps.check_retry.outputs.action == 'resume'
         env:
           APP_ID: ${{ vars.RELEASE_APP_ID }}
         run: test "$APP_ID" = 5919753
 
       - name: Generate GitHub App token
+        if: steps.check_retry.outputs.action == 'retry' || steps.check_retry.outputs.action == 'resume'
         id: generate_token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -49,65 +108,47 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Read authenticated retry records
-        id: check_retry
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" |
-            jq -ser --arg run "$GITHUB_RUN_ID" '
-              def attempt_message:
-                . as $text | any(range(1; 4); $text == "🔄 Auto-retry attempt \(.): PR was removed from merge queue, automatically requeuing...");
-              def authored_by($user; $app):
-                .user.id == $user and .performed_via_github_app.id == $app and .created_at == .updated_at;
-              [.[][] | (.body | split("\n\n")) as $parts
-                | select($parts[0] | attempt_message)
-                | if authored_by(220789390; 1605575) and ($parts | length) == 1 then
-                    "legacy-\(.id)"
-                  elif authored_by(361102006; 5919753) and ($parts | length) == 2 then
-                    $parts[1] | capture("\\A<!-- rl-merge-queue-retry:v1 run=(?<id>[1-9][0-9]*) -->\\z").id
-                  else empty end]
-              | unique
-              | if index($run) != null then "action=recorded"
-                elif length >= 3 then "action=limit"
-                else "action=retry\nretry_count=\(length + 1)" end
-            ' | tee -a "$GITHUB_OUTPUT"
-
       - name: Add retry comment
         if: steps.check_retry.outputs.action == 'retry'
         shell: bash
         env:
           GH_TOKEN: ${{ steps.generate_token.outputs.token }}
           RETRY_COUNT: ${{ steps.check_retry.outputs.retry_count }}
+          DEQUEUE_ID: ${{ steps.timeout.outputs.dequeue_id }}
         run: |
-          jq -n --arg count "$RETRY_COUNT" --arg run "$GITHUB_RUN_ID" \
-            '{body: "🔄 Auto-retry attempt \($count): PR was removed from merge queue, automatically requeuing...\n\n<!-- rl-merge-queue-retry:v1 run=\($run) -->"}' |
+          jq -n --arg count "$RETRY_COUNT" --arg run "$GITHUB_RUN_ID" --arg dequeue "$DEQUEUE_ID" \
+            '{body: "🔄 Auto-retry attempt \($count): PR was removed from merge queue, automatically requeuing...\n\n<!-- rl-merge-queue-retry:v1 run=\($run) dequeue=\($dequeue) -->"}' |
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --input - --silent
 
       - name: Requeue Pull Request
-        if: steps.check_retry.outputs.action == 'retry'
+        if: steps.check_retry.outputs.action == 'retry' || steps.check_retry.outputs.action == 'resume'
+        shell: bash
         env:
           GH_TOKEN: ${{ steps.generate_token.outputs.token }}
-          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
-          REQUEUE_MUTATION: 'mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { id } } }'
+          DEQUEUE_ID: ${{ steps.timeout.outputs.dequeue_id }}
+          REQUEUE_MUTATION: |
+            mutation($id: ID!, $head: GitObjectID!) {
+              enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id } }
+            }
         run: |
-          gh api graphql -f id="$PR_NODE_ID" \
-            -f query="$REQUEUE_MUTATION" \
-            --jq '.data.enqueuePullRequest.mergeQueueEntry.id'
+          current=$(gh api graphql -f id="$PR_NODE_ID" -f query="$QUEUE_QUERY" | jq -er "$ELIGIBLE_DEQUEUE")
+          if [[ "$current" == "$DEQUEUE_ID" ]]; then
+            gh api graphql -f id="$PR_NODE_ID" -f head="$PR_HEAD_SHA" -f query="$REQUEUE_MUTATION" |
+              jq -er '.data.enqueuePullRequest.mergeQueueEntry.id'
+          fi
 
       - name: Max retries reached comment
         if: steps.check_retry.outputs.action == 'limit'
         env:
-          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
             -f body="⚠️ Maximum auto-retry attempts reached. PR was removed from merge queue multiple times. Please investigate the issue and manually requeue if needed."
 
       - name: Notify on failure
-        if: failure() && steps.generate_token.outcome == 'success'
+        if: failure()
         env:
-          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-            -f body="❌ Auto-retry failed due to an error in the workflow. Please manually requeue the PR."
+            -f body="❌ Auto-retry failed. Re-run the failed job to resume this attempt, or requeue the PR manually."
