@@ -2315,6 +2315,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 "Error in VllmInternalWorkerExtension.update_weights_via_ipc_zmq: %s",
                 e,
             )
+        finally:
+            # The poisoned worker keeps the raised error, whose traceback holds
+            # this frame; drop the owned packet so its GPU memory is released.
+            deferred_weights = None
         return False
 
     @wrap_with_nvtx_name(
