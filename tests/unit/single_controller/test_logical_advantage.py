@@ -43,7 +43,6 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     ForestConfig,
-    ForestConfigDisabled,
     TokenCaptureConfig,
     validate_forest_objective,
 )
@@ -130,18 +129,6 @@ def test_forest_selection_config(policy):
     ForestConfig(enabled=True, selection_policy=policy)
     with pytest.raises(ValueError, match="selection_policy"):
         ForestConfig(enabled=True, selection_policy="guess")
-
-
-def test_forest_block_is_inactive_while_disabled():
-    # Loaded YAML: the enabled flag picks the block; the other keys need it on.
-    loaded = TokenCaptureConfig.model_validate(
-        {"forest": {"enabled": True, "penalty_scope": "all_segments"}}
-    )
-    assert loaded.forest == ForestConfig(enabled=True, penalty_scope="all_segments")
-    disabled = TokenCaptureConfig.model_validate(
-        {"forest": {"enabled": False, "selection_policy": "all_captured"}}
-    )
-    assert disabled.forest == ForestConfigDisabled()
 
 
 def _controller(

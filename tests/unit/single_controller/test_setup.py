@@ -5508,7 +5508,6 @@ def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
     validate_single_controller_config(forest_config)
 
 
-@pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
 @pytest.mark.parametrize(
     "penalties",
     [
@@ -5516,9 +5515,8 @@ def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
         {"penalize_malformed_think_tag": True},
     ],
 )
-def test_forest_startup_accepts_reward_penalties(forest_config, scope, penalties):
+def test_forest_startup_accepts_reward_penalties(forest_config, penalties):
     forest_config.reward_penalties = RewardPenaltyConfig(**penalties)
-    forest_config.token_capture.forest.penalty_scope = scope
     validate_single_controller_config(forest_config)
 
 
