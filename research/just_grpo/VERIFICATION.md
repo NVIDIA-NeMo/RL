@@ -86,3 +86,28 @@ Normal interrupted-run continuation keeps the original target and scheduler.
 Long Sudoku job **23210095** was submitted with 4 nodes x 8 GPUs, a four-hour
 limit, a 100-update target, and W&B enabled. Its training code is commit
 `45dba7f2c2c2106c0e25f24bbac2b11441ebadb3` with the Bridge/Core versions above.
+
+## Reference vLLM generation (2026-11-30)
+
+Job **23213180** completed three Standard JustGRPO updates on two H100s with
+Megatron training and colocated reference vLLM generation. It passed the
+functional metric checker, including finite nonzero gradients, initial/final
+validation, and generation/training score agreement after weight updates.
+Maximum generation KL was **0.000475662**. The 41 focused research configuration
+and vLLM adapter tests and changed-file lint/format hooks passed.
+
+The generation runtime uses PyTorch 2.11.0+cu130, Transformers 5.13.1, and
+Ray 2.54.0; the trainer retains the runtime above. The generation interpreter
+wrapper puts its own package directory before the trainer's fallback packages.
+The vLLM source is `083d145ff599814f486c36590c600a1c38f6b18c`, with local runtime
+patches captured alongside the launch artifacts. NeMo-RL only supplies the
+`mm_device_do_normalize` default when the installed EngineArgs supports it,
+allowing the older diffusion fork to initialize.
+
+The new `just_grpo-sudoku6x6-4n8g-megatron-vllm-long.yaml` recipe keeps the
+standard training settings, enables vLLM's leftmost 16-step/16-token diffusion
+canvas, and uses 32 sequences per engine. Artifacts and exact submission
+commands are in
+`/lustre/fsw/portfolios/coreai/users/snorouzi/runs/diffusion_rl/nld_sudoku_blockmask_vllm_standard_20261130/`.
+This smoke verifies execution and score agreement, not convergence or exact
+vLLM sampling-RNG restoration across checkpoint resumes.
