@@ -42,6 +42,9 @@ class AdaptiveInflightConfig(BaseModel, extra="forbid"):
     rolling_window_steps: PositiveInt = 3
     # Extra replay slots above one optimizer batch during restart warm-up.
     restart_replay_headroom_groups: NonNegativeInt = 0
+    # Wall-clock seconds to open generation slots from zero to the restored limit.
+    # Starts at the first admission after recovery. Zero disables the ramp.
+    restart_ramp_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0
     # Completed policy updates before the first resize on a checkpoint restart.
     restart_warmup_steps: NonNegativeInt = 1
 
@@ -120,6 +123,40 @@ class _Observation:
         )
 
 
+@dataclass
+class _RestartGenerationRamp:
+    """Generation ceiling measured from first dispatch, excluding time held at the lag cap."""
+
+    duration: float
+    target: int
+    last_observation: float | None = None
+    elapsed_at_observation: float = 0.0
+    lag_blocked: bool = False
+
+    def elapsed(self, now: float) -> float:
+        if self.last_observation is None:
+            return 0.0
+        elapsed = self.elapsed_at_observation + (now - self.last_observation)
+        if self.lag_blocked:
+            # Even a trainer that consumed a fully restored batch must be able to generate the next one.
+            return min(
+                elapsed, max(self.elapsed_at_observation, self.duration / self.target)
+            )
+        return elapsed
+
+    def observe(self, now: float, allow_growth: bool) -> None:
+        if self.last_observation is not None:
+            self.elapsed_at_observation = self.elapsed(now)
+            self.last_observation = now
+        self.lag_blocked = not allow_growth
+
+    def ceiling(self, now: float) -> int:
+        elapsed = self.elapsed(now)
+        slots = int(min(1.0, elapsed / self.duration) * self.target)
+        # A held clock must still open the first slot at its deadline, including at a rounded floating-point boundary.
+        return max(1, slots) if elapsed >= self.duration / self.target else slots
+
+
 class AdaptiveInflight:
     """One event-loop-local admission gate shared by rollout and trainer pumps."""
 
@@ -129,6 +166,11 @@ class AdaptiveInflight:
         if restarting and config.restart_initial_groups is not None:
             self.limit = config.restart_initial_groups
         self.warmup_remaining = config.restart_warmup_steps if restarting else 0
+        self._ramp = (
+            _RestartGenerationRamp(config.restart_ramp_seconds, self.limit)
+            if restarting and config.restart_ramp_seconds > 0
+            else None
+        )
         self._in_use = 0
         self._admission_lock = asyncio.Lock()
         self._capacity_changed = asyncio.Event()
@@ -150,6 +192,9 @@ class AdaptiveInflight:
         self.limit = max(
             self.config.min_groups, min(saved_limit, self.config.max_groups)
         )
+
+        if self._ramp is not None:
+            self._ramp.target = self.limit
 
     def startup_replay_capacity(
         self,
@@ -189,15 +234,46 @@ class AdaptiveInflight:
         self._occupancy_updated = now
         return now
 
+    def _active_ramp(self, now: float) -> _RestartGenerationRamp | None:
+        if self._ramp is not None and self._ramp.elapsed(now) >= self._ramp.duration:
+            self._ramp = None
+        return self._ramp
+
+    @property
+    def effective_limit(self) -> int:
+        now = time.monotonic()
+        ramp = self._active_ramp(now)
+        if ramp is not None:
+            return min(self.limit, ramp.ceiling(now))
+        return self.limit
+
     async def acquire(self) -> bool:
         # FIFO entrants share a single event waiter. A smaller cap never revokes
         # a live group's permit, including one transferred to a dispatch task.
         async with self._admission_lock:
-            while self._in_use >= self.limit:
+            if self._ramp is not None and self._ramp.last_observation is None:
+                self._ramp.last_observation = time.monotonic()
+            while self._in_use >= self.effective_limit:
                 self._blocked = self._saw_pressure = True
                 self._capacity_changed.clear()
                 try:
-                    await self._capacity_changed.wait()
+                    ramp = self._ramp
+                    if (
+                        ramp is not None
+                        and (not ramp.lag_blocked or self._in_use == 0)
+                        and self._in_use < min(self.limit, ramp.target)
+                    ):
+                        # A clock deadline opens a slot even before any completion or optimizer update.
+                        next_slot = (self._in_use + 1) * (ramp.duration / ramp.target)
+                        try:
+                            await asyncio.wait_for(
+                                self._capacity_changed.wait(),
+                                max(0.0, next_slot - ramp.elapsed(time.monotonic())),
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await self._capacity_changed.wait()
                 finally:
                     self._blocked = False
             self._record_occupancy()
@@ -298,6 +374,10 @@ class AdaptiveInflight:
             and window_lag < self.config.target_median_lag
         )
         over_wait_budget = wait_fraction > self.config.max_wait_fraction
+        ramp = self._active_ramp(now)
+        if ramp is not None:
+            ramp.observe(now, lag_allows_growth)
+            self._capacity_changed.set()
         growth_opportunity = (
             not self.warmup_remaining
             and window.wall > 0
@@ -305,7 +385,7 @@ class AdaptiveInflight:
         )
         # A supply deficit can justify growth even inside the wait budget.
         growth_allowed = growth_opportunity and lag_allows_growth
-        evaluate_growth = growth_opportunity and self._saw_pressure
+        evaluate_growth = ramp is None and growth_opportunity and self._saw_pressure
         can_drain = not self.warmup_remaining and ready_groups > chunk_groups
         proposed_limit = previous_limit
         if evaluate_growth or can_drain:
@@ -343,6 +423,13 @@ class AdaptiveInflight:
             )
         metrics: dict[str, float] = {
             "adaptive_inflight/limit": self.limit,
+            "adaptive_inflight/effective_generation_limit": self.effective_limit,
+            "adaptive_inflight/restart_ramp_fraction": ramp.elapsed(now) / ramp.duration
+            if ramp
+            else 1.0,
+            "adaptive_inflight/restart_ramp_lag_paused": float(
+                ramp is not None and ramp.lag_blocked
+            ),
             "adaptive_inflight/limit_delta": self.limit - previous_limit,
             # Supply proposal before the lag gate and proportional lag backoff.
             "adaptive_inflight/proposed_limit": proposed_limit,

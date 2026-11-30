@@ -1517,7 +1517,10 @@ class TestCounterRestore:
         assert actor._total_valid_tokens == 1234
         assert actor._rollout_manager.get_next_nemo_gym_task_index() == 321
 
-    def test_adaptive_admission_checkpoint_round_trip(self, tmp_path):
+    @pytest.mark.parametrize(("ramp_seconds", "opening_limit"), [(0, 2), (600, 0)])
+    def test_adaptive_admission_checkpoint_round_trip(
+        self, tmp_path, ramp_seconds, opening_limit
+    ):
         cfg = _actor_master_config(
             tmp_path, max_num_steps=1, save_period=1, buffer_checkpoint=True
         )
@@ -1538,6 +1541,7 @@ class TestCounterRestore:
             metadata["adaptive_replay_capacity"],
         ) == (2, 4)
         cfg.async_rl.adaptive_inflight.initial_groups = 5
+        cfg.async_rl.adaptive_inflight.restart_ramp_seconds = ramp_seconds
         resumed = _ACTOR_CLS(
             cfg,
             _make_actor_args(
@@ -1547,10 +1551,9 @@ class TestCounterRestore:
             SetupTimingMetrics(),
         )
         try:
-            assert (resumed._rollout_capacity(), resumed._buffer_capacity.limit) == (
-                2,
-                4,
-            )
+            assert resumed._rollout_capacity() == opening_limit
+            assert resumed._rollout_runtime.adaptive_limits == (2, 4)
+            assert resumed._buffer_capacity.limit == 4
         finally:
             resumed._checkpointer.shutdown()
 

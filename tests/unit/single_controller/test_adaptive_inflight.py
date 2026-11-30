@@ -177,3 +177,103 @@ def test_replay_capacity_never_falls_below_one_batch_or_exceeds_storage():
         for saved in (None, 4, 13, 30)
     ]
     assert capacities == [10, 10, 13, 16]
+
+
+@pytest.mark.asyncio
+async def test_ten_minute_restart_ramp(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(
+        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    config = AdaptiveInflightConfig(
+        initial_groups=20, max_groups=160, restart_ramp_seconds=600
+    )
+    assert AdaptiveInflight(config, restarting=False).effective_limit == 20
+    gate = AdaptiveInflight(config, restarting=True)
+    gate.restore_generation_limit(120)
+    replay = gate.startup_replay_capacity(
+        batch_groups=32, maximum=256, saved_replay_capacity=200
+    )
+
+    now = 1200.0
+    pending = asyncio.create_task(gate.acquire())
+    await asyncio.sleep(0)
+    assert gate.effective_limit == 0 and not pending.done()
+    for elapsed, expected in [(150, 30), (300, 60), (599, 119), (600, 120)]:
+        now = 1200.0 + elapsed
+        assert gate.effective_limit == expected
+        assert (gate.limit, replay.limit) == (120, 200)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert await asyncio.wait_for(gate.acquire(), timeout=1)
+    gate.release()
+
+
+@pytest.mark.asyncio
+async def test_restart_ramp_opens_slots_without_a_completion_or_update():
+    gate = AdaptiveInflight(
+        AdaptiveInflightConfig(initial_groups=3, restart_ramp_seconds=0.06),
+        restarting=True,
+    )
+    await asyncio.wait_for(
+        asyncio.gather(*(gate.acquire() for _ in range(3))), timeout=2
+    )
+    assert gate.effective_limit == 3
+    extra = asyncio.create_task(gate.acquire())
+    await asyncio.sleep(0)
+    assert not extra.done()
+    gate.release()
+    await asyncio.wait_for(extra, timeout=1)
+    for _ in range(3):
+        gate.release()
+
+
+@pytest.mark.asyncio
+async def test_restart_ramp_pauses_for_lag_without_catching_up(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(
+        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    gate = AdaptiveInflight(
+        AdaptiveInflightConfig(
+            initial_groups=100, restart_ramp_seconds=100, rolling_window_steps=1
+        ),
+        restarting=True,
+    )
+    replay = gate.startup_replay_capacity(batch_groups=4, maximum=256)
+
+    def observe(lag: int) -> dict[str, float]:
+        return gate.observe_step(
+            wait_seconds=0,
+            sample_lags=[lag],
+            ready_groups=0,
+            chunk_groups=4,
+            committed_total=0,
+            zero_variance_total=0,
+            trained_groups=4,
+            replay_capacity=replay,
+        )
+
+    # Even a stale batch restored before dispatch must let one producer run.
+    assert observe(4)["adaptive_inflight/effective_generation_limit"] == 0
+    first = asyncio.create_task(gate.acquire())
+    await asyncio.sleep(0)
+    now = 20
+    assert gate.effective_limit == 1
+    assert observe(1)["adaptive_inflight/restart_ramp_lag_paused"] == 0
+    await asyncio.wait_for(first, timeout=1)
+    now = 40
+    assert observe(4)["adaptive_inflight/effective_generation_limit"] == 21
+    now = 140
+    assert gate.effective_limit == 21
+    observe(1)
+    now = 150
+    assert gate.effective_limit == 31
+    gate.release()
+
+
+@pytest.mark.parametrize("seconds", [-1, float("nan"), float("inf")])
+def test_restart_ramp_requires_finite_nonnegative_duration(seconds):
+    with pytest.raises(ValueError, match="restart_ramp_seconds"):
+        AdaptiveInflightConfig(restart_ramp_seconds=seconds)

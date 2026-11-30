@@ -333,6 +333,7 @@ async_rl:
     initial_groups: 32
     max_groups: 96
     rolling_window_steps: 3
+    restart_ramp_seconds: 600
     target_median_lag: 4
     max_wait_fraction: 0.10
 ```
@@ -340,6 +341,10 @@ async_rl:
 The controller estimates the generation slots needed per accepted group from occupied slot-seconds and trainer demand. A shortage of ready groups can increase concurrency even inside the trainer wait budget. Growth requires the latest and rolling median policy lag (nearest-rank p50 over consumed rows) to be below the cap. A ready surplus or an accumulating stale backlog can reduce concurrency. Already running groups finish normally. The initial wait for the first trainable chunk is excluded.
 
 Each completed generation returns its generation slot. An accepted group keeps its replay reservation until training consumes it or the sampler evicts it. The replay budget must accommodate one optimizer batch. Data-plane checkpoints store the two limits separately and restore them within the configured bounds. With an older checkpoint, generation falls back to `restart_initial_groups` (or `initial_groups`). The `restart_replay_headroom_groups` option provides extra replay slots above one batch during startup. `restart_warmup_steps` counts completed policy updates before the first adjustment.
+
+Set `restart_ramp_seconds` to spread generation admissions over time after a checkpoint restart. The example opens the generation limit linearly from zero to the restored target over ten minutes, starting at the first generation-slot request. With a saved target of 120 groups, 60 slots are available after five minutes and 120 after ten. A lag veto pauses the ramp and extends the wall time until it finishes. One slot can always open so generation can make progress. Ready replay groups can train immediately. A checkpoint taken partway through the ramp saves the controller target. The default of zero restores the full limit immediately. Fresh starts use `initial_groups`.
+
+During recovery, compare `adaptive_inflight/effective_generation_limit` (current admission ceiling) with `adaptive_inflight/limit` (controller target). The `restart_ramp_fraction` and `restart_ramp_lag_paused` metrics under the same prefix report progress and lag holds.
 
 Step metrics under `adaptive_inflight/` include the applied `limit`, `proposed_limit`, `replay_capacity`, `window_median_lag`, `window_wait_fraction`, `ready_groups`, and `growth_vetoed_by_lag_gate`. Both lag and wait targets describe the feedback signals. Rollout duration and scheduler delays can cause either observation to exceed its target.
 

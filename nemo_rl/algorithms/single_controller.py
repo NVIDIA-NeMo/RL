@@ -1841,7 +1841,7 @@ class SingleControllerActor:
     # ── the three pumps + the inline advantage stage ───────────────────────
     def _rollout_capacity(self) -> int:
         if self._adaptive_inflight is not None:
-            return self._adaptive_inflight.limit
+            return self._adaptive_inflight.effective_limit
         return self._async_cfg.max_inflight_prompts
 
     async def _rollout_pump(self) -> None:
