@@ -124,7 +124,11 @@ from nemo_rl.experience.interfaces import (
     TRAINED_TASK_INDICES_KEY,
 )
 from nemo_rl.experience.mask_sample_rules import ENV_MASK_SAMPLE_RULES_KEY
-from nemo_rl.experience.metric_utils import is_histogram_metric, looping_metrics
+from nemo_rl.experience.metric_utils import (
+    LOOPING_METRIC_KEYS,
+    is_histogram_metric,
+    looping_metrics,
+)
 from nemo_rl.experience.rollouts import (
     EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
@@ -5256,6 +5260,7 @@ def aggregate_rollout_metrics(
     - Metrics ending with "/max" or starting with "max_" (excluding "_rate" suffix): take the maximum
     - "total_turns" and metrics ending with "/num_groups": summed
     - Non-numeric values: passed through as-is
+    - Looping metrics: sum counts and recompute coverage/rate from the pooled counts
     - All other numeric metrics: averaged
 
     Args:
@@ -5266,7 +5271,7 @@ def aggregate_rollout_metrics(
     """
     aggregated = {}
     for k, v in per_group_metrics.items():
-        if k.startswith("looping/"):
+        if k in LOOPING_METRIC_KEYS:
             if k.endswith("_total"):
                 aggregated[k] = sum(v)
         elif is_histogram_metric(k):
