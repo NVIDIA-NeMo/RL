@@ -318,6 +318,31 @@ Native TQ save/load works with `data_plane.backend: "simple"`, `"mooncake_cpu"` 
 
 All SC async-RL runtime knobs live under `async_rl:` in the master config. The most important choice is the `sampler`, which sets the staleness policy shared by the rollout pump (how far it may run ahead) and the train pump (which groups it may consume).
 
+### Adaptive rollout concurrency
+
+With the `windowed` sampler, `async_rl.adaptive_inflight` adjusts the number of prompt groups generating concurrently after each policy optimizer update. The fixed `max_inflight_prompts` controls runs that omit this block.
+
+```yaml
+async_rl:
+  sampler:
+    name: windowed
+    max_staleness_versions: 12
+  max_buffered_rollouts: 128
+  adaptive_inflight:
+    min_groups: 8
+    initial_groups: 32
+    max_groups: 96
+    rolling_window_steps: 3
+    target_median_lag: 4
+    max_wait_fraction: 0.10
+```
+
+The controller estimates the generation slots needed per accepted group from occupied slot-seconds and trainer demand. A shortage of ready groups can increase concurrency even inside the trainer wait budget. Growth requires the latest and rolling median policy lag (nearest-rank p50 over consumed rows) to be below the cap. A ready surplus or an accumulating stale backlog can reduce concurrency. Already running groups finish normally. The initial wait for the first trainable chunk is excluded.
+
+Each completed generation returns its generation slot. An accepted group keeps its replay reservation until training consumes it or the sampler evicts it. The replay budget must accommodate one optimizer batch. Data-plane checkpoints store the two limits separately and restore them within the configured bounds. With an older checkpoint, generation falls back to `restart_initial_groups` (or `initial_groups`). The `restart_replay_headroom_groups` option provides extra replay slots above one batch during startup. `restart_warmup_steps` counts completed policy updates before the first adjustment.
+
+Step metrics under `adaptive_inflight/` include the applied `limit`, `proposed_limit`, `replay_capacity`, `window_median_lag`, `window_wait_fraction`, `ready_groups`, and `growth_vetoed_by_lag_gate`. Both lag and wait targets describe the feedback signals. Rollout duration and scheduler delays can cause either observation to exceed its target.
+
 ### Sampler modes
 
 Pick one of five modes with `sampler.name`. Each mode takes its own knobs, listed below — a knob from one mode has no effect under another:

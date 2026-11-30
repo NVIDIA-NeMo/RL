@@ -72,6 +72,8 @@ class RolloutRuntimeState:
     # ones. Filled only by the rollout pump, which owns the dataloader iterator;
     # see the config docstring for why a dispatch task cannot pull from it.
     replacement_reserve: deque[DatumSpec] = field(default_factory=deque)
+    # Generation and replay budgets at the most recent admission decision.
+    adaptive_limits: tuple[int, int] | None = None
     # Independent raw supply for dynamic-sampling replacements.
     filtered_reserve: deque[DatumSpec] = field(default_factory=deque)
     # Exhausted steps use the final train-or-skip floor instead of failing early.

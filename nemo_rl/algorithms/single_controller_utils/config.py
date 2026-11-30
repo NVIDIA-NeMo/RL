@@ -30,6 +30,7 @@ from pydantic import (
 )
 
 from nemo_rl.algorithms import opd as opd_module
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflightConfig
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
@@ -566,6 +567,7 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: int = 32
+    adaptive_inflight: AdaptiveInflightConfig | None = None
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -2298,6 +2300,15 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "optimizer.step. Multi-mini-step inside a single RL step is not "
             "supported on the SC split path."
         )
+
+    adaptive = async_config.adaptive_inflight
+    if adaptive is not None and adaptive.enabled:
+        if async_config.sampler.name != "windowed":
+            raise ValueError("adaptive_inflight requires the windowed sampler")
+        if async_config.max_buffered_rollouts < algo_cfg.num_prompts_per_step:
+            raise ValueError(
+                "adaptive_inflight needs replay capacity for one optimizer batch"
+            )
 
     required_capacity = required_buffer_capacity_for_config(
         async_config.sampler,

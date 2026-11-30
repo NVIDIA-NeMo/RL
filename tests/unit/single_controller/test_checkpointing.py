@@ -55,6 +55,7 @@ import yaml
 from pydantic import ValidationError
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflightConfig
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DATA_PLANE_CHECKPOINT_DIR,
     REPLAY_BUFFER_METADATA_FILENAME,
@@ -1515,6 +1516,43 @@ class TestCounterRestore:
         assert actor._current_epoch == 2
         assert actor._total_valid_tokens == 1234
         assert actor._rollout_manager.get_next_nemo_gym_task_index() == 321
+
+    def test_adaptive_admission_checkpoint_round_trip(self, tmp_path):
+        cfg = _actor_master_config(
+            tmp_path, max_num_steps=1, save_period=1, buffer_checkpoint=True
+        )
+        cfg.async_rl.adaptive_inflight = AdaptiveInflightConfig(
+            initial_groups=2, min_groups=1, max_groups=5
+        )
+        cfg.async_rl.max_buffered_rollouts = 12
+        dp_client = _FakeDPClient()
+        manager = _FakeRolloutManager()
+        manager.stats = SimpleNamespace(committed=0, zero_variance_groups=0)
+        _run_train_pump(
+            cfg, _make_actor_args(dp_client=dp_client, rollout_manager=manager)
+        )
+
+        metadata = dp_client.save_calls[0]["metadata"]
+        assert (
+            metadata["adaptive_generation_limit"],
+            metadata["adaptive_replay_capacity"],
+        ) == (2, 4)
+        cfg.async_rl.adaptive_inflight.initial_groups = 5
+        resumed = _ACTOR_CLS(
+            cfg,
+            _make_actor_args(
+                last_checkpoint_path=str(tmp_path / "checkpoints" / "step_1"),
+                data_plane_checkpoint_metadata=metadata,
+            ),
+            SetupTimingMetrics(),
+        )
+        try:
+            assert (resumed._rollout_capacity(), resumed._buffer_capacity.limit) == (
+                2,
+                4,
+            )
+        finally:
+            resumed._checkpointer.shutdown()
 
     def test_restores_trainer_version_independently_from_train_step(self, tmp_path):
         save_state = _initial_grpo_save_state()
