@@ -2315,10 +2315,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 "Error in VllmInternalWorkerExtension.update_weights_via_ipc_zmq: %s",
                 e,
             )
-        finally:
-            # ACK can fail before native loading starts; do not retain the owned
-            # packet through the permanently poisoned worker's traceback.
-            deferred_weights = None
         return False
 
     @wrap_with_nvtx_name(
