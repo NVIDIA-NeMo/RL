@@ -13,11 +13,8 @@ name: Validate CODEOWNERS Membership
 # red — the same signal as "the build broke" — which conflates two
 # unrelated failure categories.
 #
-# Implementation lives in NVIDIA-NeMo/FW-CI-templates. See that repo's
-# .github/workflows/_validate_codeowners_membership.yml. No PAT is
-# introduced here that isn't already used elsewhere in this repo --
-# NVIDIA_MANAGEMENT_ORG_PAT is the same secret cicd-approve-test-queue.yml
-# already relies on.
+# The shared workflow uses the pr-automation environment to expand teams
+# and the roster token to check each user's organization membership.
 
 on:
   schedule:
@@ -29,10 +26,9 @@ permissions:
 
 jobs:
   validate-codeowners-membership:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
     with:
-      membership_app_id: ${{ vars.PR_APP_ID }}
+      protected-pr-app: true
     secrets:
-      MEMBERSHIP_APP_PRIVATE_KEY: ${{ secrets.PR_APP_PRIVATE_KEY }}
       ROSTER_TOKEN: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

@@ -84,7 +84,13 @@ def _restricted_credentials(node: dict | list | str) -> Iterator[str]:
                 elif (
                     "PAT" in name.split("_")
                     or "PERSONAL_ACCESS_TOKEN" in name
-                    or name in {DISPATCH, "BOT_KEY"}
+                    or name
+                    in {
+                        DISPATCH,
+                        "BOT_KEY",
+                        "PR_APP_PRIVATE_KEY",
+                        "PR_AUTOMATION_SIGNING_KEY",
+                    }
                 ):
                     yield name
 
@@ -161,23 +167,28 @@ def test_guardwords_uses_only_the_deploy_key_after_mirror_verification() -> None
 
 
 def test_reviewer_operations_use_the_pr_app() -> None:
-    """Bind reviewer requests and membership lookups to RL's PR App."""
-    requests = _load(GITHUB / "workflows/suggest-reviewers.yml")["jobs"][
-        "suggest-reviewers"
-    ]
+    """Start team requests from mirror CI and keep signing keys in pr-automation."""
+    workflow = _load(GITHUB / "workflows/suggest-reviewers.yml")
+    ci = _load(GITHUB / "workflows/cicd-main.yml")
+    assert workflow["on"] == {
+        "workflow_run": {
+            "workflows": [ci["name"]],
+            "types": ["in_progress"],
+            "branches": ["pull-request/**"],
+        }
+    }
+    requests = workflow["jobs"]["suggest-reviewers"]
+    assert requests["if"] == "github.event.workflow_run.event == 'push'"
     membership = _load(GITHUB / "workflows/validate-codeowners-membership.yml")["jobs"][
         "validate-codeowners-membership"
     ]
-    assert (
-        requests["with"]["app-id"]
-        == membership["with"]["membership_app_id"]
-        == "${{ vars.PR_APP_ID }}"
-    )
-    assert (
-        requests["secrets"]["BOT_KEY"]
-        == membership["secrets"]["MEMBERSHIP_APP_PRIVATE_KEY"]
-    )
-    assert requests["secrets"]["BOT_KEY"] == "${{ secrets.PR_APP_PRIVATE_KEY }}"
+    assert requests["with"] == membership["with"] == {"protected-pr-app": "true"}
+    alerts = {"SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}"}
+    assert requests["secrets"] == alerts
+    assert membership["secrets"] == {
+        **alerts,
+        "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+    }
 
 
 def test_release_jobs_get_the_release_key_from_the_protected_environment() -> None:
