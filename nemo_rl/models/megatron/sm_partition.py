@@ -59,9 +59,9 @@ class RefitExport:
 
 @dataclass(frozen=True)
 class RefitBinding:
-    """Local bindings and remaining destinations in learner rank coordinates."""
+    """Local binding statistics and cross-rank destinations in learner rank coordinates."""
 
-    residual_metadata: list[dict[str, Any]]
+    cross_rank_destinations: list[dict[str, Any]]
     stats: dict[str, float]
 
 
@@ -479,7 +479,7 @@ def engine_rank_gpus(
     Megatron uses TP-fastest and PP-last ordering. CP changes sequence ownership,
     while dense parameters repeat across CP ranks. Expert TP/EP coordinates use
     their independent rank lattice. Unaligned layouts retain normal placement
-    and use the residual transfer plan for missing local weights.
+    and use the cross-rank transfer plan for missing local weights.
     """
     for layout in (learner, engine):
         layout.validate_world(world)

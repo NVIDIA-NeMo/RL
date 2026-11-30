@@ -144,7 +144,7 @@ def test_validate_accepts_local_tp_refinement(engine_tp: int) -> None:
         },
     ],
 )
-def test_validate_allows_layouts_requiring_native_residual_transfers(
+def test_validate_allows_layouts_requiring_native_cross_rank_transfers(
     overrides: dict,
 ) -> None:
     smp.validate(_cfg(**overrides), env=MPS)
@@ -740,7 +740,7 @@ def test_expert_parameter_order_leaves_incompatible_parameters_untouched() -> No
 @pytest.mark.parametrize(
     "failure", [None, "export_coresident_refit_destinations", "coresident_reshard"]
 )
-def test_residual_transfer_precedes_publication_and_failures_keep_engine_paused(
+def test_cross_rank_transfer_precedes_publication_and_failures_keep_engine_paused(
     local_refit_rpc, failure: str | None
 ) -> None:
     from nemo_rl.weight_sync import megatron_weight_synchronizer as mws
@@ -756,7 +756,7 @@ def test_residual_transfer_precedes_publication_and_failures_keep_engine_paused(
         )
         for rank in range(4)
     ]
-    residual = [
+    destinations = [
         {"owner_rank": rank, "name": "weight", "shape": (8, 4), "element_size": 4}
         for rank in (3, 2)
     ]
@@ -777,7 +777,7 @@ def test_residual_transfer_precedes_publication_and_failures_keep_engine_paused(
                 smp.RefitPlacement("gpu2", 0),
             ],
             "open_coresident_refit_handles": [
-                smp.RefitBinding([item], {"tensors_bound": 0}) for item in residual
+                smp.RefitBinding([item], {"tensors_bound": 0}) for item in destinations
             ],
             "export_coresident_refit_destinations": [
                 smp.RefitDestination(f"gpu{rank}", f"receive{rank}", {})
@@ -864,7 +864,7 @@ def test_residual_transfer_precedes_publication_and_failures_keep_engine_paused(
         (8, (2, 1, 1, 2, 1), (2, 1, 1, 1, 1), list(range(8))),
     ],
 )
-def test_joint_rank_placement_and_residual_fallback(
+def test_joint_rank_placement_and_cross_rank_fallback(
     world, learner, engine, expected
 ) -> None:
     assert (

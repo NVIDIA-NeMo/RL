@@ -171,7 +171,7 @@ class MegatronWeightSynchronizer(WeightSynchronizer):
             return {}
 
         if isinstance(self._transport, CoresidentRefit):
-            # Publish local views and residual transfers while inference is paused.
+            # Publish local views and cross-rank transfers while inference is paused.
             with timed_phase("prepare_for_generation/transfer_and_update_weights"):
                 stats = self._transport.sync_weights(kv_scales=kv_scales)
             self._stale = False
@@ -267,7 +267,7 @@ class CoresidentRefit:
         self._control_timeout_s = 360.0 if refit_timeout_s is None else refit_timeout_s
         if self._control_timeout_s <= 0:
             raise ValueError("co-resident refit timeout must be positive")
-        self._residual_bytes = 0
+        self._cross_rank_bytes = 0
         self._devices: set[str] = set()
         self._closed = False
 
@@ -323,19 +323,19 @@ class CoresidentRefit:
             ),
             timeout=self._control_timeout_s,
         )
-        residual_metadata = [
-            metadata for item in bound for metadata in item.residual_metadata
+        cross_rank_destinations = [
+            metadata for item in bound for metadata in item.cross_rank_destinations
         ]
-        self._residual_bytes = sum(
+        self._cross_rank_bytes = sum(
             math.prod(item["shape"]) * item["element_size"]
-            for item in residual_metadata
+            for item in cross_rank_destinations
         )
-        if self._residual_bytes:
+        if self._cross_rank_bytes:
             self._call_workers(
                 self._policy,
                 "init_coresident_reshard",
                 source_metadata=source_metadata,
-                residual_metadata=residual_metadata,
+                cross_rank_destinations=cross_rank_destinations,
             )
         totals = {
             key: sum(item.stats.get(key, 0) for item in bound)
@@ -379,7 +379,7 @@ class CoresidentRefit:
                 "(offload / reload / buffer rebuild); the engine would read freed memory"
             )
         t1 = time.perf_counter()
-        if self._residual_bytes:
+        if self._cross_rank_bytes:
             targets = self._call_workers(
                 self._generation, "export_coresident_refit_destinations"
             )
@@ -391,7 +391,7 @@ class CoresidentRefit:
             self._call_workers(
                 self._policy, "coresident_reshard", destinations=by_device
             )
-        residual_done = time.perf_counter()
+        reshard_done = time.perf_counter()
         copies = self._call_workers(self._generation, "coresident_refit_copy")
         t2 = time.perf_counter()
         self._call_workers(self._generation, "coresident_resume")
@@ -400,28 +400,21 @@ class CoresidentRefit:
                 timeout_s=self._control_timeout_s
             )
         t3 = time.perf_counter()
+        copied_bytes = self._cross_rank_bytes + sum(copy["bytes"] for copy in copies)
+        shared_bytes = sum(copy["bytes_shared"] for copy in copies)
         stats = {
             "coresident_pause_s": self._pause_s,
             "coresident_source_check_s": t1 - t0,
-            "coresident_reshard_s": residual_done - t1,
+            "coresident_reshard_s": reshard_done - t1,
             "coresident_copy_s": t2 - t1,
             "coresident_copy_s_max_rank": max(c["seconds"] for c in copies),
             "coresident_unpause_s": t3 - t2,
             "coresident_engine_paused_s": t3 - paused_at,
-            "coresident_copy_bytes_per_rank": (
-                sum(copy["bytes"] for copy in copies) + self._residual_bytes
-            )
-            / len(copies),
-            "coresident_shared_bytes_per_rank": sum(
-                copy["bytes_shared"] for copy in copies
-            )
-            / len(copies),
-            "coresident_copy_bytes_total": sum(copy["bytes"] for copy in copies)
-            + self._residual_bytes,
-            "coresident_residual_destination_bytes": self._residual_bytes,
-            "coresident_shared_bytes_total": sum(
-                copy["bytes_shared"] for copy in copies
-            ),
+            "coresident_copy_bytes_per_rank": copied_bytes / len(copies),
+            "coresident_shared_bytes_per_rank": shared_bytes / len(copies),
+            "coresident_copy_bytes_total": copied_bytes,
+            "coresident_cross_rank_destination_bytes": self._cross_rank_bytes,
+            "coresident_shared_bytes_total": shared_bytes,
         }
         print(f"[sm_partition] refit: {stats}", flush=True)
         self._paused_at = None
@@ -432,6 +425,6 @@ class CoresidentRefit:
         """Drop reverse IPC imports while their inference owners are still alive."""
         if self._closed:
             return
-        if self._residual_bytes:
+        if self._cross_rank_bytes:
             self._call_workers(self._policy, "release_coresident_receives")
         self._closed = True

@@ -5232,20 +5232,22 @@ class MegatronPolicyWorkerImpl(
         )
 
     def init_coresident_reshard(
-        self, *, source_metadata: list[dict], residual_metadata: list[dict]
+        self, *, source_metadata: list[dict], cross_rank_destinations: list[dict]
     ) -> None:
-        """Plan residual transfers among learners, with one NCCL rank per GPU."""
+        """Plan cross-rank transfers among learners, with one NCCL rank per GPU."""
         from megatron.core.resharding import coresident
 
         from nemo_rl.models.generation.megatron.config import (
             resolve_refit_execution_batch_bytes,
         )
 
-        if self._residual_refit is not None:
-            raise RuntimeError("co-resident residual transfers are already initialized")
-        self._residual_refit = coresident.ResidualRefit(
+        if self._cross_rank_refit is not None:
+            raise RuntimeError(
+                "co-resident cross-rank transfers are already initialized"
+            )
+        self._cross_rank_refit = coresident.CrossRankRefit(
             source_metadata,
-            residual_metadata,
+            cross_rank_destinations,
             torch.distributed.group.WORLD,
             execution_batch_bytes=resolve_refit_execution_batch_bytes(
                 self.cfg["generation"]["mcore_generation_config"][
@@ -5258,12 +5260,12 @@ class MegatronPolicyWorkerImpl(
         self, *, destinations: dict[str, sm_partition.RefitDestination]
     ) -> None:
         """Participate in the transfer using this GPU's receive handles when present."""
-        if self._residual_refit is None:
+        if self._cross_rank_refit is None:
             raise RuntimeError(
-                "co-resident residual transfers have not been initialized"
+                "co-resident cross-rank transfers have not been initialized"
             )
         destination = destinations.get(self.report_device_id())
-        self._residual_refit.execute(
+        self._cross_rank_refit.execute(
             sm_partition.refit_core(self.model),
             fingerprint=destination.fingerprint if destination else None,
             handles=destination.handles if destination else None,
@@ -5272,7 +5274,7 @@ class MegatronPolicyWorkerImpl(
     def release_coresident_receives(self) -> None:
         """Release imported storage after the final transfer has completed."""
         torch.cuda.synchronize()
-        self._residual_refit = None
+        self._cross_rank_refit = None
 
     def coresident_refit_source_ready(self) -> str:
         """Verify refit storage identity after learner weight writes complete.

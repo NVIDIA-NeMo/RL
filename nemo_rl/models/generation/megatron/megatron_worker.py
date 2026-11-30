@@ -1610,7 +1610,7 @@ class MegatronGenerationRefitMixin:
 
     _coresident_plan: Optional["LocalSourcePlan"]
     _coresident_destination_fingerprint: Optional[str]
-    _residual_refit: Optional["coresident.ResidualRefit"]
+    _cross_rank_refit: Optional["coresident.CrossRankRefit"]
 
     def _init_generation_refit_state(self) -> None:
         """Reset every refit attribute to its unprepared state.
@@ -1648,7 +1648,7 @@ class MegatronGenerationRefitMixin:
         self.refit_execution_batch_bytes: int | None = None
         self._coresident_plan = None
         self._coresident_destination_fingerprint = None
-        self._residual_refit = None
+        self._cross_rank_refit = None
 
     def init_collective_mcore_generation(
         self,
@@ -2542,7 +2542,7 @@ class MegatronGenerationRefitMixin:
         )
         self._coresident_plan = plan
         return sm_partition.RefitBinding(
-            [asdict(item) for item in plan.residual], stats
+            [asdict(item) for item in plan.cross_rank_destinations], stats
         )
 
     def export_coresident_refit_destinations(self) -> sm_partition.RefitDestination:

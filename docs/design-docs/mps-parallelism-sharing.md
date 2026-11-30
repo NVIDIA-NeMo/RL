@@ -46,12 +46,12 @@ With `refit_transport: ipc` and `engine_weights: shared`, each inference worker 
 | Complete contiguous local parameter with matching dtype | Reads learner memory directly |
 | Compatible packed expert stack | Reads the learner’s packed experts directly |
 | Local strided view or packed fragments | Copies into existing inference storage |
-| Tensor requiring a remote shard | Learner ranks assemble it in the engine’s private storage using NCCL and CUDA IPC |
+| Any part of the destination shard belongs to another learner rank | Learner ranks assemble the whole shard in engine-owned storage using NCCL. For mixed precision, the engine receives in learner dtype and casts into its live weight. |
 | Persistent buffer | Refreshes the engine’s private copy |
 
 Inference pauses and drains active GPU work before the optimizer writes shared parameters. It resumes after every engine rank completes its copies and refreshes derived caches. If inference repacks a private tensor, its learner imports the replacement handle before the next transfer. A change to exported learner storage stops publication. Learners release imported buffers before their inference owners shut down.
 
-Where dense and expert ownership permit it, the planner reorders ranks to keep aligned TP/ETP/EP increases local, including across CP replicas. Otherwise it retains the normal placement. Remote shards use Megatron’s point-to-point transfer schedule with the original TP coordinates and task and batch IDs. Every learner joins the communicator, including learner-only GPUs and ranks with no transfers.
+Where dense and expert ownership permit it, the planner reorders ranks to keep aligned TP/ETP/EP increases local, including across CP replicas. Otherwise it retains the normal placement. Cross-rank destinations use Megatron’s point-to-point transfer schedule with the original TP coordinates and task and batch IDs. Every learner joins the communicator, including learner-only GPUs and ranks with no transfers.
 
 NeMo RL pauses inference, coordinates workers and publishes each new policy version. Megatron Core’s `megatron.core.resharding.coresident` module plans shard transfers, maps CUDA IPC storage and refreshes inference tensors in place. Both roles require a Core build with that module. At publication the dynamic inference engine advances the prefix-cache epoch for new requests. Requests with live KV retain their existing prefix salt. When stale multimodal embeddings are disabled, the engine invalidates the vision cache and refreshes live vision request data.
 
