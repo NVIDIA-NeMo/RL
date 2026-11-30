@@ -374,6 +374,11 @@ def setup(
     # Extract individual configs for easier access
     policy_config = master_config.policy
     value_config = master_config.value
+    if master_config.ppo.stream_value_training:
+        raise ValueError(
+            "ppo.stream_value_training=true requires the SingleController PPO "
+            "entrypoint (examples/run_grpo_single_controller.py)"
+        )
     if value_config.get("dedicated"):
         raise ValueError(
             "value.dedicated=true requires the SingleController PPO entrypoint"
