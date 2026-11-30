@@ -765,12 +765,13 @@ def test_all_captured_attributes_exported_content(
     assert_loss_once(forest, records, records)
 
 
-@pytest.mark.parametrize("policy", ["all_captured"])
 @pytest.mark.parametrize(
     "parents,contradictory,terminal",
     [
         # No witness: the heuristic follows the continued root to its leaf.
         ([None, 0, None], False, 1),
+        # Several continued roots: the earliest-admitted one is followed.
+        ([None, 0, None, 2], False, 1),
         # No witness and a fork with two leaves: the heuristic cannot choose.
         ([None, 0, 0], False, None),
         # A declared terminal that the scored response contradicts never falls back.
@@ -778,11 +779,11 @@ def test_all_captured_attributes_exported_content(
     ],
 )
 def test_unattributed_terminal_falls_back_or_masks(
-    forest, policy, parents, contradictory, terminal
+    forest, parents, contradictory, terminal
 ):
     records, replies = forest.capture(parents)
     env = _env(forest.harness)
-    env._selection_policy = policy
+    env._selection_policy = "all_captured"
     result = {"reward": 1.0}
     if contradictory:
         result.update(response=replies[0], terminal_response_id=replies[1]["id"])
@@ -798,6 +799,18 @@ def test_unattributed_terminal_falls_back_or_masks(
             "declared" if contradictory else "heuristic"
         )
         assert processed["logical_selection"].response_ids == ()
+        finalized = forest.finalizer.finalize_group(
+            "group",
+            ["attempt"],
+            [receipt],
+            [1.0],
+            mask_sample=[False],
+            fallback_weight_version=7,
+            prompt_idx=99,
+            canonical_sample_ids=["group_g0"],
+            logical_selections=[processed["logical_selection"]],
+        )
+        assert finalized.metrics["finalize/terminal_not_identified_rollouts"] == 1
     else:
         assert not receipt["capture_poisoned"]
         assert receipt["terminal_selection"] == "heuristic"
@@ -1452,6 +1465,7 @@ def test_ordinary_finalize_carries_nondefault_voting_fields(
 _UNWANTED = 54321
 
 
+@pytest.mark.parametrize("cap", [None, 1])
 @pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
 @pytest.mark.parametrize("hit", [None, "scored", "other", "both"])
 def test_forest_penalty_scope_combines_segment_token_checks(
@@ -1459,8 +1473,10 @@ def test_forest_penalty_scope_combines_segment_token_checks(
     monkeypatch: pytest.MonkeyPatch,
     scope: str,
     hit: str | None,
+    cap: int | None,
 ) -> None:
-    # Calls 0-1 form the scored segment; call 2 opens an independent root.
+    # Calls 0-1 form the scored segment; call 2 opens an independent root,
+    # which a cap of 1 drops: all_segments still checks it.
     complete = gym.RolloutTokenCapture.complete_call
     completed: list[None] = []
     hit_calls = {None: (), "scored": (2,), "other": (3,), "both": (2, 3)}[hit]
@@ -1488,12 +1504,12 @@ def test_forest_penalty_scope_combines_segment_token_checks(
         fallback_weight_version=7,
         prompt_idx=99,
         canonical_sample_ids=["group_g0"],
-        logical_selections=[selection(records)],
+        logical_selections=[replace(selection(records), max_rows_per_rollout=cap)],
     )
     penalized = hit in ("scored", "both") or (
         hit == "other" and scope == "all_segments"
     )
-    assert result.valid_row_count == 2
+    assert result.valid_row_count == (2 if cap is None else 1)
     assert [obs.reward for obs in result.reward_observations] == [
         0.0 if penalized else 1.0
     ]
@@ -1505,6 +1521,31 @@ def test_forest_penalty_scope_combines_segment_token_checks(
     assert result.metrics["finalize/penalty_count/unwanted_token"] == float(penalized)
 
 
+@pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
+def test_corrupt_row_dropped_by_the_cap_masks_the_owner_when_checked(
+    forest: ForestCapture, scope: str
+) -> None:
+    # Calls 0-1 form the scored segment; a cap of 1 drops call 2's root.
+    records, _ = forest.capture([None, 0, None])
+    forest.plane.rows["staged", records[2].staging_key]["token_ids_delta"][0, -1] += 1
+    forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [_UNWANTED]}
+    )
+    forest.finalizer._forest_penalty_scope = scope
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt(records, terminal=records[1])],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[replace(selection(records), max_rows_per_rollout=1)],
+    )
+    assert result.valid_row_count == (0 if scope == "all_segments" else 1)
+
+
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
 @pytest.mark.parametrize(
     "limit,scored,expected",
@@ -1513,14 +1554,15 @@ def test_forest_penalty_scope_combines_segment_token_checks(
         (4, 3, [1, 2, 3, 5]),
         (8, 3, [1, 2, 3, 5]),
         (1, 3, [3]),
-        (2, 3, [3, 1]),
-        (3, 3, [3, 1, 2]),
+        (2, 3, [1, 3]),
+        (3, 3, [1, 2, 3]),
+        (2, 5, [1, 5]),
         (1, 0, [1]),
         (2, 0, [1, 2]),
         (1, 5, [5]),
     ],
 )
-def test_physical_row_cap_preserves_scored_call_and_plan_order(
+def test_physical_row_cap_keeps_the_scored_row_in_plan_order(
     forest: ForestCapture,
     policy: str,
     limit: int | None,
@@ -1569,6 +1611,7 @@ def test_physical_row_cap_preserves_scored_call_and_plan_order(
         logical_selections=[descriptor],
     )
     assert result.valid_row_count == len(expected)
+    assert result.metrics["finalize/segments_dropped_by_cap"] == 4 - len(expected)
     assert tuple(result.meta.sample_ids) == cleanup_ids
     assert not any(partition == "staged" for partition, _ in forest.plane.rows)
     kept_responses = {
