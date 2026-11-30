@@ -29,12 +29,12 @@ concurrency:
 
 jobs:
   approve-test-queue:
-    if: github.repository == 'NVIDIA-NeMo/RL' && github.ref == 'refs/heads/main'
+    if: github.repository == 'NVIDIA-NeMo/RL'
     permissions:
       actions: read
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_test_approval_queue.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_test_approval_queue.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
     with:
       workflow_name: CICD NeMo RL
       max_concurrency_internal: ${{ fromJSON(vars.MAX_CONCURRENCY || '3') }}

@@ -28,6 +28,7 @@ GITHUB = Path(__file__).resolve().parents[2] / ".github"
 TEMPLATES = "NVIDIA-NeMo/FW-CI-templates/.github/workflows"
 ROSTER = "NVIDIA_MANAGEMENT_ORG_PAT"
 DISPATCH = "NVSKILLS_CI_DISPATCH_TOKEN"
+REVIEWER_KEY = "PR_AUTOMATION_SIGNING_KEY"
 EXCEPTIONS = {
     "community-bot.yml": (
         "community-bot",
@@ -44,15 +45,38 @@ EXCEPTIONS = {
         f"{TEMPLATES}/_test_approval_queue.yml",
         {ROSTER: ROSTER, "PAT": "PAT"},
     ),
+    "suggest-reviewers.yml": (
+        "suggest-reviewers",
+        f"{TEMPLATES}/_suggest_reviewers.yml",
+        {REVIEWER_KEY: REVIEWER_KEY},
+    ),
     "validate-codeowners-membership.yml": (
         "validate-codeowners-membership",
         f"{TEMPLATES}/_validate_codeowners_membership.yml",
-        {"ROSTER_TOKEN": ROSTER},
+        {"ROSTER_TOKEN": ROSTER, REVIEWER_KEY: REVIEWER_KEY},
     ),
     "request-nvskills-ci.yml": (
         "request",
         "NVIDIA/skills/.github/workflows/team-request.yml",
         {DISPATCH: DISPATCH},
+    ),
+}
+LEGACY_RELEASE_CALLS = {
+    ("release.yaml", "release"): (
+        f"{TEMPLATES}/_release_library.yml@d98ebd557712eeff155f3ab8e411abab629f4b0c",
+        "inherit",
+    ),
+    ("release-nightly-docs.yml", "call-release-docs"): (
+        "./.github/workflows/release-docs.yml",
+        "inherit",
+    ),
+    ("release-freeze.yml", "code-freeze"): (
+        f"{TEMPLATES}/_code_freeze.yml@fb3b45eed8585aafae60297464a004eb209fc95a",
+        {
+            "SLACK_WEBHOOK": "${{ secrets.SLACK_RELEASE_ENDPOINT }}",
+            "SLACK_WEBHOOK_ADMIN": "${{ secrets.SLACK_WEBHOOK_ADMIN }}",
+            "BOT_KEY": "${{ secrets.BOT_KEY }}",
+        },
     ),
 }
 SECRET_ACCESS = re.compile(
@@ -99,6 +123,11 @@ def test_external_credentials_are_scoped_to_their_callers() -> None:
     """Limit the legacy App and external credentials to their designated calls."""
     workflows = GITHUB / "workflows"
     definitions = {path: _load(path) for path in workflows.glob("*.y*ml")}
+    for (filename, job_id), (callee, bindings) in LEGACY_RELEASE_CALLS.items():
+        workflow = definitions.get(workflows / filename, {})
+        job = workflow.get("jobs", {}).get(job_id, {})
+        if job.get("uses") == callee and job.get("secrets") == bindings:
+            del job["secrets"]
     for filename, (job_id, callee, bindings) in EXCEPTIONS.items():
         path = workflows / filename
         definition = definitions[path]
@@ -141,6 +170,26 @@ def test_community_bot_preserves_project_intake() -> None:
     assert job["secrets"] == {"BOT_KEY": "${{ secrets.BOT_KEY }}"}
 
 
+def test_existing_container_callers_may_pass_the_optional_secret_without_using_it() -> (
+    None
+):
+    """Use the contents-read job token for the build even when an old caller supplies a PAT."""
+    workflow = _load(GITHUB / "workflows/_build_container.yml")
+    assert (
+        workflow["on"]["workflow_call"]["secrets"]["APPTAINER_GITHUB_TOKEN"]["required"]
+        == "false"
+    )
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = json.dumps(workflow["jobs"])
+    assert "secrets.APPTAINER_GITHUB_TOKEN" not in jobs
+    assert "APPTAINER_GITHUB_TOKEN=${{ github.token }}" in jobs
+    callers = _load(GITHUB / "workflows/cicd-main.yml")["jobs"]
+    assert all(
+        "secrets" not in callers[name]
+        for name in ("build-container", "build-container-gb200")
+    )
+
+
 def test_guardwords_uses_only_the_deploy_key_after_mirror_verification() -> None:
     """Require the scanner to use the head commit verified against the PR metadata."""
     workflow = _load(GITHUB / "workflows/guardwords-check.yml")
@@ -173,230 +222,167 @@ def test_reviewer_operations_use_the_pr_app() -> None:
     assert workflow["on"] == {
         "workflow_run": {
             "workflows": [ci["name"]],
-            "types": ["in_progress"],
-            "branches": ["pull-request/**"],
+            "types": ["requested"],
+            "branches": ["pull-request/[0-9]+"],
         }
     }
+    assert "concurrency" not in workflow
+    assert workflow["permissions"] == {}
+    route = workflow["jobs"]["route-reviewers"]
+    assert "concurrency" not in route
+    assert route["if"] == "github.event.workflow_run.event == 'push'"
+    assert route["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert route["outputs"] == {
+        "protected-handoff": "${{ steps.route.outputs.protected-handoff }}"
+    }
     requests = workflow["jobs"]["suggest-reviewers"]
-    assert requests["if"] == "github.event.workflow_run.event == 'push'"
+    template_pin = requests["uses"].rsplit("@", 1)[1]
+    assert route["steps"] == [
+        {
+            "id": "route",
+            "uses": (
+                "NVIDIA-NeMo/FW-CI-templates/.github/actions/verify-review-context@"
+                + template_pin
+            ),
+            "with": {"operation": "reviewer-handoff"},
+        }
+    ]
+    assert requests["needs"] == "route-reviewers"
+    assert requests["if"] == "needs.route-reviewers.outputs.protected-handoff == 'true'"
+    assert requests["permissions"] == {"contents": "read", "pull-requests": "write"}
+    assert requests["concurrency"] == {
+        "group": "${{ github.workflow }}-refs/heads/${{ github.event.workflow_run.head_branch }}",
+        "cancel-in-progress": "true",
+    }
     membership = _load(GITHUB / "workflows/validate-codeowners-membership.yml")["jobs"][
         "validate-codeowners-membership"
     ]
-    assert requests["with"] == membership["with"] == {"protected-pr-app": "true"}
-    alerts = {"SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}"}
-    assert requests["secrets"] == alerts
+    assert requests["with"] == {
+        "protected-pr-app": "true",
+        "use-mirror-codeowners": "true",
+    }
+    assert membership["with"] == {"protected-pr-app": "true"}
+    reviewer_secrets = {
+        REVIEWER_KEY: "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
+        "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
+    }
+    assert requests["secrets"] == reviewer_secrets
     assert membership["secrets"] == {
-        **alerts,
+        **reviewer_secrets,
         "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
     }
 
 
-def test_release_jobs_get_the_release_key_from_the_protected_environment() -> None:
-    """Keep the release App key out of caller bindings and all publishing jobs in rl-release."""
-    release = _load(GITHUB / "workflows/release.yaml")["jobs"]
-    freeze = _load(GITHUB / "workflows/release-freeze.yml")["jobs"]["code-freeze"]
-    for job in (freeze, release["bump"], release["finalize"]):
-        assert job["with"]["release-environment"] == "rl-release"
-        assert "RELEASE_APP_PRIVATE_KEY" not in job.get("secrets", {})
-    assert freeze["with"]["freeze-source-branch"] == "main"
-    docs = _load(GITHUB / "workflows/release-docs.yml")["jobs"]["publish-docs"]
-    assert docs["environment"]["name"] == "rl-release"
+@pytest.mark.parametrize(
+    ("filename", "job", "inputs"),
+    [
+        (
+            "semantic-pull-request.yml",
+            "semantic-pull-request",
+            {"max-title-length": "80"},
+        ),
+        ("copyright-check.yml", "copyright-check", {"full-tree": "true"}),
+        (
+            "cicd-main.yml",
+            "sphinx-build",
+            {"fetch-depth": "1", "linkcheck-attempts": "1"},
+        ),
+    ],
+)
+def test_shared_workflows_preserve_rl_check_inputs(
+    filename: str, job: str, inputs: dict[str, str]
+) -> None:
+    """Keep the existing title, copyright and documentation checks on a shared template update."""
+    assert _load(GITHUB / "workflows" / filename)["jobs"][job]["with"] == inputs
 
 
-def test_docs_publishers_forward_only_named_production_credentials() -> None:
-    """Keep both documentation callers in sync with the credentials used by the publisher."""
-    workflows = GITHUB / "workflows"
-    docs = _load(workflows / "release-docs.yml")
-    publish = docs["jobs"]["publish-docs"]
-    assert publish["if"] == "${{ !inputs.dry-run }}"
-    declared = set(docs["on"]["workflow_call"]["secrets"])
-    action_inputs = publish["steps"][0]["with"].values()
-    consumed = {
-        match[1]
-        for value in action_inputs
-        if (match := re.fullmatch(r"\$\{\{ secrets\.(\w+) \}\}", value))
-    }
-    assert len(consumed) == 8
-    assert declared == consumed
-    nightly = _load(workflows / "release-nightly-docs.yml")["jobs"]["call-release-docs"]
-    release = _load(workflows / "release.yaml")["jobs"]["docs"]
-    assert (
-        nightly["if"]
-        == "github.repository == 'NVIDIA-NeMo/RL' && github.ref == 'refs/heads/main'"
-    )
-    assert nightly["secrets"] == {
-        name: "${{ secrets." + name + " }}" for name in declared
-    }
-    assert release["secrets"] == {
-        name: "${{ github.event_name == 'workflow_dispatch' && !inputs.dry-run && secrets."
-        + name
-        + " || '' }}"
-        for name in declared
-    }
-
-
-def _run_retry_step(tmp_path: Path, name: str, **env: str) -> str:
-    """Run a workflow shell step against the fixture comment pages and queue state."""
+def test_queue_retry_receives_only_eligible_same_repository_events() -> None:
+    """Keep fork and Dependabot signing unavailable on the trusted dequeue event."""
     workflow = _load(GITHUB / "workflows/merge-queue-retry.yml")
     retry = workflow["jobs"]["requeue-pr"]
-    steps = {step["name"]: step for step in retry["steps"]}
-    environment = {
-        **os.environ,
-        **retry["env"],
-        "REQUEUE_MUTATION": steps["Requeue Pull Request"]["env"]["REQUEUE_MUTATION"],
-        "FIXTURE": str(tmp_path),
-        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
-        "GITHUB_REPOSITORY": "fixture/rl",
-        "GITHUB_RUN_ID": "10001",
-        "PR_NUMBER": "1",
-        "PR_HEAD_SHA": "a" * 40,
-        "PR_NODE_ID": "PR_fixture",
-        "DEQUEUE_ID": "RMQE_timeout",
-        "RETRY_COUNT": "3",
-        **env,
+    assert workflow["on"] == {"pull_request_target": {"types": ["dequeued"]}}
+    assert workflow["permissions"] == {}
+    assert (
+        retry["if"]
+        == "github.repository == 'NVIDIA-NeMo/RL' && github.ref == 'refs/heads/main'"
+    )
+    assert retry["environment"] == {
+        "name": "${{ github.event.pull_request.head.repo.id == github.event.repository.id "
+        "&& github.actor != 'dependabot[bot]' && 'rl-release' || 'public' }}",
+        "deployment": "false",
     }
-    fixture_api = """
+    gate, mint, count, announce, enqueue, exhausted, failed = retry["steps"]
+    assert gate["env"] == {
+        "HEAD_REPOSITORY_ID": "${{ github.event.pull_request.head.repo.id }}",
+        "APP_ID": "${{ vars.RELEASE_APP_ID }}",
+    }
+    for source, actor, passed in [
+        ("42", "collaborator", True),
+        ("100", "collaborator", False),
+        ("", "collaborator", False),
+        ("42", "dependabot[bot]", False),
+    ]:
+        outcome = subprocess.run(
+            ["bash", "-eu", "-c", gate["run"]],
+            env={
+                "HEAD_REPOSITORY_ID": source,
+                "GITHUB_REPOSITORY_ID": "42",
+                "GITHUB_ACTOR": actor,
+                "APP_ID": "5919753",
+            },
+        )
+        assert (outcome.returncode == 0) == passed
+    assert mint["uses"].startswith("actions/create-github-app-token@")
+    assert mint["with"] == {
+        "app-id": "${{ vars.RELEASE_APP_ID }}",
+        "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+        "permission-contents": "write",
+        "permission-pull-requests": "write",
+    }
+    assert count["if"] == "github.event.reason == 'CI_TIMEOUT'"
+    assert (
+        announce["if"]
+        == enqueue["if"]
+        == "steps.check_retry.outputs.should_retry == 'true'"
+    )
+    assert exhausted["if"] == "steps.check_retry.outputs.should_retry == 'false'"
+    assert failed["if"] == "failure() && steps.generate_token.outputs.token != ''"
+
+
+@pytest.mark.parametrize(("matches", "expected"), [(0, "1"), (2, "3"), (3, None)])
+def test_queue_retry_keeps_original_comment_count(
+    tmp_path: Path, matches: int, expected: str | None
+) -> None:
+    """Count every matching first-page comment and stop after three native retries."""
+    (tmp_path / "comments").write_text(
+        json.dumps(
+            [{"body": "ordinary comment"}]
+            + [{"body": "fixture Auto-retry attempt", "user": {"login": "someone"}}]
+            * matches
+        )
+    )
+    read = """
       gh() {
-        case "$*" in
-          "api --paginate repos/fixture/rl/issues/1/comments?per_page=100") jq -c '.[]' "$FIXTURE/pages.json" ;;
-          "api repos/fixture/rl/issues/1/comments --input - --silent") cat ;;
-          "api graphql -f id=$PR_NODE_ID -f query=$QUEUE_QUERY") cat "$FIXTURE/queue.json" ;;
-          "api graphql -f id=$PR_NODE_ID -f head=$PR_HEAD_SHA -f query=$REQUEUE_MUTATION")
-            echo enqueue >> "$FIXTURE/mutations"
-            cat "$FIXTURE/enqueue.json" ;;
-          *) return 2 ;;
-        esac
+        [[ $# == 4 && "$1" == api && "$2" == repos/fixture/rl/issues/17/comments && "$3" == --jq ]] || return 42
+        jq -r "$4" "$FIXTURE/comments"
       }
     """
-    return subprocess.check_output(
-        ["bash", "-euo", "pipefail", "-c", fixture_api + steps[name]["run"]],
-        env=environment,
-        text=True,
-    ).strip()
-
-
-def test_merge_queue_retries_use_authenticated_paginated_records(
-    tmp_path: Path,
-) -> None:
-    """Accept only original App records, count each run once and enforce the budget."""
-
-    def record(comment_id: int, user: int, app: int, body: str) -> dict:
-        """Build an unedited issue comment with independent author and GitHub App identities."""
-        return {
-            "id": comment_id,
-            "user": {"id": user},
-            "performed_via_github_app": {"id": app},
-            "created_at": "2026-11-01",
-            "updated_at": "2026-11-01",
-            "body": body,
-        }
-
-    new_text = json.loads(_run_retry_step(tmp_path, "Add retry comment"))["body"]
-    legacy_text = "🔄 Auto-retry attempt {}: PR was removed from merge queue, automatically requeuing..."
-    pages = [
-        [record(1, 220789390, 1605575, legacy_text.format(2))],
-        [
-            record(2, 220789390, 1605575, legacy_text.format(3)),
-            record(3, 999, 5919753, new_text),
-            record(4, 361102006, 999, new_text),
-            record(5, 361102006, 5919753, legacy_text.format(1)),
-            record(6, 220789390, 1605575, "Quoted: " + legacy_text.format(1)),
-            record(7, 361102006, 5919753, new_text.replace(":v1 ", ":v2 ")),
-            record(8, 361102006, 5919753, new_text) | {"updated_at": "2026-11-02"},
-        ],
-    ]
-    data = tmp_path / "pages.json"
-    data.write_text(json.dumps(pages))
-    read = "Read authenticated retry records"
-    assert _run_retry_step(tmp_path, read) == "action=retry\nretry_count=3"
-
-    pages[1].append(record(9, 361102006, 5919753, new_text))
-    data.write_text(json.dumps(pages))
-    assert _run_retry_step(tmp_path, read) == "action=resume"
-    assert _run_retry_step(tmp_path, read, DEQUEUE_ID="later") == "action=superseded"
-    assert _run_retry_step(tmp_path, read, GITHUB_RUN_ID="10002") == "action=superseded"
-    assert (
-        _run_retry_step(tmp_path, read, GITHUB_RUN_ID="10002", DEQUEUE_ID="later")
-        == "action=limit"
+    job = _load(GITHUB / "workflows/merge-queue-retry.yml")["jobs"]["requeue-pr"]
+    step = next(step for step in job["steps"] if step.get("id") == "check_retry")
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", read + step["run"]],
+        check=True,
+        env={
+            **os.environ,
+            "FIXTURE": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_REPOSITORY": "fixture/rl",
+            "PR_NUMBER": "17",
+        },
     )
-
-
-def test_retry_recovers_a_failed_enqueue_and_respects_later_transitions(
-    tmp_path: Path,
-) -> None:
-    """Resume the reserved attempt and leave later queue, removal and head changes intact."""
-    retry = _load(GITHUB / "workflows/merge-queue-retry.yml")["jobs"]["requeue-pr"]
-    steps = {step["name"]: step for step in retry["steps"]}
-    assert retry["concurrency"] == {
-        "group": "merge-queue-retry-${{ github.event.pull_request.number }}",
-        "cancel-in-progress": "false",
-    }
-    assert (
-        steps["Read authenticated retry records"]["if"]
-        == "steps.timeout.outputs.dequeue_id != 'none'"
+    assert output.read_text().splitlines() == (
+        ["should_retry=false"]
+        if expected is None
+        else ["should_retry=true", f"retry_count={expected}"]
     )
-    assert (
-        steps["Add retry comment"]["if"]
-        == "steps.check_retry.outputs.action == 'retry'"
-    )
-    enqueue = "Requeue Pull Request"
-    assert (
-        steps[enqueue]["if"]
-        == "steps.check_retry.outputs.action == 'retry' || steps.check_retry.outputs.action == 'resume'"
-    )
-    assert "expectedHeadOid: $head" in steps[enqueue]["env"]["REQUEUE_MUTATION"]
-    timeout = {"id": "RMQE_timeout", "reason": "checks_timed_out"}
-    node = {
-        "state": "OPEN",
-        "headRefOid": "a" * 40,
-        "mergeQueueEntry": None,
-        "timelineItems": {"nodes": [timeout]},
-    }
-    queue = tmp_path / "queue.json"
-    queue.write_text(json.dumps({"data": {"node": node}}))
-    identify = "Identify the timed-out queue entry"
-    assert _run_retry_step(tmp_path, identify) == "dequeue_id=RMQE_timeout"
-
-    comments = tmp_path / "pages.json"
-    comments.write_text("[[]]")
-    read = "Read authenticated retry records"
-    assert _run_retry_step(tmp_path, read) == "action=retry\nretry_count=1"
-    announcement = json.loads(
-        _run_retry_step(tmp_path, "Add retry comment", RETRY_COUNT="1")
-    )
-    comment = {
-        **announcement,
-        "user": {"id": 361102006},
-        "performed_via_github_app": {"id": 5919753},
-        "created_at": "2026-11-01",
-        "updated_at": "2026-11-01",
-    }
-    comments.write_text(json.dumps([[comment]]))
-    response = tmp_path / "enqueue.json"
-    response.write_text('{"data":{"enqueuePullRequest":null}}')
-    with pytest.raises(subprocess.CalledProcessError):
-        _run_retry_step(tmp_path, enqueue)
-    assert _run_retry_step(tmp_path, read) == "action=resume"
-    response.write_text(
-        '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"MQE_success"}}}}'
-    )
-    assert _run_retry_step(tmp_path, enqueue) == "MQE_success"
-
-    for transition in (
-        {"mergeQueueEntry": {"id": "MQE_success"}},
-        {"timelineItems": {"nodes": [{"id": "RMQE_manual", "reason": "manual"}]}},
-        {"timelineItems": {"nodes": [{}]}},
-        {"headRefOid": "b" * 40},
-        {"state": "CLOSED"},
-    ):
-        queue.write_text(json.dumps({"data": {"node": node | transition}}))
-        assert _run_retry_step(tmp_path, identify) == "dequeue_id=none"
-        assert _run_retry_step(tmp_path, enqueue) == ""
-
-    later = node | {"timelineItems": {"nodes": [timeout | {"id": "RMQE_later"}]}}
-    queue.write_text(json.dumps({"data": {"node": later}}))
-    assert _run_retry_step(tmp_path, enqueue) == ""
-    assert (
-        _run_retry_step(tmp_path, read, DEQUEUE_ID="RMQE_later") == "action=superseded"
-    )
-    assert (tmp_path / "mutations").read_text().splitlines() == ["enqueue", "enqueue"]

@@ -7,29 +7,46 @@ name: Suggest Reviewers
 # `# suggest:` entries are invisible to GitHub's own CODEOWNERS parser, since
 # it ignores comment lines entirely, so they can never become required.
 #
-# GitHub runs this listener from the default branch when CI starts on an
+# GitHub runs this listener from the default branch when CI is requested on an
 # approved PR mirror. The shared workflow verifies the originating CI run,
 # mirror and PR head before using the pr-automation environment for team requests.
 
 on:
   workflow_run:
     workflows: ["CICD NeMo RL"]
-    types: [in_progress]
-    branches: ["pull-request/**"]
+    types: [requested]
+    branches: ["pull-request/[0-9]+"]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 jobs:
-  suggest-reviewers:
+  route-reviewers:
     if: github.event.workflow_run.event == 'push'
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      protected-handoff: ${{ steps.route.outputs.protected-handoff }}
+    steps:
+      - id: route
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/verify-review-context@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
+        with:
+          operation: reviewer-handoff
+
+  suggest-reviewers:
+    needs: route-reviewers
+    if: needs.route-reviewers.outputs.protected-handoff == 'true'
+    concurrency:
+      group: ${{ github.workflow }}-refs/heads/${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
     with:
       protected-pr-app: true
+      use-mirror-codeowners: true
     secrets:
+      PR_AUTOMATION_SIGNING_KEY: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

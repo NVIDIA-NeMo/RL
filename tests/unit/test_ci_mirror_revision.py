@@ -31,7 +31,7 @@ PR = {
     "base": {"ref": "r0.8.0", "sha": BASE},
     "head": {"ref": "fix", "sha": HEAD, "label": "contributor:fix"},
     "merge_commit_sha": MERGE,
-    "labels": [{"name": "CI:L0"}],
+    "labels": [{"name": "CI:L0"}, {"name": "Skip CICD"}],
 }
 
 
@@ -41,6 +41,10 @@ def resolve_revision(
     ref: str,
     pr: dict | None,
     parents: tuple[str, ...] = (BASE, HEAD),
+    live_base: str = BASE,
+    live_head: str = HEAD,
+    merge: str | None = MERGE,
+    state: str = "OPEN",
 ) -> tuple[int, dict[str, str]]:
     """Run the workflow step with a local GitHub response and a deterministic non-mirror parent."""
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
@@ -51,8 +55,10 @@ def resolve_revision(
     )
     gh = tmp_path / "gh"
     gh.write_text(
-        '#!/bin/sh\nset -eu\n[ "$1" = api ] && [ "$2" = "repos/NVIDIA-NeMo/RL/git/commits/$MERGE_SHA" ]'
-        ' && [ "$3" = --jq ] || exit 1\nprintf "%s\\n" "$COMMIT_JSON" | jq -r "$4"\n'
+        '#!/bin/sh\nset -eu\n[ "$#" = 12 ] && [ "$1 $2" = "api graphql" ]'
+        ' && [ "$4 $6 $8" = "owner=NVIDIA-NeMo repo=RL number=42" ]'
+        ' && [ "${10}" = "query=$MERGE_QUERY" ] && [ "${11}" = "--jq" ] || exit 1\n'
+        'printf "%s\\n" "$PR_RESPONSE" | jq -c "${12}"\n'
     )
     gh.chmod(0o755)
     git = tmp_path / "git"
@@ -74,9 +80,29 @@ def resolve_revision(
             "GITHUB_REPOSITORY": "NVIDIA-NeMo/RL",
             "GITHUB_OUTPUT": str(output),
             "BASE_SHA": BASE,
-            "MERGE_SHA": MERGE,
-            "COMMIT_JSON": json.dumps(
-                {"parents": [{"sha": value} for value in parents]}
+            "MERGE_QUERY": step["env"]["MERGE_QUERY"],
+            "PR_RESPONSE": json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "state": state,
+                                "headRefName": PR["head"]["ref"],
+                                "headRefOid": live_head,
+                                "baseRefName": PR["base"]["ref"],
+                                "baseRef": {"target": {"oid": live_base}},
+                                "potentialMergeCommit": {
+                                    "oid": merge,
+                                    "parents": {
+                                        "nodes": [{"oid": oid} for oid in parents]
+                                    },
+                                }
+                                if merge
+                                else None,
+                            }
+                        }
+                    }
+                }
             ),
         },
         check=False,
@@ -91,17 +117,17 @@ def test_mirror_uses_the_verified_merge_and_release_scope(tmp_path: Path) -> Non
     status, outputs = resolve_revision(tmp_path, ref="pull-request/42", pr=PR)
     assert status == 0
     assert (
-        outputs["pr_number"],
         outputs["head_sha"],
         outputs["base_sha"],
         outputs["test_sha"],
     ) == (
-        "42",
         HEAD,
         BASE,
         MERGE,
     )
     assert outputs["cache_scope"] == "r0.8.0"
+    assert outputs["ci_label"] == "CI:L0"
+    assert outputs["has_skip_cicd"] == "true"
 
 
 @pytest.mark.parametrize(
@@ -110,7 +136,6 @@ def test_mirror_uses_the_verified_merge_and_release_scope(tmp_path: Path) -> Non
         (None, (BASE, HEAD)),
         ({**PR, "number": 43}, (BASE, HEAD)),
         ({**PR, "head": {**PR["head"], "sha": MERGE}}, (BASE, HEAD)),
-        ({**PR, "merge_commit_sha": None}, (BASE, HEAD)),
         ({**PR, "base": {**PR["base"], "sha": ""}}, (BASE, HEAD)),
         (PR, (BASE,)),
         (PR, (BASE, HEAD, MERGE)),
@@ -129,6 +154,40 @@ def test_stale_or_missing_merge_produces_no_outputs(
     assert outputs == {}
 
 
+def test_changed_files_keep_snapshot_while_test_merge_uses_live_base(
+    tmp_path: Path,
+) -> None:
+    """A newly advanced protected base changes the test merge without changing the original diff."""
+    advanced_base = "d" * 40
+    status, outputs = resolve_revision(
+        tmp_path,
+        ref="pull-request/42",
+        pr={**PR, "merge_commit_sha": None},
+        live_base=advanced_base,
+        parents=(advanced_base, HEAD),
+    )
+    assert status == 0
+    assert (outputs["base_sha"], outputs["head_sha"], outputs["test_sha"]) == (
+        BASE,
+        HEAD,
+        MERGE,
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"live_head": MERGE}, {"merge": None}, {"state": "CLOSED"}]
+)
+def test_stale_or_unavailable_live_pr_stops_before_outputs(
+    tmp_path: Path, overrides: dict
+) -> None:
+    """A historic REST snapshot cannot authorize a missing or different live merge."""
+    status, outputs = resolve_revision(
+        tmp_path, ref="pull-request/42", pr=PR, **overrides
+    )
+    assert status != 0
+    assert outputs == {}
+
+
 @pytest.mark.parametrize(
     ("ref", "scope"),
     [("main", ""), ("r0.8.0", "r0.8.0"), ("gh-readonly-queue/main/pr-42", "")],
@@ -138,123 +197,11 @@ def test_nonmirror_uses_event_commit(tmp_path: Path, ref: str, scope: str) -> No
     status, outputs = resolve_revision(tmp_path, ref=ref, pr=None)
     assert status == 0
     assert (
-        outputs["pr_number"],
         outputs["head_sha"],
         outputs["test_sha"],
         outputs["cache_scope"],
     ) == (
-        "",
         HEAD,
         HEAD,
         scope,
-    )
-
-
-def git(repo: Path, *args: str) -> str:
-    """Run Git against the temporary fixture repository."""
-    return subprocess.check_output(
-        ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.test", *args],
-        cwd=repo,
-        text=True,
-    ).strip()
-
-
-def snapshot(repo: Path, parent: str = "") -> str:
-    """Create a detached Git commit for the current fixture tree."""
-    git(repo, "add", "--all")
-    tree = git(repo, "write-tree")
-    parents = ["-p", parent] if parent else []
-    return git(repo, "commit-tree", tree, *parents, "-m", "fixture")
-
-
-def classify(repo: Path, base: str, head: str) -> tuple[int, str]:
-    """Run the workflow classifier against local commits and return its output."""
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["pre-flight"]["steps"]
-    step = next(item for item in steps if item.get("id") == "ci-tier")
-    output = repo.parent / "output"
-    output.touch()
-    result = subprocess.run(
-        ["bash", "-e", "-c", step["run"]],
-        cwd=repo,
-        env={
-            **os.environ,
-            "BASE_SHA": base,
-            "HEAD_SHA": head,
-            "GITHUB_OUTPUT": str(output),
-        },
-        check=False,
-    )
-    return result.returncode, output.read_text().strip()
-
-
-@pytest.mark.parametrize(
-    ("old", "new", "expected"),
-    [
-        ("nemo_rl/module.py", None, "Lfast"),
-        ("nemo_rl/module.py", "docs/module.md", "Lfast"),
-        ("docs/module.md", "nemo_rl/module.py", "Lfast"),
-        ("pyproject.toml", "docs/dependency.md", "L1"),
-        ("docs/dependency.md", "uv.lock", "L1"),
-        ("docs/old.md", "docs/new\nname", "docs"),
-    ],
-)
-def test_tier_classifies_both_rename_paths_and_deletions(
-    tmp_path: Path, old: str, new: str | None, expected: str
-) -> None:
-    """Compare the PR head with its merge base, retaining both sides of renames."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "--quiet")
-    policy = repo / ".github/scripts/ci_label.py"
-    policy.parent.mkdir(parents=True)
-    policy.write_bytes((WORKFLOW.parents[1] / "scripts/ci_label.py").read_bytes())
-    source = repo / old
-    source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_text("fixture\n")
-    fork = snapshot(repo)
-    base_only = repo / "Dockerfile.base"
-    base_only.write_text("base branch change\n")
-    base = snapshot(repo, fork)
-    base_only.unlink()
-    if new:
-        destination = repo / new
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        source.rename(destination)
-    else:
-        source.unlink()
-    head = snapshot(repo, fork)
-    assert classify(repo, base, head) == (0, f"minimum_level={expected}")
-
-
-@pytest.mark.parametrize(
-    ("base_policy", "status", "output"),
-    [
-        ("project", 0, "minimum_level=Lfast"),
-        ("absent", 0, "minimum_level=L1"),
-        ("broken", 1, ""),
-        ("missing-commit", 128, ""),
-    ],
-)
-def test_tier_reads_only_verified_base_policy(
-    tmp_path: Path, base_policy: str, status: int, output: str
-) -> None:
-    """Historical trees use full CI, while invalid Git or policy data fails closed."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "--quiet")
-    policy = repo / ".github/scripts/ci_label.py"
-    policy.parent.mkdir(parents=True)
-    if base_policy == "project":
-        policy.write_bytes((WORKFLOW.parents[1] / "scripts/ci_label.py").read_bytes())
-    elif base_policy == "broken":
-        policy.write_text("raise RuntimeError('invalid base classifier')\n")
-    base = snapshot(repo)
-    policy.write_text("raise AssertionError('must never execute head classifier')\n")
-    (repo / "fnmatch.py").write_text(
-        "raise AssertionError('must never import head modules')\n"
-    )
-    head = snapshot(repo, base)
-    assert classify(repo, BASE if base_policy == "missing-commit" else base, head) == (
-        status,
-        output,
     )

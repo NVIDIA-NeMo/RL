@@ -86,10 +86,13 @@ on:
         default: ""
         description: Dockerfile stage to build.
         type: string
+    secrets:
+      APPTAINER_GITHUB_TOKEN:
+        required: false
+        description: Accepted for existing callers. Apptainer downloads use the job token.
 
 permissions:
   contents: read
-  pull-requests: read
 
 defaults:
   run:
