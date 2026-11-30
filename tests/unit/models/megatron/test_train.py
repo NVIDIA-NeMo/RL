@@ -458,6 +458,25 @@ class TestModelForward:
         assert model.call_args.kwargs["loss_mask"] is mtp_mask
         assert model.call_args.kwargs["return_logprobs_for_linear_ce_fusion"] is True
 
+    def test_fused_linear_logprobs_passes_temperature_to_model(self):
+        from nemo_rl.models.megatron.train import model_forward
+
+        model = MagicMock(return_value=torch.ones(1, 4))
+        data = MagicMock()
+        data.get_multimodal_dict.return_value = {}
+
+        model_forward(
+            model=model,
+            data_dict=data,
+            input_ids_cp_sharded=torch.tensor([[1, 2, 3, 4]]),
+            position_ids=torch.tensor([[0, 1, 2, 3]]),
+            attention_mask=None,
+            use_fused_linear_logprobs=True,
+            fused_linear_logprobs_temperature=0.7,
+        )
+
+        assert model.call_args.kwargs["linear_ce_fusion_temperature"] == 0.7
+
 
 class TestApplyTemperatureScaling:
     """Tests for apply_temperature_scaling function."""
@@ -838,6 +857,55 @@ class TestForwardWithPostProcessingFn:
             )
 
         mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
+
+    @patch("nemo_rl.models.megatron.train.model_forward")
+    @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
+    def test_forward_fused_linear_logprobs_scales_logits_inside_forward(
+        self, mock_temp_scaling, mock_model_forward
+    ):
+        """The fused path gets the temperature, and its logprobs are not rescaled."""
+        from nemo_rl.models.megatron.data import ProcessedMicrobatch
+        from nemo_rl.models.megatron.train import (
+            LogprobsPostProcessor,
+            forward_with_post_processing_fn,
+        )
+
+        mock_model_forward.return_value = torch.randn(1, 3)
+
+        processed_mb = ProcessedMicrobatch(
+            data_dict=MagicMock(),
+            input_ids=torch.tensor([[1, 2, 3]]),
+            input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
+            attention_mask=torch.ones(1, 3),
+            position_ids=torch.tensor([[0, 1, 2]]),
+            packed_seq_params=None,
+            cu_seqlens_padded=None,
+            original_seq_length=3,
+        )
+
+        cfg = {
+            "sequence_packing": {"enabled": False},
+            "generation": {"temperature": 0.5, "top_p": 1.0, "top_k": None},
+        }
+        post_processor = LogprobsPostProcessor(cfg=cfg)
+        sampling_params = TrainingSamplingParams(
+            temperature=cfg["generation"]["temperature"]
+        )
+
+        with patch.object(post_processor, "__call__", return_value=MagicMock()):
+            forward_with_post_processing_fn(
+                data_iterator=iter([processed_mb]),
+                model=MagicMock(),
+                post_processing_fn=post_processor,
+                sampling_params=sampling_params,
+                use_fused_linear_logprobs=True,
+            )
+
+        assert (
+            mock_model_forward.call_args.kwargs["fused_linear_logprobs_temperature"]
+            == 0.5
+        )
+        mock_temp_scaling.assert_not_called()
 
     @patch("nemo_rl.models.megatron.train.model_forward")
     @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
