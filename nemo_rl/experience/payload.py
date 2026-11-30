@@ -200,9 +200,6 @@ def record_to_train_batch(
         train_data["is_looping"] = [
             (c.env_extras or {}).get("is_looping") for c in completions
         ]
-        train_data["reasons"] = [
-            (c.env_extras or {}).get("reasons", []) for c in completions
-        ]
     if ROUTED_EXPERTS_FIELD in flat:
         train_data[ROUTED_EXPERTS_FIELD] = flat[ROUTED_EXPERTS_FIELD]
     if include_message_violation_fields:
@@ -268,8 +265,7 @@ def pack_payload(
         }
         for i in range(n)
     ]
-    for key in ("is_looping", "reasons"):
-        if key in train_batch:
-            for tag, value in zip(tags, train_batch[key], strict=True):
-                tag[key] = value
+    if "is_looping" in train_batch:
+        for tag, value in zip(tags, train_batch["is_looping"], strict=True):
+            tag["is_looping"] = value
     return sample_ids, fields_td, tags

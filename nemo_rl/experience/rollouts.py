@@ -3393,10 +3393,7 @@ def nemo_gym_logging_metadata(batch: BatchedDataDict) -> dict[str, Any]:
     if "is_looping" not in batch:
         return {}
     return {
-        "metadata": [
-            {"is_looping": flag, "reasons": reasons}
-            for flag, reasons in zip(batch["is_looping"], batch["reasons"], strict=True)
-        ],
+        "metadata": [{"is_looping": flag} for flag in batch["is_looping"]],
         "verifier_rewards": batch["verifier_reward"].tolist(),
     }
 
@@ -3673,7 +3670,6 @@ def _postprocess_single_nemo_gym_group(
         }
     )
     final_batch["is_looping"] = [r["full_result"].get("is_looping") for r in results]
-    final_batch["reasons"] = [r["full_result"].get("reasons", []) for r in results]
     final_batch["verifier_reward"] = verifier_rewards
     # Carry the raw env/agent flag downstream; the advantage stage composes it
     # into sample_mask. env.should_mask_flagged_samples=false skips this.

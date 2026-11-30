@@ -540,7 +540,6 @@ class TestReplayBufferImplCheckpointing:
         self, tmp_path: Path, old_checkpoint: bool, assessments_available: bool
     ) -> None:
         flags = [True, False] if assessments_available else [None, None]
-        reasons = [["repeated_text"], []] if assessments_available else [[], []]
 
         def flat_group(agent_name: str, *, with_attribution_key: bool) -> dict:
             batch = BatchedDataDict(
@@ -548,7 +547,6 @@ class TestReplayBufferImplCheckpointing:
                     "agent_ref": [{"name": agent_name}] * 2,
                     "total_reward": torch.tensor([1.0, 0.0]),
                     "is_looping": flags,
-                    "reasons": reasons,
                     "verifier_reward": torch.tensor([2.0, 0.0], dtype=torch.float64),
                 }
             )
@@ -561,7 +559,7 @@ class TestReplayBufferImplCheckpointing:
 
         saved_group = flat_group("math_agent", with_attribution_key=False)
         if old_checkpoint:
-            for key in ("is_looping", "reasons", "verifier_reward"):
+            for key in ("is_looping", "verifier_reward"):
                 saved_group["batch"].pop(key)
             saved_group["rollout_metrics"].clear()
         checkpoint_path = tmp_path / "replay_buffer.pt"
@@ -604,9 +602,7 @@ class TestReplayBufferImplCheckpointing:
         )
         assert train_batch["total_reward"].tolist() == [1, 0, 1, 0]
         saved_flags = [None, None] if old_checkpoint else flags
-        saved_reasons = [[], []] if old_checkpoint else reasons
         assert train_batch["is_looping"] == saved_flags + flags
-        assert train_batch["reasons"] == saved_reasons + reasons
         assert train_batch["verifier_reward"][2:].tolist() == [2, 0]
         if old_checkpoint:
             assert torch.isnan(train_batch["verifier_reward"][:2]).all()

@@ -1566,7 +1566,6 @@ class AsyncNemoGymRolloutImpl:
                         )
                     result["reward_log_context"] = RewardLogContext(
                         is_looping=result["full_result"].get("is_looping"),
-                        reasons=tuple(result["full_result"].get("reasons", ())),
                         agent_name=harness_metric_namespace(
                             _nemo_gym_metric_namespace(inputs_by_rowidx[rowidx]),
                             result["full_result"],

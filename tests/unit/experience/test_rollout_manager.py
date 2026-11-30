@@ -3470,7 +3470,7 @@ def test_capture_manager_seals_checks_and_forwards_them_to_reassembly(
     from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
 
     checks = RewardChecks(True, True, True)
-    log_context = RewardLogContext("agent", '{"answer":"ok"}', True, ("repeated_text",))
+    log_context = RewardLogContext("agent", '{"answer":"ok"}', True)
     original = _receipt_record
 
     def with_checks(*args, **kwargs):

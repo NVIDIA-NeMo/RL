@@ -1501,7 +1501,6 @@ class RolloutReassembler:
             context = log_contexts[slot] if slot is not None else None
             if context is not None:
                 tag["is_looping"] = context.is_looping
-                tag["reasons"] = list(context.reasons)
         if slot_agent_names is not None:
             # grpo.agent_overrides: each row's tag names its rollout's agent
             # (Forest rows by logical slot). Rows without one take the group's

@@ -895,7 +895,6 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                     ]
                 num_rows = len(batch["agent_ref"])
                 batch.setdefault("is_looping", [None] * num_rows)
-                batch.setdefault("reasons", [[] for _ in range(num_rows)])
                 if "verifier_reward" not in batch:
                     batch["verifier_reward"] = torch.full_like(
                         batch["total_reward"], float("nan"), dtype=torch.float64

@@ -2045,11 +2045,9 @@ Depending on your data shape, you may want to change these values."""
                         from nemo_gym.rollouts import LoopingAssessor
 
                         self._looping_assessor = LoopingAssessor()
-                    assessment = await self._looping_assessor.assess(
+                    result["is_looping"] = await self._looping_assessor.assess(
                         result.get("response")
                     )
-                    result["is_looping"] = assessment.is_looping
-                    result["reasons"] = [str(reason) for reason in assessment.reasons]
                 # Label the result for metrics; the row sent to Gym names only the server.
                 if is_nemo_gym_task(nemo_gym_row):
                     harness = self._selected_harness(nemo_gym_row)
@@ -2411,7 +2409,7 @@ Depending on your data shape, you may want to change these values."""
             key: value
             for key, value in result.items()
             if isinstance(value, (str, int, float, bool))
-            or key in ("_ng_episode_id", "_ng_task_id", "is_looping", "reasons")
+            or key in ("_ng_episode_id", "_ng_task_id", "is_looping")
         }
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]
