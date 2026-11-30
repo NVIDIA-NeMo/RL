@@ -29,7 +29,7 @@ The provisioned runtime uses Python 3.13.14, PyTorch 2.10.0+cu129,
 Transformer Engine 2.14, Transformers 5.16.1, ModelOpt 0.40, and Ray 2.54.
 The lock selects PyTorch 2.13 and TE 2.18; a full rebuild of that environment
 has not been verified. TP>1 diffusion training, CP>1 diffusion training,
-checkpoint resume, and reward convergence are not established by these checks.
+and reward convergence are not established by these checks.
 
 ## Sudoku smokes (2026-11-05)
 
@@ -49,3 +49,26 @@ Artifacts and exact commands are in
 `/lustre/fsw/portfolios/coreai/users/snorouzi/runs/diffusion_rl/pr_blockmask_20261105/`.
 Historical results for RL #4258 and Bridge #6771 remain in those branches and
 are not evidence for this variant.
+
+## Checkpoint restoration (2026-11-30)
+
+Job **23208622** on two H100s (TP=1/DP=2) saved after update 1, exited
+through the checkpoint deadline, and resumed in a fresh process at update 2.
+The resumed run and an uninterrupted three-update control produced identical
+prompt/response tokens and rewards. Loss, gradient norm, learning rate, and KL
+penalty matched within the functional checker's tolerance. Both runs passed
+the finite-gradient and generation/training score checks; maximum generation
+KL was 0.000178783. This establishes native save/resume for this topology,
+not convergence or topology-changing restoration.
+
+The worker now draws sampling seeds from checkpointed Python RNG, mixed with
+`grpo.seed` and the data-parallel rank, and asks Bridge to save each replica's
+RNG state. This replaces the process-local generation counter. The recipe
+saves optimizer/scheduler state every ten updates under the run's output
+directory and requests a final save at 3h30m within the four-hour allocation.
+
+The 167 research unit tests passed. The sampling-state test covers restoring
+the next draw and respecting the configured experiment seed. Reproduction
+commands and logs are under
+`/lustre/fsw/portfolios/coreai/users/snorouzi/runs/diffusion_rl/nld_sudoku_blockmask_standard_20261130/`;
+`tests/functional/check_resume.py` compares the resumed and control outputs.

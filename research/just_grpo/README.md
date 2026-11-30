@@ -26,7 +26,7 @@ Each selected response token appears in exactly one level's loss mask. Gradients
 
 `DiffusionLossPostProcessor` and `DiffusionLogprobsPostProcessor` share `selected_diffusion_logprobs`. The loss processor calls core `ClippedPGLossFn` with `shift_labels=False`; scores and metadata remain at the same positions without dummy-column padding. Temperature scaling and microbatch loss scaling remain in the upstream forward and postprocessor.
 
-Supported training layouts are dense BF16 TP/DP with PP=CP=EP=1, unpacked fixed-width sequences, and synchronous gradient/parameter collectives. Sequence parallelism, PEFT, quantization, dynamic batching, and resumable checkpoints are not supported by this research driver. Megatron generation shares live training weights; vLLM uses native weight synchronization.
+Supported training layouts are dense BF16 TP/DP with PP=CP=EP=1, unpacked fixed-width sequences, and synchronous gradient/parameter collectives. Sequence parallelism, PEFT, quantization, and dynamic batching are not supported by this research driver. Megatron generation shares live training weights; vLLM uses native weight synchronization.
 
 ## Generation
 
@@ -96,3 +96,5 @@ W&B uses upstream GRPO names, including `train/reward`, `train/kl_penalty`, `tra
 Metrics and timers come directly from upstream GRPO, including `timing/train/total_step_time`, generation, scoring, training, validation, and worker timings. `global_valid_toks` counts selected training tokens. Upstream writes rollout JSONL files; `wandb_url.txt` contains the tracking link. The former custom `metrics.json` format is replaced by upstream logging.
 
 See [VERIFICATION.md](VERIFICATION.md) for recorded Megatron checks and their scope.
+
+Training checkpoints use the upstream GRPO checkpoint manager and Megatron Bridge, including optimizer/scheduler, dataloader progress, and per-replica RNG. The long Sudoku recipe saves every ten updates under `${logger.log_dir}/checkpoints` and requests a final save before the four-hour allocation ends. Restart with the same output directory and parallel topology to resume the latest completed checkpoint. In-process diffusion sampling draws seeds from the checkpointed Python RNG and incorporates `grpo.seed` and the data-parallel rank; resuming does not reset a separate generation counter.
