@@ -140,7 +140,7 @@ def call(index: int, items: list[dict], *, parent: int | None = None) -> CallRec
 )
 @pytest.mark.parametrize("transitions", [False, True])
 @pytest.mark.parametrize("references", [False, True])
-def test_unsupported_generated_item_cannot_be_hidden_by_matching_calls(
+def test_unsupported_generated_item_requires_complete_references(
     item_type: str, transitions: bool, references: bool
 ) -> None:
     final = message("final") | {"id": "final"}
@@ -157,10 +157,13 @@ def test_unsupported_generated_item_cannot_be_hidden_by_matching_calls(
         result["ng_trajectory"] = {
             "turns": [{"model_calls": [{"model_call_id": records[0].model_call_id}]}]
         }
-    with pytest.raises(
-        ValueError, match=f"Unsupported generated output item.*{item_type}"
-    ):
-        select_captured_calls(records, result)[0]
+    if references:
+        assert select_captured_calls(records, result)[0] == records
+    else:
+        with pytest.raises(
+            ValueError, match=f"Unsupported generated output item.*{item_type}"
+        ):
+            select_captured_calls(records, result)[0]
 
 
 def test_refusal_and_tool_results_keep_supported_selection() -> None:
@@ -364,8 +367,7 @@ def test_existing_trajectory_references_exclude_noise_and_validate_both_ids() ->
         "response-4",
     ]
     result["response"]["output"] = [message("copied prompt")]
-    with pytest.raises(ValueError, match="Missing or ambiguous"):
-        select_captured_calls(records, result)[0]
+    assert select_captured_calls(records, result)[0] == [records[0], records[3]]
     result["ng_trajectory"]["turns"][0]["model_calls"][0]["model_call_id"] = "call-2"
     with pytest.raises(ValueError, match="contradictory"):
         select_captured_calls(records, result)[0]
@@ -383,7 +385,9 @@ def test_existing_trajectory_references_exclude_noise_and_validate_both_ids() ->
         "tool_arguments",
     ],
 )
-def test_whole_output_validation_is_shared(with_references: bool, change: str) -> None:
+def test_complete_references_select_original_calls_independently_of_rendered_output(
+    with_references: bool, change: str
+) -> None:
     items = [
         {
             "id": "reason",
@@ -416,7 +420,7 @@ def test_whole_output_validation_is_shared(with_references: bool, change: str) -
         result["ng_trajectory"] = {
             "turns": [{"model_calls": [{"response_id": "response-1"}]}]
         }
-    if change == "unchanged":
+    if with_references or change == "unchanged":
         assert select_captured_calls(records, result)[0] == records
     else:
         with pytest.raises(ValueError, match="Missing or ambiguous") as failure:
@@ -426,7 +430,7 @@ def test_whole_output_validation_is_shared(with_references: bool, change: str) -
         assert "no whole captured call matches" in str(failure.value)
 
 
-def test_references_disambiguate_equal_content_without_bypassing_validation() -> None:
+def test_references_disambiguate_equal_content() -> None:
     item = message("same")
     records = [call(1, [item]), call(2, [item])]
     result = {"response": {"id": "export", "output": [item]}}
@@ -439,7 +443,7 @@ def test_references_disambiguate_equal_content_without_bypassing_validation() ->
 
 
 @pytest.mark.parametrize("output", [[], [message("first")]])
-def test_output_must_cover_all_explicitly_referenced_calls(output: list[dict]) -> None:
+def test_output_need_not_cover_explicitly_referenced_calls(output: list[dict]) -> None:
     records = [call(1, [message("first")]), call(2, [message("second")])]
     result = {
         "response": {"id": "export", "output": output},
@@ -449,20 +453,19 @@ def test_output_must_cover_all_explicitly_referenced_calls(output: list[dict]) -
             ]
         },
     }
-    with pytest.raises(ValueError, match="missing referenced generations") as failure:
-        select_captured_calls(records, result)[0]
-    assert "call-2" in str(failure.value)
+    assert select_captured_calls(records, result)[0] == records
 
 
-def test_references_cannot_select_different_calls_from_matching_output() -> None:
+def test_references_select_original_calls_even_when_output_matches_another_call() -> (
+    None
+):
     first, second = message("first"), message("second")
     records = [call(1, [first]), call(2, [second])]
     result = {
         "response": {"id": "export", "output": [second]},
         "ng_trajectory": {"turns": [{"model_calls": [{"model_call_id": "call-1"}]}]},
     }
-    with pytest.raises(ValueError, match="expected_call='call-1'"):
-        select_captured_calls(records, result)[0]
+    assert select_captured_calls(records, result)[0] == records[:1]
 
 
 def test_reference_only_output_keeps_existing_identity_checks() -> None:
@@ -495,6 +498,14 @@ def test_ingestion_reports_rollout_and_offending_item_before_finalization(
         result["ng_trajectory"] = {
             "turns": [{"model_calls": [{"response_id": served["id"]}]}]
         }
+    if with_references:
+        accepted = asyncio.run(
+            _env(captured.harness)._postprocess_receipt_mode(
+                {"_ng_rollout_id": "owner"}, result
+            )
+        )
+        assert accepted["logical_selection"].response_ids == (served["id"],)
+        return
     with pytest.raises(ValueError, match="Rollout 'owner'") as failure:
         asyncio.run(
             _env(captured.harness)._postprocess_receipt_mode(
@@ -651,3 +662,179 @@ def test_external_selector_uses_shared_ingestion(
         result = asyncio.run(run)
         assert result["logical_selection"].response_ids == (first["id"],)
         assert not result["receipt"]["capture_poisoned"]
+
+
+@pytest.mark.parametrize("form", ["ids_only", "single", "plural", "both"])
+def test_complete_references_preserve_order_and_scored_identity(form: str) -> None:
+    records = [call(i, [message(str(i))]) for i in range(1, 4)]
+    result = {
+        "ng_trajectory": {
+            "turns": [
+                {
+                    "model_calls": [
+                        {"response_id": "response-3", "model_call_id": "call-3"}
+                    ]
+                },
+                {"model_calls": [{"model_call_id": "call-1"}]},
+            ]
+        },
+        "terminal_response_id": "response-3",
+    }
+    if form in ("single", "both"):
+        result["response"] = {"id": "response-3", "output": [message("rewritten")]}
+    if form in ("plural", "both"):
+        result["responses"] = [
+            {"id": "response-3", "metadata": {"session_id": "same-session"}},
+            {
+                "id": "response-1",
+                "metadata": {"session_id": "same-session"},
+                "output": [],
+            },
+        ]
+    selected, terminal = select_captured_calls(records, result)
+    assert selected == [records[2], records[0]]
+    assert selected[0] is records[2] and selected[1] is records[0]
+    assert terminal == "response-3"
+
+
+@pytest.mark.parametrize(
+    "turn_refs,error",
+    [
+        ([[{"model_call_id": "another-attempt"}]], "outside this capture"),
+        ([[{"response_id": "foreign-response"}]], "outside this capture"),
+        ([[{"response_id": "response-1", "model_call_id": "call-2"}]], "contradictory"),
+        ([[{}]], "Missing or contradictory"),
+        ([[{"model_call_id": "call-1"}], []], "Only part"),
+        (
+            [[{"model_call_id": "call-1"}], [{"response_id": "response-1"}]],
+            "duplicated",
+        ),
+    ],
+)
+def test_invalid_references_remain_rejected(
+    turn_refs: list[list[dict]], error: str
+) -> None:
+    result = {"ng_trajectory": {"turns": [{"model_calls": refs} for refs in turn_refs]}}
+    with pytest.raises(ValueError, match=error):
+        select_captured_calls([call(i, [message(str(i))]) for i in range(1, 4)], result)
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({"response": {"id": "response-2"}}, "Scored response is absent"),
+        (
+            {"responses": [{"id": "response-2"}, {"id": "response-3"}]},
+            "Scored response is absent",
+        ),
+        ({"terminal_response_id": "response-1"}, "Declared terminal differs"),
+        ({"terminal_response_id": "response-2"}, "Declared terminal is absent"),
+        (
+            {"responses": [{"id": "response-3"}, {"id": "response-1"}]},
+            "unique referenced call order",
+        ),
+        (
+            {"responses": [{"id": "response-1"}, {"id": "response-1"}]},
+            "unique referenced call order",
+        ),
+        (
+            {
+                "responses": [
+                    {"id": "response-1", "metadata": {"session_id": "one"}},
+                    {"id": "response-3", "metadata": {"session_id": "two"}},
+                ]
+            },
+            "Multiple sessions require qualified training membership",
+        ),
+    ],
+)
+def test_references_preserve_envelope_identity_checks(
+    overrides: dict, error: str
+) -> None:
+    result = {
+        "ng_trajectory": {
+            "turns": [
+                {
+                    "model_calls": [
+                        {"response_id": "response-1"},
+                        {"response_id": "response-3"},
+                    ]
+                }
+            ]
+        },
+        "response": {"id": "response-3", "output": []},
+        "terminal_response_id": "response-3",
+    } | overrides
+    with pytest.raises(ValueError, match=error):
+        select_captured_calls([call(i, [message(str(i))]) for i in range(1, 4)], result)
+
+
+def test_rewritten_result_references_real_captures_across_disconnected_contexts(
+    captured: Any,  # noqa: F811
+) -> None:
+    captured.queue.extend(
+        {"role": "assistant", "content": text, "reasoning": None}
+        for text in ("accepted", "discarded retry", "after compaction")
+    )
+    first = captured.harness.post("owner", [{"role": "user", "content": "task"}]).json()
+    retry = captured.harness.post("owner", [{"role": "user", "content": "task"}]).json()
+    last = captured.harness.post(
+        "owner", [{"role": "user", "content": "compacted context"}]
+    ).json()
+    manifest = captured.harness.manifest("owner")
+    assert all(record.parent_call_id is None for record in manifest.records)
+    before = manifest.model_dump(mode="json")
+    result = {
+        "response": last
+        | {
+            "output": [
+                {"type": "custom_tool_call", "id": "synthetic", "name": "invalid"}
+            ]
+        },
+        "reward": 1.0,
+        "ng_trajectory": {
+            "turns": [
+                {"model_calls": [{"response_id": first["id"]}]},
+                {"model_calls": [{"response_id": last["id"]}]},
+            ]
+        },
+    }
+    accepted = asyncio.run(
+        _env(captured.harness)._postprocess_receipt_mode(
+            {"_ng_rollout_id": "owner"}, result
+        )
+    )
+    assert accepted["logical_selection"].response_ids == (first["id"], last["id"])
+    assert retry["id"] not in accepted["logical_selection"].response_ids
+    assert captured.harness.manifest("owner").model_dump(mode="json") == before
+    no_refs = {key: value for key, value in result.items() if key != "ng_trajectory"}
+    with pytest.raises(ValueError, match="Unsupported generated output item"):
+        asyncio.run(
+            _env(captured.harness)._postprocess_receipt_mode(
+                {"_ng_rollout_id": "owner"}, no_refs
+            )
+        )
+
+
+@pytest.mark.parametrize("scorer", ["response", "terminal_response_id", "absent"])
+def test_references_keep_scored_terminal_precedence_when_later_workers_follow(
+    scorer: str,
+) -> None:
+    records = [call(i, [message(str(i))]) for i in range(1, 5)]
+    result = {
+        "ng_trajectory": {
+            "turns": [
+                {"model_calls": [{"response_id": r.response_id} for r in records]}
+            ]
+        },
+        "responses": [
+            {"id": r.response_id, "output": [message("rewritten")]} for r in records
+        ],
+    }
+    if scorer == "response":
+        result["response"] = {"id": "response-1", "output": []}
+    elif scorer == "terminal_response_id":
+        result["terminal_response_id"] = "response-1"
+    selected, terminal = select_captured_calls(records, result)
+    assert selected == records
+    assert terminal == ("response-4" if scorer == "absent" else "response-1")

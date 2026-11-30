@@ -106,9 +106,9 @@ def _output_items(
 def select_captured_calls(
     records: list[CallRecord], result: dict[str, Any]
 ) -> tuple[list[CallRecord], str | None]:
-    """Resolve references and validate any accompanying ordinary output.
+    """Select complete call references, or match ordinary output when absent.
 
-    Stable IDs constrain content matching rather than overriding contradictions.
+    References retain the original captured generations in supplied order.
     Content-only matches must be unique locally; this is deliberately not an
     exponential search over possible transcript interpretations.
     """
@@ -155,7 +155,7 @@ def select_captured_calls(
                         "Missing or contradictory trajectory call identity: " + location
                     )
                 referenced.append(witnesses[0])
-    if referenced is None or "response" in result or "responses" in result:
+    if referenced is None:
         items, envelope_ids = _output_items(
             result, captured_response_ids=set(by_response)
         )
@@ -197,13 +197,6 @@ def select_captured_calls(
         while position < len(items):
             matches = []
             for candidate in by_first.get(fingerprints[position], []):
-                # References constrain the same whole-call content check. They
-                # cannot override edited, missing, or synthetic output items.
-                if referenced is not None and (
-                    len(selected) >= len(referenced)
-                    or candidate != referenced[len(selected)]
-                ):
-                    continue
                 evidence = candidate.output_items or []
                 end = position + len(evidence)
                 # Whole calls cannot cross response envelopes. A native ID must
@@ -231,11 +224,6 @@ def select_captured_calls(
             if len(matches) > 1 and len(corroborated) == 1:
                 matches = corroborated
             if len(matches) != 1:
-                expected = (
-                    referenced[len(selected)]
-                    if referenced is not None and len(selected) < len(referenced)
-                    else None
-                )
                 reason = (
                     "multiple captured calls match"
                     if matches
@@ -245,7 +233,7 @@ def select_captured_calls(
                     "Missing or ambiguous captured generation in ordinary output: "
                     f"authored_output_index={position}, "
                     f"item_id={items[position].get('id')!r}, reason={reason}; "
-                    f"expected_call={expected.model_call_id if expected else None!r}, "
+                    "expected_call=None, "
                     f"item_identity_calls={sorted(by_item_id.get(items[position].get('id') or '', set()))}, "
                     f"matching_calls={[r.model_call_id for r in matches]}"
                 )
@@ -253,14 +241,31 @@ def select_captured_calls(
             position += len(matches[0].output_items or [])
             if position in envelope_ids:
                 envelope_selected_start = len(selected)
-        if referenced is not None and len(selected) != len(referenced):
-            raise ValueError(
-                "Returned output is missing referenced generations: "
-                f"authored_output_index={len(items)}, "
-                f"remaining_calls={[r.model_call_id for r in referenced[len(selected) :]]}"
-            )
     else:
         selected = referenced
+        # Envelope identities still identify scored calls even when rendering
+        # changes their contents or omits their original output items.
+        responses = result.get("responses") or [result.get("response") or {}]
+        sessions = {
+            (response.get("metadata") or {}).get("session_id") for response in responses
+        }
+        if len(sessions) > 1:
+            raise ValueError("Multiple sessions require qualified training membership")
+        positions = {
+            record.response_id: position for position, record in enumerate(selected)
+        }
+        previous_position = -1
+        for response in responses:
+            identity = response.get("id")
+            if identity not in by_response:
+                continue
+            if identity not in positions:
+                raise ValueError("Scored response is absent from accepted history")
+            if positions[identity] <= previous_position:
+                raise ValueError(
+                    "Scored response envelopes must follow unique referenced call order"
+                )
+            previous_position = positions[identity]
     if not selected:
         raise ValueError("No accepted captured generations")
     if len({record.model_call_id for record in selected}) != len(selected):
