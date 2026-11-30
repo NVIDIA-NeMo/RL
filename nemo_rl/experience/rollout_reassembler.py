@@ -1367,7 +1367,7 @@ class RolloutReassembler:
             train_batch[SAMPLER_TOPK_TOKEN_IDS_FIELD] = sampler_topk_token_ids
             train_batch[SAMPLER_TOPK_LOGPROBS_FIELD] = sampler_topk_logprobs
         if logical is not None:
-            # Padding and failed owners borrow inputs; their tokens are not data.
+            # Failed owners borrow another row's input; their tokens are not data.
             train_batch[ROUTER_EXCLUDED_ROWS] = torch.tensor(
                 [not row.valid for row in rows], dtype=torch.bool
             )
