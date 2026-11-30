@@ -14,6 +14,7 @@
 """Native Megatron worker with a diffusion schedule and postprocessors."""
 
 import math
+import random
 from typing import Any
 
 import ray
@@ -78,7 +79,9 @@ class MegatronDiffusionPolicyWorkerImpl(MegatronPolicyWorkerImpl):
             logprobs_postprocessor_factory=DiffusionLogprobsPostProcessor,
             **kwargs,
         )
-        self.generation_index = 0
+        # Diffusion replicas can consume different numbers of generation calls.
+        # Preserve each replica's sampling stream through native checkpoints.
+        self.mcore_state.cfg.checkpoint.save_rng_state_per_dp_rank = True
         self.generation_vocab_size = hf_config.vocab_size
 
     def _streaming_loss_token_mask(self, data: BatchedDataDict[Any]) -> torch.Tensor:
@@ -235,11 +238,14 @@ class MegatronDiffusionPolicyWorkerImpl(MegatronPolicyWorkerImpl):
             max_sequence_length=self.cfg["max_total_sequence_length"],
             mask_token_id=self.diffusion.schedule.mask_token_id,
             stop_token_ids=stop,
-            seed=self.research_config.grpo.seed
-            + parallel_state.get_data_parallel_rank()
-            + self.generation_index * parallel_state.get_data_parallel_world_size(),
+            # Bridge saves/restores Python RNG alongside the model and optimizer.
+            seed=(
+                random.randrange(2**63)
+                + self.research_config.grpo.seed
+                + parallel_state.get_data_parallel_rank()
+            )
+            % 2**63,
         )
-        self.generation_index += 1
         return pack_responses(
             prompts,
             responses,
