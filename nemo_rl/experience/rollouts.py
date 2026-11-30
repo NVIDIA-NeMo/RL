@@ -2726,6 +2726,7 @@ async def run_async_nemo_gym_rollout(
     length_penalty_config: LengthPenaltyConfig | dict[str, Any] | None = None,
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     mask_env_flagged_samples: bool = True,
+    overlong_filtering: bool = False,
     returns_entire_batch: bool = False,
     routing_group_size: Optional[int] = None,
     sampling_params: Optional[GenerationSamplingParams] = None,
@@ -2951,6 +2952,7 @@ async def run_async_nemo_gym_rollout(
                         length_penalty_config=length_penalty_config,
                         thinking_tags=thinking_tags,
                         mask_env_flagged_samples=mask_env_flagged_samples,
+                        overlong_filtering=overlong_filtering,
                         group_size=identity_num_generations,
                         multi_harness=shard_set.multi_harness,
                     )
@@ -2996,6 +2998,7 @@ def run_nemo_gym_rollout_sync(
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     sampling_params: Optional[GenerationSamplingParams] = None,
     mask_env_flagged_samples: bool = True,
+    overlong_filtering: bool = False,
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
 ) -> NemoGymRolloutResult:
@@ -3070,6 +3073,7 @@ def run_nemo_gym_rollout_sync(
             length_penalty_config=length_penalty_config,
             thinking_tags=thinking_tags,
             mask_env_flagged_samples=mask_env_flagged_samples,
+            overlong_filtering=overlong_filtering,
             returns_entire_batch=True,
             sampling_params=sampling_params,
             deduplicate_multimodal_data=deduplicate_multimodal_data,
@@ -3302,6 +3306,7 @@ def _postprocess_single_nemo_gym_group(
     length_penalty_config: LengthPenaltyConfig | dict[str, Any] | None = None,
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     mask_env_flagged_samples: bool = True,
+    overlong_filtering: bool = False,
     group_size: Optional[int] = None,
     multi_harness: MultiHarnessRoutes | None = None,
 ) -> NemoGymRolloutResult:
@@ -3318,6 +3323,38 @@ def _postprocess_single_nemo_gym_group(
         result["attribution_key"] = attribution_key
         result["agent_ref"] = None if is_nemo_gym_task(row) else row["agent_ref"]
 
+    if "vllm_cfg" in policy_generation.cfg:
+        max_total_tokens_per_sample = policy_generation.cfg["vllm_cfg"]["max_model_len"]
+    elif "trtllm_cfg" in policy_generation.cfg:
+        max_total_tokens_per_sample = policy_generation.cfg["trtllm_cfg"][
+            "max_model_len"
+        ]
+    elif "mcore_generation_config" in policy_generation.cfg:
+        max_total_tokens_per_sample = policy_generation.cfg["mcore_generation_config"][
+            "max_model_len"
+        ]
+    else:
+        max_total_tokens_per_sample = policy_generation.cfg["max_total_sequence_length"]
+    total_tokens = [sum(len(m["token_ids"]) for m in r["message_log"]) for r in results]
+    truncated = [
+        nemo_gym_rollout_hit_max_tokens(
+            r["full_result"],
+            total_tokens=n,
+            max_total_tokens_per_sample=max_total_tokens_per_sample,
+        )
+        for r, n in zip(results, total_tokens, strict=True)
+    ]
+    verifier_rewards = (
+        [
+            None
+            if (mask_env_flagged_samples and mask_sample_flagged(r["full_result"]))
+            or (overlong_filtering and stopped)
+            else r["full_result"]["reward"]
+            for r, stopped in zip(results, truncated, strict=True)
+        ]
+        if length_penalty_config is not None
+        else None
+    )
     # Length-based reward shaping for low-effort prompts
     shaping = _apply_effort_shaping(results, nemo_gym_rows, effort_config)
 
@@ -3341,27 +3378,12 @@ def _postprocess_single_nemo_gym_group(
             length_penalty_config,
             group_size if group_size is not None else len(results),
             tokenizer=tokenizer,
+            verifier_rewards=verifier_rewards,
         )
 
     # Prepare for the rollout metrics calculation below. Not strictly necessary here, but good to have parity with `run_async_multi_turn_rollout`
     with timer.time(f"{timer_prefix}/prepare_for_metrics_calculation"):
         batch_size = len(nemo_gym_rows)
-        if "vllm_cfg" in policy_generation.cfg:
-            max_total_tokens_per_sample = policy_generation.cfg["vllm_cfg"][
-                "max_model_len"
-            ]
-        elif "trtllm_cfg" in policy_generation.cfg:
-            max_total_tokens_per_sample = policy_generation.cfg["trtllm_cfg"][
-                "max_model_len"
-            ]
-        elif "mcore_generation_config" in policy_generation.cfg:
-            max_total_tokens_per_sample = policy_generation.cfg[
-                "mcore_generation_config"
-            ]["max_model_len"]
-        else:
-            max_total_tokens_per_sample = policy_generation.cfg[
-                "max_total_sequence_length"
-            ]
         all_sample_metrics: list[dict[str, Any]] = [
             {
                 "total_reward": r["full_result"]["reward"],
@@ -3370,13 +3392,9 @@ def _postprocess_single_nemo_gym_group(
                     for m in r["message_log"]
                     if m["role"] == "assistant"
                 ),
-                "total_tokens": sum(len(m["token_ids"]) for m in r["message_log"]),
+                "total_tokens": n,
                 "turn_count": sum(1 for m in r["message_log"] if m["role"] == "user"),
-                "hit_max_tokens": nemo_gym_rollout_hit_max_tokens(
-                    r["full_result"],
-                    total_tokens=sum(len(m["token_ids"]) for m in r["message_log"]),
-                    max_total_tokens_per_sample=max_total_tokens_per_sample,
-                ),
+                "hit_max_tokens": stopped,
                 # max_gen_tokens_per_turn: Diagnostic for long single generations
                 "max_gen_tokens_per_turn": max(
                     (
@@ -3387,7 +3405,7 @@ def _postprocess_single_nemo_gym_group(
                     default=0,
                 ),
             }
-            for r in results
+            for r, n, stopped in zip(results, total_tokens, truncated, strict=True)
         ]
     # Report diagnostics for the final rewards after all training-time adjustments.
     group_metrics = _nemo_gym_group_metrics(results, group_size)

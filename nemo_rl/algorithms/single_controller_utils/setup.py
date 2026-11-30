@@ -2644,6 +2644,7 @@ def setup_single_controller(
                     reward_penalty_config=RewardPenaltyConfig.model_validate(
                         resolved_reward_penalty_config
                     ),
+                    overlong_filtering=algo_cfg.overlong_filtering,
                     length_penalty_config=(
                         master_config.grpo.length_penalty
                         if master_config.grpo is not None

@@ -265,6 +265,7 @@ class SyncRolloutActor:
                 and cfg.env["nemo_gym"].get("effort_levels") is not None
                 else None,
                 reward_penalty_config=cfg.reward_penalties,
+                overlong_filtering=cfg.grpo.overlong_filtering,
                 length_penalty_config=(
                     cfg.grpo.length_penalty if apply_length_penalty else None
                 ),

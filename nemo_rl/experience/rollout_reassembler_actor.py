@@ -153,6 +153,7 @@ class RolloutReassemblerActorConfig:
     stamp_agent_names: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None
     length_penalty_config: LengthPenaltyConfig | None = None
+    overlong_filtering: bool = False
     effort_config: EffortLevelsConfig | None = None
     # Policy tokenizer and resolved think tags, set only when
     # penalize_malformed_think_tag needs to decode generations.
@@ -194,6 +195,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             media_columns=config.media_columns,
             reward_penalty_config=config.reward_penalty_config,
             length_penalty_config=config.length_penalty_config,
+            overlong_filtering=config.overlong_filtering,
             effort_config=config.effort_config,
             tokenizer=tokenizer,
             thinking_tags=config.thinking_tags,
