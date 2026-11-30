@@ -678,10 +678,10 @@ Setup rejects combinations that would change surviving samples' advantage statis
 
 | Algorithm | Required with `loss_fn.seq_logprob_error_in_loss: true` | To retain the other setting |
 |---|---|---|
-| GRPO, any supported trainer | `grpo.masked_reward_policy: include` | Set `seq_logprob_error_in_loss: false` to use `exclude`. |
+| GRPO, any supported trainer | `grpo.masked_reward_policy: exclude_infra` (the default) or `include` | Set `seq_logprob_error_in_loss: false` to use `exclude`. |
 | SingleController PPO | `ppo.adv_estimator.normalize_advantages: false` and `ppo.ppo_epochs: 1` | Set `seq_logprob_error_in_loss: false` to normalize advantages over the filtered batch. |
 
-GRPO computes its baseline before the training forward. Under `include`, rejected rows intentionally still contribute their rewards; under `exclude`, the rejected rows must be known before computing that baseline. PPO uses GAE rather than GRPO's reward-participation setting: its optional normalization needs the final response-token mask, so late rejection is incompatible with normalization even for full-batch execution. Disabling in-loss filtering keeps the threshold enabled and restores the separate policy-logprob pass.
+GRPO computes its baseline before the training forward. Under `include` and `exclude_infra`, rejected rows intentionally still contribute their rewards; under `exclude`, the rejected rows must be known before computing that baseline. PPO uses GAE rather than GRPO's reward-participation setting: its optional normalization needs the final response-token mask, so late rejection is incompatible with normalization even for full-batch execution. Disabling in-loss filtering keeps the threshold enabled and restores the separate policy-logprob pass.
 
 SingleController PPO supports in-loss filtering with streaming or full-batch execution when the table's requirements hold; the legacy PPO trainer rejects this mode. The policy step writes its rejections into `sample_mask`, so the critic trains on the same rows as with the separate pass. Critic-warmup steps (`ppo.policy_training_start_step`) run the separate pass because the policy loss does not run then. Automodel, KL-in-reward, MTP, draft training, positive-example NLL, and distillation are not supported by this mode. A reference-model forward is still needed if reference KL is enabled; the example disables it. Existing recipes using MTP, distillation (`mopd`), or Automodel must first satisfy these constraints.
 

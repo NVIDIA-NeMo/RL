@@ -745,8 +745,9 @@ def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
     if ppo is None and algo.masked_reward_policy == "exclude":
         raise ValueError(
             "grpo.masked_reward_policy=exclude is incompatible with "
-            "loss_fn.seq_logprob_error_in_loss=true. Set masked_reward_policy=include "
-            "or seq_logprob_error_in_loss=false to filter before advantage calculation."
+            "loss_fn.seq_logprob_error_in_loss=true. Set masked_reward_policy to "
+            "exclude_infra or include, or seq_logprob_error_in_loss=false to filter "
+            "before advantage calculation."
         )
     if ppo is not None and ppo.adv_estimator.normalize_advantages:
         raise ValueError(
