@@ -1346,13 +1346,7 @@ def test_fp8_layerwise_reload_passes_entire_quantized_generator(
     for (_, received), (_, source) in zip(received_weights, quantized_weights):
         assert received.dtype == source.dtype
         torch.testing.assert_close(received.float(), source.float())
-        if native_reload:
-            assert (
-                received.untyped_storage().data_ptr()
-                != source.untyped_storage().data_ptr()
-            )
-        else:
-            assert received is source
+        assert received is source
 
 
 @pytest.mark.vllm
@@ -1444,7 +1438,7 @@ def test_full_hf_loader_preserves_iterable_and_result(native, loaded_names):
             assert weights is policy_weights
         name, tensor = next(weights)
         assert name == "model.weight"
-        assert (tensor is source) is (not native)
+        assert tensor is source
         torch.testing.assert_close(tensor, source)
         assert list(weights) == []
         return loaded_names
@@ -1452,15 +1446,17 @@ def test_full_hf_loader_preserves_iterable_and_result(native, loaded_names):
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
     )
-    ext.model_runner = SimpleNamespace(model=SimpleNamespace(load_weights=load_weights))
+    ext.model_runner = SimpleNamespace(
+        model=SimpleNamespace(load_weights=load_weights, modules=lambda: [])
+    )
     ext._nrl_layerwise_reload_active = native
 
     assert ext._load_full_hf_weights(policy_weights) is loaded_names
 
 
 @pytest.mark.vllm
-@pytest.mark.parametrize("failure", ["loader", "iterator", "clone"])
-def test_layerwise_reload_preserves_weight_load_error(monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["loader", "iterator"])
+def test_layerwise_reload_preserves_weight_load_error(monkeypatch, caplog, failure):
     from nemo_rl.models.generation.vllm import vllm_backend
 
     load_error = RuntimeError("load failed")
@@ -1481,13 +1477,68 @@ def test_layerwise_reload_preserves_weight_load_error(monkeypatch, failure):
     )
     ext.model_runner = SimpleNamespace(model=model)
     ext._nrl_layerwise_reload_active = True
-    if failure == "clone":
-        monkeypatch.setattr(torch.Tensor, "clone", MagicMock(side_effect=load_error))
+    monkeypatch.setattr(
+        vllm_backend,
+        "_detach_pending_layerwise_weights",
+        MagicMock(side_effect=RuntimeError("detach failed")),
+    )
 
     with pytest.raises(RuntimeError, match="load failed") as exc_info:
         ext._load_full_hf_weights(source_weights())
 
     assert exc_info.value is load_error
+    assert "Failed to detach deferred weights" in caplog.text
+
+
+@pytest.mark.vllm
+def test_layerwise_reload_detaches_deferred_transport_weights(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    source = torch.ones(4)
+    unrelated = torch.full((2,), 7.0)
+    source_args = SimpleNamespace(arguments={"loaded_weight": source[:2]})
+    unrelated_args = SimpleNamespace(arguments={"loaded_weight": unrelated})
+    model = SimpleNamespace(modules=lambda: [object()])
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.layerwise.get_layerwise_info",
+        lambda _module: SimpleNamespace(
+            loaded_weights=[("source", source_args), ("other", unrelated_args)]
+        ),
+    )
+
+    vllm_backend._detach_pending_layerwise_weights(
+        model, {source.untyped_storage().data_ptr()}
+    )
+
+    detached = source_args.arguments["loaded_weight"]
+    assert detached.untyped_storage().data_ptr() != source.untyped_storage().data_ptr()
+    assert unrelated_args.arguments["loaded_weight"] is unrelated
+    source.zero_()
+    torch.testing.assert_close(detached, torch.ones(2))
+
+
+@pytest.mark.vllm
+def test_layerwise_reload_propagates_detach_error_after_successful_load(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    detach_error = RuntimeError("detach failed")
+    model = SimpleNamespace(load_weights=MagicMock())
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(model=model)
+    ext._nrl_layerwise_reload_active = True
+    monkeypatch.setattr(
+        vllm_backend,
+        "_detach_pending_layerwise_weights",
+        MagicMock(side_effect=detach_error),
+    )
+
+    with pytest.raises(RuntimeError, match="detach failed") as exc_info:
+        ext._load_full_hf_weights([("model.weight", torch.ones(1))])
+
+    assert exc_info.value is detach_error
+    model.load_weights.assert_called_once()
 
 
 @pytest.mark.vllm
