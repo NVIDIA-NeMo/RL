@@ -65,7 +65,6 @@ loss_fn:
     truncated_importance_sampling_ratio_min: null
     truncated_importance_sampling_type: null   # only valid with use_importance_sampling_correction: true
     sequence_level_importance_ratios: false
-    token_level_loss: true
     force_on_policy_ratio: false     # SDPO does one update per rollout; set true for strictly on-policy
     use_kl_in_reward: false
 
@@ -111,6 +110,7 @@ policy:
     activation_checkpointing: false
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1
     custom_parallel_plan: null
     automodel_kwargs: {}
     lora_cfg:

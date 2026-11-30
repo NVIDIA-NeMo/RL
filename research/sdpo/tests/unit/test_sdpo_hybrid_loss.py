@@ -49,7 +49,6 @@ def _grpo_cfg(reference_policy_kl_penalty: float = 0.0) -> dict:
         "use_on_policy_kl_approximation": False,
         "use_importance_sampling_correction": False,
         "truncated_importance_sampling_ratio": None,
-        "token_level_loss": True,
     }
 
 

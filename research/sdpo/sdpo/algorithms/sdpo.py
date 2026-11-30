@@ -1124,7 +1124,6 @@ def setup(
         "truncated_importance_sampling_ratio_min": None,
         "truncated_importance_sampling_type": None,
         "sequence_level_importance_ratios": False,
-        "token_level_loss": True,
         "force_on_policy_ratio": False,
         "use_kl_in_reward": False,
     }
