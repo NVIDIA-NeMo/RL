@@ -291,7 +291,7 @@ class TerminalNotIdentified(ValueError):
     """No captured call can be named as the scored terminal; the owner is masked."""
 
 
-# Gym resolve_terminal attribution methods (nemo_gym/token_id_capture/terminal.py),
+# Gym resolve_terminal attribution methods (nemo_gym/models/token_capture/terminal.py),
 # mapped to RolloutReceipt.terminal_selection values. Add new Gym methods here.
 _RECEIPT_METHOD = {
     "explicit": "declared",
