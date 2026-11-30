@@ -448,7 +448,6 @@ class RewardLogContext:
     agent_name: str
     full_result_json: str | None
     is_looping: bool | None = None
-    reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.agent_name, str) or not self.agent_name:
@@ -502,14 +501,13 @@ def parse_reward_log_context(value: object) -> RewardLogContext | None:
     if (
         not isinstance(value, dict)
         or not {"agent_name", "full_result_json"} <= set(value)
-        or set(value) - {"agent_name", "full_result_json", "is_looping", "reasons"}
+        or set(value) - {"agent_name", "full_result_json", "is_looping"}
     ):
         raise ValueError("invalid reward log context")
     return RewardLogContext(
         value["agent_name"],
         value["full_result_json"],
         value.get("is_looping"),
-        tuple(value.get("reasons", ())),
     )
 
 
