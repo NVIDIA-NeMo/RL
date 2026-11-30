@@ -281,6 +281,12 @@ def make_processed_microbatch_iterator(
                 raise NotImplementedError(
                     "Shared prefixes require NeMo-owned sequence packing."
                 )
+            _check_shared_prefix_rows(
+                data_dict,
+                shared_prefix,
+                # The halo that seq_prefix_halo gets below.
+                halo=(cfg["megatron_cfg"].get("mtp_num_layers") or 0) + 1,
+            )
             # A row starts at the first token that no other row holds for it.
             shape = data_dict["input_ids"].shape
             for key, value in list(data_dict.items()):
@@ -367,6 +373,56 @@ def shift_rows(value: torch.Tensor, by: torch.Tensor) -> torch.Tensor:
     columns = columns.view(*columns.shape, *[1] * (value.ndim - 2)).expand_as(value)
     inside = (columns >= 0) & (columns < value.shape[1])
     return value.gather(1, columns.clamp(0, value.shape[1] - 1)) * inside
+
+
+def _check_shared_prefix_rows(
+    data_dict: BatchedDataDict[Any], shared_prefix: torch.Tensor, halo: int
+) -> None:
+    """Raise if a row may not leave its leading prompt tokens to an earlier row.
+
+    Args:
+        data_dict: The microbatch before its rows are shifted.
+        shared_prefix: Per row, the count of leading tokens it leaves to the nearest
+            earlier row that leaves none.
+        halo: Prompt tokens that a row stores after the ones it leaves.
+
+    Raises:
+        ValueError: If a row leaves tokens and no earlier row leaves none, if the
+            tokens a row leaves differ from the first tokens of the row that holds
+            them, or if ``token_mask`` is nonzero on its prompt.
+    """
+    input_ids = data_dict["input_ids"]
+    rows = torch.arange(len(shared_prefix), device=shared_prefix.device)
+    holds = torch.cummax(rows * (shared_prefix == 0), dim=0).values
+    # A row with no earlier row that leaves none gets row 0 from the line above.
+    lacks_holder = (shared_prefix > 0) & (shared_prefix[holds] > 0)
+    if lacks_holder.any():
+        raise ValueError(
+            f"Rows {lacks_holder.nonzero().flatten().tolist()} of a microbatch leave "
+            "prompt tokens to an earlier row, but no earlier row of the microbatch "
+            "stores its prompt whole. The driver pairs rows by prompt length and "
+            "digest and the worker pairs them by position."
+        )
+    columns = torch.arange(input_ids.shape[1], device=input_ids.device)
+    left = columns < shared_prefix[:, None]
+    differs = (left & (input_ids != input_ids[holds])).any(dim=1)
+    if differs.any():
+        raise ValueError(
+            f"Rows {differs.nonzero().flatten().tolist()} of a microbatch leave prompt "
+            "tokens to an earlier row that starts with other tokens. The driver pairs "
+            "rows by prompt length and digest and the worker pairs them by position."
+        )
+    if "token_mask" not in data_dict:
+        return
+    # Each halo token of such a row lacks a prediction at some depth: no loss there.
+    prompt = columns < torch.where(shared_prefix > 0, shared_prefix + halo, 0)[:, None]
+    masked = (prompt & (data_dict["token_mask"] != 0)).any(dim=1)
+    if masked.any():
+        raise ValueError(
+            f"Rows {masked.nonzero().flatten().tolist()} of a microbatch leave prompt "
+            "tokens to an earlier row, but token_mask is nonzero on those tokens or on "
+            f"the {halo} prompt tokens after them."
+        )
 
 
 def _pad_sequence_aligned_tensors(

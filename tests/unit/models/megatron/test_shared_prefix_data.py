@@ -40,6 +40,7 @@ from nemo_rl.data_plane.preshard import shard_meta_for_dp  # noqa: E402
 from nemo_rl.data_plane.schema import (  # noqa: E402
     PROMPT_DIGEST_TAG,
     PROMPT_LENGTH_TAG,
+    SHARED_PREFIX,
 )
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin  # noqa: E402
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict  # noqa: E402
@@ -173,3 +174,38 @@ def test_total_tokens_counts_every_context_parallel_rank(cp_rank: int) -> None:
     assert params.total_tokens == whole_pack
     # The plan raises when total_tokens counts the tokens of one rank only.
     get_shared_prefix_plan(params)
+
+
+@pytest.mark.usefixtures("needs_cuda")
+@pytest.mark.parametrize(
+    ("field", "column", "message"),
+    [
+        ("input_ids", 0, "starts with other tokens"),
+        ("token_mask", 0, "token_mask is nonzero"),
+        ("token_mask", 3, "token_mask is nonzero"),
+    ],
+    ids=["changed prompt token", "loss on the head", "loss on the last halo token"],
+)
+def test_dependent_row_must_repeat_its_holder_row_without_loss(
+    field: str, column: int, message: str
+) -> None:
+    # MTP depth 1: row 1 leaves two prompt tokens to row 0 and stores the next two.
+    cfg = _policy_cfg(mtp_num_layers=1)
+    data = _packed_rows(_GROUPS, cfg)
+    assert data[SHARED_PREFIX].tolist() == [0, 2, 0, 0, 4, 4]
+    assert _microbatches(data, cfg)
+
+    data[field][1, column] += 1
+    with pytest.raises(ValueError, match=message):
+        _microbatches(data, cfg)
+
+
+@pytest.mark.usefixtures("needs_cuda")
+def test_rows_in_another_order_than_the_driver_packed_raise() -> None:
+    cfg = _policy_cfg()
+    data = _packed_rows(_GROUPS, cfg)
+    for key in ("input_ids", "input_lengths", "token_mask"):
+        data[key] = data[key].flip(0)
+
+    with pytest.raises(ValueError, match="starts with other tokens"):
+        _microbatches(data, cfg)
