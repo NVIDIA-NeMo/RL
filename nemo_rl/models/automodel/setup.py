@@ -1019,18 +1019,14 @@ def setup_model_and_optimizer(
     if is_tied_lm_head:
         model.tie_weights()
 
-    # Freeze parameters matching the configured substrings. A submodule that never
-    # receives gradients (e.g. the nemotron_h `mtp.*` head during distillation, where
-    # loss flows only through lm_head) still has requires_grad=True by default, so the
-    # optimizer expects state for it on resume but none was saved -> "Missing key in
-    # checkpoint state_dict: optim.state.mtp...". Setting requires_grad=False makes
-    # save/load symmetric. Default [] -> no-op.
+    # Frozen parameters get no optimizer state, so save and resume stay symmetric.
     freeze_patterns = config.get("freeze_parameter_patterns") or []
     if freeze_patterns:
         n_matched = 0
         n_frozen = 0
         for name, param in model.named_parameters():
-            if any(pat in name for pat in freeze_patterns):
+            # Match state-dict names: drop activation-checkpoint wrapper components.
+            if any(pat in canonical_parameter_fqn(name) for pat in freeze_patterns):
                 n_matched += 1
                 if param.requires_grad:
                     param.requires_grad_(False)
