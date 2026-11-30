@@ -106,6 +106,12 @@ def test_sdpo_loss_positive_when_distributions_differ():
     """A real KL divergence is non-negative and strictly positive when
     teacher ≠ student (here, by construction)."""
     s, t, H, data, gvt = _build_inputs()
+    # With zero_outside_topk=False, prepare_loss_input renormalizes both
+    # distributions over the top-k (log_softmax of the gathered logits), so the
+    # loss is a KL between two distributions on K categories. _build_inputs
+    # returns unnormalized full-vocab log-probs, which can give a negative sum.
+    s = F.log_softmax(s, dim=-1)
+    t = F.log_softmax(t, dim=-1)
     loss_fn = SDPOLossFn(
         {
             "kl_type": "reverse",
