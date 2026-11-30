@@ -2858,6 +2858,7 @@ class SingleControllerActor:
             consumed_metas: list[KVBatchMeta] = []
             consumed_training_claim_ids: list[str] = []
             consumed_group_count = 0
+            forest_padding_rows = 0
             step_finalizer_metrics: dict[str, list[float]] = {}
             logical_owners: set[str] = set()
             step_finalizer_rewards: list[FinalizedReward] = []
@@ -3133,6 +3134,7 @@ class SingleControllerActor:
                             )
                         if pad_meta is not None:
                             consumed_metas.append(pad_meta)
+                            forest_padding_rows += pad_meta.size
                     if self._trainer_warmup_task is not None:
                         await self._finish_trainer_warmup()
 
@@ -3612,6 +3614,9 @@ class SingleControllerActor:
 
                 # Aggregate step metrics
                 step_metrics: dict[str, Any] = {"skipped_step": int(skipped_step)}
+                if self._forest_step_row_multiple > 1:
+                    # Copies added to fill each training batch to the row multiple.
+                    step_metrics["forest_padding_rows"] = forest_padding_rows
                 if policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)
