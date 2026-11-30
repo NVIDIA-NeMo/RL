@@ -153,6 +153,7 @@ from nemo_rl.algorithms.single_controller_utils.step_assembly import (
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
+    FailedJudgeGroup,
     FinalizeOutcome,
     RejectedGroup,
     ZeroVarianceGroup,
@@ -1443,6 +1444,19 @@ class SingleControllerActor:
             if claimed:
                 self._filtered_spares_claimed -= 1
 
+    def _replace_filtered_capture_group(
+        self, cut: DataPlaneMutationCut, target_step: Optional[int]
+    ) -> tuple[Optional[DatumSpec], Optional[str], Optional[int]]:
+        if self._sampler.uses_pooled_replacements:
+            replacement = self._pop_filtered_replacement(target_step)
+            lineage_group_id, replacement_step = self._substitute_dropped_group(
+                cut, replacement, target_step, filtered=True
+            )
+            return replacement, lineage_group_id, replacement_step
+        # A windowed sampler refills from ordinary dispatches, without a spare pool.
+        self._record_filtered_prompt(target_step)
+        return None, None, target_step
+
     async def _finalize_with_actor(
         self,
         request: "ReassemblyRequest",
@@ -1470,6 +1484,21 @@ class SingleControllerActor:
         the caller holds ``_claim_filtered_spare`` across this call so the pool
         is not empty when the group is rejected.
         """
+        if request.failed_judge_group:
+            async with self._data_plane_checkpoint_barrier.mutation(
+                "group_removals"
+            ) as cut:
+                await self._cleanup_known_finalization_request_unlocked(cut, request)
+                replacement, lineage, step = self._replace_filtered_capture_group(
+                    cut, target_step
+                )
+                return FailedJudgeGroup(
+                    replacement=replacement,
+                    lineage_group_id=lineage,
+                    target_step=step,
+                    reward_observations=[],
+                    zero_variance=False,
+                )
         self._finalizer_waiters += 1
         queue_depth = max(
             0,
@@ -1591,25 +1620,9 @@ class SingleControllerActor:
                             "finalizer group carried no reward signal and known-key "
                             f"cleanup failed for group {request.group_id}"
                         ) from cleanup_error
-                    if self._sampler.uses_pooled_replacements:
-                        replacement = self._pop_filtered_replacement(target_step)
-                        # filtered=True: a zero-variance EOF short close is allowed
-                        # below the floor, like the non-capture filtered path.
-                        lineage_group_id, replacement_step = (
-                            self._substitute_dropped_group(
-                                cut, replacement, target_step, filtered=True
-                            )
-                        )
-                    else:
-                        # No spare pool (windowed): record the filtered prompt against
-                        # the dynamic-sampling budget and leave the slot for a later
-                        # ordinary dispatch to refill, mirroring the non-capture path.
-                        # Popping would raise on the never-refilled pool, and crediting
-                        # the step short would fail an allowance it never spent.
-                        self._record_filtered_prompt(target_step)
-                        replacement = None
-                        lineage_group_id = None
-                        replacement_step = target_step
+                    replacement, lineage_group_id, replacement_step = (
+                        self._replace_filtered_capture_group(cut, target_step)
+                    )
                     rejected = ZeroVarianceGroup(
                         replacement=replacement,
                         lineage_group_id=lineage_group_id,
@@ -1950,12 +1963,21 @@ class SingleControllerActor:
                                 break
                             # The finalize cut already cleaned the group up and
                             # took its replacement (or credited the step short).
-                            if isinstance(finalized, ZeroVarianceGroup):
-                                self._rollout_manager.stats.zero_variance_groups += 1
+                            if isinstance(
+                                finalized, (ZeroVarianceGroup, FailedJudgeGroup)
+                            ):
+                                if isinstance(finalized, FailedJudgeGroup):
+                                    self._rollout_manager.record_failed_judge_group(
+                                        target_step
+                                    )
+                                    reason = "a sibling lacks a usable judgment"
+                                else:
+                                    self._rollout_manager.stats.zero_variance_groups += 1
+                                    reason = "its voting rewards carry no signal"
                                 print(
                                     f"  dynamic sampling: dropped group "
                                     f"{request.group_id} (target_step={target_step}), "
-                                    "its voting rewards carry no signal; "
+                                    f"{reason}; "
                                     + (
                                         "substituting a spare prompt"
                                         if finalized.replacement is not None

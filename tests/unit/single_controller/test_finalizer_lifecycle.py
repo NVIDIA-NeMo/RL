@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -37,6 +38,7 @@ from nemo_rl.algorithms.single_controller import (
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
+    FailedJudgeGroup,
     ZeroVarianceGroup,
 )
 from nemo_rl.data_plane import KVBatchMeta
@@ -701,6 +703,25 @@ def _finalize_for_step_3(ctrl: Any) -> Any:
     return asyncio.run(
         ctrl._finalize_with_actor(_request(), {}, target_step=3, replacements_used=0)
     )
+
+
+def test_failed_judge_releases_capture_ownership_and_replaces_before_publication():
+    actor = SimpleNamespace(finalize=_RemoteFinalize(result=_signal_result([1.0, 0.0])))
+    ctrl = _controller(actor)
+    spare = {"idx": 7}
+    _dynamic_sampling(ctrl, spares=[spare])
+    request = replace(_request(), failed_judge_group=True)
+    result = asyncio.run(
+        ctrl._finalize_with_actor(request, {}, target_step=3, replacements_used=0)
+    )
+    assert isinstance(result, FailedJudgeGroup)
+    assert result.replacement == spare and result.target_step == 3
+    assert result.reward_observations == []
+    assert actor.finalize.calls == []
+    ctrl._buffer.commit_finalized.assert_not_awaited()
+    ctrl._buffer.abort.assert_called_once_with("group")
+    assert ctrl._filtered_prompts_by_step == {3: 1}
+    assert ctrl._available_finalizers.qsize() == 1
 
 
 def test_zero_variance_group_is_rejected_before_commit_and_replaced() -> None:

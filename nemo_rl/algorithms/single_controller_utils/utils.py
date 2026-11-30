@@ -211,6 +211,11 @@ class BelowValidFractionGroup(RejectedGroup):
 
 
 @dataclass(frozen=True)
+class FailedJudgeGroup(RejectedGroup):
+    """A missing Gym verdict rejected this group before capture finalization."""
+
+
+@dataclass(frozen=True)
 class ZeroVarianceGroup(RejectedGroup):
     """Rejected by dynamic sampling: the voting rewards left every row zero advantage.
 

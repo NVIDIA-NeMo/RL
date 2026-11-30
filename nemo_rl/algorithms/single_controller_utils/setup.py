@@ -2775,6 +2775,7 @@ def setup_single_controller(
         execution_row_multiple=forest_row_multiple,
         effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
         filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,
+        exclude_failed_judge_groups=master_config.async_rl.exclude_failed_judge_groups,
         # The advantage stage's participation knobs; None on PPO, which has no group baseline.
         masked_reward_policy=(
             None

@@ -218,6 +218,7 @@ def test_rpc_dataclass_fields_are_classified() -> None:
     is light enough to cross the wire.
     """
     assert {f.name for f in fields(ReassemblyRequest)} == {
+        "failed_judge_group",
         "group_id",
         "rollout_ids",
         "canonical_sample_ids",

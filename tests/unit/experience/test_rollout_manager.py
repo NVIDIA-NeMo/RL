@@ -390,6 +390,7 @@ def _make_manager(
     mgr._skipped_prompts = 0
     mgr._consecutive_infra_drops = 0
     mgr._filter_zero_variance_groups = False
+    mgr._exclude_failed_judge_groups = False
     # Participation rules for the zero-variance predicate. None means no
     # group-relative baseline, so every row votes -- the shape these tests assert on.
     mgr._masked_reward_policy = None
@@ -2806,6 +2807,7 @@ def _make_capture_manager(
     mgr._skipped_prompts = 0
     mgr._consecutive_infra_drops = 0
     mgr._filter_zero_variance_groups = False
+    mgr._exclude_failed_judge_groups = False
     mgr._step_rewards = {}
     mgr._recovery_ledger = RolloutRecoveryLedger()
     mgr._data_plane_checkpoint_barrier = buf.data_plane_checkpoint_barrier
@@ -2945,6 +2947,38 @@ class TestGenerateForFinalizationFlow:
         assert recovered.attribution_key == attribution_key
         assert recovered.resolved_agent_name == request.resolved_agent_name
         assert recovered.receipts == request.receipts
+        assert restored._impl.seen_generation_indices is None
+
+    @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+    def test_failed_judge_group_survives_all_sealed_restore(self, granularity):
+        prompt = {"idx": 9, "prompt": "same text"}
+        first = _make_capture_manager(
+            _FakeCaptureBuffer(),
+            recovery_config=RolloutRecoveryConfig(target_level=granularity),
+            verify_fields=[{"verdict": "unresolved"}, {"verdict": "no"}],
+        )
+        first._exclude_failed_judge_groups = True
+        request, _ = _run(first.generate_for_finalization(prompt))
+        assert request.mask_sample == (True, False)
+        assert request.failed_judge_group
+        restored = _make_capture_manager(_FakeCaptureBuffer())
+        restored._exclude_failed_judge_groups = True
+        _with_cut(
+            restored._tq_buffer,
+            lambda cut: restored.recovery_ledger.load_state_dict(
+                cut, first.recovery_ledger.state_dict()
+            ),
+        )
+        _with_cut(
+            restored._tq_buffer,
+            lambda cut: restored.recovery_ledger.prepare_for_restart(cut),
+        )
+        recovered, _ = _run(
+            restored.generate_for_finalization(
+                prompt, lineage_group_id=request.group_id
+            )
+        )
+        assert recovered.failed_judge_group
         assert restored._impl.seen_generation_indices is None
 
     def test_terminal_gym_episode_is_not_retried(self) -> None:
@@ -3478,6 +3512,54 @@ class TestStepRewardMetrics:
         assert metrics["zero_variance_prompt_groups"] == 0.0
         assert metrics["unfiltered_reward"] == pytest.approx(0.5)
         assert metrics["first_attempt_reward"] == pytest.approx(0.5)
+
+    @pytest.mark.parametrize(
+        "extra,should_drop",
+        [
+            ({"verdict": "no", "evaluation_completed": True}, False),
+            ({"verdict": "unresolved", "evaluation_completed": True}, True),
+            ({"evaluation_completed": False}, True),
+            ({"_ng_failure_class": "judge_failed"}, True),
+            ({"mask_sample": True}, True),
+            ({"instance_config": {"mask_sample": True}}, True),
+            (
+                {"response": {"incomplete_details": {"reason": "max_output_tokens"}}},
+                False,
+            ),
+        ],
+    )
+    def test_failed_judge_groups(self, extra, should_drop):
+        record = _scored_record(1.0, 0.0)
+        record.completions[1].env_extras = extra
+        buf = _FakeBuffer()
+        mgr = _make_manager(buf, _FakeImpl(record=record))
+        mgr._filter_zero_variance_groups = True
+        mgr._exclude_failed_judge_groups = True
+        outcome = _run(mgr.generate_and_push({"idx": 0}, target_step=3))
+        metrics = mgr.drain_step_reward_metrics(3)
+        assert outcome is (
+            RolloutOutcome.FILTERED if should_drop else RolloutOutcome.COMMITTED
+        )
+        assert len(buf.remove_calls) == int(should_drop)
+        assert metrics["generated_prompt_groups"] == 1
+        assert metrics["failed_judge_prompt_groups"] == int(should_drop)
+        assert metrics["zero_variance_prompt_groups"] == 0
+        if should_drop:
+            assert "unfiltered_reward" not in metrics
+        else:
+            assert metrics["unfiltered_reward"] == 0.5
+
+    def test_inconclusive_judgment_group_filter_is_opt_in(self):
+        record = _scored_record(1.0, 0.0)
+        record.completions[1].env_extras = {"evaluation_completed": False}
+        mgr = _make_manager(_FakeBuffer(), _FakeImpl(record=record))
+        mgr._filter_zero_variance_groups = True
+        assert _run(mgr.generate_and_push({"idx": 0}, target_step=3)) is (
+            RolloutOutcome.COMMITTED
+        )
+        metrics = mgr.drain_step_reward_metrics(3)
+        assert metrics["failed_judge_prompt_groups"] == 0
+        assert metrics["unfiltered_reward"] == 0.5
 
     def test_dropped_zero_variance_group_still_counts_toward_the_reward(self):
         buf = _FakeBuffer()
