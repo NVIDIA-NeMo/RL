@@ -17,6 +17,8 @@ Colocated workers park the optimizer state on the host while the inference
 engine uses the GPU, and bring it back before the optimizer step.
 """
 
+import ctypes
+import mmap
 import warnings
 import weakref
 from dataclasses import dataclass
@@ -63,6 +65,13 @@ def _cudart() -> Any:
     return cudart
 
 
+def _clear_cuda_last_error() -> None:
+    """Clear libcudart's sticky thread-local error after a handled runtime failure."""
+    clear = getattr(ctypes.CDLL(None), "cudaGetLastError", None)
+    if clear is not None:
+        clear()
+
+
 def _storage_bytes(tensor: torch.Tensor) -> torch.Tensor:
     """A flat uint8 tensor over the whole storage of ``tensor``."""
     return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
@@ -79,15 +88,22 @@ class _HostChunk:
         self.buffer: Optional[torch.Tensor] = None
         self._registered_ptr: Optional[int] = None
         if persistent:
-            self.buffer = torch.empty(nbytes, dtype=torch.uint8)
-            self._pin()
+            # Anonymous mmap gives whole, private OS pages so cudaHostRegister
+            # cannot collide with heap neighbors on the same page.
+            aligned_nbytes = -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
+            mm = mmap.mmap(-1, aligned_nbytes)
+            self.buffer = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes)
+            self._pin(aligned_nbytes)
 
-    def _pin(self) -> None:
+    def _pin(self, aligned_nbytes: int) -> None:
         assert self.buffer is not None
         ptr = self.buffer.data_ptr()
         try:
-            torch.cuda.check_error(_cudart().cudaHostRegister(ptr, self.nbytes, 0))
+            torch.cuda.check_error(_cudart().cudaHostRegister(ptr, aligned_nbytes, 0))
         except torch.cuda.CudaError as error:
+            # cudart().cudaHostRegister and check_error leave the failed code
+            # armed in libcudart's per-thread error state.
+            _clear_cuda_last_error()
             warnings.warn(
                 f"cudaHostRegister of a {self.nbytes / 2**30:.2f} GiB optimizer "
                 f"offload buffer failed ({error}); it stays pageable, so offloads "
@@ -107,11 +123,16 @@ class _HostChunk:
         if not self.persistent:
             self.buffer = None
 
-    def __del__(self) -> None:
-        # Unregister before the buffer's memory goes back to the host allocator.
+    def close(self) -> None:
+        # Unregister before dropping the buffer that keeps the mmap pages alive.
         if self._registered_ptr is not None:
-            _cudart().cudaHostUnregister(self._registered_ptr)
+            if _cudart().cudaHostUnregister(self._registered_ptr) != 0:
+                _clear_cuda_last_error()
             self._registered_ptr = None
+        self.buffer = None
+
+    def __del__(self) -> None:
+        self.close()
 
 
 @dataclass
@@ -168,6 +189,8 @@ class OptimizerStateOffloader:
         )
 
     def _build_plan(self, tensors: list[torch.Tensor]) -> None:
+        for slot in self._slots:
+            slot.chunk.close()
         self._slots = []
         cap = self._pinned_buffer_bytes
         # Per tensor: (index of its pinned chunk, offset), or None past the cap.
