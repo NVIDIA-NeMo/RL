@@ -36,24 +36,26 @@ guard, so no put/get/clear is in flight while a shard is written.
 
 from __future__ import annotations
 
-import contextlib
-import copy
 import json
 import logging
 import os
-import threading
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import msgspec
 import ray
 
-from nemo_rl.data_plane.adapters.tq_simple_checkpoint import _wait_all
-from nemo_rl.data_plane.checkpoint import CheckpointCapture, CheckpointReleaseError
+from nemo_rl.data_plane.adapters.tq_checkpoint_base import (
+    RayCheckpointCapture,
+    checked_metadata,
+    release_on_failure,
+    wait_all,
+    write_json,
+)
 from nemo_rl.data_plane.nixl import blob_format
 from nemo_rl.data_plane.nixl.blobstore import UnitSlabStore
 from nemo_rl.data_plane.nixl.directory import ACTIVE
@@ -78,13 +80,6 @@ def _root(checkpoint_dir: str | os.PathLike) -> Path:
     return Path(checkpoint_dir) / SUBDIR
 
 
-def _write_json(path: Path, obj: Any) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump(obj, f)
-    os.replace(tmp, path)
-
-
 # ============================================================================ save
 def save_storage_checkpoint(
     client: Any, checkpoint_dir: str | os.PathLike
@@ -94,7 +89,7 @@ def save_storage_checkpoint(
     root.mkdir(parents=True, exist_ok=True)
     manifest = _save_units(client.store, root)
     manifest["unit_ids"] = list(client.unit_ids)
-    _write_json(root / MANIFEST, manifest)
+    write_json(root / MANIFEST, manifest)
     return manifest
 
 
@@ -139,110 +134,28 @@ def _save_units(store: UnitSlabStore, root: Path) -> dict[str, Any]:
 
 # ============================================================================ two-phase save
 @dataclass
-class NixlCheckpointCapture(CheckpointCapture):
+class NixlCheckpointCapture(RayCheckpointCapture):
     """One held cut per unit; ``persist`` writes the files of a synchronous save."""
 
-    checkpoint_dir: Path
-    token: str
-    controller: Any  # holds the controller bytes (see tq_controller_checkpoint)
     unit_ids: list[int]  # the client's routing table, saved in the manifest
     units: dict[int, Any]  # unit id -> actor
-    metadata: dict[str, Any]
-    timeout_s: float
-    _persist_started: bool = field(default=False, init=False, repr=False)
-    _released: bool = field(default=False, init=False, repr=False)
-    _persist_refs: list[Any] = field(default_factory=list, init=False, repr=False)
-    _operation_lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False
-    )
 
-    @contextlib.contextmanager
-    def _operation(self) -> Iterator[float]:
-        deadline = time.monotonic() + self.timeout_s
-        if not self._operation_lock.acquire(timeout=self.timeout_s):
-            raise TimeoutError(
-                "A checkpoint persist/release operation is still running"
-            )
-        try:
-            yield deadline
-        finally:
-            self._operation_lock.release()
+    def _submit_unit_persists(self) -> Iterator[Any]:
+        root = _root(self.checkpoint_dir)
+        for u, actor in self.units.items():
+            yield actor.persist_shard.remote(self.token, str(root / f"unit-{u}.shard"))
 
-    def persist(self) -> None:
-        with self._operation() as deadline:
-            if self._released:
-                raise RuntimeError("Cannot persist a released checkpoint capture")
-            if self._persist_started:
-                raise RuntimeError(
-                    "persist() is single-attempt: release the capture, discard the "
-                    "checkpoint directory and capture again"
-                )
-            self._persist_started = True
-            root = _root(self.checkpoint_dir)
-            refs = self._persist_refs
-            try:
-                refs.append(
-                    self.controller.nrl_persist_snapshot.remote(
-                        self.token, str(self.checkpoint_dir / "controller_state.pkl")
-                    )
-                )
-                for u, actor in self.units.items():
-                    refs.append(
-                        actor.persist_shard.remote(
-                            self.token, str(root / f"unit-{u}.shard")
-                        )
-                    )
-            finally:
-                # Partial submission still leaves owned writes to settle or release.
-                # Unpack after this block: with no ref submitted, unpacking here
-                # would raise ValueError and hide the submission error.
-                values = _wait_all(
-                    refs, timeout_s=max(0.0, deadline - time.monotonic())
-                )
-            _, *results = values
-            shards = [
-                _shard_entry(u, r) for u, r in zip(self.units, results, strict=True)
-            ]
-            _write_json(
-                root / MANIFEST,
-                {"version": VERSION, "shards": shards, "unit_ids": self.unit_ids},
-            )
-            # The completion marker is last, as in TQ's own save.
-            _write_json(
-                self.checkpoint_dir / "metadata.json",
-                {"storage_saved": True, "user_metadata": self.metadata},
-            )
+    def _publish(self, controller_result: Any, unit_results: list[Any]) -> None:
+        shards = [
+            _shard_entry(u, r) for u, r in zip(self.units, unit_results, strict=True)
+        ]
+        write_json(
+            _root(self.checkpoint_dir) / MANIFEST,
+            {"version": VERSION, "shards": shards, "unit_ids": self.unit_ids},
+        )
 
-    def release(self) -> None:
-        with self._operation() as deadline:
-            if self._released:
-                return
-            # Completed write failures were reported by persist; holds can retire.
-            # A wait expiry is different: those RPCs must finish before release.
-            _wait_all(
-                self._persist_refs,
-                timeout_s=max(0.0, deadline - time.monotonic()),
-                raise_errors=False,
-            )
-            refs = []
-            first_error: Exception | None = None
-            methods = [
-                self.controller.nrl_release_snapshot,
-                *(a.release_shard for a in self.units.values()),
-            ]
-            for method in methods:
-                try:
-                    refs.append(method.remote(self.token))
-                except Exception as error:  # noqa: BLE001 - re-raised below
-                    first_error = first_error or error
-            try:
-                _wait_all(refs, timeout_s=max(0.0, deadline - time.monotonic()))
-            except Exception as error:  # noqa: BLE001 - re-raised below
-                first_error = first_error or error
-            if first_error is not None:
-                raise first_error
-            self._released = True
-            self._persist_refs.clear()
+    def _release_methods(self) -> list[Any]:
+        return [actor.release_shard for actor in self.units.values()]
 
 
 def capture_nixl_checkpoint(
@@ -260,8 +173,7 @@ def capture_nixl_checkpoint(
     keys, call ``persist``, and always call ``release``. It must not update or clear
     a key of the cut before ``release``: ``persist`` would raise.
     """
-    meta = copy.deepcopy(metadata) if metadata is not None else {}
-    json.dumps(meta)  # fail before touching disk
+    meta = checked_metadata(metadata)
     storage = client.storage_manager.storage_client
     directory = Path(checkpoint_dir).resolve()
     directory.mkdir(parents=True, exist_ok=False)  # never overwrite a saved cut
@@ -277,37 +189,28 @@ def capture_nixl_checkpoint(
         ) from error
     units = {u: _unit_actor(storage.store, u) for u in active}
     capture = NixlCheckpointCapture(
-        directory,
-        uuid.uuid4().hex,
-        _controller_actor(),
-        list(storage.unit_ids),
-        units,
-        meta,
-        timeout_s,
+        checkpoint_dir=directory,
+        token=uuid.uuid4().hex,
+        controller=_controller_actor(),
+        metadata=meta,
+        timeout_s=timeout_s,
+        unit_ids=list(storage.unit_ids),
+        units=units,
     )
-    try:
-        _wait_all(
+    # A failed capture releases every unit: one that did not capture ignores the
+    # token. A unit runs one method at a time, in submission order (its actor sets
+    # no max_concurrency), so the release runs after a capture_shard that timed
+    # out but is still queued or running, and drops the hold it makes.
+    with release_on_failure(capture, "nixl"):
+        wait_all(
             [capture.controller.nrl_capture_snapshot.remote(capture.token)],
             timeout_s=max(0.0, deadline - time.monotonic()),
         )
-        _wait_all(
+        wait_all(
             [a.capture_shard.remote(capture.token) for a in units.values()],
             timeout_s=max(0.0, deadline - time.monotonic()),
         )
         return capture
-    except BaseException:
-        # Release on every unit: one that did not capture ignores the token.
-        # A unit runs one method at a time, in submission order (its actor sets
-        # no max_concurrency), so this release runs after a capture_shard that
-        # timed out but is still queued or running, and drops the hold it makes.
-        try:
-            capture.release()
-        except Exception as error:
-            raise CheckpointReleaseError(
-                f"Cannot confirm release of nixl capture {capture.token}; "
-                "storage actors may still retain it, so stop checkpointing"
-            ) from error
-        raise
 
 
 # ============================================================================ load

@@ -288,3 +288,30 @@ def test_release_ack_timeout_can_be_retried(cluster, tmp_path):
     cap.units[0].release_shard = original
     cap.release()  # the retry finishes the job
     assert all(not u._captures for u in units)
+
+
+def test_partial_persist_submission_keeps_the_holds_until_the_early_write_settles(
+    cluster, tmp_path
+):
+    # Unit 0 starts a write that stays pending. Unit 1 then fails to submit.
+    units, client = cluster
+    _put(units[0], "a", 1)
+    cap = _capture(client, tmp_path)
+    pending = concurrent.futures.Future()
+    cap.units[0].persist_shard = SimpleNamespace(remote=lambda *args: pending)
+
+    def refuse(*args):
+        raise RuntimeError("submit failed")
+
+    cap.units[1].persist_shard = SimpleNamespace(remote=refuse)
+    with pytest.raises(TimeoutError, match="timed out") as info:
+        cap.persist()  # the pending write is awaited; the wait expires first
+    assert "submit failed" in str(info.value.__context__)  # the cause stays chained
+    assert not (tmp_path / "dp" / "metadata.json").exists()
+    with pytest.raises(TimeoutError, match="timed out"):
+        cap.release()  # must not drop the holds under the running write
+    assert units[0]._captures and units[1]._captures
+    pending.set_result({"blobs": {}, "nbytes": 0})  # the early write settles
+    cap.release()
+    assert all(not u._captures for u in units) and not client.controller.views
+    assert not (tmp_path / "dp" / "metadata.json").exists()
