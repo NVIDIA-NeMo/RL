@@ -72,3 +72,17 @@ the next draw and respecting the configured experiment seed. Reproduction
 commands and logs are under
 `/lustre/fsw/portfolios/coreai/users/snorouzi/runs/diffusion_rl/nld_sudoku_blockmask_standard_20261130/`;
 `tests/functional/check_resume.py` compares the resumed and control outputs.
+
+The final sampling code was also exercised by job **23209867**, which loaded
+the completed step-3 checkpoint, ran step 4, and saved another completed
+checkpoint. Gradient norm was 2.688899, LR was 3e-7, and generation/training KL
+was 0.000018969. All 17 adapter tests passed after the experiment-seed update.
+An initial target-extension probe failed the native scheduler horizon check;
+this successful probe explicitly retained the saved scheduler via
+`+policy.megatron_cfg.scheduler.use_checkpoint_opt_param_scheduler=true`.
+The earlier job's three-update comparison passed before that separate probe.
+Normal interrupted-run continuation keeps the original target and scheduler.
+
+Long Sudoku job **23210095** was submitted with 4 nodes x 8 GPUs, a four-hour
+limit, a 100-update target, and W&B enabled. Its training code is commit
+`45dba7f2c2c2106c0e25f24bbac2b11441ebadb3` with the Bridge/Core versions above.
