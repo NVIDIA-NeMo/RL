@@ -316,6 +316,8 @@ def make_processed_microbatch_iterator(
                 packed_seq_params,
                 max_seqlen_q=reach,
                 max_seqlen_kv=reach,
+                # The length of the whole pack, over all context-parallel ranks.
+                total_tokens=int(packed_seq_params.cu_seqlens_q_padded[-1]),
                 seq_prefix=torch.where(shared_prefix > 0, holds, -1),
                 seq_prefix_len=shared_prefix,
                 # As the driver packed (Policy.sequence_packing_args).
