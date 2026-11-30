@@ -185,6 +185,17 @@ def validate_forest_checkpoint_metadata(
         )
     saved_multiple = metadata.get("forest_execution_row_multiple")
     if (
+        forest_training
+        and type(saved_multiple) is int
+        and saved_multiple > 1
+        and execution_row_multiple == 1
+    ):
+        raise ValueError(
+            "Checkpoint was saved with per-group Forest padding (row multiple "
+            f"{saved_multiple}); Forest now pads once per training batch and "
+            "cannot resume it. Start a fresh run."
+        )
+    if (
         "forest_execution_row_multiple" not in metadata
         or (forest_training and (type(saved_multiple) is not int or saved_multiple < 1))
         or saved_multiple != execution_row_multiple
