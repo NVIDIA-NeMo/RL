@@ -98,6 +98,16 @@ def _within_lcbv6(contest_date: Any) -> bool:
     return _LCBV6_START <= d <= _LCBV6_END
 
 
+def _split_seed(question_id: str, test_split_seed: int) -> int:
+    """Per-problem split seed that is stable across processes and runs.
+
+    Python's built-in ``hash()`` is salted per process for strings
+    (PYTHONHASHSEED), so it would give a different 50/50 split on every run
+    and on resume. CRC32 of the id and seed is deterministic.
+    """
+    return zlib.crc32(f"{question_id}:{test_split_seed}".encode("utf-8"))
+
+
 def _split_tests(
     tests: list[dict[str, str]], seed: int
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -184,7 +194,7 @@ class LiveCodeBenchDataset(RawDataset):
 
             qid = str(row.get("question_id") or row.get("question_title") or "")
             train_tests, val_tests = _split_tests(
-                tests, seed=hash((qid, test_split_seed)) & 0xFFFFFFFF
+                tests, seed=_split_seed(qid, test_split_seed)
             )
             tests_for_split = train_tests if split == "train" else val_tests
 

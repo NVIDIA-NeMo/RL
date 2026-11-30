@@ -313,3 +313,21 @@ def test_grade_wrong_answers_shortest_first_capped():
     assert feedback.count("Wrong Answer") == 2
     first_block = feedback.split("\n\n")[0]
     assert "Input\n1\n" in first_block
+
+
+def test_split_seed_is_stable_across_processes():
+    # hash() is salted per process for strings; the split seed must not be.
+    from nemo_rl.data.datasets.response_datasets.livecodebench import (
+        _split_seed,
+        _split_tests,
+    )
+
+    assert _split_seed("abc123", 42) == 702143079
+    assert _split_seed("abc123", 43) == 1591667441
+
+    tests = [{"input": str(i), "output": str(i)} for i in range(10)]
+    train_a, val_a = _split_tests(tests, seed=_split_seed("abc123", 42))
+    train_b, val_b = _split_tests(tests, seed=_split_seed("abc123", 42))
+    assert train_a == train_b and val_a == val_b
+    assert len(train_a) == 5 and len(val_a) == 5
+    assert not {t["input"] for t in train_a} & {t["input"] for t in val_a}
