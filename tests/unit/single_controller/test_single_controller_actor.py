@@ -4821,7 +4821,10 @@ def test_dedicated_train_pump_overlaps_value_and_policy_inference(
     value.get_values_from_meta = concurrent_value_forward
     trainer.get_logprobs_from_meta = concurrent_logprobs_forward
 
-    async def advantage_stage(batch_meta: KVBatchMeta) -> tuple[KVBatchMeta, bool]:
+    async def advantage_stage(
+        batch_meta: KVBatchMeta, *, policy_logprobs_required: bool | None = None
+    ) -> tuple[KVBatchMeta, bool]:
+        assert policy_logprobs_required is True
         assert "values" in batch_meta.fields
         assert value_started.is_set() and logprobs_started.is_set()
         return batch_meta, True
