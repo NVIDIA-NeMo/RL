@@ -52,7 +52,7 @@ import uuid
 import warnings
 from collections import deque
 from collections.abc import AsyncIterator, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from pathlib import Path
 from typing import (
@@ -133,6 +133,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     dedicated_value_enabled,
     is_ppo_run,
     rollout_snapshots_enabled,
+    sample_multiple,
     validate_forest_objective,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
@@ -2817,11 +2818,9 @@ class SingleControllerActor:
         ):
             return {}
         dp_size = self._trainer.sharding_annotations.get_axis_size("data_parallel")
-        sample_multiple = dp_size * math.lcm(
-            policy["train_micro_batch_size"], policy["logprob_batch_size"]
-        )
-        group_multiple = sample_multiple // math.gcd(
-            sample_multiple, self._algo_cfg.num_generations_per_prompt
+        samples_per_chunk_unit = sample_multiple(policy, dp_size)
+        group_multiple = samples_per_chunk_unit // math.gcd(
+            samples_per_chunk_unit, self._algo_cfg.num_generations_per_prompt
         )
         if self._algo_cfg.num_prompts_per_step % group_multiple:
             raise ValueError(

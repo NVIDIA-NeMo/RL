@@ -2060,9 +2060,13 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
                 "AutoModel SC streaming requires the per-prompt GRPO advantage estimator"
             )
         if master_config.loss_fn.positive_example_nll_weight != 0:
-            raise ValueError("AutoModel SC streaming requires positive_example_nll_weight=0")
+            raise ValueError(
+                "AutoModel SC streaming requires positive_example_nll_weight=0"
+            )
         if master_config.loss_fn.resolved_normalization == "group_token_mean":
-            raise ValueError("AutoModel SC streaming requires token or sequence normalization")
+            raise ValueError(
+                "AutoModel SC streaming requires token or sequence normalization"
+            )
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
@@ -2074,7 +2078,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "token_capture.enabled": master_config.token_capture.enabled,
         "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
         "async_rl.min_groups_for_streaming_train": (
-            not 1 <= async_cfg.min_groups_for_streaming_train <= algo_cfg.num_prompts_per_step
+            not 1
+            <= async_cfg.min_groups_for_streaming_train
+            <= algo_cfg.num_prompts_per_step
         ),
         "async_rl.rollout_failure.max_skipped_prompts": bool(
             async_cfg.rollout_failure.max_skipped_prompts

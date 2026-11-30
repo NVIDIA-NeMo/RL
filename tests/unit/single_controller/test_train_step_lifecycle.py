@@ -196,6 +196,7 @@ def test_automodel_selection_aligns_whole_prompt_groups() -> None:
         _master_config=SimpleNamespace(
             policy={
                 "automodel_cfg": {"enabled": True},
+                "dynamic_batching": {"enabled": False},
                 "train_micro_batch_size": 1,
                 "logprob_batch_size": 1,
             }
