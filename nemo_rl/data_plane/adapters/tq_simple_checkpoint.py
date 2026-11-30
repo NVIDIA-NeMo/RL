@@ -46,6 +46,7 @@ from nemo_rl.data_plane.adapters.tq_checkpoint_base import (
     RayCheckpointCapture,
     checked_metadata,
     release_on_failure,
+    remaining,
     wait_all,
     write_json,
 )
@@ -150,21 +151,24 @@ class SimpleCheckpointCapture(RayCheckpointCapture):
     """Own one captured view on each shard until publication or abort."""
 
     units: list[Any]
-    storage_info: list[dict[str, Any]]
+    unit_ids: list[str]  # the native manager's order: a unit's index is its position
 
     def _submit_unit_persists(self) -> Iterator[Any]:
-        for unit, info in zip(self.units, self.storage_info, strict=True):
+        for position, (unit, unit_id) in enumerate(
+            zip(self.units, self.unit_ids, strict=True)
+        ):
             path = (
-                self.checkpoint_dir
-                / "simple_storage"
-                / (f"su_{info['position']}_{info['storage_unit_id']}.pkl")
+                self.checkpoint_dir / "simple_storage" / f"su_{position}_{unit_id}.pkl"
             )
             yield unit.nrl_persist_snapshot.remote(self.token, str(path))
 
     def _publish(self, controller_result: int, unit_results: list[int]) -> None:
         write_json(
             self.checkpoint_dir / "simple_storage" / "storage_unit_info.json",
-            self.storage_info,
+            [
+                {"position": position, "storage_unit_id": unit_id}
+                for position, unit_id in enumerate(self.unit_ids)
+            ],
         )
         LOGGER.info(
             # The base writes metadata.json after this hook, so this is not yet "done".
@@ -210,7 +214,7 @@ def capture_simple_checkpoint(
         token=uuid.uuid4().hex,
         controller=ray.get_actor("TransferQueueController", namespace="transfer_queue"),
         units=units,
-        storage_info=[],
+        unit_ids=expected_ids,
         metadata=captured_metadata,
         timeout_s=timeout_s,
     )
@@ -228,16 +232,12 @@ def capture_simple_checkpoint(
             for unit in units:
                 refs.append(unit.nrl_capture_snapshot.remote(capture.token))
         finally:
-            unit_ids = wait_all(refs, timeout_s=max(0.0, deadline - time.monotonic()))
+            unit_ids = wait_all(refs, timeout_s=remaining(deadline))
         storage_finished = time.monotonic()
         if len(set(unit_ids)) != len(units) or set(unit_ids) != set(expected_ids):
             raise RuntimeError("Captured SimpleStorage units differ from TQ manager")
         by_id = dict(zip(unit_ids, units, strict=True))
         capture.units = [by_id[unit_id] for unit_id in expected_ids]
-        capture.storage_info = [
-            {"position": position, "storage_unit_id": unit_id}
-            for position, unit_id in enumerate(expected_ids)
-        ]
         LOGGER.info(
             "simple_snapshot capture_summary token=%s units=%d "
             "setup_s=%.6f controller_capture_rpc_s=%.6f storage_capture_rpc_s=%.6f "

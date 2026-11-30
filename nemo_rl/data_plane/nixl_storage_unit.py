@@ -1073,8 +1073,8 @@ class NixlStorageUnit:  # pragma: no cover
     # update or clear a key of the cut until release (TQ does not support clears
     # during a checkpoint). The unit cannot refuse such a call, as the controller
     # has already changed, so it notes the call and persist_shard raises.
-    def capture_shard(self, token: str) -> int:
-        """Cut the live blobs now and hold them under ``token``; return the unit id."""
+    def capture_shard(self, token: str) -> None:
+        """Cut the live blobs now and hold them under ``token``."""
         with self._mu:
             if self._captures:
                 raise RuntimeError("Only one nixl snapshot may be retained")
@@ -1082,7 +1082,6 @@ class NixlStorageUnit:  # pragma: no cover
                 raise RuntimeError("A synchronous save_shard is running")
             self._captures[token] = self._take_holds()
             self._cut_disturbed = False
-        return self.unit_id
 
     def persist_shard(self, token: str, path: str) -> dict[str, Any]:
         """Write the blobs held under ``token``; raises if a key of the cut changed."""
@@ -1096,7 +1095,7 @@ class NixlStorageUnit:  # pragma: no cover
                     "or cleared before release(); callers must not do that while a "
                     "capture is retained"
                 )
-        return {"nblobs": nblobs, "nbytes": pos, "clears_during_save": 0}
+        return {"nblobs": nblobs, "nbytes": pos}
 
     def release_shard(self, token: str) -> None:
         """Drop the holds of ``token``; idempotent."""
@@ -1206,7 +1205,7 @@ class NixlStorageUnit:  # pragma: no cover
         view = memoryview(self.slab)
         with open(path + ".index", "rb") as rf:
             index = msgspec.msgpack.decode(rf.read())
-        blobs = {b: index[b] for b in (index if blob_ids is None else blob_ids)}
+        blobs = index if blob_ids is None else {b: index[b] for b in blob_ids}
         live = {b: set(ent[3]) for b, ent in blobs.items()}
         with open(path, "rb", buffering=0) as f:
             for b, (off, nbytes, _refs, _keys) in blobs.items():

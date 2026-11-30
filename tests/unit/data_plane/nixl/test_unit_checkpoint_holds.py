@@ -152,13 +152,12 @@ def test_two_phase_capture_ignores_new_key_puts(tmp_path):
     u = _unit()
     _put(u, "a", 4096, 0xAA)
     _put(u, "b", 4096, 0xBB)
-    assert u.capture_shard("t") == 0
+    u.capture_shard("t")
     _put(u, "c", 4096, 0xCC)  # a put of a new key after the cut is not in the cut
     out = u.persist_shard("t", str(tmp_path / "unit-0.shard"))
     index = _index(tmp_path)
     assert set(index) == {"a", "b"} and out["nblobs"] == 2
     assert "blobs" not in out  # the index stays on the unit's disk
-    assert out["clears_during_save"] == 0
     data = (tmp_path / "unit-0.shard").read_bytes()
     off_b, n_b, _, _ = index["b"]
     assert set(_value(data[off_b : off_b + n_b])) == {0xBB}

@@ -599,7 +599,8 @@ def test_checkpoint_skips_a_spill_not_committed_yet(tmp_path):
     _fill(u)
     _write(u, "s", u.alloc("s", BLOB, 1), 9)  # WRITE done, commit not asked
     res = u.save_shard(str(tmp_path / "s"))
-    assert "s" not in res["blobs"] and len(res["blobs"]) == 6
+    index = _index(tmp_path)
+    assert "s" not in index and len(index) == res["nblobs"] == 6
 
 
 def test_checkpoint_copies_a_published_spill_from_its_io_copy(tmp_path, monkeypatch):

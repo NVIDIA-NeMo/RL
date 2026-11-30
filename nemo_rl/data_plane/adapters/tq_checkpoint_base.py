@@ -35,6 +35,11 @@ import ray
 from nemo_rl.data_plane.checkpoint import CheckpointCapture, CheckpointReleaseError
 
 
+def remaining(deadline: float) -> float:
+    """Seconds left until a ``time.monotonic()`` deadline, never negative."""
+    return max(0.0, deadline - time.monotonic())
+
+
 def wait_all(
     refs: list[Any], *, timeout_s: float | None = None, raise_errors: bool = True
 ) -> list[Any]:
@@ -48,9 +53,7 @@ def wait_all(
             if deadline is None:
                 results.append(ray.get(ref))
             else:
-                results.append(
-                    ray.get(ref, timeout=max(0.0, deadline - time.monotonic()))
-                )
+                results.append(ray.get(ref, timeout=remaining(deadline)))
         except ray.exceptions.GetTimeoutError as error:
             if first_timeout is None:
                 first_timeout = error
@@ -138,9 +141,6 @@ class RayCheckpointCapture(CheckpointCapture):
         finally:
             self._operation_lock.release()
 
-    def _remaining(self, deadline: float) -> float:
-        return max(0.0, deadline - time.monotonic())
-
     def persist(self, *, extra_metadata: Mapping[str, Any] | None = None) -> None:
         with self._operation() as deadline:
             if self._released:
@@ -171,7 +171,7 @@ class RayCheckpointCapture(CheckpointCapture):
                 # Partial submission still leaves owned writes to settle or release.
                 # Unpack after this block: with no ref submitted, unpacking here
                 # would raise ValueError and hide the submission error.
-                values = wait_all(refs, timeout_s=self._remaining(deadline))
+                values = wait_all(refs, timeout_s=remaining(deadline))
             controller_result, *unit_results = values
             self._publish(controller_result, unit_results)
             # The completion marker is last: it must never outlive an unfinished write.
@@ -188,7 +188,7 @@ class RayCheckpointCapture(CheckpointCapture):
             # A wait expiry is different: those RPCs must finish before release.
             wait_all(
                 self._persist_refs,
-                timeout_s=self._remaining(deadline),
+                timeout_s=remaining(deadline),
                 raise_errors=False,
             )
             refs = []
@@ -202,7 +202,7 @@ class RayCheckpointCapture(CheckpointCapture):
                 except Exception as error:  # noqa: BLE001 - re-raised below
                     first_error = first_error or error
             try:
-                wait_all(refs, timeout_s=self._remaining(deadline))
+                wait_all(refs, timeout_s=remaining(deadline))
             except Exception as error:  # noqa: BLE001 - re-raised below
                 first_error = first_error or error
             if first_error is not None:

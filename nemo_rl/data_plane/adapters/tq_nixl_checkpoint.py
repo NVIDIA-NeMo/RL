@@ -57,6 +57,7 @@ from nemo_rl.data_plane.adapters.tq_checkpoint_base import (
     RayCheckpointCapture,
     checked_metadata,
     release_on_failure,
+    remaining,
     wait_all,
     write_json,
 )
@@ -207,11 +208,11 @@ def capture_nixl_checkpoint(
     with release_on_failure(capture, "nixl"):
         wait_all(
             [capture.controller.nrl_capture_snapshot.remote(capture.token)],
-            timeout_s=max(0.0, deadline - time.monotonic()),
+            timeout_s=remaining(deadline),
         )
         wait_all(
             [a.capture_shard.remote(capture.token) for a in units.values()],
-            timeout_s=max(0.0, deadline - time.monotonic()),
+            timeout_s=remaining(deadline),
         )
         return capture
 
