@@ -140,6 +140,7 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_looping_reward_safeguard,
     validate_policy_failure_kinds,
 )
 from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
@@ -2100,6 +2101,9 @@ def setup_single_controller(
             "env.mask_sample_rules requires the NeMo-Gym rollout path "
             "(env.should_use_nemo_gym=true)."
         )
+    validate_looping_reward_safeguard(
+        master_config.env, enabled=algo_cfg.reward_shaping.zero_looping_rewards
+    )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
     # Backend settings checks are pure config: run them before anything builds.
