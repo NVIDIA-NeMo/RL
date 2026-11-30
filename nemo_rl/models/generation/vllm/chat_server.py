@@ -139,6 +139,9 @@ class NeMoRLChatCompletionRequest(
     _original_min_tokens: int | None = PrivateAttr(default=None)
     # reasoning_ended from the template render; None without a reasoning parser.
     _template_reasoning_ended: bool | None = PrivateAttr(default=None)
+    # FrontendRenderer's capture admission for this call, and its render.
+    _frontend_admission: Any = PrivateAttr(default=None)
+    _frontend_render: Any = PrivateAttr(default=None)
 
 
 class NeMoRLMeasureChatRequest(NeMoRLChatCompletionRequest):
@@ -441,19 +444,14 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
 
     Runs only the shared step (:meth:`_render_chat_call`): the frontend reads
     the TQ prefix and splices, and the engine captures. A render worker in the
-    frontend renders every call with it, for the prompt's token layout
-    (:meth:`render_for_frontend`). An engine renders a media call again with
-    it, through ``render_chat``, to process the media itself. Media is read
-    through vLLM's processor-only cache when one is configured.
+    frontend renders every call with it, for the prompt's token layout, and an
+    engine renders a media call again with it, to process the media itself
+    (:meth:`render_for_frontend` for both). Media is read through vLLM's
+    processor-only cache when one is configured.
     """
 
-    # What render_for_frontend asks the overridden preprocess_chat for, and its
-    # result. An engine's calls overlap, so it reads neither.
-    _admission: Any = None
-    _rendered: Any = None
-
     async def render_for_frontend(self, request, *, admission) -> "RenderedChat":
-        """Render ``request``; the caller restores its lowered output budget."""
+        """Render ``request``, whose output budget the render leaves lowered."""
         if self.use_harmony:
             # vLLM renders gpt-oss's Harmony format without preprocess_chat, so
             # NeMo RL's render, capture decision and splice would never run.
@@ -461,11 +459,11 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
                 "gpt-oss (Harmony) chat calls are not served through NeMo RL's "
                 "Dynamo chat engine; use policy.generation.dynamo=false"
             )
-        self._admission = admission
+        request._frontend_admission = admission
         result = await self.render_chat(request, skip_mm_cache=True)
         if not isinstance(result, tuple):
             raise ValueError(result.error.message)
-        return self._rendered
+        return request._frontend_render
 
     async def preprocess_chat(
         self,
@@ -479,7 +477,7 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
         *,
         skip_mm_cache: bool = False,
     ):
-        self._rendered = await self._render_chat_call(
+        rendered = await self._render_chat_call(
             request,
             messages,
             dict(
@@ -490,9 +488,10 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
                 parser=parser,
                 skip_mm_cache=True,
             ),
-            admission=self._admission,
+            admission=request._frontend_admission,
         )
-        return self._rendered.conversation, [self._rendered.engine_prompt]
+        request._frontend_render = rendered
+        return rendered.conversation, [rendered.engine_prompt]
 
 
 _FULL_GENERATOR_SIGNATURE = _full_generator_signature(

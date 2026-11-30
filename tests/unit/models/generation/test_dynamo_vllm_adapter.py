@@ -21,6 +21,7 @@ import ast
 import asyncio
 import importlib.util
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -130,7 +131,9 @@ class _FakeLLM:
             override_generation_config={},
         )
         self.vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(max_model_len=MAX_MODEL_LEN),
+            model_config=SimpleNamespace(
+                max_model_len=MAX_MODEL_LEN, multimodal_config=None
+            ),
             kv_events_config=None,
         )
 
@@ -370,6 +373,22 @@ def test_an_endpoint_that_stops_serving_reports_why() -> None:
     ]
 
 
+@pytest.mark.parametrize(("cache_gb", "warns"), [(4, True), (0, False)])
+def test_an_engine_warns_when_vllms_processor_cache_is_on(
+    cache_gb, warns, caplog
+) -> None:
+    llm = _FakeLLM()
+    llm.vllm_config.model_config.multimodal_config = SimpleNamespace(
+        mm_processor_cache_gb=cache_gb
+    )
+
+    with caplog.at_level(logging.WARNING, logger=vllm_adapter.LOGGER.name):
+        vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    # With the cache on, a media call's two renders can differ (HTTP 500).
+    assert ("mm_processor_cache_gb to 0" in caplog.text) is warns
+
+
 def test_engines_register_the_block_size_kv_events_are_hashed_with() -> None:
     llm = _FakeLLM()
     llm.vllm_config.cache_config = SimpleNamespace(block_size=16, num_gpu_blocks=64)
@@ -523,10 +542,10 @@ class _FakeMediaRenderer:
         self._engine_prompt = engine_prompt
         self.requests = []
 
-    async def render_chat(self, request, *, skip_mm_cache: bool):
+    async def render_for_frontend(self, request, *, admission):
         self.requests.append(request)
         # Capture rewrites the engine input, so each call gets its own.
-        return [], [dict(self._engine_prompt)]
+        return SimpleNamespace(engine_prompt=dict(self._engine_prompt))
 
 
 def _media_adapter(
@@ -759,10 +778,10 @@ def test_a_media_call_the_engine_cannot_render_says_why() -> None:
     llm = _FakeLLM([_output(template, _completion([10], "stop"))])
     engine = _media_adapter(_host(llm), [], template)
 
-    async def render_chat(request, *, skip_mm_cache: bool):
+    async def render_for_frontend(request, *, admission):
         raise ValueError("cannot identify image file")
 
-    engine._media_renderer.render_chat = render_chat
+    engine._media_renderer.render_for_frontend = render_for_frontend
 
     # Dynamo passes on an InvalidArgument's text; a ValueError's it would drop.
     with pytest.raises(InvalidArgument, match="cannot identify image file"):

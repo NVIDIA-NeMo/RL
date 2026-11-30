@@ -214,7 +214,16 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         super().__init__(leader_worker_idx=leader_worker_idx)
         self._host = host
         self._llm = host.llm
-        self._max_model_len = self._llm.vllm_config.model_config.max_model_len
+        model_config = self._llm.vllm_config.model_config
+        self._max_model_len = model_config.max_model_len
+        mm_config = model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_processor_cache_gb > 0:
+            LOGGER.warning(
+                "vLLM's processor cache is on (%s GiB). Under Dynamo a media call "
+                "whose frontend and engine renders differ fails with HTTP 500; set "
+                "policy.generation.vllm_kwargs.mm_processor_cache_gb to 0.",
+                mm_config.mm_processor_cache_gb,
+            )
 
     def _handlers(self) -> dict[str, RequestHandler]:
         return {
@@ -373,9 +382,9 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         # set, this render would process the history's media a second time.
         request.required_prefix_token_ids = None
         try:
-            result = await self._media_renderer.render_chat(request, skip_mm_cache=True)
-            if not isinstance(result, tuple):
-                raise ValueError(result.error.message)
+            rendered = await self._media_renderer.render_for_frontend(
+                request, admission=None
+            )
         except ValueError as error:
             if error_reply(error) is not None:
                 # A refusal: answered with the native status and text.
@@ -386,7 +395,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 "The engine could not render a media call the frontend rendered: "
                 f"{error}"
             ) from error
-        _, (engine_prompt,) = result
+        engine_prompt = rendered.engine_prompt
         engine_ids = engine_prompt["prompt_token_ids"]
         frontend_ids = media["template_token_ids"]
         if engine_ids != frontend_ids:
