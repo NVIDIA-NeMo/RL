@@ -120,9 +120,7 @@ grep -q "Initialized persistent inference engine" "$RUN_LOG"
 if [[ "${REQUIRE_REAL_NCCL_M2N:-0}" == "1" ]]; then
     grep -q "reshard path: real nccl.m2n.reshard" "$RUN_LOG"
 else
-    grep -Eq \
-        "reshard path: (real nccl.m2n.reshard|xferdtensor_python \(exact-transfer\))" \
-        "$RUN_LOG"
+    grep -qF "reshard path: xferdtensor_python (exact-transfer)" "$RUN_LOG"
 fi
 
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
