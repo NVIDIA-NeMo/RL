@@ -223,8 +223,10 @@ policy:
     enabled: true
 
   # Uncomment to run a prompt once per forward for all the rows that share it.
-  # Requires token_capture.enabled: true, top_p: 1.0 and top_k: null. Setup rejects the
-  # other unsupported settings; docs/design-docs/shared-prefix-execution.md lists them.
+  # Requires a hybrid model (one that Megatron Bridge builds through
+  # HybridModelProvider; this file's Qwen2.5-1.5B is not one) and
+  # token_capture.enabled: true. Setup rejects the other unsupported settings;
+  # docs/design-docs/shared-prefix-execution.md lists them.
   # sequence_packing:
   #   share_prefixes: true
 

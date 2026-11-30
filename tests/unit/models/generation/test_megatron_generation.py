@@ -314,8 +314,10 @@ def test_refit_destination_policy_turns_off_share_prefixes(
 ) -> None:
     """The inference-only policy of non-colocated generation never trains.
 
-    The worker setup checks of the trainer's ``share_prefixes`` option would otherwise
-    run against the generation layout (inference TP/SP, generation CUDA graphs).
+    With the trainer's ``share_prefixes`` option left on, its workers would run
+    ``validate_shared_prefix_model`` (a model that slices its own inputs, the Megatron
+    Bridge provider, the number of MTP layers) and its packing arguments would get
+    the halo.
     """
     config = deepcopy(basic_megatron_test_config)
     config["generation"]["colocated"]["enabled"] = False
