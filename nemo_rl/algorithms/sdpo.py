@@ -431,6 +431,78 @@ def _extract_environment_output(msg_log: list) -> Optional[str]:
     return None
 
 
+_GEN_SUFFIX_SENTINEL = "<<SDPO_PROMPT_SENTINEL>>"
+
+
+def _generation_prompt_suffix(tokenizer: TokenizerType) -> Optional[str]:
+    """Text the chat template appends after the last user turn's content.
+
+    For ChatML this is the end-of-turn marker plus the assistant header. Used to detect
+    message logs whose user ``content`` is already chat-templated (the
+    convention of ``math_hf_data_processor`` and ``multichoice_qa_processor``)
+    so the teacher prompt is not templated a second time. Returns None when
+    the suffix cannot be determined (no generation prompt, or a tokenizer that
+    does not render to text).
+    """
+    try:
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": _GEN_SUFFIX_SENTINEL}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    except Exception:
+        return None
+    if not isinstance(rendered, str) or _GEN_SUFFIX_SENTINEL not in rendered:
+        return None
+    suffix = rendered.rsplit(_GEN_SUFFIX_SENTINEL, 1)[1]
+    return suffix or None
+
+
+def _reprompt_rendered_prompt(
+    msg_log: list,
+    tpl: str,
+    tpl_kwargs: dict[str, str],
+    tokenizer: TokenizerType,
+    gen_suffix: Optional[str],
+    max_reprompt_len: int,
+) -> Optional[torch.Tensor]:
+    """Teacher prompt token ids for a message log whose prompt is pre-rendered.
+
+    ``math_data_processor``, ``math_hf_data_processor`` and
+    ``multichoice_qa_processor`` store the chat-templated prompt (system
+    prompt and generation prompt included) as the single user turn's content;
+    ``eval.py`` sends that content to generation as-is. Applying the chat
+    template to it again nests the chat markers and puts the feedback after an
+    assistant marker. Here the feedback is inserted into the rendered prompt,
+    before the end-of-user-turn suffix, which also keeps the system prompt.
+
+    Returns None when the prompt is not pre-rendered (raw user text, as from
+    ``livecodebench_processor``); the caller then applies the chat template.
+    """
+    prompt_msgs = [m for m in msg_log if m["role"] not in ("assistant", "environment")]
+    if gen_suffix is None or len(prompt_msgs) != 1 or prompt_msgs[0]["role"] != "user":
+        return None
+    content = prompt_msgs[0].get("content", "")
+    if not isinstance(content, str) or not content.endswith(gen_suffix):
+        return None
+    if not tpl.startswith("{prompt}"):
+        raise ValueError(
+            "SDPO: the user prompt in the message log is already "
+            "chat-templated, so the teacher template must start "
+            f"with '{{prompt}}'; got {tpl[:40]!r}."
+        )
+    teacher_text = (
+        tpl.format(prompt=content[: -len(gen_suffix)], **tpl_kwargs) + gen_suffix
+    )
+    return tokenizer(
+        teacher_text,
+        return_tensors="pt",
+        add_special_tokens=False,
+        truncation=True,
+        max_length=max_reprompt_len,
+    )["input_ids"][0]
+
+
 def build_sdpo_teacher_data(
     message_logs: list,
     rewards: torch.Tensor,
@@ -486,6 +558,7 @@ def build_sdpo_teacher_data(
     teacher_input_ids_list: list[torch.Tensor] = []
     teacher_token_mask_list: list[torch.Tensor] = []
     sdpo_mask = torch.zeros(B, dtype=torch.bool)
+    gen_suffix = _generation_prompt_suffix(tokenizer)
 
     for p in range(P):
         start = p * num_generations
@@ -600,6 +673,25 @@ def build_sdpo_teacher_data(
                 continue
 
             sdpo_mask[start + i] = True
+
+            # Prompt already chat-templated by the data processor: insert the
+            # feedback into it instead of templating it a second time.
+            prompt_ids = _reprompt_rendered_prompt(
+                msg_log, tpl, tpl_kwargs, tokenizer, gen_suffix, max_reprompt_len
+            )
+            if prompt_ids is not None:
+                teacher_input_ids_list.append(
+                    torch.cat([prompt_ids.cpu(), response_tokens.cpu()])
+                )
+                teacher_token_mask_list.append(
+                    torch.cat(
+                        [
+                            torch.zeros(len(prompt_ids), dtype=torch.long),
+                            torch.ones(len(response_tokens), dtype=torch.long),
+                        ]
+                    )
+                )
+                continue
 
             # Build the reprompted prompt messages (keep all non-assistant turns,
             # modify last user turn to include the demonstration). Drop env-role

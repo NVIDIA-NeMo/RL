@@ -223,6 +223,141 @@ def test_env_feedback_mode_skips_successes():
 # ── align_teacher_topk: off-by-one regression ────────────────────────────────
 
 
+class _ChatMLStubTokenizer:
+    """Stub with a ChatML-like text template, for pre-rendered prompt tests.
+
+    One character is one token, so decoding the teacher prompt is trivial.
+    """
+
+    pad_token_id = 0
+    _SUFFIX = "<|im_end|>\n<|im_start|>assistant\n"
+
+    def __init__(self) -> None:
+        self.chat_template_calls = 0
+
+    def render(self, messages) -> str:
+        out = ""
+        for m in messages:
+            out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+        return out + "<|im_start|>assistant\n"
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=True,
+        add_generation_prompt=False,
+        return_tensors=None,
+        return_dict=False,
+        truncation=False,
+        max_length=None,
+        padding=False,
+    ):
+        self.chat_template_calls += 1
+        text = self.render(messages)
+        if not tokenize:
+            return text
+        ids = torch.tensor([ord(c) for c in text], dtype=torch.long)
+        if max_length is not None and truncation:
+            ids = ids[:max_length]
+        return {"input_ids": ids.unsqueeze(0)} if return_dict else ids.unsqueeze(0)
+
+    def __call__(
+        self,
+        text,
+        return_tensors=None,
+        add_special_tokens=True,
+        truncation=False,
+        max_length=None,
+    ):
+        ids = torch.tensor([ord(c) for c in text], dtype=torch.long)
+        if max_length is not None and truncation:
+            ids = ids[:max_length]
+        return {"input_ids": ids.unsqueeze(0)}
+
+
+def _teacher_prompt_text(teacher_data, row: int) -> str:
+    # prompt tokens precede the response tokens (token_mask == 1)
+    ids = teacher_data["input_ids"][row]
+    first_resp = int((teacher_data["token_mask"][row] == 1).nonzero()[0].item())
+    return "".join(chr(int(t)) for t in ids[:first_resp])
+
+
+def test_pre_rendered_prompt_is_not_chat_templated_twice():
+    # math_hf_data_processor stores the rendered chat template (system prompt
+    # and generation prompt included) as the user turn's content.
+    tok = _ChatMLStubTokenizer()
+    rendered = tok.render(
+        [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "What is 2+2?"},
+        ]
+    )
+    logs = [
+        _make_msg_log(rendered, "five"),
+        _make_msg_log(rendered, "four"),
+    ]
+    rewards = torch.tensor([0.0, 1.0])
+
+    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+        message_logs=logs,
+        rewards=rewards,
+        num_generations=2,
+        tokenizer=tok,
+        success_reward_threshold=1.0,
+        reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
+    )
+
+    assert sdpo_mask.tolist() == [True, True]
+    expected = (
+        "<|im_start|>system\nbe brief<|im_end|>\n"
+        "<|im_start|>user\nWhat is 2+2?\n\nCorrect solution:\n\nfour<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+    assert _teacher_prompt_text(teacher_data, 0) == expected
+    # exactly one user turn and one assistant header: no nested chat markers
+    assert expected.count("<|im_start|>user") == 1
+    assert expected.count("<|im_start|>assistant") == 1
+
+
+def test_raw_prompt_still_goes_through_chat_template():
+    # livecodebench_processor stores the raw problem text as content.
+    tok = _ChatMLStubTokenizer()
+    logs = [
+        _make_msg_log("What is 2+2?", "five"),
+        _make_msg_log("What is 2+2?", "four"),
+    ]
+    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+        message_logs=logs,
+        rewards=torch.tensor([0.0, 1.0]),
+        num_generations=2,
+        tokenizer=tok,
+        success_reward_threshold=1.0,
+        reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
+    )
+    assert sdpo_mask.tolist() == [True, True]
+    assert _teacher_prompt_text(teacher_data, 0) == (
+        "<|im_start|>user\nWhat is 2+2?\n\nCorrect solution:\n\nfour<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+def test_pre_rendered_prompt_requires_template_to_start_with_prompt():
+    import pytest
+
+    tok = _ChatMLStubTokenizer()
+    rendered = tok.render([{"role": "user", "content": "What is 2+2?"}])
+    logs = [_make_msg_log(rendered, "five"), _make_msg_log(rendered, "four")]
+    with pytest.raises(ValueError, match="already chat-templated"):
+        build_sdpo_teacher_data(
+            message_logs=logs,
+            rewards=torch.tensor([0.0, 1.0]),
+            num_generations=2,
+            tokenizer=tok,
+            success_reward_threshold=1.0,
+            reprompt_template="Solution: {solution}\n\n{prompt}",
+        )
+
+
 def test_align_teacher_topk_writes_at_predicting_logit_positions():
     """Teacher signal must land at the logit positions whose predictions are
     response tokens — NOT at the response token positions themselves.
