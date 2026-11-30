@@ -93,6 +93,7 @@ from nemo_rl.data_plane.schema import (
     GROUP_ID_TAG,
     GROUP_TOKEN_MEAN_WEIGHT,
     ROLLOUT_METRICS,
+    ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS, STAGING_FIELDS
@@ -962,6 +963,38 @@ def test_train_fields_carry_the_reducer_columns(
     assert (GROUP_TOKEN_MEAN_WEIGHT in controller._train_fields) is (
         normalization == "group_token_mean"
     )
+
+
+@pytest.mark.parametrize("forest", [False, True])
+def test_forest_policy_fetches_router_excluded_rows(monkeypatch, tmp_path, forest):
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    master_config = MasterConfig.model_construct(
+        data_plane=_data_plane_config(),
+        policy={
+            "train_global_batch_size": 8,
+            "generation": {
+                "top_k": None,
+                "top_p": 1.0,
+                "colocated": {"enabled": False},
+            },
+        },
+        grpo=GRPOConfig.model_construct(
+            num_prompts_per_step=2,
+            num_generations_per_prompt=4,
+            skip_reference_policy_logprobs_calculation=False,
+        ),
+        loss_fn=ClippedPGLossConfig(),
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=1,
+            max_buffered_rollouts=4,
+        ),
+        logger=LoggerConfig.model_construct(),
+        env={},
+        checkpointing=_checkpointing_config(tmp_path),
+        token_capture=TokenCaptureConfig.model_construct(forest_training=forest),
+    )
+    controller = _init_controller(master_config, _actor_args_for_init())
+    assert (ROUTER_EXCLUDED_ROWS in controller._train_fields) is forest
 
 
 @pytest.mark.parametrize("with_critic", [True, False], ids=["ppo", "grpo"])
