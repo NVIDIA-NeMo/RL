@@ -1098,19 +1098,22 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         3. ``log_softmax`` on full vocab both sides; chunk-average via the
            shared helper using the precomputed next-token-shifted chunk ids.
         4. Slice each chunk-averaged tensor to ``common_*`` indices and
-           compute (forward or reverse) KL, reduced as
-           ``sum / valid_chunk.sum()`` where ``valid_chunk`` is the
-           geometric chunk mask AND'd with ``sample_mask`` (mirrors the
-           P-KL path).
+           compute (forward or reverse) KL, summed over the valid chunks and
+           divided by the valid-chunk count summed over every rank, where
+           ``valid_chunk`` is the geometric chunk mask AND'd with
+           ``sample_mask`` (mirrors the P-KL path).
         5. Slice to ``uncommon_*`` indices, ``.exp()`` to probs, sort/topk
            descending (capped at ``self.uncommon_topk``), truncate to
            ``min(student_len, teacher_len)``, L1 with ``reduction="none"``
-           summed over vocab and meaned across valid chunks.
+           summed over vocab and the valid chunks and divided by the same
+           all-rank count.
         6. Combine: ``loss = (kl_common + l1_uncommon) * T**2``.
         7. Top-1 accuracy on the common slice over valid chunks.
 
         Returns ``(loss, kl_common, l1_uncommon, num_valid_chunks, top1_acc)``.
-        Components other than ``loss`` are detached.
+        The returned ``kl_common`` and ``l1_uncommon`` are this rank's
+        per-chunk means, so ``loss == (kl_common + l1_uncommon) * T**2`` holds
+        only in one process. Components other than ``loss`` are detached.
         """
         T = self.temperature
         device = student_logits.device
@@ -1281,10 +1284,13 @@ class CrossTokenizerDistillationLossFn(LossFunction):
                 top1_acc = torch.zeros((), device=device, dtype=zero_dtype)
 
         loss = (kl_common + l1_uncommon) * (T * T)
+        # Report this rank's per-chunk means; the loss terms are shares of the
+        # WORLD valid-chunk count.
+        to_local = global_valid_chunks.clamp(min=1.0) / valid_chunk.sum().clamp(min=1)
         return (
             loss,
-            kl_common.detach(),
-            l1_uncommon.detach(),
+            (kl_common * to_local).detach(),
+            (l1_uncommon * to_local).detach(),
             valid_chunk.sum().detach(),
             top1_acc.detach(),
         )
