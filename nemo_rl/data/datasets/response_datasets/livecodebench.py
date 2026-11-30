@@ -14,11 +14,12 @@
 
 """LiveCodeBench dataset for SDPO.
 
-LCBv6 is the Feb 2025 - May 2025 slice of LiveCodeBench (131 problems). The
-paper splits each problem's private test cases 50/50 into a "public" half
-(used as the in-training reward signal) and a "private" half (held out for
-validation), so train and validation expose the same problems with disjoint
-test halves.
+LCBv6 is the Feb 2025 - May 2025 slice of LiveCodeBench (131 problems).
+Following the SDPO paper (arXiv:2601.20802, Section 4) and its reference
+implementation, each problem's private test cases are the ground truth: a
+random 50% subset of them is the training reward signal ("public" tests),
+and validation runs all of them. Train and validation expose the same
+problems; the training tests are a subset of the validation tests.
 """
 
 from __future__ import annotations
@@ -111,20 +112,18 @@ def _split_seed(question_id: str, test_split_seed: int) -> int:
 def _split_tests(
     tests: list[dict[str, str]], seed: int
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Split a problem's tests into a 50/50 train/validation pair.
+    """Return (training tests, validation tests) for one problem.
 
-    With a fixed seed per problem so the same problem yields the same split
-    in train and validation loaders.
+    Training gets a random half of the tests (at least one), as in the
+    reference implementation's split_tests.py; validation gets all of them.
+    The seed is fixed per problem so every loader and run sees the same half.
     """
-    if len(tests) <= 1:
-        return tests, tests
     rng = random.Random(seed)
     indices = list(range(len(tests)))
     rng.shuffle(indices)
-    half = max(1, len(tests) // 2)
-    train_idx = sorted(indices[:half])
-    val_idx = sorted(indices[half:]) or train_idx
-    return [tests[i] for i in train_idx], [tests[i] for i in val_idx]
+    keep = max(1, len(tests) // 2)
+    train_idx = sorted(indices[:keep])
+    return [tests[i] for i in train_idx], list(tests)
 
 
 # Reference CODE_PROMPT (lasgroup/SDPO data/format/prompts.py), verbatim —
@@ -154,12 +153,12 @@ class LiveCodeBenchDataset(RawDataset):
     """LiveCodeBench v6 (Feb-May 2025, 131 problems).
 
     Args:
-        split: "train" exposes the train half of each problem's tests as the
-            reward signal; "validation" exposes the held-out half.
+        split: "train" exposes a random half of each problem's private tests
+            as the reward signal; "validation" exposes all private tests.
         version_tag: HuggingFace config name. Defaults to "release_v6". Set
             to e.g. "release_latest" to get a newer LCB cut and re-filter on
             contest_date.
-        test_split_seed: Seed used when splitting each problem's tests 50/50.
+        test_split_seed: Seed used when choosing each problem's training half.
     """
 
     def __init__(
@@ -186,8 +185,10 @@ class LiveCodeBenchDataset(RawDataset):
             if not _within_lcbv6(row.get("contest_date")):
                 continue
 
-            tests = _parse_test_cases(row.get("public_test_cases")) + _parse_test_cases(
-                row.get("private_test_cases")
+            # Private tests only, as in the reference implementation; the
+            # public examples are already shown in the problem statement.
+            tests = _parse_test_cases(row.get("private_test_cases")) or (
+                _parse_test_cases(row.get("public_test_cases"))
             )
             if not tests:
                 continue
@@ -200,8 +201,7 @@ class LiveCodeBenchDataset(RawDataset):
 
             metadata = {
                 "tests": tests_for_split,
-                # Gates the env's dense_train_rewards (reference: dense reward
-                # on train, sparse on the held-out split).
+                # Gates the env's dense_train_rewards (train split only).
                 "split": "train" if split == "train" else "validation",
                 "starter_code": row.get("starter_code") or "",
                 "function_name": _infer_function_name(row.get("starter_code") or ""),

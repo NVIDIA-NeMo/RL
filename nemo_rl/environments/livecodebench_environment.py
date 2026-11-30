@@ -16,8 +16,9 @@
 
 Used by the SDPO LCBv6 recipe: each rollout produces Python code; this env
 runs each test as a subprocess with a timeout, computes the reward (binary
-all-pass by default; fraction-of-tests-passed on the train split with
-dense_train_rewards, matching the reference harness), and returns a textual
+all-pass by default, as in the reference harness; optionally
+fraction-of-tests-passed on the train split with dense_train_rewards), and
+returns a textual
 feedback string in the reference's LeetCode style — one runtime-error block,
 or the shortest wrong-answer blocks — suitable for SDPO's env-feedback
 teacher. Responses without a fenced code block are graded INCORRECT_FORMAT
@@ -55,9 +56,10 @@ class LiveCodeBenchEnvConfig(TypedDict):
     # entire aggregated feedback budget and pushing Output/Expected out of view.
     max_input_chars_per_test: NotRequired[int]
     max_input_lines_per_test: NotRequired[int]
-    # Reference behavior: reward = fraction of tests passed on the TRAIN split
+    # Optional: reward = fraction of tests passed on the TRAIN split
     # (metadata["split"] == "train"), all-or-nothing elsewhere. Default False
-    # keeps the legacy binary reward everywhere.
+    # is all-or-nothing everywhere, which is what the reference harness uses
+    # (it calls compute_score with sparse_rewards=True).
     dense_train_rewards: NotRequired[bool]
 
 
@@ -447,9 +449,8 @@ def grade_batch(
                 ]
             feedback = "\n\n".join(blocks)
 
-            # Dense train reward (reference compute_score: reward =
-            # fraction of tests passed at train; sparse all-or-nothing on
-            # the held-out split). The SDPO success gate is unaffected:
+            # Optional dense train reward: fraction of tests passed on the
+            # train split, all-or-nothing elsewhere. The SDPO success gate is unaffected:
             # reward hits success_reward_threshold=1.0 only when all tests
             # pass in either mode.
             is_train = meta.get("split", "") == "train"

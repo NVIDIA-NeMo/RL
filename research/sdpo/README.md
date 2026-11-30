@@ -68,6 +68,7 @@ Any config value can be overridden on the command line, for example `sdpo.max_nu
 |---|---|---|---|
 | `sdpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | Follows the paper's hyperparameter table for the rich-feedback setting. |
 | `sdpo_grpo_hybrid_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | Hybrid with `grpo_weight: 0.9`. |
+| `grpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | GRPO baseline with the paper's GRPO settings. Run from the repository root with `examples/run_grpo.py`. |
 | `sdpo_gsm8k_1B.yaml` | GSM8K | Qwen2.5-1.5B-Instruct | Small example. Not a paper setting: unregularized teacher, legacy tail. |
 | `sdpo_grpo_hybrid_gsm8k_1B.yaml` | GSM8K | Qwen2.5-1.5B-Instruct | Small hybrid example. Not a paper setting. |
 
@@ -90,7 +91,6 @@ Main `loss_fn.*` keys: `kl_type` (`reverse`, `forward`, `js`, `mixed`), `tail_mo
 - The hybrid mixes the two losses, not the two advantages. The expected gradient is the same apart from PPO clipping.
 - With `feedback_source: "combined"`, a failed rollout that has a successful peer gets both the solution and the environment output. The paper uses the environment output only when no solution exists.
 - The first successful rollout of a group is given its own response as the solution. The reference implementation excludes it.
-- LiveCodeBench validation uses the held-out half of each problem's tests. The paper validates on all private tests, so validation accuracy is not directly comparable.
 
 ## Tests
 

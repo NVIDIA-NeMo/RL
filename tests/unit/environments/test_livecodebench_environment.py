@@ -329,5 +329,8 @@ def test_split_seed_is_stable_across_processes():
     train_a, val_a = _split_tests(tests, seed=_split_seed("abc123", 42))
     train_b, val_b = _split_tests(tests, seed=_split_seed("abc123", 42))
     assert train_a == train_b and val_a == val_b
-    assert len(train_a) == 5 and len(val_a) == 5
-    assert not {t["input"] for t in train_a} & {t["input"] for t in val_a}
+    # Paper protocol: train on a random half, validate on all tests.
+    assert len(train_a) == 5 and val_a == tests
+    assert {t["input"] for t in train_a} <= {t["input"] for t in val_a}
+    # A single test is used for both.
+    assert _split_tests(tests[:1], seed=0) == (tests[:1], tests[:1])
