@@ -52,6 +52,25 @@ from nemo_rl.utils.checkpoint import CheckpointManager
 pytestmark = pytest.mark.automodel
 
 
+def test_finish_inference_respects_dedicated_residency():
+    from nemo_rl.models.value.workers.automodel_value_worker import (
+        AutomodelValueWorkerImpl,
+    )
+
+    worker = MagicMock()
+    original_model = worker.model
+
+    AutomodelValueWorkerImpl.finish_inference(worker, keep_resident=True)
+    worker.move_to_cpu.assert_not_called()
+    assert worker.model is original_model
+
+    AutomodelValueWorkerImpl.finish_inference(worker)
+    worker.move_to_cpu.assert_called_once_with(original_model)
+
+    with pytest.raises(NotImplementedError, match="split train step"):
+        AutomodelValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
+
+
 def test_right_shift_values_aligns_value_predictions_to_state_tokens():
     from nemo_rl.models.value.utils import right_shift_values
 
