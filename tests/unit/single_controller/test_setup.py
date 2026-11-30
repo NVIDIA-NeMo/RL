@@ -104,6 +104,7 @@ from nemo_rl.data_plane.schema import (
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
@@ -338,9 +339,13 @@ def patched_factories():
             return_value=32,
         ),
         patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
+        patch.object(
+            sc_setup_mod, "validate_policy_failure_kinds"
+        ) as mock_validate_kinds,
     ):
         yield {
             "setup_response_data": mock_setup_response,
+            "validate_policy_failure_kinds": mock_validate_kinds,
             "StatefulDataLoader": mock_dataloader,
             "_build_clusters": mock_clusters,
             "_build_generation": mock_gen,
@@ -2943,6 +2948,10 @@ class TestSetup:
             fake_gym_shards,
             {"training": list(range(8)), "validation": None},
             agent_names={"training": set(), "validation": set()},
+        )
+        # exclude_infra is the default, so the shards check the policy kind names.
+        patched_factories["validate_policy_failure_kinds"].assert_called_once_with(
+            fake_gym_shards, frozenset(DEFAULT_POLICY_FAILURE_KINDS)
         )
         assert actor_args.env_handles["nemo_gym"] is fake_gym_shards
         warmup_fields = actor_args.dp_client.register_partition.call_args.kwargs[

@@ -85,6 +85,7 @@ from nemo_rl.experience.failures import (
     is_terminal_gym_episode_failure,
 )
 from nemo_rl.experience.interfaces import (
+    FAILURE_KIND,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
@@ -107,7 +108,6 @@ from nemo_rl.experience.rollout_recovery import (
 )
 from nemo_rl.experience.rollouts import (
     _SHARED_GENRM_METRICS,
-    FAILURE_KIND,
     EffortLevelsConfig,
     _apply_effort_shaping,
     _attach_routed_experts_to_message_log_prefix,

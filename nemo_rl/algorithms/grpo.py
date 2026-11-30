@@ -102,9 +102,11 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
 )
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.interfaces import (
+    DEFAULT_POLICY_FAILURE_KINDS,
     FRONTIER_ORDINAL_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     NEXT_NEMO_GYM_TASK_INDEX_KEY,
@@ -378,21 +380,6 @@ _REWARD_PENALTY_FLAGS = (
 )
 
 
-# Gym failure kinds that the policy causes: it ran out of time or of its turn,
-# token or context budget, issued a command the harness refuses, or produced
-# output the harness cannot use. These are the MODEL_FAULT_KINDS of Gym's shared
-# list (nemo_gym/core/failure_kinds.py) that a producer emits, without the
-# model-call kinds: in training the policy server is part of the setup, so a
-# failed or timed-out policy call is an infrastructure failure.
-DEFAULT_POLICY_FAILURE_KINDS = (
-    "agent_timeout",
-    "agent_command_not_allowed",
-    "agent_limit",
-    "agent_invalid_output",
-    "model_context_limit",
-)
-
-
 class AgentOverrideConfig(BaseModel, extra="forbid"):
     """Per-environment GRPO settings for one attribution key (``grpo.agent_overrides``).
 
@@ -420,23 +407,13 @@ class GRPOConfig(BaseModel, extra="allow"):
     max_num_steps: int = 1000000
     max_rollout_turns: int = 1
     normalize_rewards: bool = True
-    # Which rows vote in the advantage statistics (group baseline/std, GDPO and
-    # Reinforce++ batch normalization, dynamic-sampling admission). None of the
-    # values changes the loss masks; token-capture placeholders and rows with a
-    # dataset weight of 0 never vote.
-    # "include" (default): every row votes, masked rewards too.
-    # "exclude_infra": every row votes except rows the environment masked
-    #   (mask_sample) for a failure the policy did not cause: their failure_kind
-    #   is not in policy_failure_kinds, or they carry none. Their rewards measure
-    #   the infrastructure, judge or verifier, not the policy.
-    # "exclude": only rows with a nonzero loss weight vote.
-    masked_reward_policy: Literal["include", "exclude_infra", "exclude"] = "include"
-    # Gym failure kinds (the verify response's top-level failure_kind) that the
-    # policy caused. Under "exclude_infra" an environment-masked row with one of
-    # these kinds votes; any other kind, or none, is an infrastructure failure.
-    # Exact match, namespaced "<server>:<kind>" names included. A recipe that
-    # sets this list replaces it, so list the defaults with any new name. The
-    # other policies ignore it.
+    # Which rows vote in the advantage statistics; loss masks are unchanged.
+    # See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    masked_reward_policy: Literal["include", "exclude_infra", "exclude"] = (
+        "exclude_infra"
+    )
+    # Gym failure kinds the policy caused; read only by "exclude_infra". Exact
+    # match. See the same guide section.
     policy_failure_kinds: list[str] = Field(
         default_factory=lambda: list(DEFAULT_POLICY_FAILURE_KINDS)
     )
@@ -1230,6 +1207,8 @@ def setup(
             validate_dataset_agent_coverage(
                 shard_set, {**train_splits, "validation": val_dataset}
             )
+            if (kinds := exclude_infra_policy_kinds(grpo_config)) is not None:
+                validate_policy_failure_kinds(shard_set, kinds)
         except BaseException:
             shard_set.shutdown()
             raise
@@ -3050,13 +3029,9 @@ def _binary_participation(loss_weights: torch.Tensor) -> torch.Tensor:
 
 
 def _votes_by_dataset_weight(grpo_config: GRPOConfig) -> bool:
-    """Whether ``grpo.masked_reward_policy`` lets every row with a nonzero dataset weight vote.
+    """True for ``include`` and ``exclude_infra``, which vote by dataset weight.
 
-    True for ``include`` and ``exclude_infra``: both take their population from
-    the dataset weight (``_include_valid_mask``). They differ only in the rows
-    the rollout builders give a weight of 0 under ``exclude_infra``
-    (``nemo_rl.experience.rollouts.infra_failure_flags``). False for
-    ``exclude``, which takes the rows with a nonzero loss weight.
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
     """
     return grpo_config.masked_reward_policy in ("include", "exclude_infra")
 
@@ -3064,15 +3039,9 @@ def _votes_by_dataset_weight(grpo_config: GRPOConfig) -> bool:
 def exclude_infra_policy_kinds(
     grpo_config: GRPOConfig | None,
 ) -> frozenset[str] | None:
-    """The policy-caused failure kinds the rollout builders keep under ``exclude_infra``.
+    """``grpo.policy_failure_kinds`` under ``exclude_infra``, else ``None``.
 
-    Under ``grpo.masked_reward_policy: exclude_infra`` the rollout and payload
-    builders give every environment-masked sample whose ``failure_kind`` is not
-    in ``grpo.policy_failure_kinds`` a dataset weight of 0 (see
-    ``nemo_rl.experience.rollouts.infra_failure_flags``). ``None`` (``include``,
-    ``exclude``, or a trainer without a GRPO config) leaves the weights alone;
-    ``exclude`` already keeps every environment-masked row out of the
-    statistics.
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
     """
     if grpo_config is None or grpo_config.masked_reward_policy != "exclude_infra":
         return None

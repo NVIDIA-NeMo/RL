@@ -106,6 +106,7 @@ from nemo_rl.environments.nemo_gym import should_use_nemo_gym
 from nemo_rl.experience import rollouts as rollouts_mod
 from nemo_rl.experience import sync_rollout_actor as sync_rollout_mod
 from nemo_rl.experience.interfaces import (
+    DEFAULT_POLICY_FAILURE_KINDS,
     FRONTIER_ORDINAL_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     NEXT_NEMO_GYM_TASK_INDEX_KEY,
@@ -369,12 +370,9 @@ def test_refit_returns_empty_metrics_when_synchronizer_returns_none() -> None:
 
 
 def test_exclude_infra_votes_like_include_on_rows_ingestion_keeps() -> None:
-    """exclude_infra differs from include only in the rows the rollout builders
-    zero; on everything else, every participation site sees include's rows.
+    """Apart from the rows ingestion zeroes, exclude_infra votes the same rows as include.
 
-    Rows: unmasked; env-masked with a policy-caused kind (weight kept);
-    truncated under overlong filtering; fractional weight; over-length prompt
-    (dataset weight 0); infrastructure failure (weight 0 from ingestion).
+    Rows: unmasked, policy-kind mask, truncated, fractional weight, over-length prompt, infra failure.
     """
     batch = BatchedDataDict(
         {
@@ -399,15 +397,10 @@ def test_exclude_infra_votes_like_include_on_rows_ingestion_keeps() -> None:
 
 @pytest.mark.nemo_gym
 def test_default_policy_failure_kinds_follow_gyms_shared_kind_list() -> None:
-    """A model-fault kind that Gym adds must reach the default or fail here.
-
-    The default is Gym's MODEL_FAULT_KINDS without the model-call kinds (the policy
-    server is part of the training setup) and without the kinds that only Gym's
-    evaluation gate derives (no producer emits them).
-    """
+    """A model-fault kind that Gym adds must reach the default or fail here."""
     from nemo_gym.core import failure_kinds
 
-    assert frozenset(grpo_mod.DEFAULT_POLICY_FAILURE_KINDS) == (
+    assert frozenset(DEFAULT_POLICY_FAILURE_KINDS) == (
         failure_kinds.MODEL_FAULT_KINDS & failure_kinds.FAILURE_KINDS
     ) - {failure_kinds.MODEL_REQUEST_ERROR, failure_kinds.MODEL_POLICY_RESPONSE_TIMEOUT}
 
@@ -4850,6 +4843,10 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     monkeypatch.setattr(
         grpo_mod, "validate_dataset_agent_coverage", lambda *_args, **_kwargs: None
     )
+    # The kind check also asks an actor over Ray; it has its own Gym-lane test.
+    monkeypatch.setattr(
+        grpo_mod, "validate_policy_failure_kinds", lambda *_args, **_kwargs: None
+    )
 
     dataset = MagicMock()
     dataset.__len__.return_value = 2
@@ -5198,6 +5195,8 @@ def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
     # The mock records the call so the wiring of the splits is asserted below.
     validate_coverage = MagicMock()
     monkeypatch.setattr(grpo_mod, "validate_dataset_agent_coverage", validate_coverage)
+    validate_kinds = MagicMock()
+    monkeypatch.setattr(grpo_mod, "validate_policy_failure_kinds", validate_kinds)
 
     master_config = mock_grpo_components["master_config"]
     master_config.policy["model_name"] = "test-model"
@@ -5256,6 +5255,10 @@ def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
     )
     validate_coverage.assert_called_once_with(
         nemo_gym_shard_set, {"train": dataset, "validation": None}
+    )
+    validate_kinds.assert_called_once_with(
+        nemo_gym_shard_set,
+        grpo_mod.exclude_infra_policy_kinds(master_config.grpo),
     )
 
 
@@ -5338,6 +5341,10 @@ def test_setup_refits_noncolocated_megatron_while_nemo_gym_waits(
     # over Ray, which a mock actor cannot answer; the check has its own tests.
     monkeypatch.setattr(
         grpo_mod, "validate_dataset_agent_coverage", lambda *_args, **_kwargs: None
+    )
+    # The kind check also asks an actor over Ray; it has its own Gym-lane test.
+    monkeypatch.setattr(
+        grpo_mod, "validate_policy_failure_kinds", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(grpo_mod.ray, "kill", ray_kill)
 
@@ -9933,17 +9940,11 @@ def test_trainers_never_let_over_length_prompts_vote(
     assert not torch.allclose(counterfactual[:2], advantages[0][response[0]])
 
 
-def _osworld_evaluator_error_batch(
+def _masked_row_without_kind_batch(
     mock_grpo_components, policy: str, evaluator_reward: float
 ) -> BatchedDataDict[Any]:
-    """aroshanghias's case on #4160, as NeMo-Gym ingestion delivers it.
-
-    One prompt group of three rollouts: rewards ``[1, 0]`` measured the
-    policy, and the third is an OSWorld evaluator error. OSWorld masks it
-    (``mask_sample``) with no ``failure_kind``, so its ``evaluator_reward``
-    measured nothing. ``mask_sample`` and the loss weights come from the real
-    rollout builder under ``policy``.
-    """
+    """One group of three: rewards ``[1, 0]`` measured the policy; the third is an
+    environment-masked row with no ``failure_kind``, built by the real rollout builder."""
     full_results = [
         {"reward": 1.0},
         {"reward": 0.0},
@@ -9996,17 +9997,8 @@ def _osworld_evaluator_error_batch(
 def test_trainers_infra_masked_reward_never_moves_valid_siblings(
     mock_grpo_components, monkeypatch: pytest.MonkeyPatch, train_func, policy: str
 ) -> None:
-    """Regression for #4160's follow-up: an environment-masked reward with no
-    policy-caused failure_kind cannot move its valid siblings' advantages.
-
-    Under ``exclude_infra`` and ``exclude`` the OSWorld evaluator
-    error stays out of the statistics on the legacy sync, async and
-    TransferQueue trainers, so its reward (0 or 1) leaves rows 0-1 unchanged.
-    ``include`` keeps #4160's behavior: every row votes, so the same
-    perturbation moves them (rewards ``[1, 1, 0]`` with the 0 invalid gave the
-    valid rows ``[0.5, 0.5]`` there). SingleController is pinned in
-    ``test_single_controller_actor.py``.
-    """
+    """Under exclude_infra and exclude, a masked row with no policy kind leaves its siblings' advantages unchanged;
+    under include it moves them. SingleController is covered in ``test_single_controller_actor.py``."""
     components = mock_grpo_components
     cfg = components["master_config"]
     cfg.grpo.masked_reward_policy = policy
@@ -10016,7 +10008,7 @@ def test_trainers_infra_masked_reward_never_moves_valid_siblings(
     policy_mock = components["policy"]
 
     def valid_row_advantages(evaluator_reward: float):
-        batch = _osworld_evaluator_error_batch(components, policy, evaluator_reward)
+        batch = _masked_row_without_kind_batch(components, policy, evaluator_reward)
         estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
         if train_func is grpo_train_sync:
             cfg.data_plane = {"enabled": True, "backend": "simple"}
@@ -10085,7 +10077,7 @@ def test_grpo_train_forwards_policy_failure_kinds_to_gym_rollout(
     cfg.logger.wandb_enabled = False
     cfg.logger.wandb = WandbConfig.model_construct()
     cfg.env = {}
-    batch = _osworld_evaluator_error_batch(mock_grpo_components, policy, 0.0)
+    batch = _masked_row_without_kind_batch(mock_grpo_components, policy, 0.0)
     policy_mock = mock_grpo_components["policy"]
     policy_mock.get_logprobs.side_effect = lambda data, **_kw: {
         "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)

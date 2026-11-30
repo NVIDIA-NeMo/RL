@@ -25,8 +25,9 @@ from nemo_rl.experience.dynamic_sampling import (
     voting_rewards_from_finalized,
     voting_rewards_from_record,
 )
+from nemo_rl.experience.interfaces import FAILURE_KIND
 from nemo_rl.experience.rollout_manager import RolloutManager
-from nemo_rl.experience.rollouts import FAILURE_KIND, infra_failure_flags
+from nemo_rl.experience.rollouts import infra_failure_flags
 
 _POLICY_FAILURE_KINDS = frozenset({"agent_timeout"})
 

@@ -126,6 +126,7 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
 )
 from nemo_rl.experience.rollout_manager import (
     RolloutManager,
@@ -2442,6 +2443,10 @@ def setup_single_controller(
                 validate_dataset_agent_coverage(
                     nemo_gym_shards, route_datasets, agent_names=dataset_agent_names
                 )
+                if not is_ppo_run(master_config) and (
+                    kinds := exclude_infra_policy_kinds(cast(GRPOConfig, algo_cfg))
+                ):
+                    validate_policy_failure_kinds(nemo_gym_shards, kinds)
                 env_handles["nemo_gym"] = cast(EnvironmentInterface, nemo_gym_shards)
                 setup_timing_metrics.nemo_gym_init_time_s = gym_time
     except BaseException:

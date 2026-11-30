@@ -81,6 +81,7 @@ from nemo_rl.environments.nemotron_utils import (
 from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
 from nemo_rl.experience.failures import GymRowFailure
 from nemo_rl.experience.interfaces import (
+    FAILURE_KIND,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
@@ -426,25 +427,12 @@ def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
     )
 
 
-# Top-level NeMo-Gym verify-response field naming why a sample failed, from the
-# shared vocabulary in nemo_gym/core/failure_kinds.py (or "<server>:<kind>").
-FAILURE_KIND = "failure_kind"
-
-
 def infra_failure_flags(
     extras: Iterable[dict[str, Any] | None], policy_failure_kinds: Collection[str]
 ) -> torch.Tensor:
-    """Return True for samples the environment masked for an infrastructure failure.
+    """True for each ``mask_sample`` sample whose ``failure_kind`` is missing or not in ``policy_failure_kinds``.
 
-    A sample is one when the environment flagged it with ``mask_sample`` (see
-    ``_mask_sample_flags``) and its verify response's top-level
-    ``failure_kind`` (NeMo-Gym ``BaseVerifyResponse``) is not one of
-    ``policy_failure_kinds`` (``grpo.policy_failure_kinds``) or is absent: a
-    judge, verifier, sandbox, session or transport failure, whose reward
-    measured nothing about the policy. Under ``grpo.masked_reward_policy:
-    exclude_infra`` the rollout builders give these samples a dataset weight of
-    0, so they never vote in the advantage statistics; they already carry no
-    loss through ``mask_sample``.
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
     """
     extras = [extra or {} for extra in extras]
     masked = _mask_sample_flags(extras).tolist()

@@ -1442,9 +1442,10 @@ def test_forest_rows_take_their_rollouts_infra_failure_flag(forest):
     # Under exclude_infra, every segment row of a flagged rollout gets a
     # sample_mask of 0; the rate counts rollouts, not rows.
     receipts, selections = [], []
-    for owner in ("group_g0", "group_g1"):
-        # Two independent roots give each rollout two segment rows.
-        records, _ = forest.capture([None, None], owner=owner)
+    for owner, roots in (("group_g0", [None]), ("group_g1", [None, None])):
+        # g1 has two segment rows and g0 one, so a per-row rate (2/3) would
+        # differ from the per-rollout rate (1/2) this test checks.
+        records, _ = forest.capture(roots, owner=owner)
         owner_receipt = receipt(records, terminal=records[-1])
         owner_receipt["capture_key"] = owner
         receipts.append(owner_receipt)
@@ -1463,9 +1464,9 @@ def test_forest_rows_take_their_rollouts_infra_failure_flag(forest):
     )
     assert result.metrics["infra_failure_sample_rate"] == 0.5
     assert result.reward_infra_failure == [False, True]
-    assert [tag["logical_slot"] for tag in result.meta.tags] == [0, 0, 1, 1]
+    assert [tag["logical_slot"] for tag in result.meta.tags] == [0, 1, 1]
     sample_mask = [
         forest.plane.rows["canonical", sample_id]["sample_mask"].item()
         for sample_id in result.meta.sample_ids
     ]
-    assert sample_mask == [1.0, 1.0, 0.0, 0.0]
+    assert sample_mask == [1.0, 0.0, 0.0]
