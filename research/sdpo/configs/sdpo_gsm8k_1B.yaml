@@ -270,8 +270,10 @@ data:
     dataset_name: gsm8k
     split: "test"
   default:
-    prompt_file: "../../examples/prompts/gsm8k.txt"  # relative to research/sdpo
-    system_prompt_file: null
+    # gsm8k.txt is an instruction block with no "{}" placeholder: as prompt_file
+    # it would replace the question. Paths are relative to research/sdpo.
+    prompt_file: null
+    system_prompt_file: "../../examples/prompts/gsm8k.txt"
     processor: "math_hf_data_processor"
     env_name: "math"
 

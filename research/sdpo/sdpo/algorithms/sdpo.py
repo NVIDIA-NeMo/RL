@@ -503,6 +503,23 @@ def _reprompt_rendered_prompt(
     )["input_ids"][0]
 
 
+def _flat_student_sequence(msg_log: list) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rollout as the student saw it, with a response-token mask (no teacher)."""
+    tokens = torch.cat([m["token_ids"] for m in msg_log], dim=0)
+    mask = torch.cat(
+        [
+            (
+                torch.ones_like(m["token_ids"])
+                if m["role"] == "assistant"
+                else torch.zeros_like(m["token_ids"])
+            )
+            for m in msg_log
+        ],
+        dim=0,
+    )
+    return tokens, mask
+
+
 def build_sdpo_teacher_data(
     message_logs: list,
     rewards: torch.Tensor,
@@ -518,6 +535,7 @@ def build_sdpo_teacher_data(
     env_feedback_template: str = _DEFAULT_ENV_FEEDBACK_TEMPLATE,
     combined_template: str = _DEFAULT_COMBINED_TEMPLATE,
     combined_success_template: str = _DEFAULT_COMBINED_SUCCESS_TEMPLATE,
+    max_total_sequence_length: Optional[int] = None,
 ) -> tuple[BatchedDataDict, torch.Tensor]:
     """Build teacher-input sequences for SDPO self-distillation.
 
@@ -551,6 +569,11 @@ def build_sdpo_teacher_data(
                       token_mask, sample_mask.
         sdpo_mask: bool tensor of shape [B], True for samples that have a
                    demonstration and will receive a distillation signal.
+
+    A teacher sequence (reprompted prompt + response) longer than
+    ``max_total_sequence_length`` cannot go through the policy forward, so
+    that sample gets no teacher (``sdpo_mask`` False) and is flagged in
+    ``teacher_data["teacher_too_long"]``.
     """
     B = len(message_logs)
     P = B // num_generations
@@ -558,7 +581,14 @@ def build_sdpo_teacher_data(
     teacher_input_ids_list: list[torch.Tensor] = []
     teacher_token_mask_list: list[torch.Tensor] = []
     sdpo_mask = torch.zeros(B, dtype=torch.bool)
+    teacher_too_long = torch.zeros(B, dtype=torch.bool)
     gen_suffix = _generation_prompt_suffix(tokenizer)
+
+    def _fits(prompt_ids: torch.Tensor, response_tokens: torch.Tensor) -> bool:
+        return (
+            max_total_sequence_length is None
+            or len(prompt_ids) + len(response_tokens) <= max_total_sequence_length
+        )
 
     for p in range(P):
         start = p * num_generations
@@ -679,6 +709,13 @@ def build_sdpo_teacher_data(
             prompt_ids = _reprompt_rendered_prompt(
                 msg_log, tpl, tpl_kwargs, tokenizer, gen_suffix, max_reprompt_len
             )
+            if prompt_ids is not None and not _fits(prompt_ids, response_tokens):
+                sdpo_mask[start + i] = False
+                teacher_too_long[start + i] = True
+                flat_tokens, flat_mask = _flat_student_sequence(msg_log)
+                teacher_input_ids_list.append(flat_tokens)
+                teacher_token_mask_list.append(flat_mask)
+                continue
             if prompt_ids is not None:
                 teacher_input_ids_list.append(
                     torch.cat([prompt_ids.cpu(), response_tokens.cpu()])
@@ -753,6 +790,14 @@ def build_sdpo_teacher_data(
                 teacher_token_mask_list.append(flat_mask)
                 continue
 
+            if not _fits(prompt_ids, response_tokens):
+                sdpo_mask[start + i] = False
+                teacher_too_long[start + i] = True
+                flat_tokens, flat_mask = _flat_student_sequence(msg_log)
+                teacher_input_ids_list.append(flat_tokens)
+                teacher_token_mask_list.append(flat_mask)
+                continue
+
             # Teacher sequence = reprompted prompt + original response
             teacher_seq = torch.cat([prompt_ids.cpu(), response_tokens.cpu()])
             prompt_mask = torch.zeros(len(prompt_ids), dtype=torch.long)
@@ -793,6 +838,7 @@ def build_sdpo_teacher_data(
             "input_lengths": teacher_input_lengths,
             "token_mask": teacher_token_mask,
             "sample_mask": torch.ones(B, dtype=torch.float32),
+            "teacher_too_long": teacher_too_long,
         }
     )
 
@@ -1502,11 +1548,27 @@ def sdpo_train(
                         env_feedback_template=env_feedback_template,
                         combined_template=combined_template,
                         combined_success_template=combined_success_template,
+                        max_total_sequence_length=policy_cfg[
+                            "max_total_sequence_length"
+                        ],
                     )
                     teacher_data.to("cpu")
+                    # Not a model input: keep it out of the teacher forward.
+                    teacher_too_long = teacher_data.pop("teacher_too_long")
 
                 frac_with_demo = sdpo_mask.float().mean().item()
                 metrics["sdpo/frac_with_demo_pre_train"] = frac_with_demo
+                metrics["sdpo/frac_teacher_too_long"] = (
+                    teacher_too_long.float().mean().item()
+                )
+                if teacher_too_long.any():
+                    print(
+                        f"  SDPO: {int(teacher_too_long.sum())} teacher sequences exceed "
+                        f"max_total_sequence_length "
+                        f"({policy_cfg['max_total_sequence_length']}); those samples "
+                        "get no distillation signal this step.",
+                        flush=True,
+                    )
                 print(
                     f"  SDPO: {sdpo_mask.sum().item()}/{len(sdpo_mask)} samples "
                     f"have demonstrations ({100 * frac_with_demo:.1f}%)",

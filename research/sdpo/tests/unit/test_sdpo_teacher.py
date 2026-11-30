@@ -577,3 +577,36 @@ def test_project_student_topk_truncates_to_shorter_response():
     assert torch.equal(gather[0, 2], student_topk_indices[0, 1])
     assert torch.equal(gather[0, 3], student_topk_indices[0, 2])
     assert torch.all(gather[0, [0, 1, 4, 5]] == 0)
+
+
+def test_teacher_longer_than_max_total_sequence_length_gets_no_signal():
+    # The teacher prompt adds the solution, so prompt + response can exceed the
+    # policy's max sequence length even when the student rollout fits.
+    tok = _ChatMLStubTokenizer()
+    logs = [
+        _make_msg_log("What is 2+2?", "five"),
+        _make_msg_log("What is 2+2?", "four"),
+    ]
+    student_len = len(logs[0][0]["token_ids"]) + len(logs[0][1]["token_ids"])
+    kwargs = dict(
+        message_logs=logs,
+        rewards=torch.tensor([0.0, 1.0]),
+        num_generations=2,
+        tokenizer=tok,
+        success_reward_threshold=1.0,
+        reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
+    )
+
+    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+        **kwargs, max_total_sequence_length=student_len
+    )
+    assert sdpo_mask.tolist() == [False, False]
+    assert teacher_data["teacher_too_long"].tolist() == [True, True]
+    # No teacher: the sequence is the student's own rollout, so it still fits.
+    assert int(teacher_data["input_lengths"][0]) == student_len
+
+    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+        **kwargs, max_total_sequence_length=10_000
+    )
+    assert sdpo_mask.tolist() == [True, True]
+    assert teacher_data["teacher_too_long"].tolist() == [False, False]
