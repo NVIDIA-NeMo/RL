@@ -209,3 +209,23 @@ def test_rows_in_another_order_than_the_driver_packed_raise() -> None:
 
     with pytest.raises(ValueError, match="starts with other tokens"):
         _microbatches(data, cfg)
+
+
+@pytest.mark.usefixtures("needs_cuda")
+def test_microbatch_without_a_dependent_row_is_an_ordinary_pack() -> None:
+    cfg = _policy_cfg()
+    groups = [
+        ([11, 12, 13, 14], [[101], [102]]),
+        ([21, 22, 23, 24, 25], [[201]]),
+        ([31, 32, 33, 34, 35, 36], [[301]]),
+    ]
+    # The first three rows fill one microbatch; the row of the last prompt is alone.
+    data = _packed_rows(groups, cfg, max_tokens=13)
+    assert data[SHARED_PREFIX].tolist() == [0, 3, 0, 0]
+
+    shared, ordinary = _microbatches(data, cfg)
+
+    assert shared.data_dict[SHARED_PREFIX].tolist() == [0, 3, 0]
+    assert shared.packed_seq_params.seq_prefix.tolist() == [-1, 0, -1]
+    assert SHARED_PREFIX not in ordinary.data_dict
+    assert ordinary.packed_seq_params.seq_prefix is None

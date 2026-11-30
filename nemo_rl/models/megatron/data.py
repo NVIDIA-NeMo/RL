@@ -275,6 +275,9 @@ def make_processed_microbatch_iterator(
         # Move to GPU
         data_dict = data_dict.to("cuda")
 
+        if SHARED_PREFIX in data_dict and not data_dict[SHARED_PREFIX].any():
+            # Nothing is shared: without the fields Megatron-LM runs an ordinary pack.
+            del data_dict[SHARED_PREFIX]
         shared_prefix = data_dict[SHARED_PREFIX] if SHARED_PREFIX in data_dict else None
         if shared_prefix is not None:
             if delegate_pack_to_model:
