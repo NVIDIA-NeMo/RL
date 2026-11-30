@@ -824,7 +824,11 @@ bash tests/functional/data_plane_simple_checkpoint_cpu.sh
 
 Nixl capture reuses the controller capture above, so the controller is not saved
 inside the barrier. It holds each unit's published blobs (the hold `save_shard`
-uses) and writes the existing `nixl_store/` layout. With
+uses) and writes the `nixl_store/` layout. Each unit writes its blob index to
+`unit-<id>.shard.index` (msgpack) on its own disk. The index grows with the number
+of blobs, so it does not pass through Ray or the driver, and `manifest.json`
+holds only file names and blob counts. This is layout version 3: a version 2
+checkpoint (index inside `manifest.json`) is rejected on load. With
 `data_plane.nixl.async_checkpoint` true, the adapter patches the controller
 before `tq.init`, as it does for SimpleStorage. While a capture is retained, the caller
 may put new keys. It must not update or clear a key of the cut until `release()`.

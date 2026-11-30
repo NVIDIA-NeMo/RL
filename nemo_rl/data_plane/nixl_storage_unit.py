@@ -1027,13 +1027,15 @@ class NixlStorageUnit:  # pragma: no cover
 
     # ------------------------------------------------------------------ checkpoint (A2)
     def save_shard(self, path: str) -> dict[str, Any]:
-        """Dump every live blob back to back into ``path``, its live keys into ``path + ".rows"``.
+        """Dump every live blob back to back into ``path``, their index into ``path + ".index"``.
 
-        Returns ``{"blobs": {blob_id: [off_in_file, nbytes, refs]}, "nbytes":
-        total, "clears_during_save": n}``. The rows file maps each blob to the
-        ``gidx@field`` keys the row index points at it with; a blob's own
-        embedded index may still list overwritten or cleared keys, which a
-        restore must not bring back.
+        Returns ``{"nblobs": n, "nbytes": total, "clears_during_save": n}``. The
+        index file (msgpack) maps ``blob_id`` to ``[off_in_file, nbytes, refs,
+        live_keys]``. The live keys are the ``gidx@field`` keys the row index
+        points at that blob with; a blob's own embedded index may still list
+        overwritten or cleared keys, which a restore must not bring back. The
+        index stays on this unit's disk: it can be large, so it never travels
+        through Ray.
 
         The snapshot is taken under the unit lock; the file I/O runs without it
         (blocking syscalls, design §2.5), so puts, reads and clears keep being
@@ -1053,7 +1055,7 @@ class NixlStorageUnit:  # pragma: no cover
                 self.checkpointing = True
                 self.clears_during_save = 0
                 held, live = self._take_holds()
-            index, pos = self._write_shard(path, held, live)
+            nblobs, pos = self._write_shard(path, held, live)
         finally:
             with self._mu:
                 self._drop_holds(held)
@@ -1066,7 +1068,7 @@ class NixlStorageUnit:  # pragma: no cover
                 self.unit_id,
                 clears,
             )
-        return {"blobs": index, "nbytes": pos, "clears_during_save": clears}
+        return {"nblobs": nblobs, "nbytes": pos, "clears_during_save": clears}
 
     # Two-phase save_shard. After the cut the caller may put NEW keys, but must not
     # update or clear a key of the cut until release (TQ does not support clears
@@ -1087,7 +1089,7 @@ class NixlStorageUnit:  # pragma: no cover
         """Write the blobs held under ``token``; raises if a key of the cut changed."""
         with self._mu:
             held, live = self._captures[token]
-        index, pos = self._write_shard(path, held, live)
+        nblobs, pos = self._write_shard(path, held, live)
         with self._mu:
             if self._cut_disturbed:
                 raise RuntimeError(
@@ -1095,7 +1097,7 @@ class NixlStorageUnit:  # pragma: no cover
                     "or cleared before release(); callers must not do that while a "
                     "capture is retained"
                 )
-        return {"blobs": index, "nbytes": pos, "clears_during_save": 0}
+        return {"nblobs": nblobs, "nbytes": pos, "clears_during_save": 0}
 
     def release_shard(self, token: str) -> None:
         """Drop the holds of ``token``; idempotent."""
@@ -1136,9 +1138,12 @@ class NixlStorageUnit:  # pragma: no cover
         path: str,
         held: list[tuple[str, BlobRec, int]],
         live: dict[str, list[str]],
-    ) -> tuple[dict[str, list[int]], int]:
-        """Write the held blobs to ``path`` and their live keys to ``path + ".rows"``."""
-        index: dict[str, list[int]] = {}
+    ) -> tuple[int, int]:
+        """Write the held blobs to ``path`` and their index to ``path + ".index"``.
+
+        Returns the blob count and the byte size of ``path``.
+        """
+        index: dict[str, list[Any]] = {}
         tmp = path + ".tmp"
         pos = 0
         view = memoryview(self.slab)
@@ -1168,41 +1173,44 @@ class NixlStorageUnit:  # pragma: no cover
                             _copy_out(fd, f, rec.nbytes)
                         finally:
                             _close(fd)
-                index[b] = [pos, rec.nbytes, refs]
+                index[b] = [pos, rec.nbytes, refs, live.get(b, [])]
                 pos += rec.nbytes
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
-        rows = {b: live.get(b, []) for b, _, _ in held}
         with open(tmp, "wb") as f:
-            f.write(msgspec.msgpack.encode(rows))
+            f.write(msgspec.msgpack.encode(index))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path + ".rows")
-        return index, pos
+        os.replace(tmp, path + ".index")
+        return len(index), pos
 
     def load_shard(
-        self, path: str, blobs: dict[str, list[int]], spill: bool = False
+        self, path: str, blob_ids: list[str] | None = None, spill: bool = False
     ) -> dict[str, list[str]]:
-        """Read ``blobs`` (``blob_id -> [off_in_file, nbytes, refs]``) from ``path`` into fresh regions.
+        """Read the blobs ``blob_ids`` (all of them if None) of ``path`` into fresh regions.
 
-        Blobs that do not fit are returned under ``failed`` so the caller can
-        ask this unit again with ``spill``; already-present blobs count as
-        loaded. With ``spill`` and the SSD tier on, a blob the put area cannot
-        take goes to a file instead, as a spilled put would (the caller asks for
-        that only after a RAM-only pass on every unit, ``_load_in_place``).
+        The offsets and live keys come from ``path + ".index"`` (see
+        :meth:`save_shard`). Blobs that do not fit are returned under ``failed``
+        so the caller can ask this unit again with ``spill``; already-present
+        blobs count as loaded. With ``spill`` and the SSD tier on, a blob the
+        put area cannot take goes to a file instead, as a spilled put would
+        (the caller asks for that only after a RAM-only pass on every unit,
+        ``_load_in_place``).
 
         Regions are allocated under the unit lock but filled without it; a
         blob is published only once its bytes are in place, and only with the
-        keys ``path + ".rows"`` lists as live (see :meth:`save_shard`).
+        keys the index lists as live.
         """
         loaded: list[str] = []
         failed: list[str] = []
         view = memoryview(self.slab)
-        with open(path + ".rows", "rb") as rf:
-            live = {b: set(ks) for b, ks in msgspec.msgpack.decode(rf.read()).items()}
+        with open(path + ".index", "rb") as rf:
+            index = msgspec.msgpack.decode(rf.read())
+        blobs = {b: index[b] for b in (index if blob_ids is None else blob_ids)}
+        live = {b: set(ent[3]) for b, ent in blobs.items()}
         with open(path, "rb", buffering=0) as f:
-            for b, (off, nbytes, _refs) in blobs.items():
+            for b, (off, nbytes, _refs, _keys) in blobs.items():
                 nbytes = int(nbytes)
                 with self._mu:
                     if b in self.blobs:

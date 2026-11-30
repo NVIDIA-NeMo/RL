@@ -45,6 +45,11 @@ def _value(data) -> bytes:
     return data[: blob_format._footer(memoryview(data))[0]]
 
 
+def _index(tmp_path, name: str = "unit-0.shard") -> dict:
+    """The unit's index file: blob_id -> [off, nbytes, refs, live keys]."""
+    return msgspec.msgpack.decode((tmp_path / f"{name}.index").read_bytes())
+
+
 def _lock_is_free(u) -> bool:
     """True if another thread can take the unit lock right now."""
     got = []
@@ -85,7 +90,7 @@ def test_blob_released_mid_save_is_copied_then_freed(tmp_path, monkeypatch):
     assert out["clears_during_save"] == 1
     assert not u.checkpointing and not u._released_held
     data = (tmp_path / "unit-0.shard").read_bytes()
-    off_b, n_b, _ = out["blobs"]["b"]
+    off_b, n_b, _, _ = _index(tmp_path)["b"]
     assert set(_value(data[off_b : off_b + n_b])) == {0xBB}
 
 
@@ -122,9 +127,9 @@ def test_release_outside_a_save_frees_at_once():
 def test_load_shard_fills_regions_outside_the_lock(tmp_path):
     src = _unit()
     _put(src, "a", 4096, 0x5A)
-    out = src.save_shard(str(tmp_path / "s"))
+    src.save_shard(str(tmp_path / "s"))
     dst = _unit()
-    res = dst.load_shard(str(tmp_path / "s"), out["blobs"])
+    res = dst.load_shard(str(tmp_path / "s"))
     assert res == {"loaded": ["a"], "failed": []}
     rec = dst.blobs["a"]
     assert set(_value(dst.slab[rec.off : rec.off + rec.nbytes])) == {0x5A}
@@ -133,11 +138,13 @@ def test_load_shard_fills_regions_outside_the_lock(tmp_path):
 
 def test_load_shard_short_read_frees_its_region(tmp_path):
     (tmp_path / "s").write_bytes(b"\x00" * 100)
-    (tmp_path / "s.rows").write_bytes(msgspec.msgpack.encode({"a": [key_of("a")]}))
+    (tmp_path / "s.index").write_bytes(
+        msgspec.msgpack.encode({"a": [0, 4096, 1, [key_of("a")]]})
+    )
     u = _unit()
     free_before = u.alloc_.free_bytes
     with pytest.raises(IOError, match="short read"):
-        u.load_shard(str(tmp_path / "s"), {"a": [0, 4096, 1]})
+        u.load_shard(str(tmp_path / "s"), ["a"])
     assert u.alloc_.free_bytes == free_before and "a" not in u.blobs
 
 
@@ -148,13 +155,14 @@ def test_two_phase_capture_ignores_new_key_puts(tmp_path):
     assert u.capture_shard("t") == 0
     _put(u, "c", 4096, 0xCC)  # a put of a new key after the cut is not in the cut
     out = u.persist_shard("t", str(tmp_path / "unit-0.shard"))
-    assert set(out["blobs"]) == {"a", "b"}
+    index = _index(tmp_path)
+    assert set(index) == {"a", "b"} and out["nblobs"] == 2
+    assert "blobs" not in out  # the index stays on the unit's disk
     assert out["clears_during_save"] == 0
     data = (tmp_path / "unit-0.shard").read_bytes()
-    off_b, n_b, _ = out["blobs"]["b"]
+    off_b, n_b, _, _ = index["b"]
     assert set(_value(data[off_b : off_b + n_b])) == {0xBB}
-    rows = msgspec.msgpack.decode((tmp_path / "unit-0.shard.rows").read_bytes())
-    assert rows["a"] == [key_of("a")] and rows["b"] == [key_of("b")]
+    assert index["a"][3] == [key_of("a")] and index["b"][3] == [key_of("b")]
     u.release_shard("t")
     u.release_shard("t")  # idempotent
     assert all(rec.holds == 0 for rec in u.blobs.values())

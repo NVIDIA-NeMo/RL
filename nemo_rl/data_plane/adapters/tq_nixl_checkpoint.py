@@ -14,8 +14,10 @@
 """Checkpoint save / restore for the NixlStore backend (``NixlStorageManager``).
 
 TransferQueue saves the controller first and storage second, and restores
-storage first. Storage state is each unit's live blobs plus, per blob, the
-``gidx@field`` keys its row index points at it with. Rows are index-addressed
+storage first. Storage state is each unit's live blobs plus an index of them:
+per blob, its offset, size and the ``gidx@field`` keys its row index points at
+it with. Each unit writes its index to its own disk, so it never passes through
+Ray or the driver (it grows with the number of blobs). Rows are index-addressed
 (row ``gidx`` lives on unit ``unit_ids[gidx % N]``), so:
 
 - same unit count: unit ``k`` reloads ``unit-k.shard`` into itself;
@@ -24,11 +26,13 @@ storage first. Storage state is each unit's live blobs plus, per blob, the
 
 Layout under ``<checkpoint_dir>/nixl_store/``::
 
-    manifest.json        {"version": 2, "unit_ids": [...], "shards": [...]}
-    unit-<id>.shard      live blobs of one unit, back to back
-    unit-<id>.shard.rows msgpack {blob_id: [live gidx@field keys]}
+    manifest.json         {"version": 3, "unit_ids": [...], "shards": [...]}; a shard
+                          entry holds only unit_id, file, nbytes, nblobs
+    unit-<id>.shard       live blobs of one unit, back to back
+    unit-<id>.shard.index msgpack {blob_id: [off, nbytes, refs, [live gidx@field keys]]}
 
-Version 1 checkpoints (locations kept in the TQ controller) are rejected.
+Versions 1 (locations kept in the TQ controller) and 2 (blob index inside
+manifest.json) are rejected.
 
 Callers must be quiescent: TQ's checkpoint runs under NeMo-RL's lifecycle
 guard, so no put/get/clear is in flight while a shard is written.
@@ -70,10 +74,10 @@ MANIFEST = "manifest.json"
 # Checkpoint layout version: written to manifest.json, and load rejects any other
 # value. Bump it when an older build could not read a new checkpoint correctly:
 # a manifest key added, renamed or given a new meaning; a change to how
-# unit-<id>.shard or its .rows file is laid out; or a change to where rows live
+# unit-<id>.shard or its .index file is laid out; or a change to where rows live
 # (row gidx on unit_ids[gidx % N]). Changes inside one blob are covered by
 # blob_format.VERSION instead.
-VERSION = 2
+VERSION = 3
 
 
 def _root(checkpoint_dir: str | os.PathLike) -> Path:
@@ -117,7 +121,7 @@ def _shard_entry(unit_id: int, result: dict[str, Any]) -> dict[str, Any]:
         "unit_id": unit_id,
         "file": f"unit-{unit_id}.shard",
         "nbytes": result["nbytes"],
-        "blobs": result["blobs"],
+        "nblobs": int(result["nblobs"]),
         "clears_during_save": int(result.get("clears_during_save", 0)),
     }
 
@@ -246,18 +250,20 @@ def load_storage_checkpoint(
 def _load_in_place(store: UnitSlabStore, root: Path, manifest: dict[str, Any]) -> None:
     """Same unit table: unit ``k`` reloads its own shard (RAM first, then its SSD tier)."""
     shards = {int(s["unit_id"]): s for s in manifest["shards"]}
-    pending = {u: dict(s["blobs"]) for u, s in shards.items()}
+    # Blob ids still to load per unit: None means every blob of its shard.
+    pending: dict[int, list[str] | None] = {
+        u: (None if s["nblobs"] else []) for u, s in shards.items()
+    }
     for spill in (False, True):
         futs = {
             u: _unit_actor(store, u).load_shard.remote(
                 str(root / shards[u]["file"]), pending[u], spill
             )
             for u in shards
-            if pending[u]
+            if pending[u] is None or pending[u]
         }
         for u, f in futs.items():
-            r = ray.get(f)
-            pending[u] = {b: pending[u][b] for b in r["failed"]}
+            pending[u] = ray.get(f)["failed"]
     for u, left in pending.items():
         if left:
             raise UnitFull(
@@ -269,11 +275,11 @@ def _load_rerouted(client: Any, root: Path, manifest: dict[str, Any]) -> None:
     """A different unit table: re-put each shard's live keys through the client."""
     for s in manifest["shards"]:
         path = str(root / s["file"])
-        with open(path + ".rows", "rb") as rf:
-            live = {b: set(ks) for b, ks in msgspec.msgpack.decode(rf.read()).items()}
+        with open(path + ".index", "rb") as rf:
+            index = msgspec.msgpack.decode(rf.read())
         with open(path, "rb") as f:
-            for b, (off, nbytes, _refs) in s["blobs"].items():
-                keep = live.get(b, set())
+            for b, (off, nbytes, _refs, keys) in index.items():
+                keep = set(keys)
                 if not keep:
                     continue
                 f.seek(int(off))

@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 
 from nemo_rl.data_plane.adapters import tq_nixl_checkpoint as ckpt
@@ -108,7 +109,12 @@ def test_capture_persist_release_layout(cluster, tmp_path):
     manifest = json.loads((path / "nixl_store" / ckpt.MANIFEST).read_text())
     assert manifest["version"] == ckpt.VERSION and manifest["unit_ids"] == [0, 1]
     assert [s["unit_id"] for s in manifest["shards"]] == [0, 1]
-    assert set(manifest["shards"][0]["blobs"]) == {"a"}  # still in the cut
+    assert manifest["shards"][0]["nblobs"] == 1  # still in the cut, not the new key
+    assert "blobs" not in manifest["shards"][0]  # the index is on the unit's disk
+    index = msgspec.msgpack.decode(
+        (path / "nixl_store/unit-0.shard.index").read_bytes()
+    )
+    assert set(index) == {"a"}
     assert json.loads((path / "metadata.json").read_text()) == {
         "storage_saved": True,
         "user_metadata": {"step": 3},
@@ -267,7 +273,7 @@ def test_persist_and_release_timeouts_keep_the_holds_until_the_write_settles(
     assert client.controller.views
     with pytest.raises(RuntimeError, match="single-attempt"):
         cap.persist()
-    pending.set_result({"blobs": {}, "nbytes": 0})  # the write settles
+    pending.set_result({"nblobs": 0, "nbytes": 0})  # the write settles
     cap.release()
     assert all(not u._captures for u in units) and not client.controller.views
     assert not (tmp_path / "dp" / "metadata.json").exists()
@@ -311,7 +317,7 @@ def test_partial_persist_submission_keeps_the_holds_until_the_early_write_settle
     with pytest.raises(TimeoutError, match="timed out"):
         cap.release()  # must not drop the holds under the running write
     assert units[0]._captures and units[1]._captures
-    pending.set_result({"blobs": {}, "nbytes": 0})  # the early write settles
+    pending.set_result({"nblobs": 0, "nbytes": 0})  # the early write settles
     cap.release()
     assert all(not u._captures for u in units) and not client.controller.views
     assert not (tmp_path / "dp" / "metadata.json").exists()

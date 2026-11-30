@@ -124,8 +124,14 @@ def test_save_on_3_restore(ray_cluster, tmp_path_factory, restore_units):
     meta = json.loads((ckpt / "metadata.json").read_text())
     assert meta["storage_saved"] is True
     manifest = json.loads((ckpt / "nixl_store" / "manifest.json").read_text())
-    assert manifest["version"] == 2 and manifest["unit_ids"] == [0, 1, 2]
+    assert manifest["version"] == 3 and manifest["unit_ids"] == [0, 1, 2]
     assert len(manifest["shards"]) == 3
+    # The blob index stays on each unit's disk: the manifest holds only counts.
+    assert all("blobs" not in s and s["nblobs"] >= 0 for s in manifest["shards"])
+    store_dir = ckpt / "nixl_store"
+    assert all(
+        (store_dir / (s["file"] + ".index")).exists() for s in manifest["shards"]
+    )
     _teardown(tq, conf)
 
     # "restart": fresh actors, fresh controller
@@ -215,20 +221,21 @@ def test_in_place_restore_sends_every_shard_before_waiting_then_spills(monkeypat
     events: list[tuple] = []
 
     class Unit:
-        def __init__(self, u, room):
+        def __init__(self, u, room, ids):
             self.u, self.room = u, room
+            self.ids = ids  # the blobs of this unit's index file
             self.load_shard = SimpleNamespace(remote=self._load)
 
-        def _load(self, path, blobs, spill):
+        def _load(self, path, blob_ids, spill):
             events.append(("send", self.u, spill))
             loaded, failed = [], []
-            for b in blobs:
+            for b in self.ids if blob_ids is None else blob_ids:
                 ok = spill or self.room > 0
                 self.room -= ok and not spill
                 (loaded if ok else failed).append(b)
             return {"loaded": loaded, "failed": failed}
 
-    units = {0: Unit(0, room=1), 1: Unit(1, room=10)}
+    units = {0: Unit(0, room=1, ids=["a", "b"]), 1: Unit(1, room=10, ids=["c"])}
 
     def get(x):
         events.append(("wait",))
@@ -239,12 +246,8 @@ def test_in_place_restore_sends_every_shard_before_waiting_then_spills(monkeypat
     manifest = {
         "unit_ids": [0, 1],
         "shards": [
-            {
-                "unit_id": 0,
-                "file": "unit-0.shard",
-                "blobs": {"a": [0, 8, 1], "b": [8, 8, 1]},
-            },
-            {"unit_id": 1, "file": "unit-1.shard", "blobs": {"c": [0, 8, 1]}},
+            {"unit_id": 0, "file": "unit-0.shard", "nblobs": 2},
+            {"unit_id": 1, "file": "unit-1.shard", "nblobs": 1},
         ],
     }
     ck._load_in_place(None, Path("/ckpt"), manifest)

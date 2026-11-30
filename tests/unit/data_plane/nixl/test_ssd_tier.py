@@ -22,6 +22,7 @@ import os
 import threading
 import time
 
+import msgspec
 import pytest
 
 from nemo_rl.data_plane import nixl_storage_unit
@@ -553,17 +554,24 @@ def _fill_of(b):
     return int(b[1:]) + 1
 
 
+def _index(tmp_path) -> dict:
+    """The index file save_shard wrote: blob_id -> [off, nbytes, refs, live keys]."""
+    return msgspec.msgpack.decode((tmp_path / "s.index").read_bytes())
+
+
 def test_checkpoint_saves_put_area_and_disk_blobs(tmp_path):
     u = _unit(tmp_path / "u")
     _spilled(u)
     fds = _open_fds(u)
     res = u.save_shard(str(tmp_path / "s"))
     assert _open_fds(u) == fds  # each dup'd fd is closed after its copy
-    assert sorted(res["blobs"]) == [f"b{i}" for i in range(8)]
+    index = _index(tmp_path)
+    assert sorted(index) == [f"b{i}" for i in range(8)] and res["nblobs"] == 8
     raw = (tmp_path / "s").read_bytes()
     assert res["nbytes"] == len(raw) == 8 * BLOB
-    for b, (off, n, refs) in res["blobs"].items():
+    for b, (off, n, refs, keys) in index.items():
         assert set(_value(raw[off : off + n])) == {_fill_of(b)} and refs == 1
+        assert keys == [key_of(b)]
     assert all(r.holds == 0 for r in u.blobs.values())
 
 
@@ -603,8 +611,9 @@ def test_checkpoint_copies_a_published_spill_from_its_io_copy(tmp_path, monkeypa
     assert entered.wait(5)  # the file is being written: the IO copy is the source
     res = u.save_shard(str(tmp_path / "s"))
     go.set()
-    assert len(res["blobs"]) == 7
-    off, n, _ = res["blobs"]["s"]
+    index = _index(tmp_path)
+    assert len(index) == res["nblobs"] == 7
+    off, n, _refs, _keys = index["s"]
     assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
 
 
@@ -632,15 +641,15 @@ def test_a_held_io_copy_is_not_evicted_while_the_checkpoint_copies_it(tmp_path):
 def test_restore_spills_only_when_asked_and_reads_back(tmp_path):
     src = _unit(tmp_path / "a")
     _spilled(src)
-    res = src.save_shard(str(tmp_path / "s"))
+    src.save_shard(str(tmp_path / "s"))
     dst = _unit(tmp_path / "b")
-    first = dst.load_shard(str(tmp_path / "s"), res["blobs"])
+    first = dst.load_shard(str(tmp_path / "s"))
     assert len(first["loaded"]) == 6 and len(first["failed"]) == 2  # RAM only
-    left = {b: res["blobs"][b] for b in first["failed"]}
+    left = first["failed"]
     second = dst.load_shard(str(tmp_path / "s"), left, spill=True)
     assert sorted(second["loaded"]) == sorted(left) and not second["failed"]
     assert dst.stats()["disk_only_blobs"] == 2
-    for b in res["blobs"]:
+    for b in _index(tmp_path):
         data, pin = _read(dst, b)
         assert set(data) == {_fill_of(b)}, b
         dst.unpin(pin)
@@ -651,18 +660,18 @@ def test_restore_with_a_full_disk_leaves_the_blob_to_another_unit(
 ):
     src = _unit(tmp_path / "a")
     _spilled(src)
-    res = src.save_shard(str(tmp_path / "s"))
+    src.save_shard(str(tmp_path / "s"))
     dst = _unit(tmp_path / "b")
-    _fill(dst)  # put area full
+    for i in range(6):  # put area full, with ids the shard does not use
+        _put(dst, f"x{i}", i + 1)
 
     def no_space(*a):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(nixl_storage_unit.os, "pwrite", no_space)
-    blobs = {f"r{b}": v for b, v in res["blobs"].items()}
-    out = dst.load_shard(str(tmp_path / "s"), blobs, spill=True)
+    out = dst.load_shard(str(tmp_path / "s"), spill=True)
     assert not out["loaded"] and len(out["failed"]) == 8
-    assert not any(b.startswith("r") for b in dst.blobs)
+    assert not any(b.startswith("b") for b in dst.blobs)
 
 
 # ------------------------------------------------------------------ client
