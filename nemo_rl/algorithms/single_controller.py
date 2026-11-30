@@ -30,9 +30,13 @@ Data flow:
                  → trainer.begin/train_microbatches/finish_train_step (split API,
                      driver-side TQPolicy via asyncio.to_thread)
                      Trainer → dp_client.get_samples(...)   (via its own client)
-                 → early policy refit (PPO, separate generation GPUs)
-                 → _value_train_epochs(full_batch_meta) (PPO only)
-                     → value.train_from_meta(...)
+                     With ppo.stream_value_training, the critic also accumulates
+                     via value.train_microbatches_from_meta(...) alongside policy
+                     backward on dedicated value GPUs.
+                 → policy commit and early refit (PPO, separate generation GPUs)
+                     Value streaming overlaps these with critic commit/replay;
+                     otherwise critic epochs start after policy refit.
+                 → join policy and critic work (PPO only)
                      Value → dp_client.get_samples(...)     (via its own client)
                  → dp_client.clear_samples(...)             ← SC clears after train
   _sync_weights  → WeightSynchronizer.sync_weights()
@@ -3064,12 +3068,14 @@ class SingleControllerActor:
                     run concurrently with dedicated value GPUs, sequentially
                     when the models share GPUs. Shared-GPU policy state is parked
                     on CPU for the critic; pending gradients stay on GPU.
-                c. _advantage_stage.
+                b. _advantage_stage.
             3. Train on the chunk.
                 a. Policy model: train_microbatches_from_meta accumulates gradients.
                 b. Full-batch PPO closes each actor epoch here (kept for ppo_epochs > 1);
                     streaming PPO and GRPO accumulate across chunks and close the policy
                     step in 5. Streaming PPO requires ppo.ppo_epochs=1.
+                c. With ppo.stream_value_training, the critic accumulates its first
+                    epoch alongside policy backward on dedicated value GPUs.
             4. Close the chunk. Collect sample lags and refresh the dispatch tally. The
                 consumed rows stay in TQ: staged capture deltas are read by the policy
                 workers during 3, so nothing is cleared until the step closes.
@@ -3078,8 +3084,11 @@ class SingleControllerActor:
                 a. finish_train_step all_reduces the accumulated policy gradients,
                     rescales, and runs optimizer.step, unless full-batch PPO already
                     closed its actor epochs in 3.
-                b. PPO refits separate generation GPUs early, then runs all
-                    ppo.critic_ppo_epochs on the concatenated full batch.
+                b. PPO refits separate generation GPUs early. With
+                    ppo.stream_value_training, critic commit and remaining epochs
+                    overlap policy commit/refit; otherwise all critic epochs follow
+                    refit. whole_batch assembles the batch; split replays its chunks.
+                    Both models finish before cleanup.
                 c. _cleanup_consumed_metas clears every consumed canonical row and
                     its staged capture deltas, releasing training claims and capacity.
             6. Refit the model. Sync the new policy weights to generation unless PPO
@@ -3087,7 +3096,7 @@ class SingleControllerActor:
                 until critic training finishes.
 
         PPO critic warmup (ppo.policy_training_start_step > 0) changes which of those
-        run. For the first N steps 5b still trains the critic every step, but policy
+        run. For the first N steps the critic still trains every step, but policy
         training and refit are skipped. The trainer version still advances, and the
         sampler's lookahead is widened while the policy is frozen.
 

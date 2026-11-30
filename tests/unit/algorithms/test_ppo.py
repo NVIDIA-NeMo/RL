@@ -1883,6 +1883,24 @@ def test_ppo_rejects_real_quant_before_cluster_creation(
     generation_cls.assert_not_called()
 
 
+@pytest.mark.parametrize("async_ppo_enabled", [False, True])
+def test_ppo_rejects_streamed_value_training_before_cluster_creation(
+    monkeypatch: pytest.MonkeyPatch, async_ppo_enabled: bool
+) -> None:
+    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
+    cluster_cls = MagicMock()
+    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+    config = _make_noncolocated_setup_config()
+    config.ppo.stream_value_training = True
+    assert config.ppo.async_ppo is not None
+    config.ppo.async_ppo.enabled = async_ppo_enabled
+
+    with pytest.raises(ValueError, match="stream_value_training.*SingleController"):
+        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+
+    cluster_cls.assert_not_called()
+
+
 def test_ppo_rejects_in_loss_filter_before_cluster_creation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
