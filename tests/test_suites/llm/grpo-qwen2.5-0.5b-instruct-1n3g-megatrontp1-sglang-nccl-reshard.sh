@@ -28,6 +28,8 @@ NUM_MINUTES=20
 exit_if_max_steps_reached
 
 cd "$PROJECT_ROOT"
+unset NRL_XFERDTENSOR_GOLDEN NRL_XFERDTENSOR_PYTHON
+export NRL_XFERDTENSOR_NCCL=1
 uv run examples/run_grpo.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" \
@@ -37,6 +39,7 @@ uv run examples/run_grpo.py \
     "$@" \
     2>&1 | tee "$RUN_LOG"
 
+grep -qF "reshard path: real nccl.m2n.reshard" "$RUN_LOG"
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
 uv run tests/check_metrics.py "$JSON_METRICS" \
     'max(data["train/token_mult_prob_error"]) < 1.05'

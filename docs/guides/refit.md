@@ -201,10 +201,9 @@ policy:
 SGLang's optimized path rejects MoE and quantized weights. A failed transfer
 keeps generation paused and requires restarting the run.
 
+With `refit_transport: nccl_reshard`, the default transfer uses the Python implementation and logs `reshard path: xferdtensor_python (exact-transfer)`.
+To use native NCCL, set `NRL_XFERDTENSOR_NCCL=1` on both the Megatron and SGLang workers and leave `NRL_XFERDTENSOR_PYTHON` and `NRL_XFERDTENSOR_GOLDEN` unset. Verify that the refit logs `reshard path: real nccl.m2n.reshard`.
 Both worker environments get `nccl-extensions==0.1.0` from the base dependencies. The lockfile pins NCCL 2.30.7. NeMo RL enables the symmetric-memory allocator before initializing the communicators.
-The startup log identifies native transfer as
-`reshard path: real nccl.m2n.reshard`; environments missing the extension use the
-Python exact-transfer implementation.
 
 For sparse delta, select one data plane and configure its scope:
 
