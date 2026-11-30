@@ -2095,14 +2095,10 @@ Depending on your data shape, you may want to change these values."""
 
     @staticmethod
     def _skipped_capture_result(nemo_gym_row: dict, nemo_gym_result: dict) -> dict:
-        """Return a rollout RL skipped capture for: reward and text only.
+        """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
 
-        RL sets ``_ng_skip_token_capture: true`` on rollouts it does not train on,
-        such as validation rollouts. Gym then captures none of their model calls, so
-        the ledger has no manifest for them and TransferQueue holds nothing to
-        rebuild. Under token capture the response carries no token ids either (the
-        token echo is off), so the result keeps only what the Environment Server
-        returned: ``receipt`` is ``None``.
+        Gym captured none of its model calls, so there is no manifest to read.
+        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
         """
         return {
             "message_log": [],
