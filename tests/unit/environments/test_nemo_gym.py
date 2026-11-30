@@ -54,6 +54,7 @@ from nemo_rl.environments.nemo_gym import (
     extract_reward_components,
     setup_nemo_gym_config,
     spinup_nemo_gym_actor,
+    validate_looping_reward_safeguard,
     validate_policy_failure_kinds,
     validate_reward_components_match_scalar,
 )
@@ -100,6 +101,52 @@ class _WhitespaceTokenizer:
         assert add_special_tokens is False
         self.encoded.append(text)
         return text.split()
+
+
+@pytest.mark.parametrize(
+    ("common", "override", "accepted"),
+    [
+        ({"assess_looping": True}, {}, True),
+        ({"assess_looping": True}, {"assess_looping": False}, False),
+        ({"assess_looping": True}, {"assess_looping": None}, False),
+        ({"assess_looping": False}, {"assess_looping": True}, True),
+        ({}, {}, False),
+    ],
+)
+def test_loop_zeroing_requires_assessment_on_every_effective_shard(
+    common: dict, override: dict, accepted: bool
+) -> None:
+    env = {
+        "should_use_nemo_gym": True,
+        "nemo_gym": {
+            "common_overrides": common,
+            "shards": [
+                {
+                    "name": "assessed",
+                    "config_paths": ["first.yaml"],
+                    "overrides": {"assess_looping": True},
+                },
+                {
+                    "name": "other",
+                    "config_paths": ["second.yaml"],
+                    "overrides": override,
+                },
+            ],
+        },
+    }
+    if accepted:
+        validate_looping_reward_safeguard(env, enabled=True)
+    else:
+        with pytest.raises(ValueError, match="assess_looping=true on every shard"):
+            validate_looping_reward_safeguard(env, enabled=True)
+    validate_looping_reward_safeguard(env, enabled=False)
+
+
+def test_loop_zeroing_requires_gym() -> None:
+    env = {"should_use_nemo_gym": False}
+    with pytest.raises(ValueError, match="requires NeMo Gym"):
+        validate_looping_reward_safeguard(env, enabled=True)
+    validate_looping_reward_safeguard(env, enabled=False)
 
 
 def test_count_structured_response_tokens_strips_text():

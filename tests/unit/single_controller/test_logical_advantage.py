@@ -36,6 +36,7 @@ from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.ppo import PPOConfig
+from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
@@ -1130,6 +1131,35 @@ def test_forest_objective_accepts_ppo_gae_only() -> None:
         validate_forest_objective(
             PPOConfig(use_dynamic_sampling=True), ClippedPGLossConfig()
         )
+
+
+@pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
+def test_forest_loop_zeroing_rejects_inherited_length_settings(
+    algorithm_type: type[GRPOConfig] | type[PPOConfig],
+) -> None:
+    config = algorithm_type(
+        reward_shaping=RewardShapingConfig(enabled=True, zero_looping_rewards=True)
+    )
+    validate_forest_objective(config, ClippedPGLossConfig())
+
+    config.reward_shaping = RewardShapingConfig(
+        enabled=True,
+        zero_looping_rewards=True,
+        stop_properly_penalty_coef=0.5,
+        overlong_buffer_length=4,
+        overlong_buffer_penalty=1.0,
+        max_response_length=8,
+    )
+    with pytest.raises(ValueError, match="reward_shaping length penalties") as error:
+        validate_forest_objective(config, ClippedPGLossConfig())
+    assert "keep enabled=true and zero_looping_rewards=true" in str(error.value)
+    for field in (
+        "stop_properly_penalty_coef",
+        "overlong_buffer_length",
+        "overlong_buffer_penalty",
+        "max_response_length",
+    ):
+        assert field in str(error.value)
 
 
 @pytest.mark.parametrize("forest", [False, True])

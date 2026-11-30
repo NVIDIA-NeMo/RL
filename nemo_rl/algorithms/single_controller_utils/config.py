@@ -1086,6 +1086,14 @@ def validate_forest_objective(
     """
     is_ppo = isinstance(algo_cfg, PPOConfig)
     section = "ppo" if is_ppo else "grpo"
+    if algo_cfg.reward_shaping.length_shaping_enabled:
+        raise ValueError(
+            "Forest training (token_capture.forest_training) does not support "
+            f"{section}.reward_shaping length penalties. For loop-only zeroing, "
+            "keep enabled=true and zero_looping_rewards=true, and set "
+            "stop_properly_penalty_coef, overlong_buffer_length, "
+            "overlong_buffer_penalty, and max_response_length to null."
+        )
     unsupported = {
         f"{section}.adv_estimator.name": algo_cfg.adv_estimator.name
         != ("gae" if is_ppo else "grpo"),
@@ -1098,7 +1106,6 @@ def validate_forest_objective(
         # The loss filters physical rows; forest training masks whole owners.
         "loss_fn.seq_logprob_error_in_loss": loss.seq_logprob_error_in_loss,
         f"{section}.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
-        f"{section}.reward_shaping.enabled": algo_cfg.reward_shaping.length_shaping_enabled,
         f"{section}.invalid_tool_call_advantage": algo_cfg.invalid_tool_call_advantage
         is not None,
         f"{section}.malformed_thinking_advantage": algo_cfg.malformed_thinking_advantage
