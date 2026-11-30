@@ -132,7 +132,7 @@ class _FakeLLM:
         )
         self.vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
-                max_model_len=MAX_MODEL_LEN, multimodal_config=None
+                max_model_len=MAX_MODEL_LEN, multimodal_config=None, max_logprobs=20
             ),
             kv_events_config=None,
             parallel_config=SimpleNamespace(data_parallel_rank=0),
@@ -404,10 +404,14 @@ def test_an_engine_warns_when_vllms_processor_cache_is_on(
         (2, "tcp://10.0.0.7:41000", "tcp://10.0.0.7:41000"),
     ],
 )
+# vLLM's -1 is "no cap": the engine then admits up to its vocabulary size.
+@pytest.mark.parametrize(("engine_cap", "published"), [(32, 32), (-1, 131072)])
 def test_engines_register_the_block_size_and_rank_of_their_kv_events(
-    rank, bound, subscribed
+    rank, bound, subscribed, engine_cap, published
 ) -> None:
     llm = _FakeLLM()
+    llm.vllm_config.model_config.max_logprobs = engine_cap
+    llm.vllm_config.model_config.get_vocab_size = lambda: 131072
     llm.vllm_config.parallel_config.data_parallel_rank = rank
     llm.kv_event_sources = {rank: SimpleNamespace(endpoint=bound)}
     llm.vllm_config.cache_config = SimpleNamespace(block_size=16, num_gpu_blocks=64)
@@ -445,8 +449,12 @@ def test_engines_register_the_block_size_and_rank_of_their_kv_events(
     ) == (rank, 1)
     assert (source.endpoint, source.dp_rank) == (subscribed, rank)
     assert engine.component_metrics_dp_ranks() == [rank]
-    # The frontend's chat engine renders with what the engine publishes.
-    assert config.runtime_data == vllm_adapter.chat_runtime_data(host)
+    # The frontend's chat engine renders with what the engine publishes, and
+    # admits as many logprobs per call as the engine does.
+    assert config.runtime_data == {
+        **vllm_adapter.chat_runtime_data(host),
+        "max_logprobs": published,
+    }
 
 
 def test_an_engine_sends_its_chat_settings_before_it_builds_the_engine(

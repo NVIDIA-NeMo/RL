@@ -308,10 +308,18 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 block_size = group["block_size"]
                 break
         model = self._host.model_name
+        # The frontend allows a call 20 logprobs unless its engines publish their
+        # own limit. vLLM's -1 means the whole vocabulary.
+        max_logprobs = vllm_config.model_config.max_logprobs
+        if max_logprobs == -1:
+            max_logprobs = vllm_config.model_config.get_vocab_size()
         return EngineConfig(
             model=model,
             served_model_name=model,
-            runtime_data=chat_runtime_data(self._host),
+            runtime_data={
+                **chat_runtime_data(self._host),
+                "max_logprobs": max_logprobs,
+            },
             # No token budget: the engine owns overflow (dynamo-integration.md).
             llm=LlmRegistration(
                 context_length=self._max_model_len,
