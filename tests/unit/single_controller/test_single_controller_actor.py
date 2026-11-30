@@ -4905,7 +4905,8 @@ class _StreamingPPOValue(_NoOpValue):
         self.trained_metas.append(meta)
         super().train_microbatches_from_meta(meta)
 
-    def begin_train_step(self, loss_fn) -> None:
+    def begin_train_step(self, loss_fn, gbs: int | None = None) -> None:
+        assert gbs is None
         assert not self.step_open
         self.step_open = True
         super().begin_train_step(loss_fn)
