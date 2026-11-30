@@ -37,16 +37,12 @@ type SelectionPolicy = Callable[
 
 
 def _output_items(
-    result: dict[str, Any], *, captured_response_ids: set[str]
+    responses: list[dict[str, Any]], *, captured_response_ids: set[str]
 ) -> tuple[list[dict[str, Any]], dict[int, str | None]]:
     """Normalize ordinary output, retaining envelope boundaries and identities."""
     # Gym is optional; resolving policies must also work in non-Gym config tools.
     from nemo_gym.responses_converter import _RESPONSE_OUTPUT_BOUNDARY_TYPES
 
-    responses = result.get("responses") or [result.get("response") or {}]
-    sessions = {(r.get("metadata") or {}).get("session_id") for r in responses}
-    if len(sessions) > 1:
-        raise ValueError("Multiple sessions require qualified training membership")
     items = []
     terminals = {}
     for response in responses:
@@ -122,6 +118,7 @@ def select_captured_calls(
     terminal = by_response.get((result.get("response") or {}).get("id") or "")
     selected = []
     referenced: list[CallRecord] | None = None
+    require_content_match = False
     turns = (result.get("ng_trajectory") or {}).get("turns") or []
     if any(turn.get("model_calls") for turn in turns):
         referenced = []
@@ -154,10 +151,27 @@ def select_captured_calls(
                     raise ValueError(
                         "Missing or contradictory trajectory call identity: " + location
                     )
-                referenced.append(witnesses[0])
-    if referenced is None:
+                record = witnesses[0]
+                if ref.get("model_ref") is not None:
+                    # Older Gym capture records have no serving model identity.
+                    model_ref = getattr(record, "model_ref", None)
+                    if model_ref is None:
+                        require_content_match = (
+                            "response" in result or "responses" in result
+                        )
+                    elif model_ref.model_dump(mode="json") != ref["model_ref"]:
+                        raise ValueError(
+                            "Trajectory references a different model server: "
+                            + location
+                        )
+                referenced.append(record)
+    responses = result.get("responses") or [result.get("response") or {}]
+    sessions = {(r.get("metadata") or {}).get("session_id") for r in responses}
+    if len(sessions) > 1:
+        raise ValueError("Multiple sessions require qualified training membership")
+    if referenced is None or require_content_match:
         items, envelope_ids = _output_items(
-            result, captured_response_ids=set(by_response)
+            responses, captured_response_ids=set(by_response)
         )
         terminals = {
             end: by_response[identity]
@@ -197,6 +211,11 @@ def select_captured_calls(
         while position < len(items):
             matches = []
             for candidate in by_first.get(fingerprints[position], []):
+                if referenced is not None and (
+                    len(selected) >= len(referenced)
+                    or candidate != referenced[len(selected)]
+                ):
+                    continue
                 evidence = candidate.output_items or []
                 end = position + len(evidence)
                 # Whole calls cannot cross response envelopes. A native ID must
@@ -224,6 +243,11 @@ def select_captured_calls(
             if len(matches) > 1 and len(corroborated) == 1:
                 matches = corroborated
             if len(matches) != 1:
+                expected = (
+                    referenced[len(selected)]
+                    if referenced is not None and len(selected) < len(referenced)
+                    else None
+                )
                 reason = (
                     "multiple captured calls match"
                     if matches
@@ -233,7 +257,7 @@ def select_captured_calls(
                     "Missing or ambiguous captured generation in ordinary output: "
                     f"authored_output_index={position}, "
                     f"item_id={items[position].get('id')!r}, reason={reason}; "
-                    "expected_call=None, "
+                    f"expected_call={expected.model_call_id if expected else None!r}, "
                     f"item_identity_calls={sorted(by_item_id.get(items[position].get('id') or '', set()))}, "
                     f"matching_calls={[r.model_call_id for r in matches]}"
                 )
@@ -241,16 +265,16 @@ def select_captured_calls(
             position += len(matches[0].output_items or [])
             if position in envelope_ids:
                 envelope_selected_start = len(selected)
+        if referenced is not None and len(selected) != len(referenced):
+            raise ValueError(
+                "Returned output is missing referenced generations: "
+                f"authored_output_index={len(items)}, "
+                f"remaining_calls={[r.model_call_id for r in referenced[len(selected) :]]}"
+            )
     else:
         selected = referenced
         # Envelope identities still identify scored calls even when rendering
         # changes their contents or omits their original output items.
-        responses = result.get("responses") or [result.get("response") or {}]
-        sessions = {
-            (response.get("metadata") or {}).get("session_id") for response in responses
-        }
-        if len(sessions) > 1:
-            raise ValueError("Multiple sessions require qualified training membership")
         positions = {
             record.response_id: position for position, record in enumerate(selected)
         }

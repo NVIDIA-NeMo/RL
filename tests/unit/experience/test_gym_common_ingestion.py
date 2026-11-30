@@ -30,6 +30,7 @@ from nemo_rl.environments.nemo_gym import _normalize_gym_validity
 from tests.unit.experience.test_agent_output_compatibility import captured  # noqa: F401
 from tests.unit.experience.test_common_output_comparison import message, record
 from tests.unit.experience.test_forest_dispatch import _env
+from tests.unit.experience.test_logical_owner_finalization import gym_harness
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -838,3 +839,80 @@ def test_references_keep_scored_terminal_precedence_when_later_workers_follow(
     selected, terminal = select_captured_calls(records, result)
     assert selected == records
     assert terminal == ("response-4" if scorer == "absent" else "response-1")
+
+
+@pytest.mark.parametrize("include_call_id", [False, True])
+def test_server_qualified_reference_uses_captured_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, include_call_id: bool
+) -> None:
+    config = gym_harness.VLLMModelConfig(
+        name="serving-alias",
+        model="weights",
+        host="127.0.0.1",
+        port=8081,
+        base_url="http://worker.test/v1",
+        api_key="test-key",
+        entrypoint="",
+        return_token_id_information=False,
+        uses_reasoning_parser=False,
+    )
+    harness = gym_harness.make_capture_harness(
+        monkeypatch, tmp_path, model_config=config
+    )
+    served = gym_harness.assert_clean(harness.post("owner", gym_harness.HISTORY))
+    record = harness.manifest("owner").records[0]
+    ref = {
+        "response_id": served["id"],
+        "model_ref": {"type": "responses_api_models", "name": config.name},
+    }
+    if include_call_id:
+        ref["model_call_id"] = record.model_call_id
+    result = {
+        "response": served | {"output": [message("rewritten")]},
+        "ng_trajectory": {"turns": [{"model_calls": [ref]}]},
+        "reward": 1.0,
+    }
+    env = _env(harness)
+
+    def ingest() -> dict:
+        return asyncio.run(
+            env._postprocess_receipt_mode({"_ng_rollout_id": "owner"}, result)
+        )
+
+    if "model_ref" in CallRecord.model_fields:
+        assert record.model_dump(mode="json")["model_ref"] == ref["model_ref"]
+        accepted = ingest()
+        assert accepted["logical_selection"].response_ids == (served["id"],)
+        assert accepted["receipt"]["manifest"][0]["model_ref"] == ref["model_ref"]
+        ref["model_ref"]["name"] = "judge"
+        with pytest.raises(ValueError, match="different model server"):
+            ingest()
+        result["response"] = served
+        with pytest.raises(ValueError, match="different model server"):
+            ingest()
+    else:
+        ref["model_ref"]["name"] = "judge"
+        with pytest.raises(ValueError, match="no whole captured call matches"):
+            ingest()
+        result["response"] = served
+        assert ingest()["logical_selection"].response_ids == (served["id"],)
+        del result["response"]
+        assert ingest()["logical_selection"].response_ids == (served["id"],)
+
+
+def test_unstamped_scoped_refs_constrain_each_whole_call() -> None:
+    same = message("shared")
+    records = [call(i, [same]) for i in (1, 2)]
+    ref = {
+        "model_call_id": "call-2",
+        "model_ref": {"type": "responses_api_models", "name": "alias"},
+    }
+    refs = [ref]
+    result = {
+        "response": {"id": "export", "output": [same]},
+        "ng_trajectory": {"turns": [{"model_calls": refs}]},
+    }
+    assert select_captured_calls(records, result)[0] == [records[1]]
+    refs.append({"model_call_id": "call-1"})
+    with pytest.raises(ValueError, match="missing referenced generations"):
+        select_captured_calls(records, result)
