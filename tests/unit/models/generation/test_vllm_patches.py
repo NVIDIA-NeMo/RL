@@ -457,6 +457,33 @@ def test_radio_index_prefetch_fills_an_empty_generation_cache(tmp_path, monkeypa
     assert patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, model_config)
 
 
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
+    monkeypatch, caplog, unavailable
+):
+    import huggingface_hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    error = LocalEntryNotFoundError("offline") if unavailable else TypeError("bad call")
+
+    def fake_download(repo_id, filename, *, revision):
+        raise error
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    model_config = SimpleNamespace(
+        model="nvidia/radio-model",
+        revision=None,
+        hf_config=SimpleNamespace(_commit_hash=_REVISION),
+    )
+
+    if unavailable:
+        patches.prefetch_radio_checkpoint_index(model_config)
+        assert "RADIO refits that omit LayerScales will fail" in caplog.text
+    else:
+        with pytest.raises(TypeError, match="bad call"):
+            patches.prefetch_radio_checkpoint_index(model_config)
+
+
 @pytest.mark.vllm
 def test_vision_loader_patches_upgrade_existing_outputs(
     patched_radio_source, tmp_path, monkeypatch

@@ -1204,7 +1204,7 @@ def prefetch_radio_checkpoint_index(model_config: "ModelConfig") -> None:
 
     try:
         hf_hub_download(model_config.model, _RADIO_INDEX_FILE, revision=revision)
-    except Exception as error:
+    except OSError as error:  # Hub, offline, network and cache errors
         import logging
 
         logging.getLogger(__name__).warning(
