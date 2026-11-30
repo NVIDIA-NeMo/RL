@@ -181,7 +181,7 @@ def main() -> None:
         try:
             # Check if async mode is enabled
             if config.grpo.async_grpo.enabled:
-                # Async GRPO does not support dynamic sampling, reward scaling, or reward shaping (DAPO features)
+                # Async GRPO does not support dynamic sampling, reward scaling, or length reward shaping.
                 if config.grpo.use_dynamic_sampling:
                     raise NotImplementedError(
                         "use_dynamic_sampling is not supported with async GRPO"
@@ -192,7 +192,9 @@ def main() -> None:
                     )
                 if config.grpo.reward_shaping.length_shaping_enabled:
                     raise NotImplementedError(
-                        "reward_shaping is not supported with async GRPO"
+                        "Length reward shaping is not supported with async GRPO. "
+                        "For loop-only zeroing, set stop_properly_penalty_coef, "
+                        "overlong_buffer_length, overlong_buffer_penalty, and max_response_length to null."
                     )
 
                 # Async GRPO does not support multiple dataloaders

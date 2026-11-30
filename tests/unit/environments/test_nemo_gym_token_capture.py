@@ -130,6 +130,7 @@ def test_capture_stream_yields_ready_sibling_before_slow_drain(
 
         async def postprocess(row: dict, result: dict) -> dict:
             result.pop("response")
+            env._looping_assessor.assess.assert_any_await({"output": []})
             assert result.pop("is_looping") is True
             if row["_rowidx"] == 0:
                 drain_started.set()

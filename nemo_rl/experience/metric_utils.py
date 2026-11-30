@@ -18,6 +18,16 @@ import math
 import statistics
 from collections.abc import Sequence
 
+LOOPING_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "looping/completed_total",
+        "looping/assessed_total",
+        "looping/flagged_total",
+        "looping/coverage",
+        "looping/rate",
+    }
+)
+
 
 def looping_metrics(*, completed: int, assessed: int, flagged: int) -> dict[str, float]:
     """Report ratios alongside the sufficient counts used to pool groups."""

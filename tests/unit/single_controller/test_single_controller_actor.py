@@ -101,6 +101,7 @@ from nemo_rl.data_plane.schema import (
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS, STAGING_FIELDS
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.experience.metric_utils import LOOPING_METRIC_KEYS, looping_metrics
 from nemo_rl.experience.rollout_reassembler_actor import RolloutReassemblerActor
 from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
 from nemo_rl.experience.rollouts import infra_failure_flags
@@ -3680,9 +3681,11 @@ def test_train_pump_logs_nonzero_stale_group_metrics(monkeypatch) -> None:
     assert train_metrics["aborted_stale_inflight_groups"] == 1
 
 
+@pytest.mark.parametrize("emit_global_counts", [False, True])
 def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
     monkeypatch,
     capsys,
+    emit_global_counts: bool,
 ) -> None:
     metas = [
         KVBatchMeta(
@@ -3701,6 +3704,10 @@ def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
                     "gen_tokens/max": 10,
                     "total_turns": 2,
                     "accuracy": 0.25,
+                    "looping/reward/mean": 2.0,
+                    "looping/pi/reward/histogram": [2.0],
+                    "looping/num_groups": 1,
+                    **looping_metrics(completed=4, assessed=2, flagged=1),
                     "trajectory_duration_s": 1.0,
                     "histogram/gen_tokens_length": [7, 10],
                 },
@@ -3709,6 +3716,10 @@ def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
                     "gen_tokens/max": 20,
                     "total_turns": 5,
                     "accuracy": 0.75,
+                    "looping/reward/mean": 4.0,
+                    "looping/pi/reward/histogram": [4.0],
+                    "looping/num_groups": 1,
+                    **looping_metrics(completed=2, assessed=1, flagged=1),
                     "trajectory_duration_s": 3.0,
                     "histogram/gen_tokens_length": [3, 20],
                 },
@@ -3718,12 +3729,24 @@ def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
     ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
     ctrl._sync_weights = AsyncMock(return_value=0)
     ctrl._logger = MagicMock()
+    global_metrics = (
+        looping_metrics(completed=8, assessed=4, flagged=1)
+        if emit_global_counts
+        else {}
+    )
+    ctrl._rollout_manager.drain_step_reward_metrics.return_value = global_metrics
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
     train_call = ctrl._logger.log_metrics.call_args_list[0]
     train_metrics = train_call.args[0]
+    assert train_metrics["looping/reward/mean"] == 3.0
+    assert train_metrics["looping/pi/reward/histogram"] == [2.0, 4.0]
+    assert train_metrics["looping/num_groups"] == 2
+    assert {
+        key: train_metrics[key] for key in LOOPING_METRIC_KEYS if key in train_metrics
+    } == global_metrics
     assert train_metrics["gen_tokens/min"] == 3
     assert train_metrics["gen_tokens/max"] == 20
     assert train_metrics["total_turns"] == 7

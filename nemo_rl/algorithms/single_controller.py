@@ -192,6 +192,7 @@ from nemo_rl.environments.checkpointing.interfaces import (
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
+from nemo_rl.experience.metric_utils import LOOPING_METRIC_KEYS
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
@@ -3958,9 +3959,8 @@ class SingleControllerActor:
                 reward_metrics = self._rollout_manager.drain_step_reward_metrics(
                     version_during_step
                 )
-                for key in list(step_metrics):
-                    if key.startswith("looping/"):
-                        del step_metrics[key]
+                for key in LOOPING_METRIC_KEYS:
+                    step_metrics.pop(key, None)
                 step_metrics.update(reward_metrics)
 
                 # Checkpointing (mirrors async_grpo_train's save block).

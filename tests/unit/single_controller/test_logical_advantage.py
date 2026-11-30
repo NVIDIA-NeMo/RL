@@ -1255,3 +1255,42 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
     assert valid
     # Two prompt groups and two actors, yet one call over every row.
     assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
+
+
+@pytest.mark.parametrize("is_ppo", [False, True])
+@pytest.mark.parametrize("flag", [True, False, None])
+def test_looping_labels_adjust_learning_rewards(
+    is_ppo: bool, flag: bool | None
+) -> None:
+    meta, data = _batch([("a", [(2.0, 2), (4.0, 1)])], padding=True)
+    for tag in meta.tags:
+        tag["is_looping"] = flag if tag["logical_slot"] == 0 else False
+    if is_ppo:
+        data = _with_values(data)
+        ctrl = _ppo_controller(meta, data, normalize_advantages=False)
+    else:
+        ctrl = _controller(meta, data)
+    cfg = RewardShapingConfig(enabled=True, zero_looping_rewards=True)
+    ctrl._algo_cfg.reward_shaping = cfg
+    raw = data["total_reward"].clone()
+    token_mask = data["token_mask"].clone()
+    _, valid = asyncio.run(ctrl._advantage_stage(meta))
+    assert valid
+    adjusted = raw.clone()
+    if flag is True:
+        adjusted[:2] = 0
+    if is_ppo:
+        expected, returns = ctrl._advantage_estimator.compute_advantage(
+            prompt_ids=None, rewards=adjusted, mask=token_mask, values=data["values"]
+        )
+        torch.testing.assert_close(data["advantages"], expected)
+        torch.testing.assert_close(data["returns"], returns)
+    else:
+        first = 0.0 if flag is True else 2.0
+        expected = torch.tensor(
+            [first - (first + 4) / 2] * 2 + [4 - (first + 4) / 2, 0]
+        )
+        torch.testing.assert_close(data["advantages"], expected[:, None].expand(-1, 3))
+    torch.testing.assert_close(data["total_reward"], raw)
+    torch.testing.assert_close(data["token_mask"], token_mask)
+    torch.testing.assert_close(data["sample_mask"], torch.tensor([1.0, 1.0, 1.0, 0.0]))
