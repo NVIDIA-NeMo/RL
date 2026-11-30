@@ -14,6 +14,8 @@
 
 """Shared dynamic-sampling reward participation, filtering and step metrics."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -141,6 +143,34 @@ def voting_rewards_from_finalized(
     )
 
 
+class NonBinaryPassRateReward(ValueError):
+    """A binary pass rate is undefined for this group's eligible rewards."""
+
+
+def reaches_pass_rate_cutoff(
+    group: PromptGroupRecord | FinalizedGroup,
+    cutoff: float | None,
+    *,
+    overlong_filtering: bool,
+) -> bool:
+    """Check original verdicts on eligible rows, before reward shaping."""
+    if cutoff is None:
+        return False
+    if isinstance(group, PromptGroupRecord):
+        eligible = voting_rewards_from_record(
+            group, masked_reward_policy="exclude", overlong_filtering=overlong_filtering
+        )
+    else:
+        eligible = voting_rewards_from_finalized(
+            group, masked_reward_policy="exclude", overlong_filtering=overlong_filtering
+        )
+    if any(r not in (0.0, 1.0) for r in eligible):
+        raise NonBinaryPassRateReward(
+            "async_rl.reject_at_or_above_pass_rate requires binary environment rewards on eligible rows"
+        )
+    return bool(eligible) and eligible.count(1.0) / len(eligible) >= cutoff
+
+
 @dataclass
 class StepRewardStats:
     """Reward totals for the groups generated for one training step.
@@ -152,6 +182,7 @@ class StepRewardStats:
 
     groups: int = 0
     zero_variance_groups: int = 0
+    pass_rate_rejections: int = 0
     reward_sum: float = 0.0
     samples: int = 0
     # First attempts only: the prompts originally scheduled, not their replacements.
@@ -166,6 +197,7 @@ def record_group_rewards(
     *,
     replacement_index: int,
     zero_variance: bool,
+    pass_rate_rejected: bool = False,
 ) -> None:
     """Add one finished group's rewards to the tally of the step it was made for.
 
@@ -179,6 +211,7 @@ def record_group_rewards(
         zero_variance: Whether the group's *voting* rewards carry no signal.
             Passed in rather than recomputed here, so the count cannot disagree
             with the decision the filter actually made on the same group.
+        pass_rate_rejected: Whether the raw pass-rate cutoff rejected the group.
     """
     if target_step is None or not rewards:
         return
@@ -186,6 +219,7 @@ def record_group_rewards(
     total = float(sum(rewards))
     tally.groups += 1
     tally.zero_variance_groups += int(zero_variance)
+    tally.pass_rate_rejections += int(pass_rate_rejected)
     tally.reward_sum += total
     tally.samples += len(rewards)
     if replacement_index == 0:
@@ -205,8 +239,8 @@ def drain_step_reward_metrics(
     Returns:
         ``unfiltered_reward`` (mean over every generated group, kept or dropped),
         ``first_attempt_reward`` (same, but first attempts only),
-        ``generated_prompt_groups``, ``zero_variance_prompt_groups`` and
-        ``zero_variance_fraction``. Empty if nothing was generated for the step.
+        the number of generated groups, and counts and fractions for zero variance
+        and pass-rate rejections. Empty if nothing was generated for the step.
     """
     tally = step_rewards.get(step)
     for old_step in list(step_rewards):
@@ -219,6 +253,8 @@ def drain_step_reward_metrics(
         "generated_prompt_groups": float(tally.groups),
         "zero_variance_prompt_groups": float(tally.zero_variance_groups),
         "zero_variance_fraction": tally.zero_variance_groups / tally.groups,
+        "pass_rate_rejected_prompt_groups": float(tally.pass_rate_rejections),
+        "pass_rate_rejection_fraction": tally.pass_rate_rejections / tally.groups,
     }
     if tally.first_attempt_samples:
         metrics["first_attempt_reward"] = (

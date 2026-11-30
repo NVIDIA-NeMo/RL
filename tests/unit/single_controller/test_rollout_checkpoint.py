@@ -83,6 +83,16 @@ def _ensure_test_bootstrap_anchor(tmp_path: Path, label: str = "v1") -> Path:
     )
 
 
+def test_raw_pass_rate_cutoff_is_part_of_the_bootstrap_identity_only_when_enabled():
+    def fingerprint(settings):
+        return bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig({"async_rl": settings}))
+        ).fingerprint()
+
+    assert fingerprint({}) == fingerprint({"reject_at_or_above_pass_rate": None})
+    assert fingerprint({}) != fingerprint({"reject_at_or_above_pass_rate": 0.875})
+
+
 def _commit_snapshot(
     anchor,
     *,

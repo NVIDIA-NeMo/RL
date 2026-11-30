@@ -37,11 +37,12 @@ from nemo_rl.algorithms.single_controller import (
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
-    ZeroVarianceGroup,
+    DynamicSamplingFilteredGroup,
 )
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import ROLLOUT_METRICS, ROUTE_PLAN_TAG
 from nemo_rl.experience.dynamic_sampling import (
+    reaches_pass_rate_cutoff,
     rewards_carry_no_signal,
     voting_rewards_from_finalized,
 )
@@ -125,6 +126,7 @@ def _controller(actor: object) -> Any:
     ctrl._rollout_recovery_ledger = MagicMock()
     ctrl._rollout_recovery_ledger.__contains__.return_value = False
     ctrl._rollout_manager = MagicMock()
+    ctrl._rollout_manager.pass_rate_rejects.return_value = False
     # Classify with real reward helpers instead of a truthy MagicMock.
     ctrl._rollout_manager._is_zero_variance_finalized.side_effect = (
         lambda finalized: rewards_carry_no_signal(
@@ -712,7 +714,7 @@ def test_zero_variance_group_is_rejected_before_commit_and_replaced() -> None:
 
     outcome = _finalize_for_step_3(ctrl)
 
-    assert outcome == ZeroVarianceGroup(
+    assert outcome == DynamicSamplingFilteredGroup(
         replacement=spare,
         lineage_group_id=None,
         target_step=3,
@@ -727,6 +729,45 @@ def test_zero_variance_group_is_rejected_before_commit_and_replaced() -> None:
     # Not a fault-tolerance replacement, so that pool is untouched.
     assert not ctrl._rollout_runtime.replacement_reserve
     assert ctrl._available_finalizers.qsize() == 1
+
+
+@pytest.mark.parametrize(("cutoff", "filtered"), [(2 / 3, True), (0.875, False)])
+def test_capture_pass_rate_rejection_uses_eligible_raw_verdicts(cutoff, filtered):
+    # The masked fractional score and the truncated failure are ineligible.
+    raw = [1.0, 1.0, 0.0, 0.5, 0.0]
+    result = _signal_result(
+        [0.25] * 5,
+        reward_original=raw,
+        mask_sample=[False, False, False, True, False],
+        truncated=[False, False, False, False, True],
+    )
+    ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
+    _dynamic_sampling(ctrl, spares=[{"idx": 7}], overlong_filtering=True)
+    ctrl._rollout_manager.pass_rate_rejects.side_effect = lambda group: (
+        reaches_pass_rate_cutoff(group, cutoff, overlong_filtering=True)
+    )
+    outcome = _finalize_for_step_3(ctrl)
+    if filtered:
+        assert isinstance(outcome, DynamicSamplingFilteredGroup)
+        assert outcome.pass_rate_rejected and not outcome.zero_variance
+        assert ctrl._filtered_prompts_by_step == {3: 1}
+        ctrl._buffer.commit_finalized.assert_not_awaited()
+    else:
+        assert outcome is result
+        ctrl._buffer.commit_finalized.assert_awaited_once()
+
+
+def test_capture_nonbinary_cutoff_cleans_up_published_rows():
+    result = _signal_result([0.5, 1.0])
+    ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
+    _dynamic_sampling(ctrl, spares=[{"idx": 7}])
+    ctrl._rollout_manager.pass_rate_rejects.side_effect = lambda group: (
+        reaches_pass_rate_cutoff(group, 0.875, overlong_filtering=False)
+    )
+    with pytest.raises(ValueError, match="requires binary environment rewards"):
+        _finalize_for_step_3(ctrl)
+    ctrl._buffer.abort.assert_called_once_with("group")
+    ctrl._buffer.commit_finalized.assert_not_awaited()
 
 
 def test_zero_variance_group_borrows_a_finished_group_and_repays_the_lender() -> None:
@@ -764,7 +805,7 @@ def test_zero_variance_group_closes_its_step_short_when_no_spare_is_left() -> No
 
     outcome = _finalize_for_step_3(ctrl)
 
-    assert isinstance(outcome, ZeroVarianceGroup)
+    assert isinstance(outcome, DynamicSamplingFilteredGroup)
     assert outcome.replacement is None
     assert ctrl._rollout_runtime.batch_shortfall == {3: 1}
     assert 3 in ctrl._rollout_runtime.steps_allowed_short
@@ -805,7 +846,7 @@ def test_only_the_voting_rows_decide_the_filter(policy: str, rejected: bool) -> 
 
     outcome = _finalize_for_step_3(ctrl)
 
-    assert isinstance(outcome, ZeroVarianceGroup) is rejected
+    assert isinstance(outcome, DynamicSamplingFilteredGroup) is rejected
     if not rejected:
         assert outcome is result
 
@@ -830,7 +871,7 @@ def test_the_filter_reads_the_original_reward_not_the_trained_reward(
 
     outcome = _finalize_for_step_3(ctrl)
 
-    assert isinstance(outcome, ZeroVarianceGroup) is rejected
+    assert isinstance(outcome, DynamicSamplingFilteredGroup) is rejected
 
 
 def test_below_valid_fraction_is_decided_before_zero_variance() -> None:

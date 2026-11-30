@@ -211,12 +211,14 @@ class BelowValidFractionGroup(RejectedGroup):
 
 
 @dataclass(frozen=True)
-class ZeroVarianceGroup(RejectedGroup):
-    """Rejected by dynamic sampling: the voting rewards left every row zero advantage.
+class DynamicSamplingFilteredGroup(RejectedGroup):
+    """Rejected by dynamic sampling for zero reward variance or the raw pass-rate cutoff.
 
     ``target_step`` is the lender's when the dropped step was filled from a later
     step's finished group, which the replacement then repays.
     """
+
+    pass_rate_rejected: bool = False
 
 
 type FinalizeOutcome = FinalizedGroup | RejectedGroup | None

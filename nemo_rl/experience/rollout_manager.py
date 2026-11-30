@@ -61,9 +61,11 @@ from nemo_rl.environments.nemo_gym_task import (
     is_nemo_gym_task,
 )
 from nemo_rl.experience.dynamic_sampling import (
+    NonBinaryPassRateReward,
     StepRewardStats,
     drain_step_reward_metrics,
     mask_sample_flagged,
+    reaches_pass_rate_cutoff,
     record_group_rewards,
     rewards_carry_no_signal,
     voting_rewards_from_finalized,
@@ -235,8 +237,7 @@ class RolloutOutcome(str, enum.Enum):
     # releasing its backpressure permit and atomically replacing the ledger owner or
     # crediting the step's shortfall.
     SKIPPED = "skipped"
-    # Dynamic sampling dropped the group before commit: every generation scored the
-    # same, so it carries no advantage signal. The rollout itself was healthy, which is
+    # Dynamic sampling filtered this group before commit. The rollout was healthy, which is
     # why this is not SKIPPED -- the caller must replace it out of the dynamic-sampling
     # budget rather than the rollout fault-tolerance budget, and credits the step short
     # only when the spare pool is dry.
@@ -323,6 +324,7 @@ class RolloutStats:
     # Kept apart from the failure counts: the rollout was healthy, so counting it as a
     # failure would make the fleet look sick.
     zero_variance_groups: int = 0
+    pass_rate_rejections: int = 0
     # Infra re-dispatches: the fleet is degrading. Kept apart from data retries because
     # conflating them defeats the whole point of the two-budget split -- an operator
     # watching redispatch_total climb needs to know whether the cluster is sick or the
@@ -386,6 +388,7 @@ class RolloutStats:
             "rollout/committed_total": float(self.committed),
             "rollout/skipped_total": float(self.skipped),
             "rollout/zero_variance_groups_total": float(self.zero_variance_groups),
+            "rollout/pass_rate_rejections_total": float(self.pass_rate_rejections),
             "rollout/redispatch_total": float(
                 sum(self.redispatches_by_reason.values())
             ),
@@ -2338,12 +2341,14 @@ class RolloutManager:
         masked_reward_policy: Optional[str] = None,
         overlong_filtering: bool = False,
         length_penalty_config: LengthPenaltyConfig | None = None,
+        reject_at_or_above_pass_rate: float | None = None,
     ) -> None:
         assert num_generations_per_prompt >= 1, (
             "num_generations_per_prompt must be >= 1"
         )
         # DAPO: drop a group whose voting generations all scored the same.
         self._filter_zero_variance_groups = filter_zero_variance_groups
+        self._reject_at_or_above_pass_rate = reject_at_or_above_pass_rate
         self._masked_reward_policy = masked_reward_policy
         self._overlong_filtering = overlong_filtering
         # Resolved before the impl is built: the NeMo-Gym impl reads its row-retry
@@ -2636,6 +2641,13 @@ class RolloutManager:
             overlong_filtering=self._overlong_filtering,
         )
 
+    def pass_rate_rejects(self, group: PromptGroupRecord | FinalizedGroup) -> bool:
+        return reaches_pass_rate_cutoff(
+            group,
+            self._reject_at_or_above_pass_rate,
+            overlong_filtering=self._overlong_filtering,
+        )
+
     def _is_zero_variance_finalized(self, finalized: "FinalizedGroup") -> bool:
         """Whether a finalized capture group's voters leave every row zero advantage."""
         return rewards_carry_no_signal(
@@ -2653,6 +2665,7 @@ class RolloutManager:
         *,
         replacement_index: int,
         zero_variance: bool,
+        pass_rate_rejected: bool = False,
     ) -> None:
         """Record group rewards under its stamp or the supplied tally step."""
         if target_step is None and self._tally_step_provider is not None:
@@ -2663,6 +2676,7 @@ class RolloutManager:
             rewards,
             replacement_index=replacement_index,
             zero_variance=zero_variance,
+            pass_rate_rejected=pass_rate_rejected,
         )
 
     def drain_step_reward_metrics(self, step: int) -> dict[str, float]:
@@ -2806,27 +2820,37 @@ class RolloutManager:
                         inflight_registry.pop(tq_group_id, None)
                 voting = self._voting_rewards(record)
                 is_zero_variance = rewards_carry_no_signal(voting)
-                if self._filter_zero_variance_groups and is_zero_variance:
+                pass_rate_rejected = (
+                    self._filter_zero_variance_groups and self.pass_rate_rejects(record)
+                )
+                if self._filter_zero_variance_groups and (
+                    is_zero_variance or pass_rate_rejected
+                ):
                     # Filtering happens before commit, so removing the reservation writes no rows.
                     await self._tq_buffer.remove_group(tq_group_id)
                     # A filtered group is a healthy rollout and breaks a consecutive infrastructure-failure run.
                     self._consecutive_infra_drops = 0
-                    self._stats.zero_variance_groups += 1
                     rewards = [c.reward for c in record.completions]
                     self.record_group_rewards(
                         target_step,
                         rewards,
                         replacement_index=replacement_index,
-                        zero_variance=True,
+                        zero_variance=is_zero_variance,
+                        pass_rate_rejected=pass_rate_rejected,
                     )
-                    # Report the voting rows; under exclude they differ from the group size.
-                    scored = voting[0] if voting else float("nan")
+                    if pass_rate_rejected:
+                        self._stats.pass_rate_rejections += 1
+                        reason = f"raw pass rate reached the cutoff {self._reject_at_or_above_pass_rate}"
+                    else:
+                        self._stats.zero_variance_groups += 1
+                        scored = voting[0] if voting else float("nan")
+                        reason = (
+                            f"{len(voting)} of {len(rewards)} generation(s) vote in "
+                            f"the baseline and all scored {scored}; "
+                            f"{self._stats.zero_variance_groups} dropped so far"
+                        )
                     print(
-                        f"  dynamic sampling: dropped group {tq_group_id} "
-                        f"(target_step={target_step}), {len(voting)} of "
-                        f"{len(rewards)} generation(s) vote in the baseline and all "
-                        f"scored {scored}; "
-                        f"{self._stats.zero_variance_groups} dropped so far",
+                        f"  dynamic sampling: dropped group {tq_group_id} (target_step={target_step}): {reason}",
                         flush=True,
                     )
                     return RolloutOutcome.FILTERED
@@ -2870,7 +2894,9 @@ class RolloutManager:
                 # The rollout itself succeeded. Re-running generation cannot repair
                 # a required downstream stage (for example MOPD teacher inference),
                 # and would spend the rollout retry budget on the wrong subsystem.
-                if _contains_post_write_enrichment_error(error):
+                if isinstance(
+                    error, NonBinaryPassRateReward
+                ) or _contains_post_write_enrichment_error(error):
                     raise
                 reason = type(error).__name__
 
