@@ -750,7 +750,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     def _load_full_hf_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> set[str] | None:
-        """Load HF weights and detach deferred tensors from transport storage.
+        """Load HF weights and detach any deferred reload tensors from transport storage.
 
         Returns the set of weight names vLLM reported as loaded, or ``None``
         when the model's ``load_weights`` does not report one.
@@ -773,7 +773,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             raise
         finally:
             try:
-                # Deferred loaders may outlive this batch's transport storage.
+                # Native layerwise reload may defer weight_loader calls until all
+                # shards for a layer have arrived. NCCL/IPC weights are views into
+                # reusable receive buffers that subsequent transfers may overwrite,
+                # so clone any pending tensors that alias the current buffer and
+                # preserve them until deferred replay consumes them.
                 _detach_pending_layerwise_weights(
                     self.model_runner.model, source_storage_ptrs
                 )
