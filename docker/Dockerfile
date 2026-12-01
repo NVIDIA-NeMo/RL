@@ -778,6 +778,21 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # passes would disagree and this layer would build three venvs the dependency layer
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.
+# TEMP DIAGNOSTIC, remove before merge.
+(
+    set +e
+    WHL=flashinfer_jit_cache-0.7.2.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl
+    URL=https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2.post1/${WHL}
+    ls -la "${UV_CACHE_DIR}"/wheels-v*/index/*/flashinfer-jit-cache/
+    uv lock --dry-run -v > /tmp/uvdiag-dryrun.log 2>&1; echo "uv lock --dry-run exit=$?"
+    uv lock --check -v > /tmp/uvdiag-check.log 2>&1; echo "uv lock --check exit=$?"
+    grep -h -i -E "despite existing lockfile|flashinfer[_-]jit[_-]cache|range request|zip|invalid package|No solution" /tmp/uvdiag-*.log | tail -150
+    curl -sSL https://flashinfer.ai/whl/cu130/flashinfer-jit-cache/ | grep -o -E 'href="[^"]*0\.7\.2\.post1[^"]*"'
+    curl -sSIL -o /dev/null -w 'HEAD http=%{http_code}\n' "${URL}"
+    curl -sSL -o /tmp/uvdiag.whl -w 'GET http=%{http_code} bytes=%{size_download}\n' "${URL}"
+    sha256sum /tmp/uvdiag.whl
+    rm -f /tmp/uvdiag*
+) || true
 UV_LINK_MODE=hardlink uv run nemo_rl/utils/prefetch_venvs.py $(cut -f1 /opt/actor_venvs.tsv)
 # The editable installs, wrapper metadata, and build-backend wheels added above are new in
 # this layer; hand only those to the runtime UID so it can re-sync the venvs offline. Stays
