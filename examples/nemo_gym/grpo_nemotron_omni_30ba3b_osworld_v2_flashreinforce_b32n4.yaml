@@ -27,7 +27,10 @@ loss_fn:
   sequence_level_importance_ratios: false
   use_importance_sampling_correction: true
   actor_importance_sampling_ratio_min: 0.0
-  actor_importance_sampling_ratio_max: 1.0e9
+  # Practical per-token IS weight cap: normal on-policy ratios stay near 1.0,
+  # while a mean Bernoulli-KL gate alone cannot bound an isolated extreme ratio
+  # when rollout_prob << trainer_prob.
+  actor_importance_sampling_ratio_max: 10.0
   truncated_importance_sampling_type: seq-mask-tis
   # Mask a whole segment when its mean sampled-token Bernoulli KL between the
   # rollout and trainer policies exceeds truncated_importance_sampling_ratio.
@@ -104,13 +107,21 @@ async_rl:
     # A group the finalizer drops (every rollout lost its token capture) gets no
     # replacement; train that step on 31 of 32 groups instead of failing the run.
     min_step_batch_fraction: 0.96875
-    # Keep the B=32 gradient estimate when a structurally empty group (for
-    # example, every logical row masked) cannot be trained.
+    # Draw a reserve prompt when rollout/transport retries exhaust a prompt
+    # group. Structural finalizer drops (covered by min_step_batch_fraction
+    # above) and fully masked published groups do not trigger replacement, and
+    # min_valid_fraction_per_group is unset here.
     on_dropped_prompt: replace
     max_replacement_attempts: 1
     replacement_reserve_prompts: 1
     nemo_gym:
       max_row_attempts: 8
+
+rollout_recovery:
+  # Preserve same-state forks across retries: if any sibling fails after
+  # claiming its forked guest, retry the complete N=4 prompt group under a
+  # fresh attempt so Gym prepares one shared snapshot for all 4 siblings.
+  target_level: prompt_group
 
 checkpointing:
   save_period: 2
