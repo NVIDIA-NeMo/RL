@@ -108,7 +108,11 @@ class IPCWeightManifestError(RuntimeError):
 def _detach_pending_layerwise_weights(
     model: torch.nn.Module, source_storage_ptrs: set[int]
 ) -> None:
-    """Clone deferred reload weights that still alias a transport buffer."""
+    """Clone deferred reload weights that still alias a transport buffer.
+
+    vLLM 0.25.1 replays deferred weight-loader arguments during layerwise
+    finalization, after NeMo-RL may have reused the source transport buffer.
+    """
     if not source_storage_ptrs:
         return
 

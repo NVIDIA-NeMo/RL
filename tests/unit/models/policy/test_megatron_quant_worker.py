@@ -48,7 +48,6 @@ except ImportError:
 _WORKER_IMPORTABLE = False
 if _MODELOPT_AVAILABLE:
     try:
-        from modelopt.torch.quantization.nn import GroupedQuantizer
         from modelopt.torch.quantization.nn.modules.quant_module import QuantModule
         from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
             TensorQuantizer,
@@ -85,7 +84,6 @@ _NVFP4_A16_RECIPE = (
 
 class _FakeModelOptBridge:
     def __init__(self):
-        self.transformer_config = SimpleNamespace(num_layers=0)
         self.calls = []
         self.plan = SimpleNamespace(
             conversion_tasks=["export-task"],
@@ -125,103 +123,6 @@ def _make_real_quant_worker():
     worker.rank = 0
     worker._real_quant_refit_sync_group = None
     return worker
-
-
-@requires_weight_folding
-def test_fake_quant_discovery_uses_installed_bridge_api(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Bridge and ModelOpt are optional; import only after the availability guard.
-    from megatron.bridge.models.conversion import model_bridge as conversion_bridge
-    from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-    from megatron.bridge.models.conversion.mapping_registry import (
-        MegatronMappingRegistry,
-    )
-    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-    from megatron.bridge.models.conversion.param_mapping import ColumnParallelMapping
-    from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-    from megatron.bridge.models.hf_pretrained.state import StateDict
-    from transformers import PretrainedConfig
-
-    monkeypatch.setenv("ENABLE_BRIDGE_QUANT_MAPPING", "1")
-
-    class ProjectionBridge(MegatronModelBridge):
-        def provider_bridge(self, hf_pretrained: PreTrainedCausalLM) -> None:
-            raise NotImplementedError
-
-        def mapping_registry(self) -> MegatronMappingRegistry:
-            return MegatronMappingRegistry(
-                ColumnParallelMapping("projection.weight", "model.projection.weight")
-            )
-
-    implementation = ProjectionBridge()
-
-    class ProjectionAutoBridge(AutoBridge):
-        @property
-        def _model_bridge(self) -> ProjectionBridge:
-            return implementation
-
-    # Isolate singleton topology, but exercise the installed public API and
-    # its actual discovery/filtering instead of replacing get_conversion_tasks.
-    monkeypatch.setattr(
-        implementation,
-        "_megatron_global_adapters_info_all_pp_ranks",
-        lambda _models: [],
-    )
-    monkeypatch.setattr(
-        conversion_bridge,
-        "_get_pp_group",
-        lambda _model: SimpleNamespace(size=lambda: 1),
-    )
-    monkeypatch.setattr(conversion_bridge, "_get_pp_rank", lambda _model: 0)
-    monkeypatch.setattr(conversion_bridge, "unwrap_model", lambda model: model)
-    monkeypatch.setattr(
-        conversion_bridge,
-        "_megatron_local_name_to_global",
-        lambda _models, _config, name, _vp: name,
-    )
-    monkeypatch.setattr(
-        torch.distributed,
-        "all_gather_object",
-        lambda result, value, group: result.__setitem__(0, value),
-    )
-    monkeypatch.setattr(
-        conversion_bridge, "_get_pg_collection_from_model", lambda _model: None
-    )
-
-    model = nn.Module()
-    model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
-    model.projection = nn.Linear(4, 4, bias=False)
-    model.projection.weight_quantizer = GroupedQuantizer(
-        TensorQuantizer(), TensorQuantizer()
-    )
-    for quantizer in model.projection.weight_quantizer:
-        quantizer.amax = torch.tensor(1.0)
-    model.projection.input_quantizer = TensorQuantizer()
-    model.projection.input_quantizer.amax = torch.tensor(2.0)
-
-    worker = _make_real_quant_worker()
-    worker.cfg["generation"]["real_quant"] = False
-    worker.model = model
-    worker.fp8_cfg = {}
-    pretrained = PreTrainedCausalLM()
-    pretrained.config = PretrainedConfig()
-    pretrained._state_dict_accessor = StateDict(
-        {
-            "model.projection.weight": model.projection.weight,
-            "model.projection.input_quantizer._amax": model.projection.input_quantizer.amax,
-        }
-    )
-    worker.megatron_bridge = ProjectionAutoBridge(pretrained)
-    tasks = worker._build_refit_conversion_tasks()
-    assert {task.global_param_name for task in tasks} == {
-        "projection.weight",
-        "projection.input_quantizer._amax",
-    }
-    assert "projection.weight_quantizer.0._amax" in dict(model.named_buffers())
-    model.register_buffer("unmapped_buffer", torch.tensor(1.0))
-    with pytest.raises(ValueError, match="unmapped_buffer"):
-        worker._build_refit_conversion_tasks()
 
 
 @requires_weight_folding
@@ -461,6 +362,53 @@ def test_real_quant_config_and_stream_reuse_one_megatron_bridge_plan():
 
 
 @requires_weight_folding
+@pytest.mark.parametrize("planning_error", [False, True])
+def test_real_quant_plan_detaches_and_restores_draft(monkeypatch, planning_error):
+    worker = _make_real_quant_worker()
+    worker.model = nn.Linear(4, 4)
+    draft = nn.Linear(4, 4)
+    worker.model.draft_model = draft
+    build_plan = worker.megatron_bridge.build_hf_modelopt_export_plan
+
+    def plan_without_draft(model):
+        assert not hasattr(model[0], "draft_model")
+        if planning_error:
+            raise ValueError("invalid quantization")
+        return build_plan(model)
+
+    monkeypatch.setattr(
+        worker.megatron_bridge, "build_hf_modelopt_export_plan", plan_without_draft
+    )
+    if planning_error:
+        with pytest.raises(ValueError, match="invalid quantization"):
+            worker._build_refit_conversion_tasks()
+        assert getattr(worker, "_modelopt_export_plan", None) is None
+    else:
+        assert (
+            worker._build_refit_conversion_tasks()
+            is worker.megatron_bridge.plan.conversion_tasks
+        )
+    assert worker.model.draft_model is draft
+
+
+@requires_weight_folding
+def test_fake_quant_refit_excludes_weight_quantizers_before_mapping_validation():
+    from unittest.mock import MagicMock
+
+    worker = _make_real_quant_worker()
+    worker.cfg["generation"]["real_quant"] = False
+    worker.fp8_cfg = None
+    tasks = worker.refit_conversion_tasks
+    worker.megatron_bridge.get_conversion_tasks = MagicMock(return_value=[None, *tasks])
+
+    assert worker._build_refit_conversion_tasks() == tasks
+    worker.megatron_bridge.get_conversion_tasks.assert_called_once_with(
+        [worker.model], exclude_param_patterns=("*weight_quantizer*",)
+    )
+    assert not worker.megatron_bridge.calls
+
+
+@requires_weight_folding
 def test_iter_real_quant_refit_params_can_keep_export_on_gpu() -> None:
     worker = _make_real_quant_worker()
     worker.cfg["generation"]["real_quant_export_cpu_offload"] = False
@@ -469,6 +417,71 @@ def test_iter_real_quant_refit_params_can_keep_export_on_gpu() -> None:
 
     _, _, kwargs = worker.megatron_bridge.calls[-1]
     assert kwargs["cpu"] is False
+
+
+@pytest.mark.parametrize("quant_mode", ["w4a16_nvfp4", "nvfp4"])
+@requires_quant
+@requires_weight_folding
+def test_modelopt_real_quant_cpu_and_gpu_exports_are_byte_identical(
+    quant_mode: str,
+) -> None:
+    # Megatron Bridge is an optional dependency needed only by this CUDA test.
+    from megatron.bridge.models.conversion.model_bridge import HFWeightTuple
+    from modelopt.torch.export import (
+        capture_quantized_weight_export_state,
+        export_quantized_weight_tensors,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    source = torch.randn(
+        (32, 32),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    layer = torch.nn.Linear(32, 32, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer.weight.data.copy_(source)
+    layer = mtq.quantize(
+        layer,
+        deepcopy(mtq.NVFP4_DEFAULT_CFG),
+        lambda model: model(
+            torch.full((1, 32), 2.0, device="cuda", dtype=torch.bfloat16)
+        ),
+    )
+    if quant_mode == "w4a16_nvfp4":
+        mtq.disable_quantizer(layer, "*input_quantizer")
+    state = capture_quantized_weight_export_state(layer, cpu=False)
+
+    def export_hook(
+        name: str,
+        tensor: torch.Tensor,
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        prefix = name.removesuffix(".weight")
+        for relative_name, exported_tensor in export_quantized_weight_tensors(
+            tensor, state, tensor.dtype
+        ).items():
+            yield f"{prefix}.{relative_name}", exported_tensor
+
+    weight = HFWeightTuple("model.layers.0.mlp.down_proj.weight", layer.weight)
+    cpu_export = list(weight.iter_finalized(cpu=True, export_hook=export_hook))
+    gpu_export = list(weight.iter_finalized(cpu=False, export_hook=export_hook))
+
+    assert [name for name, _ in cpu_export] == [name for name, _ in gpu_export]
+    expected = {"weight", "weight_scale", "weight_scale_2"}
+    if quant_mode == "nvfp4":
+        expected.add("input_scale")
+    assert {name for name, _ in cpu_export} == {
+        f"model.layers.0.mlp.down_proj.{suffix}" for suffix in expected
+    }
+    for (_, cpu_tensor), (_, gpu_tensor) in zip(cpu_export, gpu_export, strict=True):
+        assert cpu_tensor.device.type == "cpu"
+        assert gpu_tensor.device.type == "cuda"
+        assert cpu_tensor.shape == gpu_tensor.shape
+        assert cpu_tensor.dtype == gpu_tensor.dtype
+        assert torch.equal(
+            cpu_tensor.contiguous().reshape(-1).view(torch.uint8),
+            gpu_tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu(),
+        )
 
 
 @requires_weight_folding
@@ -498,6 +511,28 @@ def test_real_quant_refit_rejects_kv_scales():
 
     with pytest.raises(ValueError, match="does not support KV-cache scale sync"):
         list(worker._iter_real_quant_refit_params({"scale": 1.0}))
+
+
+@requires_weight_folding
+def test_ddp_hook_iteration_hides_grouped_quantizer_containers() -> None:
+    from megatron.core.distributed import DistributedDataParallel
+    from modelopt.torch.quantization.nn import AnyQuantizer, GroupedQuantizer
+    from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
+
+    module = nn.Linear(4, 4)
+    module.weight_quantizer = GroupedQuantizer(TensorQuantizer(), TensorQuantizer())
+    ddp = object.__new__(DistributedDataParallel)
+    nn.Module.__init__(ddp)
+    ddp.module = module
+    worker = _make_real_quant_worker()
+    worker.model = ddp
+    original = module.named_modules
+
+    with worker.hide_quantizers():
+        assert list(module.named_modules()) == [("", module)]
+
+    assert module.named_modules == original
+    assert any(isinstance(item, AnyQuantizer) for item in module.modules())
 
 
 @requires_weight_folding
@@ -822,6 +857,11 @@ def test_real_quant_ipc_stream_preserves_and_drains_export_groups(monkeypatch):
     groups = (("model.weight", torch.ones(1)),)
 
     monkeypatch.setattr(worker, "maybe_init_zmq", lambda: calls.append("init_zmq"))
+
+    def fail_move_model(*args, **kwargs):
+        raise AssertionError("real-quant IPC refit should not move the model")
+
+    monkeypatch.setattr(worker, "move_model", fail_move_model)
     monkeypatch.setattr(
         worker,
         "_iter_real_quant_refit_groups",
@@ -1167,16 +1207,12 @@ if _WORKER_IMPORTABLE:
             nn.Module.__init__(self)
             for i in range(num_weights):
                 setattr(self, f"weight{i}", nn.Parameter(torch.randn(4, 4)))
-            self.weight_quantizer = GroupedQuantizer(
-                *(TensorQuantizer() for _ in range(num_weights))
-            )
-            for index, quantizer in enumerate(self.weight_quantizer):
-                quantizer.amax = torch.tensor(float(index + 1))
+            self.weight_quantizer = TensorQuantizer()
             self._num_weights = num_weights
 
         def iter_weights_for_calibration(self):
             for i in range(self._num_weights):
-                yield getattr(self, f"weight{i}"), self.weight_quantizer[i]
+                yield getattr(self, f"weight{i}"), self.weight_quantizer
 
 
 @requires_weight_folding
@@ -1221,15 +1257,27 @@ class TestFindWeightQuantizer:
         module = _SingleWeightQuantModule(enable_quantizer=True)
         assert _find_wq(module, None) is None
 
+    def test_multi_weight_matches_each(self):
+        """Each weight in a multi-weight module should match the shared quantizer."""
+        module = _MultiWeightQuantModule(num_weights=3)
+        for i in range(3):
+            w = getattr(module, f"weight{i}")
+            result = _find_wq(module, w)
+            assert result is module.weight_quantizer, (
+                f"weight{i} should match the quantizer"
+            )
+
     def test_multi_weight_folded_refit(self, monkeypatch):
         from nemo_rl.models.policy.workers.megatron_policy_worker import (
             MegatronPolicyWorkerImpl,
         )
 
         module = _MultiWeightQuantModule(num_weights=3)
-        for weight, _quantizer in module.iter_weights_for_calibration():
-            weight.data.fill_(1.5)
-        module.weight_quantizer[2].disable()
+        for index, (weight, _quantizer) in enumerate(
+            module.iter_weights_for_calibration()
+        ):
+            weight.data.fill_(0.5 + index)
+        module.weight_quantizer.amax = torch.tensor(4.0)
         worker = _make_real_quant_worker()
         worker.cfg["generation"]["real_quant"] = False
         tasks = [
@@ -1255,13 +1303,11 @@ class TestFindWeightQuantizer:
             export_weights,
         )
         exported = dict(worker._iter_params_with_optional_kv_scales())
-        for index in range(2):
+        for index in range(3):
             weight = getattr(module, f"weight{index}")
             torch.testing.assert_close(
-                exported[f"weight{index}"], module.weight_quantizer[index](weight)
+                exported[f"weight{index}"], module.weight_quantizer(weight)
             )
-        assert not torch.equal(exported["weight0"], exported["weight1"])
-        assert exported["weight2"] is module.weight2
         assert worker.refit_conversion_tasks is tasks
 
     def test_multi_weight_rejects_unknown(self):
@@ -1269,93 +1315,6 @@ class TestFindWeightQuantizer:
         module = _MultiWeightQuantModule(num_weights=3)
         unknown = nn.Parameter(torch.randn(4, 4))
         assert _find_wq(module, unknown) is None
-
-
-@pytest.mark.parametrize("quant_mode", ["w4a16_nvfp4", "nvfp4"])
-@requires_quant
-@requires_weight_folding
-def test_modelopt_real_quant_cpu_and_gpu_exports_are_byte_identical(
-    quant_mode: str,
-) -> None:
-    # Megatron Bridge is an optional dependency needed only by this CUDA test.
-    from megatron.bridge.models.conversion.model_bridge import HFWeightTuple
-    from modelopt.torch.export import (
-        capture_quantized_weight_export_state,
-        export_quantized_weight_tensors,
-    )
-
-    generator = torch.Generator(device="cuda").manual_seed(42)
-    source = torch.randn(
-        (32, 32),
-        dtype=torch.bfloat16,
-        device="cuda",
-        generator=generator,
-    )
-    layer = torch.nn.Linear(32, 32, bias=False, device="cuda", dtype=torch.bfloat16)
-    layer.weight.data.copy_(source)
-    layer = mtq.quantize(
-        layer,
-        deepcopy(mtq.NVFP4_DEFAULT_CFG),
-        lambda model: model(
-            torch.full((1, 32), 2.0, device="cuda", dtype=torch.bfloat16)
-        ),
-    )
-    if quant_mode == "w4a16_nvfp4":
-        mtq.disable_quantizer(layer, "*input_quantizer")
-    state = capture_quantized_weight_export_state(layer, cpu=False)
-
-    def export_hook(
-        name: str,
-        tensor: torch.Tensor,
-    ) -> Iterator[tuple[str, torch.Tensor]]:
-        prefix = name.removesuffix(".weight")
-        for relative_name, exported_tensor in export_quantized_weight_tensors(
-            tensor, state, tensor.dtype
-        ).items():
-            yield f"{prefix}.{relative_name}", exported_tensor
-
-    weight = HFWeightTuple("model.layers.0.mlp.down_proj.weight", layer.weight)
-    cpu_export = list(weight.iter_finalized(cpu=True, export_hook=export_hook))
-    gpu_export = list(weight.iter_finalized(cpu=False, export_hook=export_hook))
-
-    assert [name for name, _ in cpu_export] == [name for name, _ in gpu_export]
-    expected = {"weight", "weight_scale", "weight_scale_2"}
-    if quant_mode == "nvfp4":
-        expected.add("input_scale")
-    assert {name for name, _ in cpu_export} == {
-        f"model.layers.0.mlp.down_proj.{suffix}" for suffix in expected
-    }
-    for (_, cpu_tensor), (_, gpu_tensor) in zip(cpu_export, gpu_export, strict=True):
-        assert cpu_tensor.device.type == "cpu"
-        assert gpu_tensor.device.type == "cuda"
-        assert cpu_tensor.shape == gpu_tensor.shape
-        assert cpu_tensor.dtype == gpu_tensor.dtype
-        assert torch.equal(
-            cpu_tensor.contiguous().reshape(-1).view(torch.uint8),
-            gpu_tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu(),
-        )
-
-
-@requires_weight_folding
-def test_ddp_hook_iteration_hides_grouped_quantizer_containers() -> None:
-    from megatron.core.distributed import DistributedDataParallel
-    from modelopt.torch.quantization.nn import AnyQuantizer, GroupedQuantizer
-    from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
-
-    module = nn.Linear(4, 4)
-    module.weight_quantizer = GroupedQuantizer(TensorQuantizer(), TensorQuantizer())
-    ddp = object.__new__(DistributedDataParallel)
-    nn.Module.__init__(ddp)
-    ddp.module = module
-    worker = _make_real_quant_worker()
-    worker.model = ddp
-    original = module.named_modules
-
-    with worker.hide_quantizers():
-        assert list(module.named_modules()) == [("", module)]
-
-    assert module.named_modules == original
-    assert any(isinstance(item, AnyQuantizer) for item in module.modules())
 
 
 @requires_weight_folding

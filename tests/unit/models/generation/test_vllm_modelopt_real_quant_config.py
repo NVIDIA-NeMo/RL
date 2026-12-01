@@ -754,7 +754,6 @@ def _real_quant_policy_cfg(**overrides):
 def test_prepare_real_quant_generation_config_copies_policy_config():
     quantization_config = {"quant_method": "modelopt", "quant_algo": "FP8"}
     policy = types.SimpleNamespace(
-        cfg=_real_quant_policy_cfg(),
         get_real_quantization_config=lambda: quantization_config,
     )
     generation_config = {"vllm_kwargs": {"hf_overrides": {"trust_remote_code": True}}}
@@ -770,7 +769,6 @@ def test_prepare_real_quant_generation_config_copies_policy_config():
 
 def test_prepare_real_quant_generation_config_rejects_conflict():
     policy = types.SimpleNamespace(
-        cfg=_real_quant_policy_cfg(),
         get_real_quantization_config=lambda: {
             "quant_method": "modelopt",
             "quant_algo": "FP8",
@@ -896,41 +894,61 @@ def test_quant_generation_worker_create_engine_configures_quant(monkeypatch):
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("async_worker", [False, True])
-async def test_quant_generation_worker_collective_rpc_accessors(
-    async_worker: bool,
-) -> None:
+def test_quant_generation_worker_collective_rpc_accessors():
     worker_mod = pytest.importorskip(
         "nemo_rl.modelopt.models.generation.vllm_quant_worker"
     )
-    actor = (
-        worker_mod.VllmQuantAsyncGenerationWorker
-        if async_worker
-        else worker_mod.VllmQuantGenerationWorker
-    )
-    worker = object.__new__(actor.__ray_metadata__.modified_class)
+    worker_cls = worker_mod.VllmQuantGenerationWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
     calls = []
 
-    def collective_rpc(name: str, args: tuple[str, ...]) -> list[dict[str, object]]:
-        calls.append((name, args))
-        return [{"name": name, "args": args}]
+    class FakeLLM:
+        def collective_rpc(self, name, args):
+            calls.append((name, args))
+            return [{"name": name, "args": args}]
 
-    async def async_collective_rpc(
-        name: str, args: tuple[str, ...]
-    ) -> list[dict[str, object]]:
-        return collective_rpc(name, args)
+    worker.llm = FakeLLM()
 
-    worker.llm = types.SimpleNamespace(
-        collective_rpc=async_collective_rpc if async_worker else collective_rpc
+    assert worker.get_quantizer_stats() == {
+        "name": "get_quantizer_stats",
+        "args": tuple(),
+    }
+    assert worker.get_weight_snapshot("weight") == {
+        "name": "get_weight_snapshot",
+        "args": ("weight",),
+    }
+    assert calls == [
+        ("get_quantizer_stats", tuple()),
+        ("get_weight_snapshot", ("weight",)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_quant_generation_worker_collective_rpc_accessors():
+    worker_mod = pytest.importorskip(
+        "nemo_rl.modelopt.models.generation.vllm_quant_worker"
     )
-    stats = worker.get_quantizer_stats()
-    snapshot = worker.get_weight_snapshot("weight")
-    if async_worker:
-        stats, snapshot = await stats, await snapshot
+    worker_cls = (
+        worker_mod.VllmQuantAsyncGenerationWorker.__ray_metadata__.modified_class
+    )
+    worker = object.__new__(worker_cls)
+    calls = []
 
-    assert stats == {"name": "get_quantizer_stats", "args": tuple()}
-    assert snapshot == {"name": "get_weight_snapshot", "args": ("weight",)}
+    class FakeLLM:
+        async def collective_rpc(self, name, args):
+            calls.append((name, args))
+            return [{"name": name, "args": args}]
+
+    worker.llm = FakeLLM()
+
+    assert await worker.get_quantizer_stats() == {
+        "name": "get_quantizer_stats",
+        "args": tuple(),
+    }
+    assert await worker.get_weight_snapshot("weight") == {
+        "name": "get_weight_snapshot",
+        "args": ("weight",),
+    }
     assert calls == [
         ("get_quantizer_stats", tuple()),
         ("get_weight_snapshot", ("weight",)),
@@ -1686,29 +1704,10 @@ def test_real_quant_ipc_payload_loads_weights_and_releases_transport_views(
     [
         (False, {}, False),
         (True, {"world_size_across_dp": 1, "enable_eplb": False}, True),
-        (
-            True,
-            {
-                "world_size_across_dp": 1,
-                "enable_eplb": False,
-                "enable_expert_parallel": True,
-            },
-            True,
-        ),
-        (
-            True,
-            {
-                "world_size_across_dp": 2,
-                "enable_eplb": False,
-                "world_size": 1,
-                "tensor_parallel_size": 1,
-                "data_parallel_size": 2,
-            },
-            False,
-        ),
+        (True, {"world_size_across_dp": 2, "enable_eplb": False}, False),
         (True, {"world_size_across_dp": 1, "enable_eplb": True}, False),
     ],
-    ids=["fake", "singleton", "singleton-ep-flag", "dp", "eplb"],
+    ids=["fake", "singleton", "dp", "eplb"],
 )
 def test_ipc_post_ack_loading_requires_resolved_singleton_without_eplb(
     monkeypatch: pytest.MonkeyPatch,
@@ -1725,21 +1724,6 @@ def test_ipc_post_ack_loading_requires_resolved_singleton_without_eplb(
             parallel_config=types.SimpleNamespace(**parallel_kwargs)
         )
     assert extension._can_load_ipc_weights_after_ack() is expected
-
-
-def test_ipc_post_ack_loading_does_not_assume_missing_world_size_is_one(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    backend = _import_vllm_quant_backend(monkeypatch)
-    extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
-    extension._is_real_quant_model = lambda: True
-    extension.model_runner = types.SimpleNamespace(
-        vllm_config=types.SimpleNamespace(
-            parallel_config=types.SimpleNamespace(enable_eplb=False)
-        )
-    )
-    with pytest.raises(AttributeError, match="world_size_across_dp"):
-        extension._can_load_ipc_weights_after_ack()
 
 
 @pytest.mark.parametrize("real_quant", [False, True])

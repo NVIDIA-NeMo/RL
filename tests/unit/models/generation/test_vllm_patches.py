@@ -358,33 +358,12 @@ def test_radio_layerscale_patch_is_idempotent(patched_radio_source, monkeypatch)
     assert patched_radio_source.read_text() == before
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_radio_defaults_never_use_a_stale_base_checkpoint(tmp_path, indexed):
-    actual = tmp_path / "actual"
-    actual.mkdir()
-    (actual / "model.safetensors").touch()
-    base = tmp_path / "base"
-    base.mkdir()
-    (base / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {"vision_model.encoder.weight": "base.safetensors"}})
-    )
-    if indexed:
-        (actual / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {
-                    "weight_map": {
-                        "vision_model.encoder.layer_scale1.lambda1": "actual.safetensors"
-                    }
-                }
-            )
-        )
+def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
+    (tmp_path / "model.safetensors").touch()
     config = SimpleNamespace(
-        model=str(actual),
+        model=str(tmp_path),
         revision=None,
-        hf_config=SimpleNamespace(
-            _name_or_path=str(base),
-            vision_config=SimpleNamespace(model_type=""),
-        ),
+        hf_config=SimpleNamespace(vision_config=SimpleNamespace(model_type="")),
     )
     assert not patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, config)
 
@@ -457,14 +436,19 @@ def test_radio_index_prefetch_fills_an_empty_generation_cache(tmp_path, monkeypa
     assert patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, model_config)
 
 
-@pytest.mark.parametrize("unavailable", [True, False])
+@pytest.mark.parametrize("failure", ["offline", "proxy", "bug"])
 def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
-    monkeypatch, caplog, unavailable
+    monkeypatch, caplog, failure
 ):
+    import httpx
     import huggingface_hub
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    error = LocalEntryNotFoundError("offline") if unavailable else TypeError("bad call")
+    error = {
+        "offline": LocalEntryNotFoundError("offline"),
+        "proxy": httpx.ProxyError("proxy refused"),
+        "bug": TypeError("bad call"),
+    }[failure]
 
     def fake_download(repo_id, filename, *, revision):
         raise error
@@ -476,12 +460,12 @@ def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
         hf_config=SimpleNamespace(_commit_hash=_REVISION),
     )
 
-    if unavailable:
-        patches.prefetch_radio_checkpoint_index(model_config)
-        assert "RADIO refits that omit LayerScales will fail" in caplog.text
-    else:
+    if failure == "bug":
         with pytest.raises(TypeError, match="bad call"):
             patches.prefetch_radio_checkpoint_index(model_config)
+    else:
+        patches.prefetch_radio_checkpoint_index(model_config)
+        assert "RADIO refits that omit LayerScales will fail" in caplog.text
 
 
 @pytest.mark.vllm

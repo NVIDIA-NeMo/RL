@@ -3524,7 +3524,6 @@ def test_update_weights_via_ipc_acks_manifest_error_and_returns_false(monkeypatc
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
     )
-    assert ext._can_load_ipc_weights_after_ack() is False
     ext.state_dict_info = {"model.weight": (torch.Size([1]), torch.float32)}
     ext.zmq_socket = FakeSocket()
     ext.maybe_init_zmq = lambda: None

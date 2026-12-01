@@ -1200,11 +1200,14 @@ def prefetch_radio_checkpoint_index(model_config: "ModelConfig") -> None:
     revision = _immutable_revision(model_config)
     if revision is None:
         return
+    import httpx
     from huggingface_hub import hf_hub_download
 
     try:
         hf_hub_download(model_config.model, _RADIO_INDEX_FILE, revision=revision)
-    except OSError as error:  # Hub, offline, network and cache errors
+    # Hub, offline and cache errors are OSErrors; proxy and exhausted-retry
+    # transport errors escape as httpx errors.
+    except (OSError, httpx.HTTPError) as error:
         import logging
 
         logging.getLogger(__name__).warning(
