@@ -837,6 +837,8 @@ unit's note is set when that unit's final check runs, after its shard write. A
 call that arrives after that check is not detected, so hold off until `release()`.
 A hold allocates nothing. Under this rule no blob is freed during a capture, so a
 capture needs no extra slab space. With the SSD tier on, new puts spill to disk.
+A capture does not pin a spill's IO copy: once the spill's file is written, `persist()`
+reads the file, and the IO area can reuse the copy for new puts.
 
 ### Using `async_checkpoint` with Single-Controller checkpoints
 

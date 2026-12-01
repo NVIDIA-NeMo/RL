@@ -320,17 +320,22 @@ def test_ssd_capture_then_put_new_keys_then_restore_the_cut(
     from nemo_rl.data_plane.adapters.tq_nixl_checkpoint import capture_nixl_checkpoint
 
     MiB = 1 << 20
+    put_area = (
+        4 * MiB
+    )  # per unit; slab_bytes is the put area, the IO area sits beside it
+    n_units = 2
+    n_spill = 6  # blobs of 1 MiB beyond what the put areas hold
+    n_keys = n_units * put_area // MiB + n_spill
     ckpt = REPO / ".nvdp_store" / f"capture-ssd-{uuid.uuid4().hex[:8]}"
     ns = "nvdp-ckpt-ssd-capture"
 
     def system(n):
-        # 8 MiB slab per unit: 4 MiB put area + 4 MiB IO area.
-        conf = make_tq_conf(num_units=n, slab_bytes=8 * MiB, namespace=ns)
+        conf = make_tq_conf(num_units=n, slab_bytes=put_area, namespace=ns)
         conf.backend.NixlStore.op_timeout_s = 60.0
         conf.backend.NixlStore.ssd = {
             "enabled": True,
             "path": str(tmp_path_factory.mktemp("ssd")),
-            "staging_bytes": 4 * MiB,
+            "staging_bytes": put_area,
         }
         _patch_controller()
         tq.init(conf)
@@ -340,14 +345,13 @@ def test_ssd_capture_then_put_new_keys_then_restore_the_cut(
     def stats(units):
         return [ray.get(h.stats.remote()) for h in units]
 
-    conf, units = system(2)
-    keys = [f"d{i}" for i in range(14)]  # 14 MiB through 8 MiB of put area
+    conf, units = system(n_units)
+    keys = [f"d{i}" for i in range(n_keys)]
     vals = [torch.randn(1, MiB // 4) for _ in keys]
     for k, v in zip(keys, vals):
         tq.kv_batch_put([k], "train", fields=TensorDict({"x": v}, batch_size=[1]))
-    assert (
-        sum(s["disk_only_blobs"] for s in stats(units)) >= 4
-    )  # the cut has disk blobs
+    # the cut has disk blobs (a spill may still be in flight, so not all n_spill)
+    assert sum(s["disk_only_blobs"] for s in stats(units)) >= n_spill // 2
     client = tq_interface._maybe_create_tq_client()
 
     cap = capture_nixl_checkpoint(client, ckpt, metadata=None, timeout_s=30.0)
@@ -369,7 +373,7 @@ def test_ssd_capture_then_put_new_keys_then_restore_the_cut(
     conf, units = system(1)
     tq.load_checkpoint(str(ckpt))
     (st,) = stats(units)
-    assert st["rows"] == 14 and st["blobs"] == 14, st  # the cut, and no "late"
+    assert st["rows"] == n_keys and st["blobs"] == n_keys, st  # the cut, no "late"
     for k, v in zip(keys, vals):
         got = tq.kv_batch_get([k], "train", select_fields=["x"])
         assert torch.equal(dense(got["x"]), v), k

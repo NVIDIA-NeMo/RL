@@ -94,7 +94,8 @@ class BlobRec:
     entries: list[blob_format.Entry] | None = None  # parsed at commit, until published
     last_resolve_at: float = 0.0
     pins: dict[str, float] = field(default_factory=dict)  # pin_id → expiry (monotonic)
-    holds: int = 0  # copies of the slab region running now (save_shard)
+    holds: int = 0  # copies of the slab region running now (save_shard), and captures
+    captured: int = 0  # of ``holds``: those of a retained capture, which pin no IO copy
     # SSD tier (only with ssd enabled). A blob lives in the put area (in_slab), or
     # in the IO area while its put is written to disk (staged_off set, disk None),
     # or on disk (disk = fd of an already unlinked file) with an optional staged
@@ -597,7 +598,9 @@ class NixlStorageUnit:  # pragma: no cover
         A copy no reader has pinned yet is kept for ``pickup_s`` after its
         stage, so the reader polling for it finds it (design §4.2). A copy a
         checkpoint is reading (``holds``) stays too: a hold stops only the
-        release, so eviction has to check it itself.
+        release, so eviction has to check it itself. A retained capture's hold
+        does not count (``captured``): a written file is a complete copy that
+        persist reads, so the capture must not keep the IO area full.
         """
         need = align_up(nbytes, self.staging_.align)
         old = sorted(
@@ -605,7 +608,7 @@ class NixlStorageUnit:  # pragma: no cover
             for b, r in self._staged.items()
             if not r.staging
             and r.disk is not None  # never the only copy
-            and not r.holds  # save_shard is copying this region
+            and r.holds == r.captured  # no save_shard or persist is copying it
             and r.pin_expiry(now) <= now
             and (r.picked_up or now - r.staged_at >= self.pickup_s)
         )
@@ -1080,7 +1083,7 @@ class NixlStorageUnit:  # pragma: no cover
                 raise RuntimeError("Only one nixl snapshot may be retained")
             if self.checkpointing:
                 raise RuntimeError("A synchronous save_shard is running")
-            self._captures[token] = self._take_holds()
+            self._captures[token] = self._take_holds(capture=True)
             self._cut_disturbed = False
 
     def persist_shard(self, token: str, path: str) -> dict[str, Any]:
@@ -1102,14 +1105,17 @@ class NixlStorageUnit:  # pragma: no cover
         with self._mu:
             capture = self._captures.pop(token, None)
             if capture is not None:
-                self._drop_holds(capture[0])
+                self._drop_holds(capture[0], capture=True)
             if not self._captures:
                 self._cut_disturbed = False
 
     def _take_holds(
-        self,
+        self, *, capture: bool = False
     ) -> tuple[list[tuple[str, BlobRec, int]], dict[str, list[str]]]:
-        """Hold every published blob; return them and each blob's live keys (caller holds ``_mu``)."""
+        """Hold every published blob; return them and each blob's live keys (caller holds ``_mu``).
+
+        ``capture`` marks the holds of a retained capture, which pin no IO copy.
+        """
         live: dict[str, list[str]] = {}
         held: list[tuple[str, BlobRec, int]] = []
         for g, row in self.rows.items():
@@ -1119,13 +1125,17 @@ class NixlStorageUnit:  # pragma: no cover
             if not rec.published:
                 continue
             rec.holds += 1
+            rec.captured += capture
             held.append((b, rec, rec.refs))
         return held, live
 
-    def _drop_holds(self, held: list[tuple[str, BlobRec, int]]) -> None:
+    def _drop_holds(
+        self, held: list[tuple[str, BlobRec, int]], *, capture: bool = False
+    ) -> None:
         """Drop the holds, then free blobs released while held (caller holds ``_mu``)."""
         for _, rec, _ in held:
             rec.holds -= 1
+            rec.captured -= capture
         for b, rec in list(self._released_held.items()):
             if rec.holds == 0:
                 del self._released_held[b]
@@ -1152,14 +1162,21 @@ class NixlStorageUnit:  # pragma: no cover
                 else:
                     with self._mu:
                         # A spill whose file is not written yet: its IO copy
-                        # is complete, and the hold keeps _evict_staged off
-                        # its region even if the write ends mid-copy.
+                        # is complete, and a hold keeps _evict_staged off its
+                        # region even if the write ends mid-copy. A capture's
+                        # hold does not, so this copy takes one of its own.
                         live_io_copy = rec.disk is None and self.blobs.get(b) is rec
                         io_off = rec.staged_off if live_io_copy else None
                         fd = None if rec.disk is None else os.dup(rec.disk)
+                        if io_off is not None:
+                            rec.holds += 1
                     if io_off is not None:
                         at = self.staging_base + io_off
-                        f.write(view[at : at + rec.nbytes])
+                        try:
+                            f.write(view[at : at + rec.nbytes])
+                        finally:
+                            with self._mu:
+                                rec.holds -= 1
                     elif fd is None:
                         raise RuntimeError(
                             f"unit {self.unit_id}: blob {b} was released during "
