@@ -79,7 +79,7 @@ from nemo_rl.environments.nemotron_utils import (
     verify_static_video_media_alignment,
 )
 from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
-from nemo_rl.experience.failures import GymRowFailure
+from nemo_rl.experience.failures import GymRowFailure, UnsupportedOutputCap
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
@@ -412,6 +412,38 @@ def _add_r3_fallback_metrics(
     )
 
 
+def _output_caps(
+    extra_env_info: list[Any] | None, policy_generation: GenerationInterface
+) -> list[int | None] | None:
+    """Return per-sample ``max_new_tokens_for_sample`` caps, or None when no row sets one."""
+    if extra_env_info is None:
+        return None
+    caps = [
+        info.get("max_new_tokens_for_sample") if isinstance(info, dict) else None
+        for info in extra_env_info
+    ]
+    if all(cap is None for cap in caps):
+        return None
+    generation_config = getattr(policy_generation, "cfg", None) or {}
+    if generation_config.get("backend") != "vllm":
+        raise UnsupportedOutputCap(
+            "Per-sample max_new_tokens_for_sample caps are only supported by the "
+            "vLLM generation backend."
+        )
+    return caps
+
+
+def _attach_output_caps(
+    generation_input_data: BatchedDataDict[GenerationDatumSpec],
+    batch: BatchedDataDict[DatumSpec],
+    policy_generation: GenerationInterface,
+) -> None:
+    """Forward per-sample ``extra_env_info["max_new_tokens_for_sample"]`` caps to generation."""
+    caps = _output_caps(batch.get("extra_env_info"), policy_generation)
+    if caps is not None:
+        generation_input_data["max_new_tokens_for_sample"] = caps
+
+
 def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
     """Return True for samples the environment asks GRPO to mask from loss.
 
@@ -681,6 +713,7 @@ def generate_responses(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Always use synchronous generation
     generation_outputs = policy_generation.generate(
@@ -766,6 +799,7 @@ async def generate_responses_async(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Check if this is a supported inference engine with async generation enabled.
     # SGLang exposes ``sglang_cfg`` and gates on ``use_async_rollouts``;
@@ -1293,6 +1327,7 @@ async def async_generate_response_for_sample_turn(
     *,
     sample_multimodal_data: dict[str, Any] | None = None,
     deduplicate_multimodal_data: bool = False,
+    sample_extra_env_info: dict[str, Any] | None = None,
 ) -> tuple[list[dict], torch.Tensor, torch.Tensor, dict[str, float]]:
     """Generate a response for a single sample's turn using async generation.
 
@@ -1306,6 +1341,8 @@ async def async_generate_response_for_sample_turn(
         sample_multimodal_data: vLLM-ready media fields for this sample.
         deduplicate_multimodal_data: Avoid sending both vLLM-ready and policy-ready
             media through the async generation boundary.
+        sample_extra_env_info: Environment metadata for this sample; carries the
+            optional ``max_new_tokens_for_sample`` cap.
 
     Returns:
         Tuple of (updated_message_log, generated_tokens, input_lengths, generation_metrics)
@@ -1335,6 +1372,7 @@ async def async_generate_response_for_sample_turn(
         {
             "message_log": batch_message_logs,
             "stop_strings": [sample_stop_strings],
+            "extra_env_info": [sample_extra_env_info],
         }
     )
     for key, value in (sample_multimodal_data or {}).items():
@@ -1453,6 +1491,7 @@ async def run_sample_multi_turn_rollout(
                 greedy=greedy,
                 sample_multimodal_data=turn_multimodal_data,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
+                sample_extra_env_info=current_extra_env_info,
             )
             current_message_log = updated_message_log
 
@@ -1475,6 +1514,8 @@ async def run_sample_multi_turn_rollout(
                     per_worker_token_counts.get(worker_idx, 0) + gen_token_count
                 )
 
+        except UnsupportedOutputCap:
+            raise
         except Exception as e:
             print(f"Error generating response for sample {sample_idx}: {e}")
             break
@@ -1693,6 +1734,8 @@ async def _run_multi_turn_rollout_async(
 ) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
     """Run one native rollout batch and retain metrics at sample granularity."""
     batch_size = len(input_batch["message_log"])
+    # Reject unsupported caps before any generation starts.
+    _output_caps(input_batch["extra_env_info"], policy_generation)
 
     sample_initial_states = []
     for i in range(batch_size):

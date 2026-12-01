@@ -80,6 +80,7 @@ from nemo_rl.experience.failures import (
     RolloutFailure,
     RolloutRedispatchExhausted,
     RolloutTimeout,
+    UnsupportedOutputCap,
     classify_rollout_failure,
     is_terminal_gym_episode_failure,
 )
@@ -115,6 +116,7 @@ from nemo_rl.experience.rollouts import (
     _EffortShapingMetrics,
     _find_routed_experts_template,
     _nemo_gym_group_metrics,
+    _output_caps,
     _tensorize_by_key,
     apply_reward_penalties,
     attach_static_multimodal_payload,
@@ -756,6 +758,9 @@ class AsyncRolloutImpl:
             if turn_count > 1 and VLLM_CONTENT_KEY in turn_native_generation_data:
                 turn_native_generation_data[VLLM_CONTENT_KEY] = None
 
+            output_caps = _output_caps(
+                [current_extra_env_info], self._policy_generation
+            )
             # Generate response for this sample using async generation.
             # A failure here must not be absorbed: returning a partial completion
             # would commit a zero-reward row that still counts toward this prompt
@@ -769,7 +774,10 @@ class AsyncRolloutImpl:
                     current_message_log,
                     current_stop_strings,
                     native_generation_data=turn_native_generation_data,
+                    output_caps=output_caps,
                 )
+            except UnsupportedOutputCap:
+                raise
             except Exception as e:
                 raise _classify_generation_failure(
                     e, prompt_idx=input_sample["idx"], traj_idx=traj_idx
@@ -897,6 +905,7 @@ class AsyncRolloutImpl:
         stop_strings: list[str] | None,
         *,
         native_generation_data: dict[str, Any] | None = None,
+        output_caps: list[int | None] | None = None,
     ) -> tuple[dict, torch.Tensor, dict[str, Any]]:
         """Generate a single-turn response for one sample.
 
@@ -927,6 +936,8 @@ class AsyncRolloutImpl:
             generation_input_data.update(
                 {key: [value] for key, value in native_generation_data.items()}
             )
+        if output_caps is not None:
+            generation_input_data["max_new_tokens_for_sample"] = output_caps
 
         # Generate response
         # TODO: update generate_async to return a single item directly
@@ -2875,6 +2886,8 @@ class RolloutManager:
                 # and would spend the rollout retry budget on the wrong subsystem.
                 if _contains_post_write_enrichment_error(error):
                     raise
+                if isinstance(error, UnsupportedOutputCap):
+                    raise
                 reason = type(error).__name__
 
                 if classify_rollout_failure(error) is FailureClass.INFRA:
@@ -3059,7 +3072,12 @@ class RolloutManager:
                 )
             except Exception as error:
                 if isinstance(
-                    error, (UnresolvedCaptureAcknowledgement, RestoredHarnessChanged)
+                    error,
+                    (
+                        UnresolvedCaptureAcknowledgement,
+                        RestoredHarnessChanged,
+                        UnsupportedOutputCap,
+                    ),
                 ):
                     raise
                 reason = type(error).__name__
