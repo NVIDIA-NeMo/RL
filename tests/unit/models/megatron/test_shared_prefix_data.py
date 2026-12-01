@@ -159,6 +159,7 @@ def _microbatches(
     *,
     cp_rank: int = 0,
     delegate_pack_to_model: bool = False,
+    create_router_padding_mask: bool = False,
 ) -> list[megatron_data.ProcessedMicrobatch]:
     """Run the worker's iterator as one context-parallel rank."""
     megatron_cfg = cfg["megatron_cfg"]
@@ -177,12 +178,16 @@ def _microbatches(
             None,
             delegate_pack_to_model=delegate_pack_to_model,
             mtp_enabled=megatron_cfg["mtp_num_layers"] > 0,
+            create_router_padding_mask=create_router_padding_mask,
         )
         return list(iterator)
 
 
 def _checked_microbatches(
-    data: BatchedDataDict[Any], cfg: dict[str, Any]
+    data: BatchedDataDict[Any],
+    cfg: dict[str, Any],
+    *,
+    create_router_padding_mask: bool = False,
 ) -> list[megatron_data.ProcessedMicrobatch]:
     """Check what Megatron-LM reads from each microbatch that carries the fields.
 
@@ -190,7 +195,15 @@ def _checked_microbatches(
     rank 0.
     """
     cp_size = cfg["megatron_cfg"]["context_parallel_size"]
-    per_rank = [_microbatches(data, cfg, cp_rank=rank) for rank in range(cp_size)]
+    per_rank = [
+        _microbatches(
+            data,
+            cfg,
+            cp_rank=rank,
+            create_router_padding_mask=create_router_padding_mask,
+        )
+        for rank in range(cp_size)
+    ]
     for microbatches in per_rank:
         for (start, end), microbatch in zip(
             data.micro_batch_indices[0], microbatches, strict=True
@@ -407,6 +420,22 @@ def test_mtp_inputs_follow_the_shift() -> None:
         loss_mask += mask[held:length]
     assert microbatch.position_ids.tolist() == [positions]
     assert microbatch.mtp_loss_mask.tolist() == [loss_mask]
+
+
+@pytest.mark.usefixtures("needs_cuda")
+def test_router_padding_mask_follows_the_shift() -> None:
+    # Each row is padded from the tokens that it stores to a multiple of 4 tokens.
+    cfg = _policy_cfg(divisible_by=4)
+    data = _packed_rows(_GROUPS, cfg)
+    assert data[SHARED_PREFIX].tolist() == [0, 3, 0, 0, 5, 5]
+
+    # Training asks for the mask when the model updates an expert bias.
+    (microbatch,) = _checked_microbatches(data, cfg, create_router_padding_mask=True)
+
+    # Every token id of the rows is nonzero, and padding is 0.
+    assert microbatch.padding_mask is not None
+    assert microbatch.padding_mask.any()
+    assert torch.equal(microbatch.padding_mask, microbatch.input_ids == 0)
 
 
 @pytest.mark.usefixtures("needs_cuda")
