@@ -62,6 +62,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     Completion,
     PromptGroupRecord,
@@ -206,7 +207,9 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
         _stop_strings,
         *,
         native_generation_data=None,
+        output_caps=None,
     ):
+        assert output_caps is None
         calls.append(dict(native_generation_data or {}))
         return (
             {
@@ -237,6 +240,7 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
         "nemo_rl.experience.rollout_manager.calculate_rewards", calculate_rewards
     )
     manager = object.__new__(AsyncRolloutImpl)
+    manager._policy_generation = None
     manager._generate_response = generate_response
     manager._tokenizer = _Tokenizer()
     manager._task_to_env = {}
@@ -369,6 +373,7 @@ def _make_manager(
     """
     mgr = object.__new__(RolloutManager)
     mgr._impl = impl
+    mgr._policy_failure_kinds = None
     mgr._tokenizer = None
     mgr._num_generations_per_prompt = 1
     mgr._rollout_recovery_config = RolloutRecoveryConfig()
@@ -981,6 +986,12 @@ def test_rollout_manager_forwards_mask_env_flagged_samples():
     reward_penalty_config = {"penalize_empty_final_answer": True}
     manager = RolloutManager(**common, reward_penalty_config=reward_penalty_config)
     assert manager._impl._reward_penalty_config is reward_penalty_config
+    # grpo.masked_reward_policy=exclude_infra: token-capture finalization reads
+    # the kinds from the manager itself (generate_for_finalization).
+    assert RolloutManager(**common)._policy_failure_kinds is None
+    kinds = frozenset({"agent_timeout"})
+    manager = RolloutManager(**common, policy_failure_kinds=kinds)
+    assert manager._policy_failure_kinds == kinds
 
 
 @pytest.mark.parametrize("use_nemo_gym", [False, True], ids=["native", "nemo_gym"])
@@ -1961,6 +1972,21 @@ def test_nemo_gym_build_inputs_stamps_logical_group_coordinates():
     assert [row["_rowidx"] for row in rows] == [0, 1, 2]
 
 
+def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
+    # The single controller trains on every rollout it collects, so none skips capture.
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    extra_env_info = {
+        "responses_create_params": {},
+        NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True,
+    }
+
+    rows = impl._build_inputs({"extra_env_info": extra_env_info}, task_index=7)
+
+    assert [NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY in row for row in rows] == [False, False]
+    assert extra_env_info[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+
+
 def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 2
@@ -2785,8 +2811,10 @@ def _make_capture_manager(
     instance_configs=None,
     verify_fields=None,
     recovery_config: RolloutRecoveryConfig | None = None,
+    policy_failure_kinds=None,
 ):
     mgr = object.__new__(RolloutManager)
+    mgr._policy_failure_kinds = policy_failure_kinds
     mgr._forest_training = False
     mgr._execution_row_multiple = 1
     mgr._tokenizer = None
@@ -2994,6 +3022,46 @@ class TestGenerateForFinalizationFlow:
         # measure it from; the finalizer computes it from each row's rebuilt
         # length instead.
         assert request.mask_sample == (True, True, False)
+        # Only grpo.masked_reward_policy=exclude_infra asks for the flags.
+        assert request.infra_failure is None
+
+    @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+    @pytest.mark.parametrize(
+        "policy_failure_kinds, expected",
+        [
+            (frozenset({"agent_timeout"}), (True, False, False)),
+            (None, None),
+        ],
+    )
+    def test_request_carries_infra_failure_flags(
+        self, policy_failure_kinds, expected, granularity
+    ):
+        """The receipt path classifies masks like the native payload path: a
+        mask with no failure_kind (OSWorld's evaluator error) is an
+        infrastructure failure, a listed policy kind is not, and an unmasked
+        row never is. The raw kind is sealed in the recovery ledger."""
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            num_generations=3,
+            verify_fields=[
+                {"mask_sample": True},
+                {"mask_sample": True, "failure_kind": "agent_timeout"},
+                {"mask_sample": False, "failure_kind": "judge_failed"},
+            ],
+            policy_failure_kinds=policy_failure_kinds,
+            recovery_config=RolloutRecoveryConfig(default_granularity=granularity),
+        )
+
+        request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+
+        assert request.mask_sample == (True, True, False)
+        assert request.infra_failure == expected
+        assert mgr.recovery_ledger.finalization_inputs(request.group_id)[7] == [
+            None,
+            "agent_timeout",
+            "judge_failed",
+        ]
 
     def test_mints_ids_and_returns_metadata_request(self):
         buf = _FakeCaptureBuffer()
