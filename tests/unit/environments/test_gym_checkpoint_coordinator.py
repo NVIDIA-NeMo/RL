@@ -18,6 +18,8 @@ import asyncio
 import json
 import pickle
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -390,6 +392,34 @@ def test_a_renewal_that_never_answers_does_not_hang_the_checkpoint() -> None:
     _run_guarded(exercise)
 
     assert [call[0] for call in actor.calls][-1] == "resume"
+
+
+def test_reply_collection_is_timed_per_control_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    phases: list[tuple[str, str | None]] = []
+
+    @contextmanager
+    def record_phase(
+        phase: str, *, operation: str | None = None, **kwargs: object
+    ) -> Iterator[None]:
+        phases.append((phase, operation))
+        yield
+
+    monkeypatch.setattr(
+        "nemo_rl.environments.gym_checkpoint_coordinator.checkpoint_phase",
+        record_phase,
+    )
+    coordinator = gym_coordinator(_FakeGymActor())
+
+    async def exercise() -> None:
+        async with coordinator.prepared("save-1"):
+            pass
+
+    _run_guarded(exercise)
+
+    collected = [operation for phase, operation in phases if phase == "control.collect"]
+    assert collected == ["prepare", "renew", "resume"]
 
 
 def test_a_resume_that_never_answers_keeps_the_original_failure() -> None:

@@ -335,7 +335,6 @@ class GymCheckpointCoordinator:
     def _deadline(self) -> float:
         return time.time() + self._control_timeout_s
 
-    @checkpoint_timed("control.collect")
     async def _collect(
         self,
         operation: str,
@@ -357,36 +356,39 @@ class GymCheckpointCoordinator:
             ):
                 return await reference
 
-        tasks = {
-            instance_id: asyncio.ensure_future(observed_reply(instance_id, reference))
-            for instance_id, reference in references.items()
-        }
-        grace_s = min(self._control_timeout_s, _MAX_REPLY_GRACE_S)
-        timeout_s = max(0.0, deadline_ts - time.time()) + grace_s
-        try:
-            await asyncio.wait(tasks.values(), timeout=timeout_s)
-        except BaseException:
-            for task in tasks.values():
-                task.cancel()
-            raise
-        results: dict[str, Any] = {}
-        failures: dict[str, BaseException] = {}
-        for instance_id, task in tasks.items():
-            if not task.done():
-                task.cancel()
-                _cancel_remote(references[instance_id])
-                failures[instance_id] = TimeoutError(
-                    f"no reply within {timeout_s:.1f}s of the {operation} call"
+        with checkpoint_phase("control.collect", operation=operation):
+            tasks = {
+                instance_id: asyncio.ensure_future(
+                    observed_reply(instance_id, reference)
                 )
-            elif task.cancelled():
-                failures[instance_id] = asyncio.CancelledError()
-            elif (error := task.exception()) is not None:
-                failures[instance_id] = error
-            else:
-                results[instance_id] = task.result()
-        if failures:
-            raise GymCheckpointOperationError(operation, failures)
-        return results
+                for instance_id, reference in references.items()
+            }
+            grace_s = min(self._control_timeout_s, _MAX_REPLY_GRACE_S)
+            timeout_s = max(0.0, deadline_ts - time.time()) + grace_s
+            try:
+                await asyncio.wait(tasks.values(), timeout=timeout_s)
+            except BaseException:
+                for task in tasks.values():
+                    task.cancel()
+                raise
+            results: dict[str, Any] = {}
+            failures: dict[str, BaseException] = {}
+            for instance_id, task in tasks.items():
+                if not task.done():
+                    task.cancel()
+                    _cancel_remote(references[instance_id])
+                    failures[instance_id] = TimeoutError(
+                        f"no reply within {timeout_s:.1f}s of the {operation} call"
+                    )
+                elif task.cancelled():
+                    failures[instance_id] = asyncio.CancelledError()
+                elif (error := task.exception()) is not None:
+                    failures[instance_id] = error
+                else:
+                    results[instance_id] = task.result()
+            if failures:
+                raise GymCheckpointOperationError(operation, failures)
+            return results
 
     @checkpoint_timed("coordinator.prepare")
     async def prepare(

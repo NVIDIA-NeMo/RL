@@ -25,6 +25,7 @@ import logging
 import os
 import sys
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -35,16 +36,16 @@ from tensordict import TensorDict
 
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.observability import is_metrics_client
-from nemo_rl.telemetry.checkpoint import checkpoint_phase, checkpoint_timed
+from nemo_rl.telemetry.checkpoint import (
+    checkpoint_details_enabled,
+    checkpoint_phase,
+    checkpoint_timed,
+)
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
     dispatch_with_trace_context,
 )
-from nemo_rl.telemetry.setup import (
-    init_telemetry_worker,
-    shutdown_telemetry,
-    telemetry_enabled_in_env,
-)
+from nemo_rl.telemetry.setup import init_telemetry_worker, shutdown_telemetry
 
 G_LOGGER = logging.getLogger(__name__)
 # A writer hard-pinned to a node with no free CPU would otherwise wait forever.
@@ -170,6 +171,7 @@ class RayPrefixWriterClient:
         self._state_lock = threading.Lock()
         self._closed = False
         self._dead = False
+        self._pending_calls = 0
 
     def _require_open(self) -> None:
         with self._state_lock:
@@ -195,6 +197,16 @@ class RayPrefixWriterClient:
                 self._dead = True
             raise self._died_error() from error
 
+    def _call(self, dispatch: Callable[[], Any]) -> Any:
+        """Dispatch and resolve one actor call, counted until it returns."""
+        with self._state_lock:
+            self._pending_calls += 1
+        try:
+            return self._get(dispatch())
+        finally:
+            with self._state_lock:
+                self._pending_calls -= 1
+
     def put_samples(
         self,
         *,
@@ -209,8 +221,8 @@ class RayPrefixWriterClient:
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError("Prefix writer requires flat tensor columns")
             columns[name] = to_bytes(tensor)
-        self._get(
-            dispatch_with_trace_context(
+        self._call(
+            lambda: dispatch_with_trace_context(
                 self._actor.put_samples,
                 sample_ids=list(sample_ids),
                 partition_id=partition_id,
@@ -221,8 +233,8 @@ class RayPrefixWriterClient:
 
     def clear_samples(self, *, sample_ids: list[str], partition_id: str) -> None:
         self._require_open()
-        self._get(
-            self._actor.clear_samples.remote(
+        self._call(
+            lambda: self._actor.clear_samples.remote(
                 sample_ids=list(sample_ids), partition_id=partition_id
             )
         )
@@ -249,7 +261,10 @@ class RayPrefixWriterClient:
             if self._closed:
                 return
             self._closed = True
-        if telemetry_enabled_in_env():
+            idle = self._pending_calls == 0
+        # The actor runs one call at a time, so a flush would queue behind a
+        # pending PUT and hold this teardown for the whole timeout.
+        if idle and checkpoint_details_enabled():
             try:
                 ray.get(self._actor.shutdown.remote(), timeout=5)
             except ray.exceptions.RayError:

@@ -193,7 +193,11 @@ def test_inventory_separates_durable_calls_and_bounded_failure_reasons(export):
             SimpleNamespace(disposition="durable_prefix", prefix_token_count=8000),
             SimpleNamespace(disposition="durable_failure", prefix_token_count=None),
         ],
-        {"control_deadline": 1, "unknown request-id secret": 2},
+        {
+            "control_deadline": 1,
+            "incomplete_utf8_boundary": 3,
+            "unknown request-id secret": 2,
+        },
     )
     metrics = read()
     assert (
@@ -203,6 +207,7 @@ def test_inventory_separates_durable_calls_and_bounded_failure_reasons(export):
     failures = metrics["rl.checkpoint.detail.failed_calls"].data.data_points
     assert {p.attributes["rl.checkpoint.reason"]: p.value for p in failures} == {
         "control_deadline": 1,
+        "incomplete_utf8_boundary": 3,
         "other": 2,
     }
 

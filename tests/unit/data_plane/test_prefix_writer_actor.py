@@ -453,7 +453,7 @@ def test_telemetry_flush_is_bounded_and_still_reaps_writer(
         shutdown=SimpleNamespace(remote=MagicMock(return_value="flush")),
     )
     monkeypatch.setattr(
-        "nemo_rl.data_plane.prefix_writer_actor.telemetry_enabled_in_env",
+        "nemo_rl.data_plane.prefix_writer_actor.checkpoint_details_enabled",
         lambda: True,
     )
 
@@ -482,8 +482,16 @@ def test_close_unblocks_pending_call_without_ack(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     entered, stopped = threading.Event(), threading.Event()
-    actor = SimpleNamespace(put_samples=SimpleNamespace(remote=MagicMock()))
+    actor = SimpleNamespace(
+        put_samples=SimpleNamespace(remote=MagicMock()),
+        shutdown=SimpleNamespace(remote=MagicMock()),
+    )
     client = RayPrefixWriterClient(actor, writer_pid=99)
+    # The serial writer would run a flush only after the pending PUT.
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.checkpoint_details_enabled",
+        lambda: True,
+    )
 
     def get(reference: object) -> object:
         entered.set()
@@ -515,6 +523,7 @@ def test_close_unblocks_pending_call_without_ack(
         thread.join(5)
     assert not thread.is_alive()
     assert errors == ["actor terminated"]
+    actor.shutdown.remote.assert_not_called()
 
 
 def test_writer_actor_client_owns_no_segment(monkeypatch: pytest.MonkeyPatch) -> None:

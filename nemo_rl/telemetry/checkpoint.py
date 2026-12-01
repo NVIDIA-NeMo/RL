@@ -27,7 +27,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any, ParamSpec, TypeVar, cast
+from typing import Any, Literal, ParamSpec, TypeVar, cast, get_args
 
 from nemo_rl.telemetry.instrumentation import is_span_group_enabled, umbrella_span
 from nemo_rl.telemetry.setup import get_telemetry_handle
@@ -41,23 +41,24 @@ _PHASE_ATTR = "rl.checkpoint.phase"
 _OUTCOME_ATTR = "rl.checkpoint.outcome"
 _REASON_ATTR = "rl.checkpoint.reason"
 
-# Values are source-owned names, never exception strings or user identifiers.
-_FAILURE_REASONS = frozenset(
-    {
-        "uncuttable_request",
-        "observation_error",
-        "missing_output_limit",
-        "zero_generated_tokens",
-        "routed_experts_unavailable",
-        "sampler_topk_unavailable",
-        "cut_error",
-        "control_deadline",
-        "no_capture_or_completed_state",
-        "completed_not_staged",
-        "completed_missing_output_limit",
-        "completed_missing_finish_reason",
-    }
-)
+# The reasons ``PrefixRecovery._failed_ack`` tallies. Its ``reason`` parameter
+# takes this type, so a new reason cannot silently be counted as ``other``.
+PrefixCutFailureReason = Literal[
+    "uncuttable_request",
+    "observation_error",
+    "missing_output_limit",
+    "zero_generated_tokens",
+    "incomplete_utf8_boundary",
+    "routed_experts_unavailable",
+    "sampler_topk_unavailable",
+    "cut_error",
+    "control_deadline",
+    "no_capture_or_completed_state",
+    "completed_not_staged",
+    "completed_missing_output_limit",
+    "completed_missing_finish_reason",
+]
+_FAILURE_REASONS: frozenset[str] = frozenset(get_args(PrefixCutFailureReason))
 
 
 def checkpoint_details_enabled() -> bool:

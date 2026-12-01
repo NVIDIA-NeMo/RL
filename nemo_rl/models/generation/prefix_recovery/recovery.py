@@ -64,7 +64,10 @@ from nemo_rl.models.generation.prefix_recovery.write_pipeline import (
     estimate_prefix_row_bytes,
 )
 from nemo_rl.models.generation.score_centering import extract_score_centering_slice
-from nemo_rl.telemetry.checkpoint import record_prefix_inventory
+from nemo_rl.telemetry.checkpoint import (
+    PrefixCutFailureReason,
+    record_prefix_inventory,
+)
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
@@ -489,7 +492,9 @@ class PrefixRecovery:
             ]
 
     @staticmethod
-    def _failed_ack(prefix: Any, *, reason: str, uncut: Counter[str]) -> Any:
+    def _failed_ack(
+        prefix: Any, *, reason: PrefixCutFailureReason, uncut: Counter[str]
+    ) -> Any:
         """Acknowledge one uncut call and tally it under ``reason``."""
         from nemo_gym._checkpoint.generation_cut import GenerationCutPrefixAck
 
@@ -510,6 +515,7 @@ class PrefixRecovery:
             _require_inventory_identity(
                 prefix, completed.coords.capture_key, call_kind="completed"
             )
+        reason: PrefixCutFailureReason
         if completed is None:
             # Gym can name a call before its request reaches this worker, so
             # absence does not mean the call's finished result aged out.

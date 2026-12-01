@@ -12,7 +12,7 @@ Detail spans are named `rl.checkpoint.detail.<phase>`:
 | Phase | What it includes |
 |---|---|
 | `coordinator.prepare/commit/retire/forget/renew/restore/resume` | One coordinated operation, including dispatch, replies and local bookkeeping. |
-| `control.collect` | Waiting for the operation's replica replies. |
+| `control.collect` | Waiting for the operation's replica replies; its metric points carry the control operation. |
 | `control.reply` | One replica reply after submission; instance ID is trace-only. Includes admission, remote work and reply delivery, not a pure Ray queue measurement. |
 | `gym.prepare/commit/retire/forget/renew/restore/resume` | Actor-side operation through the Gym adapter, after Ray schedules the method. |
 | `controller.retire` | Retirement inventory, remote retirement and finished-rollout bookkeeping. |
