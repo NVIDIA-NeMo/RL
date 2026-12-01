@@ -33,6 +33,7 @@ import os
 import re
 from typing import Any, NotRequired, Optional, TypedDict, TypeVar, Union
 
+import numpy as np
 import torch
 from pydantic import BaseModel
 from torchdata.stateful_dataloader import StatefulDataLoader
@@ -979,18 +980,6 @@ def project_student_topk_to_teacher(
 # ============================================================================
 
 
-def _val_sampling_profiles(
-    generation_config: dict[str, Any],
-) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
-    """Return (val, train) sampling profiles, or None when they are equal."""
-    train = {k: generation_config.get(k) for k in ("temperature", "top_p", "top_k")}
-    val = {
-        k: generation_config.get(f"val_{k}", train[k])
-        for k in ("temperature", "top_p", "top_k")
-    }
-    return None if val == train else (val, train)
-
-
 def _run_validation(
     policy_generation: GenerationInterface,
     val_dataloader: Optional[StatefulDataLoader],
@@ -1002,14 +991,9 @@ def _run_validation(
     """Run grpo.validate() for SDPO and return its bare-key metrics.
 
     grpo.validate() reads ``master_config.grpo``; SDPO has no such block, so a
-    shim carrying the validation keys is injected.
-
-    SDPO rollouts go through the standard (non-NeMo-Gym) rollout path, which
-    builds SamplingParams from the generation worker cfg. grpo honors a
-    validation-only sampling profile (generation.val_temperature / val_top_p /
-    val_top_k) only on the NeMo-Gym path, so the profile is applied here by
-    swapping the workers' sampling params around the validation rollouts. No
-    try/finally: an exception here aborts the training run anyway.
+    shim carrying the validation keys is injected. grpo.validate() applies the
+    validation sampling profile (generation.val_temperature / val_top_p /
+    val_top_k) itself.
     """
     sdpo_cfg = master_config.sdpo
     # Must be a GRPOConfig model, not a dict: validate() reads .grpo by
@@ -1028,14 +1012,6 @@ def _run_validation(
             ),
         }
     )
-    profiles = _val_sampling_profiles(master_config.policy["generation"])
-    if profiles is not None:
-        assert hasattr(policy_generation, "update_sampling_params"), (
-            "generation.val_temperature/val_top_p/val_top_k differ from the "
-            "train sampling params, but the generation backend does not "
-            "support update_sampling_params (vLLM only)."
-        )
-        policy_generation.update_sampling_params(**profiles[0])
     val_metrics, _ = validate(
         policy_generation,
         val_dataloader,
@@ -1044,9 +1020,6 @@ def _run_validation(
         step,
         validate_cfg,
     )
-    if profiles is not None:
-        # Restore the train sampling profile for subsequent rollouts.
-        policy_generation.update_sampling_params(**profiles[1])
     return val_metrics
 
 
@@ -1194,20 +1167,8 @@ def setup(
     # fields with defaults, injected here so attribute access doesn't die on
     # the duck-typed copy. If a future main merge adds another
     # `master_config.<field>` read to grpo.setup, extend this update dict.
-    # grpo.setup rejects a validation-only sampling profile outside the
-    # NeMo-Gym rollout path. SDPO applies the profile itself around validation
-    # (see _run_validation), so hand grpo.setup a generation config whose
-    # val_* params equal the train ones; master_config keeps the real values.
-    grpo_policy_config = dict(master_config.policy)
-    grpo_generation_config = dict(grpo_policy_config["generation"])
-    for _key in ("temperature", "top_p", "top_k"):
-        if f"val_{_key}" in grpo_generation_config:
-            grpo_generation_config[f"val_{_key}"] = grpo_generation_config.get(_key)
-    grpo_policy_config["generation"] = grpo_generation_config
-
     grpo_master_config = master_config.model_copy(
         update={
-            "policy": grpo_policy_config,
             "grpo": GRPOConfig(**grpo_config_stub),
             "loss_fn": ClippedPGLossConfig(**grpo_loss_fn_stub),
             "reward_penalties": RewardPenaltyConfig(),
@@ -1270,6 +1231,35 @@ def setup(
 # ============================================================================
 # Training loop
 # ============================================================================
+
+
+def _aggregate_loss_metrics(mb_metrics: dict[str, Any]) -> dict[str, float]:
+    """Reduce the SDPO / hybrid / GRPO loss metrics returned by policy.train().
+
+    The worker divides every per-microbatch metric by num_global_batches and
+    sums microbatches within a global batch. That suits additive metrics (loss
+    shares): their sum over all entries is the mean over global batches. Token
+    averages are logged as "<name>/num" and "<name>/den" pairs and divided
+    here, since a per-microbatch mean would be inflated by the number of
+    microbatches.
+    """
+    out: dict[str, float] = {}
+    for k, v in mb_metrics.items():
+        if not ("sdpo" in k or "hybrid" in k or k.startswith("grpo/")):
+            continue
+        if k.endswith("/den"):
+            continue
+        if k.endswith("/num"):
+            name = k[: -len("/num")]
+            den = float(np.sum(mb_metrics[name + "/den"]))
+            out[name] = float(np.sum(v)) / den if den > 0 else float("nan")
+        elif "_min" in k:
+            out[k] = float(np.min(v))
+        elif "_max" in k:
+            out[k] = float(np.max(v))
+        else:
+            out[k] = float(np.sum(v))
+    return out
 
 
 def sdpo_train(
@@ -1833,24 +1823,9 @@ def sdpo_train(
                     (rewards >= success_threshold).float().mean().item()
                 )
 
-                # Aggregate SDPO-specific (and, for the hybrid, GRPO/hybrid)
-                # metrics from the loss function. The worker pre-divides every
-                # per-microbatch metric by num_global_batches (a sum-style
-                # aggregation contract meant for loss shares); these keys are
-                # per-microbatch MEANS, so averaging them here would leave the
-                # result num_global_batches× too small — multiply it back.
-                # (With the old full-batch config num_global_batches was 1 and
-                # this was invisible; with gbs=8 it shrank everything 32×.)
-                num_global_batches = max(
-                    1, repeated_batch.size // policy_cfg["train_global_batch_size"]
+                metrics.update(
+                    _aggregate_loss_metrics(train_results.get("all_mb_metrics", {}))
                 )
-                for k, v in train_results.get("all_mb_metrics", {}).items():
-                    if "sdpo" in k or "hybrid" in k or k.startswith("grpo/"):
-                        val = sum(v) / len(v) if isinstance(v, list) else v
-                        if "_min" not in k and "_max" not in k:
-                            # _min/_max keys skip the worker's pre-division.
-                            val = val * num_global_batches
-                        metrics[k] = val
 
                 num_valid_tokens = int(
                     (train_data["token_mask"] * train_data["sample_mask"].unsqueeze(-1))

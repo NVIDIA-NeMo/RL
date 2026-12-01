@@ -29,6 +29,11 @@ import torch.nn.functional as F
 from sdpo.algorithms.loss import SDPOLossFn
 
 
+def _avg(metrics: dict, name: str) -> float:
+    """Token average from the loss's "<name>/num" and "<name>/den" metrics."""
+    return metrics[name + "/num"] / metrics[name + "/den"]
+
+
 def _build_inputs(
     batch_size: int = 4,
     seq_len: int = 6,
@@ -122,7 +127,7 @@ def test_sdpo_loss_positive_when_distributions_differ():
     )
     loss, metrics = loss_fn(s, t, H, data, torch.tensor(4.0), gvt)
     assert loss.item() > 0
-    assert metrics["sdpo/per_pos_kl"] > 0
+    assert _avg(metrics, "sdpo/per_pos_kl") > 0
 
 
 def test_sdpo_loss_zero_when_no_demos():
@@ -318,7 +323,7 @@ def test_sdpo_ref_kl_zero_when_student_equals_ref():
     _, metrics = loss_fn(
         s, t, H, data, torch.tensor(4.0), gvt, next_token_logprobs=curr_lp
     )
-    assert metrics["sdpo/ref_kl"] == pytest.approx(0.0, abs=1e-7)
+    assert _avg(metrics, "sdpo/ref_kl") == pytest.approx(0.0, abs=1e-7)
 
 
 @pytest.mark.parametrize("kl_estimator", ["k1", "k2", "k3"])
@@ -352,10 +357,10 @@ def test_sdpo_ref_kl_positive_when_drifted(kl_estimator):
     # With drift the penalty changes the loss between beta=0 and beta=1.
     assert abs(loss_high.item() - loss_low.item()) > 1e-4
     # The ref_kl metric is logged at beta=1.
-    assert "sdpo/ref_kl" in metrics_high
+    assert "sdpo/ref_kl/num" in metrics_high
     if kl_estimator in {"k2", "k3"}:
         # k2 and k3 are non-negative by construction.
-        assert metrics_high["sdpo/ref_kl"] >= -1e-7
+        assert _avg(metrics_high, "sdpo/ref_kl") >= -1e-7
 
 
 @pytest.mark.parametrize("kl_estimator", ["k1", "k2", "k3"])
@@ -463,7 +468,7 @@ def test_sdpo_loss_js_bounded_by_log2():
         student_logp, teacher_logp, H_all, data, torch.tensor(1.0), gvt
     )
     assert loss.item() <= math.log(2) + 1e-3
-    assert metrics["sdpo/per_pos_kl"] <= math.log(2) + 1e-3
+    assert _avg(metrics, "sdpo/per_pos_kl") <= math.log(2) + 1e-3
     assert loss.item() > 0  # disjoint supports → strictly positive
 
 
@@ -504,8 +509,8 @@ def test_sdpo_rollout_is_noop_when_on_policy():
         s, t, H, data, torch.tensor(4.0), gvt, next_token_logprobs=next_token_logprobs
     )
     assert torch.allclose(loss, base_loss, atol=1e-6)
-    assert metrics["sdpo/rollout_is_ratio_mean"] == pytest.approx(1.0, abs=1e-6)
-    assert metrics["sdpo/rollout_is_clip_frac"] == 0.0
+    assert _avg(metrics, "sdpo/rollout_is_ratio_mean") == pytest.approx(1.0, abs=1e-6)
+    assert _avg(metrics, "sdpo/rollout_is_clip_frac") == 0.0
 
 
 def test_sdpo_rollout_is_clips_large_ratios():
@@ -535,8 +540,8 @@ def test_sdpo_rollout_is_clips_large_ratios():
         s, t, H, data, torch.tensor(4.0), gvt, next_token_logprobs=next_token_logprobs
     )
     assert torch.allclose(loss, clip * base_loss, atol=1e-5)
-    assert metrics["sdpo/rollout_is_clip_frac"] == pytest.approx(1.0)
-    assert metrics["sdpo/rollout_is_ratio_mean"] == pytest.approx(
+    assert _avg(metrics, "sdpo/rollout_is_clip_frac") == pytest.approx(1.0)
+    assert _avg(metrics, "sdpo/rollout_is_ratio_mean") == pytest.approx(
         math.exp(10.0), rel=1e-4
     )
 
@@ -628,7 +633,7 @@ def test_sdpo_k_plus_one_nonnegative_and_positive_when_different():
     loss_fn = _bucket_loss_fn("reverse")
     loss, metrics = loss_fn(s, t, None, data, torch.tensor(4.0), gvt)
     assert loss.item() > 0
-    assert metrics["sdpo/per_pos_kl"] > 0
+    assert _avg(metrics, "sdpo/per_pos_kl") > 0
 
 
 def test_sdpo_k_plus_one_invalid_tail_mode_raises():
@@ -702,7 +707,7 @@ def test_sdpo_k_plus_one_finite_on_deterministic_tokens():
         loss, metrics = loss_fn(s, t, None, data, torch.tensor(2.0), gvt)
         assert torch.isfinite(loss), (kl_type, loss.item())
         assert loss.item() >= 0
-        assert math.isfinite(metrics["sdpo/per_pos_kl"])
+        assert math.isfinite(_avg(metrics, "sdpo/per_pos_kl"))
     # And the gradient path stays finite too.
     s_grad = s.clone().requires_grad_(True)
     loss, _ = _bucket_loss_fn("reverse")(s_grad, t, None, data, torch.tensor(2.0), gvt)

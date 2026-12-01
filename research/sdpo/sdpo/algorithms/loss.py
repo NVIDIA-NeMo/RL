@@ -368,10 +368,17 @@ class SDPOLossFn(LossFunction):
             global_normalization_factor=global_valid_toks,
         )
 
+        # Token-averaged diagnostics are logged as additive numerator /
+        # denominator pairs ("<name>/num", "<name>/den"). The policy worker sums
+        # per-microbatch metrics within a global batch, so a per-microbatch
+        # mean would be inflated by the number of microbatches; sdpo_train
+        # divides the summed numerator by the summed denominator instead.
+        n_tok = effective_mask.sum().item()
         metrics = {
             "loss": loss.item() if loss.ndim == 0 else loss,
             "num_valid_samples": sample_mask.sum().item(),
-            "sdpo/per_pos_kl": masked_mean(per_token_kl, effective_mask).item(),
+            "sdpo/per_pos_kl/num": (per_token_kl * effective_mask).sum().item(),
+            "sdpo/per_pos_kl/den": n_tok,
             # sdpo/frac_with_demo removed: the per-microbatch fraction breaks
             # under the policy worker's metric aggregation (divides by
             # num_global_batches, not num_microbatches, producing a value >> 1
@@ -382,15 +389,22 @@ class SDPOLossFn(LossFunction):
             # Response-position mask without sdpo_mask: ref-KL applies to every
             # sample regardless of whether a teacher demonstration is available.
             ref_mask = token_mask * sample_mask.unsqueeze(-1)
-            metrics["sdpo/ref_kl"] = masked_mean(ref_kl_per_token, ref_mask).item()
+            metrics["sdpo/ref_kl/num"] = (ref_kl_per_token * ref_mask).sum().item()
+            metrics["sdpo/ref_kl/den"] = ref_mask.sum().item()
         if rollout_is_ratio is not None:
-            metrics["sdpo/rollout_is_ratio_mean"] = masked_mean(
-                rollout_is_ratio, effective_mask
-            ).item()
-            metrics["sdpo/rollout_is_clip_frac"] = masked_mean(
-                (rollout_is_ratio > self.rollout_importance_sampling_clip).float(),
-                effective_mask,
-            ).item()
+            metrics["sdpo/rollout_is_ratio_mean/num"] = (
+                (rollout_is_ratio * effective_mask).sum().item()
+            )
+            metrics["sdpo/rollout_is_ratio_mean/den"] = n_tok
+            metrics["sdpo/rollout_is_clip_frac/num"] = (
+                (
+                    (rollout_is_ratio > self.rollout_importance_sampling_clip).float()
+                    * effective_mask
+                )
+                .sum()
+                .item()
+            )
+            metrics["sdpo/rollout_is_clip_frac/den"] = n_tok
 
         return loss, metrics
 

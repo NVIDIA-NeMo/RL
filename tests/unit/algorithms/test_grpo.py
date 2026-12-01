@@ -8061,21 +8061,105 @@ class TestValidateFunction:
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
 
-    def test_setup_rejects_val_sampling_outside_gym_vllm_path(
+    def test_setup_rejects_val_sampling_outside_vllm_and_gym_paths(
         self, mock_grpo_components
     ):
         master_config = mock_grpo_components["master_config"]
-        # Non-gym rollouts (env has no nemo_gym) with validation sampling
-        # different from training must be rejected at setup time.
+        # Non-gym, non-vLLM rollouts (env has no nemo_gym) with validation
+        # sampling different from training must be rejected at setup time.
         master_config.policy["generation"].update(
             {"backend": "megatron", "val_temperature": 0.1}
         )
         master_config.env = {}
 
         with pytest.raises(
-            AssertionError, match="only supported for vLLM and TRT-LLM NeMo-Gym"
+            AssertionError,
+            match="only supported for vLLM rollouts and for TRT-LLM NeMo-Gym",
         ):
             setup(master_config, MagicMock(), MagicMock(), None)
+
+    def test_val_sampling_accepted_on_plain_vllm_path(self, mock_grpo_components):
+        config = mock_grpo_components["master_config"]
+        config.policy["generation"].update(
+            {"backend": "vllm", "val_temperature": 0.6, "val_top_p": 0.95}
+        )
+        config.env = {}
+        _validate_val_sampling(config)
+
+    def test_validation_switches_sampling_profile_on_plain_vllm_path(
+        self, mock_grpo_components
+    ):
+        mock_batch = BatchedDataDict[DatumSpec](
+            {
+                "message_log": [
+                    [{"role": "user", "content": "a", "token_ids": torch.tensor([1])}],
+                ],
+                "task_name": ["math"],
+                "extra_env_info": [{}],
+                "loss_multiplier": torch.tensor([1.0]),
+                "idx": torch.tensor([0]),
+                "length": torch.tensor([1]),
+                "total_reward": torch.tensor([0.0]),
+            }
+        )
+        mock_dataloader = MagicMock(spec=StatefulDataLoader)
+        mock_dataloader.__iter__ = MagicMock(return_value=iter([mock_batch]))
+        mock_config = mock_grpo_components["master_config"]
+        mock_config.grpo.max_val_samples = 1
+        mock_config.grpo.val_batch_size = 1
+        mock_config.grpo.val_num_generations_per_prompt = 1
+        generation = mock_config.policy["generation"]
+        generation.update(
+            {
+                "backend": "vllm",
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": None,
+                "val_temperature": 0.6,
+                "val_top_p": 0.95,
+                "val_top_k": None,
+            }
+        )
+        mock_config.env = {}
+
+        events = []
+        policy_generation = MagicMock()
+        policy_generation.update_sampling_params.side_effect = lambda **kw: (
+            events.append(("switch", kw)) or True
+        )
+
+        def run_rollout(*args, **kwargs):
+            events.append(("rollout", None))
+            batch = args[1]
+            batch["total_reward"] = torch.tensor([1.0])
+            return batch, {"mean_gen_tokens_per_sample": 1.0}
+
+        with (
+            patch(
+                "nemo_rl.algorithms.grpo.run_multi_turn_rollout",
+                side_effect=run_rollout,
+            ),
+            patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=False),
+            patch(
+                "nemo_rl.algorithms.grpo.should_use_async_rollouts", return_value=False
+            ),
+            patch("nemo_rl.algorithms.grpo.print_message_log_samples"),
+        ):
+            val_metrics, _ = validate(
+                policy_generation,
+                mock_dataloader,
+                MagicMock(),
+                {"math": MagicMock(spec=EnvironmentInterface)},
+                step=0,
+                master_config=mock_config,
+            )
+
+        assert events == [
+            ("switch", {"temperature": 0.6, "top_p": 0.95, "top_k": None}),
+            ("rollout", None),
+            ("switch", {"temperature": 1.0, "top_p": 1.0, "top_k": None}),
+        ]
+        assert val_metrics["accuracy"] == pytest.approx(1.0)
 
     @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
     def test_setup_accepts_val_sampling_on_gym_path(
@@ -9227,10 +9311,8 @@ def test_tq_rollout_and_trainer_masked_rewards(
     meta, carry, rollout_metrics, _ = actor.rollout_to_tq(
         batch, partition_id="train", group_size=4
     )
-    actor._dp_client.get_samples.side_effect = (
-        lambda select_fields, **kwargs: actor._dp_client.put_samples.call_args.kwargs[
-            "fields"
-        ].select(*select_fields)
+    actor._dp_client.get_samples.side_effect = lambda select_fields, **kwargs: (
+        actor._dp_client.put_samples.call_args.kwargs["fields"].select(*select_fields)
     )
     actor_data = read_columns(
         actor._dp_client,
@@ -9264,10 +9346,8 @@ def test_tq_rollout_and_trainer_masked_rewards(
             rollout_metrics,
             {},
         )
-        policy.read_from_dataplane.side_effect = (
-            lambda meta, select_fields, **kwargs: BatchedDataDict(
-                {k: actor_data[k] for k in select_fields}
-            )
+        policy.read_from_dataplane.side_effect = lambda meta, select_fields, **kwargs: (
+            BatchedDataDict({k: actor_data[k] for k in select_fields})
         )
         with (
             patch.object(
@@ -9371,10 +9451,8 @@ def _tq_actor_rollout(
     meta, carry, rollout_metrics, _ = actor.rollout_to_tq(
         batch, partition_id="train", group_size=group_size
     )
-    actor._dp_client.get_samples.side_effect = (
-        lambda select_fields, **kwargs: actor._dp_client.put_samples.call_args.kwargs[
-            "fields"
-        ].select(*select_fields)
+    actor._dp_client.get_samples.side_effect = lambda select_fields, **kwargs: (
+        actor._dp_client.put_samples.call_args.kwargs["fields"].select(*select_fields)
     )
     actor_data = read_columns(
         actor._dp_client,
@@ -9408,10 +9486,8 @@ def _run_tq_train_step(
             rollout_metrics,
             {},
         )
-        policy.read_from_dataplane.side_effect = (
-            lambda _meta, select_fields, **kwargs: BatchedDataDict(
-                {k: actor_data[k] for k in select_fields}
-            )
+        policy.read_from_dataplane.side_effect = lambda _meta, select_fields, **kwargs: (
+            BatchedDataDict({k: actor_data[k] for k in select_fields})
         )
         with (
             patch.object(

@@ -24,6 +24,7 @@ from __future__ import annotations
 import torch
 
 from sdpo.algorithms.sdpo import (
+    _aggregate_loss_metrics,
     _extract_environment_output,
     align_teacher_topk,
     build_sdpo_teacher_data,
@@ -610,3 +611,19 @@ def test_teacher_longer_than_max_total_sequence_length_gets_no_signal():
     )
     assert sdpo_mask.tolist() == [True, True]
     assert teacher_data["teacher_too_long"].tolist() == [False, False]
+
+
+def test_aggregate_loss_metrics_divides_token_averages():
+    # Two global batches (num_global_batches=2), each the sum of 8 microbatch
+    # metrics already divided by 2: a per-token ratio of 1.0 over 100 tokens
+    # per microbatch, and a loss share summing to 0.3 per global batch.
+    mb = {
+        "sdpo/rollout_is_ratio_mean/num": [8 * 100 * 1.0 / 2] * 2,
+        "sdpo/rollout_is_ratio_mean/den": [8 * 100 / 2] * 2,
+        "hybrid/loss_sdpo": [0.3 / 2] * 2,
+        "loss": [0.3 / 2] * 2,  # handled by the caller, not here
+    }
+    out = _aggregate_loss_metrics(mb)
+    assert out["sdpo/rollout_is_ratio_mean"] == 1.0
+    assert abs(out["hybrid/loss_sdpo"] - 0.3) < 1e-12
+    assert "loss" not in out and "sdpo/rollout_is_ratio_mean/den" not in out

@@ -187,7 +187,7 @@ def test_hybrid_metrics_structure():
     assert "hybrid/loss_sdpo" in metrics
     # GRPO component metrics are namespaced; SDPO's keep their sdpo/ prefix.
     assert any(k.startswith("grpo/") for k in metrics)
-    assert "sdpo/per_pos_kl" in metrics
+    assert "sdpo/per_pos_kl/num" in metrics
     # grpo_weight is logged from sdpo_train (not the loss fn) to avoid the
     # worker's per-microbatch metric scaling corrupting a constant.
     assert "hybrid/grpo_weight" not in metrics
