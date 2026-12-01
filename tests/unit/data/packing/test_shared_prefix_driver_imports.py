@@ -35,6 +35,11 @@ class NoMegatron(importlib.abc.MetaPathFinder):
         if fullname == "megatron" or fullname.startswith("megatron."):
             raise AssertionError("Driver-side packing unexpectedly loaded Megatron")
 sys.meta_path.insert(0, NoMegatron())
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    MasterConfig,
+    TokenCaptureConfig,
+)
 from nemo_rl.data.packing import get_packer
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.preshard import shard_meta_for_dp
@@ -64,6 +69,25 @@ meta = KVBatchMeta(
     },
 )
 assert shard.extra_info[SHARED_PREFIX] == [0, 3]
+# This config passes every rule, so the check evaluates all of them. The value block
+# and the flex dispatcher make the first and the last rule read both of their keys.
+validate_shared_prefix_config(
+    MasterConfig.model_construct(
+        value={"sequence_packing": {"enabled": True}},
+        policy={
+            "sequence_packing": {"enabled": True, "share_prefixes": True},
+            "megatron_cfg": {
+                "enabled": True,
+                "pipeline_model_parallel_size": 1,
+                "moe_token_dispatcher_type": "flex",
+                "moe_flex_dispatcher_backend": "deepep",
+                "moe_router_load_balancing_type": "aux_loss",
+            },
+        },
+        loss_fn=ClippedPGLossConfig(),
+        token_capture=TokenCaptureConfig(enabled=True),
+    )
+)
 assert not any(k == "megatron" or k.startswith("megatron.") for k in sys.modules)
 """
     subprocess.run([sys.executable, "-c", code, str(repo)], check=True)
