@@ -80,6 +80,7 @@ from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import (
     GRAD_NORM_KEY,
     LOSS_KEY,
+    PERFORMANCE_PREFIX,
     REWARD_KEY,
 )
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
@@ -328,6 +329,9 @@ def validate_sync(
                     finish_generation=False,
                     task_to_env_override=val_task_to_env,
                     carry_keys=["total_reward", "turn_roles", "turn_contents"],
+                    # RL does not train on validation rollouts, so Gym captures none of their
+                    # model calls: a token-capture run stages nothing for them.
+                    skip_token_capture=True,
                 )
             )
             roles = driver_carry["turn_roles"]
@@ -1556,7 +1560,7 @@ def grpo_train_sync(
 
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             # Before the step_finished=True log below, which commits the step:
             # anything logged against a committed step is dropped by wandb, so
