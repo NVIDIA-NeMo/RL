@@ -102,10 +102,18 @@ def role_mapping(
         destination_id = destination_roles[role]
         if source_id is not None and destination_id is not None:
             candidates.setdefault(source_id, set()).add(destination_id)
-    return {
+    unique = {
         source_id: next(iter(targets))
         for source_id, targets in candidates.items()
         if len(targets) == 1
+    }
+    # Two source tokens that claim one destination token (e.g. a destination
+    # token that is both BOS and EOS) are an alias too, so map neither.
+    claimed = list(unique.values())
+    return {
+        source_id: destination_id
+        for source_id, destination_id in unique.items()
+        if claimed.count(destination_id) == 1
     }
 
 
