@@ -563,11 +563,8 @@ class KVBatchMeta:
                 self.tags[i][name] = v  # type: ignore[bad-specialization]
 
     # ── Pure-metadata transforms (no I/O) ──────────────────────────────
-    # Used by dynamic_sampling on the meta path: filter zero-std rows
-    # (subset), accumulate survivors across iterations (concat), trim
-    # an over-full cache to the training batch size (slice). Each
-    # returns a fresh KVBatchMeta — caller is responsible for clear_samples-
-    # ing any uids dropped from the working set.
+    # Each returns a fresh KVBatchMeta — caller is responsible for
+    # clear_samples-ing any uids dropped from the working set.
 
     def _replace(
         self,
@@ -875,15 +872,13 @@ class DataPlaneClient(ABC):
 
         Explicit form (``sample_ids=[...]``) drops exactly those uids and
         is the form callers should use whenever they have the meta in
-        hand — both sync GRPO callers (driver passes ``meta.sample_ids``)
-        and future async-RL data-loader actors that don't share a
-        process-local registry with the producer.
+        hand.
 
         Convenience form (``sample_ids=None``) drops "everything this
         process knows produced in this partition". Adapters implement
         this via a local registry populated by :meth:`put_samples`, with
         a fallback query to the underlying store. Useful for step-end
-        teardown when the caller is the producer (driver in sync GRPO).
+        teardown when the caller is the producer.
         Workers / loader actors that didn't produce the samples should
         pass explicit IDs — the ``None`` form may silently no-op for
         them, and adapters are expected to warn when that happens.

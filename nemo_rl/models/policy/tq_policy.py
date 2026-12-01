@@ -156,7 +156,6 @@ class TQPolicy(TQDriverMixin, Policy):
                 f"Check cluster config (gpus_per_node * num_nodes) vs. "
                 f"TP/PP/CP/EP sizes."
             )
-        self.dp_cfg = dp_cfg
         self.dp_client = build_data_plane_client(
             dp_cfg,
             bootstrap=True,

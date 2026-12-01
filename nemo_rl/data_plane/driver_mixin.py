@@ -27,7 +27,7 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
 class TQDriverMixin:
-    """Pad-target minting and column read/write against the data plane.
+    """Pad-target minting and column reads against the data plane.
 
     Hosts must provide cfg, dp_client, and the use_dynamic_batches /
     use_sequence_packing attribute pairs that Policy and Value both set.
@@ -127,7 +127,6 @@ class TQDriverMixin:
         meta: KVBatchMeta,
         *,
         select_fields: list[str],
-        pad_value_dict: Optional[dict[str, Any]] = None,
     ) -> BatchedDataDict[Any]:
         """Fetch + materialize columns from the data plane (TQ).
 
@@ -141,5 +140,4 @@ class TQDriverMixin:
             self.dp_client,
             meta,
             select_fields=select_fields,
-            pad_value_dict=pad_value_dict,
         )

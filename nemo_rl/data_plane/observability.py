@@ -1284,13 +1284,6 @@ class DataPlaneStats:
     # unpacking runs inside the adapter's ``get_samples`` and is otherwise
     # billed as transport. Kept out of ``total_wall_ms`` so ``frac_of_step``
     # and ``percent_of_dataplane`` keep meaning time spent in the data plane.
-    #
-    # Same coverage gap as ``comm_volume`` and for the same reason: only a
-    # process that drains the codec timer reports its own pad cost, and the
-    # rollout actor is not on the policy worker group the fan-out reaches. So
-    # ``pack_ms`` omits ``kv_first_write``, the largest single pack in the job.
-    # The single-controller path has no fan-out at all, so there it is
-    # driver-only on both counters.
     pack_ms: float = 0.0
     unpack_ms: float = 0.0
     hash_verify: HashStats = field(default_factory=HashStats)

@@ -100,11 +100,6 @@ def drain_codec_ms() -> dict[str, float]:
     would drop any sample recorded between them, and both phases run
     concurrently.
 
-    Not every packing process has a reader -- the rollout actor calls
-    ``pack_jagged_fields`` but is not on the policy worker group, so nothing
-    drains it. Its samples accumulate unread, which is why the caller that
-    *does* drain should do so every step.
-
     Returns:
         ``{"pack": ms, "unpack": ms}``, omitting a phase that did not run.
     """

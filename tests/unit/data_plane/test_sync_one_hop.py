@@ -291,7 +291,7 @@ def test_full_sync_step_lifecycle_on_realistic_batch() -> None:
     # Row count survives the full pipeline.
     assert full["input_ids"].shape[0] == n
 
-    # ── Stage 7: step-end clear (mirror of finish_step) ──
+    # ── Stage 7: step-end clear ──
     client.clear_samples(sample_ids=meta.sample_ids, partition_id=_PARTITION)
     # Subsequent get must fail loud — the keys are gone.
     with pytest.raises(KeyError):

@@ -852,8 +852,8 @@ def setup(
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     if data_plane_enabled(master_config.data_plane):
         raise ValueError(
-            "The legacy path no longer supports TransferQueue "
-            "(data_plane.enabled=true); please use the single-controller path."
+            "data_plane.enabled=true is only supported on the SingleController "
+            "runtime (examples/run_grpo_single_controller.py)."
         )
     if loss_config.score_centering or sampler_replay_enabled(generation_config):
         raise ValueError(

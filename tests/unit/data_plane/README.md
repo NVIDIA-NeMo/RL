@@ -4,7 +4,7 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 
 ---
 
-## `test_architecture_invariants.py` (2 test functions)
+## `test_architecture_invariants.py` (4 test functions)
 
 - `test_grpo_trainer_wires_deduplicate_multimodal_data_into_repeat_interleave` — The legacy trainer passes the dedup flag through.
 - `test_data_plane_client_abc_method_present` — Parametrized: renaming an ABC method is a wire break — keep the swap surface stable.
@@ -175,7 +175,7 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_kvbatchmeta_schema_unchanged` — Schema-pin: KVBatchMeta is the cross-process boundary.
 - `test_dataplane_client_abc_surface` — Catches accidental ABC method removal/rename.
 
-## `test_sync_one_hop.py` (5 tests)
+## `test_sync_one_hop.py` (6 tests)
 
 - `test_write_columns_lands_in_tq` — write_columns lands fields in TQ.
 - `test_read_columns_returns_only_requested_fields` — read_columns honors `select_fields`.
@@ -204,7 +204,7 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 | `kv_first_write_carries_multimodal_extras` | `test_correctness.py::test_kv_first_write_carries_multimodal_extras_through_tq` + `test_preshard_extras.py::test_kv_first_write_carries_multimodal_extras` | Pure dup. Keep `test_preshard_extras.py`. |
 | ABC surface checks | `test_smoke.py::test_dataplane_client_abc_surface` + `test_architecture_invariants.py::test_abc_method_present` + `test_interface_contract.py` (covers same surface end-to-end) | Three angles on the same invariant. Keep `test_architecture_invariants.py` (most explicit); drop the smoke one. |
 | Codec tests across 3 files | `test_codec_jagged.py` (9), `test_codec_mooncake.py` (4), `test_codec_wire_stripped.py` (5) | Distinct paths but small files — could merge into a single `test_codec.py` with `# ── jagged ──` / `# ── mooncake ──` / `# ── wire_stripped ──` sections. Saves 2 file headers. |
-| `test_smoke.py` — 5 narrow checks | various | These are best as a single fast "import-this-stuff" smoke test, not 5 separate ones. Consider folding into a parametrized `test_imports_unchanged`. |
+| `test_smoke.py` — 2 narrow checks | various | These are best as a single fast "import-this-stuff" smoke test, not 2 separate ones. Consider folding into a parametrized `test_imports_unchanged`. |
 
 ### Likely to drop
 
@@ -224,7 +224,7 @@ If you want a one-pass cull, the safest deletes are:
 
 - Merge `test_codec_{jagged,mooncake,wire_stripped}.py` → `test_codec.py` (3 files → 1, same 18 tests)
 - Merge `test_factory.py` into `test_interface_contract.py` (or vice-versa) since they share scope
-- `test_smoke.py` is just 5 import/registration checks — could move into `test_architecture_invariants.py`
+- `test_smoke.py` is just 2 import/registration checks — could move into `test_architecture_invariants.py`
 
 ### File-count target
 
