@@ -1002,7 +1002,7 @@ class SingleControllerActor:
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            pump_results = await asyncio.gather(*tasks, return_exceptions=True)
             try:
                 # With the train pump stopped, publish a save that
                 # defer_async_checkpoint_finalize left pending: a failure ends the
@@ -1043,6 +1043,10 @@ class SingleControllerActor:
             finally:
                 self._logger.finish()
                 await asyncio.to_thread(self._checkpointer.shutdown)
+
+        train_result = pump_results[tasks.index(train_task)]
+        if isinstance(train_result, Exception):
+            raise train_result
 
         return {
             "train_steps": self._train_steps,

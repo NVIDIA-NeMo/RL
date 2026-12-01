@@ -36,7 +36,13 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossFn
-from nemo_rl.algorithms.loss.interfaces import LossFunction, LossType, MetricNormalizer
+from nemo_rl.algorithms.loss.interfaces import (
+    LossFunction,
+    LossType,
+    MetricNormalizer,
+    get_objective_reduction,
+)
+from nemo_rl.algorithms.loss.utils import metric_normalizer_scales
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1166,7 +1172,7 @@ class AutomodelPolicyWorkerImpl(
                 state.local_valid_seqs += local_seqs
                 state.local_valid_toks += local_toks
                 placeholder = torch.tensor(1.0, device="cuda")
-                gb_result = {
+                gb_result: dict[str, Any] = {
                     "batch": batch,
                     "global_valid_seqs": placeholder,
                     "global_valid_toks": placeholder,
@@ -1233,24 +1239,24 @@ class AutomodelPolicyWorkerImpl(
         global_seqs, global_toks = counts.tolist()
         if global_seqs <= 0 or global_toks <= 0:
             raise ValueError("AutoModel streaming step has no valid response tokens")
-        normalizer = (
-            MetricNormalizer.TOKENS
-            if state.loss_fn.loss_type == LossType.TOKEN_LEVEL
-            else MetricNormalizer.SEQUENCES
+        valid_seqs, valid_toks = counts.unbind()
+        factors = metric_normalizer_scales(
+            get_objective_reduction(state.loss_fn),
+            global_valid_toks=valid_toks,
+            global_valid_seqs=valid_seqs,
+            global_objective_denominator=valid_toks,
         )
-        factors = {
-            MetricNormalizer.TOKENS: 1.0 / global_toks,
-            MetricNormalizer.SEQUENCES: 1.0 / global_seqs,
-            MetricNormalizer.NONE: 1.0,
-        }
-        factors[MetricNormalizer.LOSS_DIVISOR] = factors[normalizer]
+        loss_scale = factors[MetricNormalizer.LOSS_DIVISOR]
         for parameter in self.model.parameters():
             if parameter.grad is not None:
-                parameter.grad.mul_(factors[normalizer])
+                parameter.grad.mul_(loss_scale)
         metrics = []
         for contribution in state.all_mb_metrics:
             normalized = {
-                name: value * factors[state.metric_normalizations.get(name, normalizer)]
+                name: value
+                * factors[
+                    state.metric_normalizations.get(name, MetricNormalizer.LOSS_DIVISOR)
+                ]
                 for name, value in contribution.items()
             }
             normalized[LEARNING_RATE_KEY] = self.optimizer.param_groups[0]["lr"]

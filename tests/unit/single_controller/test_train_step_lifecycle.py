@@ -20,7 +20,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import ray
@@ -145,6 +145,56 @@ async def test_cancel_unsettled_rpc_requires_recovery(
         trainer.abort_train_step.assert_not_called()
     finally:
         release.set()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_stop_surfaces_train_cleanup_failure(monkeypatch) -> None:
+    training_started = asyncio.Event()
+
+    async def wait_forever() -> None:
+        await asyncio.Event().wait()
+
+    async def train() -> None:
+        training_started.set()
+        try:
+            await wait_forever()
+        except asyncio.CancelledError as error:
+            raise RuntimeError("train RPC did not drain; recover workers") from error
+
+    actor = SimpleNamespace(
+        _environment_checkpoint=SimpleNamespace(check_startup=AsyncMock()),
+        _weight_synchronizer=SimpleNamespace(is_stale=False, shutdown=Mock()),
+        _rollout_manager=Mock(),
+        _rollout_restorer=SimpleNamespace(restore=AsyncMock(return_value=False)),
+        _gen=Mock(),
+        _maybe_start_trainer_warmup=Mock(),
+        _rollout_pump=wait_forever,
+        _train_pump=train,
+        _stall_watchdog_pump=wait_forever,
+        _master_config=SimpleNamespace(
+            rollout_checkpointing=SimpleNamespace(telemetry_interval_s=None)
+        ),
+        _rollout_snapshots=SimpleNamespace(
+            run=training_started.wait, stop_requested=True
+        ),
+        _gen_fleet=None,
+        _finish_pending_save=AsyncMock(),
+        _trainer_warmup_task=None,
+        _engine_supervisor=None,
+        _finalizer_actors=[],
+        _storage_units=[],
+        _rollout_trace=Mock(),
+        _train_data_dump=None,
+        _logger=Mock(),
+        _checkpointer=Mock(),
+        _train_steps=0,
+        _trainer_version=0,
+    )
+    monkeypatch.setattr(implementation, "rollout_snapshots_enabled", lambda _: True)
+    with pytest.raises(RuntimeError, match="train RPC did not drain"):
+        await _ACTOR_CLASS._run_pumps(actor)
+    actor._logger.finish.assert_called_once()
+    actor._checkpointer.shutdown.assert_called_once()
 
 
 @pytest.mark.asyncio

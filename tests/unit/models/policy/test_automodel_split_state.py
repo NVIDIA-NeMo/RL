@@ -368,7 +368,11 @@ def test_streaming_retains_gradients_until_one_update(
     worker: Any, monkeypatch: pytest.MonkeyPatch, token_level: bool
 ) -> None:
     worker.begin_train_step(
-        ClippedPGLossFn(ClippedPGLossConfig(token_level_loss=token_level))
+        ClippedPGLossFn(
+            ClippedPGLossConfig(
+                normalization="global_token_mean" if token_level else "sequence_mean"
+            )
+        )
     )
     before = worker.model.weight.detach().clone()
     partial_batch(worker)
