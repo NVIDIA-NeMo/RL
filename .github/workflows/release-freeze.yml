@@ -37,8 +37,9 @@ permissions:
 
 jobs:
   code-freeze:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@fb3b45eed8585aafae60297464a004eb209fc95a # code freeze: /cherrypick PSA
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@7b51484156c3d589d362e4c3719706dcd01a0783 # reviewed code freeze
     with:
+      reviewed-freeze: true
       app-id: ${{ vars.BOT_ID }}
       environment-name: main
       library-name: NeMo-RL
@@ -51,4 +52,4 @@ jobs:
     secrets:
       SLACK_WEBHOOK: ${{ secrets.SLACK_RELEASE_ENDPOINT }}
       SLACK_WEBHOOK_ADMIN: ${{ secrets.SLACK_WEBHOOK_ADMIN }}
-      BOT_KEY: ${{ secrets.BOT_KEY }}
+      BOT_KEY: ${{ !inputs.dry-run && secrets.BOT_KEY || '' }}
