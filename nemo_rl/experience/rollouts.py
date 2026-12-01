@@ -79,12 +79,13 @@ from nemo_rl.environments.nemotron_utils import (
     verify_static_video_media_alignment,
 )
 from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
-from nemo_rl.experience.failures import GymRowFailure
+from nemo_rl.experience.failures import GymRowFailure, UnsupportedOutputCap
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
@@ -411,6 +412,38 @@ def _add_r3_fallback_metrics(
     )
 
 
+def _output_caps(
+    extra_env_info: list[Any] | None, policy_generation: GenerationInterface
+) -> list[int | None] | None:
+    """Return per-sample ``max_new_tokens_for_sample`` caps, or None when no row sets one."""
+    if extra_env_info is None:
+        return None
+    caps = [
+        info.get("max_new_tokens_for_sample") if isinstance(info, dict) else None
+        for info in extra_env_info
+    ]
+    if all(cap is None for cap in caps):
+        return None
+    generation_config = getattr(policy_generation, "cfg", None) or {}
+    if generation_config.get("backend") != "vllm":
+        raise UnsupportedOutputCap(
+            "Per-sample max_new_tokens_for_sample caps are only supported by the "
+            "vLLM generation backend."
+        )
+    return caps
+
+
+def _attach_output_caps(
+    generation_input_data: BatchedDataDict[GenerationDatumSpec],
+    batch: BatchedDataDict[DatumSpec],
+    policy_generation: GenerationInterface,
+) -> None:
+    """Forward per-sample ``extra_env_info["max_new_tokens_for_sample"]`` caps to generation."""
+    caps = _output_caps(batch.get("extra_env_info"), policy_generation)
+    if caps is not None:
+        generation_input_data["max_new_tokens_for_sample"] = caps
+
+
 def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
     """Return True for samples the environment asks GRPO to mask from loss.
 
@@ -680,6 +713,7 @@ def generate_responses(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Always use synchronous generation
     generation_outputs = policy_generation.generate(
@@ -765,6 +799,7 @@ async def generate_responses_async(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Check if this is a supported inference engine with async generation enabled.
     # SGLang exposes ``sglang_cfg`` and gates on ``use_async_rollouts``;
@@ -1292,6 +1327,7 @@ async def async_generate_response_for_sample_turn(
     *,
     sample_multimodal_data: dict[str, Any] | None = None,
     deduplicate_multimodal_data: bool = False,
+    sample_extra_env_info: dict[str, Any] | None = None,
 ) -> tuple[list[dict], torch.Tensor, torch.Tensor, dict[str, float]]:
     """Generate a response for a single sample's turn using async generation.
 
@@ -1305,6 +1341,8 @@ async def async_generate_response_for_sample_turn(
         sample_multimodal_data: vLLM-ready media fields for this sample.
         deduplicate_multimodal_data: Avoid sending both vLLM-ready and policy-ready
             media through the async generation boundary.
+        sample_extra_env_info: Environment metadata for this sample; carries the
+            optional ``max_new_tokens_for_sample`` cap.
 
     Returns:
         Tuple of (updated_message_log, generated_tokens, input_lengths, generation_metrics)
@@ -1334,6 +1372,7 @@ async def async_generate_response_for_sample_turn(
         {
             "message_log": batch_message_logs,
             "stop_strings": [sample_stop_strings],
+            "extra_env_info": [sample_extra_env_info],
         }
     )
     for key, value in (sample_multimodal_data or {}).items():
@@ -1452,6 +1491,7 @@ async def run_sample_multi_turn_rollout(
                 greedy=greedy,
                 sample_multimodal_data=turn_multimodal_data,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
+                sample_extra_env_info=current_extra_env_info,
             )
             current_message_log = updated_message_log
 
@@ -1474,6 +1514,8 @@ async def run_sample_multi_turn_rollout(
                     per_worker_token_counts.get(worker_idx, 0) + gen_token_count
                 )
 
+        except UnsupportedOutputCap:
+            raise
         except Exception as e:
             print(f"Error generating response for sample {sample_idx}: {e}")
             break
@@ -1692,6 +1734,8 @@ async def _run_multi_turn_rollout_async(
 ) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
     """Run one native rollout batch and retain metrics at sample granularity."""
     batch_size = len(input_batch["message_log"])
+    # Reject unsupported caps before any generation starts.
+    _output_caps(input_batch["extra_env_info"], policy_generation)
 
     sample_initial_states = []
     for i in range(batch_size):
@@ -2426,12 +2470,18 @@ def _prepare_nemo_gym_rows(
     generation_config: GenerationConfig,
     sampling_params: GenerationSamplingParams,
     num_generations: int,
+    *,
+    skip_token_capture: bool = False,
 ) -> None:
     """Stamp NeMo-RL sampling values, stable row indices and flat rows' task indices onto rows in place.
 
     The values go beside the task, under ``_ng_model_sampling``, and the task is
     left unchanged. Gym applies them to the model calls that the trained agent
     makes through Gym's model servers.
+
+    ``skip_token_capture=True`` marks rows RL does not train on, such as
+    validation rows, so Gym captures none of their model calls. Otherwise any
+    earlier mark is removed: a row RL trains on never skips capture.
     """
     if num_generations <= 0 or len(rows) % num_generations != 0:
         raise ValueError("NeMo-Gym rows must contain complete prompt groups")
@@ -2516,6 +2566,10 @@ def _prepare_nemo_gym_rows(
                 f"{group_ids[group_index]}-g{rollout_index}-t{group_attempts[group_index]}",
             )
         row[NEMO_GYM_ROLLOUT_INDEX_KEY] = rollout_index
+        if skip_token_capture:
+            row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
+        else:
+            row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
 
 
 def _bucket_nemo_gym_rows_by_instance(
@@ -2732,6 +2786,7 @@ async def run_async_nemo_gym_rollout(
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
     identity_num_generations: Optional[int] = None,
+    skip_token_capture: bool = False,
 ) -> AsyncGenerator[NemoGymRolloutResult, None]:
     """Stream complete NeMo-Gym prompt groups in group-completion order.
 
@@ -2779,6 +2834,9 @@ async def run_async_nemo_gym_rollout(
             prompt-group identity. Defaults to ``num_generations``. Synchronous
             callers set this independently because they collect the full batch as
             one result while preserving per-prompt GenRM cohort identities.
+        skip_token_capture: ``True`` for rows RL does not train on, such as
+            validation rows: Gym then captures none of their model calls, so a
+            token-capture run stages nothing for them in TransferQueue.
 
     Yields:
         ``NemoGymRolloutResult`` objects in prompt-group completion order. Rows
@@ -2884,6 +2942,7 @@ async def run_async_nemo_gym_rollout(
             generation_config,
             sampling_params,
             identity_num_generations,
+            skip_token_capture=skip_token_capture,
         )
         accumulator = _NemoGymStreamAccumulator(
             rows=nemo_gym_rows,
@@ -2998,6 +3057,7 @@ def run_nemo_gym_rollout_sync(
     mask_env_flagged_samples: bool = True,
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
+    skip_token_capture: bool = False,
 ) -> NemoGymRolloutResult:
     """Run and return one complete NeMo-Gym batch synchronously.
 
@@ -3036,6 +3096,8 @@ def run_nemo_gym_rollout_sync(
         deduplicate_multimodal_data: Omit initial policy-ready media from the
             remote Gym return and restore it from the input batch.
         debug_payload_metrics: Emit exact Gym Ray-boundary media payload metrics.
+        skip_token_capture: ``True`` for rows RL does not train on, such as
+            validation rows; see :func:`run_async_nemo_gym_rollout`.
 
     Returns:
         The fully postprocessed NeMo-Gym rollout batch in input-row order.
@@ -3074,6 +3136,7 @@ def run_nemo_gym_rollout_sync(
             sampling_params=sampling_params,
             deduplicate_multimodal_data=deduplicate_multimodal_data,
             debug_payload_metrics=debug_payload_metrics,
+            skip_token_capture=skip_token_capture,
         ):
             pass
         if rollout_result is None:

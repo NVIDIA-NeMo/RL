@@ -378,6 +378,22 @@ def test_build_generation_passes_sglang_config():
     generation.finish_generation.assert_called_once_with()
 
 
+def test_build_generation_merges_vllm_hf_overrides():
+    """Generation-only vLLM HF overrides survive; the policy's win on shared keys."""
+    master_config = _make_master_config()
+    master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
+    master_config.policy["hf_config_overrides"] = {"shared": "policy"}
+    master_config.policy["generation"]["vllm_kwargs"] = {
+        "hf_overrides": {"generation_only": 1, "shared": "generation"}
+    }
+
+    with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
+        sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
+
+    vllm_kwargs = mock_vllm.call_args.kwargs["config"]["vllm_kwargs"]
+    assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "shared": "policy"}
+
+
 def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
     patched_factories,
 ):
@@ -1109,7 +1125,13 @@ class TestSetup:
 
         patched_factories["_build_generation"].side_effect = build_generation
 
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
+        # setup ordering.
+        with patch(
+            "nemo_rl.algorithms.single_controller_utils.config."
+            "_validate_automodel_single_controller_config"
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
@@ -5674,6 +5696,33 @@ def test_token_capture_media_dedup_guard_reads_only_the_grpo_config(
         mock_gate.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
+def test_mm_coding_capture_setup_accepts_inherited_visual_base(patched_factories, mode):
+    class _ReachedSeedInitialization(Exception):
+        pass
+
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / f"examples/nemo_gym/mm_coding/mm_coding_{mode}.yaml"
+    register_omegaconf_resolvers()
+    config = MasterConfig.model_validate(
+        OmegaConf.to_container(load_config(recipe), resolve=True)
+    )
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        patch.object(
+            sc_setup_mod, "set_seed", side_effect=_ReachedSeedInitialization
+        ) as seed,
+        pytest.raises(_ReachedSeedInitialization),
+    ):
+        setup_single_controller(
+            config, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    seed.assert_called_once()
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("processor_name", "message"),
     [
@@ -5820,20 +5869,6 @@ def test_minf_image_preprocessing_emits_float32_pixels():
 @pytest.mark.parametrize(
     "backend_cfg",
     [
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 2,
-                "context_parallel_size": 1,
-            }
-        },
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 1,
-                "context_parallel_size": 2,
-            }
-        },
         {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
         {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
     ],
