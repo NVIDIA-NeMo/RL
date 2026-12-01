@@ -318,6 +318,12 @@ Native TQ save/load works with `data_plane.backend: "simple"`, `"mooncake_cpu"` 
 
 All SC async-RL runtime knobs live under `async_rl:` in the master config. The most important choice is the `sampler`, which sets the staleness policy shared by the rollout pump (how far it may run ahead) and the train pump (which groups it may consume).
 
+### Discard a batch on restart
+
+With the windowed sampler, `async_rl.restart_discard_batches: 1` drains one optimizer batch of eligible prompt groups before the first training chunk on each resume from a nonzero step. The default is zero. Fresh starts and step-zero bootstrap recovery begin training immediately. The sampler selects groups in its usual order and releases their replay slots as each chunk is discarded. A finite dataset that ends during the discard finishes without an optimizer update.
+
+To pair the discard with Megatron LR warmup, set `policy.megatron_cfg.restart_lr_warmup_steps: 5`. After restoring the optimizer, the first five **trained** updates use 20%, 40%, 60%, 80% and 100% of their scheduled rates with the default `restart_lr_warmup_start_lr: null`. A discard advances neither the optimizer nor the trainer version. Each discard reports its group count, available rollout reward and generated-token statistics under `rollout/restart_discard`, including a partial batch at dataset exhaustion.
+
 ### Sampler modes
 
 Pick one of five modes with `sampler.name`. Each mode takes its own knobs, listed below — a knob from one mode has no effect under another:

@@ -570,6 +570,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: int = 32
+    # Full batches of eligible groups to discard at the start of a resumed training segment.
+    restart_discard_batches: NonNegativeInt = 0
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -2184,6 +2186,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     _validate_automodel_single_controller_config(master_config)
 
     async_config = master_config.async_rl
+    if async_config.restart_discard_batches and async_config.sampler.name != "windowed":
+        raise ValueError(
+            "restart_discard_batches requires the windowed sampler to refill groups at a fixed policy version"
+        )
     algo_cfg = algo_config(master_config)
 
     # The sampler's drop-accounting members are read on the async SC path regardless

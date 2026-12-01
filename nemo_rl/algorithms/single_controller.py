@@ -2781,6 +2781,104 @@ class SingleControllerActor:
             )
         return target
 
+    async def _release_consumed_groups(
+        self,
+        metas: list[KVBatchMeta],
+        training_claim_ids: list[str],
+        group_ids: set[str],
+        group_count: int,
+    ) -> None:
+        """Clear rows and their owners together before releasing replay capacity."""
+        async with self._data_plane_checkpoint_barrier.mutation("sample_clears") as cut:
+            await self._cleanup_consumed_metas_unlocked(cut, metas)
+            self._buffer.release_training_claims(training_claim_ids)
+            # Same cut as the claim release: a snapshot between them would
+            # re-persist groups whose prefixes are gone.
+            if self._privilege_store is not None:
+                self._privilege_store.release(metas)
+            for group_id in group_ids:
+                self._rollout_runtime.finalizer_metrics_by_group.pop(group_id, None)
+                self._rollout_runtime.finalizer_rewards_by_group.pop(group_id, None)
+        for _ in range(group_count):
+            self._buffer_capacity.release()
+
+    async def _discard_restart_batches(self) -> bool:
+        """Drain eligible groups without sending them to any trainer worker."""
+        batch_size = self._algo_cfg.num_prompts_per_step
+        chunk_cap = self._async_cfg.max_groups_for_streaming_train or batch_size
+        for batch in range(1, self._async_cfg.restart_discard_batches + 1):
+            groups = 0
+            rewards: list[float] = []
+            lengths: list[float] = []
+            while groups < batch_size:
+                evicted = await self._sampler.evict(
+                    current_train_weight=self._trainer_version
+                )
+                if evicted:
+                    for _ in range(evicted):
+                        self._buffer_capacity.release()
+                    self._prune_finalizer_state(set())
+                maximum = min(chunk_cap, batch_size - groups)
+                exhausted = self._rollout_exhausted.is_set()
+                minimum = (
+                    1
+                    if exhausted
+                    else min(self._async_cfg.min_groups_for_streaming_train, maximum)
+                )
+                meta, count = await self._sampler.select(
+                    current_train_weight=self._trainer_version,
+                    min_prompt_groups=minimum,
+                    max_prompt_groups=maximum,
+                )
+                if self._dynamic_sampling_enabled:
+                    self._enforce_windowed_filtered_budget(
+                        self._trainer_version, groups + count
+                    )
+                if meta is None:
+                    if exhausted:
+                        break
+                    await asyncio.sleep(0.005)
+                    continue
+                group_ids = prompt_group_ids(meta)
+                for rollout_metrics in meta.extra_info.get(ROLLOUT_METRICS, []):
+                    lengths.extend(
+                        rollout_metrics.get("gen_tokens_per_sample/histogram", [])
+                    )
+                    if not self._master_config.token_capture.enabled:
+                        rewards.extend(
+                            rollout_metrics.get("total_reward/histogram", [])
+                        )
+                if self._master_config.token_capture.enabled:
+                    for group_id in group_ids:
+                        rewards.extend(
+                            row.reward
+                            for row in self._rollout_runtime.finalizer_rewards_by_group.get(
+                                group_id, []
+                            )
+                        )
+                await self._release_consumed_groups(
+                    [meta], group_ids, set(group_ids), count
+                )
+                groups += count
+            metrics = {
+                "batch": float(batch),
+                "groups": float(groups),
+                "reward_observations": float(len(rewards)),
+                "length_observations": float(len(lengths)),
+            }
+            if rewards:
+                metrics["reward_mean"] = statistics.fmean(rewards)
+            if lengths:
+                metrics["generated_tokens_mean"] = statistics.fmean(lengths)
+                metrics["generated_tokens_p50"] = statistics.median(lengths)
+            self._log_telemetry_metrics(
+                metrics, step=self._train_steps, prefix="rollout/restart_discard"
+            )
+            if groups < batch_size:
+                return False
+            self._filtered_prompts_by_step.pop(self._trainer_version, None)
+        return True
+
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
 
@@ -2826,6 +2924,12 @@ class SingleControllerActor:
         training and refit are skipped. The trainer version still advances, and the
         sampler's lookahead is widened while the policy is frozen.
         """
+        if (
+            0 < self._train_steps < self._algo_cfg.max_num_steps
+            and self._async_cfg.restart_discard_batches
+            and not await self._discard_restart_batches()
+        ):
+            return
         policy_training_start_step = (
             self._algo_cfg.policy_training_start_step if self._is_ppo else 0
         )
@@ -3627,24 +3731,12 @@ class SingleControllerActor:
                     step_metrics.update(
                         self._privilege_store.step_metrics(consumed_metas)
                     )
-                async with self._data_plane_checkpoint_barrier.mutation(
-                    "sample_clears"
-                ) as cut:
-                    await self._cleanup_consumed_metas_unlocked(cut, consumed_metas)
-                    self._buffer.release_training_claims(consumed_training_claim_ids)
-                    # Same cut as the claim release: a snapshot between them would
-                    # re-persist groups whose prefixes are gone.
-                    if self._privilege_store is not None:
-                        self._privilege_store.release(consumed_metas)
-                    for group_id in step_finalizer_group_ids:
-                        self._rollout_runtime.finalizer_metrics_by_group.pop(
-                            group_id, None
-                        )
-                        self._rollout_runtime.finalizer_rewards_by_group.pop(
-                            group_id, None
-                        )
-                for _ in range(consumed_group_count):
-                    self._buffer_capacity.release()
+                await self._release_consumed_groups(
+                    consumed_metas,
+                    consumed_training_claim_ids,
+                    step_finalizer_group_ids,
+                    consumed_group_count,
+                )
                 step_metrics.update(
                     {
                         name: statistics.fmean(values)

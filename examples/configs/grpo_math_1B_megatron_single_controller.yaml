@@ -22,6 +22,7 @@ reward_penalties:
   # token_ids: {unwanted: [2], think_open: 12, think_close: 13}
 
 async_rl:
+  restart_discard_batches: 0  # Resume-only, with the windowed sampler.
   sampler:
     name: in_order
     # How far generation may run ahead of the trainer.

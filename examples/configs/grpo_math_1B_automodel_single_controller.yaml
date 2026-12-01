@@ -40,6 +40,7 @@ data_plane:
   enabled: true
 
 async_rl:
+  restart_discard_batches: 0  # Resume-only, with the windowed sampler.
   sampler:
     name: in_order
     max_lookahead_versions: 0

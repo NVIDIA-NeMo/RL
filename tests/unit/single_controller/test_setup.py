@@ -1291,6 +1291,16 @@ class TestSetup:
         patched_factories["_build_clusters"].assert_not_called()
         patched_factories["_build_trainer"].assert_not_called()
 
+    def test_restart_discard_requires_an_ungated_sampler(self):
+        mc = _make_master_config()
+        mc.async_rl.restart_discard_batches = 1
+        with pytest.raises(
+            ValueError, match="restart_discard_batches requires the windowed sampler"
+        ):
+            validate_single_controller_config(mc)
+        mc.async_rl.sampler = WindowedSamplerConfig()
+        validate_single_controller_config(mc)
+
     def test_warns_when_rollout_telemetry_lacks_vllm_metrics(self, patched_factories):
         mc = _make_master_config()
         mc.rollout_checkpointing.telemetry_interval_s = 30.0

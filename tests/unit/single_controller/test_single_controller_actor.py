@@ -41,6 +41,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     DataPlaneCheckpointBarrier,
+    TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
@@ -2668,6 +2669,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._algo_cfg = ctrl._master_config.grpo
     ctrl._message_level_advantage_penalties_enabled = False
     ctrl._async_cfg = SimpleNamespace(
+        restart_discard_batches=0,
         min_groups_for_streaming_train=1,
         max_groups_for_streaming_train=None,
         rollout_failure=SimpleNamespace(min_step_batch_fraction=0.9),
@@ -2755,6 +2757,133 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._opd_stat_count = 0
     ctrl._teacher_coordinator = None
     return ctrl
+
+
+@pytest.mark.parametrize(
+    (
+        "start",
+        "discard_batches",
+        "available",
+        "expected_trained",
+        "discard_sizes",
+        "capture",
+    ),
+    [
+        (0, 1, 2, [0, 1], [], False),
+        (10, 0, 2, [0, 1], [], False),
+        (10, 1, 4, [2, 3], [2], False),
+        (10, 2, 6, [4, 5], [2, 2], False),
+        (10, 1, 1, [], [1], False),
+        (10, 1, 1, [], [1], True),
+    ],
+)
+def test_restart_discard_precedes_all_trainer_work(
+    monkeypatch,
+    start,
+    discard_batches,
+    available,
+    expected_trained,
+    discard_sizes,
+    capture,
+):
+    ctrl = _train_pump_controller(sampler=_EmptySampler())
+    ctrl._train_steps = ctrl._trainer_version = start
+    ctrl._algo_cfg.max_num_steps = start + 1
+    ctrl._async_cfg.restart_discard_batches = discard_batches
+    ctrl._async_cfg.max_groups_for_streaming_train = 1
+    ctrl._master_config.token_capture = SimpleNamespace(
+        enabled=capture, forest_training=False
+    )
+    ctrl._buffer = TQReplayBuffer(
+        ctrl._dp_client,
+        ctrl._partition_id,
+        pad_value_dict={},
+        include_message_violation_fields=False,
+    )
+    ctrl._buffer.set_data_plane_checkpoint_barrier(ctrl._data_plane_checkpoint_barrier)
+    ctrl._sampler = WindowedSampler(ctrl._buffer, max_staleness_versions=3)
+    ctrl._buffer_capacity = asyncio.BoundedSemaphore(available)
+    ctrl._dp_client.clear_samples = MagicMock(spec=_NoOpDataPlane.clear_samples)
+    ctrl._advantage_stage = AsyncMock(
+        side_effect=lambda meta, *args, **kwargs: (meta, True)
+    )
+    ctrl._trainer = MagicMock(spec=_NoOpTrainer)
+    ctrl._trainer.finish_train_step.return_value = {}
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    ctrl._log_telemetry_metrics = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    async def run():
+        for index in range(available):
+            group = f"group-{index}"
+            await ctrl._buffer_capacity.acquire()
+            ctrl._buffer.reserve(weight_version=start, group_id=group)
+            if capture:
+                ctrl._rollout_runtime.finalizer_rewards_by_group[group] = [
+                    SimpleNamespace(reward=float(index % 2))
+                ]
+            meta = KVBatchMeta(
+                partition_id=ctrl._partition_id,
+                task_name="train",
+                sample_ids=[f"{group}_g0"],
+                fields=[],
+                sequence_lengths=[2],
+                tags=[
+                    {
+                        **_one_group_tags(1, weight_version=start)[0],
+                        GROUP_ID_TAG: group,
+                        "generated_length": index + 1,
+                    }
+                ],
+                extra_info={
+                    ROLLOUT_METRICS: [
+                        {
+                            "total_reward/histogram": [] if capture else [index % 2],
+                            "gen_tokens_per_sample/histogram": [index + 1],
+                        }
+                    ]
+                },
+            )
+            async with ctrl._data_plane_checkpoint_barrier.mutation(
+                "group_commits"
+            ) as cut:
+                await ctrl._buffer.commit_finalized(cut, group, meta, start, start)
+        await ctrl._train_pump()
+        for _ in range(available):
+            await ctrl._buffer_capacity.acquire()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+    expected_ids = [f"group-{i}_g0" for i in expected_trained]
+    assert [
+        call.args[0].sample_ids[0] for call in ctrl._advantage_stage.call_args_list
+    ] == expected_ids
+    assert [
+        call.args[0].sample_ids[0]
+        for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
+    ] == expected_ids
+    assert ctrl._trainer.finish_train_step.call_count == bool(expected_trained)
+    assert ctrl._sync_weights.await_count == bool(expected_trained)
+    assert ctrl._train_steps == ctrl._trainer_version == start + bool(expected_trained)
+    assert ctrl._consumed_samples == len(expected_trained)
+    assert not ctrl._buffer.training_owned_group_ids()
+    assert len(ctrl._buffer) == 0
+    assert sorted(
+        sid
+        for c in ctrl._dp_client.clear_samples.call_args_list
+        for sid in c.kwargs["sample_ids"]
+    ) == [f"group-{i}_g0" for i in range(available)]
+    logs = [
+        c.args[0]
+        for c in ctrl._log_telemetry_metrics.call_args_list
+        if c.kwargs["prefix"] == "rollout/restart_discard"
+    ]
+    assert [entry["groups"] for entry in logs] == discard_sizes
+    for batch_idx, entry in enumerate(logs):
+        assert entry["generated_tokens_p50"] == (
+            2 * batch_idx + (1 + entry["groups"]) / 2
+        )
+        assert entry["reward_mean"] == (0.5 if entry["groups"] == 2 else 0)
 
 
 def test_train_pump_stops_after_rollout_exhaustion_and_buffer_drain() -> None:
