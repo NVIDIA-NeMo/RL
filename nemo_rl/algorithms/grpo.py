@@ -49,6 +49,7 @@ from nemo_rl.algorithms.metric_utils import (
     GRAD_NORM_KEY,
     LOSS_KEY,
     MEAN_GEN_TOKENS_PER_SAMPLE_KEY,
+    PERFORMANCE_PREFIX,
     REWARD_KEY,
     SETUP_TIMING_PREFIX,
     SetupTimingMetrics,
@@ -4930,7 +4931,7 @@ def _grpo_train_impl(
                 logger.log_metrics(refit_metrics, total_steps + 1, prefix="refit")
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             # step_finished=True here since this is the final log of our current step.
             logger.log_metrics(
@@ -5123,6 +5124,9 @@ def validate(
                         master_config.grpo.deduplicate_multimodal_data
                     ),
                     debug_payload_metrics=master_config.grpo.debug_payload_metrics,
+                    # RL does not train on validation rollouts, so Gym captures none of their
+                    # model calls: a token-capture run stages nothing for them.
+                    skip_token_capture=True,
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics
@@ -6911,7 +6915,7 @@ def async_grpo_train(
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
-            logger.log_metrics(performance_metrics, step + 1, prefix="performance")
+            logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             # step_finished=True here since this is the final log of our current step.

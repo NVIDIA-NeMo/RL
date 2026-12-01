@@ -39,6 +39,7 @@ from nemo.lens.resources.attributes import (
     extend_otel_resource_attributes,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from ray.exceptions import RayTaskError
 from ray.util.placement_group import (
     PlacementGroup,
     placement_group,
@@ -135,6 +136,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
 )
 from nemo_rl.models.generation.dynamo.config import (
     dynamo_enabled,
@@ -2039,6 +2041,9 @@ Depending on your data shape, you may want to change these values."""
             row, result = await task
             if isinstance(result, Exception):
                 return row, result
+            if row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True:
+                # RL skipped capture for this rollout (validation): no manifest to read.
+                return row, self._skipped_capture_result(row, result)
             # Measure wall time with any receipt in flight, not the sum of
             # overlapping drain waits (which could exceed the batch duration).
             if active_postprocessors == 0:
@@ -2163,6 +2168,21 @@ Depending on your data shape, you may want to change these values."""
                 )
                 return manifest
             await asyncio.sleep(_CAPTURE_DRAIN_POLL_S)
+
+    @staticmethod
+    def _skipped_capture_result(nemo_gym_row: dict, nemo_gym_result: dict) -> dict:
+        """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
+
+        Gym captured none of its model calls, so there is no manifest to read.
+        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        """
+        return {
+            "message_log": [],
+            "input_message_log": [],
+            "full_result": nemo_gym_result,
+            "rollout_id": nemo_gym_row.get(_NG_ROLLOUT_ID_BODY_KEY),
+            "receipt": None,
+        }
 
     async def _postprocess_receipt_mode(
         self, nemo_gym_row: dict, nemo_gym_result: dict
@@ -3607,6 +3627,51 @@ class NemoGymShardSet:
             except Exception as error:
                 print(f"Failed to release the NeMo-Gym placement group: {error}")
             self.placement_group = None
+
+    async def check_health(self, timeout_s: float) -> list[str]:
+        """Ask every actor of the set whether its Gym servers are alive.
+
+        The actors are asked concurrently and each call has its own timeout. The check
+        therefore takes at most ``timeout_s`` however many actors stay silent, and an
+        actor that fails or stays silent does not keep the others from being asked.
+
+        Args:
+            timeout_s: Seconds each actor has to answer.
+
+        Returns:
+            One message per actor that raised or did not answer in time, in the order of
+            ``all_handles``. Each message names the actor by its instance label. The
+            list is empty when every actor answered without raising.
+        """
+
+        async def check_actor(actor: Any) -> str | None:
+            """Return the problem found on one actor, or None when it is healthy."""
+            label = self.instance_label(actor)
+            try:
+                await asyncio.wait_for(actor.health_check.remote(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                return (
+                    f"environment 'nemo_gym' instance {label!r} did not answer its "
+                    f"health check within {timeout_s}s"
+                )
+            except Exception as error:
+                reason = str(error)
+                if isinstance(error, RayTaskError) and isinstance(
+                    error.cause, BaseException
+                ):
+                    # Ray's text is the remote traceback, and Gym's poll() error ends
+                    # with up to 64 KiB of the dead server's output. Keep one line.
+                    reason = str(error.cause).partition("\n")[0]
+                return (
+                    f"environment 'nemo_gym' instance {label!r} reported unhealthy: "
+                    f"{reason}"
+                )
+            return None
+
+        results = await asyncio.gather(
+            *(check_actor(actor) for actor in self.all_handles)
+        )
+        return [problem for problem in results if problem is not None]
 
 
 def _shard_instances(plan: ShardPlan) -> List[tuple[ShardSpec, int]]:

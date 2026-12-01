@@ -38,6 +38,10 @@ DEFAULT_POLICY_FAILURE_KINDS = (
     "agent_invalid_output",
     "model_context_limit",
 )
+# Gym's SKIP_TOKEN_CAPTURE_KEY_NAME, copied because the driver runs without nemo_gym;
+# a test checks they still match. True on a rollout RL does not train on (a
+# validation rollout), so Gym captures none of its model calls.
+NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY = "_ng_skip_token_capture"
 NEXT_NEMO_GYM_TASK_INDEX_KEY = "next_ng_task_index"
 # Unconsumed suffix of a gap-fill dataloader batch, carried in the async
 # collector's rollouts state so a checkpoint cannot strand yielded prompts.
