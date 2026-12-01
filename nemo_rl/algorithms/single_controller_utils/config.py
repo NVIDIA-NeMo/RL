@@ -1924,11 +1924,9 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         if value_ddp_config and (
             value_ddp_config.get("use_custom_fsdp")
             or value_ddp_config.get("use_megatron_fsdp")
-            or value_ddp_config.get("reuse_grad_buf_for_mxfp8_param_ag")
         ):
             raise ValueError(
-                "ppo.stream_value_training=true requires separate Megatron "
-                "value parameter and gradient buffers"
+                "ppo.stream_value_training=true requires classic Megatron DDP"
             )
 
     policy_megatron_cfg = master_config.policy.get("megatron_cfg")
