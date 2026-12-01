@@ -846,7 +846,7 @@ Set `data_plane.simple.async_checkpoint: true` (needs `ssd_offload.enabled: fals
 
 - **Rollout snapshots:** TQ is captured under the barrier, then rollouts and Gym resume while the shards are written. The snapshot is published only after the write finishes.
 - **Trainer checkpoints** (with `checkpointing.save_data_plane: true`): same capture, but the trainer save still waits for the write before saving model weights.
-- Other backends and configurations keep the synchronous save.
+- Other backends and configurations keep the synchronous save. `data_plane.nixl.async_checkpoint` is not for Single-Controller: Single-Controller clears consumed keys after training, and a clear of a key of a retained nixl capture fails `persist()`.
 - If a captured view cannot be released, checkpointing stops and keeps the unpublished directory; do not delete it while the run is alive.
 
 To measure the gain, compare `exclusive_hold_seconds` and `gym_parked_seconds` with the setting on and off. The phase names are mapped in `_CHECKPOINT_DURATION_PHASES` in `nemo_rl/telemetry/metrics.py`; see `docs/observability/metrics.md`. Inside the barrier, the inventory checks, the recovery-state build and the TQ capture run concurrently, so `exclusive_hold_seconds` tracks the longest of those phases, not their sum. Each cut lists the staging partition once; `staging_inventory_seconds` covers that listing and both the environment's and RL's checks against it.

@@ -639,6 +639,29 @@ def test_a_held_io_copy_is_not_evicted_while_the_checkpoint_copies_it(tmp_path):
     assert rec.staged_off is None  # evictable again once the copy is done
 
 
+def test_a_retained_capture_does_not_pin_a_written_spills_io_copy(tmp_path):
+    """A capture holds every published blob until release, which can be long. Its
+    hold must not keep a written spill's IO copy: new puts need that room, and
+    persist reads the file instead."""
+    u = _unit(tmp_path / "u")
+    _fill(u)
+    _put(u, "s", 9)  # spilled; its file is written, the IO copy stays staged
+    rec = u.blobs["s"]
+    assert rec.disk is not None and rec.staged_off is not None and rec.picked_up
+    u.capture_shard("t")
+    assert (rec.holds, rec.captured) == (1, 1)
+    _put(u, "t1", 10)  # takes the IO area's second region
+    _put(u, "v", 11)  # needs room: the oldest copy, s, goes although it is held
+    assert rec.staged_off is None
+    u.persist_shard("t", str(tmp_path / "s"))  # reads s from its file
+    off, n, _refs, _keys = _index(tmp_path)["s"]
+    assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
+    assert "t1" not in _index(tmp_path) and "v" not in _index(tmp_path)  # after the cut
+    assert rec.holds == rec.captured == 1  # persist took no hold of its own
+    u.release_shard("t")
+    assert rec.holds == rec.captured == 0
+
+
 def test_restore_spills_only_when_asked_and_reads_back(tmp_path):
     src = _unit(tmp_path / "a")
     _spilled(src)

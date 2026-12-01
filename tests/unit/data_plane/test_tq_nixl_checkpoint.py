@@ -20,12 +20,14 @@ NeMo-RL's TransferQueue adapter drives them.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
 import uuid
 from pathlib import Path
 
+import msgspec
 import pytest
 import ray
 import torch
@@ -82,6 +84,17 @@ def _teardown(tq, conf):
     nemo_rl.data_plane.adapters.tq_nixl.shutdown(conf)
 
 
+@contextlib.contextmanager
+def _running(num_units: int):
+    """A system that is torn down even if the test fails: a live TransferQueue
+    left behind would break the next test."""
+    tq, conf = _system(num_units)
+    try:
+        yield tq, conf
+    finally:
+        _teardown(tq, conf)
+
+
 def _check(tq, keys, expected: TensorDict):
     got = tq.kv_batch_get(
         keys, "train", select_fields=["input_ids", "logprobs", "mask", "reward", "text"]
@@ -127,11 +140,14 @@ def test_save_on_3_restore(ray_cluster, tmp_path_factory, restore_units):
     assert manifest["version"] == 3 and manifest["unit_ids"] == [0, 1, 2]
     assert len(manifest["shards"]) == 3
     # The blob index stays on each unit's disk: the manifest holds only counts.
-    assert all("blobs" not in s and s["nblobs"] >= 0 for s in manifest["shards"])
     store_dir = ckpt / "nixl_store"
-    assert all(
-        (store_dir / (s["file"] + ".index")).exists() for s in manifest["shards"]
-    )
+    for s in manifest["shards"]:
+        assert "blobs" not in s
+        index = msgspec.msgpack.decode(
+            (store_dir / (s["file"] + ".index")).read_bytes()
+        )
+        assert s["nblobs"] == len(index)
+    assert sum(s["nblobs"] for s in manifest["shards"]) > 0
     _teardown(tq, conf)
 
     # "restart": fresh actors, fresh controller
@@ -161,42 +177,42 @@ def test_capture_then_put_new_keys_then_restore_the_cut(ray_cluster):
     from nemo_rl.data_plane.adapters.tq_nixl_checkpoint import capture_nixl_checkpoint
 
     ckpt = REPO / ".nvdp_store" / f"capture-{uuid.uuid4().hex[:8]}"
-    tq, conf = _system(3)
     keys = [f"k{i}" for i in range(N_KEYS)]
     cut = _batch(11)
-    tq.kv_batch_put(keys, "train", fields=cut)
-    client = tq_interface._maybe_create_tq_client()
+    with _running(3) as (tq, _):
+        tq.kv_batch_put(keys, "train", fields=cut)
+        client = tq_interface._maybe_create_tq_client()
 
-    cap = capture_nixl_checkpoint(client, ckpt, metadata={"step": 4}, timeout_s=30.0)
-    try:
-        tq.kv_batch_put(["late"], "train", fields=_batch(13)[:1])  # a new key
-        assert not (ckpt / "metadata.json").exists()  # not complete until persist
-        cap.persist()
-    finally:
-        cap.release()
-    meta = json.loads((ckpt / "metadata.json").read_text())
-    assert meta == {"storage_saved": True, "user_metadata": {"step": 4}}
-    _check(tq, keys, cut)  # the live data plane kept the cut
-
-    bad = REPO / ".nvdp_store" / f"capture-{uuid.uuid4().hex[:8]}"
-    cap = capture_nixl_checkpoint(client, bad, metadata=None, timeout_s=30.0)
-    try:
-        tq.kv_clear(keys[:4], "train")  # a clear of a key of the cut
-        with pytest.raises(Exception, match="updated or cleared"):
+        cap = capture_nixl_checkpoint(
+            client, ckpt, metadata={"step": 4}, timeout_s=30.0
+        )
+        try:
+            tq.kv_batch_put(["late"], "train", fields=_batch(13)[:1])  # a new key
+            assert not (ckpt / "metadata.json").exists()  # not complete until persist
             cap.persist()
-    finally:
-        cap.release()
-    assert not (bad / "metadata.json").exists()
-    _teardown(tq, conf)
+        finally:
+            cap.release()
+        meta = json.loads((ckpt / "metadata.json").read_text())
+        assert meta == {"storage_saved": True, "user_metadata": {"step": 4}}
+        _check(tq, keys, cut)  # the live data plane kept the cut
 
-    tq, conf = _system(3)
-    tq.load_checkpoint(str(ckpt))
-    _check(tq, keys, cut)
-    units = [ray.get_actor(f"NixlStorageUnit#{i}", namespace=NS) for i in range(3)]
-    assert sum(ray.get(h.stats.remote())["rows"] for h in units) == len(
-        keys
-    )  # no "late"
-    _teardown(tq, conf)
+        bad = REPO / ".nvdp_store" / f"capture-{uuid.uuid4().hex[:8]}"
+        cap = capture_nixl_checkpoint(client, bad, metadata=None, timeout_s=30.0)
+        try:
+            tq.kv_clear(keys[:4], "train")  # a clear of a key of the cut
+            with pytest.raises(Exception, match="updated or cleared"):
+                cap.persist()
+        finally:
+            cap.release()
+        assert not (bad / "metadata.json").exists()
+
+    with _running(3) as (tq, _):
+        tq.load_checkpoint(str(ckpt))
+        _check(tq, keys, cut)
+        units = [ray.get_actor(f"NixlStorageUnit#{i}", namespace=NS) for i in range(3)]
+        assert sum(ray.get(h.stats.remote())["rows"] for h in units) == len(
+            keys
+        )  # no "late"
 
 
 def test_old_format_checkpoint_is_rejected_before_any_change(tmp_path):
@@ -329,6 +345,7 @@ def test_ssd_capture_then_put_new_keys_then_restore_the_cut(
     ckpt = REPO / ".nvdp_store" / f"capture-ssd-{uuid.uuid4().hex[:8]}"
     ns = "nvdp-ckpt-ssd-capture"
 
+    @contextlib.contextmanager
     def system(n):
         conf = make_tq_conf(num_units=n, slab_bytes=put_area, namespace=ns)
         conf.backend.NixlStore.op_timeout_s = 60.0
@@ -339,43 +356,45 @@ def test_ssd_capture_then_put_new_keys_then_restore_the_cut(
         }
         _patch_controller()
         tq.init(conf)
-        units = [ray.get_actor(f"NixlStorageUnit#{i}", namespace=ns) for i in range(n)]
-        return conf, units
+        try:
+            yield [
+                ray.get_actor(f"NixlStorageUnit#{i}", namespace=ns) for i in range(n)
+            ]
+        finally:  # a live TransferQueue left behind would break the next test
+            tq.close()
+            tq_nixl.shutdown(conf)
 
     def stats(units):
         return [ray.get(h.stats.remote()) for h in units]
 
-    conf, units = system(n_units)
     keys = [f"d{i}" for i in range(n_keys)]
     vals = [torch.randn(1, MiB // 4) for _ in keys]
-    for k, v in zip(keys, vals):
-        tq.kv_batch_put([k], "train", fields=TensorDict({"x": v}, batch_size=[1]))
-    # the cut has disk blobs (a spill may still be in flight, so not all n_spill)
-    assert sum(s["disk_only_blobs"] for s in stats(units)) >= n_spill // 2
-    client = tq_interface._maybe_create_tq_client()
+    with system(n_units) as units:
+        for k, v in zip(keys, vals):
+            tq.kv_batch_put([k], "train", fields=TensorDict({"x": v}, batch_size=[1]))
+        # the cut has disk blobs (a spill may still be in flight, so not all n_spill)
+        assert sum(s["disk_only_blobs"] for s in stats(units)) >= n_spill // 2
+        client = tq_interface._maybe_create_tq_client()
 
-    cap = capture_nixl_checkpoint(client, ckpt, metadata=None, timeout_s=30.0)
-    try:
-        # new keys only: the put area is full, so they spill to disk meanwhile
-        for i in range(2):
-            tq.kv_batch_put(
-                [f"late{i}"],
-                "train",
-                fields=TensorDict({"x": torch.randn(1, MiB // 4)}, batch_size=[1]),
-            )
-        cap.persist()
-    finally:
-        cap.release()
-    assert json.loads((ckpt / "metadata.json").read_text())["storage_saved"] is True
-    tq.close()
-    tq_nixl.shutdown(conf)
+        cap = capture_nixl_checkpoint(client, ckpt, metadata=None, timeout_s=30.0)
+        try:
+            # new keys only: the put area is full, so they spill to disk meanwhile
+            for i in range(2):
+                tq.kv_batch_put(
+                    [f"late{i}"],
+                    "train",
+                    fields=TensorDict({"x": torch.randn(1, MiB // 4)}, batch_size=[1]),
+                )
+            cap.persist()
+        finally:
+            cap.release()
+        meta = json.loads((ckpt / "metadata.json").read_text())
+        assert meta["storage_saved"] is True
 
-    conf, units = system(1)
-    tq.load_checkpoint(str(ckpt))
-    (st,) = stats(units)
-    assert st["rows"] == n_keys and st["blobs"] == n_keys, st  # the cut, no "late"
-    for k, v in zip(keys, vals):
-        got = tq.kv_batch_get([k], "train", select_fields=["x"])
-        assert torch.equal(dense(got["x"]), v), k
-    tq.close()
-    tq_nixl.shutdown(conf)
+    with system(1) as units:
+        tq.load_checkpoint(str(ckpt))
+        (st,) = stats(units)
+        assert st["rows"] == n_keys and st["blobs"] == n_keys, st  # the cut, no "late"
+        for k, v in zip(keys, vals):
+            got = tq.kv_batch_get([k], "train", select_fields=["x"])
+            assert torch.equal(dense(got["x"]), v), k

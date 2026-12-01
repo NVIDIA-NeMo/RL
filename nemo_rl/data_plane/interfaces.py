@@ -357,6 +357,9 @@ class NixlStoreConfig(BaseModel, extra="allow"):
     ssd: NixlSsdConfig = Field(default_factory=NixlSsdConfig)
     nixl: NixlAgentConfig = Field(default_factory=NixlAgentConfig)
     # Hold a cut of the units' blobs and write it after rollout dispatch resumes.
+    # The caller must not update or clear a key of the cut until release(): the
+    # persist fails then and writes no completion marker. Single-Controller clears
+    # consumed keys after training, so do not enable this for Single-Controller runs.
     async_checkpoint: bool = False
     # RPC wait budget for each held-cut persist/release operation.
     checkpoint_io_timeout_s: Annotated[PositiveFloat, AllowInfNan(False)] = 600.0
