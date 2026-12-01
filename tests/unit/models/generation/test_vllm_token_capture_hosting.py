@@ -484,6 +484,7 @@ def test_generation_setup_token_capture_fans_out(monkeypatch):
         generation_cut_control_token=None,
         generation_cut_control_timeout_s=60.0,
         **_PREFIX_BATCH_LIMITS,
+        invalidate_rewritten_history=False,
         run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
     )
 
@@ -1322,6 +1323,7 @@ def test_generation_setup_token_capture_keeps_its_arguments_for_restarts(
         "top_logprobs": top_logprobs,
         **cut_arguments,
         **_PREFIX_BATCH_LIMITS,
+        "invalidate_rewritten_history": False,
     }
     assert gen._token_capture_media is None
     gen.worker_group.run_all_workers_single_data.assert_called_once_with(
