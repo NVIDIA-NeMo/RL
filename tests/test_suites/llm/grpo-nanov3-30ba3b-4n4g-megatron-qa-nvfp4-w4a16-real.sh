@@ -49,8 +49,11 @@ if [[ $MAX_RECORDED_STEP -lt $MAX_STEPS ]]; then
     exit 1
 fi
 
+# The step-1 policy ratio is 1, so the loss is about -sum(advantage * tokens) / tokens:
+# its sign only says whether correct or wrong answers of mixed-reward prompt groups
+# are longer, so bound it below instead of requiring a positive value.
 uv run --no-sync tests/check_metrics.py "$JSON_METRICS" \
     'data["train/gen_kl_error"]["1"] < 0.003' \
     'max(data["train/token_mult_prob_error"]) < 1.05' \
-    'data["train/loss"]["1"] > 0.0' \
+    'data["train/loss"]["1"] > -0.2' \
     'data["train/num_valid_samples"]["1"] > 0'
