@@ -415,7 +415,7 @@ class TestPrivilegedValue:
             ),
             patch(
                 "nemo_rl.models.value.tq_value.shard_meta_for_dp",
-                return_value=([meta, meta], None),
+                return_value=[meta, meta],
             ) as mock_shard,
         ):
             v.get_values_from_meta(meta, privilege_prefixes=prefixes)
@@ -449,7 +449,7 @@ class TestPrivilegedValue:
             ),
             patch(
                 "nemo_rl.models.value.tq_value.shard_meta_for_dp",
-                return_value=([meta, meta], None),
+                return_value=[meta, meta],
             ) as mock_shard,
         ):
             v.train_from_meta(meta, loss_fn="LF", privilege_prefixes={"repo__1": 1})
