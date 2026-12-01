@@ -66,6 +66,10 @@ from nemo_rl.environments.nemo_gym import (
     as_nemo_gym_shard_set,
     get_pad_dynamic_image_shapes,
 )
+from nemo_rl.environments.nemo_gym_multi_harness import (
+    MultiHarnessRoutes,
+    harness_metric_namespace,
+)
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     get_nemo_gym_task_input,
@@ -81,6 +85,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
@@ -2422,12 +2427,18 @@ def _prepare_nemo_gym_rows(
     generation_config: GenerationConfig,
     sampling_params: GenerationSamplingParams,
     num_generations: int,
+    *,
+    skip_token_capture: bool = False,
 ) -> None:
     """Stamp NeMo-RL sampling values, stable row indices and flat rows' task indices onto rows in place.
 
     The values go beside the task, under ``_ng_model_sampling``, and the task is
     left unchanged. Gym applies them to the model calls that the trained agent
     makes through Gym's model servers.
+
+    ``skip_token_capture=True`` marks rows RL does not train on, such as
+    validation rows, so Gym captures none of their model calls. Otherwise any
+    earlier mark is removed: a row RL trains on never skips capture.
     """
     if num_generations <= 0 or len(rows) % num_generations != 0:
         raise ValueError("NeMo-Gym rows must contain complete prompt groups")
@@ -2512,6 +2523,10 @@ def _prepare_nemo_gym_rows(
                 f"{group_ids[group_index]}-g{rollout_index}-t{group_attempts[group_index]}",
             )
         row[NEMO_GYM_ROLLOUT_INDEX_KEY] = rollout_index
+        if skip_token_capture:
+            row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
+        else:
+            row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
 
 
 def _bucket_nemo_gym_rows_by_instance(
@@ -2728,6 +2743,7 @@ async def run_async_nemo_gym_rollout(
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
     identity_num_generations: Optional[int] = None,
+    skip_token_capture: bool = False,
 ) -> AsyncGenerator[NemoGymRolloutResult, None]:
     """Stream complete NeMo-Gym prompt groups in group-completion order.
 
@@ -2775,6 +2791,9 @@ async def run_async_nemo_gym_rollout(
             prompt-group identity. Defaults to ``num_generations``. Synchronous
             callers set this independently because they collect the full batch as
             one result while preserving per-prompt GenRM cohort identities.
+        skip_token_capture: ``True`` for rows RL does not train on, such as
+            validation rows: Gym then captures none of their model calls, so a
+            token-capture run stages nothing for them in TransferQueue.
 
     Yields:
         ``NemoGymRolloutResult`` objects in prompt-group completion order. Rows
@@ -2880,6 +2899,7 @@ async def run_async_nemo_gym_rollout(
             generation_config,
             sampling_params,
             identity_num_generations,
+            skip_token_capture=skip_token_capture,
         )
         accumulator = _NemoGymStreamAccumulator(
             rows=nemo_gym_rows,
@@ -2948,6 +2968,7 @@ async def run_async_nemo_gym_rollout(
                         thinking_tags=thinking_tags,
                         mask_env_flagged_samples=mask_env_flagged_samples,
                         group_size=identity_num_generations,
+                        multi_harness=shard_set.multi_harness,
                     )
                     if accumulator.is_complete:
                         final_rollout_result = rollout_result
@@ -2993,6 +3014,7 @@ def run_nemo_gym_rollout_sync(
     mask_env_flagged_samples: bool = True,
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
+    skip_token_capture: bool = False,
 ) -> NemoGymRolloutResult:
     """Run and return one complete NeMo-Gym batch synchronously.
 
@@ -3031,6 +3053,8 @@ def run_nemo_gym_rollout_sync(
         deduplicate_multimodal_data: Omit initial policy-ready media from the
             remote Gym return and restore it from the input batch.
         debug_payload_metrics: Emit exact Gym Ray-boundary media payload metrics.
+        skip_token_capture: ``True`` for rows RL does not train on, such as
+            validation rows; see :func:`run_async_nemo_gym_rollout`.
 
     Returns:
         The fully postprocessed NeMo-Gym rollout batch in input-row order.
@@ -3069,6 +3093,7 @@ def run_nemo_gym_rollout_sync(
             sampling_params=sampling_params,
             deduplicate_multimodal_data=deduplicate_multimodal_data,
             debug_payload_metrics=debug_payload_metrics,
+            skip_token_capture=skip_token_capture,
         ):
             pass
         if rollout_result is None:
@@ -3298,6 +3323,7 @@ def _postprocess_single_nemo_gym_group(
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     mask_env_flagged_samples: bool = True,
     group_size: Optional[int] = None,
+    multi_harness: MultiHarnessRoutes | None = None,
 ) -> NemoGymRolloutResult:
     """Postprocess one complete prompt group from the NeMo-Gym stream.
 
@@ -3435,18 +3461,26 @@ def _postprocess_single_nemo_gym_group(
             # )
             # / batch_size,
         }
-    # Namespace metrics by taskset for materialized rows or agent for flat rows.
+    # Namespace metrics by taskset for materialized rows or agent for flat rows,
+    # and by agent within a multi-harness taskset.
     with timer.time(f"{timer_prefix}/per_agent_misc_metrics"):
         agent_to_results: dict[str, list[dict]] = defaultdict(list)
         agent_to_sample_metrics: dict[str, list[dict]] = defaultdict(list)
         for result, sample_metrics in zip(results, all_sample_metrics):
-            agent_name = result["attribution_key"]
+            agent_name = harness_metric_namespace(
+                result["attribution_key"], result["full_result"]
+            )
             agent_to_results[agent_name].append(result["full_result"])
             agent_to_sample_metrics[agent_name].append(sample_metrics)
 
-        per_agent_metrics = {}
+        per_agent_metrics: dict[str, Any] = {}
         for agent_name, agent_results in agent_to_results.items():
             agent_sample_metrics = agent_to_sample_metrics[agent_name]
+            if group_size:
+                # Groups that ran on this harness, for one group or a whole batch.
+                per_agent_metrics[f"{agent_name}/num_groups"] = (
+                    len(agent_results) // group_size
+                )
             agent_truncations = [m["hit_max_tokens"] for m in agent_sample_metrics]
             per_agent_metrics[f"{agent_name}/truncation_rate"] = sum(
                 agent_truncations
@@ -3493,6 +3527,12 @@ def _postprocess_single_nemo_gym_group(
                     data=to_log, columns=["Full result"]
                 )
 
+        if group_size and multi_harness is not None:
+            # A harness of a multi-harness taskset that ran no group counts 0.
+            for taskset in {result["attribution_key"] for result in results}:
+                if taskset is not None and multi_harness.covers(taskset):
+                    for agent in multi_harness.agents_for(taskset):
+                        per_agent_metrics.setdefault(f"{taskset}/{agent}/num_groups", 0)
         rollout_metrics.update(per_agent_metrics)
 
     # Necessary for downstream nemo rl logging/printing.
