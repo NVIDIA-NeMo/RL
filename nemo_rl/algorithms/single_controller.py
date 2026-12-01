@@ -186,7 +186,7 @@ from nemo_rl.environments.checkpointing import build_environment_checkpoint
 from nemo_rl.environments.checkpointing.interfaces import (
     EnvironmentCheckpoint,
 )
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
@@ -356,6 +356,10 @@ class SingleControllerActor:
     # handle, so an instance built without running __init__ emits no spans
     # rather than raising out of the training loop.
     _tracer: Any = None
+
+    # Declared on the class, like _tracer, so an instance built without __init__ can still time an admission.
+    _admission_gate_wait_started: Optional[float] = None
+    _admission_gate_wait_seconds: float = 0.0
 
     def __init__(
         self,
@@ -1197,6 +1201,16 @@ class SingleControllerActor:
             assert group_id is not None, "a recorded prompt group has an ID"
             self._rollout_manager.discard_prompt_group(cut, group_id)
 
+    @contextlib.contextmanager
+    def _admission_gate_wait(self) -> Iterator[None]:
+        """Add a wait at the sampler's admission gate to the telemetry total."""
+        self._admission_gate_wait_started = started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._admission_gate_wait_seconds += time.monotonic() - started
+            self._admission_gate_wait_started = None
+
     async def _admit_step(
         self,
         group_ids: list[Optional[str]],
@@ -1208,11 +1222,12 @@ class SingleControllerActor:
             return await self._admit_reserved_prompt_groups(
                 cast(list[str], group_ids), wait_until_admissible=wait_until_admissible
             )
-        if wait_until_admissible is not None:
-            await wait_until_admissible()
-        target_step = await self._sampler.admit(
-            trainer_version_fn=lambda: self._trainer_version
-        )
+        with self._admission_gate_wait():
+            if wait_until_admissible is not None:
+                await wait_until_admissible()
+            target_step = await self._sampler.admit(
+                trainer_version_fn=lambda: self._trainer_version
+            )
         self._rollout_runtime.sampler_stamps_target_steps = True
         self._require_unoccupied_target_step(target_step)
         return target_step
@@ -1252,12 +1267,13 @@ class SingleControllerActor:
             return target_step
 
         if isinstance(self._sampler, TransactionalAdmissionSampler):
-            if wait_until_admissible is not None:
-                await wait_until_admissible()
-            else:
-                await self._sampler.wait_until_admissible(
-                    trainer_version_fn=lambda: self._trainer_version
-                )
+            with self._admission_gate_wait():
+                if wait_until_admissible is not None:
+                    await wait_until_admissible()
+                else:
+                    await self._sampler.wait_until_admissible(
+                        trainer_version_fn=lambda: self._trainer_version
+                    )
             async with self._data_plane_checkpoint_barrier.mutation(
                 "prompt_reservations"
             ) as cut:
@@ -1273,9 +1289,10 @@ class SingleControllerActor:
         async with self._data_plane_checkpoint_barrier.mutation(
             "prompt_reservations"
         ) as cut:
-            target_step = await self._sampler.admit(
-                trainer_version_fn=lambda: self._trainer_version
-            )
+            with self._admission_gate_wait():
+                target_step = await self._sampler.admit(
+                    trainer_version_fn=lambda: self._trainer_version
+                )
             return _commit(cut, target_step)
 
     async def _ray_get(self, obj_ref: Any) -> Any:
@@ -4503,42 +4520,24 @@ class SingleControllerActor:
                 )
 
     async def _check_env_health(self, timeout_s: float) -> list[str]:
-        """Ask each environment actor that exposes a health check whether it is whole.
+        """Ask every NeMo-Gym actor whether its servers are alive.
 
         Returns the problems found, empty when everything is well. It *reports* rather
         than raises so the caller can route the verdict through ``stall_action``, the
-        same way the stall path does. Raising here bypassed ``stall_action`` entirely:
-        under the documented default (``"warn"``, which promises to "only report"), and
-        with ``gym_subprocess_check`` defaulting to true, an unhealthy environment killed
-        the run -- a run-ending path switched on by default, in a feature whose whole
-        posture is inert-by-default.
+        same way the stall path does.
 
-        Each probe is bounded. ``NemoGym`` is an asyncio actor, so a *wedged* environment
-        -- precisely the case this check exists to catch -- left the await hanging
-        forever, the pump never ticked again, and stall detection was dead exactly when
-        it was needed. A probe that does not answer within one tick IS the unhealthy
-        signal; it is not a reason to stop watching.
+        Each probe is bounded. A probe that does not answer within one tick IS the
+        unhealthy signal; it is not a reason to stop watching.
 
-        Environments without the method are skipped rather than treated as unhealthy;
-        only NeMo-Gym has subprocess servers to lose.
+        The NeMo-Gym entry of the environment handles is read with
+        ``as_nemo_gym_shard_set``, the way the rollout code reads it, and every actor
+        of the set is asked; see ``NemoGymShardSet.check_health``. Other environments
+        are not asked: only NeMo-Gym has subprocess servers to lose.
         """
-        problems: list[str] = []
-        for env_name, handle in self._env_handles.items():
-            health_check = getattr(handle, "health_check", None)
-            if health_check is None:
-                continue
-            try:
-                await asyncio.wait_for(
-                    self._ray_get(health_check.remote()), timeout=timeout_s
-                )
-            except asyncio.TimeoutError:
-                problems.append(
-                    f"environment {env_name!r} did not answer its health check within "
-                    f"{timeout_s}s"
-                )
-            except Exception as error:
-                problems.append(f"environment {env_name!r} reported unhealthy: {error}")
-        return problems
+        nemo_gym = self._env_handles.get("nemo_gym")
+        if nemo_gym is None:
+            return []
+        return await as_nemo_gym_shard_set(nemo_gym).check_health(timeout_s)
 
     async def _abort_stale_inflight(self) -> int:
         """Abort in-flight rollouts that the sampler can no longer select."""
@@ -4623,6 +4622,10 @@ class SingleControllerActor:
     ) -> None:
         """Compare generation-engine output with canonical TQ publication."""
         now = time.monotonic()
+        # Count a wait still in progress, so a long one shows before it ends.
+        admission_wait_seconds = self._admission_gate_wait_seconds
+        if self._admission_gate_wait_started is not None:
+            admission_wait_seconds += now - self._admission_gate_wait_started
         counters = self._rollout_manager.telemetry_snapshot()
         barrier = await self._data_plane_checkpoint_barrier.drain_telemetry()
         generation_metrics: dict[str, Any] = {}
@@ -4667,6 +4670,7 @@ class SingleControllerActor:
                 "controller_buffer_capacity_waiters": float(
                     self._buffer_capacity_waiters
                 ),
+                "admission_gate_wait_seconds_total": admission_wait_seconds,
                 "checkpoint_barrier_active": float(barrier.checkpoint_active),
                 "checkpoint_active_mutations": float(barrier.active_mutations),
                 "checkpoint_waiting_mutations": float(barrier.waiting_mutations),
@@ -4677,6 +4681,7 @@ class SingleControllerActor:
                     sum(barrier.blocked_by_kind.values())
                 ),
                 "buffer_occupancy_groups": float(len(self._buffer)),
+                "buffer_ready_groups": float(sum(self._buffer.ready_list)),
             }
         )
         for kind in CHECKPOINT_MUTATION_KINDS:
