@@ -59,6 +59,7 @@ from nemo_rl.algorithms.grpo import (
     _get_effort_config,
     _get_grpo_save_state,
     _restore_adaptive_loss_state,
+    exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossFn
@@ -125,6 +126,7 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
 )
 from nemo_rl.experience.rollout_manager import (
     RolloutManager,
@@ -2444,6 +2446,10 @@ def setup_single_controller(
                 validate_dataset_agent_coverage(
                     nemo_gym_shards, route_datasets, agent_names=dataset_agent_names
                 )
+                if not is_ppo_run(master_config) and (
+                    kinds := exclude_infra_policy_kinds(cast(GRPOConfig, algo_cfg))
+                ):
+                    validate_policy_failure_kinds(nemo_gym_shards, kinds)
                 env_handles["nemo_gym"] = cast(EnvironmentInterface, nemo_gym_shards)
                 setup_timing_metrics.nemo_gym_init_time_s = gym_time
     except BaseException:
@@ -2597,6 +2603,10 @@ def setup_single_controller(
     )
 
     pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
+    # exclude_infra kinds for both payload paths; None for PPO.
+    policy_failure_kinds = exclude_infra_policy_kinds(
+        None if is_ppo_run(master_config) else cast(GRPOConfig, algo_cfg)
+    )
     tq_buffer = TQReplayBuffer(
         dp_client,
         partition_id=partition_id,
@@ -2609,6 +2619,7 @@ def setup_single_controller(
             algo_cfg.invalid_tool_call_advantage is not None
             or algo_cfg.malformed_thinking_advantage is not None
         ),
+        policy_failure_kinds=policy_failure_kinds,
         require_routed_experts=router_replay_enabled(policy_config),
         staging_partition_id=(
             token_capture_cfg.staging_partition if token_capture_cfg.enabled else None
@@ -2757,6 +2768,7 @@ def setup_single_controller(
         generation_config=generation_config,
         use_nemo_gym=use_nemo_gym,
         mask_env_flagged_samples=should_mask_flagged_samples(master_config.env),
+        policy_failure_kinds=policy_failure_kinds,
         log_full_result_tables=should_log_nemo_gym_full_result_tables(
             wandb_enabled=master_config.logger.wandb_enabled,
             wandb_config=master_config.logger.wandb,

@@ -25,7 +25,7 @@ import threading
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -1733,6 +1733,18 @@ Depending on your data shape, you may want to change these values."""
             if types:
                 entries[str(name)] = types
         return entries
+
+    def refused_failure_kinds(self, kinds: List[str]) -> Dict[str, str]:
+        """Map each name Gym's ``require_failure_kind`` refuses to Gym's reason."""
+        from nemo_gym.core.failure_kinds import require_failure_kind
+
+        refused: Dict[str, str] = {}
+        for kind in kinds:
+            try:
+                require_failure_kind(kind)
+            except ValueError as error:
+                refused[kind] = str(error)
+        return refused
 
     def list_environment_server_routes(self) -> dict[str, str]:
         """Cache Gym's merged taskset routes without inspecting agent internals.
@@ -4249,6 +4261,20 @@ def collect_dataset_agent_names(datasets: Mapping[str, Any]) -> dict[str, set[st
         except ValueError:
             continue
     return agent_names
+
+
+def validate_policy_failure_kinds(
+    shard_set: NemoGymShardSet, kinds: Collection[str]
+) -> None:
+    """Fail at setup on a ``grpo.policy_failure_kinds`` name that Gym does not register.
+
+    The driver runs without the ``nemo_gym`` extra, so one actor checks the names.
+    """
+    refused = ray.get(
+        shard_set.all_handles[0].refused_failure_kinds.remote(sorted(kinds))
+    )
+    if refused:
+        raise ValueError(f"grpo.policy_failure_kinds has names Gym refuses: {refused}")
 
 
 def validate_dataset_agent_coverage(
