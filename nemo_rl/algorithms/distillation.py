@@ -76,6 +76,7 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -565,9 +566,8 @@ def setup(
     elif backend == "vllm":
         generation_config = cast(VllmConfig, generation_config)
         if "vllm_cfg" in generation_config:
-            ## make vllm hf overrides match the training policy
-            generation_config["vllm_kwargs"]["hf_overrides"] = policy_config.get(
-                "hf_config_overrides", {}
+            merge_vllm_hf_overrides(
+                generation_config.setdefault("vllm_kwargs", {}), policy_config
             )
         if enable_nemo_gym:
             deferred_vllm = VllmGeneration(
@@ -1376,6 +1376,9 @@ def validate(
                     ),
                     max_rollout_turns=None,
                     greedy=False,
+                    # RL does not train on validation rollouts, so Gym captures none of their
+                    # model calls: a token-capture run stages nothing for them.
+                    skip_token_capture=True,
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics
