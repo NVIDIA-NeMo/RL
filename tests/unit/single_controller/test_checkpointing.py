@@ -869,6 +869,7 @@ class _FakeTQBuffer:
         load_return: int = 0,
         *,
         ready_counts: Optional[list[int]] = None,
+        unready_dispatch_ages_s: Optional[list[list[Optional[float]]]] = None,
         events: Optional[list[str]] = None,
     ) -> None:
         # Empty like a drained buffer; the pump's exhaustion checks len() it.
@@ -877,6 +878,10 @@ class _FakeTQBuffer:
         # repeats once the script runs out.
         self._ready_counts = list(ready_counts or [0])
         self.ready_count_calls: list[int] = []
+        # Scripted unready_reserved_at_for_target_step answers, scripted the same way:
+        # how long before the call each unready slot was dispatched (None: unknown).
+        self._unready_dispatch_ages_s = list(unready_dispatch_ages_s or [[]])
+        self.unready_reserved_at_calls: list[int] = []
         self._events = events
         self._metadata_state = metadata_state or {
             "schema_version": REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
@@ -959,6 +964,19 @@ class _FakeTQBuffer:
         if len(self._ready_counts) > 1:
             return self._ready_counts.pop(0)
         return self._ready_counts[0]
+
+    def unready_reserved_at_for_target_step(
+        self, target_step: int
+    ) -> list[Optional[float]]:
+        """Return the next scripted dispatch times, on time.monotonic()."""
+        self.unready_reserved_at_calls.append(target_step)
+        ages_s = (
+            self._unready_dispatch_ages_s.pop(0)
+            if len(self._unready_dispatch_ages_s) > 1
+            else self._unready_dispatch_ages_s[0]
+        )
+        now = time.monotonic()
+        return [None if age_s is None else now - age_s for age_s in ages_s]
 
     def count_for_target_step(self, target_step: int) -> int:
         """Return the number of ready fake groups owned by one gated step."""

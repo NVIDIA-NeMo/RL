@@ -44,9 +44,11 @@ from tests.unit.single_controller.test_checkpointing import (
     _ACTOR_CLS,
     _actor_master_config,
     _FakeGeneration,
+    _FakeRolloutManager,
     _FakeSampler,
     _FakeTQBuffer,
     _FakeTrainer,
+    _FakeWeightSynchronizer,
     _make_actor_args,
     _RefitRecordingTrainer,
     _run_train_pump,
@@ -680,6 +682,672 @@ class TestReadyBatchProjection:
         assert _logged_at(actor, "train", step=1)["exit_drain_complete"] == 1.0
 
 
+# ── fresh-batch projection ───────────────────────────────────────────────────
+
+# A 12600s guard budget, 8 prompt groups a step. The first step trains on a batch
+# the job restored and ends 4643s in; the second ends 8161s in, only 3518s long
+# because most of its wave started during the first. At that end none of the next
+# batch is ready and mean_iter projects 12241s, so without the projection the
+# guard starts a third step that the job's limit can cut short. 1600s of each step
+# is outside the rollout wait, so 1.25 x 1600 = 2000s of non-generation time.
+# Each step is (seconds into the job at its end, length, rollout wait).
+_CARRIED_STEP = (4643.0, 4643.0, 3043.0)
+_FRESH_STEP = (8161.0, 3518.0, 1918.0)
+_WAVE_S = 6000.0
+_NUM_GROUPS = 8
+# At step 1's end, step 2's batch is 3/8 ready, the other 5 dispatched 3000s before:
+# 3000s of wave left + 2000s = 5000s, so 9643s projected, which continues.
+_STEP_1_READY = 3
+_STEP_1_AGES_S: list[Optional[float]] = [3000.0] * 5
+
+
+def _stage_steps(
+    *steps: tuple[float, float, Optional[float]],
+) -> Callable[[Any], None]:
+    """Make the pump's step k end ``steps[k-1][0]`` into the job, ``[1]`` long.
+
+    ``[2]`` of the step is spent in exposed_generation; None makes the step report
+    no rollout-wait measurement. Each step is staged as the pump reads its rollout
+    wait, right before it marks the iteration, by shifting the guard's clocks back
+    rather than patching time.time. Steps past the script take their real few
+    milliseconds.
+    """
+
+    def seed(actor: Any) -> None:
+        actor._logger = MagicMock()
+        script = list(steps)
+        read_rollout_wait_s = actor._step_rollout_wait_s
+
+        def staged_rollout_wait_s() -> Optional[float]:
+            if not script:
+                return read_rollout_wait_s()
+            elapsed_s, step_s, rollout_wait_s = script.pop(0)
+            now = time.time()
+            actor._timeout.start_time = now - elapsed_s
+            actor._timeout.previous_iteration_time = now - step_s
+            if rollout_wait_s is None:
+                return None
+            # The step's own selection waits add to this, as a real step's would.
+            actor._timer.record("exposed_generation", rollout_wait_s)
+            return read_rollout_wait_s()
+
+        actor._step_rollout_wait_s = staged_rollout_wait_s
+
+    return seed
+
+
+def _next_batches(
+    step_2_ready: int = 0, step_2_ages_s: Optional[list[Optional[float]]] = None
+) -> _FakeTQBuffer:
+    """The next batch as step 1's guard and then step 2's read it.
+
+    ``step_2_ages_s`` is how long before step 2's end each of step 3's unready groups
+    was dispatched; by default all of them, 1500s before.
+    """
+    if step_2_ages_s is None:
+        step_2_ages_s = [1500.0] * (_NUM_GROUPS - step_2_ready)
+    return _FakeTQBuffer(
+        ready_counts=[_STEP_1_READY, step_2_ready],
+        unready_dispatch_ages_s=[_STEP_1_AGES_S, step_2_ages_s],
+    )
+
+
+class TestFreshBatchProjection:
+    """checkpointing.fresh_batch_projection: project the rest of the next wave.
+
+    Most cases stage the two steps above in a three-step run, so step 2's guard
+    ends 8161s into a 12600s budget with mean_iter 4080s (12241s, which continues)
+    and 2000s of non-generation time; what is left of step 3's wave decides.
+    Whichever projection is used, the save and the loop exit go through the pump's
+    ordinary guard path.
+    """
+
+    @staticmethod
+    def _config(tmp_path: Path, **overrides: Any) -> MasterConfig:
+        kwargs: dict[str, Any] = {
+            "max_num_steps": 3,
+            "save_period": 100,
+            "num_prompts_per_step": _NUM_GROUPS,
+            "checkpoint_must_save_by": _GUARD_BUDGET,
+            "fresh_batch_projection": True,
+            "fresh_batch_wave_s": _WAVE_S,
+        }
+        kwargs.update(overrides)
+        return _actor_master_config(tmp_path, **kwargs)
+
+    def test_fires_when_the_next_wave_outlasts_the_budget(self, tmp_path, capsys):
+        # Step 3's 8 groups were dispatched 1500s before step 2's end, so 4500s of
+        # their wave is left: 8161 + 4500 + 2000 = 14661 >= 12600 fires on step 2,
+        # where mean_iter (12241) would start a step the job's limit cuts short.
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ready=0)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        # Read once per guard, for the batch the in_order sampler stamps next.
+        assert buffer.ready_count_calls == [1, 2]
+        assert buffer.unready_reserved_at_calls == [1, 2]
+        out = capsys.readouterr().out
+        first = _guard_fields(out, step=1)
+        assert first["fire"] == "False"
+        assert first["next_batch_ready"] == "3/8"
+        assert first["projection"] == "fresh_wave"
+        assert _seconds(first["remaining_wave"]) == pytest.approx(3000.0, abs=2)
+        assert _seconds(first["est"]) == pytest.approx(5000.0, abs=2)
+        fields = _guard_fields(out, step=2)
+        assert fields["fire"] == "True"
+        assert fields["next_batch_ready"] == "0/8"
+        assert fields["projection"] == "fresh_wave"
+        elapsed_s = _seconds(fields["elapsed"])
+        mean_iter_s = _seconds(fields["mean_iter"])
+        assert elapsed_s == pytest.approx(8161.0, abs=2)
+        assert mean_iter_s == pytest.approx(4080.0, abs=2)
+        assert elapsed_s + mean_iter_s < 12600.0
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(4500.0, abs=2)
+        est_s = _seconds(fields["est"])
+        assert est_s == pytest.approx(4500.0 + 1.25 * 1600.0, abs=2)
+        assert _seconds(fields["projected_end"]) == pytest.approx(
+            elapsed_s + est_s, abs=2
+        )
+        train = _logged_at(actor, "train", step=2)
+        assert train["time_guard_fresh_projection_used"] == 1.0
+        assert train["time_guard_fresh_estimate_s"] == pytest.approx(6500.0, abs=2)
+        assert train["time_guard_fresh_remaining_wave_s"] == pytest.approx(
+            4500.0, abs=2
+        )
+        # Only the options that are on report metrics.
+        assert not any(name.startswith("time_guard_ready_batch") for name in train)
+
+    def test_wave_almost_done_continues(self, tmp_path, capsys):
+        # Dispatched 5900s before, step 3's groups have at most 100s of wave left:
+        # 100 + 2000 is below mean_iter, which projects 12241 < 12600 and continues.
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ages_s=[5900.0] * _NUM_GROUPS)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        # Step 3 runs and, as the last step, saves.
+        assert actor._train_steps == 3
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_3"}
+        out = capsys.readouterr().out
+        fields = _guard_fields(out, step=2)
+        assert fields["fire"] == "False"
+        assert fields["projection"] == "fresh_wave"
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(100.0, abs=2)
+        assert _seconds(fields["est"]) == pytest.approx(
+            _seconds(fields["mean_iter"]), abs=1
+        )
+        assert _seconds(fields["projected_end"]) == pytest.approx(12241.0, abs=2)
+        # The last step has no next batch: mean_iter, nothing read.
+        last = _guard_fields(out, step=3)
+        assert last["projection"] == "mean_iter"
+        assert "next_batch_ready" not in last
+        assert buffer.unready_reserved_at_calls == [1, 2]
+        last_train = _logged_at(actor, "train", step=3)
+        assert last_train["time_guard_fresh_projection_used"] == 0.0
+        assert "time_guard_fresh_estimate_s" not in last_train
+        assert "time_guard_fresh_remaining_wave_s" not in last_train
+
+    def test_newest_dispatch_bounds_the_wave(self, tmp_path, capsys):
+        # Seven groups are nearly done, but one (a retry, say) was dispatched 60s
+        # before: the batch is complete only once that one is, up to 5940s on.
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ages_s=[5900.0] * 7 + [60.0])
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert fields["fire"] == "True"
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(5940.0, abs=2)
+        assert _seconds(fields["est"]) == pytest.approx(5940.0 + 2000.0, abs=2)
+
+    @pytest.mark.parametrize(
+        "step_2_ages_s",
+        [
+            # Only 6 of the 8 dispatched: the other two have their whole wave ahead.
+            pytest.param([5900.0] * 6, id="two_not_dispatched"),
+            pytest.param([5900.0] * 7 + [None], id="unknown_dispatch_time"),
+        ],
+    )
+    def test_undispatched_group_projects_a_full_wave(
+        self, tmp_path, capsys, step_2_ages_s: list[Optional[float]]
+    ):
+        # Had every needed group been dispatched 5900s before, this would continue.
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ages_s=step_2_ages_s)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        # 8161 + 6000 + 2000 = 16161 >= 12600.
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert fields["fire"] == "True"
+        assert fields["next_batch_ready"] == "0/8"
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(_WAVE_S, abs=1)
+        assert _seconds(fields["est"]) == pytest.approx(_WAVE_S + 2000.0, abs=2)
+
+    def test_colocated_engine_projects_a_full_wave(self, tmp_path, capsys):
+        # A colocated engine stands generation down while the trainer trains, so a
+        # group's age overstates its progress: step 1's groups, dispatched 3000s
+        # before, would otherwise leave 3000s and continue (9643 < 12600).
+        mc = self._config(tmp_path)
+        events: list[str] = []
+        buffer = _next_batches(step_2_ages_s=[5900.0] * _NUM_GROUPS)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(
+                tq_buffer=buffer,
+                trainer=_RefitRecordingTrainer(events),
+                gen=_FakeGeneration(events),
+                weight_synchronizer=_FakeWeightSynchronizer(events),
+                rollout_manager=_FakeRolloutManager(events),
+            ),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        # 4643 + 6000 + 2000 = 12643 >= 12600 fires on step 1.
+        assert actor._gen.blocks_training()
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        assert buffer.unready_reserved_at_calls == []
+        fields = _guard_fields(capsys.readouterr().out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["projection"] == "fresh_wave"
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(_WAVE_S, abs=1)
+
+    def test_unreadable_dispatch_projects_a_full_wave(self, tmp_path, capsys):
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ages_s=[5900.0] * _NUM_GROUPS)
+
+        def unreadable(target_step: int) -> list[Optional[float]]:
+            raise RuntimeError(f"injected: step {target_step} unreadable")
+
+        buffer.unready_reserved_at_for_target_step = unreadable
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        # Step 1: 4643 + 6000 + 2000 = 12643 >= 12600 already fires.
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        fields = _guard_fields(capsys.readouterr().out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["next_batch_ready"] == "3/8"
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(_WAVE_S, abs=1)
+
+    def test_unreadable_batch_projects_a_full_wave(self, tmp_path, capsys):
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ages_s=[5900.0] * _NUM_GROUPS)
+
+        def unreadable(target_step: int) -> int:
+            raise RuntimeError(f"injected: step {target_step} unreadable")
+
+        buffer.ready_count_for_target_step = unreadable
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        # With no readiness, nothing says which groups are in flight.
+        assert buffer.unready_reserved_at_calls == []
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        out = capsys.readouterr().out
+        assert "next_batch_ready=unavailable (RuntimeError)" in out
+        fields = _guard_fields(out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["projection"] == "fresh_wave"
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(_WAVE_S, abs=1)
+        assert _seconds(fields["est"]) == pytest.approx(_WAVE_S + 2000.0, abs=2)
+
+    def test_no_non_generation_measurement_uses_mean_iter(self, tmp_path, capsys):
+        # Neither step reports its rollout wait, so the wave left is added to
+        # mean_iter instead: step 1 projects 4643 + 3000 + 4643 = 12286 and
+        # step 2 8161 + 100 + 4080 = 12341, both short of 12600.
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ages_s=[5900.0] * _NUM_GROUPS)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(
+                (_CARRIED_STEP[0], _CARRIED_STEP[1], None),
+                (_FRESH_STEP[0], _FRESH_STEP[1], None),
+            ),
+        )
+
+        # Only the unstaged step 3, after both guards that matter here, measured one.
+        assert len(actor._timeout.iteration_times_without_wait) == 1
+        assert actor._train_steps == 3
+        out = capsys.readouterr().out
+        first = _guard_fields(out, step=1)
+        assert first["fire"] == "False"
+        assert _seconds(first["est"]) == pytest.approx(3000.0 + 4643.0, abs=2)
+        fields = _guard_fields(out, step=2)
+        assert fields["fire"] == "False"
+        assert _seconds(fields["est"]) == pytest.approx(
+            100.0 + _seconds(fields["mean_iter"]), abs=2
+        )
+
+    def test_margin_scales_the_non_generation_part(self, tmp_path, capsys):
+        mc = self._config(tmp_path, ready_batch_projection_margin=2.0)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=_next_batches(step_2_ready=0)),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert _seconds(fields["est"]) == pytest.approx(4500.0 + 2.0 * 1600.0, abs=2)
+
+    def test_off_keeps_mean_iter_decision(self, tmp_path, capsys):
+        mc = self._config(
+            tmp_path, fresh_batch_projection=False, fresh_batch_wave_s=None
+        )
+        buffer = _next_batches(step_2_ready=0)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        # mean_iter lets step 3 start (here, as the last step, it saves).
+        assert actor._train_steps == 3
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_3"}
+        assert buffer.ready_count_calls == []
+        assert buffer.unready_reserved_at_calls == []
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert fields["fire"] == "False"
+        assert _seconds(fields["mean_iter"]) == pytest.approx(4080.0, abs=2)
+        assert _seconds(fields["projected_end"]) == pytest.approx(12241.0, abs=2)
+        assert "projection" not in fields
+        assert "next_batch_ready" not in fields
+        train = _logged_at(actor, "train", step=2)
+        assert not any(name.startswith("time_guard_") for name in train)
+
+    def test_complete_batch_keeps_mean_iter(self, tmp_path, capsys):
+        # Step 3's batch is already there, so it waits for no wave; without the
+        # ready-batch projection, mean_iter decides.
+        mc = self._config(tmp_path)
+        buffer = _next_batches(step_2_ready=_NUM_GROUPS)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 3
+        # Only step 1's batch was incomplete.
+        assert buffer.unready_reserved_at_calls == [1]
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert fields["fire"] == "False"
+        assert fields["next_batch_ready"] == "8/8"
+        assert fields["projection"] == "mean_iter"
+        assert "remaining_wave" not in fields
+        train = _logged_at(actor, "train", step=2)
+        assert train["time_guard_fresh_projection_used"] == 0.0
+        assert "time_guard_fresh_estimate_s" not in train
+
+    def test_ready_batch_decision_unchanged(self, tmp_path, capsys):
+        # With step 3's batch complete, turning the fresh-batch projection on next to
+        # the ready-batch one changes neither its decision nor its guard line.
+        lines: dict[str, dict[str, str]] = {}
+        for name, fresh_batch_projection in [("ready_only", False), ("both", True)]:
+            (tmp_path / name).mkdir()
+            mc = self._config(
+                tmp_path / name,
+                ready_batch_projection=True,
+                fresh_batch_projection=fresh_batch_projection,
+            )
+            actor = _run_train_pump(
+                mc,
+                _make_actor_args(tq_buffer=_next_batches(step_2_ready=_NUM_GROUPS)),
+                seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+            )
+            assert actor._train_steps == 3
+            lines[name] = _guard_fields(capsys.readouterr().out, step=2)
+            train = _logged_at(actor, "train", step=2)
+            assert train["time_guard_ready_batch_projection_used"] == 1.0
+            if fresh_batch_projection:
+                assert train["time_guard_fresh_projection_used"] == 0.0
+
+        both = lines["both"]
+        assert both["projection"] == "ready_batch"
+        assert _seconds(both["est"]) == pytest.approx(1.25 * 1600.0, abs=2)
+        assert both["fire"] == "False"
+        for field in ("fire", "projection", "next_batch_ready"):
+            assert both[field] == lines["ready_only"][field]
+        for field in ("est", "projected_end"):
+            assert _seconds(both[field]) == pytest.approx(
+                _seconds(lines["ready_only"][field]), abs=2
+            )
+
+    @pytest.mark.parametrize(
+        ("step_2_ready", "projection", "fire", "steps"),
+        [
+            # 8161 + 2000 = 10161 < 12600.
+            pytest.param(_NUM_GROUPS, "ready_batch", "False", 3, id="batch_complete"),
+            # 8161 + 4500 + 2000 = 14661 >= 12600.
+            pytest.param(0, "fresh_wave", "True", 2, id="batch_incomplete"),
+        ],
+    )
+    def test_both_options_pick_by_batch_state(
+        self,
+        tmp_path,
+        capsys,
+        step_2_ready: int,
+        projection: str,
+        fire: str,
+        steps: int,
+    ):
+        mc = self._config(tmp_path, ready_batch_projection=True)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=_next_batches(step_2_ready=step_2_ready)),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == steps
+        assert _step_dir_names(tmp_path / "checkpoints") == {f"step_{steps}"}
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert fields["fire"] == fire
+        assert fields["projection"] == projection
+        train = _logged_at(actor, "train", step=2)
+        assert train["time_guard_ready_batch_projection_used"] == float(
+            projection == "ready_batch"
+        )
+        assert train["time_guard_fresh_projection_used"] == float(
+            projection == "fresh_wave"
+        )
+        # The ready-batch estimate is reported whichever one decided.
+        assert train["time_guard_ready_batch_estimate_s"] == pytest.approx(
+            1.25 * 1600.0, abs=2
+        )
+        if projection == "fresh_wave":
+            assert train["time_guard_fresh_estimate_s"] == pytest.approx(6500.0, abs=2)
+        else:
+            assert "time_guard_fresh_estimate_s" not in train
+
+
+class TestExitDrainWithFreshBatchProjection:
+    """The drain skips (or ends) a hold that the next batch's wave would outlast.
+
+    The guard fires on step 2 in every case, via the fresh-batch projection.
+    """
+
+    @staticmethod
+    def _config(tmp_path: Path, exit_drain_max_s: float) -> MasterConfig:
+        return TestFreshBatchProjection._config(
+            tmp_path, exit_drain_max_s=exit_drain_max_s
+        )
+
+    def test_fired_guard_still_drains_and_saves(self, tmp_path, monkeypatch, capsys):
+        # The batch completes on the drain's first poll, before the wave check.
+        monkeypatch.setattr(single_controller_module, "_EXIT_DRAIN_POLL_S", 0.001)
+        mc = self._config(tmp_path, exit_drain_max_s=60.0)
+        buffer = _FakeTQBuffer(
+            ready_counts=[_STEP_1_READY, 0, _NUM_GROUPS],
+            unready_dispatch_ages_s=[_STEP_1_AGES_S, [1500.0] * _NUM_GROUPS],
+        )
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        # The guard's read on each step, then the drain's single poll.
+        assert buffer.ready_count_calls == [1, 2, 2]
+        out = capsys.readouterr().out
+        fields = _guard_fields(out, step=2)
+        assert fields["fire"] == "True"
+        assert fields["next_batch_ready"] == "0/8"
+        assert fields["projection"] == "fresh_wave"
+        assert "reason=batch_complete" in out
+        train = _logged_at(actor, "train", step=2)
+        assert train["exit_drain_complete"] == 1.0
+        assert train["exit_drain_wave_exceeded"] == 0.0
+
+    @pytest.mark.parametrize(
+        ("step_2_ages_s", "exit_drain_max_s", "remaining_wave_s"),
+        [
+            # 1800s of hold for a wave with 4500s left.
+            pytest.param([1500.0] * _NUM_GROUPS, 1800.0, 4500.0, id="cap_binds"),
+            # The cap would allow it, but checkpoint_must_save_by is ~4439s off.
+            pytest.param([1000.0] * _NUM_GROUPS, 60000.0, 5000.0, id="deadline_binds"),
+            # Two groups not dispatched yet: a whole wave.
+            pytest.param([3000.0] * 6, 3600.0, _WAVE_S, id="undispatched"),
+        ],
+    )
+    def test_wave_past_the_hold_saves_without_holding(
+        self,
+        tmp_path,
+        monkeypatch,
+        capsys,
+        step_2_ages_s: list[float],
+        exit_drain_max_s: float,
+        remaining_wave_s: float,
+    ):
+        monkeypatch.setattr(single_controller_module, "_EXIT_DRAIN_POLL_S", 0.001)
+        mc = self._config(tmp_path, exit_drain_max_s=exit_drain_max_s)
+        buffer = _next_batches(step_2_ready=0, step_2_ages_s=step_2_ages_s)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        # The guard's reads on each step, then the drain's single poll.
+        assert buffer.ready_count_calls == [1, 2, 2]
+        assert buffer.unready_reserved_at_calls == [1, 2, 2]
+        out = capsys.readouterr().out
+        assert _guard_fields(out, step=2)["fire"] == "True"
+        assert "time_guard: holding" not in out
+        assert "reason=wave_exceeds_drain" in out
+        skip_line = next(
+            line for line in out.splitlines() if "skipping the hold" in line
+        )
+        assert _seconds(skip_line.split(" may need ")[1].split()[0]) == pytest.approx(
+            remaining_wave_s, abs=2
+        )
+        train = _logged_at(actor, "train", step=2)
+        assert train["exit_drain_wave_exceeded"] == 1.0
+        assert train["exit_drain_complete"] == 0.0
+        assert train["exit_drain_seconds"] < 1.0
+
+    def test_wave_within_the_hold_still_drains(self, tmp_path, monkeypatch, capsys):
+        # 3000s of wave left fires the guard (8161 + 3000 + 2000 = 13161) and fits the
+        # 3600s hold, so the drain holds until the batch completes.
+        monkeypatch.setattr(single_controller_module, "_EXIT_DRAIN_POLL_S", 0.001)
+        mc = self._config(tmp_path, exit_drain_max_s=3600.0)
+        buffer = _FakeTQBuffer(
+            ready_counts=[_STEP_1_READY, 0, 0, _NUM_GROUPS],
+            unready_dispatch_ages_s=[_STEP_1_AGES_S, [3000.0] * _NUM_GROUPS],
+        )
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        # The projection is read on the poll that holds, not on the one that ends it.
+        assert buffer.ready_count_calls == [1, 2, 2, 2]
+        assert buffer.unready_reserved_at_calls == [1, 2, 2]
+        out = capsys.readouterr().out
+        assert out.count("time_guard: holding step 2") == 1
+        assert "reason=batch_complete" in out
+        assert "the hold" not in out
+        train = _logged_at(actor, "train", step=2)
+        assert train["exit_drain_wave_exceeded"] == 0.0
+        assert train["exit_drain_complete"] == 1.0
+
+    def test_unreadable_dispatch_keeps_holding(self, tmp_path, monkeypatch, capsys):
+        # The guard counts an unread dispatch as a whole wave, but the hold does not
+        # end on it: it keeps polling, and here the batch completes on the next poll.
+        monkeypatch.setattr(single_controller_module, "_EXIT_DRAIN_POLL_S", 0.001)
+        mc = self._config(tmp_path, exit_drain_max_s=3600.0)
+        buffer = _FakeTQBuffer(
+            ready_counts=[_STEP_1_READY, 0, 0, _NUM_GROUPS],
+            unready_dispatch_ages_s=[_STEP_1_AGES_S, [3000.0] * _NUM_GROUPS],
+        )
+        read_dispatch = buffer.unready_reserved_at_for_target_step
+
+        def unreadable_in_the_hold(target_step: int) -> list[Optional[float]]:
+            # The guards' reads (steps 1 and 2) succeed; the hold's first one fails.
+            if len(buffer.unready_reserved_at_calls) == 2:
+                buffer.unready_reserved_at_calls.append(target_step)
+                raise RuntimeError(f"injected: step {target_step} unreadable")
+            return read_dispatch(target_step)
+
+        buffer.unready_reserved_at_for_target_step = unreadable_in_the_hold
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        assert buffer.unready_reserved_at_calls == [1, 2, 2]
+        out = capsys.readouterr().out
+        assert out.count("time_guard: holding step 2") == 1
+        assert "reason=batch_complete" in out
+        assert "the hold" not in out
+        train = _logged_at(actor, "train", step=2)
+        assert train["exit_drain_wave_exceeded"] == 0.0
+        assert train["exit_drain_complete"] == 1.0
+
+    def test_redispatch_mid_hold_ends_the_hold(self, tmp_path, monkeypatch, capsys):
+        # The hold starts with 3000s of wave left; a group re-dispatched 10s before
+        # the next poll moves the batch's end ~5990s out, past the hold.
+        monkeypatch.setattr(single_controller_module, "_EXIT_DRAIN_POLL_S", 0.001)
+        mc = self._config(tmp_path, exit_drain_max_s=3600.0)
+        buffer = _FakeTQBuffer(
+            ready_counts=[_STEP_1_READY, 0],
+            unready_dispatch_ages_s=[
+                _STEP_1_AGES_S,
+                [3000.0] * _NUM_GROUPS,
+                [3000.0] * _NUM_GROUPS,
+                [3000.0] * 7 + [10.0],
+            ],
+        )
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        assert buffer.unready_reserved_at_calls == [1, 2, 2, 2]
+        out = capsys.readouterr().out
+        assert out.count("time_guard: holding step 2") == 1
+        assert "reason=wave_exceeds_drain" in out
+        assert "ending the hold" in out
+        assert _logged_at(actor, "train", step=2)["exit_drain_wave_exceeded"] == 1.0
+
+
 class TestExitDrainConfig:
     @pytest.mark.parametrize(
         ("overrides", "match"),
@@ -813,6 +1481,80 @@ class TestReadyBatchProjectionConfig:
             tmp_path, ready_batch_projection=True, ready_batch_projection_margin=1.5
         )
         assert mc.checkpointing.exit_drain_max_s is None
+
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        patched_factories["_build_trainer"].assert_called_once()
+
+
+class TestFreshBatchProjectionConfig:
+    def test_off_by_default(self, tmp_path):
+        config = _checkpointing(tmp_path)
+        assert config.fresh_batch_projection is False
+        assert config.fresh_batch_wave_s is None
+
+    @pytest.mark.parametrize(
+        ("overrides", "match"),
+        [
+            (
+                {"checkpoint_must_save_by": None},
+                "fresh_batch_projection requires checkpointing.checkpoint_must_save_by",
+            ),
+            (
+                {"fresh_batch_wave_s": None},
+                "fresh_batch_projection requires checkpointing.fresh_batch_wave_s",
+            ),
+        ],
+    )
+    def test_requires_its_prerequisites(
+        self, tmp_path, overrides: dict[str, Any], match: str
+    ):
+        kwargs: dict[str, Any] = {
+            "fresh_batch_projection": True,
+            "fresh_batch_wave_s": 6000.0,
+            **overrides,
+        }
+        with pytest.raises(ValidationError, match=match):
+            _checkpointing(tmp_path, **kwargs)
+
+    @pytest.mark.parametrize("fresh_batch_projection", [True, False])
+    @pytest.mark.parametrize("wave_s", [0, -6000.0, float("inf"), float("nan")])
+    def test_wave_s_must_be_positive(
+        self, tmp_path, fresh_batch_projection: bool, wave_s: float
+    ):
+        # Checked whenever set, so a typo surfaces before the option is turned on.
+        with pytest.raises(ValidationError, match="fresh_batch_wave_s"):
+            _checkpointing(
+                tmp_path,
+                fresh_batch_projection=fresh_batch_projection,
+                fresh_batch_wave_s=wave_s,
+            )
+
+    def test_requires_in_order_sampler(self, tmp_path):
+        mc = _make_master_config(
+            sampler_cfg=WindowedSamplerConfig(max_staleness_versions=1)
+        )
+        mc.checkpointing = _checkpointing(
+            tmp_path, fresh_batch_projection=True, fresh_batch_wave_s=6000.0
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="fresh_batch_projection requires async_rl.sampler.name="
+            "'in_order', got 'windowed'",
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    @pytest.mark.parametrize("ready_batch_projection", [False, True])
+    def test_accepted(self, tmp_path, patched_factories, ready_batch_projection: bool):  # noqa: F811
+        # Alone or next to the ready-batch projection, and without exit drain.
+        mc = _make_master_config()
+        mc.checkpointing = _checkpointing(
+            tmp_path,
+            fresh_batch_projection=True,
+            fresh_batch_wave_s=6000,
+            ready_batch_projection=ready_batch_projection,
+        )
 
         setup_single_controller(mc, MagicMock(pad_token_id=0))
 
