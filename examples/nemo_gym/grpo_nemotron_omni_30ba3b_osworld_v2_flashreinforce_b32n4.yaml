@@ -57,9 +57,9 @@ policy:
       adam_eps: 1.0e-8
       clip_grad: 1.0
       optimizer_cpu_offload: true
-      # Keep 40% of distributed optimizer state on GPU. Higher CPU offload
-      # exceeds the policy node's host-RAM limit at first-microbatch broadcast.
-      optimizer_offload_fraction: 0.6
+      # Keep the full distributed optimizer state on CPU to avoid hybrid
+      # CPU/GPU optimizer drift over long RL runs.
+      optimizer_offload_fraction: 1.0
     scheduler:
       lr_warmup_iters: 0
       lr_warmup_init: 5.0e-6
