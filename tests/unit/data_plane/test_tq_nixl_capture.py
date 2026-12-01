@@ -18,6 +18,7 @@ The controller snapshot RPCs are faked; their real behavior is in the Simple tes
 
 import concurrent.futures
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -88,7 +89,7 @@ def cluster(monkeypatch):
     monkeypatch.setattr(ckpt, "_active_units", lambda store, *, timeout_s=None: [0, 1])
     storage = SimpleNamespace(store=object(), unit_ids=[0, 1])
     controller = _Controller()
-    monkeypatch.setattr(ckpt, "_controller_actor", lambda: controller)
+    monkeypatch.setattr(ckpt, "controller_actor", lambda: controller)
     client = SimpleNamespace(
         storage_manager=SimpleNamespace(storage_client=storage), controller=controller
     )
@@ -124,18 +125,21 @@ def test_capture_persist_release_layout(cluster, tmp_path):
     assert all(not u._captures for u in units) and not client.controller.views
 
 
-def test_clear_after_capture_fails_persist_with_no_marker(cluster, tmp_path):
+def test_clear_after_capture_still_persists_the_cut(cluster, tmp_path):
     units, client = cluster
     _put(units[0], "a", 1)
     cap = ckpt.capture_nixl_checkpoint(
         client, tmp_path / "dp", metadata=None, timeout_s=30.0
     )
     units[0].release_rows([gidx_of("a")])  # a clear of a key of the cut
-    with pytest.raises(RuntimeError, match="updated or cleared"):
-        cap.persist()
-    assert not (tmp_path / "dp" / "metadata.json").exists()
+    cap.persist()
+    index = msgspec.msgpack.decode(
+        (tmp_path / "dp/nixl_store/unit-0.shard.index").read_bytes()
+    )
+    assert set(index) == {"a"}  # the cut, as it was at capture
+    assert (tmp_path / "dp" / "metadata.json").exists()
     cap.release()
-    assert all(not u._captures for u in units)
+    assert all(not u._captures and not u._released_held for u in units)
 
 
 def test_failed_capture_releases_every_unit(cluster, tmp_path):
@@ -183,10 +187,19 @@ def test_unanswered_capture_rpc_times_out_and_releases_the_rest(
         1: _actor(units[1], capture_shard=_NeverDone()),
     }
     monkeypatch.setattr(ckpt, "_unit_actor", lambda store, u: actors[u])
+
+    def bounded_get(ref, timeout=None):
+        # An unbounded wait on the hung RPC would block CI forever; fail instead.
+        assert timeout is not None, "checkpoint RPC waits must be bounded"
+        return _fake_get(ref, timeout)
+
+    monkeypatch.setattr(ckpt.ray, "get", bounded_get)
+    started = time.monotonic()
     with pytest.raises(TimeoutError, match="timed out"):
         ckpt.capture_nixl_checkpoint(
             client, tmp_path / "dp", metadata=None, timeout_s=0.2
         )
+    assert time.monotonic() - started < 2
     assert not units[0]._captures  # unit 0 captured, then was released
     assert not client.controller.views  # the controller bytes were released too
 

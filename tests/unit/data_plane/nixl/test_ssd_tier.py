@@ -575,7 +575,9 @@ def test_checkpoint_saves_put_area_and_disk_blobs(tmp_path):
     assert all(r.holds == 0 for r in u.blobs.values())
 
 
-def test_checkpoint_raises_if_a_disk_blob_is_released_during_it(tmp_path, monkeypatch):
+def test_checkpoint_copies_a_disk_blob_released_during_it_from_its_io_copy(
+    tmp_path, monkeypatch
+):
     u = _unit(tmp_path / "u")
     _spilled(u)
     dup = os.dup
@@ -588,8 +590,9 @@ def test_checkpoint_raises_if_a_disk_blob_is_released_during_it(tmp_path, monkey
         return dup(fd)
 
     monkeypatch.setattr(nixl_storage_unit.os, "dup", release_b7_first)
-    with pytest.raises(RuntimeError, match="released during save_shard"):
-        u.save_shard(str(tmp_path / "s"))
+    u.save_shard(str(tmp_path / "s"))
+    off, n, _refs, _keys = _index(tmp_path)["b7"]
+    assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {8}
     assert all(r.holds == 0 for r in u.blobs.values())
     assert not u.checkpointing
 
@@ -772,3 +775,82 @@ def test_io_threads_size_the_unit_worker_pool(tmp_path):
     assert u._worker._max_workers == 2
     with pytest.raises(ValueError, match="max_workers"):  # the executor's own check
         bare_unit(1 << 20, ssd_dir=str(tmp_path), staging_bytes=256 * KB, io_threads=0)
+
+
+def test_capture_holds_disk_blobs_while_new_keys_spill_and_restore_reads_back(
+    tmp_path,
+):
+    # CI has no RDMA, so this is the CI-run form of the Ray SSD capture test.
+    src = _unit(tmp_path / "a")
+    _spilled(src)  # b0..b5 in the put area, b6 and b7 on disk
+    src.capture_shard("t")
+    _put(src, "n0", 0x40)  # new keys while the cut is held: they spill
+    _put(src, "n1", 0x41)
+    data, pin = _read(src, "b6")  # a held disk blob is still readable
+    assert set(data) == {7}
+    src.unpin(pin)
+    out = src.persist_shard("t", str(tmp_path / "s"))
+    src.release_shard("t")
+    assert sorted(_index(tmp_path)) == [f"b{i}" for i in range(8)]
+    assert out["nblobs"] == 8
+    assert all(r.holds == 0 for r in src.blobs.values())
+    dst = _unit(tmp_path / "b")
+    first = dst.load_shard(str(tmp_path / "s"))
+    assert not dst.load_shard(str(tmp_path / "s"), first["failed"], spill=True)[
+        "failed"
+    ]
+    for b in _index(tmp_path):
+        got, pin = _read(dst, b)
+        assert set(got) == {_fill_of(b)}, b
+        dst.unpin(pin)
+
+
+def test_a_held_disk_blob_cleared_during_a_stage_read_keeps_its_file(
+    tmp_path, monkeypatch
+):
+    u = _unit(tmp_path / "u")
+    _fill(u)
+    _put(u, "s", 9)
+    _disk_only(u, "s")
+    rec = u.blobs["s"]
+    u.capture_shard("t")
+    go, entered = threading.Event(), threading.Event()
+    real = os.preadv
+
+    def gated(fd, bufs, off):
+        entered.set()
+        go.wait(5)
+        return real(fd, bufs, off)
+
+    monkeypatch.setattr(nixl_storage_unit.os, "preadv", gated)
+    assert u.resolve(["s"])["pending"] == ["s"]
+    assert entered.wait(5)
+    assert u.release_rows([gidx_of("s")]) == 1  # cleared while its file is read
+    go.set()
+    _wait(lambda: u._io_jobs == 0)
+    assert rec.disk is not None  # the capture still holds it: the file stays
+    u.persist_shard("t", str(tmp_path / "s"))
+    off, n, _refs, _keys = _index(tmp_path)["s"]
+    assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
+    u.release_shard("t")
+    assert rec.disk is None and not u._released_held  # closed with the last hold
+
+
+def test_a_spill_cleared_before_its_file_is_written_is_still_persisted(
+    tmp_path, monkeypatch
+):
+    u = _unit(tmp_path / "u")
+    _fill(u)
+    go, entered = _gate_pwrite(monkeypatch)
+    _write(u, "s", u.alloc("s", BLOB, 1), 9)
+    assert u.commit("s") == "done"
+    assert entered.wait(5)
+    u.capture_shard("t")
+    assert u.release_rows([gidx_of("s")]) == 1  # cleared while its file is written
+    go.set()
+    _wait(lambda: u._io_jobs == 0)
+    u.persist_shard("t", str(tmp_path / "s"))
+    off, n, _refs, _keys = _index(tmp_path)["s"]
+    assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
+    u.release_shard("t")
+    assert u.staging_.used_bytes == 0 and not u._released_held

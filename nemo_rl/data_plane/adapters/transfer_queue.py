@@ -1717,14 +1717,12 @@ class TQDataPlaneClient(DataPlaneClient):
                 metadata=metadata,
                 timeout_s=cfg.checkpoint_io_timeout_s,
             )
-        import transfer_queue.interface as tq_interface
-
         from nemo_rl.data_plane.adapters.tq_nixl_checkpoint import (
             capture_nixl_checkpoint,
         )
 
         return capture_nixl_checkpoint(
-            tq_interface._maybe_create_tq_client(),
+            tq.get_client(),
             checkpoint_dir,
             metadata=metadata,
             timeout_s=cfg.checkpoint_io_timeout_s,

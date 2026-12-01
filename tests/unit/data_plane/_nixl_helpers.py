@@ -167,7 +167,6 @@ def bare_unit(
     u.checkpointing = False
     u.clears_during_save = 0
     u._captures = {}
-    u._cut_disturbed = False
     u._mu = threading.RLock()
     u._init_ssd(slab_bytes, ssd_dir, staging_bytes, pickup_s, io_threads)
     u._start_ticker()

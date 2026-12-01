@@ -165,7 +165,7 @@ def test_two_phase_capture_ignores_new_key_puts(tmp_path):
     u.release_shard("t")
     u.release_shard("t")  # idempotent
     assert all(rec.holds == 0 for rec in u.blobs.values())
-    assert not u._captures and not u._released_held and not u._cut_disturbed
+    assert not u._captures and not u._released_held
 
 
 def _update(u, blob_id: str, key_of_blob: str, fill: int) -> None:
@@ -176,23 +176,92 @@ def _update(u, blob_id: str, key_of_blob: str, fill: int) -> None:
 
 
 @pytest.mark.parametrize("how", ["clear", "update"])
-def test_clear_or_update_of_a_cut_key_fails_persist(tmp_path, how):
+def test_clear_or_update_of_a_cut_key_keeps_the_cut(tmp_path, how):
     u = _unit()
     _put(u, "a", 4096, 0xAA)
     _put(u, "b", 4096, 0xBB)
     u.capture_shard("t")
     if how == "clear":
-        assert u.release_rows([gidx_of("b")]) == 1  # the clear itself is served
+        assert u.release_rows([gidx_of("b")]) == 1
     else:
         _update(u, "b2", "b", 0xCC)
-    with pytest.raises(RuntimeError, match="updated or cleared"):
-        u.persist_shard("t", str(tmp_path / "bad"))
+    out = u.persist_shard("t", str(tmp_path / "unit-0.shard"))
+    assert out["nblobs"] == 2
+    off, n, _, live = _index(tmp_path)["b"]
+    data = (tmp_path / "unit-0.shard").read_bytes()
+    assert set(_value(data[off : off + n])) == {0xBB}  # the cut's bytes
+    assert live == [key_of("b")]  # the keys of the cut
     u.release_shard("t")
-    assert not u._captures and not u._released_held and not u._cut_disturbed
-    # a later capture starts clean
-    u.capture_shard("t2")
-    u.persist_shard("t2", str(tmp_path / "ok"))
-    u.release_shard("t2")
+    assert not u._captures and not u._released_held
+
+
+def test_a_cleared_cut_blob_keeps_its_bytes_until_release(tmp_path):
+    # SC clears consumed rows of the cut while the capture is retained.
+    u = _unit(1 << 15)  # eight 4 KiB regions
+    off_a = _put(u, "a", 4096, 0xAA)
+    u.capture_shard("t")
+    free = u.alloc_.free_bytes
+    u.release_rows([gidx_of("a")])
+    assert "a" in u._released_held and u.alloc_.free_bytes == free
+    assert off_a not in [_put(u, f"z{i}", 4096, 0x30 + i) for i in range(4)]
+    u.persist_shard("t", str(tmp_path / "unit-0.shard"))
+    off, n, _, _ = _index(tmp_path)["a"]
+    data = (tmp_path / "unit-0.shard").read_bytes()
+    assert set(_value(data[off : off + n])) == {0xAA}  # the cut's bytes
+    free = u.alloc_.free_bytes
+    u.release_shard("t")
+    assert u.alloc_.free_bytes == free + 4096  # freed only now
+
+
+def test_a_clear_during_the_persist_write_keeps_the_cut(tmp_path, monkeypatch):
+    # The file I/O runs without the unit lock, which is when SC's clear lands.
+    u = _unit()
+    _put(u, "a", 4096, 0xAA)
+    _put(u, "b", 4096, 0xBB)
+    u.capture_shard("t")
+    real_fsync = os.fsync
+    cleared = []
+
+    def during_io(fd):
+        if not cleared:
+            cleared.append(u.release_rows([gidx_of("b")]))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", during_io)
+    out = u.persist_shard("t", str(tmp_path / "unit-0.shard"))
+    assert cleared == [1] and out["nblobs"] == 2
+    u.release_shard("t")
+    assert not u._released_held
+
+
+def test_rerouted_restore_reads_the_index_file_and_skips_dead_blobs(tmp_path):
+    # _load_rerouted (restore onto another unit count) without Ray or RDMA.
+    import numpy as np
+
+    from nemo_rl.data_plane.adapters import tq_nixl_checkpoint as ck
+
+    root = tmp_path / ck.SUBDIR
+    root.mkdir()
+    u = _unit()
+    for b, fill in (("a", 0xAA), ("b", 0xBB), ("c", 0xCC)):
+        _put(u, b, 4096, fill)
+    u.capture_shard("t")
+    u.persist_shard("t", str(root / "unit-0.shard"))
+    u.release_shard("t")
+    index = _index(root)
+    index["c"][3] = []  # a blob none of whose keys is live any more
+    (root / "unit-0.shard.index").write_bytes(msgspec.msgpack.encode(index))
+    puts = {}
+
+    class Client:
+        def put(self, keys, values):
+            puts.update((k, np.asarray(v)) for k, v in zip(keys, values, strict=True))
+
+    manifest = {"shards": [{"unit_id": 0, "file": "unit-0.shard", "nblobs": 3}]}
+    ck._load_rerouted(Client(), root, manifest)
+    assert set(puts) == {key_of("a"), key_of("b")}
+    assert set(puts[key_of("a")].tobytes()) == {0xAA}
+    assert set(puts[key_of("b")].tobytes()) == {0xBB}
 
 
 def test_only_one_capture_and_none_during_a_sync_save():

@@ -52,6 +52,7 @@ from nemo_rl.data_plane.adapters.tq_checkpoint_base import (
 )
 from nemo_rl.data_plane.adapters.tq_controller_checkpoint import (
     configure_controller_checkpoint,
+    controller_actor,
 )
 from nemo_rl.data_plane.adapters.tq_controller_patch import assert_stock_tq_version
 
@@ -212,7 +213,7 @@ def capture_simple_checkpoint(
     capture = SimpleCheckpointCapture(
         checkpoint_dir=directory,
         token=uuid.uuid4().hex,
-        controller=ray.get_actor("TransferQueueController", namespace="transfer_queue"),
+        controller=controller_actor(),
         units=units,
         unit_ids=expected_ids,
         metadata=captured_metadata,

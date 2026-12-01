@@ -16,7 +16,7 @@
 TransferQueue saves the controller first and storage second, and restores
 storage first. Storage state is each unit's live blobs plus an index of them:
 per blob, its offset, size and the ``gidx@field`` keys its row index points at
-it with. Each unit writes its index to its own disk, so it never passes through
+it with. Each unit writes its index to its own disk, so saving never sends it through
 Ray or the driver (it grows with the number of blobs). Rows are index-addressed
 (row ``gidx`` lives on unit ``unit_ids[gidx % N]``), so:
 
@@ -34,8 +34,10 @@ Layout under ``<checkpoint_dir>/nixl_store/``::
 Versions 1 (locations kept in the TQ controller) and 2 (blob index inside
 manifest.json) are rejected.
 
-Callers must be quiescent: TQ's checkpoint runs under NeMo-RL's lifecycle
-guard, so no put/get/clear is in flight while a shard is written.
+The synchronous save (``save_storage_checkpoint``) runs under NeMo-RL's lifecycle
+guard, so no put/get/clear is in flight while a shard is written. The two-phase
+``capture_nixl_checkpoint`` lets traffic resume after the capture; its docstring
+says what the caller may change before ``release``.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ from nemo_rl.data_plane.adapters.tq_checkpoint_base import (
     wait_all,
     write_json,
 )
+from nemo_rl.data_plane.adapters.tq_controller_checkpoint import controller_actor
 from nemo_rl.data_plane.nixl import blob_format
 from nemo_rl.data_plane.nixl.blobstore import UnitSlabStore
 from nemo_rl.data_plane.nixl.directory import ACTIVE
@@ -103,10 +106,6 @@ def _unit_actor(store: UnitSlabStore, unit_id: int):
     return ray.get_actor(f"NixlStorageUnit#{unit_id}", namespace=store.namespace)
 
 
-def _controller_actor():
-    return ray.get_actor("TransferQueueController", namespace="transfer_queue")
-
-
 def _active_units(store: UnitSlabStore, *, timeout_s: float | None = None) -> list[int]:
     """Active unit ids; ``timeout_s`` bounds the directory query (GetTimeoutError)."""
     store._refresh_units(timeout_s=timeout_s)
@@ -117,20 +116,23 @@ def _active_units(store: UnitSlabStore, *, timeout_s: float | None = None) -> li
     )
 
 
+def _shard_file(unit_id: int) -> str:
+    return f"unit-{unit_id}.shard"
+
+
 def _shard_entry(unit_id: int, result: dict[str, Any]) -> dict[str, Any]:
     return {
         "unit_id": unit_id,
-        "file": f"unit-{unit_id}.shard",
+        "file": _shard_file(unit_id),
         "nbytes": result["nbytes"],
         "nblobs": int(result["nblobs"]),
-        "clears_during_save": int(result.get("clears_during_save", 0)),
     }
 
 
 def _save_units(store: UnitSlabStore, root: Path) -> dict[str, Any]:
     units = _active_units(store)
     futs = {
-        u: _unit_actor(store, u).save_shard.remote(str(root / f"unit-{u}.shard"))
+        u: _unit_actor(store, u).save_shard.remote(str(root / _shard_file(u)))
         for u in units
     }
     shards = [_shard_entry(u, ray.get(f)) for u, f in futs.items()]
@@ -148,7 +150,7 @@ class NixlCheckpointCapture(RayCheckpointCapture):
     def _submit_unit_persists(self) -> Iterator[Any]:
         root = _root(self.checkpoint_dir)
         for u, actor in self.units.items():
-            yield actor.persist_shard.remote(self.token, str(root / f"unit-{u}.shard"))
+            yield actor.persist_shard.remote(self.token, str(root / _shard_file(u)))
 
     def _publish(self, controller_result: Any, unit_results: list[Any]) -> None:
         shards = [
@@ -174,9 +176,9 @@ def capture_nixl_checkpoint(
 
     The controller side is the SimpleStorage one (``tq_controller_checkpoint``), so
     ``configure_controller_checkpoint`` must have run before ``tq.init``. The caller
-    must keep puts and clears out until this returns. After that it may put new
-    keys, call ``persist``, and always call ``release``. It must not update or clear
-    a key of the cut before ``release``: ``persist`` would raise.
+    must keep puts and clears out until this returns. After that it may put, update
+    and clear keys, call ``persist``, and always call ``release``. A cleared or
+    replaced blob of the cut keeps its bytes until ``release``.
     """
     meta = checked_metadata(metadata)
     storage = client.storage_manager.storage_client
@@ -196,15 +198,14 @@ def capture_nixl_checkpoint(
     capture = NixlCheckpointCapture(
         checkpoint_dir=directory,
         token=uuid.uuid4().hex,
-        controller=_controller_actor(),
+        controller=controller_actor(),
         metadata=meta,
         timeout_s=timeout_s,
         unit_ids=list(storage.unit_ids),
         units=units,
     )
-    # Release on every unit: one that did not capture ignores the token. A unit
-    # runs one method at a time, in order (no max_concurrency), so the release
-    # follows a timed-out capture_shard and drops the hold it makes.
+    # Release every unit (one that did not capture ignores the token). A unit runs
+    # one call at a time, in order, so a release follows a timed-out capture_shard.
     with release_on_failure(capture, "nixl"):
         wait_all(
             [capture.controller.nrl_capture_snapshot.remote(capture.token)],

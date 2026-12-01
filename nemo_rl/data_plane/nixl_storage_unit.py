@@ -278,8 +278,6 @@ class NixlStorageUnit:  # pragma: no cover
         self._captures: dict[
             str, tuple[list[tuple[str, BlobRec, int]], dict[str, list[str]]]
         ] = {}
-        # A key of a retained cut was updated or cleared (persist_shard refuses).
-        self._cut_disturbed = False
         self._directory = directory  # admin/restore only; never on the op path
         self.node_id = ray.get_runtime_context().get_node_id()
         self._server = UnitServer(
@@ -649,11 +647,13 @@ class NixlStorageUnit:  # pragma: no cover
         with self._mu:
             rec.staging = False
             gone = self.blobs.get(b) is not rec
+            # A capture that still holds a gone blob keeps its file: _dispose closes it.
+            close = gone and not rec.holds
             if gone or not ok:
                 self._drop_staged(b, rec, now, now)
-                if gone:
+                if close:
                     rec.disk = None
-                else:
+                elif not gone:
                     # The file may be fine: keep it and tell the next resolve once.
                     rec.stage_failed = True
                     self.ssd_stats["stage_failures"] += 1
@@ -666,7 +666,7 @@ class NixlStorageUnit:  # pragma: no cover
                 st["staged_bytes"] += rec.nbytes
                 st["stages"] += 1
                 st["stage_wait_ms_max"] = max(st["stage_wait_ms_max"], wait_ms)
-        if gone:
+        if close:
             _close(fd)
         with self._mu:
             self._io_jobs -= 1  # last: the job owned the file until here
@@ -841,8 +841,6 @@ class NixlStorageUnit:  # pragma: no cover
         rec = self.blobs.get(blob_id)
         if rec is None:
             return
-        if rec.holds and self._captures:  # an update or clear of a key in the cut
-            self._cut_disturbed = True
         rec.refs -= 1
         if rec.refs > 0:
             return
@@ -1046,9 +1044,8 @@ class NixlStorageUnit:  # pragma: no cover
         any step, drops exactly the holds taken (one outer try).
 
         SSD on: a disk blob is copied from its file, through a dup of its fd
-        taken just before the copy. A disk blob released meanwhile may already
-        have its file closed; the save then raises (a clear during a checkpoint
-        is outside TQ's contract). A spill not acknowledged yet is not
+        taken just before the copy. A disk blob released meanwhile keeps its
+        file until the holds drop. A spill not acknowledged yet is not
         published, so it is skipped.
         """
         held: list[tuple[str, BlobRec, int]] = []
@@ -1072,10 +1069,8 @@ class NixlStorageUnit:  # pragma: no cover
             )
         return {"nblobs": nblobs, "nbytes": pos, "clears_during_save": clears}
 
-    # Two-phase save_shard. After the cut the caller may put NEW keys, but must not
-    # update or clear a key of the cut until release (TQ does not support clears
-    # during a checkpoint). The unit cannot refuse such a call, as the controller
-    # has already changed, so it notes the call and persist_shard raises.
+    # Two-phase save_shard. After the cut the caller may put, update and clear
+    # keys: a cleared or replaced blob of the cut keeps its bytes until release.
     def capture_shard(self, token: str) -> None:
         """Cut the live blobs now and hold them under ``token``."""
         with self._mu:
@@ -1084,20 +1079,12 @@ class NixlStorageUnit:  # pragma: no cover
             if self.checkpointing:
                 raise RuntimeError("A synchronous save_shard is running")
             self._captures[token] = self._take_holds(capture=True)
-            self._cut_disturbed = False
 
     def persist_shard(self, token: str, path: str) -> dict[str, Any]:
-        """Write the blobs held under ``token``; raises if a key of the cut changed."""
+        """Write the blobs held under ``token``, as they were at capture."""
         with self._mu:
             held, live = self._captures[token]
         nblobs, pos = self._write_shard(path, held, live)
-        with self._mu:
-            if self._cut_disturbed:
-                raise RuntimeError(
-                    f"unit {self.unit_id}: a key of the checkpoint cut was updated "
-                    "or cleared before release(); callers must not do that while a "
-                    "capture is retained"
-                )
         return {"nblobs": nblobs, "nbytes": pos}
 
     def release_shard(self, token: str) -> None:
@@ -1106,8 +1093,6 @@ class NixlStorageUnit:  # pragma: no cover
             capture = self._captures.pop(token, None)
             if capture is not None:
                 self._drop_holds(capture[0], capture=True)
-            if not self._captures:
-                self._cut_disturbed = False
 
     def _take_holds(
         self, *, capture: bool = False
@@ -1165,8 +1150,7 @@ class NixlStorageUnit:  # pragma: no cover
                         # is complete, and a hold keeps _evict_staged off its
                         # region even if the write ends mid-copy. A capture's
                         # hold does not, so this copy takes one of its own.
-                        live_io_copy = rec.disk is None and self.blobs.get(b) is rec
-                        io_off = rec.staged_off if live_io_copy else None
+                        io_off = rec.staged_off if rec.disk is None else None
                         fd = None if rec.disk is None else os.dup(rec.disk)
                         if io_off is not None:
                             rec.holds += 1

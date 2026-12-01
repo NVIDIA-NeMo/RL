@@ -830,23 +830,23 @@ of blobs, so it does not pass through Ray or the driver, and `manifest.json`
 holds only file names and blob counts. This is layout version 3: a version 2
 checkpoint (index inside `manifest.json`) is rejected on load. With
 `data_plane.nixl.async_checkpoint` true, the adapter patches the controller
-before `tq.init`, as it does for SimpleStorage. While a capture is retained, the caller
-may put new keys. It must not update or clear a key of the cut until `release()`.
-A unit notes such a call. `persist()` fails, with no completion marker, if a
-unit's note is set when that unit's final check runs, after its shard write. A
-call that arrives after that check is not detected, so hold off until `release()`.
-A hold allocates nothing. Under this rule no blob is freed during a capture, so a
-capture needs no extra slab space. With the SSD tier on, new puts spill to disk.
+before `tq.init`, as it does for SimpleStorage. While a capture is retained, the
+caller may put, update and clear keys, as with SimpleStorage. A cleared or replaced
+blob of the cut keeps its bytes (and, on the SSD tier, its file) until `release()`,
+and `persist()` writes the cut as it was at capture. A hold allocates nothing, but
+a blob cleared during a capture is freed only at `release()`, so its slab or IO-area
+room stays taken until then. With the SSD tier on, new puts spill to disk.
 A capture does not pin a spill's IO copy: once the spill's file is written, `persist()`
-reads the file, and the IO area can reuse the copy for new puts.
+reads the file, and the IO area can reuse the copy for new puts. A spill cleared
+before its file is written keeps its IO copy until `release()`.
 
 ### Using `async_checkpoint` with Single-Controller checkpoints
 
-Set `data_plane.simple.async_checkpoint: true` (needs `ssd_offload.enabled: false`) to shorten the data-plane pause during SC checkpoints:
+Set `data_plane.simple.async_checkpoint: true` (needs `ssd_offload.enabled: false`) or `data_plane.nixl.async_checkpoint: true` to shorten the data-plane pause during SC checkpoints:
 
 - **Rollout snapshots:** TQ is captured under the barrier, then rollouts and Gym resume while the shards are written. The snapshot is published only after the write finishes.
 - **Trainer checkpoints** (with `checkpointing.save_data_plane: true`): same capture, but the trainer save still waits for the write before saving model weights.
-- Other backends and configurations keep the synchronous save. `data_plane.nixl.async_checkpoint` is not for Single-Controller: Single-Controller clears consumed keys after training, and a clear of a key of a retained nixl capture fails `persist()`.
+- Other backends (Mooncake) and configurations keep the synchronous save.
 - If a captured view cannot be released, checkpointing stops and keeps the unpublished directory; do not delete it while the run is alive.
 
 To measure the gain, compare `exclusive_hold_seconds` and `gym_parked_seconds` with the setting on and off. The phase names are mapped in `_CHECKPOINT_DURATION_PHASES` in `nemo_rl/telemetry/metrics.py`; see `docs/observability/metrics.md`. Inside the barrier, the inventory checks, the recovery-state build and the TQ capture run concurrently, so `exclusive_hold_seconds` tracks the longest of those phases, not their sum. Each cut lists the staging partition once; `staging_inventory_seconds` covers that listing and both the environment's and RL's checks against it.

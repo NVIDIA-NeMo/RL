@@ -171,7 +171,7 @@ def test_save_on_3_restore(ray_cluster, tmp_path_factory, restore_units):
 @pytest.mark.nixl
 def test_capture_then_put_new_keys_then_restore_the_cut(ray_cluster):
     """New keys put after the capture are not in the checkpoint, and a clear of a
-    key of the cut makes persist fail with no completion marker."""
+    key of the cut does not change what persist writes."""
     import transfer_queue.interface as tq_interface
 
     from nemo_rl.data_plane.adapters.tq_nixl_checkpoint import capture_nixl_checkpoint
@@ -196,15 +196,14 @@ def test_capture_then_put_new_keys_then_restore_the_cut(ray_cluster):
         assert meta == {"storage_saved": True, "user_metadata": {"step": 4}}
         _check(tq, keys, cut)  # the live data plane kept the cut
 
-        bad = REPO / ".nvdp_store" / f"capture-{uuid.uuid4().hex[:8]}"
-        cap = capture_nixl_checkpoint(client, bad, metadata=None, timeout_s=30.0)
+        cleared = REPO / ".nvdp_store" / f"capture-{uuid.uuid4().hex[:8]}"
+        cap = capture_nixl_checkpoint(client, cleared, metadata=None, timeout_s=30.0)
         try:
             tq.kv_clear(keys[:4], "train")  # a clear of a key of the cut
-            with pytest.raises(Exception, match="updated or cleared"):
-                cap.persist()
+            cap.persist()
         finally:
             cap.release()
-        assert not (bad / "metadata.json").exists()
+        assert (cleared / "metadata.json").exists()
 
     with _running(3) as (tq, _):
         tq.load_checkpoint(str(ckpt))
@@ -213,6 +212,10 @@ def test_capture_then_put_new_keys_then_restore_the_cut(ray_cluster):
         assert sum(ray.get(h.stats.remote())["rows"] for h in units) == len(
             keys
         )  # no "late"
+
+    with _running(3) as (tq, _):
+        tq.load_checkpoint(str(cleared))
+        _check(tq, keys, cut)  # the cleared keys are back: they were in the cut
 
 
 def test_old_format_checkpoint_is_rejected_before_any_change(tmp_path):

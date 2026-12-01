@@ -169,8 +169,7 @@ class RayCheckpointCapture(CheckpointCapture):
                     refs.append(ref)
             finally:
                 # Partial submission still leaves owned writes to settle or release.
-                # Unpack after this block: with no ref submitted, unpacking here
-                # would raise ValueError and hide the submission error.
+                # Unpack below: with no ref, unpacking here would hide the submit error.
                 values = wait_all(refs, timeout_s=remaining(deadline))
             controller_result, *unit_results = values
             self._publish(controller_result, unit_results)
