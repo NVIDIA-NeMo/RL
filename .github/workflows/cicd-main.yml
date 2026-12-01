@@ -713,6 +713,8 @@ jobs:
         run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
 
   cicd-unit-tests:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -851,6 +853,8 @@ jobs:
           echo "All L1 functional scripts are included in the generated test plan."
 
   cicd-functional-tests:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -901,6 +905,8 @@ jobs:
           megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
 
   cicd-functional-tests-gb200:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -954,6 +960,8 @@ jobs:
           megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
 
   cicd-fast-functional-tests:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
