@@ -340,7 +340,7 @@ Generation-specific parameters are added under `policy.generation`:
 |---|---|
 | `quant_cfg` | ModelOpt recipe used only for simulated/fake-quant vLLM generation. Set it to `null` for real-quant rollout. |
 | `real_quant` | When `true`, vLLM receives ModelOpt-packed weights and deployment scales during refit. `policy.quant_cfg` selects the format. Verify that the pinned vLLM selects the intended native method; unsupported schemas may be rejected or may fall back to an unquantized method. When unset or `false`, vLLM uses fake-quantized generation. |
-| `real_quant_export_cpu_offload` | Boolean required for real-quant rollout. Defaults to `false`: colocated CUDA-IPC and non-colocated collective refit consume the packed export tensors on GPU, and holding them there costs at most the largest exported parameter (for example the vocabulary matrix) for one group. Set to `true`, which copies packed export tensors to CPU before refit, when using an explicit `refit_transport`. |
+| `real_quant_export_cpu_offload` | Boolean required for real-quant rollout. Defaults to `false`: colocated CUDA-IPC and non-colocated collective refit consume the packed export tensors on GPU, and holding them there costs at most the largest exported parameter (for example the vocabulary matrix) for one group. Set to `true`, which copies packed export tensors to CPU before refit, only when using an explicit `refit_transport`: the GPU -> CPU -> GPU round trip slows every refit (for example 33.3 s instead of 21.9 s per refit for Qwen3-30B-A3B NVFP4 W4A4 on 16 GPUs). |
 
 ## Megatron Checkpoint Directory
 

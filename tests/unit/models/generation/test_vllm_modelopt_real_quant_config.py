@@ -367,36 +367,6 @@ def test_fake_quant_worker_inherits_nixl_worker():
 
 
 @pytest.mark.vllm
-def test_real_quant_worker_makes_shared_nvfp4_moe_scales_writable():
-    # Optional native dependencies are installed only in the vLLM test environment.
-    from nemo_rl.modelopt.models.generation import (
-        vllm_quant_patch as patch_mod,
-    )
-
-    class Model(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.experts = torch.nn.Module()
-            self.experts.w13_input_scale = torch.nn.Parameter(
-                torch.tensor(3.0).expand(4), requires_grad=False
-            )
-            self.experts.w2_input_scale = torch.nn.Parameter(
-                torch.tensor(5.0).expand(4), requires_grad=False
-            )
-
-    model = Model()
-    model.experts.w13_input_scale.weight_loader = object()
-
-    patch_mod._make_nvfp4_moe_input_scales_writable(model)
-
-    assert model.experts.w13_input_scale.stride() == (1,)
-    assert model.experts.w2_input_scale.stride() == (1,)
-    assert hasattr(model.experts.w13_input_scale, "weight_loader")
-    model.experts.w13_input_scale.copy_(torch.arange(4, dtype=torch.float32))
-    model.experts.w2_input_scale.copy_(torch.arange(4, dtype=torch.float32))
-
-
-@pytest.mark.vllm
 @pytest.mark.parametrize(
     "backend",
     [
@@ -634,21 +604,16 @@ def test_real_quant_worker_prepares_unwrapped_model_after_load(monkeypatch):
         self.model_runner.model = types.SimpleNamespace(unwrap=lambda: model)
 
     monkeypatch.setattr(NixlVllmWorker, "load_model", fake_load_model)
-    for helper in (
-        "_make_nvfp4_moe_input_scales_writable",
+    monkeypatch.setattr(
+        patch_mod,
         "_preserve_moe_reload_scales",
-    ):
-        monkeypatch.setattr(
-            patch_mod,
-            helper,
-            lambda target, helper=helper: calls.append((helper, target)),
-        )
+        lambda target: calls.append(("_preserve_moe_reload_scales", target)),
+    )
 
     worker.load_model(load_dummy_weights=True)
 
     assert calls == [
         ("load", True),
-        ("_make_nvfp4_moe_input_scales_writable", model),
         ("_preserve_moe_reload_scales", model),
     ]
 

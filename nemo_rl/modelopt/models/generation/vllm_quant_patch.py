@@ -243,18 +243,6 @@ def _fakequant_run_prolog_worker(self) -> None:
                 module.disable()
 
 
-def _make_nvfp4_moe_input_scales_writable(model: torch.nn.Module) -> None:
-    """Give shared (broadcast) NVFP4 MoE input scales their own writable storage."""
-    scale_names = ("w13_input_scale", "w2_input_scale")
-    for module in model.modules():
-        for name in scale_names:
-            scale = getattr(module, name, None)
-            if not isinstance(scale, torch.nn.Parameter) or 0 not in scale.stride():
-                continue
-
-            scale.data = scale.detach().clone()
-
-
 def _process_moe_reload(
     layer: torch.nn.Module,
     *,
@@ -348,7 +336,6 @@ class RealQuantWorker(NixlVllmWorker):
         model = self.model_runner.model
         if hasattr(model, "unwrap"):
             model = model.unwrap()
-        _make_nvfp4_moe_input_scales_writable(model)
         _preserve_moe_reload_scales(model)
 
 
