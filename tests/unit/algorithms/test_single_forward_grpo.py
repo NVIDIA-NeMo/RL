@@ -656,3 +656,42 @@ def test_in_loss_guard_and_token_mult_prob_error_ignore_the_sample_weight(
         global_valid_toks=torch.tensor(6.0 * weight),
     )
     assert metrics["token_mult_prob_error"] == pytest.approx((3 + 8 + 1.3) / 6)
+
+
+@pytest.mark.parametrize("seq_logprob_error_in_loss", [False, True])
+def test_token_mult_prob_error_ignores_overflowing_masked_out_tokens(
+    seq_logprob_error_in_loss: bool,
+) -> None:
+    """exp(|delta|) on a padding, previously masked or rejected token overflows to
+    inf; it must not reach masked_mean, where inf * 0 would make the metric NaN."""
+
+    def run(poison: bool) -> dict:
+        data, current = _batch()
+        if poison:
+            generation = data["generation_logprobs"].clone()
+            generation[1, 3] = -float("inf")  # padding: token_mask is 0
+            generation[3, 1:] = -1e4  # row masked before training
+            if seq_logprob_error_in_loss:
+                # Row 1 is rejected by the in-loss guard (error > 2.0).
+                generation[1, 1] = generation[1, 1] - 1e4
+            data["generation_logprobs"] = generation
+        _, metrics = ClippedPGLossFn(
+            ClippedPGLossConfig(
+                seq_logprob_error_in_loss=seq_logprob_error_in_loss,
+                force_on_policy_ratio=True,
+                reference_policy_kl_penalty=0,
+            ),
+            seq_logprob_error_threshold=2.0 if seq_logprob_error_in_loss else None,
+        )(
+            next_token_logprobs=current,
+            data=data,
+            global_valid_seqs=torch.tensor(3.0),
+            global_valid_toks=torch.tensor(6.0),
+        )
+        return metrics
+
+    clean = run(poison=False)
+    poisoned = run(poison=True)
+    # Every poisoned token is outside the trained mask, so nothing changes.
+    assert math.isfinite(poisoned["token_mult_prob_error"])
+    assert poisoned["token_mult_prob_error"] == clean["token_mult_prob_error"]
