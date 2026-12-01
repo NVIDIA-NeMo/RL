@@ -164,7 +164,9 @@ def test_actor_forwards_the_token_capture_setting_to_the_gym_rollout(
         env={},
         reward_penalties=None,
         grpo=SimpleNamespace(
-            deduplicate_multimodal_data=False, debug_payload_metrics=False
+            deduplicate_multimodal_data=False,
+            debug_payload_metrics=False,
+            masked_reward_policy="include",
         ),
     )
     monkeypatch.setattr(
