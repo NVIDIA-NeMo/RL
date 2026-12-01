@@ -65,6 +65,7 @@ policy: &POLICY_BASE
         deterministic: false  # Bitwise-reproducible policy forward/backward; slower (sets CUBLAS_WORKSPACE_CONFIG, NVTE_ALLOW_NONDETERMINISTIC_ALGO=0)
         tensor_parallel_size: 2
         context_parallel_size: 2
+        pipeline_parallel_size: 1
         custom_parallel_plan: null
 
     dynamic_batching:
@@ -231,6 +232,7 @@ policy: &POLICY_BASE
         vllm_cfg:
             http_api_server_count: 1 # Positive process count; values >1 require async_engine: true and expose_http_server: true.
             async_engine: false
+            discard_weights_on_sleep: false
             precision: ${...precision}
             kv_cache_dtype: "auto"
             logprobs_mode: processed_logprobs
