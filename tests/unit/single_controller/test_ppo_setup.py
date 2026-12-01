@@ -630,6 +630,25 @@ class TestPPOValidation:
 
         validate_single_controller_config(mc)
 
+    @pytest.mark.parametrize("fsdp_key", ["use_custom_fsdp", "use_megatron_fsdp"])
+    def test_rejects_streamed_value_training_with_megatron_fsdp(self, fsdp_key):
+        mc = _ppo_master_config(min_groups_for_streaming_train=1, megatron_enabled=True)
+        mc.cluster = ClusterConfig(num_nodes=5, gpus_per_node=8)
+        mc.policy["generation"]["colocated"]["resources"] = {
+            "gpus_per_node": 8,
+            "num_nodes": 1,
+        }
+        mc.value["dedicated"] = True
+        mc.value["resources"] = ValueResourcesConfig(num_nodes=2)
+        mc.value["megatron_cfg"]["distributed_data_parallel_config"] = {fsdp_key: True}
+        mc.ppo.value_training_mode = "split"
+        mc.ppo.stream_value_training = True
+        mc.ppo.ppo_epochs = 1
+        mc.ppo.adv_estimator.normalize_advantages = False
+
+        with pytest.raises(ValueError, match="classic Megatron DDP"):
+            validate_single_controller_config(mc)
+
     @pytest.mark.parametrize(
         ("mode", "dedicated", "min_groups", "error"),
         [
