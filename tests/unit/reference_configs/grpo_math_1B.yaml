@@ -6,10 +6,17 @@ grpo:
   max_num_epochs: 1
   max_num_steps: 1000000
   normalize_rewards: true
-  # Rows that vote in the advantage statistics (group baseline/std, GDPO/Reinforce++
-  # batch normalization, dynamic-sampling admission): include (default) every row,
-  # masked rewards too; exclude only rows with a nonzero loss weight. Loss masks unchanged.
-  masked_reward_policy: include
+  # Which rows vote in the advantage statistics (include, exclude_infra or exclude); see
+  # "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+  masked_reward_policy: exclude_infra
+  # Policy-caused Gym failure kinds (exclude_infra only; exact match): https://github.com/NVIDIA-NeMo/Gym/blob/main/nemo_gym/core/failure_kinds.py
+  # A recipe that sets this list replaces it, so list the defaults with any new name.
+  policy_failure_kinds:
+    - agent_timeout
+    - agent_command_not_allowed
+    - agent_limit
+    - agent_invalid_output
+    - model_context_limit
   use_leave_one_out_baseline: true
   val_period: 10
   val_start_at: -1
