@@ -886,15 +886,17 @@ class MegatronGenerationMixin:
         return super().shutdown()
 
     async def _shutdown_inference_engine(self) -> None:
-        if not self._inference_engine_asleep:
-            await self._sleep_engine()
-        # An MPS client must finish its CUDA work before Ray terminates it;
-        # otherwise its failure can fault peers and the next MPS session.
-        torch.cuda.synchronize()
-        if torch.distributed.get_rank() == 0:
+        coordinator_rank = torch.distributed.get_rank() == 0
+        if coordinator_rank:
+            if not self._inference_engine_asleep:
+                self.inference_client.pause_engines()
+                await self.dynamic_inference_engine.wait_until(EngineState.PAUSED)
             self.inference_client.stop_engines()
+        # A peer may receive its Ray shutdown call after STOP cleared SUSPENDED.
+        # STOPPED remains observable even when the engine loop has already exited.
         await self.dynamic_inference_engine.wait_until(EngineState.STOPPED)
-        if torch.distributed.get_rank() == 0:
+        torch.cuda.synchronize()
+        if coordinator_rank:
             self.inference_client.shutdown_coordinator()
 
     def _start_inference_loop_thread(self):

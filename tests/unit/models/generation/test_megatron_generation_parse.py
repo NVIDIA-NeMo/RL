@@ -30,7 +30,7 @@ socket/plumbing contracts, pinned here without a GPU.
 import asyncio
 import socket
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -593,27 +593,37 @@ def test_shutdown_drains_engine_before_policy_cleanup(
 
 
 @pytest.mark.mcore
-def test_shutdown_synchronizes_cuda_before_stopping_coordinator(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("rank, asleep", [(0, False), (0, True), (1, False)])
+def test_shutdown_waits_for_terminal_state(
+    monkeypatch: pytest.MonkeyPatch, rank: int, asleep: bool
 ) -> None:
     from megatron.core.inference.engines.dynamic_engine import EngineState
 
     worker = object.__new__(MegatronGenerationMixin)
-    worker._inference_engine_asleep = False
-    worker._sleep_engine = AsyncMock()
+    worker._inference_engine_asleep = asleep
     worker.inference_client = MagicMock()
-    worker.dynamic_inference_engine = SimpleNamespace(wait_until=AsyncMock())
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
-    synchronize = MagicMock()
-    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    events = []
+
+    async def wait_until(state):
+        events.append(state)
+
+    worker.dynamic_inference_engine = SimpleNamespace(wait_until=wait_until)
+    for name in ("pause_engines", "stop_engines", "shutdown_coordinator"):
+        getattr(worker.inference_client, name).side_effect = (
+            lambda name=name: events.append(name)
+        )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
     asyncio.run(worker._shutdown_inference_engine())
-    worker._sleep_engine.assert_awaited_once()
-    synchronize.assert_called_once()
-    worker.inference_client.stop_engines.assert_called_once()
-    worker.dynamic_inference_engine.wait_until.assert_awaited_once_with(
-        EngineState.STOPPED
-    )
-    worker.inference_client.shutdown_coordinator.assert_called_once()
+    expected = []
+    if rank == 0:
+        if not asleep:
+            expected.extend(["pause_engines", EngineState.PAUSED])
+        expected.append("stop_engines")
+    expected.extend([EngineState.STOPPED, "synchronize"])
+    if rank == 0:
+        expected.append("shutdown_coordinator")
+    assert events == expected
 
 
 @pytest.mark.mcore
