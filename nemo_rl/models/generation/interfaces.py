@@ -14,7 +14,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, Union
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Optional, TypedDict, Union
 
 import ray
 import torch
@@ -225,6 +225,23 @@ class DisaggConfig(BaseModel, extra="allow"):
 class ColocationConfig(TypedDict):
     enabled: bool
     resources: OptionalResourcesConfig
+    # Zero gives both co-resident clients full SM access. A positive fraction with
+    # mps_percentage caps the learner at the complementary share.
+    engine_sm_fraction: NotRequired[float | None]
+    # mps_percentage (default) or mps_static (pre-created driver partitions).
+    sm_partition_backend: NotRequired[str | None]
+    # MPS client scheduling hints: 0 = normal, 1 = below normal. None inherits the worker environment.
+    learner_mps_priority: NotRequired[Literal[0, 1] | None]
+    inference_mps_priority: NotRequired[Literal[0, 1] | None]
+    # Co-resident engine weights: "copy" (default; own copy, per-step refit copy) or "shared" (maps the learner's
+    # weights where the local shards match; pauses only around the optimizer step).
+    engine_weights: NotRequired[str | None]
+    # Number of learner GPUs to share with inference. None shares the full pool.
+    num_inference_gpus: NotRequired[int | None]
+    # Legacy explicit placement in the topology-sorted GPU pool. Each engine GPU must
+    # be a learner GPU. None selects the full pool for the corresponding role.
+    learner_gpu_indices: NotRequired[list[int] | None]
+    engine_gpu_indices: NotRequired[list[int] | None]
 
 
 class CheckpointEngineConfig(TypedDict):

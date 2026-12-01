@@ -27,6 +27,7 @@ The same reasoning covers the NeMo-Gym port-reservation wiring
 socket/plumbing contracts, pinned here without a GPU.
 """
 
+import asyncio
 import socket
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -49,6 +50,7 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.held_port import HeldPortReservation
 from nemo_rl.models.generation.megatron.megatron_worker import (
     MegatronGenerationMixin,
+    MegatronGenerationRefitMixin,
     _apply_inference_cuda_graph_scope,
     _apply_optional_inference_config_kwargs,
     _resolve_coordinator_policy,
@@ -507,3 +509,150 @@ def test_http_server_defaults_follow_generation_sampling(
     started = _start_stubbed_http_server(monkeypatch, sampling_cfg=sampling)
 
     assert {key: started[key] for key in expected} == expected
+
+
+@pytest.mark.mcore
+def test_native_refit_uses_the_allocated_rendezvous_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Stop at store creation: constructing the remaining process group needs
+    # distributed workers. The adjacent port is not part of the allocation.
+    store = MagicMock(side_effect=RuntimeError("stop after rendezvous"))
+    monkeypatch.setattr(torch.distributed, "TCPStore", store)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+
+    with pytest.raises(RuntimeError, match="stop after rendezvous"):
+        MegatronGenerationRefitMixin.init_collective_mcore_generation(
+            SimpleNamespace(), "127.0.0.1", 1882, 16, 0, 1024, "nccl"
+        )
+
+    store.assert_called_once_with(
+        host_name="127.0.0.1", port=1882, world_size=16, is_master=True
+    )
+
+
+@pytest.mark.mcore
+def test_wake_does_not_barrier_after_engine_starts_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RUNNING may already execute EP collectives on the inference thread."""
+    worker = object.__new__(MegatronGenerationMixin)
+    worker.rank = 0
+    worker._inference_engine_asleep = True
+    worker._inference_loop = object()
+    wake_call = object()
+    worker._wake_engine = lambda: wake_call
+    future = MagicMock()
+    run_coroutine = MagicMock(return_value=future)
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.megatron.megatron_worker.asyncio.run_coroutine_threadsafe",
+        run_coroutine,
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "barrier",
+        lambda: pytest.fail("A barrier after RUNNING can deadlock EP inference"),
+    )
+    MegatronGenerationMixin._wake(worker)
+    run_coroutine.assert_called_once_with(wake_call, worker._inference_loop)
+    future.result.assert_called_once_with()
+    assert not worker._inference_engine_asleep
+
+
+@pytest.mark.mcore
+def test_shutdown_drains_engine_before_policy_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = []
+
+    class PolicyBase:
+        def shutdown(self):
+            events.append("policy_cleanup")
+            return True
+
+    class Worker(MegatronGenerationMixin, PolicyBase):
+        pass
+
+    worker = object.__new__(Worker)
+    worker._inference_engine_initialized = True
+    worker._inference_engine_asleep = False
+    worker._inference_loop = object()
+    stop_call = object()
+    worker._shutdown_inference_engine = lambda: stop_call
+    future = MagicMock()
+    future.result.side_effect = lambda **kwargs: events.append("engine_drained")
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.megatron.megatron_worker.asyncio.run_coroutine_threadsafe",
+        MagicMock(return_value=future),
+    )
+    assert worker.shutdown()
+    assert events == ["engine_drained", "policy_cleanup"]
+    assert not worker._inference_engine_initialized
+    assert worker.shutdown()
+    assert events == ["engine_drained", "policy_cleanup", "policy_cleanup"]
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("rank, asleep", [(0, False), (0, True), (1, False)])
+def test_shutdown_waits_for_terminal_state(
+    monkeypatch: pytest.MonkeyPatch, rank: int, asleep: bool
+) -> None:
+    from megatron.core.inference.engines.dynamic_engine import EngineState
+
+    worker = object.__new__(MegatronGenerationMixin)
+    worker._inference_engine_asleep = asleep
+    worker.inference_client = MagicMock()
+    events = []
+
+    async def wait_until(state):
+        events.append(state)
+
+    worker.dynamic_inference_engine = SimpleNamespace(wait_until=wait_until)
+    for name in ("pause_engines", "stop_engines", "shutdown_coordinator"):
+        getattr(worker.inference_client, name).side_effect = (
+            lambda name=name: events.append(name)
+        )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+    asyncio.run(worker._shutdown_inference_engine())
+    expected = []
+    if rank == 0:
+        if not asleep:
+            expected.extend(["pause_engines", EngineState.PAUSED])
+        expected.append("stop_engines")
+    expected.extend([EngineState.STOPPED, "synchronize"])
+    if rank == 0:
+        expected.append("shutdown_coordinator")
+    assert events == expected
+
+
+@pytest.mark.mcore
+def test_coresident_refit_rejects_wrong_gpu_before_opening_ipc():
+    from nemo_rl.models.megatron.sm_partition import RefitPlacement
+
+    worker = SimpleNamespace(
+        _inference_engine_initialized=False,
+        _coresident_plan=None,
+        report_device_id=lambda: "engine-gpu",
+    )
+    with pytest.raises(ValueError, match="must come from the engine's GPU"):
+        MegatronGenerationRefitMixin.open_coresident_refit_handles(
+            worker,
+            local_placement=RefitPlacement(device_id="other-gpu", rank=0),
+            local_handles={},
+            learner_world_size=1,
+            source_metadata=[],
+            engine_to_learner={0: 0},
+            share=True,
+        )
+
+
+@pytest.mark.mcore
+def test_coresident_refit_rejects_running_engine():
+    from megatron.core.inference.engines.dynamic_engine import EngineState
+
+    worker = SimpleNamespace(
+        dynamic_inference_engine=SimpleNamespace(state=EngineState.RUNNING)
+    )
+    with pytest.raises(RuntimeError, match="only be updated while inference is paused"):
+        asyncio.run(MegatronGenerationRefitMixin._coresident_refit_on_loop(worker))

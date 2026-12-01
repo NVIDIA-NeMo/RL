@@ -237,6 +237,10 @@ policy:
       async_engine: true
     colocated:
       enabled: false
+      # MPS inference uses all learner GPUs by default, or the first N in topology order.
+      num_inference_gpus: null
+      learner_mps_priority: null
+      inference_mps_priority: null
       resources:
         gpus_per_node: 1
         num_nodes: 1

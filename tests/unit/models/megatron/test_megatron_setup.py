@@ -2429,6 +2429,23 @@ class TestApplyPerformanceConfig:
             megatron_cfg["attention_backend"] = attention_backend
         return {"megatron_cfg": megatron_cfg}
 
+    def test_disabled_checkpointing_clears_wide_residual_training_state(self) -> None:
+        """Inference graphs must not inherit residual-stream replay controls."""
+        from nemo_rl.models.megatron.setup import _apply_performance_config
+
+        model_cfg = SimpleNamespace(
+            gated_linear_unit=True,
+            recompute_granularity="selective",
+            recompute_method=None,
+            recompute_num_layers=None,
+            recompute_modules=["residual_stream", "gdp_in_proj", "gdp_qkv"],
+            residual_stream_recompute_num_layers=1,
+        )
+        _apply_performance_config(model_cfg, self._config())
+        assert model_cfg.recompute_granularity is None
+        assert model_cfg.recompute_modules == []
+        assert model_cfg.residual_stream_recompute_num_layers is None
+
     def test_cuda_graph_training_values_are_forwarded(self):
         """Explicit training CUDA Graph settings are normalized on assignment."""
         from megatron.core.transformer.enums import CudaGraphModule
@@ -3650,15 +3667,16 @@ class TestDistributedTimeoutMinutes:
     """distributed_timeout_minutes reaches the default and model-parallel groups."""
 
     @staticmethod
-    def _init_process_group_call(megatron_cfg):
+    def _init_process_group_call(megatron_cfg, generation=None):
         from nemo_rl.models.megatron.setup import setup_distributed
 
         with (
             patch("nemo_rl.models.megatron.setup.configure_dynamo_cache"),
             patch("nemo_rl.models.megatron.setup.destroy_parallel_state"),
             patch("torch.distributed.init_process_group") as mock_init,
+            patch("torch.cuda.current_device", return_value=3),
         ):
-            setup_distributed({"megatron_cfg": megatron_cfg, "generation": None})
+            setup_distributed({"megatron_cfg": megatron_cfg, "generation": generation})
 
         mock_init.assert_called_once()
         return mock_init.call_args
@@ -3672,14 +3690,21 @@ class TestDistributedTimeoutMinutes:
         assert call_args.args == ("nccl",)
         assert call_args.kwargs == {"timeout": datetime.timedelta(minutes=minutes)}
 
-    @pytest.mark.parametrize(
-        "megatron_cfg", [{}, {"distributed_timeout_minutes": None}]
-    )
-    def test_setup_distributed_unset_keeps_torch_default(self, megatron_cfg):
-        call_args = self._init_process_group_call(megatron_cfg)
+    @pytest.mark.parametrize("fraction", [None, 0.0])
+    def test_setup_distributed_device_binding(self, fraction):
+        generation = {
+            "backend": "megatron",
+            "colocated": {"enabled": False, "engine_sm_fraction": fraction},
+        }
+        with patch.dict(os.environ):
+            call_args = self._init_process_group_call(
+                {"distributed_timeout_minutes": None}, generation
+            )
 
         assert call_args.args == ("nccl",)
-        assert call_args.kwargs == {}
+        assert call_args.kwargs == (
+            {} if fraction is None else {"device_id": torch.device("cuda", 3)}
+        )
 
     @pytest.mark.parametrize("minutes", [0, -5])
     def test_non_positive_timeout_is_rejected(self, minutes):
