@@ -31,8 +31,9 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
-from nemo_rl.algorithms.grpo import GRPOConfig
+from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
+from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
@@ -41,16 +42,13 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
+    ForestConfig,
     TokenCaptureConfig,
     validate_forest_objective,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import (
-    DP_VALUE_TRAIN_FIELDS,
-    GROUP_ID_TAG,
-    ROUTER_EXCLUDED_ROWS,
-)
+from nemo_rl.data_plane.schema import GROUP_ID_TAG
 from tests.unit.single_controller.test_advantage_stage import _InlineActor, _RowStore
 
 
@@ -128,34 +126,9 @@ def _batch(
 
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
 def test_forest_selection_config(policy):
-    TokenCaptureConfig(forest_training=True, selection_policy=policy)
-    with pytest.raises(ValueError, match="requires forest_training"):
-        TokenCaptureConfig(selection_policy="all_captured")
+    ForestConfig(enabled=True, selection_policy=policy)
     with pytest.raises(ValueError, match="selection_policy"):
-        TokenCaptureConfig(forest_training=True, selection_policy="guess")
-
-
-@pytest.mark.parametrize(
-    "option",
-    [
-        {"forest_penalty_scope": "all_segments"},
-        {"exclude_padding_from_router_stats": True},
-        {"invalidate_rewritten_history": True},
-        {"forest_padding_scope": "step"},
-    ],
-)
-def test_forest_options_require_forest_training(option):
-    assert TokenCaptureConfig(forest_training=True, **option)
-    with pytest.raises(ValueError, match=f"{next(iter(option))}.*forest_training"):
-        TokenCaptureConfig(**option)
-
-
-def test_forest_pad_source_requires_step_padding():
-    assert TokenCaptureConfig(
-        forest_training=True, forest_padding_scope="step", forest_pad_source="cyclic"
-    )
-    with pytest.raises(ValueError, match="forest_padding_scope=step"):
-        TokenCaptureConfig(forest_training=True, forest_pad_source="cyclic")
+        ForestConfig(enabled=True, selection_policy="guess")
 
 
 def _controller(
@@ -206,6 +179,9 @@ def _controller(
         opd_full_enabled=False,
         message_level_advantage_penalties_enabled=ctrl._message_level_advantage_penalties_enabled,
         shardable=True,
+        objective_reduction=make_objective_reduction(
+            ctrl._master_config.loss_fn.resolved_normalization
+        ),
         train_data_dump_dir=None,
     )
     ctrl._advantage_computer = AdvantageComputer(
@@ -390,6 +366,87 @@ def test_deduplicates_unequal_segments_without_pooling_identical_prompts_across_
     assert reward_partial.weighted_total == 2
     assert reward_partial.weight == 4
     assert data["advantages"].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+@pytest.mark.parametrize("mask_owner", [False, True])
+@pytest.mark.parametrize("actor_count", [0, 2])
+def test_forest_reward_scaling_before_owner_baseline(
+    reorder: bool, mask_owner: bool, actor_count: int
+) -> None:
+    meta, data = _batch(
+        [
+            ("a", [(-1.0, 3), (0.5, 1), (4.0, 2)]),
+            ("b", [(-1.0, 1), (0.5, 2), (4.0, 1)]),
+        ],
+        padding=True,
+    )
+    if mask_owner:
+        data["mask_sample"][0] = True
+    order = [0, 1, 2, 3, 4, 5, 10, 6, 7, 8, 9]
+    if reorder:
+        order.reverse()
+    meta, data = meta.subset(order), data[order]
+    raw_rewards = data["total_reward"].clone()
+    ctrl = _controller(
+        meta,
+        data,
+        grpo={
+            "reward_scaling": {
+                "enabled": True,
+                "source_min": 0.0,
+                "source_max": 2.0,
+                "target_min": -1.0,
+                "target_max": 1.0,
+            }
+        },
+    )
+    validate_forest_objective(ctrl._algo_cfg, ctrl._master_config.loss_fn)
+    store = _RowStore(
+        {
+            sid: {name: data[name][i].clone() for name in data.keys()}
+            for i, sid in enumerate(meta.sample_ids)
+        }
+    )
+    computer = AdvantageComputer(
+        store,
+        config=ctrl._advantage_stage_config,
+        advantage_estimator=ctrl._advantage_estimator,
+    )
+    ctrl._advantage_computer = computer
+    ctrl._advantage_actors = [_InlineActor(computer) for _ in range(actor_count)]
+    ctrl._available_advantage_actors = asyncio.Queue()
+    for actor in ctrl._advantage_actors:
+        ctrl._available_advantage_actors.put_nowait(actor)
+    scaled = torch.tensor([-1.0, -0.5, 1.0])
+    for _ in range(2):
+        ctrl._step_log_dict.clear()
+        _, valid = asyncio.run(ctrl._advantage_stage(meta))
+        assert valid
+        output = store.get_samples(
+            sample_ids=meta.sample_ids,
+            select_fields=["advantages", "total_reward", "sample_mask"],
+        )
+        torch.testing.assert_close(output["total_reward"], raw_rewards)
+        for row, tag in enumerate(meta.tags):
+            filtered = mask_owner and tag["dispatch_group_id"] == "a"
+            slot = tag["logical_slot"]
+            keep = slot is not None and not (filtered and slot == 0)
+            baseline = scaled[1:].mean() if filtered else scaled.mean()
+            expected = float(scaled[slot] - baseline) if keep else 0.0
+            torch.testing.assert_close(
+                output["advantages"][row], torch.full((3,), expected)
+            )
+            assert output["sample_mask"][row].item() == float(keep)
+        partials = ctrl._step_log_dict["reward_partials"]
+        assert sum(p.weight for p in partials) == (5 if mask_owner else 6)
+        assert sum(p.weighted_total for p in partials) == pytest.approx(
+            0.0 if mask_owner else -1.0
+        )
+    if actor_count:
+        assert sorted(
+            size for actor in ctrl._advantage_actors for size in actor.calls
+        ) == [4, 4, 7, 7]
 
 
 @pytest.mark.parametrize("padding", [False, True])
@@ -622,6 +679,50 @@ def test_overlong_filter_flag_is_respected_for_all_owner_segments(filtering):
     assert data["sample_mask"].tolist() == ([0, 0, 1] if filtering else [1, 1, 1])
 
 
+def test_agent_overrides_apply_to_whole_forest_owners():
+    """grpo.agent_overrides on Forest owners: each group comes out as a run with
+    its agent's settings run-wide, and a truncated segment drops its whole owner
+    only for the agent that filters."""
+
+    def run(overlong: bool, normalize: bool, overrides=None):
+        meta, data = _batch(
+            [
+                ("a", [(0.0, 2), (1.0, 2), (3.0, 1)]),
+                ("b", [(0.0, 1), (2.0, 1), (5.0, 1)]),
+            ]
+        )
+        for tag in meta.tags:
+            tag["agent_name"] = "graded" if tag["dispatch_group_id"] == "a" else "other"
+        data["truncated"][1] = True  # second segment of owner a_g0
+        data["truncated"][6] = True  # owner b_g1
+        grpo = {
+            "overlong_filtering": overlong,
+            "adv_estimator": AdvEstimatorConfig(
+                normalize_rewards=normalize, use_leave_one_out_baseline=False
+            ),
+            "agent_overrides": overrides,
+        }
+        asyncio.run(_controller(meta, data, grpo=grpo)._advantage_stage(meta))
+        return data["advantages"], data["sample_mask"]
+
+    mixed_adv, mixed_mask = run(
+        False,
+        True,
+        {
+            "graded": AgentOverrideConfig(
+                overlong_filtering=True, normalize_rewards=False
+            )
+        },
+    )
+    graded_adv, graded_mask = run(True, False)
+    other_adv, other_mask = run(False, True)
+    torch.testing.assert_close(mixed_adv[:5], graded_adv[:5])
+    torch.testing.assert_close(mixed_mask[:5], graded_mask[:5])
+    torch.testing.assert_close(mixed_adv[5:], other_adv[5:])
+    torch.testing.assert_close(mixed_mask[5:], other_mask[5:])
+    assert mixed_mask.tolist() == [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+
 @pytest.mark.parametrize("filter_field", ["sample_mask", "mask_sample", "truncated"])
 @pytest.mark.parametrize("ordinary", [False, True])
 def test_masked_owner_is_excluded_from_baseline_and_loss(filter_field, ordinary):
@@ -795,12 +896,11 @@ def test_rejects_incomplete_or_inconsistent_inputs_before_writing(bad_case):
     [
         ({"adv_estimator": {"name": "gdpo"}}, {}),
         ({"use_dynamic_sampling": True}, {}),
-        ({"reward_scaling": {"enabled": True}}, {}),
-        ({"reward_shaping": {"enabled": True}}, {}),
+        ({"reward_shaping": {"enabled": True, "stop_properly_penalty_coef": 0.5}}, {}),
         ({"calculate_advantages_on_gpu": True}, {}),
         ({"invalid_tool_call_advantage": -5.0}, {}),
         ({"malformed_thinking_advantage": 0.0}, {}),
-        ({}, {"token_level_loss": False}),
+        ({}, {"normalization": "sequence_mean"}),
         ({}, {"sequence_level_importance_ratios": True}),
         ({}, {"truncated_importance_sampling_type": "seq-mask-tis"}),
         ({}, {"use_kl_in_reward": True}),
@@ -840,6 +940,9 @@ def _ppo_controller(meta, data, **gae):
         message_level_advantage_penalties_enabled=False,
         opd_full_enabled=False,
         shardable=False,
+        objective_reduction=make_objective_reduction(
+            ctrl._master_config.loss_fn.resolved_normalization
+        ),
         train_data_dump_dir=None,
     )
     ctrl._advantage_computer = AdvantageComputer(
@@ -888,32 +991,25 @@ def test_forest_ppo_runs_gae_per_row_and_masks_whole_owner(reorder: bool) -> Non
     assert ctrl._step_log_dict["reward_partials"][0].weight == 2
 
 
-def test_forest_ppo_normalize_over_all_rows_excludes_execution_padding() -> None:
+def test_forest_ppo_whitening_excludes_masked_rows_and_execution_padding() -> None:
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
     data = _with_values(data, seed=1)
-    data["mask_sample"][2] = True  # slot 1 trains nothing but still whitens.
+    data["mask_sample"][2] = True
     # Live padding tokens and a huge reward would dominate any statistic.
     data["token_mask"][-1] = torch.tensor([0.0, 1.0, 1.0])
     inputs = data.clone()
-    results = {}
-    for normalize_over in ("kept_rows", "all_rows"):
-        data = inputs.clone()
-        ctrl = _ppo_controller(meta, data, normalize_over=normalize_over)
-        asyncio.run(ctrl._advantage_stage(meta))
-        results[normalize_over] = data["advantages"].clone()
+    ctrl = _ppo_controller(meta, data)
+    asyncio.run(ctrl._advantage_stage(meta))
     keep = torch.tensor([1.0, 1.0, 0.0, 0.0])
-    real = torch.tensor([1.0, 1.0, 1.0, 0.0]).unsqueeze(-1)
     estimator = ctrl._advantage_estimator
     expected, _ = estimator.compute_advantage(
         prompt_ids=None,
         rewards=inputs["total_reward"].float(),
-        mask=inputs["token_mask"] * real,
+        mask=inputs["token_mask"] * keep.unsqueeze(-1),
         values=inputs["values"],
     )
-    expected = expected * inputs["token_mask"] * keep.unsqueeze(-1)
-    torch.testing.assert_close(results["all_rows"], expected)
-    assert not torch.allclose(results["all_rows"], results["kept_rows"])
-    assert results["all_rows"][2:].count_nonzero() == 0
+    torch.testing.assert_close(data["advantages"], expected)
+    assert data["advantages"][2:].count_nonzero() == 0
 
 
 def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
@@ -951,109 +1047,11 @@ def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
     torch.testing.assert_close(data["returns"], returns)
 
 
-def test_gae_whitening_padding_requires_all_rows() -> None:
-    assert GAEConfig(normalize_over="all_rows", whiten_execution_padding=True)
-    with pytest.raises(ValueError, match="normalize_over=all_rows"):
-        GAEConfig(whiten_execution_padding=True)
-
-
-def test_gae_all_rows_requires_whitening() -> None:
-    with pytest.raises(ValueError, match="normalize_advantages=true"):
-        GAEConfig(normalize_over="all_rows", normalize_advantages=False)
-
-
-@pytest.mark.parametrize("whiten_padding", [False, True])
-def test_raw_reward_rejects_gae_population_options(whiten_padding) -> None:
-    with pytest.raises(ValueError, match="require name=gae"):
-        GAEConfig(
-            name="raw_reward",
-            normalize_over="all_rows",
-            whiten_execution_padding=whiten_padding,
-        )
-    assert GAEConfig(name="raw_reward")
-    assert GAEConfig(normalize_over="all_rows", whiten_execution_padding=whiten_padding)
-
-
-def _step_padded(source: str, multiple: int = 4):
-    """Five real rows in two groups, padded once for the whole batch."""
-    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)]), ("b", [(2.0, 1), (3.0, 1)])])
-    data = _with_values(data, seed=2)
-    data[ROUTER_EXCLUDED_ROWS] = torch.zeros(meta.size, dtype=torch.bool)
-    meta = KVBatchMeta(
-        "train", "train", meta.sample_ids, fields=list(data.keys()), tags=meta.tags
-    )
-    store = _RowStore(
-        {
-            sid: {name: data[name][row].clone() for name in data.keys()}
-            for row, sid in enumerate(meta.sample_ids)
-        }
-    )
-    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
-    ctrl = object.__new__(controller_cls)
-    ctrl._dp_client = store
-    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
-    ctrl._forest_step_row_multiple = multiple
-    ctrl._master_config = SimpleNamespace(
-        token_capture=TokenCaptureConfig(
-            forest_training=True, forest_padding_scope="step", forest_pad_source=source
-        )
-    )
-    padded, pad_meta = asyncio.run(ctrl._pad_forest_step_rows(meta))
-    return meta, padded, pad_meta, store
-
-
-@pytest.mark.parametrize("source,copied", [("row0", [0, 0, 0]), ("cyclic", [0, 1, 2])])
-def test_forest_step_padding_copies_rows_once_per_batch(source, copied) -> None:
-    meta, padded, pad_meta, store = _step_padded(source)
-    assert padded.size == 8 and pad_meta.size == 3
-    assert padded.sample_ids == meta.sample_ids + pad_meta.sample_ids
-    for pad_id, row in zip(pad_meta.sample_ids, copied, strict=True):
-        pad, real = store.rows[pad_id], store.rows[meta.sample_ids[row]]
-        torch.testing.assert_close(pad["token_mask"], real["token_mask"])
-        torch.testing.assert_close(pad["values"], real["values"])
-        assert pad["sample_mask"] == 0 and pad[ROUTER_EXCLUDED_ROWS]
-    for tag, row in zip(pad_meta.tags, copied, strict=True):
-        assert tag["is_execution_padding"] and tag["uses_borrowed_input"]
-        assert tag["dispatch_group_id"] == meta.tags[row]["dispatch_group_id"]
-        assert tag["logical_rollout_id"] is None and tag["segment_count"] == 0
-    # A batch already at the multiple is left alone.
-    _, unpadded, none, _ = _step_padded(source, multiple=5)
-    assert none is None and unpadded.size == 5
-
-
-@pytest.mark.parametrize("whiten_padding", [False, True])
-def test_forest_step_padding_whitening_counts_padding_copies(whiten_padding) -> None:
-    _, padded, _, store = _step_padded("row0")
-    data = store.get_samples(sample_ids=padded.sample_ids, select_fields=padded.fields)
-    inputs = data.clone()
-    ctrl = _ppo_controller(
-        padded,
-        data,
-        normalize_over="all_rows",
-        whiten_execution_padding=whiten_padding,
-    )
-    _, valid = asyncio.run(ctrl._advantage_stage(padded))
-    assert valid
-    real = torch.tensor([1.0] * 5 + [0.0] * 3)
-    # With whiten_execution_padding the row-0 copies join whitening; padding
-    # never trains.
-    expected, _ = ctrl._advantage_estimator.compute_advantage(
-        prompt_ids=None,
-        rewards=inputs["total_reward"].float(),
-        mask=inputs["token_mask"]
-        * (torch.ones(8) if whiten_padding else real).unsqueeze(-1),
-        values=inputs["values"],
-    )
-    expected = expected * inputs["token_mask"] * real.unsqueeze(-1)
-    torch.testing.assert_close(data["advantages"], expected)
-    assert data["advantages"][5:].count_nonzero() == 0
-
-
 def test_forest_objective_accepts_ppo_gae_only() -> None:
     validate_forest_objective(PPOConfig(), ClippedPGLossConfig())
     with pytest.raises(ValueError, match="ppo.adv_estimator.name"):
         validate_forest_objective(
-            PPOConfig(adv_estimator={"name": "raw_reward"}), ClippedPGLossConfig()
+            PPOConfig(adv_estimator=GAEConfig(name="raw_reward")), ClippedPGLossConfig()
         )
     with pytest.raises(ValueError, match="ppo.use_dynamic_sampling"):
         validate_forest_objective(
@@ -1061,11 +1059,8 @@ def test_forest_objective_accepts_ppo_gae_only() -> None:
         )
 
 
-@pytest.mark.parametrize("exclude_router_rows", [False, True])
 @pytest.mark.parametrize("forest", [False, True])
-def test_critic_takes_every_forest_row_as_one_step(
-    forest: bool, exclude_router_rows: bool
-) -> None:
+def test_critic_takes_every_forest_row_as_one_step(forest: bool) -> None:
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
     if not forest:
         tags = [{GROUP_ID_TAG: "a"} for _ in meta.sample_ids]
@@ -1078,19 +1073,10 @@ def test_critic_takes_every_forest_row_as_one_step(
     ctrl._value.train_from_meta.return_value = {}
     ctrl._value_loss_fn = object()
     ctrl._algo_cfg = SimpleNamespace(value_training_mode="whole_batch")
-    ctrl._router_excluded_fields = (
-        (ROUTER_EXCLUDED_ROWS,) if forest and exclude_router_rows else ()
-    )
     asyncio.run(ctrl._value_train_epochs([meta], num_epochs=2))
     calls = ctrl._value.train_from_meta.call_args_list
     assert len(calls) == 2
     assert {call.kwargs["gbs"] for call in calls} == {meta.size if forest else None}
-    # Critics fetch the rows their routers must not count only when opted in.
-    assert {call.kwargs["train_fields"] for call in calls} == {
-        (*DP_VALUE_TRAIN_FIELDS, ROUTER_EXCLUDED_ROWS)
-        if forest and exclude_router_rows
-        else DP_VALUE_TRAIN_FIELDS
-    }
 
 
 @pytest.mark.parametrize("filtering", [False, True])
@@ -1151,7 +1137,7 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
-        token_capture=TokenCaptureConfig(forest_training=True),
+        token_capture=TokenCaptureConfig(forest=ForestConfig(enabled=True)),
     )
     stage_config = AdvantageStageConfig.from_master_config(master_config)
     assert stage_config.is_ppo and not stage_config.shardable

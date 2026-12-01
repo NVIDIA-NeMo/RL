@@ -44,6 +44,8 @@ ROLLOUT_SNAPSHOT_MANIFEST_FILENAME = "manifest.json"
 
 _SNAPSHOT_RE = re.compile(r"snapshot_(\d+)")
 _TMP_SNAPSHOT_RE = re.compile(r"tmp_snapshot_(\d+)")
+# Staged beside the checkpoint directory's step_N folders, not under one.
+_STAGED_SNAPSHOT_PREFIX = "tmp_rollout_snapshot_step_"
 _TRASH_SNAPSHOT_RE = re.compile(r"trash_snapshot_(\d+)")
 
 # A bootstrap fingerprint is fail-closed: every config value participates unless
@@ -75,6 +77,9 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
         "policy.scheduler",
         "rollout_checkpointing",
         "rollout_recovery.gym_prepare_timeout_s",
+        "rollout_recovery.prefix_read_max_rows",
+        "rollout_recovery.prefix_write_max_rows",
+        "rollout_recovery.prefix_write_max_tokens",
         "token_capture.capture_dir",
         "token_capture.control_auth_token",
         "token_capture.control_timeout_s",
@@ -350,12 +355,25 @@ def _normalize_capture_reward_config(dumped: dict[str, Any]) -> None:
     capture = dumped.get("token_capture")
     if capture is None or not capture["enabled"]:
         return
+    forest = capture["forest"]
     settings = CaptureRewardSettings.from_configs(
         RewardPenaltyConfig.model_validate(dumped["reward_penalties"]),
         get_effort_config(dumped["env"]),
         get_nemo_gym_thinking_tags(dumped["env"]),
+        forest_penalty_scope=forest["penalty_scope"] if forest["enabled"] else None,
     ).to_state()
     dumped["reward_penalties"] = settings["penalties"]
+    if forest["enabled"]:
+        # The scope only matters while a token penalty runs.
+        forest["penalty_scope"] = settings.get("forest_penalty_scope")
+    # verbose is a logging switch the length sidecar already excludes from its
+    # semantic compare; drop it from the bootstrap identity too so a verbose-only
+    # change does not reject the restart before that compare runs.
+    grpo = dumped.get("grpo")
+    if grpo is not None:
+        length_penalty = grpo.get("length_penalty")
+        if length_penalty is not None:
+            length_penalty.pop("verbose", None)
     gym = dumped["env"].get("nemo_gym")
     if gym is not None:
         gym.pop("effort_levels", None)
@@ -567,6 +585,34 @@ def prepare_snapshot_paths(anchor: Path) -> tuple[Path, Path, int]:
     if tmp_path.exists():
         shutil.rmtree(tmp_path)
     tmp_path.mkdir(parents=True)
+    return tmp_path, final_path, sequence
+
+
+def prepare_staged_snapshot_path(checkpoint_dir: Path, step: int) -> Path:
+    """Allocate a snapshot directory beside the checkpoints, before step_N exists.
+
+    The deadline snapshot is written while step_N's policy weights are still
+    being written, so it cannot live under step_N yet. The directory is on the
+    same filesystem, so moving it under step_N later is a rename. Any staged
+    snapshot a killed run left behind is removed first.
+    """
+    for leftover in checkpoint_dir.glob(f"{_STAGED_SNAPSHOT_PREFIX}*"):
+        shutil.rmtree(leftover)
+    staged = checkpoint_dir / f"{_STAGED_SNAPSHOT_PREFIX}{step}"
+    staged.mkdir(parents=True)
+    return staged
+
+
+def adopt_staged_snapshot(staged: Path, anchor: Path) -> tuple[Path, Path, int]:
+    """Move a staged snapshot into the anchor's next temporary snapshot slot.
+
+    Returns:
+        The temporary and final snapshot paths and the sequence number, as
+        ``prepare_snapshot_paths`` does; the caller then publishes as usual.
+    """
+    tmp_path, final_path, sequence = prepare_snapshot_paths(anchor)
+    tmp_path.rmdir()
+    os.rename(staged, tmp_path)
     return tmp_path, final_path, sequence
 
 

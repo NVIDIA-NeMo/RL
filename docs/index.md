@@ -79,11 +79,11 @@ Measure model and agent capabilities with repeatable benchmarks and custom evalu
 Configure and launch NeMo RL on multi-node Slurm or Kubernetes clusters for distributed computing.
 :::
 
-:::{grid-item-card} {octicon}`workflow` Managed Dynamo Generation
+:::{grid-item-card} {octicon}`workflow` Dynamo Serving
 :link: guides/dynamo-generation
 :link-type: doc
 
-Run a fixed Dynamo vLLM fleet with NCCL refit and W&B telemetry inside a Slurm Ray allocation.
+Serve the SingleController's non-colocated vLLM generation through Dynamo's frontend and KV-aware router with `dynamo: true`.
 :::
 
 ::::
@@ -335,6 +335,7 @@ guides/grpo-audio.md
 guides/grpo-audio-visual.md
 guides/rm.md
 guides/environments.md
+guides/mm-coding.md
 guides/deepseek.md
 guides/models/index.md
 model-quirks.md
@@ -348,6 +349,7 @@ guides/yarn-long-context.md
 guides/xtoken-off-policy-distillation.md
 guides/refit.md
 guides/checkpoint-engine-refit.md
+guides/persistent-jit-caches.md
 guides/dynamo-generation.md
 guides/router-replay.md
 guides/sampler-replay.md
@@ -398,6 +400,7 @@ design-docs/checkpoint-engines.md
 design-docs/checkpointing.md
 design-docs/loss-functions.md
 design-docs/automodel-parallel-plan.md
+design-docs/automodel-single-controller-full-batch.md
 design-docs/training-backends.md
 design-docs/sequence-packing-and-dynamic-batching.md
 design-docs/env-vars.md
@@ -409,8 +412,10 @@ design-docs/nixl-data-plane.md
 design-docs/dspark-auxiliary-heads.md
 design-docs/media-token-validity-mask.md
 design-docs/automodel-context-parallel.md
+design-docs/automodel-pipeline-parallel.md
 design-docs/token-capture-ledger.md
 design-docs/dflash-draft-body.md
+design-docs/dspark-objectives.md
 design-docs/single-controller-rollout-checkpointing.md
 ```
 
