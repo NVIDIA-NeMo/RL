@@ -70,6 +70,8 @@ grpo:
     overlong_buffer_length: 4096     # Threshold before penalties apply (paper uses 4096)
     overlong_buffer_penalty: 1.0     # Penalty per excess token
     max_response_length: 20480       # Hard maximum generation length
+    clamp_overlong_penalty: false    # Optional: floor the penalty at -overlong_buffer_penalty
+    combine_stop_properly_and_overlong: false  # Optional: also apply it after stop_properly_penalty_coef
 ```
 
 **Key Parameters:**

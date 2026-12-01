@@ -757,3 +757,36 @@ def test_combine_stop_properly_and_overlong_validates_the_overlong_settings(
             stop_properly_penalty_coef=0.5,
             combine_stop_properly_and_overlong=True,
         )
+
+
+def test_combine_flag_without_stop_properly_coef_is_rejected():
+    with pytest.raises(ValidationError, match="needs stop_properly_penalty_coef"):
+        RewardShapingConfig(
+            enabled=True,
+            overlong_buffer_length=512,
+            overlong_buffer_penalty=1.0,
+            max_response_length=4096,
+            combine_stop_properly_and_overlong=True,
+        )
+
+
+def test_clamp_flag_ignored_by_truncation_mode_is_rejected():
+    with pytest.raises(ValidationError, match="has no effect"):
+        RewardShapingConfig(
+            enabled=True,
+            overlong_buffer_length=512,
+            overlong_buffer_penalty=1.0,
+            max_response_length=4096,
+            stop_properly_penalty_coef=0.5,
+            clamp_overlong_penalty=True,
+        )
+
+
+def test_combine_mode_error_does_not_suggest_the_truncation_penalty():
+    with pytest.raises(ValidationError) as error:
+        RewardShapingConfig(
+            enabled=True,
+            stop_properly_penalty_coef=0.5,
+            combine_stop_properly_and_overlong=True,
+        )
+    assert "or set stop_properly_penalty_coef" not in str(error.value)

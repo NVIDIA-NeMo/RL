@@ -71,7 +71,22 @@ class RewardShapingConfig(BaseModel, extra="allow"):
                     "[0, 1]. It scales a truncated row's reward."
                 )
             if not self.combine_stop_properly_and_overlong:
+                if self.clamp_overlong_penalty:
+                    raise ValueError(
+                        "reward_shaping.clamp_overlong_penalty=true has no effect "
+                        "while stop_properly_penalty_coef is set and "
+                        "combine_stop_properly_and_overlong is false, because the "
+                        "overlong penalty is skipped. Set "
+                        "combine_stop_properly_and_overlong=true or "
+                        "clamp_overlong_penalty=false."
+                    )
                 return self
+        elif self.combine_stop_properly_and_overlong:
+            raise ValueError(
+                "reward_shaping.combine_stop_properly_and_overlong=true needs "
+                "stop_properly_penalty_coef to be set; there is no truncation "
+                "penalty to combine with the overlong penalty."
+            )
 
         buffer_length = self.overlong_buffer_length
         buffer_penalty = self.overlong_buffer_penalty
@@ -93,8 +108,13 @@ class RewardShapingConfig(BaseModel, extra="allow"):
             raise ValueError(
                 f"reward_shaping is enabled but {', '.join(missing)} "
                 f"{'is' if len(missing) == 1 else 'are'} unset. DAPO overlong "
-                "shaping needs all three, or set stop_properly_penalty_coef to use "
-                "the truncation penalty instead."
+                "shaping needs all three"
+                + (
+                    "."
+                    if self.combine_stop_properly_and_overlong
+                    else ", or set stop_properly_penalty_coef to use the truncation "
+                    "penalty instead."
+                )
             )
 
         # The buffer is the divisor; non-positive values crash or invert the penalty.
