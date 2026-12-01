@@ -201,8 +201,8 @@ from nemo_rl.experience.reward_penalties import (
     capture_reward_result_tables,
 )
 from nemo_rl.experience.rollout_manager import (
-    NativeValidationRollout,
     RolloutOutcome,
+    ValidationRollout,
 )
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
@@ -1067,7 +1067,7 @@ class SingleControllerActor:
             )
         cfg = cast(GRPOConfig, self._algo_cfg)
         generation = self._master_config.policy["generation"]
-        validation = NativeValidationRollout(
+        validation = ValidationRollout(
             task_to_env=self._val_env_handles,
             num_generations_per_prompt=cfg.val_num_generations_per_prompt,
             sampling_params=GenerationSamplingParams(
@@ -1078,7 +1078,7 @@ class SingleControllerActor:
         )
         rewards: list[float] = []
         message_logs = []
-        total_length = 0.0
+        total_length: float | None = 0.0
         prompts_seen = 0
         max_inflight = self._async_cfg.max_inflight_prompts
         started_at = time.monotonic()
@@ -1112,9 +1112,13 @@ class SingleControllerActor:
                     rewards.extend(
                         float(completion.reward) for completion in record.completions
                     )
-                    total_length += record.rollout_metrics[
+                    mean_length = record.rollout_metrics.get(
                         "mean_gen_tokens_per_sample"
-                    ] * len(record.completions)
+                    )
+                    if mean_length is None:
+                        total_length = None
+                    elif total_length is not None:
+                        total_length += mean_length * len(record.completions)
                     message_logs.extend(
                         get_keys_from_message_log(
                             completion.message_log, ["role", "content"]

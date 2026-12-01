@@ -2162,7 +2162,7 @@ Depending on your data shape, you may want to change these values."""
         """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
 
         Gym captured none of its model calls, so there is no manifest to read.
-        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        SingleController validation reads the reward from ``full_result``.
         """
         return {
             "message_log": [],

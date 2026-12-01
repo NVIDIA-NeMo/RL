@@ -45,6 +45,7 @@ from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     RewardPenaltyConfig,
     _validate_seq_logprob_error_in_loss,
+    validate_gym_val_sampling,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -2358,14 +2359,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     if validation_enabled:
         if (
             not isinstance(algo_cfg, GRPOConfig)
-            or master_config.env.get("should_use_nemo_gym")
             or generation_cfg["backend"] != "vllm"
             or generation_cfg["colocated"]["enabled"]
             or generation_cfg.get("dynamo")
         ):
             raise NotImplementedError(
-                "SingleController validation requires GRPO with native environments "
-                "and direct, non-colocated vLLM generation"
+                "SingleController validation requires GRPO with direct, "
+                "non-colocated vLLM generation"
             )
         if (
             algo_cfg.val_batch_size is None
@@ -2379,9 +2379,12 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError("max_val_samples must be positive or null")
         allowed_metrics = {
             VALIDATION_ACCURACY_KEY,
-            VALIDATION_AVG_LENGTH_KEY,
             VALIDATION_NUM_SAMPLES_KEY,
         }
+        if should_use_nemo_gym(master_config):
+            validate_gym_val_sampling(generation_cfg)
+        else:
+            allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
         if algo_cfg.val_num_generations_per_prompt > 1:
             allowed_metrics.add(VALIDATION_PASS_K_KEY)
         for metric in (val_rank_metric, stop_metric):

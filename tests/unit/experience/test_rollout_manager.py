@@ -75,6 +75,7 @@ from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
     RolloutRetryPolicy,
     RolloutStats,
+    ValidationRollout,
     _nemo_gym_metric_namespace,
 )
 from nemo_rl.experience.rollout_recovery import (
@@ -1979,7 +1980,6 @@ def test_nemo_gym_build_inputs_stamps_logical_group_coordinates():
 
 
 def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
-    # The single controller trains on every rollout it collects, so none skips capture.
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 2
     extra_env_info = {
@@ -1991,6 +1991,47 @@ def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
 
     assert [NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY in row for row in rows] == [False, False]
     assert extra_env_info[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+
+
+def test_nemo_gym_validation_reads_reward_without_capture(monkeypatch):
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 3
+    impl._task_to_env = {"nemo_gym": None}
+    impl._next_nemo_gym_task_index = 0
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollout_manager.as_nemo_gym_shard_set",
+        lambda _: SimpleNamespace(pick_handle_for_group=lambda _: None),
+    )
+
+    async def stream(_handle, rows, results, _shaping, count, _timer, **_kwargs):
+        assert count == 2
+        for i, row in enumerate(rows):
+            assert row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+            assert row[NEMO_GYM_MODEL_SAMPLING_KEY]["temperature"] == 0.7
+            results[i] = {
+                "receipt": None,
+                "message_log": [],
+                "full_result": {
+                    "reward": i,
+                    "response": {"usage": {"output_tokens": i + 2}},
+                },
+            }
+
+    monkeypatch.setattr(impl, "_stream_rows", stream)
+    record = _run(
+        impl.run_validation_rollout(
+            {"idx": 0, "message_log": [], "extra_env_info": {}},
+            ValidationRollout(
+                task_to_env={},
+                num_generations_per_prompt=2,
+                sampling_params=GenerationSamplingParams(
+                    temperature=0.7, top_p=1.0, top_k=None
+                ),
+            ),
+        )
+    )
+    assert [completion.reward for completion in record.completions] == [0.0, 1.0]
+    assert record.rollout_metrics["mean_gen_tokens_per_sample"] == 2.5
 
 
 def test_nemo_gym_build_inputs_preserves_explicit_group_identity():

@@ -1820,7 +1820,6 @@ def setup_single_controller(
     # ==========================
     # Setup Dataset & Environments
     # ==========================
-    # TODO: add validate dataset wiring.
     use_nemo_gym = should_use_nemo_gym(master_config)
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None

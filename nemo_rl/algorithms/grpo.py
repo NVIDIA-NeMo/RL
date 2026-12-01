@@ -689,6 +689,11 @@ def _validate_val_sampling(master_config: MasterConfig) -> None:
         "train sampling params is only supported for vLLM and TRT-LLM "
         "NeMo-Gym rollouts."
     )
+    validate_gym_val_sampling(generation_config)
+
+
+def validate_gym_val_sampling(generation_config: GenerationConfig) -> None:
+    """Ensure Gym HTTP requests distinguish train and validation top-k."""
     # NeMo-Gym requests carry only temperature/top_p; the vLLM and TRT-LLM
     # servers pin top_k to the train or validation profile, telling them apart
     # by those two.
@@ -4991,7 +4996,7 @@ def grpo_train(
 
 
 def aggregate_validation_metrics(
-    rewards: list[float], total_length_tokens: float, generations_per_prompt: int
+    rewards: list[float], total_length_tokens: float | None, generations_per_prompt: int
 ) -> dict[str, float]:
     """Compute rollout-weighted means and the fraction of prompts solved at K."""
     num_samples = len(rewards)
@@ -4999,10 +5004,9 @@ def aggregate_validation_metrics(
         return {VALIDATION_ACCURACY_KEY: 0.0, VALIDATION_AVG_LENGTH_KEY: 0.0}
 
     rewards_tensor = torch.tensor(rewards, dtype=torch.float32)
-    metrics = {
-        VALIDATION_ACCURACY_KEY: rewards_tensor.mean().item(),
-        VALIDATION_AVG_LENGTH_KEY: total_length_tokens / num_samples,
-    }
+    metrics = {VALIDATION_ACCURACY_KEY: rewards_tensor.mean().item()}
+    if total_length_tokens is not None:
+        metrics[VALIDATION_AVG_LENGTH_KEY] = total_length_tokens / num_samples
     if generations_per_prompt > 1:
         assert num_samples % generations_per_prompt == 0, (
             "Validation rewards must be divisible by grpo.val_num_generations_per_prompt"

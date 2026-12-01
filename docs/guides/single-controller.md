@@ -528,7 +528,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see [grpo_math_1B_sglang_single_controller.yaml](../../examples/configs/grpo_math_1B_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
-- [Training-time validation](#training-time-validation) is supported for GRPO with native environments and direct, non-colocated vLLM generation.
+- [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
 - (PPO without `token_capture.forest_training`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
   - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Configuration rejects non-finite bounds and requires `source_min < source_max`.
@@ -542,7 +542,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 
 ### Training-time validation
 
-Enable validation with a separate `data.validation` dataset or a dataset-provided validation split. The supported path uses GRPO, native environments, and direct, non-colocated vLLM generation. Validation runs on the refitted generator and uses its own rollouts.
+Enable validation with a separate `data.validation` dataset or a dataset-provided validation split. Validation runs on the refitted generator and uses its own rollouts. NeMo Gym validation rows skip token capture and use the environment reward. For Gym, `avg_length` uses the output token count reported by the environment response when available. Gym checkpoint ranking and early stopping can select `accuracy`, `num_samples`, or `pass_k` when multiple generations are enabled.
 
 | Setting | Behavior |
 | --- | --- |
