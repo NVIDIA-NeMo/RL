@@ -848,6 +848,20 @@ where $\sigma$ is the sample standard deviation (`correction=1`) of all valid re
 
 The option is rejected for other estimators, with `normalize_rewards: false`, and when set at all with `use_leave_one_out_baseline: false`, where $\sigma_i$ already covers the whole group. The default `null` keeps the per-rollout $\sigma_i$.
 
+### Reward standard deviation floor
+
+The exact-tie rule above leaves a group whose comparison rewards are nearly but not exactly equal to be divided by its tiny spread. With judge-graded rewards this is common: for $r = [0,\ 0.95,\ 0.95,\ 0.95,\ 0.95,\ 0.95,\ 0.95,\ 0.96]$, rollout 1's comparison rewards have $\sigma_1 \approx 0.0038$, so $A_1 \approx -252$. With the `grpo` or `gdpo` estimator, `adv_estimator.reward_std_floor` bounds the divisor from below:
+
+$$
+A_i = \frac{r_i - b_i}{\max(\sigma_i,\ \sigma_{\text{floor}}) + \epsilon}
+$$
+
+so every normalized advantage satisfies $|A_i| \le (\max_j r_j - \min_j r_j) / \sigma_{\text{floor}}$. With `reward_std_floor: 0.1`, rollout 1 above gets $A_1 \approx -9.51$. Rows whose $\sigma_i$ is at least the floor are unchanged.
+
+The floor replaces the exact-tie rule rather than adding to it: a row whose comparison rewards are all equal, or whose $\sigma_i$ is NaN, is divided by the floor instead of being left on the raw reward scale. In the first example, rollout 1 gets $A_1 = -0.95 / 0.1 = -9.5$ instead of $-0.95$, the same scale as the near-tie case. Pair the floor with `advantage_clip_low`/`advantage_clip_high` to cap these rows further; the clip applies after the division. The floor composes with `full_group_std` (it bounds the shared $\sigma$, and a group whose valid rewards are all equal still gets zero advantages) and with `grpo.agent_overrides` (it applies only to rows that are normalized). Under Forest training it applies once per logical rollout, before the advantage is copied to the rollout's segments.
+
+The option must be a positive number, is rejected for estimators other than `grpo` and `gdpo`, and needs `normalize_rewards: true` or an `agent_overrides` entry that turns normalization on. The default `null` disables it.
+
 ## Metrics
 This feature is controlled by the parameters `wandb_name` and `tb_name`. We track a few metrics during training for scientific experimentation and to validate correctness as the run progresses.
 
