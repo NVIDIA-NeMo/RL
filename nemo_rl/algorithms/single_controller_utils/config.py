@@ -752,8 +752,8 @@ class ForestConfig(BaseModel, extra="allow"):
     selection_policy: str = "returned_history"
     # Which segments the token-level reward penalties (unwanted tokens,
     # malformed think tags) check.
-    # scored_segment: only the segment holding the scored call (default).
-    # all_segments: every segment; a hit in any of them zeroes the owner's reward.
+    # scored_segment: the scored segment up to the scored call, inclusive (default).
+    # all_segments: also every other segment in full; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
 

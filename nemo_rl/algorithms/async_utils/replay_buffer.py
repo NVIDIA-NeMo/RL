@@ -165,7 +165,7 @@ def validate_forest_checkpoint_metadata(
     schema = metadata.get("rollout_recovery_schema_version")
     if forest_training and type(schema) is int and schema < 5:
         raise ValueError(
-            "forest_training needs rollout recovery schema >= 5; "
+            "token_capture.forest.enabled needs rollout recovery schema >= 5; "
             f"checkpoint has schema {schema}. Start a fresh run."
         )
     if "forest_training" not in metadata:
@@ -173,7 +173,7 @@ def validate_forest_checkpoint_metadata(
         if forest_training or (type(schema) is int and schema >= 5):
             raise ValueError(
                 "Checkpoint is missing forest_training compatibility metadata; "
-                f"schema={schema!r}, current forest_training={forest_training}. "
+                f"schema={schema!r}, current token_capture.forest.enabled={forest_training}. "
                 "Start a fresh run."
             )
         return
