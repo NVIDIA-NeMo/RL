@@ -409,6 +409,10 @@ class MegatronCheckpointConfig(TypedDict, total=False):
     # Applied by NeMo RL, not passed to Bridge: threads per rank reading torch_dist
     # checkpoint files on load (nemo_rl/models/megatron/ckpt_parallel_read.py); 1 = off.
     parallel_read_threads: int
+    # Applied by NeMo RL (default true). False resumes the weights only: the optimizer
+    # and its LR scheduler start fresh, e.g. to continue another run's weights at a
+    # different LR, whose saved param groups cannot be matched.
+    load_optim: bool
 
 
 class MegatronConfig(TypedDict):
