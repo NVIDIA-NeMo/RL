@@ -30,7 +30,7 @@ jobs:
       protected-handoff: ${{ steps.route.outputs.protected-handoff }}
     steps:
       - id: route
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/verify-review-context@7cd170039b236e6a92d5cfe8307c077f8c81c84a
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/verify-review-context@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
         with:
           operation: reviewer-handoff
 
@@ -43,7 +43,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
     with:
       protected-pr-app: true
       use-mirror-codeowners: true
