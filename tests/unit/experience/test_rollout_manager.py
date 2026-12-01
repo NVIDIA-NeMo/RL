@@ -62,6 +62,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     Completion,
     PromptGroupRecord,
@@ -180,11 +181,13 @@ def test_generate_response_forwards_vllm_inputs(
                 "vllm_content": "rendered prompt",
                 "vllm_multi_modal_data": {"image": native_image},
             },
+            output_caps=[12],
             sampling_params=sampling_params,
         )
     )
 
     generation_data = captured["data"]
+    assert generation_data["max_new_tokens_for_sample"] == [12]
     if sampling_params is None:
         assert "sampling_params" not in generation_data
     else:
@@ -218,7 +221,9 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
         _stop_strings,
         *,
         native_generation_data=None,
+        output_caps=None,
     ):
+        assert output_caps is None
         calls.append(dict(native_generation_data or {}))
         return (
             {
@@ -249,6 +254,7 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
         "nemo_rl.experience.rollout_manager.calculate_rewards", calculate_rewards
     )
     manager = object.__new__(AsyncRolloutImpl)
+    manager._policy_generation = None
     manager._generate_response = generate_response
     manager._tokenizer = _Tokenizer()
     manager._task_to_env = {}
@@ -1970,6 +1976,21 @@ def test_nemo_gym_build_inputs_stamps_logical_group_coordinates():
     assert [row[NEMO_GYM_GROUP_ATTEMPT_KEY] for row in rows] == [0, 0, 0]
     assert [row[NEMO_GYM_ROLLOUT_INDEX_KEY] for row in rows] == [0, 1, 2]
     assert [row["_rowidx"] for row in rows] == [0, 1, 2]
+
+
+def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
+    # The single controller trains on every rollout it collects, so none skips capture.
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    extra_env_info = {
+        "responses_create_params": {},
+        NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True,
+    }
+
+    rows = impl._build_inputs({"extra_env_info": extra_env_info}, task_index=7)
+
+    assert [NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY in row for row in rows] == [False, False]
+    assert extra_env_info[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
 
 
 def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
