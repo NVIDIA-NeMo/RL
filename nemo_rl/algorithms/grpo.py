@@ -146,6 +146,7 @@ from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -1927,10 +1928,7 @@ def setup(
 
         configure_vllm_for_router_replay(policy_config)
         vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
-
-        ## make vllm hf overrides match the training policy
-        # Copy: real quant adds quantization_config without touching the policy's.
-        vllm_kwargs["hf_overrides"] = dict(policy_config.get("hf_config_overrides", {}))
+        merge_vllm_hf_overrides(vllm_kwargs, policy_config)
 
         # Real-quant vLLM loads the policy-exported ModelOpt config, so the
         # policy is built first rather than in parallel with generation.

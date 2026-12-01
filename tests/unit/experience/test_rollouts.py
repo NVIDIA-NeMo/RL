@@ -740,9 +740,10 @@ class _CapturingSyncVllmGeneration:
             {
                 "input_ids": data["input_ids"].clone(),
                 "input_lengths": data["input_lengths"].clone(),
-                "vllm_content": list(data["vllm_content"]),
-                "vllm_multi_modal_data": data["vllm_multi_modal_data"],
+                "vllm_content": list(data.get("vllm_content", [])),
+                "vllm_multi_modal_data": data.get("vllm_multi_modal_data"),
                 "has_policy_media": "pixel_values" in data,
+                "max_new_tokens_for_sample": data.get("max_new_tokens_for_sample"),
             }
         )
         input_lengths = data["input_lengths"].to(dtype=torch.long)
@@ -923,6 +924,7 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
         *,
         sample_multimodal_data=None,
         deduplicate_multimodal_data=False,
+        sample_extra_env_info=None,
     ):
         calls.append(
             {
@@ -1001,6 +1003,89 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
     ]
     # Without this the two parametrized legs assert exactly the same thing.
     assert [call["dedup"] for call in calls] == [deduplicate_multimodal_data] * 2
+
+
+def _run_capped_async_rollout(monkeypatch, generation):
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards",
+        lambda batch, task_to_env: EnvironmentReturn(
+            observations=[{"role": "user", "content": "done"}],
+            metadata=[{"max_new_tokens_for_sample": 4}],
+            next_stop_strings=[None],
+            rewards=torch.tensor([0.0]),
+            terminateds=torch.tensor([True]),
+            answers=[None],
+        ),
+    )
+    run_async_multi_turn_rollout(
+        policy_generation=generation,
+        input_batch=BatchedDataDict(
+            {
+                "message_log": [
+                    [{"role": "user", "content": "", "token_ids": torch.tensor([1])}]
+                ],
+                "extra_env_info": [{"max_new_tokens_for_sample": 4}],
+                "task_name": ["capped"],
+                "stop_strings": [None],
+                "idx": [0],
+            }
+        ),
+        tokenizer=_DummyTokenizer(),
+        task_to_env={},
+        max_seq_len=32,
+        max_rollout_turns=1,
+    )
+
+
+def test_async_rollout_forwards_output_caps_to_vllm(monkeypatch):
+    generation = _CapturingAsyncVllmGeneration()
+    _run_capped_async_rollout(monkeypatch, generation)
+    assert generation.generation_input["max_new_tokens_for_sample"] == [4]
+
+
+def test_sync_rollout_forwards_output_caps_to_vllm(monkeypatch):
+    generation = _CapturingSyncVllmGeneration()
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards",
+        lambda batch, task_to_env: EnvironmentReturn(
+            observations=[{"role": "user", "content": "done"}] * 2,
+            metadata=[None, None],
+            next_stop_strings=[None, None],
+            rewards=torch.zeros(2),
+            terminateds=torch.tensor([True, True]),
+            answers=[None, None],
+        ),
+    )
+    run_multi_turn_rollout(
+        policy_generation=generation,
+        input_batch=BatchedDataDict(
+            {
+                "message_log": [
+                    [{"role": "user", "content": "", "token_ids": torch.tensor([1])}]
+                    for _ in range(2)
+                ],
+                "extra_env_info": [{"max_new_tokens_for_sample": 4}, {}],
+                "task_name": ["capped", "uncapped"],
+                "stop_strings": [None, None],
+                "idx": [0, 1],
+            }
+        ),
+        tokenizer=_DummyTokenizer(),
+        task_to_env={},
+        max_seq_len=32,
+        max_rollout_turns=1,
+    )
+    assert [call["max_new_tokens_for_sample"] for call in generation.calls] == [
+        [4, None]
+    ]
+
+
+def test_async_rollout_rejects_output_caps_on_non_vllm_backends(monkeypatch):
+    generation = _CapturingAsyncVllmGeneration()
+    generation.cfg = {"backend": "megatron"}
+    with pytest.raises(ValueError, match="only supported by the vLLM"):
+        _run_capped_async_rollout(monkeypatch, generation)
+    assert generation.generation_input is None
 
 
 def test_generate_responses_async_requires_sglang_opt_in():

@@ -76,6 +76,7 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -590,9 +591,9 @@ def setup(
 
     if backend == "vllm":
         generation_config = cast(VllmConfig, generation_config)
-        vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
-        # Copy: real quant adds quantization_config without touching the policy's.
-        vllm_kwargs["hf_overrides"] = dict(policy_config.get("hf_config_overrides", {}))
+        merge_vllm_hf_overrides(
+            generation_config.setdefault("vllm_kwargs", {}), policy_config
+        )
 
     # Real-quant vLLM loads the policy-exported ModelOpt config, so the policy
     # is built first.
