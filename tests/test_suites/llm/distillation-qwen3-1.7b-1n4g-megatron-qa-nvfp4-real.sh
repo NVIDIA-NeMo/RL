@@ -37,25 +37,27 @@ uv run examples/run_distillation.py \
 # Convert tensorboard logs to json
 uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
-# Only run metrics if the target step is reached
-if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | map(tonumber) | max' $JSON_METRICS) -ge $MAX_STEPS ]]; then
-    if ! grep -q "quantization=modelopt" "$RUN_LOG"; then
-        echo "FAIL: vLLM did not load a native ModelOpt quantization method"
-        exit 1
-    fi
-    if grep -q "FakeQuantWorker" "$RUN_LOG"; then
-        echo "FAIL: real-quant run unexpectedly used FakeQuantWorker"
-        exit 1
-    fi
-
-    uv run tests/check_metrics.py $JSON_METRICS \
-        'data["train/loss"]["1"] > 0' \
-        'data["train/loss"]["1"] < 0.10' \
-        'data["train/loss"]["25"] < 0.07' \
-        'mean(data["train/loss"], -6, -1) < 0.07' \
-        '(data["train/loss"]["1"] - mean(data["train/loss"], -6, -1)) / data["train/loss"]["1"] > 0.20' \
-        'mean(data["timing/train/total_step_time"], -6, -1) < 30'
-
-    # Clean up checkpoint directory after successful run to save space.
-    rm -rf "$CKPT_DIR"
+MAX_RECORDED_STEP=$(jq -r 'if has("train/loss") then (."train/loss" | keys | map(tonumber) | max // 0) else 0 end' "$JSON_METRICS")
+if [[ $MAX_RECORDED_STEP -lt $MAX_STEPS ]]; then
+    echo "[ERROR] Expected train/loss through step $MAX_STEPS, found step $MAX_RECORDED_STEP"
+    exit 1
 fi
+if ! grep -q "quantization=modelopt" "$RUN_LOG"; then
+    echo "FAIL: vLLM did not load a native ModelOpt quantization method"
+    exit 1
+fi
+if grep -q "FakeQuantWorker" "$RUN_LOG"; then
+    echo "FAIL: real-quant run unexpectedly used FakeQuantWorker"
+    exit 1
+fi
+
+uv run tests/check_metrics.py $JSON_METRICS \
+    'data["train/loss"]["1"] > 0' \
+    'data["train/loss"]["1"] < 0.10' \
+    'data["train/loss"]["25"] < 0.07' \
+    'mean(data["train/loss"], -6, -1) < 0.07' \
+    '(data["train/loss"]["1"] - mean(data["train/loss"], -6, -1)) / data["train/loss"]["1"] > 0.20' \
+    'mean(data["timing/train/total_step_time"], -6, -1) < 30'
+
+# Clean up checkpoint directory after successful run to save space.
+rm -rf "$CKPT_DIR"
