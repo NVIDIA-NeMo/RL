@@ -1619,16 +1619,23 @@ def setup_single_controller(
                 UserWarning,
                 stacklevel=2,
             )
-    exit_drain_max_s = master_config.checkpointing.exit_drain_max_s
-    # Only in_order stamps the next batch target_step == trainer_version, which the
-    # exit drain waits on. CheckpointingConfig checks the checkpointing prerequisites.
-    if exit_drain_max_s is not None and not isinstance(
-        master_config.async_rl.sampler, InOrderSamplerConfig
+    # The time-guard options read the next step's batch: exit drain waits for it to
+    # complete, and the projection keys on whether it already has. Only in_order
+    # stamps that batch as target_step == trainer_version. The checkpointing
+    # prerequisites are checked by CheckpointingConfig itself.
+    checkpointing_cfg = master_config.checkpointing
+    exit_drain_max_s = checkpointing_cfg.exit_drain_max_s
+    for option, enabled in (
+        ("exit_drain_max_s", exit_drain_max_s is not None),
+        ("ready_batch_projection", checkpointing_cfg.ready_batch_projection),
     ):
-        raise ValueError(
-            "checkpointing.exit_drain_max_s requires async_rl.sampler.name="
-            f"'in_order', got {master_config.async_rl.sampler.name!r}"
-        )
+        if enabled and not isinstance(
+            master_config.async_rl.sampler, InOrderSamplerConfig
+        ):
+            raise ValueError(
+                f"checkpointing.{option} requires async_rl.sampler.name="
+                f"'in_order', got {master_config.async_rl.sampler.name!r}"
+            )
     if exit_drain_max_s is not None and generation_config["colocated"]["enabled"]:
         # A colocated engine is stood down for the save, so nothing completes in a hold.
         raise ValueError(

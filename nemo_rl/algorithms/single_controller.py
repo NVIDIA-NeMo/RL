@@ -2852,6 +2852,33 @@ class SingleControllerActor:
         target = self._target_groups_for_step(target_step)
         return self._buffer.ready_count_for_target_step(target_step), target
 
+    def _step_rollout_wait_s(self) -> Optional[float]:
+        """Seconds the current step's trainer spent waiting for rollouts.
+
+        The step's ``exposed_generation`` total, logged as
+        ``timing/train/exposed_generation``: the timer is reset after every step, so
+        before that reset it holds only this step's selection waits. None if the step
+        never selected.
+        """
+        try:
+            return float(self._timer.reduce("exposed_generation", "sum"))
+        except KeyError:
+            return None
+
+    def _ready_batch_estimate_s(self) -> Optional[float]:
+        """Projected length of a step whose batch is already complete.
+
+        ``checkpointing.ready_batch_projection_margin`` times the mean, over this job's
+        steps, of each step's time less its rollout wait: what the next step still
+        costs when it need not wait for generation. None before any step of this job
+        has that measurement.
+        """
+        times = self._timeout.iteration_times_without_wait
+        if not times:
+            return None
+        margin = self._master_config.checkpointing.ready_batch_projection_margin
+        return margin * statistics.fmean(times)
+
     async def _hold_save_for_next_batch(self) -> tuple[float, str]:
         """Hold the time-guard checkpoint until the next step's batch is complete.
 
@@ -3988,7 +4015,9 @@ class SingleControllerActor:
                 if not skipped_step:
                     self._consumed_samples += groups_dispatched
                     self._total_valid_tokens += step_metrics.get("global_valid_toks", 0)
-                self._timeout.mark_iteration()
+                # With the step's rollout wait, which the ready-batch projection leaves
+                # out of the next step's cost.
+                self._timeout.mark_iteration(wait_s=self._step_rollout_wait_s())
 
                 is_last_step = self._train_steps >= self._algo_cfg.max_num_steps or (
                     self._rollout_exhausted.is_set() and len(self._buffer) == 0
@@ -4006,22 +4035,50 @@ class SingleControllerActor:
                     )
                 )
                 exit_drain_max_s = self._master_config.checkpointing.exit_drain_max_s
+                ready_batch_projection = (
+                    self._master_config.checkpointing.ready_batch_projection
+                )
                 guard_enabled = self._timeout.last_save_time != math.inf
-                # The next step's batch as (ready groups, groups it needs), read once
-                # for the guard line. The last step has no next batch.
+                # The next step's batch as (ready groups, groups it needs), read once,
+                # before the guard decides: the ready-batch projection keys on it, and
+                # the guard line reports it. The last step has no next batch.
                 read_next_batch = (
-                    exit_drain_max_s is not None and not is_last_step and guard_enabled
+                    (exit_drain_max_s is not None or ready_batch_projection)
+                    and not is_last_step
+                    and guard_enabled
                 )
                 next_batch: Optional[tuple[int, int]] = None
                 next_batch_error: Optional[str] = None
                 if read_next_batch:
                     try:
                         next_batch = self._next_batch_readiness()
-                    # A log line may not fail a step.
+                    # Neither a log line nor a projection may fail a step: an unread
+                    # batch counts as incomplete.
                     except Exception as error:
                         next_batch_error = type(error).__name__
+                # Ready-batch projection: a next step whose batch is already complete
+                # costs only its non-generation part, so project that (with a margin)
+                # rather than mean_iter, which includes this job's rollout waits. With
+                # the batch incomplete, or no measurement yet, the guard keeps
+                # mean_iter, as without the option.
+                ready_batch_estimate_s = (
+                    self._ready_batch_estimate_s() if ready_batch_projection else None
+                )
+                projection_s: Optional[float] = None
+                if next_batch is not None and next_batch[0] >= next_batch[1]:
+                    projection_s = ready_batch_estimate_s
                 # Call once per step and reuse the bool.
-                should_save_by_timeout = self._timeout.check_save()
+                should_save_by_timeout = self._timeout.check_save(
+                    next_iteration_s=projection_s
+                )
+                if ready_batch_projection:
+                    step_metrics["time_guard_ready_batch_projection_used"] = float(
+                        projection_s is not None
+                    )
+                    if ready_batch_estimate_s is not None:
+                        step_metrics["time_guard_ready_batch_estimate_s"] = (
+                            ready_batch_estimate_s
+                        )
                 if guard_enabled:
                     # The inputs of the guard's decision, so a job that stopped early
                     # (or late) can be audited from its log alone.
@@ -4029,11 +4086,14 @@ class SingleControllerActor:
                     mean_iteration_s = (
                         statistics.fmean(iteration_times) if iteration_times else 0.0
                     )
+                    projected_s = (
+                        mean_iteration_s if projection_s is None else projection_s
+                    )
                     elapsed_s = self._timeout.elapsed_s()
                     guard_line = (
                         f"time_guard: step={self._train_steps} "
                         f"elapsed={elapsed_s:.0f}s mean_iter={mean_iteration_s:.0f}s "
-                        f"projected_end={elapsed_s + mean_iteration_s:.0f}s "
+                        f"projected_end={elapsed_s + projected_s:.0f}s "
                         f"budget={self._timeout.last_save_time:.0f}s "
                         f"fire={should_save_by_timeout}"
                     )
@@ -4042,6 +4102,12 @@ class SingleControllerActor:
                             f" next_batch_ready={next_batch[0]}/{next_batch[1]}"
                             if next_batch is not None
                             else f" next_batch_ready=unavailable ({next_batch_error})"
+                        )
+                    if ready_batch_projection:
+                        guard_line += (
+                            " projection=mean_iter"
+                            if projection_s is None
+                            else f" projection=ready_batch est={projection_s:.0f}s"
                         )
                     print(guard_line, flush=True)
                 will_save_checkpoint = self._master_config.checkpointing.enabled and (

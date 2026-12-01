@@ -166,6 +166,11 @@ checkpointing:
   # save up to this many seconds until the next step's batch is complete, so the
   # next job restores it instead of regenerating it. null disables the hold.
   exit_drain_max_s: null
+  # SingleController only: when the next step's batch is already complete, project
+  # it as ready_batch_projection_margin x this job's mean step time less rollout
+  # wait, instead of the mean step time.
+  ready_batch_projection: false
+  ready_batch_projection_margin: 1.25
 
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"

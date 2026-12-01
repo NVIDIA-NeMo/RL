@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""SingleController ``checkpoint_must_save_by`` guard: the exit drain.
+"""SingleController ``checkpoint_must_save_by`` guard: exit drain and projections.
 
 These drive the real train pump in-process with the fakes from
 test_checkpointing.py, so every save and loop exit goes through the pump's
@@ -21,6 +21,8 @@ ordinary guard path.
 from __future__ import annotations
 
 import asyncio
+import re
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest.mock import MagicMock, patch
@@ -392,6 +394,292 @@ class TestExitDrain:
         assert _step_dir_names(tmp_path / "checkpoints") == set()
 
 
+# ── ready-batch projection ───────────────────────────────────────────────────
+
+# A first step 8368s long, ending 8368s into a 12600s budget with the next batch
+# complete; 3100s of it was spent outside the rollout wait.
+_GUARD_BUDGET = "00:03:30:00"  # 12600s
+_FIRST_STEP_S = 8368.0
+_FIRST_STEP_ROLLOUT_WAIT_S = 5268.0
+
+
+def _stage_first_step(
+    *,
+    elapsed_s: float = _FIRST_STEP_S,
+    step_s: float = _FIRST_STEP_S,
+    rollout_wait_s: float = _FIRST_STEP_ROLLOUT_WAIT_S,
+    no_rollout_wait_measurement: bool = False,
+) -> Callable[[Any], None]:
+    """Make the first step end ``elapsed_s`` into the job, ``step_s`` long.
+
+    ``rollout_wait_s`` of the step is spent in exposed_generation. The guard's clock
+    is shifted back instead of patching time.time, so every other clock the pump
+    reads stays real; the step's own few real milliseconds land on top.
+    """
+
+    def seed(actor: Any) -> None:
+        actor._logger = MagicMock()
+        now = time.time()
+        actor._timeout.start_time = now - elapsed_s
+        actor._timeout.previous_iteration_time = now - step_s
+        # The step's own selection waits add to this, as a real step's would.
+        actor._timer.record("exposed_generation", rollout_wait_s)
+        if no_rollout_wait_measurement:
+            actor._step_rollout_wait_s = lambda: None
+
+    return seed
+
+
+def _guard_fields(out: str, step: int) -> dict[str, str]:
+    """Return the key=value fields of the time_guard decision line for ``step``."""
+    lines = [
+        line
+        for line in out.splitlines()
+        if line.startswith(f"time_guard: step={step} ")
+    ]
+    assert len(lines) == 1, f"expected one guard line for step {step}: {lines}"
+    return dict(re.findall(r"(\w+)=(\S+)", lines[0]))
+
+
+def _seconds(field: str) -> float:
+    """Parse a guard-line duration such as ``3875s``."""
+    assert field.endswith("s"), field
+    return float(field[:-1])
+
+
+def _logged_at(actor: Any, prefix: str, step: int) -> dict[str, Any]:
+    """Return the metrics the mocked logger received under ``prefix`` for ``step``."""
+    logged = [
+        call.args[0]
+        for call in actor._logger.log_metrics.call_args_list
+        if call.kwargs.get("prefix") == prefix and call.kwargs.get("step") == step
+    ]
+    assert len(logged) == 1, f"expected one {prefix!r} log for step {step}"
+    return logged[0]
+
+
+class TestReadyBatchProjection:
+    """checkpointing.ready_batch_projection: project a ready batch without its wait.
+
+    Every case stages the same first step -- 8368s long, 5268s of it waiting for
+    rollouts, ending 8368s into a 12600s budget -- so mean_iter projects 16736s
+    and fires, while 1.25 x the 3100s outside the wait projects 12243s and does not.
+    Whichever projection is used, the save and the loop exit go through the
+    pump's ordinary guard path.
+    """
+
+    @staticmethod
+    def _config(tmp_path: Path, **overrides: Any) -> MasterConfig:
+        kwargs: dict[str, Any] = {
+            "max_num_steps": 2,
+            "save_period": 100,
+            "checkpoint_must_save_by": _GUARD_BUDGET,
+            "ready_batch_projection": True,
+        }
+        kwargs.update(overrides)
+        return _actor_master_config(tmp_path, **kwargs)
+
+    def test_off_keeps_mean_iter_decision(self, tmp_path, capsys):
+        mc = self._config(tmp_path, ready_batch_projection=False)
+        buffer = _FakeTQBuffer(ready_counts=[2])
+
+        actor = _run_train_pump(
+            mc, _make_actor_args(tq_buffer=buffer), seed=_stage_first_step()
+        )
+
+        # mean_iter fires on step 1 although the batch is ready.
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        assert buffer.ready_count_calls == []
+        fields = _guard_fields(capsys.readouterr().out, step=1)
+        assert fields["fire"] == "True"
+        assert _seconds(fields["projected_end"]) == pytest.approx(
+            2 * _FIRST_STEP_S, abs=2
+        )
+        assert "projection" not in fields
+        assert "next_batch_ready" not in fields
+        train = _logged_at(actor, "train", step=1)
+        assert not any(name.startswith("time_guard_") for name in train)
+
+    @pytest.mark.parametrize(
+        ("elapsed_s", "fire", "steps", "checkpoints"),
+        [
+            # 8368 + 1.25 * 3100 = 12243 < 12600: step 2 runs (and, as the last
+            # step, saves).
+            pytest.param(_FIRST_STEP_S, "False", 2, {"step_2"}, id="fits"),
+            # 9000 + 3875 = 12875 >= 12600: the guard still fires, and saves.
+            pytest.param(9000.0, "True", 1, {"step_1"}, id="does_not_fit"),
+        ],
+    )
+    def test_ready_batch_projects_time_without_rollout_wait(
+        self,
+        tmp_path,
+        capsys,
+        elapsed_s: float,
+        fire: str,
+        steps: int,
+        checkpoints: set[str],
+    ):
+        mc = self._config(tmp_path)
+        buffer = _FakeTQBuffer(ready_counts=[2])
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_first_step(elapsed_s=elapsed_s),
+        )
+
+        assert actor._train_steps == steps
+        assert _step_dir_names(tmp_path / "checkpoints") == checkpoints
+        # Read once, for the batch the in_order sampler stamps for step 2.
+        assert buffer.ready_count_calls == [1]
+        fields = _guard_fields(capsys.readouterr().out, step=1)
+        assert fields["fire"] == fire
+        assert fields["next_batch_ready"] == "2/2"
+        assert fields["projection"] == "ready_batch"
+        assert _seconds(fields["mean_iter"]) == pytest.approx(_FIRST_STEP_S, abs=2)
+        est_s = _seconds(fields["est"])
+        assert est_s == pytest.approx(1.25 * 3100.0, abs=2)
+        assert _seconds(fields["projected_end"]) == pytest.approx(
+            elapsed_s + est_s, abs=2
+        )
+        train = _logged_at(actor, "train", step=1)
+        assert train["time_guard_ready_batch_projection_used"] == 1.0
+        assert train["time_guard_ready_batch_estimate_s"] == pytest.approx(
+            1.25 * 3100.0, abs=1
+        )
+
+    def test_margin_scales_the_projection(self, tmp_path, capsys):
+        # 8368 + 2.0 * 3100 = 14568 >= 12600: the same step that fits at 1.25 fires.
+        mc = self._config(tmp_path, ready_batch_projection_margin=2.0)
+        buffer = _FakeTQBuffer(ready_counts=[2])
+
+        actor = _run_train_pump(
+            mc, _make_actor_args(tq_buffer=buffer), seed=_stage_first_step()
+        )
+
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        fields = _guard_fields(capsys.readouterr().out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["projection"] == "ready_batch"
+        assert _seconds(fields["est"]) == pytest.approx(2.0 * 3100.0, abs=2)
+
+    def test_incomplete_batch_keeps_mean_iter(self, tmp_path, capsys):
+        mc = self._config(tmp_path)
+        buffer = _FakeTQBuffer(ready_counts=[1])
+
+        actor = _run_train_pump(
+            mc, _make_actor_args(tq_buffer=buffer), seed=_stage_first_step()
+        )
+
+        # Step 2 would still wait for a rollout, so its time is not known to fit.
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        fields = _guard_fields(capsys.readouterr().out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["next_batch_ready"] == "1/2"
+        assert fields["projection"] == "mean_iter"
+        assert "est" not in fields
+        assert _seconds(fields["projected_end"]) == pytest.approx(
+            2 * _FIRST_STEP_S, abs=2
+        )
+        train = _logged_at(actor, "train", step=1)
+        assert train["time_guard_ready_batch_projection_used"] == 0.0
+        # Still reported, so the margin can be judged on steps that did not use it.
+        assert train["time_guard_ready_batch_estimate_s"] == pytest.approx(
+            1.25 * 3100.0, abs=1
+        )
+
+    def test_unreadable_batch_keeps_mean_iter(self, tmp_path, capsys):
+        mc = self._config(tmp_path)
+        buffer = _FakeTQBuffer(ready_counts=[2])
+        stage = _stage_first_step()
+
+        def seed(actor: Any) -> None:
+            stage(actor)
+            target_groups_for_step = actor._target_groups_for_step
+
+            def below_floor_for_step_1(step: int) -> int:
+                if step == 1:
+                    raise RuntimeError("injected: step 1 fell below the batch floor")
+                return target_groups_for_step(step)
+
+            actor._target_groups_for_step = below_floor_for_step_1
+
+        actor = _run_train_pump(mc, _make_actor_args(tq_buffer=buffer), seed=seed)
+
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        out = capsys.readouterr().out
+        assert "next_batch_ready=unavailable (RuntimeError)" in out
+        fields = _guard_fields(out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["projection"] == "mean_iter"
+
+    def test_no_measurement_keeps_mean_iter(self, tmp_path, capsys):
+        mc = self._config(tmp_path)
+        buffer = _FakeTQBuffer(ready_counts=[2])
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_first_step(no_rollout_wait_measurement=True),
+        )
+
+        # The batch is ready, but no step of this job has a time without its wait.
+        assert actor._timeout.iteration_times_without_wait == []
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        fields = _guard_fields(capsys.readouterr().out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["next_batch_ready"] == "2/2"
+        assert fields["projection"] == "mean_iter"
+        train = _logged_at(actor, "train", step=1)
+        assert train["time_guard_ready_batch_projection_used"] == 0.0
+        assert "time_guard_ready_batch_estimate_s" not in train
+
+    def test_mean_over_this_jobs_steps(self, tmp_path, capsys):
+        # Step 1 is staged; step 2 takes its real few milliseconds. Step 2's guard
+        # therefore projects 1.25 x mean(3100, ~0), and mean_iter half of 8368.
+        mc = self._config(tmp_path, max_num_steps=3)
+        buffer = _FakeTQBuffer(ready_counts=[2])
+
+        actor = _run_train_pump(
+            mc, _make_actor_args(tq_buffer=buffer), seed=_stage_first_step()
+        )
+
+        assert actor._train_steps == 3
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert fields["fire"] == "False"
+        assert fields["projection"] == "ready_batch"
+        assert _seconds(fields["est"]) == pytest.approx(1.25 * 3100.0 / 2, abs=2)
+        assert _seconds(fields["mean_iter"]) == pytest.approx(_FIRST_STEP_S / 2, abs=2)
+
+    def test_fired_guard_still_drains_and_saves(self, tmp_path, capsys):
+        # With exit drain also on, the batch is read once for both; a guard that
+        # fires on the ready-batch projection goes on to the unchanged drain.
+        mc = self._config(tmp_path, exit_drain_max_s=60.0)
+        buffer = _FakeTQBuffer(ready_counts=[2])
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_first_step(elapsed_s=9000.0),
+        )
+
+        assert actor._train_steps == 1
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        # The guard's read, then the drain's single poll.
+        assert buffer.ready_count_calls == [1, 1]
+        out = capsys.readouterr().out
+        fields = _guard_fields(out, step=1)
+        assert fields["fire"] == "True"
+        assert fields["projection"] == "ready_batch"
+        assert "reason=batch_complete" in out
+        assert _logged_at(actor, "train", step=1)["exit_drain_complete"] == 1.0
+
+
 class TestExitDrainConfig:
     @pytest.mark.parametrize(
         ("overrides", "match"),
@@ -470,6 +758,61 @@ class TestExitDrainConfig:
         mc = _make_master_config()
         mc.checkpointing = _checkpointing(tmp_path, exit_drain_max_s=1800.0)
         assert not mc.token_capture.enabled
+
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        patched_factories["_build_trainer"].assert_called_once()
+
+
+class TestReadyBatchProjectionConfig:
+    def test_off_by_default(self, tmp_path):
+        config = _checkpointing(tmp_path)
+        assert config.ready_batch_projection is False
+        assert config.ready_batch_projection_margin == 1.25
+
+    def test_requires_checkpoint_must_save_by(self, tmp_path):
+        with pytest.raises(
+            ValidationError,
+            match="ready_batch_projection requires "
+            "checkpointing.checkpoint_must_save_by",
+        ):
+            _checkpointing(
+                tmp_path, ready_batch_projection=True, checkpoint_must_save_by=None
+            )
+
+    def test_off_needs_no_time_guard(self, tmp_path):
+        # The default needs nothing the option needs.
+        _checkpointing(tmp_path, checkpoint_must_save_by=None, save_data_plane=False)
+
+    @pytest.mark.parametrize("margin", [1.0, 0.5, -2, float("inf"), float("nan")])
+    def test_rejects_margin_not_above_one(self, tmp_path, margin: float):
+        with pytest.raises(ValidationError, match="ready_batch_projection_margin"):
+            _checkpointing(
+                tmp_path,
+                ready_batch_projection=True,
+                ready_batch_projection_margin=margin,
+            )
+
+    def test_requires_in_order_sampler(self, tmp_path):
+        mc = _make_master_config(
+            sampler_cfg=WindowedSamplerConfig(max_staleness_versions=1)
+        )
+        mc.checkpointing = _checkpointing(tmp_path, ready_batch_projection=True)
+
+        with pytest.raises(
+            ValueError,
+            match="ready_batch_projection requires async_rl.sampler.name="
+            "'in_order', got 'windowed'",
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    def test_accepted_without_exit_drain(self, tmp_path, patched_factories):  # noqa: F811
+        # It changes only the guard's projection, not what is saved.
+        mc = _make_master_config()
+        mc.checkpointing = _checkpointing(
+            tmp_path, ready_batch_projection=True, ready_batch_projection_margin=1.5
+        )
+        assert mc.checkpointing.exit_drain_max_s is None
 
         setup_single_controller(mc, MagicMock(pad_token_id=0))
 

@@ -277,6 +277,12 @@ checkpointing:
 - Requires `checkpointing.enabled: true`, `save_data_plane: true`, `checkpoint_must_save_by`, and the `in_order` sampler, which stamps the next batch with the step it trains.
 - The guard line gains `next_batch_ready=<ready>/<needed>`. The step logs `train/exit_drain_seconds` and `train/exit_drain_complete`, and `timing/train/exit_drain`; the hold is excluded from `timing/train/total_step_time`.
 
+The mean step time includes each step's wait for rollouts (`timing/train/exposed_generation`). When the next step's batch is already complete, that step will not wait, so the mean overstates it and the guard can stop a job that had time for one more step. `checkpointing.ready_batch_projection: true` projects such a step as `ready_batch_projection_margin` (default `1.25`, must be above 1) times this job's mean step time less its rollout wait:
+
+- With the next batch incomplete or unreadable, or before any step of this job has measured its wait, the guard keeps the mean step time.
+- The guard line gains `projection=mean_iter` or `projection=ready_batch est=<s>`, and the step logs `train/time_guard_ready_batch_projection_used` and `train/time_guard_ready_batch_estimate_s`.
+- Requires `checkpoint_must_save_by` and the `in_order` sampler. It does not need `exit_drain_max_s`; with both on, a guard that fires on the projection still drains.
+
 ### Periodic rollout snapshots
 
 Normal trainer checkpoints are written at step boundaries. Periodic rollout snapshots preserve newer rollout progress between those trainer checkpoints, including while the train pump is accumulating a streamed step:

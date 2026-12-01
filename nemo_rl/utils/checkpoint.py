@@ -239,6 +239,12 @@ class CheckpointingConfig(BaseModel, extra="allow"):
             disables it. Requires ``checkpoint_must_save_by``,
             ``save_data_plane=true``, the in_order sampler and non-colocated
             generation.
+        ready_batch_projection (bool): SingleController only. When the next step's
+            batch is already complete, the ``checkpoint_must_save_by`` guard projects
+            that step as ``ready_batch_projection_margin`` times this job's mean step
+            time less its rollout wait, instead of the mean step time. Requires
+            ``checkpoint_must_save_by`` and the in_order sampler.
+        ready_batch_projection_margin (float): Margin (> 1) on that projection.
     """
 
     enabled: bool
@@ -258,26 +264,35 @@ class CheckpointingConfig(BaseModel, extra="allow"):
     exit_drain_max_s: Optional[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = (
         None
     )
+    ready_batch_projection: bool = False
+    ready_batch_projection_margin: Annotated[
+        float, Field(gt=1.0, allow_inf_nan=False)
+    ] = 1.25
 
     @model_validator(mode="after")
-    def _validate_exit_drain(self) -> "CheckpointingConfig":
-        if self.exit_drain_max_s is None:
-            return self
-        if not self.enabled:
+    def _validate_time_guard_options(self) -> "CheckpointingConfig":
+        if self.exit_drain_max_s is not None:
+            if not self.enabled:
+                raise ValueError(
+                    "checkpointing.exit_drain_max_s requires checkpointing.enabled=true"
+                )
+            if not self.save_data_plane:
+                raise ValueError(
+                    "checkpointing.exit_drain_max_s requires "
+                    "checkpointing.save_data_plane=true: the drained batch reaches "
+                    "the next job only through the replay-buffer checkpoint"
+                )
+            if self.checkpoint_must_save_by is None:
+                raise ValueError(
+                    "checkpointing.exit_drain_max_s requires "
+                    "checkpointing.checkpoint_must_save_by: the drain only runs when "
+                    "that time guard fires, and the deadline also bounds the hold"
+                )
+        if self.ready_batch_projection and self.checkpoint_must_save_by is None:
             raise ValueError(
-                "checkpointing.exit_drain_max_s requires checkpointing.enabled=true"
-            )
-        if not self.save_data_plane:
-            raise ValueError(
-                "checkpointing.exit_drain_max_s requires "
-                "checkpointing.save_data_plane=true: the drained batch reaches the "
-                "next job only through the replay-buffer checkpoint"
-            )
-        if self.checkpoint_must_save_by is None:
-            raise ValueError(
-                "checkpointing.exit_drain_max_s requires "
-                "checkpointing.checkpoint_must_save_by: the drain only runs when "
-                "that time guard fires, and the deadline also bounds the hold"
+                "checkpointing.ready_batch_projection requires "
+                "checkpointing.checkpoint_must_save_by: it only changes how that "
+                "time guard projects the next step"
             )
         return self
 
