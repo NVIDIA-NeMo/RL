@@ -295,28 +295,28 @@ def _build_rows(case: _Case) -> tuple[BatchedDataDict[Any], list[dict[str, int]]
     return BatchedDataDict(data), tags
 
 
-def _run(
+def _pack(
     rows: BatchedDataDict[Any],
     tags: list[dict[str, int]],
-    case: _Case,
     cfg: dict[str, Any],
-    model: _CausalHistoryModel,
     *,
+    max_tokens: int,
     share: bool,
-) -> tuple[_Values, torch.Tensor]:
-    """Pack the rows as the driver does and run both passes as the worker does.
+) -> tuple[BatchedDataDict[Any], list[int], torch.Tensor]:
+    """Pack the rows as the driver does and attach the packing as the worker does.
 
-    Returns the values of the run and the held count of each row.
+    Returns the rows in the order of the shard with the packing attached, that
+    order, and the held count of each row.
     """
     packing = {
         "algorithm": cfg["sequence_packing"]["algorithm"],
         "input_key": "input_ids",
         "input_lengths_key": "input_lengths",
         "sequence_length_pad_multiple": cfg["make_sequence_length_divisible_by"],
-        "max_tokens_per_microbatch": case.max_tokens,
+        "max_tokens_per_microbatch": max_tokens,
     }
     if share:
-        packing["shared_prefix_halo"] = case.mtp_num_layers + 1
+        packing["shared_prefix_halo"] = cfg["megatron_cfg"]["mtp_num_layers"] + 1
     meta = KVBatchMeta(
         partition_id="train",
         task_name="train",
@@ -333,6 +333,23 @@ def _run(
     held = torch.zeros(rows.size, dtype=torch.long)
     if share:
         held[order] = data[SHARED_PREFIX]
+    return data, order, held
+
+
+def _run(
+    rows: BatchedDataDict[Any],
+    tags: list[dict[str, int]],
+    case: _Case,
+    cfg: dict[str, Any],
+    model: _CausalHistoryModel,
+    *,
+    share: bool,
+) -> tuple[_Values, torch.Tensor]:
+    """Pack the rows and run both passes as the worker does.
+
+    Returns the values of the run and the held count of each row.
+    """
+    data, order, held = _pack(rows, tags, cfg, max_tokens=case.max_tokens, share=share)
     sampling = TrainingSamplingParams(
         top_k=case.top_k, sampler_replay=case.sampler_replay
     )
