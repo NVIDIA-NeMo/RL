@@ -1019,6 +1019,8 @@ class RayVirtualCluster:
             else DEFAULT_MASTER_PORT_RANGE_HIGH
         )
         self._allocated_master_ports: set[int] = set()
+        # Worker group whose workers sample nsys GPU metrics; see claim_gpu_metrics.
+        self._gpu_metrics_owner: Optional[str] = None
         self.segment_size = segment_size
         self.node_resource_constraints = node_resource_constraints
 
@@ -1284,6 +1286,26 @@ class RayVirtualCluster:
             f"Failed to find a unique master port after {max_retries} retries. "
             f"Already allocated ports: {self._allocated_master_ports}"
         )
+
+    def claim_gpu_metrics(
+        self, group_name: str, yields_shared_gpu: bool = False
+    ) -> bool:
+        """Whether this worker group samples nsys GPU metrics. One group per cluster does.
+
+        A yielding group (colocated generation) never claims shared GPUs; NeMo RL's
+        vLLM plugin applies the same rule to vLLM's internal TP workers.
+        """
+        if yields_shared_gpu and self.max_colocated_worker_groups > 1:
+            # Colocated generation: leave the shared GPUs to a training group.
+            return False
+        if self._gpu_metrics_owner in (None, group_name):
+            self._gpu_metrics_owner = group_name
+            return True
+        logger.info(
+            f"nsys GPU metrics for cluster {self.name} are in {self._gpu_metrics_owner}'s "
+            f"reports; {group_name}'s reports have none (only one process can sample a GPU)."
+        )
+        return False
 
     def _get_sorted_bundle_indices(self) -> Optional[list[int]]:
         """Gets the sorted bundle indices for the placement groups.

@@ -139,13 +139,11 @@ dependencies = [
   "mooncake-transfer-engine-cuda13==0.3.13.post1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
-# vLLM loads plugins in this group via load_general_plugins() in EVERY process it
-# starts, including the spawned EngineCore subprocess where RayExecutorV2 builds the
-# inner-worker runtime_env -- which an in-process monkey-patch cannot reach. This
-# installs the deferred-capture nsight config for the inner vLLM TP workers so nsys
-# profiling produces per-rank traces.
+# NeMo RL's vLLM plugin. vLLM calls register() in every process it starts, including the
+# EngineCore process the async engine spawns, which NeMo RL cannot patch from outside.
+# Keep the name: users who set VLLM_PLUGINS list plugins by it.
 [project.entry-points."vllm.general_plugins"]
-nemo_rl_nsight_inner = "nemo_rl.utils.vllm_nsight_plugin:register_nsight_inner_worker_profiling"
+nemo_rl = "nemo_rl.utils.vllm_plugin:register"
 
 
 [project.optional-dependencies]

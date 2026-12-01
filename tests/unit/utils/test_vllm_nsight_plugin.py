@@ -27,6 +27,7 @@ from nemo_rl.utils.vllm_nsight_plugin import (
     _WorkerGpuMetricsRay,
     register_nsight_inner_worker_profiling,
 )
+from nemo_rl.utils.vllm_plugin import register
 
 V2_MODULE = "vllm.v1.executor.ray_executor_v2"
 PLUGIN_LOGGER = "nemo_rl.utils.vllm_nsight_plugin"
@@ -68,6 +69,10 @@ def fake_v2(monkeypatch):
     module.ray = _FakeRay()
     RayExecutorV2.__module__ = V2_MODULE
     monkeypatch.setitem(sys.modules, V2_MODULE, module)
+    # The plugin reads VLLM_RAY_PER_WORKER_GPUS from vllm.envs (absent without the vllm extra).
+    envs = types.ModuleType("vllm.envs")
+    envs.VLLM_RAY_PER_WORKER_GPUS = 1.0
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
     monkeypatch.setenv("NRL_NSYS_WORKER_PATTERNS", "*vllm*")
     return RayExecutorV2
 
@@ -75,17 +80,13 @@ def fake_v2(monkeypatch):
 def test_entry_point_resolves():
     """vLLM finds the plugin only through installed metadata; a typo or stale install
     makes it silently absent (vLLM swallows plugin load errors)."""
-    eps = [
-        e
-        for e in entry_points(group="vllm.general_plugins")
-        if e.name == "nemo_rl_nsight_inner"
-    ]
+    eps = [e for e in entry_points(group="vllm.general_plugins") if e.name == "nemo_rl"]
     assert len(eps) == 1, (
-        f"expected exactly one 'nemo_rl_nsight_inner' vllm.general_plugins entry point, "
-        f"found {eps}. The installed nemo-rl metadata is stale or missing: reinstall the "
-        "project (e.g. `uv sync`) so [project.entry-points] from pyproject.toml is registered."
+        f"expected exactly one 'nemo_rl' vllm.general_plugins entry point, found {eps}. "
+        "The installed nemo-rl metadata is stale or missing: reinstall the project "
+        "(e.g. `uv sync`) so [project.entry-points] from pyproject.toml is registered."
     )
-    assert eps[0].load() is register_nsight_inner_worker_profiling
+    assert eps[0].load() is register
 
 
 def test_noop_without_worker_patterns(fake_v2, monkeypatch):
@@ -94,6 +95,14 @@ def test_noop_without_worker_patterns(fake_v2, monkeypatch):
     register_nsight_inner_worker_profiling()
     assert fake_v2._build_runtime_env is original
     assert not hasattr(fake_v2, "_nrl_nsight_patched")
+
+
+def test_register_runs_the_nsight_installer(fake_v2):
+    """vLLM calls register() in every process; it installs the inner-worker nsight config."""
+    original = fake_v2._build_runtime_env
+    register()
+    assert fake_v2._build_runtime_env is not original
+    assert fake_v2._nrl_nsight_patched is True
 
 
 def test_installs_deferred_capture_config_once(fake_v2, caplog):
@@ -182,6 +191,20 @@ def test_real_ray_executor_v2_matches_stub_contract(monkeypatch):
     assert RayExecutorV2._nrl_nsight_patched is True
 
 
+@pytest.mark.vllm
+def test_engine_owns_its_gpus_reads_vllm_setting(monkeypatch):
+    """Colocation follows the per-worker GPU request vLLM makes for its inner workers."""
+    import vllm.envs
+
+    from nemo_rl.utils.vllm_nsight_plugin import _engine_owns_its_gpus
+
+    vllm.envs.disable_envs_cache()  # read the variable, not a value cached by another test
+    monkeypatch.delenv("VLLM_RAY_PER_WORKER_GPUS", raising=False)
+    assert _engine_owns_its_gpus(2)  # vLLM's default: 1.0 GPU per inner worker
+    monkeypatch.setenv("VLLM_RAY_PER_WORKER_GPUS", "0.25")
+    assert not _engine_owns_its_gpus(2)  # 0.25 x 2 < 1: shares its GPUs with training
+
+
 WORKER_GPU_METRICS = {"gpu-metrics-devices": "worker", "cuda-memory-usage": "true"}
 
 
@@ -194,7 +217,7 @@ def _strategy(bundle_index):
 def test_inner_workers_sample_their_own_gpu(fake_v2, monkeypatch):
     """Each inner worker created with the shared runtime_env samples its bundle's GPU."""
     # Non-colocated TP=2 engine: 2 x 0.5 GPU per inner worker = whole GPUs.
-    monkeypatch.setenv("VLLM_RAY_PER_WORKER_GPUS", "0.5")
+    monkeypatch.setattr(sys.modules["vllm.envs"], "VLLM_RAY_PER_WORKER_GPUS", 0.5)
     module = sys.modules[V2_MODULE]
     fake_ray = module.ray
     with (
@@ -232,7 +255,7 @@ def test_inner_workers_sample_their_own_gpu(fake_v2, monkeypatch):
 def test_colocated_inner_workers_do_not_sample(fake_v2, monkeypatch):
     """An engine sharing its GPUs with the training workers leaves the GPUs to them."""
     # Colocated TP=2 engine: 2 x 0.25 GPU per inner worker.
-    monkeypatch.setenv("VLLM_RAY_PER_WORKER_GPUS", "0.25")
+    monkeypatch.setattr(sys.modules["vllm.envs"], "VLLM_RAY_PER_WORKER_GPUS", 0.25)
     module = sys.modules[V2_MODULE]
     fake_ray = module.ray
     with patch("nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", WORKER_GPU_METRICS):
@@ -246,7 +269,7 @@ def test_colocated_inner_workers_do_not_sample(fake_v2, monkeypatch):
 def test_inherited_outer_config_gets_worker_gpu_metrics(fake_v2, monkeypatch):
     """Only the outer async worker profiled: inner workers inherit its config (``_nsight``
     in vLLM's ray_runtime_env) and still sample their own GPU."""
-    monkeypatch.setenv("VLLM_RAY_PER_WORKER_GPUS", "0.5")
+    monkeypatch.setattr(sys.modules["vllm.envs"], "VLLM_RAY_PER_WORKER_GPUS", 0.5)
     module = sys.modules[V2_MODULE]
     outer = {"o": "'vllm_async_generation_worker_1:3_%p'", "t": "cuda-sw,nvtx"}
     monkeypatch.setattr(
@@ -298,15 +321,16 @@ def test_worker_gpu_metrics_ray_resolves_actor_options_and_delegates():
 
 @pytest.mark.vllm
 def test_real_executor_creates_workers_through_module_ray():
-    """_WorkerGpuMetricsRay relies on vLLM creating each inner worker through the
-    executor module's ``ray`` with a per-worker scheduling strategy and the shared
-    runtime_env; fail at the vLLM bump if that changes."""
+    """The plugin relies on vLLM creating each inner worker through the executor module's
+    ``ray`` with the runtime_env from ``_build_runtime_env()`` and a per-worker
+    scheduling strategy; fail at the vLLM bump if that changes."""
     import inspect
 
     from vllm.v1.executor import ray_executor_v2
 
     source = inspect.getsource(ray_executor_v2.RayExecutorV2._init_executor)
-    assert hasattr(ray_executor_v2, "ray")
+    assert getattr(ray_executor_v2, "ray", None) is not None
+    assert "self._build_runtime_env()" in source
     assert "ray.remote(" in source
     assert ".options(" in source
     assert "PlacementGroupSchedulingStrategy(" in source

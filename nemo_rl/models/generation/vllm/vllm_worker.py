@@ -291,10 +291,6 @@ def _configure_nvfp4_pertoken_engine_kwargs(
 
 # Use a base class to share some functions to avoid code duplication.
 class BaseVllmGenerationWorker:
-    # Colocated with the training workers (fractional num_gpus), leave each shared
-    # GPU's nsys GPU-metrics sampler to them; only one process can sample a GPU.
-    _nsys_gpu_metrics_on_shared_gpu = False
-
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs.
 
@@ -428,10 +424,8 @@ class BaseVllmGenerationWorker:
             env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
             init_kwargs["fraction_of_gpus"] = num_gpus
         else:
-            # TP=1: profile the outer worker directly since it runs the engine in-process.
-            # When TP>1, nsight is NOT applied here to avoid interfering with Ray's compiled
-            # DAG used by the internal vLLM TP workers. Instead, ray_workers_use_nsight is
-            # set in _create_engine_from_config to profile the internal workers.
+            # TP=1: the engine runs in this worker, so profile it here. TP>1: _load_model sets
+            # ray_workers_use_nsight and the nemo_rl vLLM plugin configures the internal TP workers.
             runtime_env = get_nsight_config_if_pattern_matches("vllm_generation_worker")
 
         env_vars["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
@@ -560,6 +554,13 @@ class BaseVllmGenerationWorker:
         Split out from __init__ so it can be deferred (defer_model_load=True)
         and run after ports are reserved, overlapping with NeMo Gym init.
         """
+        if "ray_workers_use_nsight" in (self.cfg.get("vllm_kwargs") or {}):
+            raise ValueError(
+                "generation.vllm_kwargs.ray_workers_use_nsight is not supported: NeMo RL "
+                "sets it from NRL_NSYS_WORKER_PATTERNS. To profile the vLLM workers, set "
+                "NRL_NSYS_WORKER_PATTERNS and NRL_NSYS_PROFILE_STEP_RANGE instead."
+            )
+
         from vllm.logger import init_logger
 
         logger = init_logger("vllm_load_model")
@@ -684,10 +685,10 @@ class BaseVllmGenerationWorker:
             and vllm_kwargs["distributed_executor_backend"] == "ray"
         ):
             logger.warning(
-                "Nsight profiling is enabled for vllm internal TP workers via ray_workers_use_nsight. "
-                "The outer VllmGenerationWorker is NOT profiled to avoid interfering with Ray's compiled DAG. "
-                "vLLM's default nsight config is overridden with capture-range=cudaProfilerApi so that "
-                "profiling is deferred until start_gpu_profiling() is called."
+                "Nsight profiling is enabled for the vLLM internal TP workers via "
+                "ray_workers_use_nsight; the nemo_rl vLLM plugin gives them NeMo RL's "
+                "deferred-capture config, so profiling starts when start_gpu_profiling() "
+                "is called."
             )
             vllm_kwargs["ray_workers_use_nsight"] = True
             self._check_vllm_nsight_plugin()
@@ -977,23 +978,25 @@ class BaseVllmGenerationWorker:
 
     @staticmethod
     def _check_vllm_nsight_plugin() -> None:
-        """Fail at engine startup unless vLLM loads the nemo_rl_nsight_inner plugin.
+        """Fail at engine startup unless vLLM loads NeMo RL's vLLM plugin (``nemo_rl``).
 
         vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
         (no capture-range, cuda-graph-trace=node). The ``vllm.general_plugins`` entry
-        point ``nemo_rl_nsight_inner`` (``nemo_rl.utils.vllm_nsight_plugin``) installs
-        NeMo RL's config, which uses capture-range=cudaProfilerApi so tracing waits
-        until start_gpu_profiling() triggers cudaProfilerStart() on each internal worker
-        via collective_rpc. vLLM loads the plugin in every process it starts, including
-        a spawned EngineCore, which runs in this worker's venv: this checks the same
-        entry points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads.
+        point ``nemo_rl`` (``nemo_rl.utils.vllm_plugin.register``) installs NeMo RL's
+        config, which uses capture-range=cudaProfilerApi so tracing waits until
+        start_gpu_profiling() triggers cudaProfilerStart() on each internal worker via
+        collective_rpc. vLLM loads the plugin in every process it starts, including a
+        spawned EngineCore, which runs in this worker's venv: this checks the same entry
+        points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then imports the
+        plugin, since vLLM only logs a plugin that fails to import.
         """
         from importlib.metadata import entry_points
 
-        name = "nemo_rl_nsight_inner"
-        if not any(
-            ep.name == name for ep in entry_points(group="vllm.general_plugins")
-        ):
+        name = "nemo_rl"
+        plugins = [
+            ep for ep in entry_points(group="vllm.general_plugins") if ep.name == name
+        ]
+        if not plugins:
             raise RuntimeError(
                 f"NRL_NSYS_WORKER_PATTERNS is set but the vLLM plugin {name!r} is not "
                 "installed in this venv; rebuild it with NRL_FORCE_REBUILD_VENVS=true."
@@ -1005,6 +1008,14 @@ class BaseVllmGenerationWorker:
                 f"VLLM_PLUGINS={allowed_plugins} excludes {name!r}; add it to profile "
                 "the inner TP workers."
             )
+        try:
+            plugins[-1].load()  # vLLM keeps the last entry point of a name
+        except Exception as e:
+            raise RuntimeError(
+                f"The vLLM plugin {name!r} ({plugins[-1].value}) fails to import in this "
+                "venv, so vLLM would run without it; rebuild the venv with "
+                "NRL_FORCE_REBUILD_VENVS=true."
+            ) from e
 
     def _get_raw_spec_counters(self) -> dict[str, float | list[float]]:
         """Get the vLLM engine's Prometheus counters.

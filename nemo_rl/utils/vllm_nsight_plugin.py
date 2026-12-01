@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""vLLM general plugin: deferred-capture nsight config for vLLM's inner TP workers.
+"""Deferred-capture nsight config for vLLM's inner TP workers (run by NeMo RL's vLLM plugin).
 
-vLLM loads plugins registered in the ``vllm.general_plugins`` entry-point group
-*early in every process it starts* -- including the spawned EngineCore subprocess
-where ``RayExecutorV2`` builds the runtime_env for the inner ``RayWorkerProc``
+NeMo RL's vLLM plugin (``nemo_rl.utils.vllm_plugin.register``) runs *early in every
+process vLLM starts* -- including the spawned EngineCore subprocess where
+``RayExecutorV2`` builds the runtime_env for the inner ``RayWorkerProc``
 workers. NeMo-RL cannot reach that subprocess with an in-process monkey-patch
 (``spawn`` = fresh interpreter, pristine vLLM import), so without this the inner
 workers launch with vLLM's stock always-on nsight config (``worker_process_%p``,
@@ -42,12 +42,13 @@ logger = logging.getLogger(__name__)
 def _engine_owns_its_gpus(world_size: int) -> bool:
     """Whether a vLLM engine has its GPUs to itself (not colocated with training).
 
-    NeMo-RL requests ``fraction_of_gpus / world_size`` GPUs per inner worker
-    (``VLLM_RAY_PER_WORKER_GPUS``, set in ``vllm_worker._load_model``), so the engine
-    holds whole GPUs unless it shares them with colocated training workers.
+    Reads the per-inner-worker GPU request vLLM itself makes (``VLLM_RAY_PER_WORKER_GPUS``,
+    set by NeMo RL in ``vllm_worker._load_model``), so the engine holds whole GPUs unless
+    it shares them with colocated training workers.
     """
-    per_worker_gpus = float(os.environ.get("VLLM_RAY_PER_WORKER_GPUS", "1"))
-    return per_worker_gpus * world_size >= 1 - 1e-6
+    from vllm.envs import VLLM_RAY_PER_WORKER_GPUS
+
+    return VLLM_RAY_PER_WORKER_GPUS * world_size >= 1 - 1e-6
 
 
 def _samples_worker_gpu_metrics(parallel_config: Any) -> bool:
@@ -145,7 +146,10 @@ class _ActorClassWithWorkerGpuMetrics:
 
 
 def register_nsight_inner_worker_profiling() -> None:
-    """Entry point for vLLM's ``vllm.general_plugins`` group; run by ``load_general_plugins()``."""
+    """Install the inner-worker nsight config on RayExecutorV2.
+
+    ``nemo_rl.utils.vllm_plugin.register`` calls it in every process vLLM starts.
+    """
     # Runs in every vLLM process: check the raw env var (the workers' gate) instead of
     # importing nemo_rl.utils.nsys (torch, rich) when profiling is off.
     if not os.environ.get("NRL_NSYS_WORKER_PATTERNS"):
