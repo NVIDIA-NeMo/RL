@@ -22,6 +22,7 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    merge_vllm_hf_overrides,
     resolve_vllm_kv_cache_dtype,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
@@ -312,3 +313,49 @@ def test_async_actor_settings_accept_supported_options(vllm_cfg: dict) -> None:
 
 def test_async_actor_settings_allow_omitted_vllm_cfg() -> None:
     validate_vllm_async_actor_settings(cast(VllmConfig, {}))
+
+
+@pytest.mark.parametrize(
+    "policy_overrides", [{}, {"rope_theta": 10000, "shared": "policy"}]
+)
+def test_hf_overrides_keep_generation_only_keys_and_policy_wins(
+    policy_overrides: dict,
+) -> None:
+    generation_only = {"output_dir": "/job/refit"}
+    vllm_kwargs = {
+        "skip_mm_profiling": True,
+        "hf_overrides": {"generation_only": generation_only, "shared": "generation"},
+    }
+    policy = {"hf_config_overrides": deepcopy(policy_overrides)}
+
+    merge_vllm_hf_overrides(vllm_kwargs, policy)
+
+    overrides = vllm_kwargs["hf_overrides"]
+    assert overrides["generation_only"] == generation_only
+    assert overrides["shared"] == policy_overrides.get("shared", "generation")
+    if policy_overrides:
+        assert overrides["rope_theta"] == 10000
+    assert vllm_kwargs["skip_mm_profiling"] is True
+    assert policy["hf_config_overrides"] == policy_overrides
+
+
+@pytest.mark.parametrize(
+    "policy_overrides,generation_overrides,expected",
+    [
+        (None, {"a": 1}, {"a": 1}),
+        ({"rope_theta": 10000}, None, {"rope_theta": 10000}),
+        (None, None, {}),
+    ],
+)
+def test_missing_hf_overrides_are_empty(
+    policy_overrides: dict | None, generation_overrides: dict | None, expected: dict
+) -> None:
+    vllm_kwargs = {"hf_overrides": generation_overrides}
+    merge_vllm_hf_overrides(vllm_kwargs, {"hf_config_overrides": policy_overrides})
+    assert vllm_kwargs["hf_overrides"] == expected
+
+
+def test_hf_overrides_without_policy_key() -> None:
+    vllm_kwargs = {}
+    merge_vllm_hf_overrides(vllm_kwargs, {})
+    assert vllm_kwargs == {"hf_overrides": {}}
