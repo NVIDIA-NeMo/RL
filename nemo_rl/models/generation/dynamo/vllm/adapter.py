@@ -37,7 +37,6 @@ import logging
 import math
 import os
 import pickle
-import time
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -72,7 +71,6 @@ from nemo_rl.models.generation.dynamo.vllm.chat_engine import (
 )
 from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
     CUT_PREFIXES_KEY,
-    CUT_REPLY_MARGIN_S,
     DEADLINE_KEY,
     GENERATION_CUT_ANNOTATION,
     INVENTORY_KEY,
@@ -80,6 +78,10 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
     extract_score_centering_samples,
+)
+from nemo_rl.models.generation.vllm.generation_cut_route import (
+    held_acks,
+    local_deadline,
 )
 from nemo_rl.models.generation.vllm.prompt_and_capture import (
     PreparedPrompt,
@@ -111,20 +113,28 @@ _MAIN_ATTENTION_KINDS = (
 
 
 def dynamo_kv_events_config(
-    cfg: DynamoCfg, *, prefix_caching: bool
+    cfg: DynamoCfg, llm_kwargs: dict[str, Any]
 ) -> Optional[dict[str, Any]]:
     """The ``kv_events_config`` that feeds Dynamo's KV router.
 
-    None unless the frontend routes by KV and the engine caches prefixes: vLLM
-    publishes block events only for the blocks its prefix cache stores.
+    None unless the frontend routes by KV and the engine, built from
+    ``llm_kwargs``, caches prefixes: vLLM publishes block events only for the
+    blocks its prefix cache stores.
     """
-    if cfg.frontend_args.router_mode != "kv" or not prefix_caching:
+    if cfg.frontend_args.router_mode != "kv" or not llm_kwargs["enable_prefix_caching"]:
         return None
+    if llm_kwargs.get("data_parallel_size", 1) > 1:
+        # One rank of a vLLM data-parallel group. vLLM offsets the endpoint by the
+        # rank and takes only tcp there; port 0 binds a free port on the node's IP.
+        # TODO: back to ipc once the pinned vLLM has vllm-project/vllm#58339.
+        endpoint = "tcp://*:0"
+    else:
+        # A random abstract-namespace socket per engine (dynamo-integration.md).
+        endpoint = f"ipc://@nemo-rl-kv-events-{os.urandom(8).hex()}"
     return {
         "enable_kv_cache_events": True,
         "publisher": "zmq",
-        # A random abstract-namespace socket per engine (dynamo-integration.md).
-        "endpoint": f"ipc://@nemo-rl-kv-events-{os.urandom(8).hex()}",
+        "endpoint": endpoint,
     }
 
 
@@ -210,6 +220,8 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         self._host = host
         self._llm = host.llm
         self._max_model_len = self._llm.vllm_config.model_config.max_model_len
+        # Above 0 only for a later rank of a vLLM data-parallel group.
+        self._dp_rank = self._llm.vllm_config.parallel_config.data_parallel_rank
 
     def _handlers(self) -> dict[str, RequestHandler]:
         return {
@@ -225,7 +237,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
 
         The frontend sends every engine the whole inventory
         (:mod:`~nemo_rl.models.generation.dynamo.vllm.generation_cut`), so the
-        answer names only the calls cut here.
+        answer names only the calls held here, cut or not.
         """
         del annotation, context
         # Deferred: Gym is optional outside framework-owned capture.
@@ -233,25 +245,16 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
 
         extra_args = request.get("extra_args") or {}
         inventory = GenerationCutInventory.model_validate(extra_args[INVENTORY_KEY])
-        deadline = extra_args.get(DEADLINE_KEY)
-        if deadline is not None:
-            # The frontend's wall-clock deadline on this host's monotonic clock,
-            # less the time the answer needs to get back.
-            deadline = time.monotonic() + (deadline - time.time()) - CUT_REPLY_MARGIN_S
         receipt = await self._host._prefix_recovery.run_cut(
-            inventory, deadline=deadline
+            inventory,
+            deadline=local_deadline(extra_args.get(DEADLINE_KEY)),
+            held_only=True,
         )
         yield {
             "token_ids": [],
             "index": 0,
             "finish_reason": "stop",
-            "engine_data": {
-                CUT_PREFIXES_KEY: [
-                    ack.model_dump(mode="json")
-                    for ack in receipt.prefixes
-                    if ack.disposition == "durable_prefix"
-                ]
-            },
+            "engine_data": {CUT_PREFIXES_KEY: held_acks(receipt)},
         }
 
     async def serve_rollout(
@@ -304,6 +307,9 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 total_kv_blocks=cache.num_gpu_blocks,
                 max_num_seqs=scheduler.max_num_seqs,
                 max_num_batched_tokens=scheduler.max_num_batched_tokens,
+                # The router keys this engine's KV events and load by its rank.
+                data_parallel_start_rank=self._dp_rank,
+                data_parallel_size=1,
             ),
         )
 
@@ -565,15 +571,15 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         await self._llm.abort(context.id())
 
     async def kv_event_sources(self) -> list[KvEventSource]:
-        kv_events = self._llm.vllm_config.kv_events_config
-        if kv_events is None or not kv_events.enable_kv_cache_events:
-            return []
-        # A user's own kv_events_config can keep vLLM's wildcard default
-        # (tcp://*:5557): vLLM binds it, but a subscriber cannot connect to "*".
-        return [ZmqSource(endpoint=kv_events.endpoint.replace("*", "127.0.0.1"))]
+        # The endpoint vLLM bound, under the rank it stamps on its events. A user's own
+        # kv_events_config can keep a wildcard host, which no subscriber can connect to.
+        return [
+            ZmqSource(endpoint=source.endpoint.replace("*", "127.0.0.1"), dp_rank=rank)
+            for rank, source in self._llm.get_kv_event_sources().items()
+        ]
 
     def component_metrics_dp_ranks(self) -> list[int]:
-        return [0]
+        return [self._dp_rank]
 
     def attach_snapshot_publisher(self, publisher: Any) -> None:
         SnapshotStatLogger.publisher = publisher
