@@ -26,6 +26,8 @@ from nemo_rl.utils.length_penalty import (
     LengthPenaltyParams,
     _band_multiplier,
     apply_group_length_penalties,
+    apply_group_length_penalties_from_inputs,
+    prepare_length_penalty_input,
 )
 
 AGENT = "math_with_judge_simple_agent"
@@ -128,6 +130,59 @@ class TestProfileBandPerRow:
         cfg = make_config(default={"enabled": True, "profile_band_total": True})
         apply(results, cfg)
         assert rewards_of(results) == pytest.approx([0.0, 0.5])
+
+    @pytest.mark.parametrize(
+        "prompt_part",
+        [
+            pytest.param(
+                {"type": "input_text", "text": "Describe the scene."}, id="text"
+            ),
+            pytest.param({"type": "input_image", "image_url": "scene.png"}, id="image"),
+            pytest.param({"type": "input_video", "video_url": "scene.mp4"}, id="video"),
+        ],
+    )
+    def test_graded_scalar_rewards(self, prompt_part: dict[str, str]) -> None:
+        band = {
+            "reasoning": {"a": 5, "b": 10, "f": 0.5},
+            "answer": {"a": 5, "b": 10, "f": 0.6},
+        }
+        row = {
+            "agent_ref": {"name": AGENT},
+            "profile_band": band,
+            "responses_create_params": {
+                "input": [{"role": "user", "content": [prompt_part]}],
+            },
+        }
+        config = LengthPenaltyConfig(
+            default=LengthPenaltyParams(
+                length_type="chars",
+                profile_band_reasoning=True,
+                profile_band_answer=True,
+                total_bonus=0.5,
+            )
+        )
+        rewards = [0.8, 0.5, 0.0, -0.3]
+        results = [
+            make_result("r" * size, "a" * size, reward, band=band)
+            for size, reward in zip([5, 10, 10, 10], rewards, strict=True)
+        ]
+        inputs = [
+            prepare_length_penalty_input(result, row, config, None)
+            for result in results
+        ]
+        metrics = apply_group_length_penalties(results, config, len(results))
+        adjusted, replay_metrics = apply_group_length_penalties_from_inputs(
+            inputs,
+            rewards,
+            generated_lengths=[10, 20, 20, 20],
+            low_effort=[False] * len(results),
+            config=config,
+        )
+        assert rewards_of(results) == pytest.approx([0.8, 0.15, 0.0, -0.3])
+        assert adjusted == pytest.approx(rewards_of(results))
+        assert replay_metrics == pytest.approx(metrics)
+        assert metrics["length_penalty/skipped_non_binary_frac"] == 0.0
+        assert metrics["length_penalty/adjusted_frac"] == 0.25
 
     def test_reasoning_channel_ignores_answer_length(self):
         band = {"reasoning": {"a": 10, "b": 20, "f": 0.5}}
@@ -585,14 +640,22 @@ class TestProfiledLengthZeroOverMax:
         assert under_cap == pytest.approx(1.05)
         assert over_cap == 0.0
 
-    def test_zero_survives_profile_band_multiplier(self):
+    @pytest.mark.parametrize("reward", [1.0, 0.8])
+    def test_zero_survives_profile_band_multiplier(self, reward: float) -> None:
         band = {"total": {"a": 1, "b": 100, "f": 0.5}}
-        results = self.make_group([1.0, 1.0], [5, 20], [1, 1], [10, 10])
+        results = self.make_group([reward, reward], [5, 20], [1, 1], [10, 10])
         for r in results:
             r["profile_band"] = band
-        apply(results, self.cfg(num_gens=2, profile_band_total=True))
+        apply(
+            results,
+            self.cfg(
+                num_gens=2,
+                profile_band_total=True,
+                profiled_length_allow_non_binary_rewards=True,
+            ),
+        )
         under_cap, over_cap = rewards_of(results)
-        assert under_cap == pytest.approx(1.0 - (5 - 1) / 99 * 0.5)
+        assert under_cap == pytest.approx(reward * (1.0 - (5 - 1) / 99 * 0.5))
         assert over_cap == 0.0
 
     def test_type_picks_algorithm_on_same_profile(self):
@@ -995,6 +1058,18 @@ class TestAllGeneratedTokens:
         apply(results, self.cfg(2, group_total_length_penalty_coeff=0.1))
         assert rewards_of(results) == pytest.approx([1.05, 0.95])
 
+    def test_graded_total_band_uses_generated_tokens(self) -> None:
+        results = [self.make_rollout(0.8, turns) for turns in ([5], [5, 10])]
+        config = make_config(
+            default={"length_type": "all_generated_tokens"},
+            profile_band={
+                "enabled": True,
+                "defaults": {"total": {"a": 5, "b": 15, "f": 0.5}},
+            },
+        )
+        apply(results, config)
+        assert rewards_of(results) == pytest.approx([0.8, 0.4])
+
     @pytest.mark.parametrize(
         "setting",
         [
@@ -1338,10 +1413,15 @@ class TestReviewFixes:
         # adjusting only the scalar would trip the rollout's
         # validate_reward_components_match_scalar check.
         cfg = make_config(
-            default={"enabled": True, "group_total_length_penalty_coeff": 0.1}
+            default={
+                "enabled": True,
+                "group_total_length_penalty_coeff": 0.1,
+                "profile_band_total": True,
+            }
         )
+        band = {"total": {"a": 10, "b": 20, "f": 0.5}}
         results = [
-            make_result("12345", "12345", 1.0),
+            make_result("12345", "12345", 1.0, band=band),
             make_result("1234567890", "1234567890", 1.0),
         ]
         for r in results:
@@ -1625,11 +1705,6 @@ class TestNemoGymPostprocessHook:
 def test_precomputed_group_matches_response_path(params, rewards):
     from copy import deepcopy
 
-    from nemo_rl.utils.length_penalty import (
-        apply_group_length_penalties_from_inputs,
-        prepare_length_penalty_input,
-    )
-
     config = LengthPenaltyConfig(default=params)
     rows = [
         make_result("r" * n, "a" * (n * 2), reward)
@@ -1664,11 +1739,6 @@ def test_precomputed_group_matches_response_path(params, rewards):
 def test_capture_metadata_reads_materialized_task_profiles(
     input_override, expected_reward
 ):
-    from nemo_rl.utils.length_penalty import (
-        apply_group_length_penalties_from_inputs,
-        prepare_length_penalty_input,
-    )
-
     config = LengthPenaltyConfig(
         default=LengthPenaltyParams(enabled=False),
         agent_overrides={

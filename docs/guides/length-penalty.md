@@ -12,10 +12,11 @@ All algorithms are resolved per prompt group. Unless otherwise stated, only roll
 
 ## Binary Rewards Requirement
 
-Length adjustments are defined for **binary (0/1), single-reward environment rewards** only.
-Every algorithm and the final clamp assume it, and a multi-reward verifier must keep `reward == sum(reward_components)`, which an adjustment to the scalar alone would break. At rollout time each prompt group's rewards are checked: a group containing any graded or negative reward, or any `reward_components`, is skipped entirely — no adjustment, no clamp, rewards pass through untouched — and a warning is logged once per agent. An agent disabled under `agent_overrides` with `enabled: false` is skipped before this check, so a deliberately graded agent (e.g. a genrm judge) produces no warning.
+Most length adjustments require **binary (0/1), single-reward environment rewards**.
+The [profile-band multiplier](#6-profile-band-multiplier) also supports graded scalar rewards. The [`zero_over_max` profiled cap](#5-profiled-length-penalty) supports graded scalar rewards when `profiled_length_allow_non_binary_rewards: true` and raises if the group contains a negative reward.
 
-The one exception is the `zero_over_max` profiled cap: with `profiled_length_allow_non_binary_rewards: true` it also caps groups with graded (non-negative) scalar rewards instead of skipping them, and a negative reward is then an error rather than a skip. Independently of that option, `zero_over_max` raises on `reward_components` instead of skipping the group. See [Profiled Length Penalty](#5-profiled-length-penalty).
+Groups with `reward_components` are skipped to preserve `reward == sum(reward_components)`. The `zero_over_max` cap raises on these groups.
+When a group's rewards make it ineligible for every configured length adjustment, its rewards pass through and a warning is logged once per agent. An agent disabled with `enabled: false` bypasses these checks.
 
 Consequences of binariness worth knowing:
 
@@ -130,9 +131,9 @@ A materialized Gym task row carries no agent, so key its entry in `agent_overrid
 | `profiled_reward_correct_threshold` | A profiled rollout is PASSING (correct) when its `profiled_rewards` entry is strictly greater than this; default `0.0` (i.e. `r > 0`). |
 | `profiled_length_allow_non_binary_rewards` | `zero_over_max` only: also cap groups with graded (non-negative) scalar rewards instead of skipping them; a negative reward then raises. Default `false`. |
 | `pass_rate_length_penalty_weight` | Weight of the pass-rate-scaled (MAI-style) dense length penalty; 0 disables. |
-| `profile_band_total` | Enables per-prompt `{a,b,f}` multiplier on total length for correct rollouts. |
-| `profile_band_reasoning` | Enables per-prompt `{a,b,f}` multiplier on reasoning length for correct rollouts. |
-| `profile_band_answer` | Enables per-prompt `{a,b,f}` multiplier on answer length for correct rollouts. |
+| `profile_band_total` | Enables the per-prompt `{a,b,f}` multiplier based on total length for rollouts with a positive scalar reward. |
+| `profile_band_reasoning` | Enables the per-prompt `{a,b,f}` multiplier based on reasoning length for rollouts with a positive scalar reward. |
+| `profile_band_answer` | Enables the per-prompt `{a,b,f}` multiplier based on answer length for rollouts with a positive scalar reward. |
 | `group_length_penalty_profile_gate` | Gates group-relative length coefficients using a per-prompt `profile_band` threshold. |
 | `group_length_penalty_profile_gate_channel` | Selects which profile-band channel to gate on: `reasoning`, `answer`, or `total`. |
 | `group_length_penalty_profile_gate_field` | Selects which field from the chosen profile-band channel to use as the gate threshold, usually `a`. |
@@ -364,7 +365,7 @@ Non-binary rewards and `zero_over_max`:
 
 The negative-reward error fires for any negative reward in the group, not only an over-cap one, so whether a run fails does not depend on rollout lengths. Multi-component rewards are always an error with `zero_over_max`, because zeroing the scalar alone would break `reward == sum(reward_components)`; turn the cap off for such agents under `agent_overrides`.
 Low-effort groups are skipped before the negative-reward check, as for every other length penalty; the `reward_components` check runs first, so it raises for them too.
-`profiled_length_allow_non_binary_rewards` is rejected at config load unless the type is `zero_over_max`, since every other length penalty requires binary rewards.
+`profiled_length_allow_non_binary_rewards` configures the cap and requires `zero_over_max`. Profile-band multipliers support graded scalar rewards with the existing channel flags.
 
 `zero_over_max` ignores `profiled_length_penalty` and `profiled_length_n_std`. A nonzero `profiled_length_penalty` together with `profiled_length_penalty_type: zero_over_max` is rejected when the config is loaded.
 
@@ -426,7 +427,9 @@ length >= b:     multiplier = f
 
 So the multiplier interpolates linearly from `1` at `a` down to `f` at `b`, then stays at `f` for all lengths past `b`.
 
-Profile-band multipliers are applied only to rollouts whose original environment reward is positive.
+Profile-band multipliers scale positive scalar rewards, including fractional rewards. For example, a reward of `0.8` with a multiplier of `0.5` becomes `0.4`. A rollout with a zero or negative original reward keeps that reward in a graded group.
+
+The same multiplier works for text, image, and video prompts. Length refers to the policy output in the configured `length_type`.
 
 Example:
 
@@ -580,8 +583,7 @@ its stored `total_reward` and training advantages use the adjusted reward.
 ## Practical Notes
 
 - Most length algorithms act only on positive rollouts (`reward > 0`).
-- Additive penalties can wipe a rollout's reward out but never flip its sign: the adjusted reward is clamped at 0 (stacked flat penalties exceeding the reward produce 0, not a negative value). Non-binary rewards reach the clamp only through the `zero_over_max` cap with `profiled_length_allow_non_binary_rewards`, which rejects negative rewards; otherwise their groups are skipped wholesale (see Binary Rewards Requirement).
-- `profile_band_*` multipliers also apply only to originally correct rollouts.
+- The additive adjustment clamps binary rewards at 0 when stacked penalties exceed the reward. Positive graded rewards can be scaled by a profile-band multiplier or set to 0 by an opted-in `zero_over_max` cap.
 - `profiled_length_penalty_type: zero_over_max` is the one adjustment that overrides all others: a capped rollout's reward is exactly 0. Capped correct rollouts show up in `length_penalty/wiped_correct_frac`.
 - Group-relative scaling can reduce average length aggressively because it gives dense per-group pressure.
 - zMAD is more selective: it only hits high-side outliers.
