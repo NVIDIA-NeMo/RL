@@ -3667,7 +3667,7 @@ class TestDistributedTimeoutMinutes:
     """distributed_timeout_minutes reaches the default and model-parallel groups."""
 
     @staticmethod
-    def _init_process_group_call(megatron_cfg):
+    def _init_process_group_call(megatron_cfg, generation=None):
         from nemo_rl.models.megatron.setup import setup_distributed
 
         with (
@@ -3676,7 +3676,7 @@ class TestDistributedTimeoutMinutes:
             patch("torch.distributed.init_process_group") as mock_init,
             patch("torch.cuda.current_device", return_value=3),
         ):
-            setup_distributed({"megatron_cfg": megatron_cfg, "generation": None})
+            setup_distributed({"megatron_cfg": megatron_cfg, "generation": generation})
 
         mock_init.assert_called_once()
         return mock_init.call_args
@@ -3688,20 +3688,23 @@ class TestDistributedTimeoutMinutes:
         )
 
         assert call_args.args == ("nccl",)
-        assert call_args.kwargs == {
-            "timeout": datetime.timedelta(minutes=minutes),
-            "device_id": torch.device("cuda", 3),
-        }
+        assert call_args.kwargs == {"timeout": datetime.timedelta(minutes=minutes)}
 
-    @pytest.mark.parametrize(
-        "megatron_cfg", [{}, {"distributed_timeout_minutes": None}]
-    )
-    def test_setup_distributed_unset_keeps_torch_default(self, megatron_cfg):
-        call_args = self._init_process_group_call(megatron_cfg)
+    @pytest.mark.parametrize("fraction", [None, 0.0])
+    def test_setup_distributed_device_binding(self, fraction):
+        generation = {
+            "backend": "megatron",
+            "colocated": {"enabled": False, "engine_sm_fraction": fraction},
+        }
+        with patch.dict(os.environ):
+            call_args = self._init_process_group_call(
+                {"distributed_timeout_minutes": None}, generation
+            )
 
         assert call_args.args == ("nccl",)
-        # The group is bound to the worker's current GPU (ranks need not sit on GPUs in rank order).
-        assert call_args.kwargs == {"device_id": torch.device("cuda", 3)}
+        assert call_args.kwargs == (
+            {} if fraction is None else {"device_id": torch.device("cuda", 3)}
+        )
 
     @pytest.mark.parametrize("minutes", [0, -5])
     def test_non_positive_timeout_is_rejected(self, minutes):

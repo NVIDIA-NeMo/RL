@@ -87,7 +87,7 @@ from nemo_rl.models.generation.vllm.config import (
 from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     resolve_boundary_ignore_patterns,
 )
-from nemo_rl.models.megatron import ckpt_parallel_read
+from nemo_rl.models.megatron import ckpt_parallel_read, sm_partition
 from nemo_rl.models.megatron.draft.optimizer import (
     build_draft_optimizer_override_provider,
 )
@@ -544,18 +544,14 @@ def setup_distributed(config) -> None:
     # already exists, so the collective timeout of the default group (used by
     # dist-checkpoint save finalize / load) has to be set here.
     timeout_minutes = _distributed_timeout_minutes(config)
-    # Bind the group to this worker's GPU. Unbound, NCCL guesses a barrier's device as rank % GPUs per node, which is
-    # wrong when ranks are not placed on GPUs in rank order (co-resident engines, sm_partition.engine_rank_gpus) and
-    # leaves ranks on different communicators.
-    device = torch.device("cuda", torch.cuda.current_device())
-    if timeout_minutes is None:
-        torch.distributed.init_process_group("nccl", device_id=device)
-    else:
-        torch.distributed.init_process_group(
-            "nccl",
-            timeout=datetime.timedelta(minutes=timeout_minutes),
-            device_id=device,
-        )
+    options: dict[str, Any] = {}
+    if timeout_minutes is not None:
+        options["timeout"] = datetime.timedelta(minutes=timeout_minutes)
+    if sm_partition.engine_sm_fraction(config) is not None:
+        # Co-resident ranks can occupy nonsequential GPUs. Bind their barriers to the
+        # assigned device. Ordinary workers retain lazy NCCL communicator creation.
+        options["device_id"] = torch.device("cuda", torch.cuda.current_device())
+    torch.distributed.init_process_group("nccl", **options)
 
 
 def validate_and_set_config(
