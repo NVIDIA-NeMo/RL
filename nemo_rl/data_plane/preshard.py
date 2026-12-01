@@ -13,7 +13,7 @@
 # limitations under the License.
 """Driver-side balanced packing + per-rank fan-out helpers.
 
-Shared by sync and async data-plane trainers. Operates on full
+Used by the SingleController trainers. Operates on full
 ``BatchedDataDict``s and relies on ``shard_by_batch_size``'s
 ``bin_count_multiple=DP_world`` behavior to keep per-rank microbatch
 counts uniform — without that, sequence packing / dynamic batching

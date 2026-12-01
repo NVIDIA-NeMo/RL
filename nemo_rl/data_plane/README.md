@@ -6,7 +6,7 @@ Stable boundary between NeMo-RL and the underlying data-plane backend (currently
 
 ## Vocabulary
 
-- **partition** — a named data-flow scope in TQ (e.g. `"train"`, `"val"`). Each partition owns its own field schema, consumer task set, and per-sample production-status matrix. The training partition is cleared and reused across steps — different partitions are for different data flows (training vs validation vs replay buffer), not for different steps.
+- **partition** — a named data-flow scope in TQ (e.g. `"train"`). Each partition owns its own field schema, consumer task set, and per-sample production-status matrix. The training partition is cleared and reused across steps — different partitions are for different data flows (training vs validation vs replay buffer), not for different steps.
 - **sample** — one row in a partition, identified by a per-sample **key** (e.g. `"<uid>_g0"`). Lives in TQ until `kv_clear`.
 - **field** — a named column (e.g. `input_ids`, `advantages`). Producers write fields; consumers select them on read. Each `(sample, field)` pair has an independent "produced?" bit on the TQ controller.
 - **task** — a *consumer* name (e.g. `"prev_lp"`, `"train"`). Each task has its own consumption cursor, used by the task-mediated API only.
@@ -16,7 +16,7 @@ Stable boundary between NeMo-RL and the underlying data-plane backend (currently
 
 ## Mental model
 
-**TQ is a distributed storage and transfer engine.** It holds bulk tensors (input_ids, logprobs, masks) addressed by per-sample keys, moves them between producer and consumer Ray actors over the wire, and tracks per-`(sample, field)` production status so consumers know when their inputs are ready. Storage is transient: data lives in TQ for the duration of one GRPO step and `kv_clear` drops it at step end. The driver never holds bulk between rollout and training — only small per-sample slices (rewards, advantages) and metadata (`KVBatchMeta`) cross the driver.
+**TQ is a distributed storage and transfer engine.** It holds bulk tensors (input_ids, logprobs, masks) addressed by per-sample keys, moves them between producer and consumer Ray actors over the wire, and tracks per-`(sample, field)` production status so consumers know when their inputs are ready. Storage is transient: a sample lives in TQ from the rollout write until a train step has consumed it and the controller clears it, or until the sampler evicts it as stale. The trainer workers fetch their own shards from TQ; the controller holds `KVBatchMeta` and the columns the advantage stage reads and writes.
 
 **Three layers, one-way dependency:**
 
