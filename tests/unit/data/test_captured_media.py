@@ -168,8 +168,10 @@ def stage(
     )
     message = {"generation_token_ids": [31, 2], "generation_log_probs": [-0.25, -0.5]}
     if routes:
+        # The engine returns a call's routes from its boundary row on.
+        route_start = prev_len - (1 if prev_len else 0)
         message["routed_experts"] = torch.zeros(
-            len(prompt["prompt_token_ids"]) + 2, 1, 1, dtype=torch.int16
+            len(prompt["prompt_token_ids"]) + 2 - route_start, 1, 1, dtype=torch.int16
         )
     payload = {
         "prompt_token_ids": prompt["prompt_token_ids"],

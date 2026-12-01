@@ -843,20 +843,26 @@ def chat_routed_experts(
     logger: Any,
     routed_experts_dtype: torch.dtype,
     encode_for_wire: bool = True,
+    routed_experts_prompt_start: int = 0,
 ) -> str | torch.Tensor:
     """The routes the chat endpoint attaches to one choice.
 
     The wire envelope, or the tensor itself when ``encode_for_wire`` is False.
+    ``routed_experts_prompt_start`` is the request's: the engine returned no
+    route for the prompt tokens before it, so the routes start at that token.
     """
     generation_token_count = len(getattr(generation_details, "token_ids", []) or [])
+    route_token_count = (
+        prompt_token_count - routed_experts_prompt_start + generation_token_count
+    )
     # return_stats=True returns the (routes, stats) pair.
     routed_experts, r3_stats = cast(
         tuple[Optional[torch.Tensor], dict[str, int]],
         pad_and_align_routed_expert_indices(
             final_request_output,
             generation_details,
-            valid_length=prompt_token_count + generation_token_count,
-            padded_length=prompt_token_count + generation_token_count,
+            valid_length=route_token_count,
+            padded_length=route_token_count,
             device=device,
             require_complete_routed_experts=True,
             return_stats=True,
@@ -897,6 +903,7 @@ def attach_routed_experts_to_chat_response_choices(
     logger: Any = None,
     routed_experts_dtype: torch.dtype = ROUTED_EXPERTS_FALLBACK_DTYPE,
     encode_for_wire: bool = True,
+    routed_experts_prompt_start: int = 0,
 ) -> Any:
     """Attach aligned routes, retaining tensors for worker-local capture."""
     outputs_by_index = {
@@ -921,6 +928,7 @@ def attach_routed_experts_to_chat_response_choices(
             logger=logger,
             routed_experts_dtype=routed_experts_dtype,
             encode_for_wire=encode_for_wire,
+            routed_experts_prompt_start=routed_experts_prompt_start,
         )
 
     if len(attached_choice_indices) != len(choices):

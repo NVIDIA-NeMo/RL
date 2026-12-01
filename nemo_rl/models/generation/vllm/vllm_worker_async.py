@@ -124,6 +124,15 @@ _CAPTURED_MODEL_CALL: contextvars.ContextVar[Optional[str]] = contextvars.Contex
 )
 
 
+def _captured_route_start(prev_len: int) -> int:
+    """The first token of a captured call's staged routes: the boundary row's.
+
+    The call's ``routed_experts_prompt_start``: the engine returns its routes
+    from this token on, so no call carries the rows its parents already staged.
+    """
+    return prev_len - boundary_route_rows(prev_len)
+
+
 def _media_items_from_extras(
     extras: dict[str, Any] | None,
     snapshot: Any,
@@ -1228,6 +1237,12 @@ class VllmAsyncGenerationWorkerImpl(
             ),
             stream=bool(getattr(request, "stream", False)),
         )
+        # Capture stages a call's routes from its boundary row on, so the engine
+        # returns no earlier row. Never past the prompt's end, which vLLM refuses:
+        # a prompt shorter than the admitted prefix fails capture when it stages.
+        request.routed_experts_prompt_start = min(
+            _captured_route_start(admission.prev_len), len(prompt_token_ids)
+        )
         _CAPTURED_MODEL_CALL.set(call.model_call_id)
         state = _RequestCaptureState(
             call,
@@ -1452,8 +1467,10 @@ class VllmAsyncGenerationWorkerImpl(
         generated_len: int,
         restored: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """Slice native routes for the delta plus boundary row and bind metadata.
+        """Check native routes are the delta plus boundary row and bind metadata.
 
+        The engine returned them from the call's ``routed_experts_prompt_start``
+        (see :meth:`_begin_request_capture`), so nothing is sliced off here.
         A resumed call's ``restored`` routes replace this call's rows for its
         restored prefix; the boundary row, the row at the cut and the tail keep
         this call's routes. Routes that do not fit are logged and dropped.
@@ -1474,18 +1491,14 @@ class VllmAsyncGenerationWorkerImpl(
         try:
             if not isinstance(routed, torch.Tensor):
                 raise TypeError("captured routed_experts must be a native tensor")
-            expected_full_len = prompt_len + generated_len
-            if routed.dim() != 3 or routed.shape[0] != expected_full_len:
+            expected_len = prompt_len + generated_len - _captured_route_start(prev_len)
+            if routed.dim() != 3 or routed.shape[0] != expected_len:
                 raise ValueError(
-                    f"route shape {tuple(routed.shape)} does not match engine sequence "
-                    f"length {expected_full_len}"
+                    f"route shape {tuple(routed.shape)} does not match the "
+                    f"{expected_len} rows from the capture boundary"
                 )
-            boundary_rows = boundary_route_rows(prev_len)
-            # Keep this as a view: capture uses a local client, and SimpleStorage
-            # serializes only the slice's bytes. Message routes sent through
-            # Ray/pickle use slice_routed_experts() to copy only their token span.
-            routed = routed[prev_len - boundary_rows :]
             if restored is not None:
+                boundary_rows = boundary_route_rows(prev_len)
                 restored = restored.to(dtype=routed.dtype)
                 if tuple(routed.shape[1:]) != tuple(restored.shape[1:]):
                     raise ValueError("restored routed experts changed model dimensions")
@@ -1493,8 +1506,8 @@ class VllmAsyncGenerationWorkerImpl(
                     raise ValueError(
                         "resumed routed experts do not match prefix plus generated tail"
                     )
-                # A copy: the view above is the response's own routes. The
-                # restored final row is a placeholder; the current one is kept.
+                # A copy: these are the response's own routes. The restored
+                # final row is a placeholder; the current one is kept.
                 routed = routed.clone()
                 replace_len = restored.shape[0] - 1
                 routed[boundary_rows : boundary_rows + replace_len] = restored[

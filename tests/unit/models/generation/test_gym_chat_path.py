@@ -94,7 +94,10 @@ from nemo_rl.models.generation.prefix_recovery.restore import (  # noqa: E402
     restored_terminal,
 )
 from nemo_rl.models.generation.vllm import chat_server  # noqa: E402
-from nemo_rl.models.generation.vllm.utils import take_reasoning_ended  # noqa: E402
+from nemo_rl.models.generation.vllm.utils import (  # noqa: E402
+    R3_MISSING_ROUTE_SENTINEL,
+    take_reasoning_ended,
+)
 from nemo_rl.models.generation.vllm.vllm_worker_async import (  # noqa: E402
     VllmAsyncGenerationWorkerImpl,
 )
@@ -302,6 +305,8 @@ class _Engine:
             # vLLM routes every token but the last sampled one: [tokens, layers, k].
             tokens = len(prompt_token_ids) + len(reply_ids) - 1
             routes = np.arange(tokens * 4, dtype=np.int16).reshape(tokens, 2, 2)
+            # It returns them from the request's routed_experts_prompt_start on.
+            route_start = sampling_params.routed_experts_prompt_start
         output = RequestOutput(
             request_id=request_id,
             prompt=None,
@@ -326,7 +331,7 @@ class _Engine:
             num_cached_tokens=0,
         )
         if routes is not None:
-            output.prompt_routed_experts = routes[: len(prompt_token_ids)]
+            output.prompt_routed_experts = routes[route_start : len(prompt_token_ids)]
         yield output
 
     def check_admission(self, n, request_id=None) -> None:
@@ -986,6 +991,14 @@ CASES = [
         mode="text",
         kit="router_replay",
     ),
+    # A later call asks the engine for its routed experts from the previous
+    # call's last token on, and stages those rows alone.
+    _Case(
+        "router_replay_token_in",
+        extras=lambda kit: {"ng_capture": _staged_turn_1(kit, mode="token_in")},
+        mode="token_in",
+        kit="router_replay",
+    ),
     _Case("cache_salt", fields={"cache_salt": "tenant-a"}),
     # vLLM's token-level fields, which the frontend hands over as the client
     # sent them: the engine samples with them as it does natively.
@@ -1085,6 +1098,19 @@ def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) 
         assert ("routed_experts" in (native_tensors or {})) == (
             case.kit == "router_replay"
         )
+        if case.kit == "router_replay":
+            # The engine was asked for the call's routes from its boundary row
+            # (the previous call's last token) on, and capture staged the whole
+            # sequence's routes from that row: the last token has none.
+            boundary_rows = 1 if native_record.prev_len else 0
+            route_start = native_record.prev_len - boundary_rows
+            assert native_params.routed_experts_prompt_start == route_start
+            whole_sequence = torch.arange(
+                (native_record.cum_len - 1) * 4, dtype=torch.int16
+            ).reshape(-1, 2, 2)
+            staged_routes = native_tensors["routed_experts"]
+            assert torch.equal(staged_routes[:-1], whole_sequence[route_start:])
+            assert (staged_routes[-1] == R3_MISSING_ROUTE_SENTINEL).all()
     assert dynamo.failed == native.failed == []
     # Gym reads the same reply and token fields.
     message = native.reply["choices"][0]["message"]

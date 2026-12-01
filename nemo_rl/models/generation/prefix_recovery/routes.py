@@ -24,6 +24,7 @@ import torch
 
 from nemo_rl.experience.route_assembly import (
     ROUTE_MISSING_SENTINEL,
+    boundary_route_rows,
     verify_route_fragment_integrity,
 )
 
@@ -92,8 +93,9 @@ class _EngineRouteCache:
 
         ``pieces`` is the request's whole route list as vLLM holds it. vLLM
         only appends to it and never replaces a piece, so the pieces already
-        joined are skipped. Returns the request's full-sequence routes as a
-        view of the buffer; rows already returned are never written again.
+        joined are skipped. Returns the request's routes so far, from its
+        ``routed_experts_prompt_start`` on, as a view of the buffer; rows
+        already returned are never written again.
 
         Raises:
             ValueError: the list shrank, a joined piece was replaced, or a new
@@ -154,10 +156,12 @@ def _cut_chunk_routes(
 ) -> torch.Tensor | None:
     """The routes of the chunk a cut stages: one row per chunk token.
 
-    ``engine_routes`` are the request's full-sequence routes, read with the
-    frozen tokens; ``staged`` and ``frozen`` count the generated tokens already
-    staged and frozen by this cut. vLLM only appends routes, so earlier rows
-    never change and every chunk lines up with what earlier cuts staged.
+    ``engine_routes`` are the request's routes as the engine returns them for
+    a captured call, from the boundary row on (the request's
+    ``routed_experts_prompt_start``), read with the frozen tokens; ``staged``
+    and ``frozen`` count the generated tokens already staged and frozen by
+    this cut. vLLM only appends routes, so earlier rows never change and every
+    chunk lines up with what earlier cuts staged.
 
     A call's routes are delta-aligned: one row per prompt token past
     ``prev_len`` and per generated token, the last being a placeholder for the
@@ -185,8 +189,9 @@ def _cut_chunk_routes(
     # Delta rows before the generated tokens: the prompt past prev_len, or the
     # restored prefix's rows.
     lead = prompt_len - prev_len
-    # Rows parent lineage or the restored cut already own.
-    skip = prev_len
+    # Rows parent lineage or the restored cut already own: of the parent's,
+    # the engine returns the boundary row alone.
+    skip = boundary_route_rows(prev_len)
     if restored is not None:
         if tuple(restored.shape[1:]) != (layers, topk):
             raise ValueError("restored routed experts changed model dimensions")
