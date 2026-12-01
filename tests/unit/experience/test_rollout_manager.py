@@ -53,7 +53,7 @@ from nemo_rl.experience.failures import (
     GymTerminalEpisodeFailure,
 )
 from nemo_rl.experience.interfaces import (
-    NEMO_GYM_ACTIVE_GENERATION_INDICES_KEY,
+    NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
@@ -1669,10 +1669,10 @@ def test_nemo_gym_attempt_ids_are_fresh_and_resume_from_counter(
     assert [row[NEMO_GYM_TASK_INDEX_KEY] for row in dispatched[-1]] == [2, 2]
     assert [row[NEMO_GYM_ROLLOUT_INDEX_KEY] for row in dispatched[-1]] == [1, 2]
     assert [row["_ng_rollout_id"] for row in dispatched[-1]] == ["r1", "r2"]
-    assert [row[NEMO_GYM_ACTIVE_GENERATION_INDICES_KEY] for row in dispatched[0]] == [
+    assert [row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for row in dispatched[0]] == [
         [0, 1, 2]
     ] * 3
-    assert [row[NEMO_GYM_ACTIVE_GENERATION_INDICES_KEY] for row in dispatched[-1]] == [
+    assert [row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for row in dispatched[-1]] == [
         [1, 2]
     ] * 2
     assert all(
@@ -2897,7 +2897,7 @@ class TestGenerateForFinalizationFlow:
         """A failure after sibling completion retries every sibling with a fresh attempt.
 
         Under PROMPT_GROUP recovery, Gym receives a new ``_ng_group_attempt`` and
-        the full ``_ng_active_generation_indices`` cohort so all siblings fork from
+        the full ``_ng_group_rollout_indices`` cohort so all siblings fork from
         one fresh snapshot instead of mixing a fresh guest with an earlier cohort.
         """
         buf = _FakeCaptureBuffer()
@@ -2964,11 +2964,11 @@ class TestGenerateForFinalizationFlow:
         first_dispatch, second_dispatch = dispatched_rows
         assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in first_dispatch] == [0, 1]
         assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in second_dispatch] == [0, 1]
-        assert [r[NEMO_GYM_ACTIVE_GENERATION_INDICES_KEY] for r in first_dispatch] == [
+        assert [r[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for r in first_dispatch] == [
             [0, 1],
             [0, 1],
         ]
-        assert [r[NEMO_GYM_ACTIVE_GENERATION_INDICES_KEY] for r in second_dispatch] == [
+        assert [r[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for r in second_dispatch] == [
             [0, 1],
             [0, 1],
         ]
