@@ -1772,8 +1772,10 @@ class TestCorrectRewardThreshold:
         assert rewards_of(results) == pytest.approx([1.05, 0.95, -0.1, 0.3])
 
     def test_cap_never_raises_a_negative_reward(self):
-        # Total lengths 10, 30, 10, 30 are all over the cap (5): over the cap must
-        # never pay better than under it, so -0.1 stays -0.1.
+        # Total lengths 10, 30, 10, 30 are all over the cap (5). The capped correct
+        # rollouts land on the group's best incorrect reward (0.3), as a capped 0/1
+        # rollout lands on 0; the incorrect ones keep their env reward, so -0.1 stays
+        # -0.1 and nothing is raised.
         results = self.graded_group([1.0, 1.0, -0.1, 0.3])
         for r in results:
             r["profiled_rewards"] = [1, 1]
@@ -1782,9 +1784,9 @@ class TestCorrectRewardThreshold:
             results,
             self.cfg(threshold=0.5, profiled_length_penalty_type="zero_over_max"),
         )
-        assert rewards_of(results) == [0.0, 0.0, -0.1, 0.0]
-        # Only the two rollouts above the threshold were correct; the capped 0.3
-        # was not, so it is not a wiped correct rollout.
+        assert rewards_of(results) == [0.3, 0.3, -0.1, 0.3]
+        # Only the two rollouts above the threshold were correct; the 0.3 was not,
+        # so it is not a wiped correct rollout.
         assert metrics["length_penalty/wiped_correct_frac"] == 0.5
 
     def test_near_zero_binary_reward_still_clamped_without_threshold(self):
@@ -1858,3 +1860,112 @@ class TestCorrectRewardThreshold:
         assert rewards_of(results) == pytest.approx(
             [1.0 - 0.2 * 0.5 * 10 / 20, 1.0 - 0.2 * 0.5, 0.4, 0.2]
         )
+
+    def test_rollouts_at_or_below_threshold_keep_their_env_reward(self):
+        # The profiled penalty lowers only correct rollouts: the over-length 0.4
+        # and -0.5 are not correct and keep their env rewards, as a wrong 0/1
+        # rollout stays at 0.
+        results = self.group([1.0, 1.0, 0.4, -0.5], [10, 30, 30, 30])
+        for r in results:
+            r["profiled_rewards"] = [1, 1]
+            r["profiled_output_lengths"] = [20, 20]
+        apply(results, self.cfg(threshold=0.5, profiled_length_penalty=0.3))
+        assert rewards_of(results) == pytest.approx([1.0, 0.7, 0.4, -0.5])
+
+    def test_group_with_no_correct_rollout_is_unchanged(self):
+        # No reward above the threshold: length alone never separates the rollouts.
+        results = self.group([0.4, 0.4, 0.4, 0.4], [10, 20, 30, 40])
+        for r in results:
+            r["profiled_rewards"] = [1, 1]
+            r["profiled_output_lengths"] = [15, 15]
+        apply(
+            results,
+            self.cfg(
+                threshold=0.5,
+                group_total_length_penalty_coeff=0.1,
+                longest_total_penalty=0.2,
+                profiled_length_penalty=0.3,
+            ),
+        )
+        assert rewards_of(results) == [0.4, 0.4, 0.4, 0.4]
+
+    def test_correct_rollout_never_ends_below_an_incorrect_one(self):
+        # The longest correct rollout (0.55) loses 0.2 but stops at 0.45, the best
+        # incorrect reward of its group, as a penalized 0/1 rollout stops at 0.
+        results = self.group([0.9, 0.55, 0.45, 0.2], [100, 300, 500, 50])
+        metrics = apply(results, self.cfg(threshold=0.5, longest_total_penalty=0.2))
+        assert rewards_of(results) == pytest.approx([0.9, 0.45, 0.45, 0.2])
+        # Pushed down to the incorrect level: a wiped correct rollout.
+        assert metrics["length_penalty/wiped_correct_frac"] == 0.25
+
+    def test_profile_band_never_ends_below_an_incorrect_rollout(self):
+        # 0.8 * 0.1 = 0.08 would drop below the incorrect 0.4; it stops at 0.4.
+        band = {"total": {"a": 10, "b": 20, "f": 0.1}}
+        results = self.group([1.0, 0.8, 0.4, 0.2], [10, 20, 20, 20], band=band)
+        apply(results, self.cfg(threshold=0.5, profile_band_total=True))
+        assert rewards_of(results) == pytest.approx([1.0, 0.4, 0.4, 0.2])
+
+
+class TestMixedGroupsOnly:
+    """group_length_penalty_mixed_groups_only: group terms only where correctness varies."""
+
+    @staticmethod
+    def group(rewards, lengths, masked=()):
+        results = [make_result("x" * n, "", w) for w, n in zip(rewards, lengths)]
+        for i in masked:
+            results[i]["full_result"]["mask_sample"] = True
+        return results
+
+    @staticmethod
+    def cfg(threshold=None, **settings):
+        default = {
+            "enabled": True,
+            "group_total_length_penalty_coeff": 0.1,
+            "group_length_penalty_mixed_groups_only": True,
+            **settings,
+        }
+        cfg = make_config(default=default, num_gens=4)
+        if threshold is not None:
+            cfg["grpo"]["length_penalty"]["agent_overrides"] = {
+                AGENT: {"correct_reward_threshold": threshold}
+            }
+        return cfg
+
+    def test_all_correct_group_is_skipped(self):
+        results = self.group([1.0, 1.0, 1.0, 1.0], [10, 20, 30, 40])
+        metrics = apply(results, self.cfg())
+        assert rewards_of(results) == [1.0, 1.0, 1.0, 1.0]
+        assert metrics["length_penalty/skipped_uniform_correctness_frac"] == 1.0
+
+    def test_mixed_group_is_penalized(self):
+        # Same terms as without the gate: short correct +0.05, long correct -0.05.
+        results = self.group([1.0, 1.0, 0.0, 0.0], [10, 30, 10, 30])
+        metrics = apply(results, self.cfg())
+        assert rewards_of(results) == pytest.approx([1.05, 0.95, 0.0, 0.0])
+        assert metrics["length_penalty/skipped_uniform_correctness_frac"] == 0.0
+
+    def test_masked_rollouts_do_not_make_a_group_mixed(self):
+        # The only incorrect rollout is masked, so the voting rollouts are all correct.
+        results = self.group([1.0, 1.0, 1.0, 0.0], [10, 20, 30, 40], masked=(3,))
+        apply(results, self.cfg())
+        assert rewards_of(results) == [1.0, 1.0, 1.0, 0.0]
+
+    def test_gate_uses_the_threshold_cut(self):
+        # Graded rewards all above 0 but all at or above 0.5: uniform under the cut.
+        results = self.group([0.9, 0.8, 0.7, 0.6], [10, 20, 30, 40])
+        metrics = apply(results, self.cfg(threshold=0.5))
+        assert rewards_of(results) == [0.9, 0.8, 0.7, 0.6]
+        assert metrics["length_penalty/skipped_uniform_correctness_frac"] == 1.0
+
+    def test_gate_does_not_touch_other_settings(self):
+        # longest_total_penalty is not a group_*_coeff term, so it still applies.
+        results = self.group([1.0, 1.0, 1.0, 1.0], [10, 20, 30, 40])
+        apply(results, self.cfg(longest_total_penalty=0.2))
+        assert rewards_of(results) == pytest.approx([1.0, 1.0, 1.0, 0.8])
+
+    def test_gate_without_group_terms_is_rejected(self):
+        with pytest.raises(ValueError, match="mixed_groups_only"):
+            apply(
+                self.group([1.0, 0.0, 1.0, 0.0], [10, 20, 30, 40]),
+                self.cfg(group_total_length_penalty_coeff=0.0),
+            )

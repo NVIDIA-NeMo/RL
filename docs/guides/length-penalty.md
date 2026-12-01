@@ -17,7 +17,12 @@ Every algorithm and the final clamp assume it, and a multi-reward verifier must 
 
 The first exception is the `zero_over_max` profiled cap: with `profiled_length_allow_non_binary_rewards: true` it also caps groups with graded (non-negative) scalar rewards instead of skipping them, and a negative reward is then an error rather than a skip. Independently of that option, `zero_over_max` raises on `reward_components` instead of skipping the group. See [Profiled Length Penalty](#5-profiled-length-penalty).
 
-The second exception: graded single-reward environments can opt in with `correct_reward_threshold` (default `null`, off), set under `default` or per agent. With it set, an agent's groups are not skipped for graded rewards: a rollout counts as correct when its reward is strictly greater than the threshold, every setting selects, compares and pass-rates rollouts by that 0/1 cut exactly as it does binary rewards, and the resulting adjustment is added to the environment's own graded reward. Rollouts at or below the threshold keep their reward (apart from the profiled penalty, which acts on every rollout by length, as for binary rewards). Groups with `reward_components` are still skipped. A reward that is already negative is not raised by the clamp. Wherever this guide says `reward > 0` (the rollouts that take part in length comparisons, the profile band, the pass rate `rho_q`, `wiped_correct_frac`), it means `reward > correct_reward_threshold` when the threshold is set. `top_percentile` stays inert as with binary rewards: every correct rollout counts as 1, so correct rollouts tie whatever their graded reward. The threshold cannot be combined with `profiled_length_allow_non_binary_rewards`, which it would make redundant; that pair is rejected at config load. Binary rewards give the same result with or without the threshold when it lies in [0, 1). Example: a rubric environment whose `reward` is `0.5 * criteria_fraction + 0.5 * all_pass` scores 1.0 only when every criterion passes and below 0.5 otherwise, so `correct_reward_threshold: 0.5` makes "correct" mean all-pass:
+The second exception: graded single-reward environments can opt in with `correct_reward_threshold` (default `null`, off), set under `default` or per agent. With it set, an agent's groups are not skipped for graded rewards: a rollout counts as correct when its reward is strictly greater than the threshold, every setting selects, compares and pass-rates rollouts by that 0/1 cut exactly as it does binary rewards, and the resulting adjustment is added to the environment's own graded reward. Two rules carry the binary behaviour over to graded rewards:
+
+- A rollout at or below the threshold keeps its environment reward, whatever its length, as a wrong 0/1 rollout stays at 0. So a group with no correct rollout gets no reward differences from length, and a negative reward is never moved.
+- A correct rollout never ends below the best incorrect rollout of its group (or below 0 if that is higher), as a penalized 0/1 rollout never ends below 0. Penalties, the profile band and the `zero_over_max` cap (which lands a capped correct rollout exactly on that floor) all stop there.
+
+Groups with `reward_components` are still skipped. Wherever this guide says `reward > 0` (the rollouts that take part in length comparisons, the profile band, the pass rate `rho_q`, `wiped_correct_frac`, the mixed-groups gate), it means `reward > correct_reward_threshold` when the threshold is set. `top_percentile` stays inert as with binary rewards: every correct rollout counts as 1, so correct rollouts tie whatever their graded reward. The threshold cannot be combined with `profiled_length_allow_non_binary_rewards`, which it would make redundant; that pair is rejected at config load. Binary rewards give the same result with or without the threshold when it lies in [0, 1). Example: a rubric environment whose `reward` is `0.5 * criteria_fraction + 0.5 * all_pass` scores 1.0 only when every criterion passes and below 0.5 otherwise, so `correct_reward_threshold: 0.5` makes "correct" mean all-pass:
 
 ```yaml
 grpo:
@@ -64,6 +69,7 @@ grpo:
       profiled_reward_correct_threshold: 0.0
       profiled_length_allow_non_binary_rewards: false
       correct_reward_threshold: null
+      group_length_penalty_mixed_groups_only: false
       profile_band_total: false
       profile_band_reasoning: false
       profile_band_answer: false
@@ -149,6 +155,7 @@ A materialized Gym task row carries no agent, so key its entry in `agent_overrid
 | `group_length_penalty_profile_gate_channel` | Selects which profile-band channel to gate on: `reasoning`, `answer`, or `total`. |
 | `group_length_penalty_profile_gate_field` | Selects which field from the chosen profile-band channel to use as the gate threshold, usually `a`. |
 | `group_length_penalty_profile_gate_positive_only` | If true, computes the gate mean using only `reward > 0` rollouts; if false, uses all rollouts. |
+| `group_length_penalty_mixed_groups_only` | If true, the `group_*_length_penalty_coeff` terms apply only in groups with both a correct and an incorrect rollout (`mask_sample` rollouts ignored). Default `false`. See [Group Relative-Length Scaling](#3-group-relative-length-scaling). |
 
 ## Per-Prompt Data Format
 
@@ -286,6 +293,17 @@ grpo:
     default:
       enabled: true
       group_total_length_penalty_coeff: 0.1
+```
+
+With `group_length_penalty_mixed_groups_only: true`, these three terms apply only in groups that have both a correct and an incorrect rollout; rollouts flagged `mask_sample` are left out of that check. In a group where every rollout is correct, the rewards differ by the length terms alone, and normalizing the advantages by the group's standard deviation turns that small spread into a full-strength update whatever the coefficient. The gate does not touch the other settings. It is rejected at config load when all three coefficients are 0. `length_penalty/skipped_uniform_correctness_frac` reports the share of rollouts it skipped.
+
+```yaml
+grpo:
+  length_penalty:
+    default:
+      enabled: true
+      group_total_length_penalty_coeff: 0.02
+      group_length_penalty_mixed_groups_only: true
 ```
 
 ### 4. zMAD Long-Outlier Penalty
@@ -578,11 +596,12 @@ When `grpo.length_penalty` is set, the rollout postprocessor reports, next to th
 | --- | --- |
 | `length_penalty/env_reward_mean` | Mean environment reward before length adjustments (the pass rate for binary envs). |
 | `length_penalty/reward_delta_mean` | Mean `adjusted - env` reward over the rollouts. |
-| `length_penalty/wiped_correct_frac` | Fraction of rollouts that were correct (`reward > 0`, or `> correct_reward_threshold` when it is set) and whose reward the penalties clamped to 0. |
+| `length_penalty/wiped_correct_frac` | Fraction of rollouts that were correct (`reward > 0`, or `> correct_reward_threshold` when it is set) and whose reward the penalties pushed down to the incorrect level: 0, or under the threshold the group's best incorrect reward. |
 | `length_penalty/adjusted_frac` | Fraction of rollouts whose reward changed. |
 | `length_penalty/skipped_non_binary_frac` | Fraction of rollouts in groups skipped for non-binary or multi-component rewards. |
+| `length_penalty/skipped_uniform_correctness_frac` | Fraction of rollouts in groups where `group_length_penalty_mixed_groups_only` turned the group terms off. |
 
-All five are per-rollout means, so they read the same whether the hook sees the whole batch at once (legacy and data-plane drivers) or one prompt group at a time. Async collectors average per-group values; SingleController pools capture metrics over verified logical rollouts so groups with different valid counts are weighted by their valid population.
+All six are per-rollout means, so they read the same whether the hook sees the whole batch at once (legacy and data-plane drivers) or one prompt group at a time. Async collectors average per-group values; SingleController pools capture metrics over verified logical rollouts so groups with different valid counts are weighted by their valid population.
 
 `total_reward` and the per-agent `<agent>/reward/*` metrics (`<taskset>/reward/*` for materialized task rows) carry the adjusted reward. The reward as handed to the length hook (after effort shaping and reward penalties) is kept on the legacy, sync data-plane, and async collector rollout batch as `env_reward`, and their `baseline_reward/pct_0` / `pct_1` / `pct_mixed` diagnostics are computed from it so they keep reporting the environment's all-wrong / all-correct / mixed prompt fractions.
 
@@ -592,9 +611,9 @@ its stored `total_reward` and training advantages use the adjusted reward.
 ## Practical Notes
 
 - Most length algorithms act only on positive rollouts (`reward > 0`).
-- Additive penalties can wipe a rollout's reward out but never flip its sign: the adjusted reward is clamped at 0 (stacked flat penalties exceeding the reward produce 0, not a negative value). Non-binary rewards reach the clamp only through the `zero_over_max` cap with `profiled_length_allow_non_binary_rewards`, which rejects negative rewards, or through `correct_reward_threshold`, under which an already negative reward is left as it is; otherwise their groups are skipped wholesale (see Binary Rewards Requirement).
+- Additive penalties can wipe a rollout's reward out but never flip its sign: the adjusted reward is clamped at 0 (stacked flat penalties exceeding the reward produce 0, not a negative value). Non-binary rewards reach the clamp only through the `zero_over_max` cap with `profiled_length_allow_non_binary_rewards`, which rejects negative rewards, or through `correct_reward_threshold`, under which a rollout at or below the threshold is never moved and a correct one stops at the group's best incorrect reward; otherwise their groups are skipped wholesale (see Binary Rewards Requirement).
 - `profile_band_*` multipliers also apply only to originally correct rollouts.
-- `profiled_length_penalty_type: zero_over_max` is the one adjustment that overrides all others: a capped rollout's reward is 0, or its env reward if that was already below 0. Capped correct rollouts show up in `length_penalty/wiped_correct_frac`.
+- `profiled_length_penalty_type: zero_over_max` is the one adjustment that overrides all others: a capped rollout's reward is 0, or its env reward if that was already below 0 (under `correct_reward_threshold`: the group's best incorrect reward). Capped correct rollouts show up in `length_penalty/wiped_correct_frac`.
 - Group-relative scaling can reduce average length aggressively because it gives dense per-group pressure.
 - zMAD is more selective: it only hits high-side outliers.
 

@@ -97,7 +97,9 @@ class LengthPenaltyParams(BaseModel, extra="forbid"):
     # Opt-in for non-binary rewards: a rollout counts as correct when its
     # reward is > this threshold, and every length setting compares and
     # adjusts the correct rollouts as it does 0/1 rewards. The adjustment is
-    # added to the env's own reward. None (default): non-binary groups are
+    # added to the env's own reward; a rollout at or below the threshold keeps
+    # its env reward, and a correct one never ends below the best incorrect
+    # reward of its group (or 0). None (default): non-binary groups are
     # skipped, as before.
     correct_reward_threshold: Optional[float] = None
     pass_rate_length_penalty_weight: float = 0.0
@@ -108,6 +110,12 @@ class LengthPenaltyParams(BaseModel, extra="forbid"):
     group_length_penalty_profile_gate_channel: ProfileBandChannelName = "total"
     group_length_penalty_profile_gate_field: Literal["a", "b", "f"] = "a"
     group_length_penalty_profile_gate_positive_only: bool = True
+    # Apply the group_*_length_penalty_coeff terms only in groups that have both a
+    # correct and an incorrect rollout (correct: reward > 0, or > correct_reward_threshold
+    # when set; mask_sample rollouts are ignored). In a group where every rollout is
+    # correct, std-normalized advantages turn a length-only spread into a full-strength
+    # update, whatever the coefficient.
+    group_length_penalty_mixed_groups_only: bool = False
 
 
 class ProfileBandChannel(BaseModel, extra="forbid"):
@@ -190,6 +198,38 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
 # then skip their prompt groups).
 _NON_BINARY_WARNED_AGENTS: set[str] = set()
 _BINARY_REWARD_TOL = 1e-6
+# The terms group_length_penalty_mixed_groups_only gates.
+_GROUP_LENGTH_PENALTY_COEFFS = (
+    "group_reasoning_length_penalty_coeff",
+    "group_answer_length_penalty_coeff",
+    "group_total_length_penalty_coeff",
+)
+
+
+def _mask_flagged(result: dict[str, Any]) -> bool:
+    """Whether the env flagged a rollout ``mask_sample`` (first-class or in instance_config)."""
+    full = result.get("full_result") or {}
+    return bool(
+        full.get("mask_sample")
+        or (full.get("instance_config") or {}).get("mask_sample", False)
+    )
+
+
+def _correctness_varies(
+    results: list[dict[str, Any]], selection_rewards: list[float]
+) -> bool:
+    """Whether a group has both a correct and an incorrect rollout.
+
+    Correct means a selection reward above 0 (the env reward, or its 0/1 cut at
+    ``correct_reward_threshold``). Rollouts flagged ``mask_sample`` are left out,
+    since they do not take part in the group's advantage.
+    """
+    correct = [
+        reward > 0
+        for result, reward in zip(results, selection_rewards, strict=True)
+        if not _mask_flagged(result)
+    ]
+    return any(correct) and not all(correct)
 
 
 def _is_binary_reward(value: float) -> bool:
@@ -359,6 +399,14 @@ def _validate_resolved_params(name: str, params: dict[str, Any]) -> None:
             "setting, the zero_over_max cap included, to graded rewards, so "
             "profiled_length_allow_non_binary_rewards would be ignored. Set it "
             "to false."
+        )
+    if params["group_length_penalty_mixed_groups_only"] and not any(
+        params[key] > 0 for key in _GROUP_LENGTH_PENALTY_COEFFS
+    ):
+        raise ValueError(
+            f"{name}: group_length_penalty_mixed_groups_only only gates the "
+            f"group_*_length_penalty_coeff terms, which are all 0. Set one of "
+            f"{list(_GROUP_LENGTH_PENALTY_COEFFS)} or turn it off."
         )
     if params["length_type"] == "all_generated_tokens":
         in_use = _split_length_settings_in_use(params)
@@ -596,6 +644,12 @@ def apply_group_length_penalties(
     group_gate_infos: dict[int, dict[str, Any]] = {}
     # Rows whose group passed the binary-rewards check; phase 3 leaves every other row untouched except capped ones.
     binary_ok = [False] * n
+    # correct_reward_threshold rows: the lowest final reward each may reach. A rollout
+    # at or below the threshold keeps its env reward; a correct one never ends below
+    # the best incorrect rollout of its group (or 0), as a 0/1 reward never ends
+    # below 0. None: the row is not under a threshold.
+    reward_floors: list[float | None] = [None] * n
+    skipped_uniform_correctness_rows = 0
     skipped_non_binary_rows = 0
 
     for g in range(0, n, num_gens):
@@ -629,6 +683,21 @@ def apply_group_length_penalties(
             for k in range(group_size):
                 selection_rewards[g + k] = (
                     1.0 if original_rewards[g + k] > threshold else 0.0
+                )
+            best_incorrect = max(
+                [0.0]
+                + [
+                    original_rewards[g + k]
+                    for k in range(group_size)
+                    if selection_rewards[g + k] <= 0
+                ]
+            )
+            for k in range(group_size):
+                idx = g + k
+                reward_floors[idx] = (
+                    min(original_rewards[idx], best_incorrect)
+                    if selection_rewards[idx] > 0
+                    else original_rewards[idx]
                 )
         is_binary = thresholded or (
             not has_reward_components
@@ -711,6 +780,12 @@ def apply_group_length_penalties(
             params["group_reasoning_length_penalty_coeff"] = 0.0
             params["group_answer_length_penalty_coeff"] = 0.0
             params["group_total_length_penalty_coeff"] = 0.0
+        if params["group_length_penalty_mixed_groups_only"] and not _correctness_varies(
+            results[g : g + group_size], group_rewards[:group_size]
+        ):
+            for key in _GROUP_LENGTH_PENALTY_COEFFS:
+                params[key] = 0.0
+            skipped_uniform_correctness_rows += group_size
         (
             _,
             adjustments,
@@ -915,6 +990,17 @@ def apply_group_length_penalties(
             profiled_adj=all_profiled_length_adj[i], group_adj=all_adjustments[i]
         )
         additive_delta = all_adjustments[i] + profiled_adj + all_pass_rate_len_adj[i]
+        if reward_floors[i] is not None:
+            # Under correct_reward_threshold: a rollout at or below the threshold
+            # keeps its env reward; a correct one ends no lower than its floor (a
+            # capped -inf lands exactly on it).
+            additive_base_rewards[i] = (
+                max(original_rewards[i] + additive_delta, reward_floors[i])
+                if selection_rewards[i] > 0
+                else original_rewards[i]
+            )
+            r["full_result"]["reward"] = additive_base_rewards[i]
+            continue
         additive_base_rewards[i] = original_rewards[i] + additive_delta
         # Never flip a reward's sign (all-wrong groups stay variance-free). A capped (-inf)
         # rollout lands at 0, or at its env reward if that was already below 0.
@@ -941,6 +1027,7 @@ def apply_group_length_penalties(
         num_gens=num_gens,
         global_band=global_band,
         binary_ok=binary_ok,
+        reward_floors=reward_floors,
     )
 
     # Rollout metrics: the env reward is overwritten above, so these are the
@@ -956,8 +1043,11 @@ def apply_group_length_penalties(
             1
             for i in range(n)
             # No binary_ok guard: this must also count capped non-binary rollouts.
-            # selection_rewards: "correct" is reward > correct_reward_threshold when set.
-            if selection_rewards[i] > 0 and final_rewards[i] <= 0.0
+            # selection_rewards: "correct" is reward > correct_reward_threshold when set;
+            # wiped then means pushed down to the group's best incorrect reward.
+            if selection_rewards[i] > 0
+            and final_rewards[i]
+            <= (reward_floors[i] if reward_floors[i] is not None else 0.0)
         )
         / n,
         "length_penalty/adjusted_frac": sum(
@@ -965,6 +1055,9 @@ def apply_group_length_penalties(
         )
         / n,
         "length_penalty/skipped_non_binary_frac": skipped_non_binary_rows / n,
+        "length_penalty/skipped_uniform_correctness_frac": (
+            skipped_uniform_correctness_rows / n
+        ),
     }
 
 
@@ -992,7 +1085,8 @@ def _profiled_length_adjustments(
         One adjustment per rollout: ``-profiled_length_penalty`` past the
         ``constant_over_n_std`` threshold, ``-inf`` past the ``zero_over_max``
         cap (the phase-3 clamp turns it into 0, or keeps an env reward already
-        below 0), otherwise 0.
+        below 0; under ``correct_reward_threshold`` a correct rollout lands on the
+        group's best incorrect reward), otherwise 0.
 
     Raises:
         ValueError: The penalty is on, but the row lacks equal-length
@@ -1034,7 +1128,8 @@ def _profiled_length_adjustments(
                 adjustments[k] = -plp
     else:
         # zero_over_max: -inf, so the phase-3 clamp lands it at 0 (or keeps an env reward
-        # already below 0) whatever bonus it also got.
+        # already below 0; under correct_reward_threshold, at the group's best incorrect
+        # reward) whatever bonus it also got.
         max_passing = max(passing)
         for k, length in enumerate(total_lengths):
             if length > max_passing:
@@ -1050,7 +1145,8 @@ def _stacked_profiled_adj(*, profiled_adj: float, group_adj: float) -> float:
     group-relative channels is not double-penalized for the same excess
     length. The ``zero_over_max`` penalty (``-inf``) always applies, so a
     capped rollout's reward is clamped to 0, or keeps its env reward if that
-    was already below 0.
+    was already below 0 (under ``correct_reward_threshold``, a correct rollout
+    lands on the group's best incorrect reward).
 
     Args:
         profiled_adj: The rollout's profiled-length adjustment from phase 1.
@@ -1108,6 +1204,7 @@ def _apply_profile_band_multipliers(
     num_gens: int,
     global_band: dict[str, dict[str, Any]] | None = None,
     binary_ok: list[bool] | None = None,
+    reward_floors: list[float | None] | None = None,
 ) -> None:
     """Apply per-channel profile_band multipliers to correct rollouts.
 
@@ -1165,6 +1262,12 @@ def _apply_profile_band_multipliers(
             answer_m = _band_multiplier(answer_lengths[idx], ch_ans)
             answer_delta = current_reward * answer_m - current_reward
             current_reward += answer_delta
+
+            # Under correct_reward_threshold a correct rollout never ends below
+            # the best incorrect rollout of its group.
+            floor = reward_floors[idx] if reward_floors is not None else None
+            if floor is not None:
+                current_reward = max(current_reward, floor)
 
             results[idx]["full_result"]["reward"] = current_reward
 
