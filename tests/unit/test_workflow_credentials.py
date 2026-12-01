@@ -199,13 +199,12 @@ def test_community_bot_preserves_project_intake() -> None:
 def test_existing_container_callers_may_pass_the_optional_secret_without_using_it() -> (
     None
 ):
-    """Use the contents-read job token for the build even when an old caller supplies a PAT."""
+    """Use the job token for downloads even when an old caller supplies a PAT."""
     workflow = _load(GITHUB / "workflows/_build_container.yml")
     assert (
         workflow["on"]["workflow_call"]["secrets"]["APPTAINER_GITHUB_TOKEN"]["required"]
         == "false"
     )
-    assert workflow["permissions"] == {"contents": "read"}
     jobs = json.dumps(workflow["jobs"])
     assert "secrets.APPTAINER_GITHUB_TOKEN" not in jobs
     assert "APPTAINER_GITHUB_TOKEN=${{ github.token }}" in jobs
@@ -214,6 +213,20 @@ def test_existing_container_callers_may_pass_the_optional_secret_without_using_i
         "secrets" not in callers[name]
         for name in ("build-container", "build-container-gb200")
     )
+
+
+@pytest.mark.parametrize("caller_name", ["build-container", "build-container-gb200"])
+def test_container_job_can_read_checkout_and_merged_pr_cache_refs(
+    caller_name: str,
+) -> None:
+    """Require checkout and merged PR reads at both ends of the reusable build."""
+    caller = _load(GITHUB / "workflows/cicd-main.yml")["jobs"][caller_name]
+    assert caller["uses"] == "./.github/workflows/_build_container.yml"
+    workflow = _load(GITHUB / "workflows/_build_container.yml")
+    build_job = workflow["jobs"]["build"]
+    permissions = {"contents": "read", "pull-requests": "read"}
+    assert caller["permissions"] == permissions
+    assert build_job.get("permissions", workflow["permissions"]) == permissions
 
 
 def test_guardwords_uses_only_the_deploy_key_after_mirror_verification() -> None:
