@@ -180,9 +180,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # If False (default), correction is applied at the token level as in the
     # original GRPO paper.
     sequence_level_importance_ratios: bool = False
-    # Bounds on the generation-to-trainer IS weight itself. A very large upper
-    # bound (for example 1e9) keeps the weight effectively untruncated while
-    # mapping non-finite weights to the bound instead of zero.
+    # Bounds on finite generation-to-trainer IS weights. Non-finite weights
+    # (NaN / +-inf) are always mapped to 0.0.
     actor_importance_sampling_ratio_min: float = Field(
         default=0.0, ge=0, allow_inf_nan=False
     )
@@ -969,12 +968,15 @@ class ClippedPGLossFn(LossFunction):
         if actor_importance_weights_expanded is not None:
             is_min = self.actor_importance_sampling_ratio_min
             is_max = self.actor_importance_sampling_ratio_max
-            actor_importance_weights_expanded = torch.nan_to_num(
-                actor_importance_weights_expanded,
-                nan=is_min,
-                posinf=is_max if is_max is not None else 0.0,
-                neginf=is_min,
-            ).clamp(min=is_min, max=is_max)
+            finite_weights = torch.isfinite(actor_importance_weights_expanded)
+            clamped_weights = actor_importance_weights_expanded.clamp(
+                min=is_min, max=is_max
+            )
+            actor_importance_weights_expanded = torch.where(
+                finite_weights,
+                clamped_weights,
+                torch.zeros_like(actor_importance_weights_expanded),
+            )
         # ---- Truncated Importance Sampling ----
         # "tis"          – clamp IS weights to [min, max], where min defaults to 0
         # "icepop"       – zero out tokens whose IS weight ∉ [min, max]   (ref bounds: 0.5–5)
@@ -1081,10 +1083,17 @@ class ClippedPGLossFn(LossFunction):
                         )
                     else:
                         token_gate_stat = (rollout_prob - train_prob).abs()
-                    # A non-finite divergence on a valid token drops the row.
+                    # Clamp finite rounding noise (e.g. tiny negative Bernoulli KL
+                    # from float32 cancellation on nearly identical policies) to
+                    # nonnegative, while mapping non-finite valid tokens to +inf so
+                    # the row is still rejected by the upper divergence bound.
                     token_gate_stat = torch.where(
                         token_mask.bool(),
-                        torch.nan_to_num(token_gate_stat, nan=torch.inf),
+                        torch.where(
+                            torch.isfinite(token_gate_stat),
+                            token_gate_stat.clamp_min(0.0),
+                            torch.full_like(token_gate_stat, torch.inf),
+                        ),
                         torch.zeros_like(token_gate_stat),
                     )
                     seq_gate_stat = masked_mean(

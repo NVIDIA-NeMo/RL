@@ -1043,8 +1043,7 @@ def validate_forest_objective(grpo: GRPOConfig, loss: ClippedPGLossConfig) -> No
     Forest supports standard token-level GRPO, ``reinforce_baseline`` with
     token-level IS correction and a per-segment geometric-ratio
     ``seq-mask-tis`` gate, or either estimator with a per-segment divergence
-    gate (``is_correction_gating`` binary_kl/tv). The divergence-gated
-    objective may also use the sequence-level loss.
+    gate (``is_correction_gating`` binary_kl/tv).
     """
     reinforce_baseline = grpo.adv_estimator.name == "reinforce_baseline"
     seq_mask_tis = loss.truncated_importance_sampling_type == "seq-mask-tis"
@@ -1053,7 +1052,7 @@ def validate_forest_objective(grpo: GRPOConfig, loss: ClippedPGLossConfig) -> No
     unsupported = {
         "grpo.adv_estimator.name": grpo.adv_estimator.name
         not in ("grpo", "reinforce_baseline"),
-        "loss_fn.token_level_loss": not loss.token_level_loss and not divergence_gate,
+        "loss_fn.token_level_loss": not loss.token_level_loss,
         "loss_fn.sequence_level_importance_ratios": loss.sequence_level_importance_ratios,
         "loss_fn.truncated_importance_sampling_type": seq_mask_tis != gated,
         "loss_fn.use_kl_in_reward": loss.use_kl_in_reward,

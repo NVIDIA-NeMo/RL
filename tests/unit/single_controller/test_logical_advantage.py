@@ -945,7 +945,7 @@ def _divergence_gate_settings():
             "is_correction_gating": "binary_kl",
             "truncated_importance_sampling_ratio_min": 0.0,
             "truncated_importance_sampling_ratio": 0.01,
-            "actor_importance_sampling_ratio_max": 1e9,
+            "actor_importance_sampling_ratio_max": 10.0,
             "force_on_policy_ratio": True,
         },
     )
@@ -953,13 +953,10 @@ def _divergence_gate_settings():
 
 @pytest.mark.parametrize("estimator", ["grpo", "reinforce_baseline"])
 @pytest.mark.parametrize("gating", ["binary_kl", "tv"])
-@pytest.mark.parametrize("token_level_loss", [True, False])
-def test_divergence_gated_objective_is_a_supported_forest_objective(
-    estimator, gating, token_level_loss
-):
+def test_divergence_gated_objective_is_a_supported_forest_objective(estimator, gating):
     grpo, loss = _divergence_gate_settings()
     grpo["adv_estimator"]["name"] = estimator
-    loss |= {"is_correction_gating": gating, "token_level_loss": token_level_loss}
+    loss |= {"is_correction_gating": gating, "token_level_loss": True}
     validate_forest_objective(GRPOConfig(**grpo), ClippedPGLossConfig(**loss))
 
 
@@ -978,6 +975,7 @@ def test_divergence_gated_objective_is_a_supported_forest_objective(
             "loss_fn.truncated_importance_sampling_ratio_min/ratio",
         ),
         ({}, {"force_on_policy_ratio": False}, "loss_fn.force_on_policy_ratio"),
+        ({}, {"token_level_loss": False}, "loss_fn.token_level_loss"),
         (
             {},
             {"is_correction_gating": "ratio", "token_level_loss": False},
