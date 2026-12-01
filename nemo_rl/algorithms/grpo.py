@@ -49,6 +49,7 @@ from nemo_rl.algorithms.metric_utils import (
     GRAD_NORM_KEY,
     LOSS_KEY,
     MEAN_GEN_TOKENS_PER_SAMPLE_KEY,
+    PERFORMANCE_PREFIX,
     REWARD_KEY,
     SETUP_TIMING_PREFIX,
     SetupTimingMetrics,
@@ -102,9 +103,11 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
 )
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.interfaces import (
+    DEFAULT_POLICY_FAILURE_KINDS,
     FRONTIER_ORDINAL_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     NEXT_NEMO_GYM_TASK_INDEX_KEY,
@@ -125,6 +128,7 @@ from nemo_rl.experience.rollouts import (
     run_nemo_gym_rollout_sync,
     should_mask_flagged_samples,
 )
+from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
@@ -133,17 +137,18 @@ from nemo_rl.models.generation.interfaces import (
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron import MegatronGeneration
+from nemo_rl.models.generation.megatron.dynamo_config import (
+    reject_megatron_dynamo_outside_single_controller,
+)
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
-from nemo_rl.models.generation.trtllm.config import (
-    replica_width,
-    resolve_disagg_layout,
-)
+from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -404,12 +409,16 @@ class GRPOConfig(BaseModel, extra="allow"):
     max_num_steps: int = 1000000
     max_rollout_turns: int = 1
     normalize_rewards: bool = True
-    # Which rows vote in the advantage statistics (group baseline/std, GDPO and
-    # Reinforce++ batch normalization, dynamic-sampling admission). "include"
-    # (default, requested by the post-training team): every row, masked rewards
-    # too. "exclude": only rows with a nonzero loss weight. Neither changes the
-    # loss masks; token-capture placeholders never vote under either policy.
-    masked_reward_policy: Literal["include", "exclude"] = "include"
+    # Which rows vote in the advantage statistics; loss masks are unchanged.
+    # See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    masked_reward_policy: Literal["include", "exclude_infra", "exclude"] = (
+        "exclude_infra"
+    )
+    # Gym failure kinds the policy caused; read only by "exclude_infra". Exact
+    # match. See the same guide section.
+    policy_failure_kinds: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_POLICY_FAILURE_KINDS)
+    )
     # Clipping bounds for normalized advantages to prevent extreme values
     # When set, advantages are clipped to [advantage_clip_low, advantage_clip_high] after normalization
     # Default: null (no clipping)
@@ -720,7 +729,7 @@ def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
     ):
         raise ValueError(
             "loss_fn.seq_logprob_error_in_loss requires force_on_policy_ratio=true "
-            "and normalization=global_token_mean (legacy token_level_loss=true)"
+            "and normalization=global_token_mean"
         )
     # Without the policy-logprob pass, KL-in-reward would have no policy logprobs.
     if loss.use_kl_in_reward or (ppo is None and algo.adv_estimator.name != "grpo"):
@@ -738,8 +747,9 @@ def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
     if ppo is None and algo.masked_reward_policy == "exclude":
         raise ValueError(
             "grpo.masked_reward_policy=exclude is incompatible with "
-            "loss_fn.seq_logprob_error_in_loss=true. Set masked_reward_policy=include "
-            "or seq_logprob_error_in_loss=false to filter before advantage calculation."
+            "loss_fn.seq_logprob_error_in_loss=true. Set masked_reward_policy to "
+            "exclude_infra or include, or seq_logprob_error_in_loss=false to filter "
+            "before advantage calculation."
         )
     if ppo is not None and ppo.adv_estimator.normalize_advantages:
         raise ValueError(
@@ -892,6 +902,8 @@ def setup(
             "SingleController token-capture path"
         )
     configure_lora_refit(policy_config)
+    # Refuse before any cluster, logger or data side effect.
+    reject_megatron_dynamo_outside_single_controller(generation_config)
     if generation_config["backend"] == "vllm":
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="grpo")
         normalize_vllm_refit_config(cast(VllmConfig, generation_config))
@@ -1198,6 +1210,8 @@ def setup(
             validate_dataset_agent_coverage(
                 shard_set, {**train_splits, "validation": val_dataset}
             )
+            if (kinds := exclude_infra_policy_kinds(grpo_config)) is not None:
+                validate_policy_failure_kinds(shard_set, kinds)
         except BaseException:
             shard_set.shutdown()
             raise
@@ -1916,9 +1930,7 @@ def setup(
 
         configure_vllm_for_router_replay(policy_config)
         vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
-
-        ## make vllm hf overrides match the training policy
-        vllm_kwargs["hf_overrides"] = policy_config.get("hf_config_overrides", {})
+        merge_vllm_hf_overrides(vllm_kwargs, policy_config)
 
         if enable_nemo_gym:
             # ---- NeMo Gym: reserve vLLM ports up-front so we can hand the
@@ -2835,7 +2847,7 @@ def _baseline_valid_mask(
     synthetic placeholder, is not a measurement of the policy); every other row
     is 1. ``grpo.masked_reward_policy`` decides whether the trainers use it
     (``exclude``) or let every row with a nonzero dataset weight vote
-    (``include``, see ``_include_valid_mask``); see
+    (``include`` and ``exclude_infra``, see ``_include_valid_mask``); see
     ``_dynamic_sampling_valid_mask`` and ``_advantage_valid_mask``.
 
     Participation is binary because ``calculate_baseline_and_std_per_prompt``
@@ -3017,24 +3029,48 @@ def _binary_participation(loss_weights: torch.Tensor) -> torch.Tensor:
     return (loss_weights != 0).to(dtype)
 
 
+def _votes_by_dataset_weight(grpo_config: GRPOConfig) -> bool:
+    """True for ``include`` and ``exclude_infra``, which vote by dataset weight.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    return grpo_config.masked_reward_policy in ("include", "exclude_infra")
+
+
+def exclude_infra_policy_kinds(
+    grpo_config: GRPOConfig | None,
+) -> frozenset[str] | None:
+    """``grpo.policy_failure_kinds`` under ``exclude_infra``, else ``None``.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    if grpo_config is None or grpo_config.masked_reward_policy != "exclude_infra":
+        return None
+    return frozenset(grpo_config.policy_failure_kinds)
+
+
 def _include_valid_mask(
     dataset_loss_multiplier: torch.Tensor | list[float] | None,
     like: torch.Tensor,
 ) -> torch.Tensor:
-    """The ``include`` population: every row whose dataset weight is nonzero.
+    """The ``include``/``exclude_infra`` population: every row whose dataset weight is nonzero.
 
-    ``include`` keeps the rows the in-trainer filters drop from the loss voting
+    Both keep the rows the in-trainer filters drop from the loss voting
     (``mask_sample``, truncated rows under ``overlong_filtering``, rows masked
     by ``seq_logprob_error_threshold``): their rewards are measurements of the
     policy. A prompt the dataset could not fit into the sequence limit is
     different: ``nemo_rl/data/processors.py`` cuts it to a few tokens and gives
     it ``loss_multiplier == 0`` before any rollout, so its rows are unusable,
-    not masked rewards, and no trainer lets them vote under either policy (the
+    not masked rewards, and no trainer lets them vote under any policy (the
     SingleController stage reads the same weight from its data-plane
-    ``sample_mask``). ``dataset_loss_multiplier`` must therefore be the weight
-    before the in-trainer filters; every filter clones the column before
-    rewriting it, so a reference taken ahead of them stays the dataset weight.
-    ``None`` (a batch without the column) lets every row vote.
+    ``sample_mask``). Under ``exclude_infra`` the rollout builders also give a
+    weight of 0 to every row the environment masked for an infrastructure
+    failure (its ``failure_kind`` is not in ``grpo.policy_failure_kinds``): its
+    reward measured nothing about the policy either.
+    ``dataset_loss_multiplier`` must therefore be the weight before the
+    in-trainer filters; every filter clones the column before rewriting it, so
+    a reference taken ahead of them stays the dataset weight. ``None`` (a batch
+    without the column) lets every row vote.
     """
     if dataset_loss_multiplier is None:
         return torch.ones_like(like)
@@ -3052,14 +3088,14 @@ def _advantage_valid_mask(
 ) -> torch.Tensor:
     """Statistics participation at the estimator, per ``grpo.masked_reward_policy``.
 
-    ``include`` lets every row with a nonzero dataset weight vote
-    (``_include_valid_mask``); ``exclude`` lets the rows with a nonzero (final)
-    loss weight vote. Both return a binary mask and leave ``sample_mask``
-    unchanged. The legacy and TransferQueue trainers carry no synthetic
-    placeholder rows; the SingleController stage excludes its token-capture
-    placeholders itself (see ``advantage_stage.py``).
+    ``include`` and ``exclude_infra`` let every row with a nonzero dataset
+    weight vote (``_include_valid_mask``); ``exclude`` lets the rows with a
+    nonzero (final) loss weight vote. All return a binary mask and leave
+    ``sample_mask`` unchanged. The legacy and TransferQueue trainers carry no
+    synthetic placeholder rows; the SingleController stage excludes its
+    token-capture placeholders itself (see ``advantage_stage.py``).
     """
-    if grpo_config.masked_reward_policy == "include":
+    if _votes_by_dataset_weight(grpo_config):
         return _include_valid_mask(dataset_loss_multiplier, sample_mask)
     return _binary_participation(sample_mask)
 
@@ -3075,10 +3111,11 @@ def _logprob_sample_mask(
     ``token_mask * sample_mask`` (``mask_filtered_logprobs_outside_tokens``).
     The reference pass is never filtered: ``use_reference_model`` disables
     top-k/top-p, so reference logprobs are always real. A row that carries no
-    loss but votes in the advantage statistics (``include``) would therefore
-    reach Reinforce++'s KL-in-reward and the batch normalization with a zeroed
-    policy logprob against a real reference, so the statistics rows, not the
-    loss rows, decide which policy logprobs stay real. The training
+    loss but votes in the advantage statistics (``include``, ``exclude_infra``)
+    would therefore reach Reinforce++'s KL-in-reward and the batch
+    normalization with a zeroed policy logprob against a real reference, so
+    the statistics rows, not the loss rows, decide which policy logprobs stay
+    real. The training
     ``sample_mask`` is left unchanged; under ``exclude`` both masks select the
     same rows.
     """
@@ -3093,15 +3130,16 @@ def _dynamic_sampling_valid_mask(
     Dynamic-sampling admission, the group baseline/std and the ``env_baseline``
     all take this mask, so one policy decides which groups are admitted and
     which rewards they are centred on. It runs before the in-trainer filters,
-    so ``loss_multiplier`` is still the dataset weight here: ``include`` lets
-    every row with a nonzero dataset weight vote (``_include_valid_mask``).
+    so ``loss_multiplier`` is still the dataset weight here: ``include`` and
+    ``exclude_infra`` let every row with a nonzero dataset weight vote
+    (``_include_valid_mask``).
     ``exclude`` starts from ``_baseline_valid_mask`` and, under
     ``overlong_filtering``, also drops truncated rows: the rows the loss drops
     later in the step. Sequence-logprob-error masking runs after this stage,
     so it only reaches ``_advantage_valid_mask``.
     """
     rewards = repeated_batch["total_reward"]
-    if grpo_config.masked_reward_policy == "include":
+    if _votes_by_dataset_weight(grpo_config):
         return _include_valid_mask(
             repeated_batch["loss_multiplier"]
             if "loss_multiplier" in repeated_batch
@@ -3987,6 +4025,9 @@ def _grpo_train_impl(
                             mask_env_flagged_samples=should_mask_flagged_samples(
                                 master_config.env
                             ),
+                            policy_failure_kinds=exclude_infra_policy_kinds(
+                                master_config.grpo
+                            ),
                             deduplicate_multimodal_data=(
                                 master_config.grpo.deduplicate_multimodal_data
                             ),
@@ -4590,8 +4631,9 @@ def _grpo_train_impl(
                         "draft_grad_norm"
                     ].numpy()
                 if master_config.grpo.use_dynamic_sampling:
-                    metrics["filtered_reward"] = rewards.numpy()
-                    metrics["reward"] = repeated_batch["total_reward"].numpy()
+                    metrics["unfiltered_reward"] = repeated_batch[
+                        "total_reward"
+                    ].numpy()
 
                 metrics.update(train_results["all_mb_metrics"])
                 metrics.update(gen_step_metrics)
@@ -4612,7 +4654,7 @@ def _grpo_train_impl(
                         "draft_lr",
                         "wd",
                         "reward",
-                        "filtered_reward",
+                        "unfiltered_reward",
                         "global_valid_seqs",
                         "global_valid_toks",
                         "mean_prompt_length",
@@ -4768,9 +4810,6 @@ def _grpo_train_impl(
                     log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages["content"]
                 log_data["rewards"] = rewards.tolist()
-                if master_config.grpo.use_dynamic_sampling:
-                    log_data["filtered_rewards"] = rewards.tolist()
-                    log_data["rewards"] = repeated_batch["total_reward"].tolist()
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()
@@ -4839,13 +4878,11 @@ def _grpo_train_impl(
                     else "not reported"
                 )
             )
+            print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             if master_config.grpo.use_dynamic_sampling:
-                print(f"  • Avg Filtered Reward: {np.mean(rewards.numpy()):.4f}")
                 print(
-                    f"  • Avg Total Reward: {np.mean(repeated_batch['total_reward'].numpy()):.4f}"
+                    f"  • Avg Unfiltered Reward: {np.mean(repeated_batch['total_reward'].numpy()):.4f}"
                 )
-            else:
-                print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             print(
                 f"  • Mean Generation Length: {metrics_logging_data['mean_gen_tokens_per_sample']:.4f}",
                 flush=True,
@@ -4893,7 +4930,7 @@ def _grpo_train_impl(
                 logger.log_metrics(refit_metrics, total_steps + 1, prefix="refit")
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             # step_finished=True here since this is the final log of our current step.
             logger.log_metrics(
@@ -5086,6 +5123,9 @@ def validate(
                         master_config.grpo.deduplicate_multimodal_data
                     ),
                     debug_payload_metrics=master_config.grpo.debug_payload_metrics,
+                    # RL does not train on validation rollouts, so Gym captures none of their
+                    # model calls: a token-capture run stages nothing for them.
+                    skip_token_capture=True,
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics
@@ -5224,7 +5264,7 @@ def aggregate_rollout_metrics(
     - Metrics ending with "/std_in_group": summarize the per-group values
     - Metrics ending with "/min" or starting with "min_" (excluding "_rate" suffix): take the minimum
     - Metrics ending with "/max" or starting with "max_" (excluding "_rate" suffix): take the maximum
-    - "total_turns": summed
+    - "total_turns" and metrics ending with "/num_groups": summed
     - Non-numeric values: passed through as-is
     - All other numeric metrics: averaged
 
@@ -5248,7 +5288,8 @@ def aggregate_rollout_metrics(
             aggregated[k] = min(v)
         elif k.endswith("/max") or (k.startswith("max_") and not k.endswith("_rate")):
             aggregated[k] = max(v)
-        elif k == "total_turns":
+        elif k == "total_turns" or k.endswith("/num_groups"):
+            # Counts add up across groups; averaging would always give 1.
             aggregated[k] = sum(v)
         elif k == "trajectory_duration_s":
             sorted_v = sorted(v)
@@ -6750,10 +6791,6 @@ def async_grpo_train(
                     log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages_content
                 log_data["rewards"] = rewards.tolist()
-                if master_config.grpo.use_dynamic_sampling:
-                    # In dynamic sampling, `rewards` corresponds to filtered rewards
-                    log_data["filtered_rewards"] = rewards.tolist()
-                    log_data["rewards"] = repeated_batch["total_reward"].tolist()
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()
@@ -6877,7 +6914,7 @@ def async_grpo_train(
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
-            logger.log_metrics(performance_metrics, step + 1, prefix="performance")
+            logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             # step_finished=True here since this is the final log of our current step.
