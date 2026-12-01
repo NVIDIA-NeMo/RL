@@ -87,6 +87,15 @@ Enabling `overlap_cpu_optimizer_d2h_h2d` lets Megatron Core overlap optimizer st
 
 Megatron Core owns optimizer state placement while this mode is enabled, so NeMo RL does not run its generic per-phase optimizer move during colocated training and generation. With fractional offload, the non-offloaded optimizer state remains GPU resident; choose a fraction that leaves enough GPU memory for the colocated generation backend. Optimizer CPU offload is independent of activation CPU offload.
 
+#### Learning-rate warmup after a policy optimizer restart
+
+| Key under `policy.megatron_cfg` | Default | Behavior |
+|---|---|---|
+| `restart_lr_warmup_steps` | `0` | Number of successful optimizer updates in the ramp after each optimizer restore. Zero disables it. |
+| `restart_lr_warmup_start_lr` | `null` | Absolute nominal learning rate for the first resumed update, capped at the scheduled rate. With `null`, update $k$ uses $k/N$ of the scheduled rate for $k=1,\ldots,N$. |
+
+For example, with five updates, a starting LR of `1e-7`, and a constant scheduled LR of `1e-6`, the applied rates are `1e-7`, `3.25e-7`, `5.5e-7`, `7.75e-7`, and `1e-6`. With a changing schedule, each update interpolates toward that update's scheduled rate. With one update and an explicit start, the start rate applies once. Parameter groups retain their relative rates. Fresh and weights-only starts use their regular schedules.
+
 #### Manual garbage collection
 
 Python's automatic garbage collector runs a full (generation-2) collection on whichever process crosses its allocation threshold first. In a multi-rank Megatron job that rank stops for the length of the collection, and every other rank waits for it at the next collective. With many ranks, these unaligned pauses add up: on a 32-node SFT run, collections of about 1 s landed on up to 90 of 128 ranks at different points of one step, stretching 66 s steps to 75-85 s.

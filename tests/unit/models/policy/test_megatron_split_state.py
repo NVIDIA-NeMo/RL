@@ -68,6 +68,7 @@ pytest.importorskip("megatron.bridge")
 # ``nemo_rl.models.policy.workers.megatron_policy_worker.<symbol>`` fails
 # at ``getattr(workers, "megatron_policy_worker")``.
 import nemo_rl.models.policy.workers.megatron_policy_worker  # noqa: E402,F401
+from nemo_rl.models.megatron.restart_lr_warmup import RestartLRWarmup  # noqa: E402
 
 pytestmark = pytest.mark.mcore
 
@@ -130,6 +131,7 @@ def _make_worker(loss_type):
 
     w = object.__new__(MegatronPolicyWorkerImpl)
     w.model = _make_mock_model()
+    w._restart_lr_warmup = RestartLRWarmup(0)
     w.optimizer = MagicMock()
     # MegatronOptimizer.step returns (success, grad_norm, num_zeros)
     w.optimizer.step.return_value = (True, 0.5, 0)
@@ -717,6 +719,32 @@ class TestFinish:
         w.begin_train_step(loss_fn=w._test_loss_fn)
         w.train_microbatch(_fake_batch())
         return w
+
+    @pytest.mark.parametrize("start_lr,expected", [(None, 2e-5), (5e-6, 5e-6)])
+    def test_restart_warmup_applies_once_after_multiple_chunks(
+        self, mock_module_symbols, start_lr, expected
+    ):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w._restart_lr_warmup = RestartLRWarmup(5, start_lr=start_lr)
+        seen = []
+
+        def step():
+            seen.append(w.optimizer.param_groups[0]["lr"])
+            return True, 0.5, 0
+
+        w.optimizer.step.side_effect = step
+        w.begin_train_step(loss_fn=w._test_loss_fn)
+        w.train_microbatch(_fake_batch())
+        w.train_microbatch(_fake_batch())
+        assert not seen
+        w.finish_train_step()
+        assert seen == pytest.approx([expected])
+        assert w.optimizer.param_groups[0]["lr"] == 1e-4
+        reported = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
+        assert reported
+        assert all(m["lr"] == pytest.approx(seen[0]) for m in reported)
 
     def test_rescales_grads_with_inv_n(self, mock_module_symbols):
         """The 1/N rescale must happen ON the local main_grad BEFORE the

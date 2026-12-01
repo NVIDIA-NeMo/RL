@@ -75,3 +75,4 @@ class ModelAndOptimizerState(NamedTuple):
     param_sync_func: Optional[Callable]
     draft_model: Optional[MegatronModule] = None
     colocated_reshard_plan: Optional[ColocatedReshardPlan] = None
+    restored_optimizer: bool = False

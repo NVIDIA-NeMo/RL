@@ -413,6 +413,10 @@ class MegatronCheckpointConfig(TypedDict, total=False):
 
 class MegatronConfig(TypedDict):
     enabled: Literal[True]
+    restart_lr_warmup_steps: NotRequired[Annotated[int, Field(ge=0, strict=True)]]
+    restart_lr_warmup_start_lr: NotRequired[
+        Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)] | None
+    ]
     env_vars: NotRequired[dict[str, str] | None]
     # Arbitrary model-provider attributes applied recursively to the Megatron
     # Bridge model config before model instantiation. Keys must match configurable
