@@ -2303,6 +2303,22 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
 
     adaptive = async_config.adaptive_inflight
     if adaptive is not None and adaptive.enabled:
+        if adaptive.max_mean_kv_cache_usage is not None:
+            if master_config.rollout_checkpointing.telemetry_interval_s is None:
+                raise ValueError(
+                    "max_mean_kv_cache_usage requires rollout_checkpointing.telemetry_interval_s"
+                )
+            if generation_cfg["backend"] != "vllm":
+                raise ValueError(
+                    "max_mean_kv_cache_usage requires the vllm generation backend"
+                )
+            vllm_cfg = cast(VllmConfig, generation_cfg)["vllm_cfg"]
+            if not (
+                vllm_cfg.get("enable_vllm_metrics_logger") and vllm_cfg["async_engine"]
+            ):
+                raise ValueError(
+                    "max_mean_kv_cache_usage requires vllm_cfg.enable_vllm_metrics_logger=true and vllm_cfg.async_engine=true"
+                )
         if async_config.sampler.name != "windowed":
             raise ValueError("adaptive_inflight requires the windowed sampler")
         if async_config.max_buffered_rollouts < algo_cfg.num_prompts_per_step:

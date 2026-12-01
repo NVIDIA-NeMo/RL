@@ -33,6 +33,10 @@ class AdaptiveInflightConfig(BaseModel, extra="forbid"):
     max_wait_fraction: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] = 0.10
     # Median age of consumed rows in policy versions at which growth stops.
     target_median_lag: NonNegativeInt = 4
+    # Fraction of rollout-engine KV cache occupied at which generation growth stops.
+    max_mean_kv_cache_usage: (
+        Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] | None
+    ) = None
     initial_groups: PositiveInt = 32
     # Fallback for checkpoints without a saved generation limit.
     restart_initial_groups: PositiveInt | None = None
@@ -125,30 +129,36 @@ class _Observation:
 
 @dataclass
 class _RestartGenerationRamp:
-    """Generation ceiling measured from first dispatch, excluding time held at the lag cap."""
+    """Generation ceiling measured from first dispatch, excluding time held by a growth guard."""
 
     duration: float
     target: int
     last_observation: float | None = None
     elapsed_at_observation: float = 0.0
     lag_blocked: bool = False
+    kv_cache_blocked: bool = False
+
+    @property
+    def paused(self) -> bool:
+        return self.lag_blocked or self.kv_cache_blocked
 
     def elapsed(self, now: float) -> float:
         if self.last_observation is None:
             return 0.0
         elapsed = self.elapsed_at_observation + (now - self.last_observation)
-        if self.lag_blocked:
+        if self.paused:
             # Even a trainer that consumed a fully restored batch must be able to generate the next one.
             return min(
                 elapsed, max(self.elapsed_at_observation, self.duration / self.target)
             )
         return elapsed
 
-    def observe(self, now: float, allow_growth: bool) -> None:
+    def observe(self, now: float, *, lag_blocked: bool, kv_cache_blocked: bool) -> None:
         if self.last_observation is not None:
             self.elapsed_at_observation = self.elapsed(now)
             self.last_observation = now
-        self.lag_blocked = not allow_growth
+        self.lag_blocked = lag_blocked
+        self.kv_cache_blocked = kv_cache_blocked
 
     def ceiling(self, now: float) -> int:
         elapsed = self.elapsed(now)
@@ -166,8 +176,13 @@ class AdaptiveInflight:
         if restarting and config.restart_initial_groups is not None:
             self.limit = config.restart_initial_groups
         self.warmup_remaining = config.restart_warmup_steps if restarting else 0
+        self._kv_cache_usage: float | None = None
         self._ramp = (
-            _RestartGenerationRamp(config.restart_ramp_seconds, self.limit)
+            _RestartGenerationRamp(
+                config.restart_ramp_seconds,
+                self.limit,
+                kv_cache_blocked=config.max_mean_kv_cache_usage is not None,
+            )
             if restarting and config.restart_ramp_seconds > 0
             else None
         )
@@ -182,6 +197,25 @@ class AdaptiveInflight:
         self._committed_at_start = 0
         self._filtered_at_start = 0
         self._history: deque[_Observation] = deque(maxlen=config.rolling_window_steps)
+
+    @property
+    def _kv_cache_allows_growth(self) -> bool:
+        cap = self.config.max_mean_kv_cache_usage
+        return cap is None or (
+            self._kv_cache_usage is not None and self._kv_cache_usage < cap
+        )
+
+    def observe_kv_cache_usage(self, mean_usage: float | None) -> None:
+        """Update from a rollout telemetry poll, including polls without a complete sample."""
+        self._kv_cache_usage = mean_usage
+        now = time.monotonic()
+        ramp = self._active_ramp(now)
+        kv_cache_blocked = not self._kv_cache_allows_growth
+        if ramp is not None and ramp.kv_cache_blocked != kv_cache_blocked:
+            ramp.observe(
+                now, lag_blocked=ramp.lag_blocked, kv_cache_blocked=kv_cache_blocked
+            )
+            self._capacity_changed.set()
 
     def restore_generation_limit(self, saved_limit: int | None) -> None:
         """Apply the checkpointed generation capacity before admitting any groups."""
@@ -260,7 +294,7 @@ class AdaptiveInflight:
                     ramp = self._ramp
                     if (
                         ramp is not None
-                        and (not ramp.lag_blocked or self._in_use == 0)
+                        and (not ramp.paused or self._in_use == 0)
                         and self._in_use < min(self.limit, ramp.target)
                     ):
                         # A clock deadline opens a slot even before any completion or optimizer update.
@@ -376,7 +410,11 @@ class AdaptiveInflight:
         over_wait_budget = wait_fraction > self.config.max_wait_fraction
         ramp = self._active_ramp(now)
         if ramp is not None:
-            ramp.observe(now, lag_allows_growth)
+            ramp.observe(
+                now,
+                lag_blocked=not lag_allows_growth,
+                kv_cache_blocked=not self._kv_cache_allows_growth,
+            )
             self._capacity_changed.set()
         growth_opportunity = (
             not self.warmup_remaining
@@ -398,7 +436,7 @@ class AdaptiveInflight:
             )
             if evaluate_growth:
                 proposed_limit = max(self.limit, min(self.config.max_groups, target))
-                if lag_allows_growth:
+                if lag_allows_growth and self._kv_cache_allows_growth:
                     self.limit = proposed_limit
             else:
                 proposed_limit = self.limit = min(self.limit, target)
@@ -431,7 +469,7 @@ class AdaptiveInflight:
                 ramp is not None and ramp.lag_blocked
             ),
             "adaptive_inflight/limit_delta": self.limit - previous_limit,
-            # Supply proposal before the lag gate and proportional lag backoff.
+            # Supply proposal before growth guards and proportional lag backoff.
             "adaptive_inflight/proposed_limit": proposed_limit,
             "adaptive_inflight/growth_vetoed_by_lag_gate": float(
                 proposed_limit > previous_limit and not lag_allows_growth
@@ -455,6 +493,18 @@ class AdaptiveInflight:
             "adaptive_inflight/lag_allows_growth": float(lag_allows_growth),
             "adaptive_inflight/ready_groups": ready_groups,
         }
+        if self.config.max_mean_kv_cache_usage is not None:
+            metrics["adaptive_inflight/kv_cache_allows_growth"] = float(
+                self._kv_cache_allows_growth
+            )
+            metrics["adaptive_inflight/growth_vetoed_by_kv_cache"] = float(
+                proposed_limit > previous_limit and not self._kv_cache_allows_growth
+            )
+            metrics["adaptive_inflight/restart_ramp_kv_cache_paused"] = float(
+                ramp is not None and ramp.kv_cache_blocked
+            )
+            if self._kv_cache_usage is not None:
+                metrics["adaptive_inflight/kv_cache_usage_mean"] = self._kv_cache_usage
         if step_lag is not None:
             metrics["adaptive_inflight/step_median_lag"] = step_lag
         if decided and window.slot_seconds > 0:

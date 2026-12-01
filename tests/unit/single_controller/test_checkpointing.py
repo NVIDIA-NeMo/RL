@@ -3239,6 +3239,37 @@ class TestPeriodicRolloutCheckpoint:
             "timing/rollout_recovery"
         )
 
+    def test_kv_guard_receives_the_logged_mean_only_for_complete_valid_polls(
+        self, tmp_path: Path
+    ) -> None:
+        actor = self._actor(tmp_path)
+        actor._adaptive_inflight = MagicMock(
+            config=AdaptiveInflightConfig(max_mean_kv_cache_usage=0.80)
+        )
+        samples = iter(
+            [
+                {rank: [0.1, 0.6 if rank % 2 else 0.8] for rank in range(8)},
+                dict.fromkeys(range(8), [0.8]),
+                {0: [0.1]},
+                {},
+                {**dict.fromkeys(range(8), [0.8]), 0: [-0.1]},
+                {**dict.fromkeys(range(8), [0.8]), 0: [float("nan")]},
+                dict.fromkeys(range(8), [0.0]),
+            ]
+        )
+        actor._gen = SimpleNamespace(
+            dp_size=8,
+            drain_latest_logger_metrics=lambda: {"kv_cache_usage_perc": next(samples)},
+        )
+        try:
+            for expected in [0.7, 0.8, None, None, None, None, 0.0]:
+                asyncio.run(actor._log_rollout_throughput_metrics(emit=False))
+                actor._adaptive_inflight.observe_kv_cache_usage.assert_called_with(
+                    expected
+                )
+        finally:
+            actor._checkpointer.shutdown()
+
     def test_logs_raw_and_canonical_rollout_throughput(
         self,
         tmp_path: Path,

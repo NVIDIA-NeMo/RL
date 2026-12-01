@@ -4800,7 +4800,16 @@ class SingleControllerActor:
         if waiting:
             metrics["vllm_requests_waiting"] = sum(waiting.values())
         if kv_usage:
-            metrics["vllm_kv_cache_usage_mean"] = sum(kv_usage.values()) / len(kv_usage)
+            metrics["vllm_kv_cache_usage_mean"] = statistics.mean(kv_usage.values())
+        adaptive = self._adaptive_inflight
+        if adaptive is not None and adaptive.config.max_mean_kv_cache_usage is not None:
+            # A missing or invalid replica can make a partial fleet look artificially idle.
+            complete = len(kv_usage) == cast(VllmGeneration, self._gen).dp_size and all(
+                0 <= usage <= 1 for usage in kv_usage.values()
+            )
+            adaptive.observe_kv_cache_usage(
+                metrics.get("vllm_kv_cache_usage_mean") if complete else None
+            )
         for state in ("queued", "inflight"):
             frontend_calls = _latest_generation_values(
                 generation_metrics, f"dynamo_frontend_{state}_requests"

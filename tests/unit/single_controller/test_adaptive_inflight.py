@@ -277,3 +277,100 @@ async def test_restart_ramp_pauses_for_lag_without_catching_up(monkeypatch):
 def test_restart_ramp_requires_finite_nonnegative_duration(seconds):
     with pytest.raises(ValueError, match="restart_ramp_seconds"):
         AdaptiveInflightConfig(restart_ramp_seconds=seconds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "lag", "ready", "direction"),
+    [
+        (0.79, 1, 0, 1),
+        (0.80, 1, 0, 0),
+        (0.81, 1, 0, 0),
+        (None, 1, 0, 0),
+        (0.79, 4, 0, 0),
+        (0.95, 6, 2, -1),
+    ],
+)
+async def test_kv_guard_only_vetoes_generation_growth(
+    monkeypatch, usage, lag, ready, direction
+):
+    now = 0.0
+    monkeypatch.setattr(
+        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    gate = AdaptiveInflight(
+        AdaptiveInflightConfig(
+            min_groups=2,
+            initial_groups=10,
+            max_groups=50,
+            rolling_window_steps=1,
+            max_mean_kv_cache_usage=0.80,
+        ),
+        restarting=False,
+    )
+    replay = gate.startup_replay_capacity(
+        batch_groups=8, maximum=64, saved_replay_capacity=18
+    )
+    for _ in range(10):
+        await gate.acquire()
+    gate.start_window(1, committed_total=40, zero_variance_total=30)
+    pending = asyncio.create_task(gate.acquire())
+    await asyncio.sleep(0)
+    try:
+        now = 10
+        gate.observe_kv_cache_usage(usage)
+        metrics = gate.observe_step(
+            wait_seconds=4,
+            sample_lags=[lag] * 8,
+            replay_capacity=replay,
+            ready_groups=ready,
+            chunk_groups=2,
+            committed_total=42,
+            zero_variance_total=36,
+            trained_groups=8,
+        )
+        assert (gate.limit > 10) - (gate.limit < 10) == direction
+        allows = usage is not None and usage < 0.80
+        assert metrics["adaptive_inflight/kv_cache_allows_growth"] == allows
+        assert metrics["adaptive_inflight/growth_vetoed_by_kv_cache"] == (
+            not allows and ready == 0
+        )
+        if lag == 1 and not allows:
+            assert replay.limit > 18
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_kv_polls_pause_and_resume_the_restart_ramp_between_steps(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(
+        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    gate = AdaptiveInflight(
+        AdaptiveInflightConfig(
+            min_groups=1,
+            initial_groups=100,
+            max_groups=100,
+            restart_ramp_seconds=100,
+            max_mean_kv_cache_usage=0.80,
+        ),
+        restarting=True,
+    )
+    first = asyncio.create_task(gate.acquire())
+    await asyncio.sleep(0)
+    now = 20
+    assert gate.effective_limit == 1
+    gate.observe_kv_cache_usage(0.50)
+    await asyncio.wait_for(first, 1)
+    now = 30
+    gate.observe_kv_cache_usage(0.80)
+    assert gate.effective_limit == 11
+    now = 100
+    gate.observe_kv_cache_usage(None)
+    assert gate.effective_limit == 11
+    gate.observe_kv_cache_usage(0.79)
+    now = 110
+    assert gate.effective_limit == 21
+    gate.release()
