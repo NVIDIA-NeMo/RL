@@ -98,6 +98,7 @@ from nemo_rl.data.multimodal_utils import (
     WIRE_MULTIMODAL_FIELDS,
     per_token_multimodal_schema,
 )
+from nemo_rl.data.prompt_cache_dataloader import PromptCacheDataLoader
 from nemo_rl.data.utils import load_dataloader_state, setup_response_data
 from nemo_rl.data_plane import (
     DATA_PLANE_CHECKPOINT_SCHEMA_VERSION,
@@ -1869,8 +1870,10 @@ def setup_single_controller(
             train_dataset, val_dataset, train_env_handles, _val_env_handles = (
                 response_data
             )
-        train_dataloader = StatefulDataLoader(
+        train_dataloader = PromptCacheDataLoader(
             train_dataset,
+            cache_config=master_config.async_rl.prompt_cache,
+            seed=algo_cfg.seed,
             batch_size=algo_cfg.num_prompts_per_step,
             shuffle=data_config["shuffle"],
             collate_fn=rl_collate_fn,

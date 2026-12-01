@@ -613,6 +613,53 @@ def _pump_controller(
     return ctrl
 
 
+def test_all_cached_prompts_finish_without_inference_or_permits():
+    from nemo_rl.data.collate_fn import rl_collate_fn
+    from nemo_rl.data.prompt_cache_dataloader import PromptCacheDataLoader
+    from nemo_rl.experience.prompt_cache import PromptCacheConfig
+
+    data = [
+        {
+            "idx": 0,
+            "task_name": "task",
+            "message_log": [],
+            "extra_env_info": {},
+            "length": 1,
+            "loss_multiplier": 1.0,
+        }
+    ]
+    loader = PromptCacheDataLoader(
+        data,
+        batch_size=1,
+        collate_fn=rl_collate_fn,
+        seed=3,
+        cache_config=PromptCacheConfig(probability_curve=((0, 1), (1, 0))),
+    )
+    cache = loader.prompt_cache
+    cache.observe(
+        ("task", 0),
+        version=5,
+        expected=1,
+        raw=[1],
+        rewards=[0.7],
+        mean_length=10,
+        masked=False,
+    )
+    manager = _ScriptedRolloutManager([])
+    ctrl = _pump_controller(manager, [])
+    ctrl._algo_cfg.max_num_epochs = None
+    ctrl._dataloader = loader
+    ctrl._prompt_cache = cache
+    ctrl._train_steps = 5
+    telemetry = []
+    ctrl._log_telemetry_metrics = lambda metrics, **kwargs: telemetry.append(metrics)
+    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
+    assert manager.prompts_seen == []
+    assert ctrl._inflight_rollouts == 0
+    assert ctrl._rollout_exhausted.is_set()
+    assert telemetry[-1]["cached_groups"] == 2
+
+
 def test_filtered_group_can_draw_from_the_next_epoch() -> None:
     manager = _ScriptedRolloutManager(
         [RolloutOutcome.FILTERED, RolloutOutcome.COMMITTED]

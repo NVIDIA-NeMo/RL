@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import threading
 from collections import deque
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from nemo_rl.experience.dynamic_sampling import (
     rewards_carry_no_signal,
     voting_rewards_from_finalized,
 )
+from nemo_rl.experience.prompt_cache import PromptCache, PromptCacheConfig
 from nemo_rl.experience.reward_penalties import FinalizedReward
 from nemo_rl.experience.rollout_reassembler import FinalizedGroup
 from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
@@ -284,6 +286,25 @@ def _token_metrics_result(token_metrics: dict[str, Any]) -> FinalizedGroup:
         staging_keys=["group_g0/call"],
         token_metrics=token_metrics,
     )
+
+
+def test_completed_finalizer_updates_cache_with_original_grade_and_shaped_reward():
+    result = _token_metrics_result({"mean_gen_tokens_per_sample": 12.0})
+    result.reward_original = [1]
+    result.reward_observations = [FinalizedReward("group_g0", "group_g0", 0.4, None)]
+    ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
+    cache = PromptCache(
+        PromptCacheConfig(probability_curve=((0, 1), (1, 0))), random.Random(11)
+    )
+    ctrl._prompt_cache = cache
+    ctrl._rollout_recovery_ledger.get_group.return_value.prompt_ref = SimpleNamespace(
+        task_name="a", sample_id="17"
+    )
+    asyncio.run(
+        ctrl._finalize_with_actor(_request(), {}, target_step=None, replacements_used=0)
+    )
+    assert not cache.should_generate(("a", 17))
+    assert cache.history[("a", 17)].reward == 0.4
 
 
 @pytest.mark.parametrize("rollout_metrics", [{"turns_per_sample/mean": 2.0}, {}])

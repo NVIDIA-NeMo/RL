@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import random
 import tempfile
 import uuid
 import weakref
@@ -67,6 +68,7 @@ from nemo_rl.experience.interfaces import (
     Completion,
     PromptGroupRecord,
 )
+from nemo_rl.experience.prompt_cache import PromptCache, PromptCacheConfig
 from nemo_rl.experience.reward_penalties import RewardLogContext
 from nemo_rl.experience.rollout_manager import (
     AsyncNemoGymRolloutImpl,
@@ -3563,6 +3565,48 @@ class TestStepRewardMetrics:
         assert metrics["zero_variance_prompt_groups"] == 1.0
         assert metrics["zero_variance_fraction"] == 1.0
         assert metrics["unfiltered_reward"] == 0.0
+
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_filtered_complete_group_updates_the_revisit_cache(self, tracked):
+        record = _scored_record(0.5, 0.75)
+        for completion in record.completions:
+            completion.reward_original = 1.0
+        record.rollout_metrics["mean_gen_tokens_per_sample"] = 20
+        mgr = _make_manager(_FakeBuffer(), _FakeImpl(record=record))
+        mgr._filter_zero_variance_groups = True
+        mgr._num_generations_per_prompt = 2
+        cache = PromptCache(
+            PromptCacheConfig(probability_curve=((0, 1), (1, 0))), random.Random(7)
+        )
+        mgr.prompt_cache = cache
+        prompt = {"idx": 0, "message_log": []}
+        group_id = None
+        if tracked:
+            group_id = _with_cut(
+                mgr._tq_buffer,
+                lambda cut: mgr.reserve_prompt_group(cut, prompt, target_step=2),
+            )
+        assert (
+            _run(
+                mgr.generate_and_push(prompt, target_step=2, lineage_group_id=group_id)
+            )
+            is RolloutOutcome.FILTERED
+        )
+        if tracked:
+            # A snapshot here still owns the prompt for redispatch.
+            assert cache.state_dict()["history"] == {}
+            assert cache.total.fresh == 0
+            _with_cut(
+                mgr._tq_buffer, lambda cut: mgr.discard_prompt_group(cut, group_id)
+            )
+        assert cache.total.fresh == 1
+        assert not cache.should_generate((None, 0))
+        observation = cache.history[(None, 0)]
+        assert (observation.pass_rate, observation.reward, observation.length) == (
+            1,
+            0.625,
+            20,
+        )
 
     def test_zero_variance_drop_clears_the_consecutive_drop_run(self):
         # Healthy filtered rollouts must reset consecutive infrastructure failures.
