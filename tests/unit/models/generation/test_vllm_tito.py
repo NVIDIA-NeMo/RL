@@ -215,6 +215,16 @@ def test_plan_uses_the_request_thinking_setting(
 
 
 @pytest.mark.nemo_gym
+def test_plan_continues_a_parent_whose_tool_call_has_empty_content(tokenizer):
+    prefix = [42, tokenizer.eos_token_id]
+    worker, admission, messages = make_candidate(tokenizer, prefix=prefix)
+    admission.requires_empty_tool_content_equivalence = True
+    continuation = run_plan(tokenizer, worker, messages)
+    assert continuation.parent_token_ids == prefix
+    assert continuation.decision.serving.mode == "token_in"
+
+
+@pytest.mark.nemo_gym
 @pytest.mark.parametrize(
     "case,reads",
     [
@@ -222,7 +232,6 @@ def test_plan_uses_the_request_thinking_setting(
         ("media", 0),
         ("generation_cut", 0),
         ("changed_boundary", 0),
-        ("empty_tool_equivalence", 0),
     ],
 )
 def test_plan_leaves_ineligible_continuations_to_the_bridge(tokenizer, case, reads):
@@ -244,8 +253,6 @@ def test_plan_leaves_ineligible_continuations_to_the_bridge(tokenizer, case, rea
         messages[-1]["content"] = [{"type": "image_url", "image_url": {"url": "x"}}]
     elif case == "changed_boundary":
         messages[-2]["role"] = "user"
-    elif case == "empty_tool_equivalence":
-        admission.requires_empty_tool_content_equivalence = True
     assert run_plan(tokenizer, worker, messages) is None
     assert worker._resolve_admission_prefix.call_count == reads
 

@@ -134,7 +134,14 @@ async def _plan(
         for message in messages
     ):
         raise TitoNotApplicable("unsupported_content")
-    decision = decide_capture_input(admission, messages=messages)
+    decision = decide_capture_input(
+        admission,
+        messages=messages,
+        # Server setup requires the Hugging Face renderer and a template that
+        # takes content as a string, which render null and empty assistant
+        # tool content identically.
+        allow_empty_tool_content=True,
+    )
     serving = decision.serving
     if serving is None or serving.mode != "token_in":
         raise TitoNotApplicable("unverified_boundary")

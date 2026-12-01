@@ -84,7 +84,7 @@ The bridge renders and tokenizes the whole conversation once per call to find th
 
 A continuation is bridged instead when any of these holds:
 
-- Gym did not send a parent candidate, or the worker cannot verify the candidate's message boundary without the rendered conversation.
+- Gym did not send a parent candidate, or the appended messages do not start right after the parent's assistant message.
 - A message has non-string content, or an appended message is not a user or tool message.
 - The parent's generation did not end on the turn-close token.
 - The request overrides the chat template, sets `reasoning_effort`, `stream`, `echo`, `n` above 1, `continue_final_message`, prompt truncation, or `add_generation_prompt: false`.

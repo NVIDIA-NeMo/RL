@@ -286,7 +286,9 @@ class TQMegatronPromptPreparer:
                     parent_token_ids=prefix_token_ids,
                     rendered_token_ids=prompt,
                     turn_close_token_ids=(
-                        [eos_token_ids] if type(eos_token_ids) is int else eos_token_ids
+                        eos_token_ids
+                        if isinstance(eos_token_ids, list)
+                        else [eos_token_ids]
                     ),
                 )
             else:
