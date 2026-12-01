@@ -189,6 +189,18 @@ def test_specials_map_only_to_compatible_destination_specials():
         assert lengths[source.convert_tokens_to_ids(token)].item() == 0, token
 
 
+def test_destination_role_alias_leaves_both_source_roles_unmapped():
+    source = _byte_tokenizer([], [])
+    source.add_special_tokens({"bos_token": "<begin>", "eos_token": "<end>"})
+    destination = _byte_tokenizer([], [])
+    destination.add_special_tokens({"bos_token": "<eot>", "eos_token": "<eot>"})
+    _, lengths = build_subtoks_table(
+        source=source, destination=destination, max_subtokens=8
+    )
+    assert lengths[source.bos_token_id].item() == 0
+    assert lengths[source.eos_token_id].item() == 0
+
+
 def test_ordinary_added_token_cannot_become_a_semantic_special():
     source = _byte_tokenizer([], [])
     source.add_tokens(["<end>"])
