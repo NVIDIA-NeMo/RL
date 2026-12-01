@@ -13,11 +13,8 @@ name: Validate CODEOWNERS Membership
 # red — the same signal as "the build broke" — which conflates two
 # unrelated failure categories.
 #
-# Implementation lives in NVIDIA-NeMo/FW-CI-templates. See that repo's
-# .github/workflows/_validate_codeowners_membership.yml. No PAT is
-# introduced here that isn't already used elsewhere in this repo --
-# NVIDIA_MANAGEMENT_ORG_PAT is the same secret cicd-approve-test-queue.yml
-# already relies on.
+# Main uses the pr-automation App to expand teams. Manual dispatches on other
+# refs use the existing read-only roster credential for team and SSO lookups.
 
 on:
   schedule:
@@ -28,10 +25,33 @@ permissions:
   contents: read
 
 jobs:
+  select-credential:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      protected: ${{ steps.select.outputs.protected }}
+    steps:
+      - id: select
+        shell: bash
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            schedule:refs/heads/main|workflow_dispatch:refs/heads/main)
+              protected=true ;;
+            workflow_dispatch:refs/heads/?*|workflow_dispatch:refs/tags/?*)
+              protected=false ;;
+            *)
+              echo "::error::Unexpected event or ref for membership validation."
+              exit 1 ;;
+          esac
+          echo "protected=$protected" | tee -a "$GITHUB_OUTPUT"
+
   validate-codeowners-membership:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@b0a3760374f50b3d6a7d5f8629e826dddca3b931 # v1.10.1
+    needs: select-credential
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
     with:
-      workflow_ref: b0a3760374f50b3d6a7d5f8629e826dddca3b931  # pragma: allowlist secret
+      protected-pr-app: ${{ needs.select-credential.outputs.protected == 'true' }}
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      PR_AUTOMATION_SIGNING_KEY: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
+      ROSTER_TOKEN: ${{ needs.select-credential.outputs.protected == 'true' && secrets.NVIDIA_MANAGEMENT_ORG_PAT || '' }}
+      NVIDIA_MANAGEMENT_ORG_PAT: ${{ needs.select-credential.outputs.protected == 'false' && secrets.NVIDIA_MANAGEMENT_ORG_PAT || '' }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

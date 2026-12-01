@@ -102,16 +102,47 @@ jobs:
       - name: Determine base and head references
         id: base-head-ref
         env:
-          IS_PULL_REQUEST_REF: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
+          GH_TOKEN: ${{ github.token }}
           PR_INFO_JSON: ${{ steps.get-pr-info.outputs.pr-info }}
+          MERGE_QUERY: |
+            query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  state baseRefName headRefName headRefOid
+                  baseRef { target { oid } }
+                  potentialMergeCommit { oid parents(first: 3) { nodes { oid } } }
+                }
+              }
+            }
         run: |
+          set -euo pipefail
           cache_scope=""
-          if [[ "$IS_PULL_REQUEST_REF" == "true" && -n "$PR_INFO_JSON" ]]; then
-            base_ref=$(echo "$PR_INFO_JSON" | jq -r '.base.ref')
+          pr_number=""
+          if [[ "$GITHUB_REF" == refs/heads/pull-request/* ]]; then
+            pr_number=$(jq -er '.number' <<< "$PR_INFO_JSON")
+            if [[ ! "$pr_number" =~ ^[0-9]+$ || "$GITHUB_REF_NAME" != "pull-request/$pr_number" ]]; then
+              echo '::error::PR metadata does not match the mirror branch.'
+              exit 1
+            fi
+            pr=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" \
+              -F number="$pr_number" -f query="$MERGE_QUERY" --jq '.data.repository.pullRequest')
+            if ! live=$(jq -er --arg sha "$GITHUB_SHA" '
+              select(.state == "OPEN" and .headRefOid == $sha)
+              | select(.baseRefName != null and .headRefName != null)
+              | select(.baseRef.target.oid | type == "string" and test("^[0-9a-f]{40}$"))
+              | select(.potentialMergeCommit.oid | type == "string" and test("^[0-9a-f]{40}$"))
+              | select([.potentialMergeCommit.parents.nodes[]?.oid] == [.baseRef.target.oid, .headRefOid])
+              | [.baseRefName, .headRefName, .headRefOid, .potentialMergeCommit.oid] | @tsv
+            ' <<< "$pr"); then
+              echo '::error::The PR is stale or its test merge does not match the current base and mirror head.'
+              exit 1
+            fi
+            IFS=$'\t' read -r base_ref head_ref head_sha test_sha <<< "$live"
             base_sha=$(echo "$PR_INFO_JSON" | jq -r '.base.sha')
-            head_ref=$(echo "$PR_INFO_JSON" | jq -r '.head.ref')
-            head_sha=$(echo "$PR_INFO_JSON" | jq -r '.head.sha')
-            test_sha=$(echo "$PR_INFO_JSON" | jq -r '.merge_commit_sha')
+            if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ || "$(jq -r '.head.sha' <<< "$PR_INFO_JSON")" != "$head_sha" ]]; then
+              echo '::error::The PR snapshot does not match the mirror head or lacks its comparison base.'
+              exit 1
+            fi
             head_label=$(echo "$PR_INFO_JSON" | jq -r '.head.label // empty')
             ci_label=$(echo "$PR_INFO_JSON" | jq -r '[.labels[]? | (if type == "string" then . else .name end) | select(startswith("CI:"))] | first // empty')
             has_skip_cicd=$(echo "$PR_INFO_JSON" | jq -r '[.labels[]? | (if type == "string" then . else .name end) | select(. == "Skip CICD")] | length > 0')
@@ -122,28 +153,29 @@ jobs:
             fi
           else
             # Runs on the release branch itself (push after a merge) own that branch's caches and image tag.
-            if [[ "${{ github.ref_name }}" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              cache_scope="${{ github.ref_name }}"
+            if [[ "$GITHUB_REF_NAME" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              cache_scope="$GITHUB_REF_NAME"
             fi
             base_ref="HEAD~1"
             base_sha=$(git rev-parse HEAD~1)
             head_ref="HEAD"
-            head_sha="${{ github.sha }}"
-            test_sha="${{ github.sha }}"
-            head_label="${{ github.ref_name }}"
+            head_sha="$GITHUB_SHA"
+            test_sha="$GITHUB_SHA"
+            head_label="$GITHUB_REF_NAME"
             ci_label=""
             has_skip_cicd="false"
           fi
-          [[ "$has_skip_cicd" != "true" ]] && has_skip_cicd="false"
-          echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
-          echo "cache_scope=$cache_scope" >> "$GITHUB_OUTPUT"
-          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
-          echo "head_ref=$head_ref" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
-          echo "test_sha=$test_sha" >> "$GITHUB_OUTPUT"
-          echo "head_label=$head_label" >> "$GITHUB_OUTPUT"
-          echo "ci_label=$ci_label" >> "$GITHUB_OUTPUT"
-          echo "has_skip_cicd=$has_skip_cicd" >> "$GITHUB_OUTPUT"
+          {
+            echo "base_ref=$base_ref"
+            echo "cache_scope=$cache_scope"
+            echo "base_sha=$base_sha"
+            echo "head_ref=$head_ref"
+            echo "head_sha=$head_sha"
+            echo "test_sha=$test_sha"
+            echo "head_label=$head_label"
+            echo "ci_label=$ci_label"
+            echo "has_skip_cicd=$has_skip_cicd"
+          } | tee -a "$GITHUB_OUTPUT"
 
       - name: Get changed files
         id: changed-files
@@ -305,7 +337,7 @@ jobs:
           echo "image_tag=$IMAGE_TAG" | tee -a "$GITHUB_OUTPUT"
 
   ephemeral-runner-routing:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@4fe957d4ea5816af1d67fae130bbab4b434c10b3 # v1.9.2
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
     with:
       lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
       legacy_label: ${{ vars.NON_NVIDIA_H100_RUNNER }}
@@ -314,7 +346,7 @@ jobs:
 
   org-member-pre-flight:
     needs: [ephemeral-runner-routing]
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@d0878a142525ff79366ca96fbc0b306cd8d64670 # v1.9.0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
     with:
       default_runner_prefix: ${{ vars.DEFAULT_H100_RUNNER }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
@@ -540,7 +572,10 @@ jobs:
         ) &&
         !cancelled()
       }}
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_docs.yml@5fc4e0babd2a25412bf43fbb526a18b9dd7a11b8 # v0.57.0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_docs.yml@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
+    with:
+      fetch-depth: 1
+      linkcheck-attempts: 1
 
   build-container:
     name: Build H100 container
@@ -584,8 +619,6 @@ jobs:
         BUILD_DYNAMO=1
         TRTLLM_BUILD_JOBS=24
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
-    secrets:
-      APPTAINER_GITHUB_TOKEN: ${{ secrets.APPTAINER_GITHUB_TOKEN }}
 
   build-container-gb200:
     name: Build GB200/GCP container
@@ -634,8 +667,6 @@ jobs:
         MAX_JOBS=4
         TRTLLM_BUILD_JOBS=8
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
-    secrets:
-      APPTAINER_GITHUB_TOKEN: ${{ secrets.APPTAINER_GITHUB_TOKEN }}
 
   # CPU-only config and test-suite checks (recipe configs resolve, nightly GPU-hour
   # budget, schema validation). They are the most frequent cause of red unit runs and
@@ -1158,7 +1189,7 @@ jobs:
           github.ref_name == github.event.repository.default_branch }}
     steps:
       - name: Send Slack notification
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_GITHUB_CI_WEBHOOK }}

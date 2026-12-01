@@ -36,4 +36,6 @@ permissions:
 
 jobs:
   semantic-pull-request:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_semantic_pull_request.yml@bf60a431db3ef8ef077969c70a4f09a16d2c7eed # v0.31.0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_semantic_pull_request.yml@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
+    with:
+      max-title-length: 80
