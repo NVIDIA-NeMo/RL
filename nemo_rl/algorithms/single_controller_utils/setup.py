@@ -1474,18 +1474,22 @@ def setup_single_controller(
                 UserWarning,
                 stacklevel=2,
             )
-    # Exit drain holds the time-guard checkpoint until the next step's batch is
-    # complete, so that batch reaches the next job through the replay-buffer
-    # checkpoint. Only in_order stamps the next batch as target_step ==
-    # trainer_version, which is the readiness the drain waits on. The checkpointing
+    # The time-guard options read the next step's batch: exit drain waits for it to
+    # complete, and the projection keys on whether it already has. Only in_order
+    # stamps that batch as target_step == trainer_version. The checkpointing
     # prerequisites are checked by CheckpointingConfig itself.
-    if master_config.checkpointing.exit_drain_max_s is not None and not isinstance(
-        master_config.async_rl.sampler, InOrderSamplerConfig
+    checkpointing_cfg = master_config.checkpointing
+    for option, enabled in (
+        ("exit_drain_max_s", checkpointing_cfg.exit_drain_max_s is not None),
+        ("ready_batch_projection", checkpointing_cfg.ready_batch_projection),
     ):
-        raise ValueError(
-            "checkpointing.exit_drain_max_s requires async_rl.sampler.name="
-            f"'in_order', got {master_config.async_rl.sampler.name!r}"
-        )
+        if enabled and not isinstance(
+            master_config.async_rl.sampler, InOrderSamplerConfig
+        ):
+            raise ValueError(
+                f"checkpointing.{option} requires async_rl.sampler.name="
+                f"'in_order', got {master_config.async_rl.sampler.name!r}"
+            )
 
     assert generation_config is not None, (
         "single_controller_utils.setup requires policy.generation in master_config"

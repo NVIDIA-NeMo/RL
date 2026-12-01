@@ -689,6 +689,64 @@ class TestTimeoutChecker:
 
         assert checker.remaining_s() == float("inf")
 
+    def test_mark_iteration_records_time_without_wait(self, monkeypatch):
+        now = [1_000.0]
+        monkeypatch.setattr("nemo_rl.utils.timer.time.time", lambda: now[0])
+        monkeypatch.setenv("NRL_JOB_START_EPOCH", "1000")
+        checker = TimeoutChecker(timeout="00:01:00:00", fit_last_save_time=True)
+        checker.start_iterations()
+
+        now[0] += 100.0
+        checker.mark_iteration(wait_s=70.0)
+        # No wait reported: the iteration counts, but has no time without wait.
+        now[0] += 50.0
+        checker.mark_iteration()
+        # A wait longer than the iteration leaves nothing, not a negative time.
+        now[0] += 20.0
+        checker.mark_iteration(wait_s=30.0)
+
+        assert checker.iteration_times == [100.0, 50.0, 20.0]
+        assert checker.iteration_times_without_wait == [30.0, 0.0]
+
+    def test_next_iteration_s_replaces_mean_iteration(self, monkeypatch):
+        now = [1_000.0]
+        monkeypatch.setattr("nemo_rl.utils.timer.time.time", lambda: now[0])
+        monkeypatch.setenv("NRL_JOB_START_EPOCH", "1000")
+        checker = TimeoutChecker(timeout="00:00:01:40", fit_last_save_time=True)
+        checker.start_iterations()
+        now[0] += 60.0
+        checker.mark_iteration()
+
+        # 60s in, mean iteration 60s: 120s >= 100s fires.
+        assert checker.would_save() is True
+        assert checker.would_save(next_iteration_s=None) is True
+        # The same comparison with the projection in place of the mean.
+        assert checker.seconds_until_save(next_iteration_s=39.0) == 1.0
+        assert checker.would_save(next_iteration_s=39.0) is False
+        assert checker.would_save(next_iteration_s=40.0) is True
+        # check_save decides on the projection it is given, then latches.
+        assert checker.check_save(next_iteration_s=39.0) is False
+        assert checker.check_save(next_iteration_s=40.0) is True
+        assert checker.check_save(next_iteration_s=0.0) is False
+
+    def test_next_iteration_s_never_outlasts_the_deadline(self, monkeypatch):
+        now = [1_000.0]
+        monkeypatch.setattr("nemo_rl.utils.timer.time.time", lambda: now[0])
+        monkeypatch.setenv("NRL_JOB_START_EPOCH", "1000")
+        checker = TimeoutChecker(timeout="00:00:01:40", fit_last_save_time=True)
+
+        now[0] += 100.0
+        assert checker.would_save(next_iteration_s=0.0) is True
+
+    def test_next_iteration_s_needs_fit_last_save_time(self, monkeypatch):
+        now = [1_000.0]
+        monkeypatch.setattr("nemo_rl.utils.timer.time.time", lambda: now[0])
+        monkeypatch.setenv("NRL_JOB_START_EPOCH", "1000")
+        checker = TimeoutChecker(timeout="00:00:01:40")
+
+        now[0] += 60.0
+        assert checker.would_save(next_iteration_s=1_000.0) is False
+
     def test_fit_last_save_time_enabled(self):
         # Create a TimeoutChecker with a 3-second timeout and enable fit_last_save_time logic
         checker = TimeoutChecker(timeout="00:00:00:03", fit_last_save_time=True)

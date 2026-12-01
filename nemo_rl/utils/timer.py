@@ -461,22 +461,40 @@ class TimeoutChecker:
             self.start_time = time.time()
         self.last_saved = False
         self.iteration_times = []
+        # Each iteration's time less the wait its caller reported (see
+        # mark_iteration); only iterations marked with a wait are recorded.
+        self.iteration_times_without_wait: list[float] = []
         self.previous_iteration_time: Optional[float] = None
         self.fit_last_save_time = fit_last_save_time
 
-    def seconds_until_save(self) -> Optional[float]:
-        """Seconds until the deadline is due, or ``None`` once it can no longer be."""
+    def seconds_until_save(
+        self, next_iteration_s: Optional[float] = None
+    ) -> Optional[float]:
+        """Seconds until the deadline is due, or ``None`` once it can no longer be.
+
+        Args:
+            next_iteration_s: Projected seconds of the next iteration, used in place
+                of the mean of ``iteration_times`` when ``fit_last_save_time`` is set.
+                None keeps the mean.
+        """
         if self.last_saved or self.last_save_time == float("inf"):
             return None
         lead_time = 0.0
-        if self.fit_last_save_time and self.iteration_times:
-            lead_time += sum(self.iteration_times) / len(self.iteration_times)
+        if self.fit_last_save_time:
+            if next_iteration_s is not None:
+                lead_time += next_iteration_s
+            elif self.iteration_times:
+                lead_time += sum(self.iteration_times) / len(self.iteration_times)
         elapsed_time = time.time() - self.start_time
         return self.last_save_time - lead_time - elapsed_time
 
-    def would_save(self) -> bool:
-        """Return whether the deadline is due without consuming the signal."""
-        remaining = self.seconds_until_save()
+    def would_save(self, next_iteration_s: Optional[float] = None) -> bool:
+        """Return whether the deadline is due without consuming the signal.
+
+        Args:
+            next_iteration_s: See ``seconds_until_save``.
+        """
+        remaining = self.seconds_until_save(next_iteration_s)
         return remaining is not None and remaining <= 0
 
     def elapsed_s(self) -> float:
@@ -491,12 +509,17 @@ class TimeoutChecker:
         """
         return self.last_save_time - self.elapsed_s()
 
-    def check_save(self):
+    def check_save(self, next_iteration_s: Optional[float] = None):
+        """Return whether to save now, latching so it fires only once.
+
+        Args:
+            next_iteration_s: See ``seconds_until_save``.
+        """
         # Flush
         sys.stdout.flush()
         sys.stderr.flush()
 
-        if not self.would_save():
+        if not self.would_save(next_iteration_s):
             return False
 
         self.last_saved = True
@@ -505,7 +528,14 @@ class TimeoutChecker:
     def start_iterations(self):
         self.previous_iteration_time = time.time()
 
-    def mark_iteration(self):
+    def mark_iteration(self, wait_s: Optional[float] = None):
+        """Record the time since the previous mark as one iteration.
+
+        Args:
+            wait_s: Seconds of this iteration the caller spent waiting for its input
+                (e.g. rollouts) rather than working. When given, the rest of the
+                iteration is also recorded in ``iteration_times_without_wait``.
+        """
         sys.stdout.flush()
         sys.stderr.flush()
 
@@ -514,3 +544,5 @@ class TimeoutChecker:
             elapsed_time = current_time - self.previous_iteration_time
             self.previous_iteration_time = current_time
         self.iteration_times.append(elapsed_time)
+        if wait_s is not None:
+            self.iteration_times_without_wait.append(max(0.0, elapsed_time - wait_s))
