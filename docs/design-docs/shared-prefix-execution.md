@@ -202,7 +202,7 @@ The launcher:
 - The legacy GRPO `setup()` in `nemo_rl/algorithms/grpo.py` rejects the key, because the launchers that call it shard rows without the two tags. Those launchers are `examples/run_grpo.py`, `examples/run_vlm_grpo.py`, `examples/run_grpo_sliding_puzzle.py` and `examples/nemo_gym/run_grpo_nemo_gym.py`.
 - Launchers of other algorithms do not run `validate_shared_prefix_config`, and their rows carry no tags. On the Megatron backend, each policy worker of such a run still runs `validate_shared_prefix_model` at setup when the key is `true`. That check raises for a model that fails one of its rules. A run whose model passes packs without sharing, and it prints no message.
 
-`validate_shared_prefix_config` runs once on the driver, before any worker starts. Each rule is one error that names the key to change. The first table lists the rules with a reason in NeMo-RL's code.
+`validate_shared_prefix_config` runs once on the driver, before any worker starts. Each rule is one error that names the key to change. The first table lists the rules with a reason in the code of NeMo-RL or of Megatron-LM.
 
 | Required setting | Reason |
 |---|---|
@@ -213,6 +213,7 @@ The launcher:
 | `policy.router_replay.enabled: false` | The shift drops the recorded routes of a dependent row for its head. Nothing compares them with the routes of the holder row. |
 | `on_policy_distillation.full.enabled: false` | The teacher payload columns are not shifted with the tokens of a row. |
 | `policy.megatron_cfg.zero_train_gen_mismatch: false` | That option needs every row to start on a Mamba chunk boundary of its request. A dependent row starts inside its prompt. |
+| `policy.megatron_cfg.batch_invariant_mode: false` | A microbatch with a dependent row matches an ordinary pack to rounding, not bit for bit. Megatron-LM refuses the setting in the first forward that has a dependent row. |
 | `policy.megatron_cfg.moe_router_load_balancing_type` without `global_aux_loss` | This loss reduces over the data-parallel ranks. A microbatch without a dependent row takes its rows times the ranks as the token count. A microbatch with a dependent row takes the tokens of the ranks. |
 | `value.sequence_packing.share_prefixes` not `true` | The value model never reads the key. This rule also applies when the policy's option is off. |
 
@@ -244,7 +245,7 @@ Two more rules run in the microbatch iterator, on every microbatch that has a de
 - A model that packs its own sequences raises `NotImplementedError`.
 - A dependent row that has no holder row before it, whose head differs from its holder row, or whose `token_mask` is nonzero on its prompt, raises `ValueError`.
 
-NeMo-RL does not repeat Megatron-LM's checks of its own layers and settings. Megatron-LM refuses a layer or a setting that it cannot run with the fields in the first forward that carries them: a layer that does not handle the fields raises through `require_flat` in [`megatron/core/packed_seq_params.py`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/packed_seq_params.py), and a layer that handles them checks its own settings. Such a run fails at the first microbatch that has a dependent row, after the first rollouts, not at setup.
+NeMo-RL repeats one of Megatron-LM's checks at setup, the one for `policy.megatron_cfg.batch_invariant_mode`. It does not repeat Megatron-LM's other checks of its own layers and settings. Megatron-LM refuses a layer or a setting that it cannot run with the fields in the first forward that carries them: a layer that does not handle the fields raises through `require_flat` in [`megatron/core/packed_seq_params.py`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/packed_seq_params.py), and a layer that handles them checks its own settings. Such a run fails at the first microbatch that has a dependent row, after the first rollouts, not at setup.
 
 The shared path of Megatron-LM's attention needs Transformer Engine 2.15 or newer. `pyproject.toml` pins Transformer Engine 2.18.0 in `override-dependencies`.
 
@@ -267,7 +268,7 @@ Forest training (`token_capture.forest_training: true`) is supported. In forest 
 - Token load across data-parallel ranks is not balanced. Bins are dealt round-robin, as in ordinary packing.
 - `policy.sequence_packing.algorithm` is not used for a dispatch that shares prompts. The packer mode is next-fit for every configured algorithm.
 - The token budgets bound stored tokens, not the tokens that attention gathers: attention gathers a prompt once per row that reads it. `max_sequences_per_bin` caps the rows of a microbatch.
-- A model or a setting that Megatron-LM refuses with the fields fails at the first microbatch that has a dependent row, not at setup.
+- A model or a setting that Megatron-LM refuses with the fields fails at the first microbatch that has a dependent row, not at setup. Setup itself rejects `policy.megatron_cfg.batch_invariant_mode` (see [Requirements](#requirements)).
 - Teachers and the value model pack without sharing. So does a run of a launcher of another algorithm on the Megatron backend when its model passes the worker setup check (see [Requirements](#requirements)).
 - A dispatch that holds one row without the digest tag packs without sharing. Rows restored from a data-plane checkpoint written before the tags existed run this way.
 - FLOPs and MFU metrics count every row at its full length, so they overstate the work of a run that shares prompts.

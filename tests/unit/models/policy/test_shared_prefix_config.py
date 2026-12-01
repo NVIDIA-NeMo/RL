@@ -133,6 +133,10 @@ _REJECTED: dict[str, tuple[MasterConfig, str]] = {
         _master_config({"megatron_cfg.use_fused_linear_logprobs": True}),
         "requires policy.megatron_cfg.use_fused_linear_logprobs=false.",
     ),
+    "batch_invariant_mode": (
+        _master_config({"megatron_cfg.batch_invariant_mode": True}),
+        "requires policy.megatron_cfg.batch_invariant_mode=false.",
+    ),
     "global_aux_loss": (
         _master_config(
             {

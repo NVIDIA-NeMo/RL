@@ -95,6 +95,12 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
     for key in ("zero_train_gen_mismatch", "use_fused_linear_logprobs"):
         if megatron_config.get(key):
             raise ValueError(f"{_OPTION} requires policy.megatron_cfg.{key}=false.")
+    # A microbatch with a dependent row matches an ordinary pack to rounding, not bit
+    # for bit, and Megatron-LM refuses it in batch-invariant mode in its first forward.
+    if megatron_config.get("batch_invariant_mode"):
+        raise ValueError(
+            f"{_OPTION} requires policy.megatron_cfg.batch_invariant_mode=false."
+        )
     # global_aux_loss reduces over the data-parallel ranks, and it counts the tokens of
     # a microbatch with a dependent row in another way than without one (design doc).
     if "global_aux_loss" in megatron_config["moe_router_load_balancing_type"]:
