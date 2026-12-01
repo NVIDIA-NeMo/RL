@@ -594,6 +594,8 @@ def setup(
         # Copy: real quant adds quantization_config without touching the policy's.
         vllm_kwargs["hf_overrides"] = dict(policy_config.get("hf_config_overrides", {}))
 
+    # Real-quant vLLM loads the policy-exported ModelOpt config, so the policy
+    # is built first.
     if real_quant:
         from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
 
@@ -687,6 +689,7 @@ def setup(
     if student_policy is None:
         student_policy = init_student_policy()
     elif colocated_inference:
+        # Reload the real-quant policy offloaded for vLLM startup.
         student_policy.prepare_for_training()
 
     managed_refit = checkpoint_engine_config is not None or offload_policy_before_refit

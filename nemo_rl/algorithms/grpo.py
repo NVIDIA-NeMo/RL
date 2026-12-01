@@ -2047,6 +2047,7 @@ def setup(
                 )
 
         if real_quant and colocated_inference:
+            # Reload the policy offloaded for vLLM startup.
             policy.prepare_for_training()
 
         print(

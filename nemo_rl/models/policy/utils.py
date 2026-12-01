@@ -634,7 +634,7 @@ def stream_weights_via_ipc_zmq_impl(
         rank: Worker rank for logging
         worker_name: Name of the worker for logging
         drain_between_groups: Drain buffered tensors and acknowledgements before
-            requesting the next parameter group.
+            requesting the next parameter group. Used by real-quant grouped export.
     """
     # Divide total buffer size by 2 because we use two individual buffers (ping-pong) for overlapping communication.
     buffer_size_bytes = buffer_size_bytes // 2

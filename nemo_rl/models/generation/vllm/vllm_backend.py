@@ -833,7 +833,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         *,
         skip_fp8_conversion: bool = False,
     ) -> Iterable[tuple[str, torch.Tensor]]:
-        """Prepare checkpoint-format weights for vLLM's native reload API."""
+        """Prepare checkpoint-format weights for vLLM's native reload API.
+
+        ``skip_fp8_conversion`` is for real-quant refit, whose weights are already
+        in deployment format.
+        """
         model_config = self.model_runner.vllm_config.model_config
         if "Gemma3ForConditionalGeneration" in model_config.architectures:
             weights = (
@@ -1817,7 +1821,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             self.model_runner.reload_weights(**kwargs)
 
     def _get_native_layerwise_reload_targets(self) -> list[torch.nn.Module]:
-        """Select modules whose runtime layout must be restored before loading."""
+        """Select modules whose runtime layout must be restored before loading.
+
+        Real-quant workers override this to reload the whole model.
+        """
         model = self.model_runner.model
         # DSV4 needs a full-model reload. Other mixed models reload the union of
         # realized BF16 TRTLLM experts and native MXFP8 linears, so one lifecycle
@@ -2013,7 +2020,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         *,
         coverage: ModelUpdateCoverage | None = None,
     ) -> tuple[torch.Tensor, Callable[[Iterable[tuple[str, torch.Tensor]]], Any]]:
-        """Select the storage and loader for one received IPC packet."""
+        """Select the storage and loader for one received IPC packet.
+
+        Real-quant workers override this to load from an owned packet copy.
+        """
         return buffer, partial(self._load_weights, coverage=coverage)
 
     def _can_load_ipc_weights_after_ack(self) -> bool:
@@ -2021,6 +2031,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         The prepared buffer must not alias IPC storage, and native loading must
         not issue collectives with peers still exporting or acknowledging data.
+        Only real-quant workers opt in.
         """
         return False
 
