@@ -727,6 +727,120 @@ def test_build_clusters_supports_two_node_shared_student_layout(monkeypatch):
     assert value_cluster is None
 
 
+def _reward_model_master_config(
+    *,
+    num_nodes: int,
+    gpus_per_node: int,
+    rm_resources: dict[str, int],
+    colocated: bool = False,
+) -> MasterConfig:
+    master_config = _make_master_config(
+        colocated=colocated,
+        backend="megatron" if colocated else "vllm",
+        env={"reward_model": {"resources": rm_resources}},
+    )
+    master_config.data["train"] = [{"env_name": "reward_model"}]
+    master_config.cluster = ClusterConfig(
+        num_nodes=num_nodes, gpus_per_node=gpus_per_node
+    )
+    return master_config
+
+
+class _RecordingCluster:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "gpus_per_node", "rm_resources", "inference", "train_bundles"),
+    [
+        # One node: the reward model takes its GPUs out of the node the student uses.
+        (1, 3, {"num_nodes": 1, "gpus_per_node": 1}, (1, 1), [1]),
+        (1, 8, {"num_nodes": 1, "gpus_per_node": 2}, (4, 1), [2]),
+        # Several nodes: the reward model takes whole nodes instead.
+        (3, 8, {"num_nodes": 1, "gpus_per_node": 8}, (8, 1), [8]),
+    ],
+    ids=["one_node_3gpu", "one_node_8gpu", "dedicated_rm_node"],
+)
+def test_build_clusters_leaves_reward_model_gpus(
+    monkeypatch, num_nodes, gpus_per_node, rm_resources, inference, train_bundles
+):
+    """The student clusters leave free the GPUs the reward-model env claims for itself."""
+    master_config = _reward_model_master_config(
+        num_nodes=num_nodes, gpus_per_node=gpus_per_node, rm_resources=rm_resources
+    )
+    inference_gpus_per_node, inference_nodes = inference
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": inference_gpus_per_node,
+        "num_nodes": inference_nodes,
+    }
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, inference_cluster, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == train_bundles
+    assert (
+        inference_cluster.kwargs["bundle_ct_per_node_list"]
+        == [inference_gpus_per_node] * inference_nodes
+    )
+
+
+def test_build_clusters_leaves_reward_model_gpus_colocated(monkeypatch):
+    """Colocated Megatron generation shares what the reward model leaves of the node."""
+    master_config = _reward_model_master_config(
+        num_nodes=1,
+        gpus_per_node=2,
+        rm_resources={"num_nodes": 1, "gpus_per_node": 1},
+        colocated=True,
+    )
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, inference_cluster, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster is inference_cluster
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == [1]
+    assert train_cluster.kwargs["num_gpus_per_node"] == 1
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "rm_resources", "match"),
+    [
+        (1, {"num_nodes": 1, "gpus_per_node": 8}, "leaves no GPU for the student"),
+        (2, {"num_nodes": 2, "gpus_per_node": 8}, "2 reward-model node"),
+    ],
+    ids=["rm_takes_the_node", "rm_takes_every_node"],
+)
+def test_build_clusters_rejects_reward_model_leaving_no_student_room(
+    monkeypatch, num_nodes, rm_resources, match
+):
+    master_config = _reward_model_master_config(
+        num_nodes=num_nodes, gpus_per_node=8, rm_resources=rm_resources
+    )
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    with pytest.raises(ValueError, match=match):
+        sc_setup_mod._build_clusters(master_config)
+
+
+def test_build_clusters_ignores_reward_model_config_no_dataset_uses(monkeypatch):
+    """An env.reward_model block that no dataset routes to reserves nothing."""
+    master_config = _reward_model_master_config(
+        num_nodes=1,
+        gpus_per_node=2,
+        rm_resources={"num_nodes": 1, "gpus_per_node": 1},
+    )
+    master_config.data["train"] = [{"env_name": "math"}]
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": 1,
+        "num_nodes": 1,
+    }
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, _, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == [1]
+
+
 @pytest.mark.parametrize(
     ("shared_tp", "prefill", "decode", "inference_nodes", "segment_size"),
     [
