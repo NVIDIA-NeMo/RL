@@ -41,6 +41,9 @@ uv run gym dataset collate \
     '+hf_token=${oc.env:HF_TOKEN}'
 cd "$PROJECT_ROOT"
 
+# Both Megatron roles need the initial conversion on shared checkpoint storage.
+export NRL_MEGATRON_CHECKPOINT_DIR="${NRL_MEGATRON_CHECKPOINT_DIR:-$CKPT_DIR/initial-model}"
+
 # Preserve all 20 critic-only steps and exercise five policy updates and refits.
 # This smoke checks training health without retaining multi-terabyte checkpoints.
 uv run examples/run_grpo_single_controller.py \
@@ -53,6 +56,8 @@ uv run examples/run_grpo_single_controller.py \
     logger.monitor_gpus=True \
     logger.tensorboard_enabled=True \
     checkpointing.enabled=False \
+    +policy.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR" \
+    +value.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR" \
     "$@" \
     2>&1 | tee "$RUN_LOG"
 
