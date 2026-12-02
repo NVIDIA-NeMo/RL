@@ -257,9 +257,13 @@ data_plane:
 token_capture:
   enabled: false
   # Optional multi-path reconstruction; keeps one reward/advantage per rollout.
-  forest_training: false
-  # returned_history (default) or all_captured, including discarded attempts.
-  selection_policy: returned_history
+  # The other forest keys apply only with enabled: true.
+  forest:
+    enabled: false
+    # returned_history (default) or all_captured, including discarded attempts.
+    selection_policy: returned_history
+    # Segments the token penalties check: scored_segment or all_segments.
+    penalty_scope: scored_segment
   staging_partition: rollout_staging
 
 

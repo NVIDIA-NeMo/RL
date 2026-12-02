@@ -97,9 +97,9 @@ Completed attempt receipts retain unselected records for cleanup. Before publica
 
 ## Configuration and supported scope
 
-Enable `token_capture.enabled: true` and `token_capture.forest_training: true` on a SingleController GRPO or PPO configuration. The former `token_capture.context_compaction` key is rejected with a migration message; rename it while keeping its value. For the included example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`.
+Enable `token_capture.enabled: true` and `token_capture.forest.enabled: true` on a SingleController GRPO or PPO configuration. The Forest keys live in the `token_capture.forest` block and apply only while it is enabled. The former `token_capture.context_compaction` and `token_capture.forest_training` keys are now `token_capture.forest.enabled`, and `token_capture.selection_policy` is now `token_capture.forest.selection_policy`; the old keys are rejected with a migration message. For the included example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`.
 
-`token_capture.selection_policy` controls training membership:
+`token_capture.forest.selection_policy` controls training membership:
 
 - `returned_history` (default) matches ordinary returned history or call references to capture records. It preserves the existing evidence requirements and excludes calls absent from that history.
 - `all_captured` includes recorded calls across abandoned retries and independent branches. Unscored leaves with `failed` or `unknown` status, or an `incomplete` status with a non-length finish reason such as `content_filter`, are excluded.
@@ -107,13 +107,13 @@ Enable `token_capture.enabled: true` and `token_capture.forest_training: true` o
   For `A → B` and `A → C`, both branches train; it does not choose the latest sibling. Shared `A` contributes loss once, and both rows share the rollout's reward; GRPO also shares its advantage, while PPO runs GAE on each row.
 
 Both policies reuse capture validation, completion checks, forest reconstruction, and once-only loss ownership for shared ancestors. Pending calls, lost capture evidence, and failed selected executions still mask the logical rollout. A failure record does not acknowledge a pending worker's writes or transfer them to cleanup.
-Failed parents and failed scored calls remain invalid. Neither policy infers agent roles. `all_captured` requires `forest_training: true`; it does not enable per-agent rewards or remove the execution restrictions below.
+Failed parents and failed scored calls remain invalid. Neither policy infers agent roles. `all_captured` is a `forest.selection_policy` value, so it applies only with `forest.enabled: true`; it does not enable per-agent rewards or remove the execution restrictions below.
 
 A cancellation recorded as `request_finished_without_staged_coordinates` does not mask the rollout when the call already has a committed capture, no calls remain pending, and the failed call is outside the selected calls. A failure on a selected call, a missing capture, or any other capture-failure reason still masks the rollout. This exception does not add calls to training.
 
 Custom policies use the same setting, for example `selection_policy: my_harness.training:select_calls`. The module must be importable in both the controller and Gym actor environments. Policy resolution happens during configuration validation, so an unknown name, missing import, or non-callable target fails before rollout.
 
-The synchronous function takes `(records, result)`: this attempt's `list[CallRecord]` and the ordinary harness result dictionary. It returns `(selected_records, terminal_response_id)`. Return a nonempty list of unique, unchanged records from the supplied capture and the served `response_id` of the scored call within that list. Selection order determines root/path priority; captured parents still determine reconstruction. The interface permits `None` as the terminal type, but a trainable selection must identify its scored response; the adapter rejects a missing terminal rather than guessing one. Custom selectors own membership and reward attribution, not segment definitions. They use the same completion checks, failure masking, and reconstruction as built-ins. Non-default policies require `forest_training: true`.
+The synchronous function takes `(records, result)`: this attempt's `list[CallRecord]` and the ordinary harness result dictionary. It returns `(selected_records, terminal_response_id)`. Return a nonempty list of unique, unchanged records from the supplied capture and the served `response_id` of the scored call within that list. Selection order determines root/path priority; captured parents still determine reconstruction. The interface permits `None` as the terminal type, but a trainable selection must identify its scored response; the adapter rejects a missing terminal rather than guessing one. Custom selectors own membership and reward attribution, not segment definitions. They use the same completion checks, failure masking, and reconstruction as built-ins. Policies apply only with `forest.enabled: true`.
 
 Every selected continuation must also have its captured parent selected. If returned history or a custom policy omits a required parent, only that logical rollout is masked with `selection_not_closed`; omitted calls are not added to training. `finalize/selection_not_closed_rollouts` counts these outcomes. Capture records remain available for cleanup, and healthy siblings can still train.
 
@@ -122,8 +122,9 @@ For a SingleController configuration that otherwise supports Gym token capture, 
 ```yaml
 token_capture:
   enabled: true
-  forest_training: true
-  selection_policy: returned_history
+  forest:
+    enabled: true
+    selection_policy: returned_history
   defer_routed_experts_to_policy: false
 policy:
   megatron_cfg:
@@ -165,7 +166,7 @@ Optional `token_capture.min_valid_fraction_per_group` compares the fraction of v
 
 With PPO, the critic scores every physical row and GAE runs per row with that row's own values; every row of a logical rollout carries the rollout's reward. The logical rollout still decides validity as above. GAE and advantage whitening exclude rows masked from the loss, including execution padding. The critic trains on all of a step's rows as one optimizer step, and execution padding is sized for both the policy's and the critic's data-parallel and microbatch shapes. Forest PPO requires `ppo.value_training_mode: whole_batch`. Each physical row is its own GAE episode: the reward sits on the row's last response token and values do not bootstrap across rows, which matters when `gae_lambda < 1`.
 
-Batch cardinality counts logical rollouts; GRPO advantages are per logical rollout, PPO advantages are per physical row. The environment-filtered metric also counts each flagged rollout once, excluding padding. If any selected generation stops for a length limit, the entire rollout is marked truncated; `grpo.overlong_filtering` or `ppo.overlong_filtering` then excludes all of its rows. This differs from checking only whether the final physical row reaches the sequence limit. Reward shaping, reward penalties, and message-level advantage overrides remain unsupported for forest training. Future length penalties must use the rollout's total generated tokens across all rows, preserving one reward per logical rollout.
+Batch cardinality counts logical rollouts; GRPO advantages are per logical rollout, PPO advantages are per physical row. The environment-filtered metric also counts each flagged rollout once, excluding padding. If any selected generation stops for a length limit, the entire rollout is marked truncated; `grpo.overlong_filtering` or `ppo.overlong_filtering` then excludes all of its rows. This differs from checking only whether the final physical row reaches the sequence limit. Reward shaping and message-level advantage overrides remain unsupported for forest training. Reward penalties apply once per logical rollout: text checks read the scored response, token checks the scored segment up to the scored call, and `token_capture.forest.penalty_scope: all_segments` also checks every other segment in full. Future length penalties must use the rollout's total generated tokens across all rows, preserving one reward per logical rollout.
 
 Forest pads each training batch once to the row multiple; published groups are not padded. Padding repeats the batch's last row with its loss masked out.
 A rollout snapshot taken during a step keeps that step's padding copies; resume deletes them before checking the replay inventory. When a step trains in chunks (streaming GRPO or PPO), each chunk is padded separately.
