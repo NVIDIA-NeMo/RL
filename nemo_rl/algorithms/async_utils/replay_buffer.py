@@ -160,7 +160,6 @@ def validate_forest_checkpoint_metadata(
     metadata: DataPlaneCheckpointMetadata,
     *,
     forest_training: bool,
-    execution_row_multiple: int | None,
 ) -> None:
     """Reject changes to the interpretation or padding of restored rows."""
     schema = metadata.get("rollout_recovery_schema_version")
@@ -185,14 +184,22 @@ def validate_forest_checkpoint_metadata(
             f"saved={saved_mode!r}, current={forest_training}"
         )
     saved_multiple = metadata.get("forest_execution_row_multiple")
+    if forest_training and type(saved_multiple) is int and saved_multiple > 1:
+        raise ValueError(
+            "Checkpoint was saved with per-group Forest padding (row multiple "
+            f"{saved_multiple}); Forest now pads once per training batch and "
+            "cannot resume it. Start a fresh run."
+        )
+    # Forest groups publish unpadded (multiple 1); non-Forest records none.
+    current_multiple = 1 if forest_training else None
     if (
         "forest_execution_row_multiple" not in metadata
         or (forest_training and (type(saved_multiple) is not int or saved_multiple < 1))
-        or saved_multiple != execution_row_multiple
+        or saved_multiple != current_multiple
     ):
         raise ValueError(
             "Checkpoint forest execution padding mismatch: "
-            f"saved={saved_multiple!r}, current={execution_row_multiple!r}"
+            f"saved={saved_multiple!r}, current={current_multiple!r}"
         )
 
 
@@ -1912,7 +1919,7 @@ class TQReplayBuffer:
                 ``max_groups``.
         """
         # Defer to avoid the SC setup -> replay buffer import cycle.
-        from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
+        from nemo_rl.algorithms.forest_utils.logical_advantage import (
             validate_logical_owner_metadata,
         )
 

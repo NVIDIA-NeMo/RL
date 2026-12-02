@@ -259,6 +259,7 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         restored_from_rollout_snapshot=False,
         ppo_group_multiple=1,
         ppo_min_remaining_groups=0,
+        forest_step_row_multiple=1,
         trainer_warmup_kwargs=None,
     )
     args.update(overrides)
@@ -518,8 +519,8 @@ def test_grpo_ignores_microbatch_sizes_when_the_consumer_bins_its_own(
     validate_grpo_chunk_cap_alignment(config, 2)
 
 
-def test_forest_is_exempt_because_its_groups_are_padded_to_execution_rows() -> None:
-    """Forest's producer pads each group to the policy execution row multiple.
+def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> None:
+    """Forest pads each training batch to the policy execution row multiple.
 
     Its logical group count is therefore not its physical row count, so the
     sample arithmetic this guard does would be measuring the wrong thing.
@@ -2672,6 +2673,8 @@ def _train_pump_controller(*, sampler) -> object:
         rollout_recovery=SimpleNamespace(generation_prefix_cuts_enabled=False),
     )
     ctrl._algo_cfg = ctrl._master_config.grpo
+    # Only __init__ sets this; 1 means no step padding.
+    ctrl._forest_step_row_multiple = 1
     ctrl._message_level_advantage_penalties_enabled = False
     ctrl._async_cfg = SimpleNamespace(
         min_groups_for_streaming_train=1,
