@@ -16,6 +16,7 @@
 
 import asyncio
 import copy
+import inspect
 import pickle
 from types import SimpleNamespace
 from typing import Any
@@ -36,6 +37,9 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
 from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoEngine,
     MegatronDynamoGeneration,
+)
+from nemo_rl.models.generation.megatron.dynamo_worker_mixin import (
+    MegatronDynamoGenerationMixin,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.weight_sync.membership import desired_membership
@@ -210,6 +214,11 @@ class _FakeEngine:
             "stop_dynamo_endpoint",
             "dynamo_endpoint_error",
         ):
+            # Bound to the real worker method, so a renamed argument fails here,
+            # at call time as with Ray; the fake's own failures stay on the ref.
+            inspect.signature(getattr(MegatronDynamoGenerationMixin, method)).bind(
+                None, **kwargs
+            )
             if self.faults.get(method) == "hang":
                 return _Ref(hang=True)
             try:
