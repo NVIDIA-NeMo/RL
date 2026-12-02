@@ -21,6 +21,7 @@ and every per-microbatch metric of each optimizer step.
 """
 
 import itertools
+import math
 from typing import Any
 
 import pytest
@@ -52,11 +53,11 @@ ATOL = 1e-7
 
 
 @pytest.fixture
-def tiny_moe_model_path(tiny_llama_model_path, tmp_path):
+def tiny_moe_model_path(tiny_fp32_model_path, tmp_path):
     """Native MoE with real expert dispatch; reuse the existing test tokenizer."""
     from transformers import AutoTokenizer, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
-    tokenizer = AutoTokenizer.from_pretrained(tiny_llama_model_path)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_fp32_model_path)
     config = Qwen3MoeConfig(
         vocab_size=len(tokenizer),
         hidden_size=256,
@@ -85,6 +86,7 @@ def _make_policy(
     expert_parallel_size: int,
     logprob_chunk_size: int | None,
     precision: str = "bfloat16",
+    torch_moe: bool = False,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -101,18 +103,25 @@ def _make_policy(
         # Shipped dense recipes omit the key; setup treats that as EP=1.
         del automodel_cfg["expert_parallel_size"]
     else:
-        automodel_cfg["automodel_kwargs"] = {
-            "backend": {
-                "_target_": "nemo_automodel.components.models.common.utils.BackendConfig",
-                "attn": "te",
-                "linear": "te",
-                "rms_norm": "te",
-                "experts": "gmm",
-                "dispatcher": "hybridep",
-                "rope_fusion": False,
-                "enable_hf_state_dict_adapter": True,
-            }
+        backend = {
+            "_target_": "nemo_automodel.components.models.common.utils.BackendConfig",
+            "attn": "te",
+            "linear": "te",
+            "rms_norm": "te",
+            "experts": "gmm",
+            "dispatcher": "hybridep",
+            "rope_fusion": False,
+            "enable_hf_state_dict_adapter": True,
         }
+        if torch_moe:
+            backend.update(
+                attn="sdpa",
+                linear="torch",
+                rms_norm="torch",
+                experts="torch",
+                dispatcher="torch",
+            )
+        automodel_cfg["automodel_kwargs"] = {"backend": backend}
     automodel_cfg["deterministic"] = True
     automodel_cfg["env_vars"] = {
         "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
@@ -435,3 +444,30 @@ def test_partial_dispatch_matches_fp32_sync_train(tiny_fp32_model_path) -> None:
     _assert_step_metrics_match(sync_results, split_results, partial_dispatch=True)
     for expected, actual in zip(sync_weights, split_weights, strict=True):
         torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
+
+
+@pytest.mark.timeout(900)
+def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    policy, cluster = _make_policy(
+        str(tiny_moe_model_path),
+        "automodel-streaming-moe-ep2",
+        expert_parallel_size=2,
+        logprob_chunk_size=None,
+        torch_moe=True,
+    )
+    data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+    try:
+        _add_logprobs(policy, data)
+        results = _run_split(policy, data, partial_dispatch=True)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert len(results) == len(_loss_fns()) * NUM_STEPS
+    assert all(math.isfinite(result["loss"]) for result in results)
+    assert all(
+        math.isfinite(result["grad_norm"]) and result["grad_norm"] > 0
+        for result in results
+    )

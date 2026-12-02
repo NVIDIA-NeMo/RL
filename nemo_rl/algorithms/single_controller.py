@@ -133,7 +133,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     dedicated_value_enabled,
     is_ppo_run,
     rollout_snapshots_enabled,
-    sample_multiple,
     validate_forest_objective,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
@@ -438,6 +437,7 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
+        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
@@ -2812,25 +2812,9 @@ class SingleControllerActor:
                 "group_multiple": self._ppo_group_multiple,
                 "min_remaining_groups": self._ppo_min_remaining_groups,
             }
-        policy = self._master_config.policy
-        automodel = policy.get("automodel_cfg")
-        if (
-            automodel is None
-            or not automodel["enabled"]
-            or self._async_cfg.min_groups_for_streaming_train
-            >= self._algo_cfg.num_prompts_per_step
-        ):
-            return {}
-        dp_size = self._trainer.sharding_annotations.get_axis_size("data_parallel")
-        samples_per_chunk_unit = sample_multiple(policy, dp_size)
-        group_multiple = samples_per_chunk_unit // math.gcd(
-            samples_per_chunk_unit, self._algo_cfg.num_generations_per_prompt
-        )
-        if self._algo_cfg.num_prompts_per_step % group_multiple:
-            raise ValueError(
-                f"AutoModel streaming requires num_prompts_per_step divisible by {group_multiple}"
-            )
-        return {"group_multiple": group_multiple}
+        if self._automodel_grpo_group_multiple > 1:
+            return {"group_multiple": self._automodel_grpo_group_multiple}
+        return {}
 
     async def _train_pump(self) -> None:
         """Drain issued policy work before aborting a cancelled partial step."""

@@ -1991,15 +1991,12 @@ def validate_grpo_chunk_cap_alignment(
 ) -> None:
     """Reject a GRPO chunk cap whose samples cannot split across the policy.
 
-    GRPO passes no ``group_multiple`` to the sampler, so a chunk can be any size
-    from the floor up to the cap, and the training dispatch shards it without
-    ``allow_uneven_shards``. The chunk therefore has to satisfy the same
+    The training dispatch shards chunks without ``allow_uneven_shards``.
+    A capped chunk therefore has to satisfy the same
     ``sample_multiple`` PPO aligns to: the DP split, and under static batching the
     microbatch split inside each rank as well. This guards the full-cap chunk
     only: a cap of 3 at 2 generations per prompt is 6 samples, which fails on a
-    DP of 4. An unaligned chunk below the cap stays reachable, as it already is
-    from an unaligned ``min_groups_for_streaming_train``, which no validator
-    covers today.
+    DP of 4. AutoModel additionally aligns the sampler's selections below the cap.
 
     Only a cap below ``num_prompts_per_step`` can bind, and Forest is exempt: its
     producer pads each group to the policy execution row multiple, so the logical
@@ -2036,6 +2033,40 @@ def validate_grpo_chunk_cap_alignment(
         )
 
 
+def resolve_automodel_grpo_chunk_alignment(
+    master_config: MasterConfig, policy_dp: int
+) -> int:
+    """Resolve whole prompt-group alignment for static AutoModel streaming."""
+    policy = master_config.policy
+    automodel = policy.get("automodel_cfg")
+    grpo = master_config.grpo
+    min_groups = master_config.async_rl.min_groups_for_streaming_train
+    if (
+        not automodel
+        or not automodel["enabled"]
+        or min_groups >= grpo.num_prompts_per_step
+    ):
+        return 1
+
+    sample_alignment = sample_multiple(policy, policy_dp)
+    group_multiple = sample_alignment // math.gcd(
+        sample_alignment, grpo.num_generations_per_prompt
+    )
+    if grpo.num_prompts_per_step % group_multiple:
+        raise ValueError(
+            f"AutoModel streaming requires num_prompts_per_step divisible by {group_multiple}"
+        )
+    aligned_floor = math.ceil(min_groups / group_multiple) * group_multiple
+    if aligned_floor >= grpo.num_prompts_per_step:
+        raise ValueError(
+            f"AutoModel streaming minimum ({min_groups} prompt groups) aligns to "
+            f"{aligned_floor} groups, which fills the entire step "
+            f"({grpo.num_prompts_per_step} groups). Reduce the minimum or "
+            "increase num_prompts_per_step."
+        )
+    return group_multiple
+
+
 def _validate_automodel_single_controller_config(master_config: MasterConfig) -> None:
     """Fail before allocating workers for unsupported AutoModel SC combinations."""
     policy = master_config.policy
@@ -2048,13 +2079,6 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     sampler = async_cfg.sampler
     streaming = async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
     if streaming and not is_ppo_run(master_config):
-        if isinstance(sampler, InOrderSamplerConfig) and (
-            sampler.max_lookahead_versions != 0
-            or sampler.warmup_lookahead_versions is not None
-        ):
-            raise ValueError(
-                "AutoModel SC streaming requires in_order with max_lookahead_versions=0"
-            )
         if master_config.grpo.adv_estimator.name != "grpo":
             raise ValueError(
                 "AutoModel SC streaming requires the per-prompt GRPO advantage estimator"

@@ -23,6 +23,7 @@ from omegaconf import OmegaConf
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     _validate_automodel_single_controller_config,
+    resolve_automodel_grpo_chunk_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
@@ -40,9 +41,14 @@ def config():
     return OmegaConf.to_container(raw, resolve=True)
 
 
-@pytest.mark.parametrize("lookahead", [1, 2, 4])
-def test_full_batch_lookahead_supported(config: dict[str, Any], lookahead: int) -> None:
+@pytest.mark.parametrize("lookahead", [0, 1, 2, 4])
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_lookahead_supported(
+    config: dict[str, Any], lookahead: int, streaming: bool
+) -> None:
     prompts = config["grpo"]["num_prompts_per_step"]
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
     config["async_rl"]["sampler"]["max_lookahead_versions"] = lookahead
     config["async_rl"]["max_inflight_prompts"] = (lookahead + 1) * prompts
     config["async_rl"]["max_buffered_rollouts"] = (lookahead + 1) * prompts
@@ -108,9 +114,34 @@ def test_megatron_unchanged(config):
     _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
-def test_streaming_supported(config):
-    config["async_rl"]["min_groups_for_streaming_train"] = 1
-    validate_single_controller_config(MasterConfig(**config))
+@pytest.mark.parametrize(
+    "prompts,generations,min_groups,error",
+    [
+        (8, 4, 1, None),
+        (8, 4, 4, None),
+        (6, 4, 4, "divisible by 4"),
+        (8, 2, 4, "fills the entire step"),
+        (8, 4, 6, "fills the entire step"),
+    ],
+)
+def test_streaming_aligns_whole_prompt_groups(
+    config: dict[str, Any],
+    prompts: int,
+    generations: int,
+    min_groups: int,
+    error: str | None,
+) -> None:
+    config["grpo"].update(
+        num_prompts_per_step=prompts, num_generations_per_prompt=generations
+    )
+    config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
+    config["async_rl"]["min_groups_for_streaming_train"] = min_groups
+    master = MasterConfig(**config)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            resolve_automodel_grpo_chunk_alignment(master, policy_dp=16)
+    else:
+        assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=16) == 4
 
 
 @pytest.mark.parametrize("option,value", [("positive_example_nll_weight", 0.1)])

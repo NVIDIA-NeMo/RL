@@ -238,29 +238,6 @@ async def test_cancel_again_or_failure_while_draining(fail_during_drain: bool) -
         release.set()
 
 
-def test_automodel_selection_aligns_whole_prompt_groups() -> None:
-    trainer = SimpleNamespace(sharding_annotations=Mock())
-    trainer.sharding_annotations.get_axis_size.return_value = 16
-    actor = SimpleNamespace(
-        _streaming_ppo=False,
-        _master_config=SimpleNamespace(
-            policy={
-                "automodel_cfg": {"enabled": True},
-                "dynamic_batching": {"enabled": False},
-                "train_micro_batch_size": 1,
-                "logprob_batch_size": 1,
-            }
-        ),
-        _trainer=trainer,
-        _async_cfg=SimpleNamespace(min_groups_for_streaming_train=4),
-        _algo_cfg=SimpleNamespace(num_prompts_per_step=8, num_generations_per_prompt=4),
-    )
-    assert _ACTOR_CLASS._streaming_selection_kwargs(actor) == {"group_multiple": 4}
-    actor._algo_cfg.num_prompts_per_step = 6
-    with pytest.raises(ValueError, match="divisible by 4"):
-        _ACTOR_CLASS._streaming_selection_kwargs(actor)
-
-
 def test_tq_begin_drains_other_ranks_before_error() -> None:
     @ray.remote
     def rank_call(fail: bool) -> None:
