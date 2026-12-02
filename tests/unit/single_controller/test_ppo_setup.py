@@ -742,7 +742,7 @@ class TestPPOValidation:
         mc = self._privileged_config()
         mc.token_capture.forest = ForestConfig(enabled=True)
 
-        with pytest.raises(ValueError, match="token_capture.forest.enabled"):
+        with pytest.raises(ValueError, match="privileged_value does not support"):
             validate_single_controller_config(mc)
 
     def test_rejects_an_unloadable_privileged_value_prefix_builder(self):
