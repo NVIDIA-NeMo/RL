@@ -79,7 +79,6 @@ The receipt for a put. `meta.fields` is only what was written by *this* put, not
 | `column_io.read_columns` / `write_columns` | `kv_batch_get` / `kv_batch_put` + jagged ↔ padded materialize. |
 | `preshard.shard_meta_for_dp` | Pure metadata split, length-balanced when packing args are passed. |
 | `KVBatchMeta.subset` / `.slice` / `.concat` | Pure meta transforms; thread `tags` 1:1 with `keys`. |
-| `KVBatchMeta.stamp_tags` | Mirror per-row scalars onto `meta.tags`. Init-if-None + length check. |
 | `codec.pack_jagged_fields` | Jagged-pack at every put boundary. |
 
 ---

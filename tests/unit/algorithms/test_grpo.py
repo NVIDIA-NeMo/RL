@@ -4757,7 +4757,7 @@ def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
     "initial_skip_flag",
     [None, False],
 )
-def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
+def test_setup_auto_enables_skip_reference_logprobs(
     monkeypatch, mock_grpo_components, initial_skip_flag
 ):
     from nemo_rl.algorithms import grpo as grpo_mod
@@ -4814,28 +4814,6 @@ def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
         def prepare_refit_info(self):
             return {}
 
-    def policy_factory(
-        *,
-        cluster,
-        config,
-        tokenizer,
-        processor,
-        weights_path,
-        optimizer_path,
-        init_optimizer,
-        init_reference_model,
-    ):
-        del (
-            cluster,
-            tokenizer,
-            processor,
-            weights_path,
-            optimizer_path,
-            init_optimizer,
-            init_reference_model,
-        )
-        return DummyPolicy(config)
-
     class DummySGLangGeneration:
         num_gpus_per_engine = 1
         pause_generation_mode = "retract"
@@ -4860,6 +4838,7 @@ def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
     )
     monkeypatch.setattr(grpo_mod, "StatefulDataLoader", DummyLoader)
     monkeypatch.setattr(grpo_mod, "RayVirtualCluster", DummyCluster)
+    monkeypatch.setattr(grpo_mod, "Policy", lambda **kw: DummyPolicy(kw["config"]))
     monkeypatch.setattr(
         grpo_mod,
         "SGLangGeneration",
@@ -4902,13 +4881,7 @@ def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
     dataset = MagicMock()
     dataset.__len__ = MagicMock(return_value=1)
 
-    grpo_mod.setup(
-        master_config,
-        tokenizer,
-        dataset,
-        None,
-        policy_factory=policy_factory,
-    )
+    grpo_mod.setup(master_config, tokenizer, dataset, None)
 
     assert master_config.grpo.skip_reference_policy_logprobs_calculation is True
 
@@ -5029,6 +5002,7 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
     monkeypatch.setattr(grpo_mod, "ClippedPGLossFn", lambda *_a, **_k: MagicMock())
     monkeypatch.setattr(grpo_mod, "StatefulDataLoader", DummyLoader)
     monkeypatch.setattr(grpo_mod, "RayVirtualCluster", DummyCluster)
+    monkeypatch.setattr(grpo_mod, "Policy", DummyPolicy)
     monkeypatch.setattr(grpo_mod, "VllmGeneration", DummyVllmGeneration)
     monkeypatch.setattr(
         modelopt_utils,
@@ -5038,13 +5012,7 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
 
     dataset = MagicMock()
     dataset.__len__.return_value = 1
-    grpo_mod.setup(
-        master_config,
-        MagicMock(),
-        dataset,
-        None,
-        policy_factory=DummyPolicy,
-    )
+    grpo_mod.setup(master_config, MagicMock(), dataset, None)
 
     assert events[:7] == [
         "validate",

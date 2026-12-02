@@ -818,7 +818,6 @@ def setup(
     dataset: AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset],
     val_dataset: Optional[AllTaskProcessedDataset],
     processor: Optional[AutoProcessor] = None,
-    policy_factory: Optional[Callable[..., ColocatablePolicyInterface]] = None,
 ) -> tuple[
     ColocatablePolicyInterface,
     Optional[GenerationInterface],
@@ -1620,9 +1619,6 @@ def setup(
             "(reference model is not loaded)."
         )
 
-    # A caller-supplied factory replaces the plain Policy class.
-    _make_policy = policy_factory if policy_factory is not None else Policy
-
     def init_policy(reserved_http_server_ports: Optional[dict[int, int]] = None):
         """Initialize policy training workers."""
         t0 = time.perf_counter()
@@ -1632,7 +1628,7 @@ def setup(
             extra_policy_kwargs["reserved_http_server_ports"] = (
                 reserved_http_server_ports
             )
-        p = _make_policy(
+        p = Policy(
             cluster=train_cluster,
             config=policy_config,
             tokenizer=tokenizer,
@@ -1643,7 +1639,6 @@ def setup(
             init_reference_model=init_reference_model,
             **extra_policy_kwargs,
         )
-        # Keep custom policy_factory call signatures backward compatible.
         p.debug_payload_metrics = grpo_config.debug_payload_metrics
         if remote_transport is not None:
             assert remote_synchronizer_cls is not None

@@ -544,24 +544,6 @@ class KVBatchMeta:
     def size(self) -> int:
         return len(self.sample_ids)
 
-    def stamp_tags(self, scalars: dict[str, "Sequence[Any]"]) -> None:
-        """Mirror per-row scalar columns onto :attr:`tags`.
-
-        Each entry in ``scalars`` is a length-``size`` sequence (list,
-        tensor, ndarray) whose elements are written to ``tags[i][name]``.
-        Initializes ``tags`` to a list of empty dicts if currently None.
-        """
-        n = self.size
-        if self.tags is None:
-            self.tags = [{} for _ in range(n)]
-        for name, values in scalars.items():
-            if len(values) != n:
-                raise ValueError(
-                    f"stamp_tags: {name!r} has {len(values)} values, expected {n}"
-                )
-            for i, v in enumerate(values):
-                self.tags[i][name] = v  # type: ignore[bad-specialization]
-
     # ── Pure-metadata transforms (no I/O) ──────────────────────────────
     # Each returns a fresh KVBatchMeta — caller is responsible for
     # clear_samples-ing any uids dropped from the working set.

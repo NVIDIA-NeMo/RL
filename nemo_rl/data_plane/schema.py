@@ -156,9 +156,8 @@ VALUE_SEED_FIELDS = LP_SEED_FIELDS
 
 # Fields requested for KV-scale calibration. Positive include-list:
 # calibration only handles seq-dim tensor inputs, so we name them
-# explicitly. Train-side deltas (logprobs/advantages/masks) and
-# wire-only message-log bulk fields are skipped by virtue of not being
-# in this list. VLM extras are not named here — they are per-batch, so
+# explicitly. Train-side deltas (logprobs/advantages/masks) are
+# skipped by virtue of not being in this list. VLM extras are not named here — they are per-batch, so
 # callers add the ones actually present via
 # ``multimodal_utils.present_multimodal_fields``.
 DP_CALIB_INPUT_FIELDS = (INPUT_IDS, INPUT_LENGTHS)

@@ -672,7 +672,7 @@ loss_fn:
   reference_policy_kl_penalty: 0.0
 ```
 
-The default is `false`, retaining the existing pre-training check. This mode requires the `grpo` advantage estimator and one optimizer update per rollout batch (`force_on_policy_ratio`'s existing constraint). It supports synchronous and legacy asynchronous training, including synchronous data-plane training, sequence packing, and gradient accumulation, and SingleController GRPO without `token_capture.forest_training`.
+The default is `false`, retaining the existing pre-training check. This mode requires the `grpo` advantage estimator and one optimizer update per rollout batch (`force_on_policy_ratio`'s existing constraint). It supports synchronous and legacy asynchronous training, including sequence packing, and gradient accumulation, and SingleController GRPO without `token_capture.forest_training`.
 
 Setup rejects combinations that would change surviving samples' advantage statistics when filtering moves into the loss:
 

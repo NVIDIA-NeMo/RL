@@ -372,8 +372,8 @@ class TQPolicy(TQDriverMixin, Policy):
         columns ``_isolated_meta`` unions in, so prev/ref logprobs see the
         same model inputs as the training forward, which is narrowed through
         the same helper. Narrowing the
-        meta's field list still keeps rollout-only payload (message-log
-        bulk, ``content``) in TQ. The same shape is used for both prev_lp
+        meta's field list still keeps rollout-only payload (``content``)
+        in TQ. The same shape is used for both prev_lp
         and ref_lp. Workers compute the per-token tensor and commit it to
         TQ via the leader-rank ``_write_back_result_field``; the Ray
         return is always None, so this dispatcher just waits for
