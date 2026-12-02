@@ -323,7 +323,7 @@ def test_standard_microbatch_dispatch_runs_gspo_loss_and_audio_gradient(
     loss_fn = ClippedPGLossFn(
         ClippedPGLossConfig(
             sequence_level_importance_ratios=True,
-            token_level_loss=False,
+            normalization="sequence_mean",
             reference_policy_kl_penalty=0.0,
             ratio_clip_min=0.2,
             ratio_clip_max=0.2,
