@@ -460,3 +460,32 @@ def test_a_failure_on_another_rank_fails_this_one(worker, failure_flag):
     assert _state(worker) == EngineState.SUSPENDED
     assert worker._inference_engine_asleep
     assert failure_flag.reports == [0]
+
+
+def test_a_rank_without_a_client_follows_rank_zeros_signals(worker, monkeypatch):
+    """Only rank zero has an inference client; the other ranks only wait.
+
+    A non-zero rank that reached for the client would fail at once and enter
+    the ranks' collective while its engine still had a suspend to run, which
+    deadlocks against rank zero waiting for that engine.
+    """
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *args: 1)
+    worker.rank = 1
+    rank_zero = worker.inference_client
+    worker.inference_client = None
+    engine = worker.dynamic_inference_engine
+
+    def rank_zero_sends(*signals: str) -> None:
+        for signal in signals:
+            getattr(rank_zero, signal)()
+
+    loop = worker._inference_loop
+    loop.call_soon_threadsafe(rank_zero_sends, "pause_engines", "suspend_engines")
+    _bounded(worker.suspend_for_refit)
+    assert engine.state == EngineState.SUSPENDED
+    assert worker._inference_engine_asleep
+
+    loop.call_soon_threadsafe(rank_zero_sends, "resume_engines", "unpause_engines")
+    _bounded(worker.resume_after_refit)
+    assert engine.state == EngineState.RUNNING
+    assert not worker._inference_engine_asleep

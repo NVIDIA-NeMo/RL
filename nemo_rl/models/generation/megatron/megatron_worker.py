@@ -963,6 +963,9 @@ class MegatronGenerationMixin:
     ) -> None:
         """Have rank zero ``send`` a signal, then wait on every rank for ``state``.
 
+        ``send`` is called on rank zero only: the other ranks have no
+        inference client, so it must not touch the client until called.
+
         Rank zero keeps the target until it sees the engine reach it. A
         timed-out wait cancels only the wait, not the signal, which the engine
         may still apply later; rank zero's next transition first waits for it
@@ -1002,7 +1005,9 @@ class MegatronGenerationMixin:
             await self._wait_for_engine_state(EngineState.RUNNING)
         if engine.state == EngineState.RUNNING:
             await self._send_and_wait(
-                is_sender, self.inference_client.pause_engines, EngineState.PAUSED
+                is_sender,
+                lambda: self.inference_client.pause_engines(),
+                EngineState.PAUSED,
             )
         elif engine.state == EngineState.PAUSING:
             await self._wait_for_engine_state(EngineState.PAUSED)
@@ -1020,7 +1025,9 @@ class MegatronGenerationMixin:
                 f"state {engine.state.name}"
             )
         await self._send_and_wait(
-            is_sender, self.inference_client.suspend_engines, EngineState.SUSPENDED
+            is_sender,
+            lambda: self.inference_client.suspend_engines(),
+            EngineState.SUSPENDED,
         )
 
     def _wake(self, timeout_s: float | None = None) -> None:
@@ -1068,19 +1075,29 @@ class MegatronGenerationMixin:
         if engine.state == EngineState.SUSPENDED:
             # RESUMED is an event, not a resting state: the engine is back in PAUSED.
             await self._send_and_wait(
-                is_sender, self.inference_client.resume_engines, EngineState.RESUMED
+                is_sender,
+                lambda: self.inference_client.resume_engines(),
+                EngineState.RESUMED,
             )
         elif engine.state == EngineState.RESUMING:
             await self._wait_for_engine_state(EngineState.RESUMED)
         elif engine.state == EngineState.PAUSING:
             await self._wait_for_engine_state(EngineState.PAUSED)
+        # On the other ranks, rank zero's UNPAUSE can land before this rank
+        # looks again.
+        if engine.state == EngineState.UNPAUSING:
+            await self._wait_for_engine_state(EngineState.RUNNING)
+        if engine.state == EngineState.RUNNING:
+            return
         if engine.state != EngineState.PAUSED:
             raise RuntimeError(
                 f"[Rank {self.rank}] cannot resume the inference engine from "
                 f"state {engine.state.name}"
             )
         await self._send_and_wait(
-            is_sender, self.inference_client.unpause_engines, EngineState.RUNNING
+            is_sender,
+            lambda: self.inference_client.unpause_engines(),
+            EngineState.RUNNING,
         )
 
     def _start_inference_loop_thread(self):
