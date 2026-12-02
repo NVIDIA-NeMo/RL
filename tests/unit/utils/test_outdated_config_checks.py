@@ -37,6 +37,29 @@ def test_forest_config_has_no_obsolete_switch(config):
     check_outdated_config(config)
 
 
+@pytest.mark.parametrize("legacy", [True, False, None])
+def test_token_level_loss_requires_explicit_migration(legacy: bool | None) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"loss_fn\.token_level_loss was removed.*global_token_mean.*sequence_mean",
+    ):
+        check_outdated_config(
+            {
+                "loss_fn": {
+                    "token_level_loss": legacy,
+                    "normalization": "global_token_mean",
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "normalization", [None, "global_token_mean", "sequence_mean", "group_token_mean"]
+)
+def test_current_loss_normalization_is_accepted(normalization: str | None) -> None:
+    check_outdated_config({"loss_fn": {"normalization": normalization}})
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # The entrypoints under test are every file under ENTRYPOINTS_DIRS that imports
@@ -367,6 +390,53 @@ def test_removed_mcore_generation_keys_report_the_first_and_current_keys_pass():
                         "kv_cache_management_mode": "persist",
                     }
                 },
+            }
+        }
+    )
+
+
+# ============================================================================
+# reject_outdated_real_quant_ignore
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("ignore", "real_quant"), [(None, False), ([], True), (["*.layers.0.*"], True)]
+)
+def test_removed_real_quant_ignore_is_rejected(
+    ignore: list[str] | None, real_quant: bool
+) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"policy\.generation\.real_quant_ignore was removed.*policy\.quant_cfg",
+    ):
+        check_outdated_config(
+            {
+                "policy": {
+                    "quant_cfg": "W4A16_NVFP4_CFG",
+                    "generation": {
+                        "real_quant": real_quant,
+                        "real_quant_ignore": ignore,
+                    },
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"policy": None}, {"policy": {"generation": None}}],
+)
+def test_absent_real_quant_ignore_passes(config: dict[str, Any]) -> None:
+    check_outdated_config(config)
+
+
+def test_policy_quant_recipe_replaces_generation_ignore_list() -> None:
+    check_outdated_config(
+        {
+            "policy": {
+                "quant_cfg": "examples/modelopt/quant_configs/nvfp4_experts.yaml",
+                "generation": {"real_quant": True},
             }
         }
     )

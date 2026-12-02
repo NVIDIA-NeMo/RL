@@ -84,7 +84,7 @@ grpo:
   - **`combine_stop_properly_and_overlong`** (default `false`): when `stop_properly_penalty_coef` is set, the overlong settings are ignored by default. Set this to `true` to scale truncated rows by `stop_properly_penalty_coef` first and then apply the overlong penalty; the overlong settings are then validated as well.
 
 > [!NOTE]
-> When dynamic sampling is enabled, monitor the `filtered_reward` metric to track the average reward of the prompts with std > 0.
+> When dynamic sampling is enabled, `reward` is the average reward of the prompts the step trains on (those with std > 0), so it can stay flat while the policy improves. Monitor `unfiltered_reward`, the average reward before filtering, to track progress. On the `run_grpo.py` loops it covers only the first `num_prompts_per_step * num_generations_per_prompt` generated rows of the step (the whole first generation batch when `batch_multiplier` is 1); the SingleController averages every generated group.
 
 > [!NOTE]
 > **Clip-Higher** and **Token-Level Policy Gradient Loss** are already supported in NeMo RL and can be configured through the `loss_fn` section of your experiment config:
