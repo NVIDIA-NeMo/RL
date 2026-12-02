@@ -1,0 +1,19 @@
+# NVFP4 K/V simulation with constant amax 448 and dynamic block scales.
+# Use on the policy; for fake-quant rollout use the same recipe on generation.
+metadata:
+  recipe_type: ptq
+  description: NVFP4 KV-cache quantization with constant amax 448 for FP8 attention.
+quantize:
+  algorithm: max
+  quant_cfg:
+    - quantizer_name: '*'
+      enable: false
+    - quantizer_name: '*[kv]_bmm_quantizer'
+      enable: true
+      cfg:
+        block_sizes:
+          -1: 16
+          type: dynamic
+          scale_bits: e4m3
+        num_bits: e2m1
+        use_constant_amax: true
