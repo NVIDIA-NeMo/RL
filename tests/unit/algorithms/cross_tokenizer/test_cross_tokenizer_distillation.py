@@ -644,7 +644,35 @@ def test_student_optimizer_offloaded_after_each_step(mock_xtoken_components, off
         if name in ("train", "offload_before_refit")
     ]
     step = ["train", "offload_before_refit"] if offload else ["train"]
-    assert calls == step * 3
+    # The trainer also offloads once before the first teacher forward: a
+    # resumed run's setup() loads the optimizer state onto the GPU.
+    assert calls == (["offload_before_refit"] if offload else []) + step * 3
+
+
+@pytest.mark.parametrize("offload", [True, False], ids=["offload", "resident"])
+def test_resumed_run_first_teacher_forward_finds_optimizer_offloaded(
+    mock_xtoken_components, offload
+):
+    """A resumed student loads its optimizer state onto the GPU in setup(); with
+    ``offload_optimizer_for_logprob`` the first teacher forward of the resumed
+    run must not find it there."""
+    c = mock_xtoken_components
+    c.save_state["total_steps"] = 1
+    c.master_config.distillation["max_num_steps"] = 2
+    c.master_config.policy["offload_optimizer_for_logprob"] = offload
+    calls = MagicMock()
+    calls.attach_mock(c.student_policy, "student")
+    calls.attach_mock(c.teacher_policy, "teacher")
+
+    _run_train(c)
+
+    names = [
+        name
+        for name, _, _ in calls.mock_calls
+        if name in ("student.offload_before_refit", "teacher.get_full_logits_ipc")
+    ]
+    first_forward = names.index("teacher.get_full_logits_ipc")
+    assert ("student.offload_before_refit" in names[:first_forward]) is offload
 
 
 @pytest.mark.parametrize(
