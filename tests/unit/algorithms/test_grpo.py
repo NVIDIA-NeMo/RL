@@ -4366,6 +4366,25 @@ def test_setup_rejects_agent_overrides_before_side_effects(mock_grpo_components)
     mock_logger.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "dp_cfg", [{"enabled": True}, {"enabled": True, "backend": "nixl"}]
+)
+def test_setup_rejects_data_plane_before_side_effects(mock_grpo_components, dp_cfg):
+    """data_plane.enabled=true runs only on the SingleController launcher."""
+    from nemo_rl.algorithms.grpo import setup
+
+    master_config = mock_grpo_components["master_config"]
+    master_config.data_plane = dp_cfg
+
+    with (
+        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
+        pytest.raises(ValueError, match="run_grpo_single_controller.py"),
+    ):
+        setup(master_config, MagicMock(), MagicMock(), None)
+
+    mock_logger.assert_not_called()
+
+
 def test_setup_restores_adaptive_ppo_clip_state_from_checkpoint(
     mock_grpo_components, monkeypatch
 ):
