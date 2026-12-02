@@ -708,6 +708,9 @@ def xtoken_off_policy_distillation_train(
             "offloaded before the next teacher pass while model shards remain resident.",
             flush=True,
         )
+    # A resumed run loads the optimizer state onto the GPU; offload it before
+    # the first teacher forward too.
+    _restore_student_between_teacher_state(student_policy, master_config)
     # Per-teacher export MBS (each teacher's own train MBS) and the
     # non-student-seq keys the worker's check_sequence_dim must skip
     # (teacher-count-dependent, so built from the loss fn).
