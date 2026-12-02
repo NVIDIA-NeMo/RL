@@ -89,6 +89,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     is_ppo_run,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
+    uses_fused_linear_logprobs,
     validate_grpo_chunk_cap_alignment,
     validate_single_controller_config,
 )
@@ -2260,6 +2261,7 @@ def setup_single_controller(
     dataset_agent_names = None
     loss_fn = ClippedPGLossFn(
         master_config.loss_fn,
+        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
         opd_full=opd_module.get_opd_full_config(master_config),
         seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
     )
