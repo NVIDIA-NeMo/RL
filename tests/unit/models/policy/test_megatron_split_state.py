@@ -852,7 +852,7 @@ class TestFinish:
         arg = w.model.scale_gradients.call_args.args[0]
         assert arg.item() == pytest.approx(1.0 / 8.0, rel=1e-4)
 
-    def test_group_token_mean_preserves_detached_mtp_normalization_across_dp(
+    def test_group_token_mean_preserves_auxiliary_token_normalization_across_dp(
         self, mock_module_symbols
     ) -> None:
         # Keep optional MCore test dependencies inside the marked test.
@@ -861,13 +861,21 @@ class TestFinish:
 
         worker = _make_worker(LossType.TOKEN_LEVEL)
         worker.model.config.mtp_num_layers = 2
+        worker.model.config.experimental_attention_variant = "dsa"
         worker.mtp_enabled = True
         mtp_param, policy_param = self._mtp_params()
-        worker.model.parameters.return_value = [mtp_param, policy_param]
+        indexer_param = torch.nn.Parameter(torch.ones_like(policy_param))
+        indexer_param.main_grad = torch.ones_like(indexer_param)
+        params = (mtp_param, policy_param, indexer_param)
+        worker.model.parameters.return_value = params
+        worker.model.named_parameters.return_value = [
+            ("decoder.attention.weight", policy_param),
+            ("decoder.attention.indexer.weight", indexer_param),
+        ]
 
         def scale_gradients(factor: torch.Tensor) -> None:
             scale = factor.item()
-            for param in (mtp_param, policy_param):
+            for param in params:
                 param.main_grad.mul_(scale)
 
         worker.model.scale_gradients.side_effect = scale_gradients
@@ -885,7 +893,7 @@ class TestFinish:
         grads_at_finalize = []
         worker._train_step_state["saved_finalize_model_grads_func"] = (
             lambda models, num_tokens: grads_at_finalize.append(
-                (mtp_param.main_grad.clone(), policy_param.main_grad.clone())
+                tuple(param.main_grad.clone() for param in params)
             )
         )
 
@@ -904,13 +912,15 @@ class TestFinish:
             0.5
         )
         # Two chunks contribute 4096 tokens and one group; the other DP rank
-        # contributes 1024 tokens and one group. MTP still uses 1/T, policy 1/G.
-        expected_mtp = torch.full((4,), 1 / 5120)
+        # contributes 1024 tokens and one group. MTP and DSA use 1/T, policy 1/G.
+        expected_aux = torch.full((4,), 1 / 5120)
         expected_policy = torch.full((4,), 1 / 2)
-        torch.testing.assert_close(mtp_param.main_grad, expected_mtp)
+        torch.testing.assert_close(mtp_param.main_grad, expected_aux)
         torch.testing.assert_close(policy_param.main_grad, expected_policy)
-        torch.testing.assert_close(grads_at_finalize[0][0], expected_mtp)
+        torch.testing.assert_close(indexer_param.main_grad, expected_aux)
+        torch.testing.assert_close(grads_at_finalize[0][0], expected_aux)
         torch.testing.assert_close(grads_at_finalize[0][1], expected_policy)
+        torch.testing.assert_close(grads_at_finalize[0][2], expected_aux)
 
     @pytest.mark.parametrize(
         "normalization,draft_loss_weight",
@@ -1424,11 +1434,27 @@ def _in_loss_seq_filter_loss_fn():
 
 
 class TestFinishInLossSeqFilter:
-    def test_divides_by_survivor_counts_summed_across_chunks(self, mock_module_symbols):
-        """Survivor counts from the loss, not the pre-filter masks, set 1/N."""
+    @pytest.mark.parametrize("has_dsa_indexer", [False, True])
+    def test_divides_by_survivor_counts_summed_across_chunks(
+        self, mock_module_symbols, has_dsa_indexer: bool
+    ) -> None:
+        """The policy averages surviving tokens and DSA averages pre-filter tokens."""
         from nemo_rl.algorithms.loss.interfaces import LossType
 
         w = _make_worker(LossType.TOKEN_LEVEL)
+        w.model.config.experimental_attention_variant = (
+            "dsa" if has_dsa_indexer else None
+        )
+        indexer_param = torch.nn.Parameter(torch.ones(4))
+        indexer_param.main_grad = torch.ones_like(indexer_param)
+        w.model.named_parameters.return_value = [
+            ("decoder.attention.indexer.weight", indexer_param)
+        ]
+
+        def scale_gradients(factor: torch.Tensor) -> None:
+            indexer_param.main_grad.mul_(factor.item())
+
+        w.model.scale_gradients.side_effect = scale_gradients
         mock_module_symbols["mfb"].return_value = [
             {
                 "loss": 3.0,
@@ -1447,10 +1473,16 @@ class TestFinishInLossSeqFilter:
         reduced = mock_module_symbols["all_reduce"].call_args_list[0].args[0]
         # [survivor seqs, survivor toks, pre-filter objective denominator]
         assert reduced.tolist()[:2] == [4.0, 600.0]
-        assert len(reduced) == 3
+        assert len(reduced) == 3 + has_dsa_indexer
+        if has_dsa_indexer:
+            assert reduced[3].item() == 4096
         w.model.scale_gradients.assert_called_once()
         assert w.model.scale_gradients.call_args.args[0].item() == pytest.approx(
             1 / 600
+        )
+        torch.testing.assert_close(
+            indexer_param.main_grad,
+            torch.full_like(indexer_param, 1 / (4096 if has_dsa_indexer else 600)),
         )
         metrics = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
         assert [m["loss"] for m in metrics] == pytest.approx([3 / 600] * 2)
