@@ -87,6 +87,12 @@ def parse_args():
         action="store_true",
         help="Export only the LoRA adapter in HuggingFace PEFT format without merging into the base model.",
     )
+    parser.add_argument(
+        "--bridge-plugins",
+        nargs="+",
+        default=None,
+        help="Dotted module paths that register out-of-tree Megatron-Bridge bridges, as in the run's policy.megatron_cfg.bridge_plugins.",
+    )
     args = parser.parse_args()
     return args
 
@@ -296,6 +302,9 @@ def export_lora_adapter_to_hf(
 
 def main():
     args = parse_args()
+    from nemo_rl.models.policy.utils import import_bridge_plugins
+
+    import_bridge_plugins(args.bridge_plugins)
     if args.adapter_only:
         export_lora_adapter_to_hf(
             base_ckpt=args.base_ckpt,
