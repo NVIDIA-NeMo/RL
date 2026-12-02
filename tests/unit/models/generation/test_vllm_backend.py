@@ -4278,6 +4278,41 @@ def test_maybe_process_mtp_drafter_after_loading_rejects_refit_without_drafter_w
     process_weights.assert_not_called()
 
 
+class _UntrackedMtpDrafter(_MtpDrafter):
+    """A drafter whose ``load_weights`` returns None, as vLLM 0.33's HunYuan V3 MTP does."""
+
+    def load_weights(self, weights: list[tuple[str, torch.Tensor]]) -> None:
+        super().load_weights(weights)
+
+
+@pytest.mark.vllm
+def test_maybe_process_mtp_drafter_after_loading_warns_once_when_untracked(
+    monkeypatch, caplog
+):
+    """A drafter that reports no loaded names cannot be checked: warn, then post-process."""
+    ext, _ = _make_mtp_refit_extension_with_module_drafter()
+    drafter_model = _UntrackedMtpDrafter()
+    ext.model_runner.drafter = SimpleNamespace(model=drafter_model)
+    process_weights = _patch_vllm_postload(monkeypatch)
+
+    with caplog.at_level(
+        "WARNING", logger="nemo_rl.models.generation.vllm.vllm_backend"
+    ):
+        for _ in range(2):
+            # Only "first" is filled; an unchecked refit must not raise for "second".
+            ext._maybe_refit_mtp_drafter([("first", torch.ones(2))])
+            ext._maybe_process_mtp_drafter_after_loading()
+
+    assert process_weights.call_count == 2
+    warnings = [
+        r for r in caplog.records if "reports no loaded names" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "_UntrackedMtpDrafter" in warnings[0].getMessage()
+    assert ext._mtp_drafter_refit_loaded is None
+    assert ext._mtp_drafter_refit_untracked is False
+
+
 @pytest.mark.vllm
 def test_maybe_process_mtp_drafter_after_loading_noop_when_disk_loaded(monkeypatch):
     """The disk-load path already finalized its weights, so refit skips reprocessing."""
