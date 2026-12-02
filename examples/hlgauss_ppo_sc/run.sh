@@ -7,6 +7,10 @@ recipe="${1:-nano_ctrunc.yaml}"
 if (( $# > 0 )); then shift; fi
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "${repo_dir}"
+# Reuse an existing scheduler/container launcher without starting Gym or vLLM.
+if [[ "$(basename -- "${recipe}")" == "critic_pretrain_jbb.yaml" ]]; then
+  exec bash examples/hlgauss_ppo_sc/run_critic_pretrain.sh "$@"
+fi
 if [[ -n "${ENV_FILE:-}" ]]; then
   source "${ENV_FILE}"
 fi

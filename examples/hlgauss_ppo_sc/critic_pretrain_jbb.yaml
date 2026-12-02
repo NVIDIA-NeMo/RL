@@ -1,0 +1,43 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# HSG jbb-pbias initialization/optimization on SingleController banks.
+# Paths are supplied by run_critic_pretrain.sh; no online rollout or sandbox.
+defaults: critic_pretrain.yaml
+cluster:
+  num_nodes: 16
+checkpointing:
+  checkpoint_dir: results/hlgauss_sc_critic_jbb
+  save_period: 20
+ppo:
+  warm_start_value_checkpoint: null
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 32
+policy:
+  train_global_batch_size: 1024
+  generation:
+    colocated:
+      resources:
+        num_nodes: 0
+value:
+  # .../step_340/value/weights, NOT a full scalar-head warm start.
+  backbone_checkpoint: ???
+  head:
+    prior_success: 0.5
+    weight_init_scale: 0.1
+  megatron_cfg:
+    optimizer:
+      lr: 8.0e-6
+      min_lr: 8.0e-6
+      weight_decay: 0.0
+    scheduler:
+      lr_warmup_iters: 10
+critic_pretrain:
+  num_epochs: 10
+  heldout_mod: 0
+  heldout_bank_dirs: ???
+  heldout_responses_per_group: 8
+  heldout_response_donor_groups_per_step: 4
+  train_on_env_masked: true
+  train_on_truncated: true
+  optimizer_state: latest_only
+  train_scoring: always

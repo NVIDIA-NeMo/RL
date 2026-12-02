@@ -78,6 +78,11 @@ class ValueConfig(TypedDict):
     # Schema: ValueHeadConfig in nemo_rl.algorithms.value_head (Megatron critic only).
     head: NotRequired[dict[str, Any]]
 
+    # Optional Megatron critic checkpoint (.../value/weights) for backbone-only
+    # initialization. Finetune loading skips output_layer.*, retaining the fresh
+    # value head. Omit/None to use model_name. Full warm start/resume takes priority.
+    backbone_checkpoint: NotRequired[str | None]
+
     # Gradient clipping
     max_grad_norm: NotRequired[float | int | None]
 

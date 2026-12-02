@@ -470,6 +470,14 @@ class MegatronValueWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
             pt_checkpoint_exists,
         )
 
+        # Ported from the exercised HSG jbb-pbias critic snapshot. Use the donor
+        # critic as the pretrained (finetune) source, not as weights_path: Bridge
+        # skips output_layer.* via hide_loss_modules, retaining the fresh head.
+        # A full warm start/resume in weights_path still takes precedence.
+        if config.get("backbone_checkpoint"):
+            pretrained_path = config["backbone_checkpoint"]
+            print(f"Value backbone from {pretrained_path} (value head re-initialized)")
+
         # Store tokenizer
         self.tokenizer = tokenizer
         if self.tokenizer.pad_token is None:

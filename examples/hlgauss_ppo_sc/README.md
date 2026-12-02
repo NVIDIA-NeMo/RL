@@ -87,6 +87,35 @@ the bank's saved labels; adding online failure rules to a recipe does not
 retroactively reclassify old bank data. Collect/rebuild appropriately labeled
 banks when changing penalties.
 
+### Jiaqi critic backbone with a new HL-Gauss head
+
+`critic_pretrain_jbb.yaml` restores the HSG jbb-pbias initialization: set
+`value.backbone_checkpoint` to the scalar critic's `step_340/value/weights`.
+The Megatron finetune load skips `output_layer.*`, leaving the new HL-Gauss101
+head with `prior_success=0.5` and `weight_init_scale=0.1`. This is independent of
+`ppo.warm_start_value_checkpoint`, which restores the whole critic and must
+match the head signature. Normal full checkpoint resume still takes priority.
+
+Inside the allocated environment, use `bash examples/hlgauss_ppo_sc/run_critic_pretrain.sh`.
+It requires MODEL_PATH, CRITIC_BACKBONE_CHECKPOINT, CRITIC_BANK_DIR and
+CRITIC_HELDOUT_BANK_DIR; no sandbox credentials or online rollout is required.
+The recipe sets GPP32/GBS1024, lr8e-6, ten warmup steps, ten epochs, the rh8a4
+response holdout and independent held-out banks. Adapt legacy Jiaqi shards
+before using this driver; changing the critic head does not require new rollouts.
+This ports the initialization/recipe, not the original dataset or old optimizer.
+
+Provenance: HSG jbb-pbias jobs 8474786/8493263, W&B `nvidia/nemo-rl-ppo/z08e58gl`
+and `qgxey35e`; PPO subsequently selected this critic's step40. The donor
+checkpoint need not be copied when it already exists on the destination cluster.
+
+`cmh_critic_pretrain_jbb.sh` is the explicit CMH deployment wrapper: it fixes
+the donor path and job shape in the script and delegates to the existing
+`nano35_ppo/scripts/nano4329_hlgauss_ppo_sc.sh` launcher. It changes no mounts or
+container settings. Its two bank paths must point to adapted data; it refuses
+to submit if conversion has not produced bank metadata. That shared launcher's
+preflight still requires its existing environment file and the small task JSONL,
+although the offline training entrypoint itself does not use Gym.
+
 The head is explicitly HL-Gauss101 on [-0.1, 1.1], default 0.75-bin sigma and
 `prior_success=0.5`. This initialization option adds a bias parameter; it does
 not force all later values to 0.5. A warm-start checkpoint must match its head
