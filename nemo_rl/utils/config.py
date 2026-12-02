@@ -51,7 +51,7 @@ def resolve_worker_cls(
     if quantized_cls is not None:
         if configured_cls is None:
             warnings.warn(
-                "quant_cfg requires "
+                "quantization requires "
                 f"worker_extension_cls_fqn={quantized_cls!r}; setting it automatically. "
                 "Set this field explicitly to silence this warning.",
                 stacklevel=3,
@@ -59,7 +59,7 @@ def resolve_worker_cls(
             config["worker_extension_cls_fqn"] = quantized_cls
         elif configured_cls != quantized_cls:
             raise ValueError(
-                f"quant_cfg requires worker_extension_cls_fqn={quantized_cls!r}, "
+                f"quantization requires worker_extension_cls_fqn={quantized_cls!r}, "
                 f"got {configured_cls!r}."
             )
     configured_cls = config.get("worker_extension_cls_fqn")

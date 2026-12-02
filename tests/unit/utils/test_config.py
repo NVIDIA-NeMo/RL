@@ -547,7 +547,7 @@ def test_quantization_rejects_incompatible_worker(
             else async_worker
         )
     config = {"quant_cfg": "NVFP4", "worker_extension_cls_fqn": configured_cls}
-    with pytest.raises(ValueError, match="quant_cfg requires") as exc:
+    with pytest.raises(ValueError, match="quantization requires") as exc:
         resolve(default_cls, config)
     assert quantized_cls in str(exc.value)
     assert configured_cls in str(exc.value)

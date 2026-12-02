@@ -568,12 +568,12 @@ def test_policy_quant_worker_is_selected_from_config(
                 "quant_cfg": "NVFP4",
             },
             None,
-            "quant_cfg requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
+            "quantization requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
         ),
         (
             {"quant_cfg": "NVFP4"},
             "tests.extensions.CustomPolicyWorker",
-            "quant_cfg requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
+            "quantization requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
         ),
         (
             {"worker_extension_cls_fqn": "tests.extensions.ConfigWorker"},

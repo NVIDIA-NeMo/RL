@@ -1366,7 +1366,7 @@ def resolve_generation_worker_cls(default_cls: str, config: VllmConfig) -> str:
         config,
         quantized_cls=(
             GENERATION_WORKER_OVERRIDES[default_cls]
-            if config.get("quant_cfg") is not None
+            if config.get("quant_cfg") is not None or config.get("real_quant")
             else None
         ),
     )

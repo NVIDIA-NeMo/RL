@@ -24,6 +24,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Mapping,
     Sequence,
@@ -85,6 +86,7 @@ from nemo_rl.experience.failures import (
     is_terminal_gym_episode_failure,
 )
 from nemo_rl.experience.interfaces import (
+    FAILURE_KIND,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
@@ -122,6 +124,7 @@ from nemo_rl.experience.rollouts import (
     attach_static_multimodal_payload,
     calculate_rewards,
     compute_reward_penalty_metrics,
+    infra_failure_flags,
     nemo_gym_rollout_hit_max_tokens,
 )
 from nemo_rl.models.generation.interfaces import (
@@ -2337,6 +2340,7 @@ class RolloutManager:
         generation_config: Optional[GenerationConfig] = None,
         use_nemo_gym: bool = False,
         mask_env_flagged_samples: bool = True,
+        policy_failure_kinds: Collection[str] | None = None,
         reward_penalty_config: Optional[dict[str, Any]] = None,
         tq_buffer: Optional[TQReplayBuffer] = None,
         timeouts: Optional[RolloutTimeouts] = None,
@@ -2417,6 +2421,9 @@ class RolloutManager:
         self._tokenizer = tokenizer
         self._num_generations_per_prompt = num_generations_per_prompt
         self._rollout_recovery_config = rollout_recovery_config
+        # exclude_infra kinds for token-capture finalization and the zero-variance
+        # check (see rollouts.infra_failure_flags).
+        self._policy_failure_kinds = policy_failure_kinds
         self._tq_buffer = tq_buffer
         self._recovery_ledger = RolloutRecoveryLedger()
         self._data_plane_checkpoint_barrier: Optional[DataPlaneCheckpointBarrier] = None
@@ -2648,6 +2655,14 @@ class RolloutManager:
             record,
             masked_reward_policy=self._masked_reward_policy,
             overlong_filtering=self._overlong_filtering,
+            infra_failure=(
+                infra_failure_flags(
+                    (completion.env_extras for completion in record.completions),
+                    self._policy_failure_kinds,
+                ).tolist()
+                if self._policy_failure_kinds is not None
+                else None
+            ),
         )
 
     def _is_zero_variance_finalized(self, finalized: "FinalizedGroup") -> bool:
@@ -3330,6 +3345,9 @@ class RolloutManager:
                     f"expected={gate_rollout_id!r}"
                 )
             mask_sample = mask_sample_flagged(completion.env_extras)
+            failure_kind = (completion.env_extras or {}).get(FAILURE_KIND)
+            if not isinstance(failure_kind, str):
+                failure_kind = None
 
             if recovery_group.recovery_granularity is RecoveryGranularity.PROMPT_GROUP:
                 result = SiblingSealResult(
@@ -3341,6 +3359,7 @@ class RolloutManager:
                     attribution_key=attribution_key,
                     reward_checks=env_extras.get("ng_reward_checks"),
                     reward_log_context=env_extras.get("ng_reward_log_context"),
+                    failure_kind=failure_kind,
                     logical_selection=selection,
                 )
                 previous = pending_group_results.get(generation_index)
@@ -3375,6 +3394,7 @@ class RolloutManager:
                     attribution_key=attribution_key,
                     reward_checks=env_extras.get("ng_reward_checks"),
                     reward_log_context=env_extras.get("ng_reward_log_context"),
+                    failure_kind=failure_kind,
                     logical_selection=selection,
                 )
 
@@ -3425,7 +3445,21 @@ class RolloutManager:
                 mask_sample,
                 reward_checks,
                 reward_log_contexts,
+                failure_kinds,
             ) = self._recovery_ledger.finalization_inputs(group_id)
+            infra_failure = (
+                tuple(
+                    infra_failure_flags(
+                        (
+                            {MASK_SAMPLE: masked, FAILURE_KIND: kind}
+                            for masked, kind in zip(mask_sample, failure_kinds)
+                        ),
+                        self._policy_failure_kinds,
+                    ).tolist()
+                )
+                if self._policy_failure_kinds is not None
+                else None
+            )
             resolved_agent_name, attribution_key = (
                 self._recovery_ledger.finalization_routing(group_id)
             )
@@ -3440,6 +3474,7 @@ class RolloutManager:
                 fallback_weight_version=start_version,
                 prompt_idx=int(recovery_group.prompt_id),
                 mask_sample=tuple(mask_sample),
+                infra_failure=infra_failure,
                 loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
                 logical_selections=(
                     tuple(
