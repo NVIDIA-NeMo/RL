@@ -2360,6 +2360,9 @@ class MegatronPolicyWorkerImpl(
         draft_step_state: DraftStepState = state["draft_step_state"]
         loss_fn = state["loss_fn"]
         in_loss_filter = _uses_in_loss_seq_filter(loss_fn)
+        has_dsa_indexer = getattr(
+            self._get_model_config(), "experimental_attention_variant", None
+        ) in ("dsa", "dsv4_hybrid")
         if in_loss_filter:
             # Chunks backpropagated unnormalized survivor sums, so divide by the
             # survivor counts. Metrics are already on every PP stage; reduce DP only.
@@ -2370,9 +2373,11 @@ class MegatronPolicyWorkerImpl(
             seq_and_tok_counts = torch.stack(
                 [state["local_valid_seqs"], state["local_valid_toks"]]
             ).to(torch.float64)
-        policy_counts = torch.cat(
-            [seq_and_tok_counts, state["local_objective_denominator"].reshape(1)]
-        )
+        counts = [seq_and_tok_counts, state["local_objective_denominator"].reshape(1)]
+        if has_dsa_indexer and in_loss_filter:
+            # The indexer auxiliary loss sees tokens rejected by the policy loss.
+            counts.append(state["local_valid_toks"].reshape(1))
+        policy_counts = torch.cat(counts)
         to_reduce = torch.cat(
             [
                 policy_counts,
@@ -2415,6 +2420,11 @@ class MegatronPolicyWorkerImpl(
         if state["mtp_enabled"] and state["mtp_detach_heads"]:
             self._scale_mtp_param_grads(
                 float((n_safe / global_valid_toks.clamp(min=1)).item())
+            )
+        if has_dsa_indexer:
+            indexer_tokens = to_reduce[3] if in_loss_filter else global_valid_toks
+            self._scale_dsa_indexer_param_grads(
+                float((n_safe / indexer_tokens.clamp(min=1)).item())
             )
         # No more forward/backward calls remain in this step. Clear the
         # callable before optimizer/scheduler/checkpoint state can serialize it.
@@ -3668,6 +3678,19 @@ class MegatronPolicyWorkerImpl(
             return
         for param in self.model.parameters():
             if getattr(param, "grad_norm_group", None) != "mtp":
+                continue
+            main_grad = getattr(param, "main_grad", None)
+            if main_grad is not None:
+                main_grad.mul_(factor)
+
+    def _scale_dsa_indexer_param_grads(self, factor: float) -> None:
+        """Correct token-summed DSA auxiliary gradients to the token denominator."""
+        if factor == 1.0:
+            return
+        for name, param in self.model.named_parameters():
+            if "indexer" not in name.split(".") or not param.requires_grad:
+                continue
+            if getattr(param, "grad_norm_group", None) not in (None, "dsa_indexer"):
                 continue
             main_grad = getattr(param, "main_grad", None)
             if main_grad is not None:
