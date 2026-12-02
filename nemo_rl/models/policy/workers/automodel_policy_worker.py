@@ -769,19 +769,19 @@ class AutomodelPolicyWorkerImpl(
         # rolling anchor), granting the policy a fresh drift budget per resume.
         # Instead, build the model from the pristine base weights, capture the
         # reference, then load the checkpoint below.
-        if weights_path:
-            # Resume: create cuBLAS handles (main + autograd backward thread) before
-            # optimizer state lands on GPU. Fresh runs create them in step 1 while
-            # memory is free; on resume the first backward hit
-            # CUBLAS_STATUS_ALLOC_FAILED in cublasCreate.
-            _w = torch.randn(
-                64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
-            )
-            (_w @ _w).float().sum().backward()
-            _w32 = torch.randn(64, 64, device="cuda", requires_grad=True)
-            (_w32 @ _w32).sum().backward()
-            del _w, _w32
-            torch.cuda.synchronize()
+        # Create cuBLAS handles (main + autograd backward thread) while memory is
+        # free. Otherwise the backward thread's handle is created in the first
+        # backward, after optimizer state (resume) or the training state of a
+        # large colocated model is on GPU: CUBLAS_STATUS_ALLOC_FAILED in
+        # cublasCreate (Inkling 2 Small on resume; Ergo on 32 nodes at step 1).
+        _w = torch.randn(
+            64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        (_w @ _w).float().sum().backward()
+        _w32 = torch.randn(64, 64, device="cuda", requires_grad=True)
+        (_w32 @ _w32).sum().backward()
+        del _w, _w32
+        torch.cuda.synchronize()
         defer_checkpoint_load = init_reference_model and bool(weights_path)
         if defer_checkpoint_load:
             print(
