@@ -49,6 +49,7 @@ from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     MasterConfig as XTokenOffPolicyDistillationMasterConfig,
 )
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     validate_zero_train_gen_kl,
 )
@@ -361,6 +362,17 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
     validate_zero_train_gen_kl(policy, check_environment=False)
 
 
+def _check_policy_failure_kinds(config: DictConfig) -> None:
+    kinds = OmegaConf.select(config, "grpo.policy_failure_kinds")
+    if kinds is None:
+        pytest.skip("No grpo.policy_failure_kinds")
+    missing = set(DEFAULT_POLICY_FAILURE_KINDS) - set(kinds)
+    assert not missing, (
+        f"grpo.policy_failure_kinds is missing default kinds {sorted(missing)}; "
+        "a config that sets this list must also list the defaults"
+    )
+
+
 @pytest.mark.parametrize("config_file", full_config_files)
 def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     """Load each shipped config once and report each applicable check separately."""
@@ -394,6 +406,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_nccl_reshard_refit_support(deepcopy(config))
         with subtests.test(check="zero_train_gen_kl"):
             _check_zero_train_gen_kl(deepcopy(config))
+        with subtests.test(check="policy_failure_kinds"):
+            _check_policy_failure_kinds(deepcopy(config))
 
 
 @pytest.mark.parametrize(
