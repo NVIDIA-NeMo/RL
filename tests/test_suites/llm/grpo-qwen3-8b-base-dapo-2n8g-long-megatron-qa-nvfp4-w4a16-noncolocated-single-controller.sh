@@ -62,9 +62,9 @@ if [[ $MAX_RECORDED_STEP -lt $MAX_STEPS ]]; then
     exit 1
 fi
 
-# train/reward is the trained-rows mean on SingleController, so gate on unfiltered_reward,
-# which covers every generated row. It is the raw [0, 1] reward, before reward scaling:
-# 0.05 matches the legacy -0.9 gate on the [-1, 1] scaled reward.
+# train/reward is the trained-rows mean on SingleController, so gate on unfiltered_reward:
+# the raw [0, 1] reward over every generated row, before scaling and shaping. It is not
+# equivalent to the legacy -0.9 gate on filtered, scaled rewards; 0.05 is a sanity floor.
 uv run tests/check_metrics.py $JSON_METRICS \
     'median(data["train/token_mult_prob_error"]) < 1.1' \
     'max(data["train/gen_kl_error"]) < 0.003' \
