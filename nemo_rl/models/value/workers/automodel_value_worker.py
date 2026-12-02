@@ -529,8 +529,16 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
         gc.collect()
         torch.cuda.empty_cache()
 
-    def finish_inference(self) -> None:
-        """Offload value model parameters after inference."""
+    def finish_inference(
+        self, keep_resident: bool = False, preserve_train_step: bool = False
+    ) -> None:
+        """Offload value model parameters after inference unless dedicated."""
+        if preserve_train_step:
+            raise NotImplementedError(
+                "Automodel value workers do not support preserving a split train step"
+            )
+        if keep_resident:
+            return
         self.model = self.move_to_cpu(self.model)
 
         gc.collect()

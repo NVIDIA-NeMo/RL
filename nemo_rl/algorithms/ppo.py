@@ -225,6 +225,7 @@ class PPOConfig(BaseModel, extra="allow"):
     critic_ppo_epochs: int = 4
     # SingleController only: split accumulates chunks; whole_batch uses train_from_meta.
     value_training_mode: Literal["split", "whole_batch"] = "whole_batch"
+    stream_value_training: bool = False
     reward_shaping: RewardShapingConfig = Field(default_factory=RewardShapingConfig)
     reward_scaling: RewardScalingConfig = Field(default_factory=RewardScalingConfig)
     adv_estimator: GAEConfig = Field(default_factory=GAEConfig)
@@ -373,6 +374,11 @@ def setup(
     # Extract individual configs for easier access
     policy_config = master_config.policy
     value_config = master_config.value
+    if master_config.ppo.stream_value_training:
+        raise ValueError(
+            "ppo.stream_value_training=true requires the SingleController PPO "
+            "entrypoint (examples/run_grpo_single_controller.py)"
+        )
     if value_config.get("dedicated"):
         raise ValueError(
             "value.dedicated=true requires the SingleController PPO entrypoint"
