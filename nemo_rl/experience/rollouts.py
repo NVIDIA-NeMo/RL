@@ -88,6 +88,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
+    nemo_gym_model_sampling,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.reward_penalties import (
@@ -98,6 +99,7 @@ from nemo_rl.experience.reward_penalties import (
     is_low_effort,
     shape_effort_reward,
 )
+from nemo_rl.models.generation.dynamo.config import prompt_group_affinity_enabled
 from nemo_rl.models.generation.interfaces import (
     ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL,
     GenerationConfig,
@@ -2564,16 +2566,18 @@ def _prepare_nemo_gym_rows(
         else:
             group_task_indices[group_index] = None
 
+    prompt_group_affinity = prompt_group_affinity_enabled(generation_config)
     for row_index, row in enumerate(rows):
         group_index = row_index // num_generations
         rollout_index = row_index % num_generations
         # Gym's model server caps each call at the smaller of its own limit and
         # max_new_tokens, so a task's smaller max_output_tokens is kept.
-        row[NEMO_GYM_MODEL_SAMPLING_KEY] = {
-            "temperature": sampling_params.temperature,
-            "top_p": sampling_params.top_p,
-            "max_output_tokens": generation_config["max_new_tokens"],
-        }
+        row[NEMO_GYM_MODEL_SAMPLING_KEY] = nemo_gym_model_sampling(
+            temperature=sampling_params.temperature,
+            top_p=sampling_params.top_p,
+            max_output_tokens=generation_config["max_new_tokens"],
+            endpoint_key=group_ids[group_index] if prompt_group_affinity else None,
+        )
         row["_rowidx"] = row_index
         row[NEMO_GYM_GROUP_ID_KEY] = group_ids[group_index]
         row[NEMO_GYM_GROUP_ATTEMPT_KEY] = group_attempts[group_index]

@@ -95,6 +95,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_TASK_INDEX_KEY,
     Completion,
     PromptGroupRecord,
+    nemo_gym_model_sampling,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
@@ -127,6 +128,7 @@ from nemo_rl.experience.rollouts import (
     infra_failure_flags,
     nemo_gym_rollout_hit_max_tokens,
 )
+from nemo_rl.models.generation.dynamo.config import prompt_group_affinity_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationDatumSpec,
@@ -1305,20 +1307,24 @@ class AsyncNemoGymRolloutImpl:
         # This path trains on every rollout it collects, so none skips capture.
         template_row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
 
-        # Gym applies these to the agent's model calls. A row-level max_seq_len limit
-        # would mean "max new tokens", not "total sequence length", so none is set.
-        template_row[NEMO_GYM_MODEL_SAMPLING_KEY] = {
-            "temperature": self._generation_config["temperature"],
-            "top_p": self._generation_config["top_p"],
-            "max_output_tokens": self._generation_config["max_new_tokens"],
-        }
-
         # Build N rows with distinct rowidxs so run_rollouts can sort them correctly.
         if rollout_ids is not None:
             assert len(rollout_ids) == self._num_generations_per_prompt, (
                 "token-capture rollout ids must be one per generation"
             )
         group_id = template_row.get(NEMO_GYM_GROUP_ID_KEY) or uuid.uuid4().hex
+        # Gym applies these to the agent's model calls. A row-level max_seq_len limit
+        # would mean "max new tokens", not "total sequence length", so none is set.
+        template_row[NEMO_GYM_MODEL_SAMPLING_KEY] = nemo_gym_model_sampling(
+            temperature=self._generation_config["temperature"],
+            top_p=self._generation_config["top_p"],
+            max_output_tokens=self._generation_config["max_new_tokens"],
+            endpoint_key=(
+                group_id
+                if prompt_group_affinity_enabled(self._generation_config)
+                else None
+            ),
+        )
         group_attempt = template_row.get(NEMO_GYM_GROUP_ATTEMPT_KEY, 0)
         if (
             not isinstance(group_attempt, int)

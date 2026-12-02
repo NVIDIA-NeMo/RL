@@ -2127,6 +2127,42 @@ def test_nemo_gym_build_inputs_preserves_materialized_task_and_stamps_sampling()
     assert rows[1]["task_input"]["task_data"] == {"state": ["meeting-1"]}
 
 
+@pytest.mark.parametrize(
+    ("generation", "keyed"),
+    [
+        ({}, False),
+        ({"dynamo": True}, False),
+        (
+            {
+                "dynamo": True,
+                "dynamo_cfg": {"frontend_args": {"prompt_group_affinity_ttl_secs": 30}},
+            },
+            True,
+        ),
+    ],
+)
+def test_nemo_gym_rows_name_their_prompt_group_only_for_prompt_group_affinity(
+    generation, keyed
+):
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    impl._generation_config.update(generation)
+    input_sample = {
+        "extra_env_info": {
+            "task_id": {"taskset": "harbor:train", "task_id": "7"},
+            "task_input": {"task_data": {"repo": "demo"}},
+        }
+    }
+
+    rows = impl._build_inputs(input_sample, task_index=3)
+
+    # Gym's model server sends calls that share the key to one frontend.
+    expected = {"temperature": 1.0, "top_p": 1.0, "max_output_tokens": 100}
+    if keyed:
+        expected["endpoint_key"] = rows[0][NEMO_GYM_GROUP_ID_KEY]
+    assert [row[NEMO_GYM_MODEL_SAMPLING_KEY] for row in rows] == [expected, expected]
+
+
 def test_nemo_gym_build_inputs_stamps_a_task_without_responses_create_params():
     impl = _nemo_gym_impl(True)
     input_sample = {

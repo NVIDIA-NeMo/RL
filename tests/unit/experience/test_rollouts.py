@@ -3347,6 +3347,26 @@ def test_prepare_nemo_gym_rows_clears_a_mark_from_rows_rl_trains_on():
     assert NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY not in rows[0]
 
 
+def test_prepare_nemo_gym_rows_names_the_prompt_group_for_prompt_group_affinity():
+    rows = [{"responses_create_params": {}} for _ in range(4)]
+
+    rollouts_mod._prepare_nemo_gym_rows(
+        rows,
+        generation_config={
+            "max_new_tokens": 64,
+            "dynamo": True,
+            "dynamo_cfg": {"frontend_args": {"prompt_group_affinity_ttl_secs": 30}},
+        },
+        sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+        num_generations=2,
+    )
+
+    # A prompt's samples share a key, so Gym sends them to one frontend.
+    keys = [row[NEMO_GYM_MODEL_SAMPLING_KEY]["endpoint_key"] for row in rows]
+    assert keys == [row[NEMO_GYM_GROUP_ID_KEY] for row in rows]
+    assert keys[0] == keys[1] != keys[2] == keys[3]
+
+
 def test_prepare_nemo_gym_rows_stamps_sampling_beside_mixed_materialized_and_flat_inputs():
     materialized_row = {
         "task_id": {"taskset": "workplace:train", "task_id": "17"},
