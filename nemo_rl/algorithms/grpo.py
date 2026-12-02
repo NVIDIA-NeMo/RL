@@ -671,26 +671,37 @@ class MasterConfig(BaseModel, extra="allow"):
 # ===============================================================================
 
 
-def _validate_val_sampling(master_config: MasterConfig) -> None:
-    """Reject validation sampling params that rollouts cannot honor.
-
-    Validation-only sampling is honored only on the NeMo-Gym vLLM and TRT-LLM
-    rollout paths; everywhere else validation must sample exactly like training.
-    """
-    generation_config = master_config.policy["generation"]
-    val_sampling_overridden = (
+def _val_sampling_overridden(generation_config: dict[str, Any]) -> bool:
+    """Whether the validation sampling profile differs from the training one."""
+    return (
         generation_config["val_temperature"] != generation_config["temperature"]
         or generation_config["val_top_p"] != generation_config["top_p"]
         or generation_config["val_top_k"] != generation_config["top_k"]
     )
-    if not val_sampling_overridden:
+
+
+def _validate_val_sampling(master_config: MasterConfig) -> None:
+    """Reject validation sampling params that rollouts cannot honor.
+
+    Validation-only sampling is honored on the NeMo-Gym vLLM and TRT-LLM
+    rollout paths (per request) and on the plain vLLM rollout path (validate()
+    switches the workers' sampling params around validation); everywhere else
+    validation must sample exactly like training.
+    """
+    generation_config = master_config.policy["generation"]
+    if not _val_sampling_overridden(generation_config):
         return
-    assert generation_config["backend"] in ("vllm", "trtllm") and should_use_nemo_gym(
-        master_config
-    ), (
+    if not should_use_nemo_gym(master_config):
+        assert generation_config["backend"] == "vllm", (
+            "generation.val_temperature/val_top_p/val_top_k differing from the "
+            "train sampling params is only supported for vLLM rollouts and for "
+            "TRT-LLM NeMo-Gym rollouts."
+        )
+        return
+    assert generation_config["backend"] in ("vllm", "trtllm"), (
         "generation.val_temperature/val_top_p/val_top_k differing from the "
-        "train sampling params is only supported for vLLM and TRT-LLM "
-        "NeMo-Gym rollouts."
+        "train sampling params is only supported for vLLM rollouts and for "
+        "TRT-LLM NeMo-Gym rollouts."
     )
     # NeMo-Gym requests carry only temperature/top_p; the vLLM and TRT-LLM
     # servers pin top_k to the train or validation profile, telling them apart
@@ -5073,7 +5084,72 @@ def validate(
     logger: Optional[Logger] = None,
     processor: Optional[AutoProcessor] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run validation on the validation dataset."""
+    """Run validation on the validation dataset.
+
+    NeMo-Gym rollouts pass the validation sampling profile per request. The
+    plain vLLM rollout paths build sampling params from the worker config, so
+    for them the workers are switched to the validation profile for the
+    duration of validation and switched back afterwards.
+    """
+    generation_config = master_config.policy["generation"]
+    switch_profile = (
+        val_dataloader is not None
+        and not should_use_nemo_gym(master_config)
+        and _val_sampling_overridden(generation_config)
+    )
+    if not switch_profile:
+        return _validate(
+            policy_generation,
+            val_dataloader,
+            tokenizer,
+            val_task_to_env,
+            step,
+            master_config,
+            logger,
+            processor,
+        )
+    if not policy_generation.update_sampling_params(
+        temperature=generation_config["val_temperature"],
+        top_p=generation_config["val_top_p"],
+        top_k=generation_config["val_top_k"],
+    ):
+        raise RuntimeError(
+            "Failed to switch the generation workers to the validation sampling profile."
+        )
+    try:
+        return _validate(
+            policy_generation,
+            val_dataloader,
+            tokenizer,
+            val_task_to_env,
+            step,
+            master_config,
+            logger,
+            processor,
+        )
+    finally:
+        if not policy_generation.update_sampling_params(
+            temperature=generation_config["temperature"],
+            top_p=generation_config["top_p"],
+            top_k=generation_config["top_k"],
+        ):
+            raise RuntimeError(
+                "Failed to switch the generation workers back to the training "
+                "sampling profile after validation."
+            )
+
+
+def _validate(
+    policy_generation: GenerationInterface,
+    val_dataloader: Optional[StatefulDataLoader],
+    tokenizer,
+    val_task_to_env: Optional[dict[str, EnvironmentInterface]],
+    step: int,
+    master_config: MasterConfig,
+    logger: Optional[Logger] = None,
+    processor: Optional[AutoProcessor] = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validation loop; see validate()."""
     if val_dataloader is None:
         assert val_dataloader is not None or master_config.grpo.val_period == 0, (
             "val_dataloader is None, so grpo.val_period must be 0"

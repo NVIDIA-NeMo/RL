@@ -461,18 +461,31 @@ def prepare_loss_input(
         )
 
     elif loss_fn.input_type == LossInputType.DISTILLATION:
-        calculate_entropy = loss_fn.zero_outside_topk and loss_fn.kl_type != "forward"
+        # A loss may set tail_mode="k_plus_one" (K+1 tail buckets, used by SDPO
+        # in research/sdpo): the student side must then be TRUE log-probs at
+        # the indices (the zero_outside_topk gather path), no entropy is
+        # needed (the bucket replaces the tail correction), and the teacher
+        # tensor already carries true log-probs. DistillationLossFn shares
+        # this input type but has no tail_mode.
+        tail_buckets = getattr(loss_fn, "tail_mode", "legacy") == "k_plus_one"
+        zero_outside_topk = True if tail_buckets else loss_fn.zero_outside_topk
+        calculate_entropy = (
+            False
+            if tail_buckets
+            else (loss_fn.zero_outside_topk and loss_fn.kl_type != "forward")
+        )
         student_topk_logprobs, teacher_topk_logprobs, H_all = (
             get_distillation_topk_logprobs_from_logits(
                 student_logits=logits,
                 teacher_topk_logits=data["teacher_topk_logits"],
                 teacher_topk_indices=data["teacher_topk_indices"],
-                zero_outside_topk=loss_fn.zero_outside_topk,
+                zero_outside_topk=zero_outside_topk,
                 calculate_entropy=calculate_entropy,
                 vocab_parallel_rank=vocab_parallel_rank,
                 vocab_parallel_group=vocab_parallel_group,
                 context_parallel_group=context_parallel_group,
                 cp_sharder=cp_sharder,
+                teacher_is_logprobs=tail_buckets,
             )
         )
 
@@ -481,6 +494,99 @@ def prepare_loss_input(
             "teacher_topk_logprobs": teacher_topk_logprobs,
             "H_all": H_all,
         }
+        # A distillation loss with a reference-policy KL needs grad-carrying
+        # current logprobs at the sampled tokens as its student side; detached
+        # tensors from the data dict would contribute no gradient. A rollout
+        # IS clip also needs current logprobs (detached inside the loss) to
+        # form the pi_theta/pi_rollout ratio. DistillationLossFn has neither
+        # knob, hence the getattrs.
+        if (
+            getattr(loss_fn, "reference_policy_kl_penalty", 0.0) > 0.0
+            or getattr(loss_fn, "rollout_importance_sampling_clip", None) is not None
+        ):
+            loss_input["next_token_logprobs"] = get_next_token_logprobs_from_logits(
+                input_ids=data["input_ids"],
+                next_token_logits=logits,
+                vocab_parallel_rank=vocab_parallel_rank,
+                vocab_parallel_group=vocab_parallel_group,
+                context_parallel_group=context_parallel_group,
+                sampling_params=None,  # unfiltered, consistent with ref logprobs
+                chunk_size=chunk_size,
+                cp_sharder=cp_sharder,
+            )
+
+    elif loss_fn.input_type == LossInputType.DISTILLATION_AND_LOGPROB:
+        # Composite loss with a top-k distillation term and a next-token
+        # logprob (policy-gradient) term, exposed as loss_fn.distillation_loss
+        # and loss_fn.logprob_loss (e.g. the SDPO+GRPO hybrid in research/sdpo).
+        distillation_loss = loss_fn.distillation_loss
+        # See the DISTILLATION branch for the K+1 tail-bucket handling.
+        tail_buckets = getattr(distillation_loss, "tail_mode", "legacy") == "k_plus_one"
+        zero_outside_topk = (
+            True if tail_buckets else distillation_loss.zero_outside_topk
+        )
+        calculate_entropy = (
+            False
+            if tail_buckets
+            else (
+                distillation_loss.zero_outside_topk
+                and distillation_loss.kl_type != "forward"
+            )
+        )
+        student_topk_logprobs, teacher_topk_logprobs, H_all = (
+            get_distillation_topk_logprobs_from_logits(
+                student_logits=logits,
+                teacher_topk_logits=data["teacher_topk_logits"],
+                teacher_topk_indices=data["teacher_topk_indices"],
+                zero_outside_topk=zero_outside_topk,
+                calculate_entropy=calculate_entropy,
+                vocab_parallel_rank=vocab_parallel_rank,
+                vocab_parallel_group=vocab_parallel_group,
+                context_parallel_group=context_parallel_group,
+                cp_sharder=cp_sharder,
+                teacher_is_logprobs=tail_buckets,
+            )
+        )
+
+        logprobs = get_next_token_logprobs_from_logits(
+            input_ids=data["input_ids"],
+            next_token_logits=logits,
+            vocab_parallel_rank=vocab_parallel_rank,
+            vocab_parallel_group=vocab_parallel_group,
+            context_parallel_group=context_parallel_group,
+            sampling_params=sampling_params,
+            chunk_size=chunk_size,
+            cp_sharder=cp_sharder,
+        )
+        loss_input = {
+            "student_topk_logprobs": student_topk_logprobs,
+            "teacher_topk_logprobs": teacher_topk_logprobs,
+            "H_all": H_all,
+            "next_token_logprobs": logprobs,
+        }
+        if need_top_k_or_top_p_filtering(sampling_params):
+            # Same contract as the LOGPROB branch: the clipped-PG term gets the
+            # current sampler support as a mask.
+            loss_input["policy_support_mask"] = ~torch.isneginf(logprobs)
+            # The reference-policy KLs of both terms and the distillation
+            # term's rollout IS ratio need unfiltered current logprobs
+            # (consistent with the unfiltered reference / rollout logprobs).
+            if (
+                loss_fn.logprob_loss.reference_policy_kl_penalty != 0
+                or getattr(distillation_loss, "reference_policy_kl_penalty", 0.0) > 0
+                or getattr(distillation_loss, "rollout_importance_sampling_clip", None)
+                is not None
+            ):
+                data["curr_logprobs_unfiltered"] = get_next_token_logprobs_from_logits(
+                    input_ids=data["input_ids"],
+                    next_token_logits=logits,
+                    vocab_parallel_rank=vocab_parallel_rank,
+                    vocab_parallel_group=vocab_parallel_group,
+                    context_parallel_group=context_parallel_group,
+                    sampling_params=None,  # no filtering
+                    chunk_size=None,
+                    cp_sharder=cp_sharder,
+                )
 
     elif loss_fn.input_type == LossInputType.DISTILLATION_CROSS_TOKENIZER:
         # Rebuild each teacher's full-vocab logits from its per-rank CUDA IPC
