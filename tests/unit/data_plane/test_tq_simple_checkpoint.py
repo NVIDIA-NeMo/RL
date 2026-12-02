@@ -60,6 +60,9 @@ class _StorageBase:
     def _handle_load_checkpoint(self, parts):
         self.storage_data.load_checkpoint(parts.body["path"])
 
+    def _handle_save_checkpoint(self, parts: SimpleNamespace) -> str:
+        return "native-hybrid-save"
+
 
 class _Storage(snapshot.SnapshotStorageMixin, _StorageBase):
     pass
@@ -280,6 +283,100 @@ def test_view_survives_clear_replacement_and_added_fields(tmp_path):
     assert not unit._snapshot_views
 
 
+@pytest.mark.parametrize("ragged", [False, True])
+def test_persisted_rows_have_compact_storage_and_load_with_stock_tq(
+    tmp_path: Path, ragged: bool
+) -> None:
+    unit = _Storage()
+    if ragged:
+        rows = [torch.arange(32768 + i, dtype=torch.int16) for i in range(4)]
+    else:
+        rows = torch.arange(4 * 32768, dtype=torch.int16).reshape(4, -1)
+    _put(unit, [0, 1, 2, 3], routes=rows)
+    unit.nrl_capture_snapshot("one")
+    retained = unit._snapshot_views["one"]["field_data"]["routes"]
+    logical_bytes = sum(
+        value.numel() * value.element_size() for value in retained.values()
+    )
+    original_storage = {
+        key: value.untyped_storage().nbytes() for key, value in retained.items()
+    }
+
+    path = tmp_path / "compact.pkl"
+    size = unit.nrl_persist_snapshot("one", str(path))
+
+    assert logical_bytes <= size < logical_bytes + 16384
+    restored = StorageUnitData()
+    assert restored.load_checkpoint(path) == 1024
+    for key, value in restored.field_data["routes"].items():
+        torch.testing.assert_close(value, rows[key])
+        assert value.untyped_storage().nbytes() == value.numel() * value.element_size()
+        assert retained[key].untyped_storage().nbytes() == original_storage[key]
+
+
+def test_compaction_bounds_a_small_view_without_copying_or_mutating_it(
+    tmp_path: Path,
+) -> None:
+    unit = _Storage()
+    parent = torch.arange(65536, dtype=torch.int16)
+    row = parent[100:200]
+    row.label = {"source": "retained"}
+    compact = snapshot._compact_checkpoint_value(row)
+    assert compact.data_ptr() == row.data_ptr()
+    assert compact.untyped_storage().nbytes() == 200
+    assert compact.storage_offset() == 0
+    assert compact.label == row.label
+    assert row.storage_offset() == 100
+    assert row.untyped_storage().nbytes() == parent.numel() * parent.element_size()
+
+    _put(unit, [0], routes=[row])
+    unit.nrl_capture_snapshot("one")
+    path = tmp_path / "slice.pkl"
+    assert unit.nrl_persist_snapshot("one", str(path)) < 4096
+    restored = StorageUnitData()
+    restored.load_checkpoint(path)
+    torch.testing.assert_close(restored.field_data["routes"][0], row)
+    assert restored.field_data["routes"][0].label == row.label
+
+
+@pytest.mark.parametrize("kind", ["scalar", "empty", "grad", "conjugate", "negative"])
+def test_compact_storage_preserves_tensor_metadata_on_native_restore(
+    tmp_path: Path, kind: str
+) -> None:
+    base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    if kind == "scalar":
+        row = base[1, 2]
+    elif kind == "empty":
+        row = base[2:2]
+    elif kind == "grad":
+        row = base[1].detach().requires_grad_()
+    elif kind == "conjugate":
+        row = torch.complex(base, base + 1)[1].conj()
+    else:
+        row = torch._neg_view(base[1])
+    unit = _Storage()
+    _put(unit, [0], routes=[row])
+    unit.nrl_capture_snapshot("one")
+    path = tmp_path / "metadata.pkl"
+    unit.nrl_persist_snapshot("one", str(path))
+    restored = StorageUnitData()
+    restored.load_checkpoint(path)
+    actual = restored.field_data["routes"][0]
+    torch.testing.assert_close(actual, row)
+    assert actual.requires_grad == row.requires_grad
+    assert actual.is_conj() == row.is_conj()
+    assert actual.is_neg() == row.is_neg()
+    assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
+
+
+def test_owned_and_noncontiguous_values_keep_native_serialization() -> None:
+    owned = torch.arange(12).reshape(3, 4)
+    strided = owned[:, ::2]
+    parameter = torch.nn.Parameter(torch.ones(2))
+    for value in (owned, strided, parameter, {"task": "math"}):
+        assert snapshot._compact_checkpoint_value(value) is value
+
+
 def test_only_one_capture_is_allowed_and_restore_is_rejected(tmp_path):
     unit = _Storage()
     unit.nrl_capture_snapshot("one")
@@ -365,12 +462,68 @@ def test_async_config_defaults_off_and_rejects_ssd():
         )
 
 
+@pytest.mark.parametrize("async_enabled", [False, True])
+def test_native_save_compacts_rows_and_preserves_live_storage(
+    tmp_path: Path, async_enabled: bool
+) -> None:
+    class CompactOnly(snapshot.CompactStorageCheckpointMixin, _StorageBase):
+        pass
+
+    storage = _Storage() if async_enabled else CompactOnly()
+    parent = torch.arange(4 * 32768, dtype=torch.int16).reshape(4, 32768)
+    storage.storage_data.put_data({"routes": parent}, list(range(4)))
+    path = tmp_path / "stock.pkl"
+    response = storage._handle_save_checkpoint(SimpleNamespace(body={"path": path}))
+    assert response.body == {"success": True}
+    assert (
+        response.request_type
+        == snapshot.ZMQRequestType.SAVE_STORAGE_CHECKPOINT_RESPONSE
+    )
+    logical = parent.numel() * parent.element_size()
+    assert logical <= path.stat().st_size < logical + 16384
+    restored = StorageUnitData(1024)
+    restored.load_checkpoint(path)
+    for index, expected in enumerate(parent):
+        actual = restored.field_data["routes"][index]
+        torch.testing.assert_close(actual, expected)
+        assert (
+            actual.untyped_storage().nbytes()
+            == expected.numel() * expected.element_size()
+        )
+        assert (
+            storage.storage_data.field_data["routes"][index].untyped_storage().nbytes()
+            == logical
+        )
+    assert restored._active_keys == set(range(4))
+
+
+def test_native_save_replies_on_failure_and_delegates_hybrid(tmp_path: Path) -> None:
+    storage = _Storage()
+    response = storage._handle_save_checkpoint(
+        SimpleNamespace(body={"path": tmp_path / "missing" / "stock.pkl"})
+    )
+    assert response.body["success"] is False
+    assert "No such file or directory" in response.body["message"]
+    storage.storage_data = SimpleNamespace()
+    assert storage._handle_save_checkpoint(SimpleNamespace()) == "native-hybrid-save"
+
+
 def test_bootstrap_patch_is_idempotent(monkeypatch):
     original = snapshot.bootstrap.SimpleStorageUnit
     monkeypatch.setattr(snapshot.bootstrap, "SimpleStorageUnit", original)
     monkeypatch.setattr(
         snapshot.interface, "TransferQueueController", TransferQueueController
     )
+    snapshot.configure_simple_storage_compaction()
+    compact = snapshot.bootstrap.SimpleStorageUnit
+    assert issubclass(
+        compact.__ray_metadata__.modified_class, snapshot.CompactStorageCheckpointMixin
+    )
+    assert not issubclass(
+        compact.__ray_metadata__.modified_class, snapshot.SnapshotStorageMixin
+    )
+    snapshot.configure_simple_storage_compaction()
+    assert snapshot.bootstrap.SimpleStorageUnit is compact
     snapshot.configure_simple_checkpoint()
     patched = snapshot.bootstrap.SimpleStorageUnit
     assert issubclass(
@@ -378,6 +531,8 @@ def test_bootstrap_patch_is_idempotent(monkeypatch):
     )
     assert patched._default_options == original._default_options
     snapshot.configure_simple_checkpoint()
+    assert snapshot.bootstrap.SimpleStorageUnit is patched
+    snapshot.configure_simple_storage_compaction()
     assert snapshot.bootstrap.SimpleStorageUnit is patched
     controller = snapshot.interface.TransferQueueController
     snapshot.configure_simple_checkpoint()

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import pickle
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -142,6 +143,31 @@ def exercise(directory: Path) -> dict[str, Any]:
             "TransferQueueController", namespace="transfer_queue"
         )
         put(["a", "b", "c"], [1, 2, 3])
+        route_rows = {
+            "dense": [
+                row
+                for row in torch.arange(33 * 256 * 8, dtype=torch.int16).reshape(
+                    33, 256, 4, 2
+                )
+            ],
+            "ragged": [
+                torch.arange((256 + i) * 8, dtype=torch.int16).reshape(256 + i, 4, 2)
+                for i in range(33)
+            ],
+        }
+        for layout, rows in route_rows.items():
+            routes = (
+                torch.stack(rows)
+                if layout == "dense"
+                else torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+            )
+            tq.kv_batch_put(
+                keys=[f"route-{i}" for i in range(len(rows))],
+                partition_id=f"tensor-views-{layout}",
+                fields=TensorDict({"routed_experts": routes}, batch_size=[len(rows)]),
+            )
+        stock_path = directory / "stock-save"
+        tq.save_checkpoint(stock_path)
         # The keys-only listing must name exactly what the tagged KV_LIST names.
         listed_keys = ray.get(controller.nrl_list_keys.remote("capture-test"))
         assert sorted(listed_keys) == sorted(
@@ -175,6 +201,25 @@ def exercise(directory: Path) -> dict[str, Any]:
         ray.get(controller.test_configure.remote(None))
         assert ray.get(controller.test_retained.remote()) == 0
         committed_hashes = checkpoint_hashes(path)
+        logical_route_bytes = sum(
+            row.numel() * row.element_size()
+            for rows in route_rows.values()
+            for row in rows
+        )
+        dump_sizes = {}
+        for label, checkpoint in (("stock", stock_path), ("async", path)):
+            storage_bytes = 0
+            for shard in (checkpoint / "simple_storage").glob("su_*.pkl"):
+                storage_bytes += shard.stat().st_size
+                with shard.open("rb") as stream:
+                    state = pickle.load(stream)
+                for row in state["field_data"]["routed_experts"].values():
+                    assert (
+                        row.untyped_storage().nbytes()
+                        == row.numel() * row.element_size()
+                    )
+            assert logical_route_bytes <= storage_bytes < 2 * logical_route_bytes
+            dump_sizes[label] = storage_bytes
 
         # A partial persistence failure must not publish the completion marker.
         partial = directory / "failed-persistence"
@@ -253,6 +298,18 @@ def exercise(directory: Path) -> dict[str, Any]:
         assert [listing[key]["value"] for key in ("a", "b", "c")] == [1, 2, 3]
         actual = tq.kv_batch_get(keys=["a", "b", "c"], partition_id="capture-test")
         assert [row.item() for row in actual["values"].unbind()] == [1, 2, 3]
+        for checkpoint in (path, stock_path):
+            if checkpoint == stock_path:
+                tq.load_checkpoint(checkpoint)
+            for layout, rows in route_rows.items():
+                actual_routes = tq.kv_batch_get(
+                    keys=[f"route-{i}" for i in range(len(rows))],
+                    partition_id=f"tensor-views-{layout}",
+                )["routed_experts"]
+                for actual_row, expected_row in zip(
+                    actual_routes.unbind(), rows, strict=True
+                ):
+                    torch.testing.assert_close(actual_row, expected_row)
         assert checkpoint_hashes(path) == committed_hashes
         return {
             "passed": True,
@@ -263,6 +320,10 @@ def exercise(directory: Path) -> dict[str, Any]:
             "persistence_failure_checked": True,
             "persist_and_release_timeout_checked": True,
             "release_retry_after_late_rpc_checked": True,
+            "dense_and_ragged_routes_restored": True,
+            "logical_route_bytes": logical_route_bytes,
+            "storage_dump_bytes": dump_sizes,
+            "native_and_async_save_checked": True,
             "ray": ray.__version__,
             "torch": torch.__version__,
             "tq": tq.__version__,
