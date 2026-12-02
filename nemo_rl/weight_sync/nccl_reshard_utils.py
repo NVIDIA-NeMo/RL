@@ -718,6 +718,17 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
             "(nccl_reshard_refit's bulk xferdtensor writes bypass the "
             "layerwise-reload weight loaders that ModelOpt real quant requires)."
         )
+    # Fake quant folds weight quantizers and exports amax per conversion task;
+    # the bulk path skips both, leaving unfolded weights and unsent amax.
+    for key, quant_cfg in (
+        ("policy.quant_cfg", policy.get("quant_cfg")),
+        ("policy.generation.quant_cfg", generation.get("quant_cfg")),
+    ):
+        if quant_cfg is not None:
+            violations.append(
+                f"{key} must be null (nccl_reshard_refit's bulk xferdtensor "
+                "writes skip ModelOpt weight folding and amax export)."
+            )
 
     # Only Megatron training currently provides the local Bridge source views;
     # Automodel training is not supported by this transport yet.
