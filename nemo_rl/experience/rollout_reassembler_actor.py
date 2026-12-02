@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import ray
 
@@ -68,8 +68,11 @@ class ReassemblyRequest:
     mask_sample: tuple[bool, ...]
     # Dataset-level loss weight shared by every completion in this prompt group.
     loss_multiplier: float = 1.0
+    # Per-rollout infrastructure-failure flag under
+    # grpo.masked_reward_policy=exclude_infra (rollouts.infra_failure_flags):
+    # these rows get a sample_mask of 0. None under the other policies.
+    infra_failure: tuple[bool, ...] | None = None
     logical_selections: Optional[tuple[RolloutSelection, ...]] = None
-    execution_row_multiple: int = 1
     reward_checks: tuple[RewardChecks | None, ...] | None = None
     reward_log_contexts: tuple[RewardLogContext | None, ...] | None = None
     # Real agent identity for flat rows, retained for existing checkpoint readers.
@@ -117,7 +120,7 @@ class ReassemblyRequest:
 
     @property
     def cleanup_sample_ids(self) -> tuple[str, ...]:
-        """Return the segment publication plan, including exact padding."""
+        """Return the segment publication plan."""
         if self.logical_selections is None:
             return self.canonical_sample_ids
         _ = self.capture_receipts  # Validate scope before exposing cleanup IDs.
@@ -125,10 +128,7 @@ class ReassemblyRequest:
             list(self.rollout_ids), list(self.receipts), list(self.logical_selections)
         )
         return forest_row_ids(
-            self.group_id,
-            self.canonical_sample_ids,
-            [len(segments) for segments in plans],
-            execution_row_multiple=self.execution_row_multiple,
+            self.canonical_sample_ids, [len(segments) for segments in plans]
         )
 
 
@@ -149,6 +149,8 @@ class RolloutReassemblerActorConfig:
     # media rows in this geometry for groups without media), ``None`` otherwise.
     media_columns: Optional[MediaColumnSpec]
     top_logprobs: int
+    # ``token_capture.forest.penalty_scope``; None without Forest.
+    forest_penalty_scope: Literal["scored_segment", "all_segments"] | None
     # grpo.agent_overrides is set: stamp rows with their agent name.
     stamp_agent_names: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None
@@ -198,6 +200,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             tokenizer=tokenizer,
             thinking_tags=config.thinking_tags,
             top_logprobs=config.top_logprobs,
+            forest_penalty_scope=config.forest_penalty_scope,
             stamp_agent_names=config.stamp_agent_names,
         )
 
@@ -245,13 +248,15 @@ class RolloutReassemblerActor:  # pragma: no cover
             fallback_weight_version=request.fallback_weight_version,
             prompt_idx=request.prompt_idx,
             loss_multiplier=request.loss_multiplier,
+            infra_failure=list(request.infra_failure)
+            if request.infra_failure is not None
+            else None,
             canonical_sample_ids=list(request.canonical_sample_ids),
             logical_selections=(
                 list(request.logical_selections)
                 if request.logical_selections is not None
                 else None
             ),
-            execution_row_multiple=request.execution_row_multiple,
             reward_checks=list(request.reward_checks)
             if request.reward_checks is not None
             else None,
