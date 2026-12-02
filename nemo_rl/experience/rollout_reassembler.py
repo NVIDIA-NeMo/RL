@@ -212,6 +212,9 @@ class FinalizedGroup:
     reward_mask_sample: list[bool] = field(default_factory=list)
     reward_truncated: list[bool] = field(default_factory=list)
     reward_original: list[float] = field(default_factory=list)
+    # Under grpo.masked_reward_policy=exclude_infra, whether each of those rows is an
+    # infrastructure failure (rollouts.infra_failure_flags); None under the other policies.
+    reward_infra_failure: Optional[list[bool]] = None
     loss_multiplier: float = 1.0
     # True when the finalizer rejected the whole group as a structural outcome
     # (see drop_reason); the caller aborts the slot instead of committing it.
@@ -221,7 +224,7 @@ class FinalizedGroup:
     dropped: bool = False
     # Which policy dropped the group, for the caller's log line.
     drop_reason: Optional[str] = None
-    # Real rows that verified vs. real rows in the group; padding is excluded.
+    # Rows that verified vs. all rows in the group.
     # Forest admission uses logical-owner metrics instead. 0/0 on a dropped
     # group (the caller does not read these when dropped is True).
     valid_row_count: int = 0
@@ -247,9 +250,9 @@ def _capture_token_metrics(
 ) -> dict[str, Any]:
     """Count verified output per logical owner, before sample-level filtering.
 
-    Called before execution padding. Invalid owners contribute zero; environment
-    masks do not erase verified generations. Shared ancestors already have zero
-    loss on later paths, and generation_lengths excludes those same owned calls.
+    Invalid owners contribute zero; environment masks do not erase verified
+    generations. Shared ancestors already have zero loss on later paths, and
+    generation_lengths excludes those same owned calls.
     """
     n = len(contexts)
     generated = [0] * n
@@ -883,9 +886,9 @@ class RolloutReassembler:
         fallback_weight_version: int,
         prompt_idx: int,
         loss_multiplier: float = 1.0,
+        infra_failure: Optional[list[bool]] = None,
         canonical_sample_ids: Optional[list[str]] = None,
         logical_selections: Optional[list[RolloutSelection]] = None,
-        execution_row_multiple: int = 1,
         reward_checks: Optional[list[RewardChecks | None]] = None,
         reward_log_contexts: Optional[list[RewardLogContext | None]] = None,
     ) -> FinalizedGroup:
@@ -900,7 +903,9 @@ class RolloutReassembler:
         environment masking reads the same field on both paths (placeholder
         rows already train nothing through ``sample_mask`` 0).
         ``loss_multiplier`` supplies the dataset-level weight for every valid
-        row, matching the ordinary ``record_to_train_batch`` path. ``truncated``
+        row, matching the ordinary ``record_to_train_batch`` path, except the
+        rows ``infra_failure`` flags (``grpo.masked_reward_policy:
+        exclude_infra``), which get 0 there too. ``truncated``
         is not carried from the dispatcher -- the receipt path has no real
         tokens to measure it from at dispatch time -- so it is computed here
         instead, by ``_truncated_flags``: the row fills ``max_seq_len``, or its
@@ -908,6 +913,9 @@ class RolloutReassembler:
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
+        )
+        assert infra_failure is None or len(infra_failure) == len(rollout_ids), (
+            "infra_failure must be one per rollout"
         )
         if canonical_sample_ids is None:
             canonical_sample_ids = rollout_ids
@@ -930,10 +938,6 @@ class RolloutReassembler:
         assert len(log_contexts) == len(rollout_ids), (
             "reward_log_contexts must be one per rollout"
         )
-        if type(execution_row_multiple) is not int or execution_row_multiple < 1:
-            raise ValueError("execution_row_multiple must be a positive integer")
-        if logical_selections is None and execution_row_multiple != 1:
-            raise ValueError("execution row padding requires logical Forest segments")
         if logical_selections is not None and loss_multiplier != 1.0:
             raise ValueError("Forest currently requires unit dataset loss_multiplier")
         _group_t0 = time.perf_counter()
@@ -971,6 +975,13 @@ class RolloutReassembler:
                 )
             )
             mask_sample = logical.mask_sample
+        # One flag per published row: each Forest segment row takes its
+        # rollout's flag, as it takes its mask_sample.
+        row_infra_failure = (
+            [infra_failure[tag["logical_slot"]] for tag in logical.tags]
+            if logical is not None and infra_failure is not None
+            else infra_failure
+        )
         _rollouts_ms = (time.perf_counter() - _group_t0) * 1000.0
         length_metrics = self._apply_length_penalty(rows, checks_by_rollout)
         valid_rows = [row for row in rows if row.valid]
@@ -993,6 +1004,10 @@ class RolloutReassembler:
                 else 0.0
             ),
         }
+        if infra_failure is not None:
+            # grpo.masked_reward_policy=exclude_infra: the same flags give
+            # these rows a sample_mask of 0 below.
+            metrics["infra_failure_sample_rate"] = sum(infra_failure) / len(rollout_ids)
         if logical is not None:
             metrics["finalize/logical_owner_count"] = float(len(rollout_ids))
             metrics["finalize/valid_logical_owner_count"] = float(
@@ -1141,6 +1156,11 @@ class RolloutReassembler:
             truncated_flags[index] for index, _, row in reward_rows if row.valid
         ]
         reward_original = [rewards[slot] for _, slot, row in reward_rows if row.valid]
+        reward_infra_failure = (
+            [infra_failure[slot] for _, slot, row in reward_rows if row.valid]
+            if infra_failure is not None
+            else None
+        )
         metrics["finalize/truncated_count"] = 0.0
         for index, slot, row in reward_rows:
             if row.valid:
@@ -1151,7 +1171,6 @@ class RolloutReassembler:
                     key = f"finalize/truncated_count/{context.agent_name}"
                     metrics[key] = metrics.get(key, 0.0) + truncated
 
-        # Compute before _publish_rows appends execution padding.
         token_metrics = _capture_token_metrics(
             rows,
             [tag["logical_slot"] for tag in logical.tags]
@@ -1167,9 +1186,9 @@ class RolloutReassembler:
         finalized = self._publish_rows(
             group_id,
             rows,
-            rollout_ids,
             slot_agent_names=slot_agent_names,
             mask_sample=mask_sample,
+            infra_failure=row_infra_failure,
             fallback_weight_version=fallback_weight_version,
             prompt_idx=prompt_idx,
             staging_keys=staging_keys,
@@ -1179,8 +1198,8 @@ class RolloutReassembler:
             reward_mask_sample=reward_mask_sample,
             reward_truncated=reward_truncated,
             reward_original=reward_original,
+            reward_infra_failure=reward_infra_failure,
             logical=logical,
-            execution_row_multiple=execution_row_multiple,
             canonical_sample_ids=canonical_sample_ids,
             loss_multiplier=loss_multiplier,
         )
@@ -1249,10 +1268,10 @@ class RolloutReassembler:
         self,
         group_id: str,
         rows: list[FinalizedRollout],
-        rollout_ids: list[str],
         *,
         slot_agent_names: Optional[list[Optional[str]]] = None,
         mask_sample: list[bool],
+        infra_failure: Optional[list[bool]],
         fallback_weight_version: int,
         prompt_idx: int,
         staging_keys: list[str],
@@ -1262,14 +1281,13 @@ class RolloutReassembler:
         reward_mask_sample: list[bool],
         reward_truncated: list[bool],
         reward_original: list[float],
+        reward_infra_failure: Optional[list[bool]],
         logical: Optional[_LogicalRows],
-        execution_row_multiple: int,
         canonical_sample_ids: list[str],
         loss_multiplier: float,
     ) -> FinalizedGroup:
         """Shared ordinary/Forest tensorization, single publication, and cleanup."""
         valid_rows = [row for row in rows if row.valid]
-        real_row_count = len(rows)
         if logical is not None:
             if not valid_rows:
                 self._clear_staging(staging_keys)
@@ -1284,49 +1302,14 @@ class RolloutReassembler:
                     drop_reason="Forest group has no verified input layout for dummy rows",
                 )
             planned_ids = forest_row_ids(
-                group_id,
                 canonical_sample_ids,
                 [
                     tag["segment_count"]
                     for tag in logical.tags
                     if tag["segment_index"] == 0
                 ],
-                execution_row_multiple=execution_row_multiple,
             )
-            padding_count = len(planned_ids) - real_row_count
             dummy_layout = valid_rows[0]
-            for ordinal in range(padding_count):
-                rows.append(
-                    replace(
-                        dummy_layout,
-                        rollout_id=planned_ids[real_row_count + ordinal],
-                        valid=False,
-                        reward=0.0,
-                        staging_keys=[],
-                    )
-                )
-                logical.prompt_ids.append([self._pad_token_id])
-                logical.mask_sample.append(True)
-                logical.truncated.append(False)
-                logical.tags.append(
-                    asdict(
-                        LogicalRowTag(
-                            dispatch_group_id=group_id,
-                            logical_group_size=len(rollout_ids),
-                            logical_rollout_id=None,
-                            logical_slot=None,
-                            segment_index=None,
-                            segment_count=0,
-                            is_execution_padding=True,
-                        )
-                    )
-                    | {
-                        "num_invalid_tool_calls": 0,
-                        "num_malformed_thinking": 0,
-                        "num_assistant_messages": 0,
-                    }
-                )
-            metrics["finalize/execution_padding_rows"] = float(padding_count)
             # Failed owners retain their own reward/grouping identity, but
             # logprob forwards need a sound full input/media layout as well.
             layouts = [row if row.valid else dummy_layout for row in rows]
@@ -1387,7 +1370,11 @@ class RolloutReassembler:
             input_ids[i, :length] = torch.tensor(row.token_ids, dtype=torch.int64)
             token_mask[i, :length] = torch.tensor(row.token_mask, dtype=torch.float32)
             logprobs[i, :length] = torch.tensor(row.logprobs, dtype=torch.float32)
-            sample_mask[i] = float(loss_multiplier)
+            sample_mask[i] = (
+                0.0
+                if infra_failure is not None and infra_failure[i]
+                else float(loss_multiplier)
+            )
             if sampler_topk_token_ids is not None:
                 assert sampler_topk_logprobs is not None
                 assert row.sampler_topk_token_ids is not None
@@ -1494,8 +1481,8 @@ class RolloutReassembler:
                 tag.update(owner_tag)
         if slot_agent_names is not None:
             # grpo.agent_overrides: each row's tag names its rollout's agent
-            # (Forest rows by logical slot). Rows without one, e.g. execution
-            # padding, take the group's agent: a prompt group has one agent.
+            # (Forest rows by logical slot). Rows without one take the group's
+            # agent: a prompt group has one agent.
             group_agent = next((name for name in slot_agent_names if name), None)
             for index, tag in enumerate(tags):
                 slot = tag.get("logical_slot") if logical is not None else index
@@ -1550,9 +1537,10 @@ class RolloutReassembler:
             reward_mask_sample=reward_mask_sample,
             reward_truncated=reward_truncated,
             reward_original=reward_original,
+            reward_infra_failure=reward_infra_failure,
             loss_multiplier=loss_multiplier,
             valid_row_count=len(valid_rows),
-            total_row_count=real_row_count,
+            total_row_count=len(rows),
         )
 
     # ── internals ───────────────────────────────────────────────────────────
@@ -1963,9 +1951,9 @@ class RolloutReassembler:
     ) -> torch.Tensor:
         """[n, max_len, L, K] int16 routes for the group; sentinel elsewhere.
 
-        Padding, placeholder rows, and valid rows whose rebuild carried no
-        routes are all-sentinel: Megatron's replay falls back to its own
-        router for exactly those positions. (L, K) is learned from the first
+        Placeholder rows and valid rows whose rebuild carried no routes are
+        all-sentinel: Megatron's replay falls back to its own router for
+        exactly those positions. (L, K) is learned from the first
         rebuilt row that carries routes and cached for placeholder-only
         groups; a group arriving before any routed row has been seen cannot
         be shaped and fails loudly (unreachable once the first real rollout
