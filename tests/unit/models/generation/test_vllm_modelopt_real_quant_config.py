@@ -718,12 +718,11 @@ def _real_quant_policy_cfg(**overrides):
 
 def test_prepare_real_quant_generation_config_copies_policy_config():
     quantization_config = {"quant_method": "modelopt", "quant_algo": "FP8"}
-    policy = types.SimpleNamespace(
-        get_real_quantization_config=lambda: quantization_config,
-    )
     generation_config = {"vllm_kwargs": {"hf_overrides": {"trust_remote_code": True}}}
 
-    modelopt_utils.prepare_real_quant_generation_config(policy, generation_config)
+    modelopt_utils.prepare_real_quant_generation_config(
+        generation_config, quantization_config
+    )
     quantization_config["quant_algo"] = "modified"
 
     assert generation_config["vllm_kwargs"]["hf_overrides"] == {
@@ -733,12 +732,6 @@ def test_prepare_real_quant_generation_config_copies_policy_config():
 
 
 def test_prepare_real_quant_generation_config_rejects_conflict():
-    policy = types.SimpleNamespace(
-        get_real_quantization_config=lambda: {
-            "quant_method": "modelopt",
-            "quant_algo": "FP8",
-        },
-    )
     generation_config = {
         "vllm_kwargs": {
             "hf_overrides": {
@@ -751,7 +744,9 @@ def test_prepare_real_quant_generation_config_rejects_conflict():
     }
 
     with pytest.raises(ValueError, match="conflicts"):
-        modelopt_utils.prepare_real_quant_generation_config(policy, generation_config)
+        modelopt_utils.prepare_real_quant_generation_config(
+            generation_config, {"quant_method": "modelopt", "quant_algo": "FP8"}
+        )
 
 
 def _with_generation(**changes):

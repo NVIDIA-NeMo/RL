@@ -1,6 +1,21 @@
 #!/bin/bash
-# Non-colocated real-quant refit: vLLM on its own node, collective transfer of
-# the GPU-resident ModelOpt export. Same gates as grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# SingleController, non-colocated real-quant refit: vLLM on its own node, collective
+# transfer of the GPU-resident ModelOpt export. Same gates as
+# grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16, except reward (below).
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 source $SCRIPT_DIR/common.env
 
@@ -47,10 +62,12 @@ if [[ $MAX_RECORDED_STEP -lt $MAX_STEPS ]]; then
     exit 1
 fi
 
+# train/reward is the trained-rows mean on SingleController, which dynamic sampling
+# keeps above -0.9 by construction; unfiltered_reward covers every generated row.
 uv run tests/check_metrics.py $JSON_METRICS \
     'median(data["train/token_mult_prob_error"]) < 1.1' \
     'max(data["train/gen_kl_error"]) < 0.003' \
-    'max(data["train/reward"]) > -0.9'
+    'max(data["train/unfiltered_reward"]) > -0.9'
 
 # Clean up checkpoint directory after successful run to save space.
 rm -rf "$CKPT_DIR"

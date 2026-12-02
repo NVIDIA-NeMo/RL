@@ -1,7 +1,7 @@
 # SingleController, non-colocated sibling of
 # grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16: vLLM runs on its own node and
-# receives the GPU-resident real-quant export over collective refit. SingleController builds
-# vLLM from the trainer's ModelOpt export config, so the trainer starts first.
+# receives the GPU-resident real-quant export over collective refit
+# (real_quant_export_cpu_offload: false, inherited).
 # Launch with:
 #   uv run examples/run_grpo_single_controller.py \
 #     --config examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller.yaml
@@ -32,13 +32,15 @@ data_plane:
 token_capture:
   enabled: false
 async_rl:
-  # Match each admitted batch to a training step.
+  # Synchronous, like the legacy run, so gen_kl_error measures only quantization error.
   sampler:
     name: in_order
-    max_lookahead_versions: 1
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: ${grpo.num_prompts_per_step}
-  max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step}, 2}
+  # In-order with zero lookahead requires one prompt batch of capacity.
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
   rollout_failure:
     on_dropped_prompt: replace
     max_replacement_attempts: 1

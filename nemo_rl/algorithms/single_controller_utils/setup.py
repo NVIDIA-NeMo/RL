@@ -140,7 +140,7 @@ from nemo_rl.experience.rollouts import (
     resolve_reward_penalty_config,
     should_mask_flagged_samples,
 )
-from nemo_rl.modelopt.utils import inject_real_quant_generation_config
+from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
 from nemo_rl.models.generation import resolve_generation_class
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.fleet_health import (
@@ -751,7 +751,7 @@ def _build_generation(
         vllm_config = cast(VllmConfig, generation_config)
         if quantization_config is not None:
             # After the merge above, so policy hf_config_overrides cannot replace it.
-            inject_real_quant_generation_config(vllm_config, quantization_config)
+            prepare_real_quant_generation_config(vllm_config, quantization_config)
         gen = VllmGeneration(
             cluster=inference_cluster,
             config=vllm_config,
@@ -1919,8 +1919,14 @@ def setup_single_controller(
     # the dataset loads while all three build, and the trainer is rebuilt if the
     # clamp changed train_iters (unless the load beats _TRAINER_BUILD_DATASET_WAIT_S).
     # Every other path, and every resume, keeps the original order.
+    # Real-quant vLLM is built from the trainer's ModelOpt export config, so the
+    # trainer is built first and the dataset loads up front, as in grpo.py.
+    real_quant = generation_config["backend"] == "vllm" and bool(
+        generation_config.get("real_quant")
+    )
     overlap_dataset_load = (
         use_nemo_gym
+        and not real_quant
         and generation_config["backend"] == "vllm"
         and not generation_config["colocated"]["enabled"]
         # A resume restores Megatron's LR scheduler, which asserts that its saved
@@ -2017,14 +2023,6 @@ def setup_single_controller(
     reserved_http_server_ports = None
     weight_synchronizer: Optional[WeightSynchronizer] = None
     ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
-    # Real-quant vLLM is built from the trainer's ModelOpt export config: the trainer
-    # publishes it here, and vLLM (with NeMo-Gym, which needs vLLM's URLs) starts after.
-    real_quant_config: Optional[Future[dict[str, Any]]] = (
-        Future()
-        if generation_config["backend"] == "vllm"
-        and generation_config.get("real_quant")
-        else None
-    )
     if megatron_backend:
         generation_config["model_name"] = master_config.policy["model_name"]
 
@@ -2047,39 +2045,23 @@ def setup_single_controller(
         """
         nonlocal ppo_group_multiple, ppo_min_remaining_groups
         time_metrics: dict[str, float] = {}
-        try:
-            trainer, time_metrics["trainer_time"] = _build_trainer(
-                train_cluster,
-                master_config,
-                tokenizer,
-                processor,
-                weights_path=weights_path,
-                optimizer_path=optimizer_path,
-                checkpointing=bool(
-                    recovery_checkpoint_path is not None
-                    or (
-                        master_config.checkpointing.enabled
-                        and master_config.checkpointing.save_data_plane
-                    )
-                ),
-                storage_unit_node_ids=storage_unit_node_ids,
-                reserved_http_server_ports=reserved_http_server_ports,
-            )
-            if real_quant_config is not None:
-                # Before the critic build, which may offload this trainer.
-                quantization_config = trainer.get_real_quantization_config()
-                if not real_quant_config.done():
-                    real_quant_config.set_result(quantization_config)
-                elif quantization_config != real_quant_config.result():
-                    raise RuntimeError(
-                        "The rebuilt trainer produced a different real-quant "
-                        "config than the one vLLM was built with"
-                    )
-        except BaseException as error:
-            # The driver waits on this future before building vLLM.
-            if real_quant_config is not None and not real_quant_config.done():
-                real_quant_config.set_exception(error)
-            raise
+        trainer, time_metrics["trainer_time"] = _build_trainer(
+            train_cluster,
+            master_config,
+            tokenizer,
+            processor,
+            weights_path=weights_path,
+            optimizer_path=optimizer_path,
+            checkpointing=bool(
+                recovery_checkpoint_path is not None
+                or (
+                    master_config.checkpointing.enabled
+                    and master_config.checkpointing.save_data_plane
+                )
+            ),
+            storage_unit_node_ids=storage_unit_node_ids,
+            reserved_http_server_ports=reserved_http_server_ports,
+        )
         if not is_ppo_run(master_config):
             validate_grpo_chunk_cap_alignment(
                 master_config,
@@ -2205,13 +2187,17 @@ def setup_single_controller(
         )
         early_trainer_future = early_trainer_executor.submit(_build_trainer_and_value)
 
-    def _prepare_nemo_gym(
-        quantization_config: Optional[dict[str, Any]] = None,
-    ) -> None:
-        """Reserve generation URLs, start the router, and add the Gym build task."""
-        nonlocal generation, gen_reserve_time, defer_generation_model_load
-        nonlocal generation_router, megatron_reserved_urls
-        nonlocal reserved_http_server_ports, megatron_port_holders
+    real_quant_config: Optional[dict[str, Any]] = None
+    if real_quant:
+        trainer_result = _build_trainer_and_value()
+        real_quant_config = trainer_result[0].get_real_quantization_config()
+        # Consumed below like an early trainer build.
+        early_trainer_future = Future()
+        early_trainer_future.set_result(trainer_result)
+
+    if use_nemo_gym:
+        # Before the Gym build task below reads master_config.env.
+        set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
         if megatron_backend:
             # Megatron serves one frontend per model-parallel group; pre-publish
             # every address so Gym can spread sessions over all of them.
@@ -2237,7 +2223,7 @@ def setup_single_controller(
                 inference_cluster,
                 master_config=master_config,
                 defer_model_load=True,
-                quantization_config=quantization_config,
+                quantization_config=real_quant_config,
             )
             defer_generation_model_load = True
             gym_base_urls = generation.client_base_urls
@@ -2269,12 +2255,6 @@ def setup_single_controller(
             ),
         )
 
-    if use_nemo_gym:
-        # Before the Gym build task below reads master_config.env.
-        set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
-        if real_quant_config is None:
-            _prepare_nemo_gym()
-
     if megatron_backend and colocated:
         # Colocated Megatron generation wraps the trainer's worker group,
         # so the trainer must come first; serial by construction.
@@ -2288,22 +2268,21 @@ def setup_single_controller(
         )
     else:
         # Non-colocated: generation + trainer run on disjoint GPUs, so bring them up in parallel.
-        # Real quant submits generation later, from _start_real_quant_generation.
-        if real_quant_config is None:
-            if defer_generation_model_load:
-                build_tasks["generation"] = partial(
-                    _finish_deferred_generation,
-                    generation=generation,
-                )
-            else:
-                build_tasks["generation"] = partial(
-                    _build_generation,
-                    inference_cluster=inference_cluster,
-                    master_config=master_config,
-                    reserved_http_server_ports=reserved_http_server_ports,
-                    tokenizer=tokenizer,
-                    processor=processor,
-                )
+        if defer_generation_model_load:
+            build_tasks["generation"] = partial(
+                _finish_deferred_generation,
+                generation=generation,
+            )
+        else:
+            build_tasks["generation"] = partial(
+                _build_generation,
+                inference_cluster=inference_cluster,
+                master_config=master_config,
+                reserved_http_server_ports=reserved_http_server_ports,
+                tokenizer=tokenizer,
+                processor=processor,
+                quantization_config=real_quant_config,
+            )
         if early_trainer_future is None:
             build_tasks["trainer"] = _build_trainer_and_value
 
@@ -2361,38 +2340,8 @@ def setup_single_controller(
     # Submit build tasks and get results
     submitted: dict[str, Any] = {}
     nemo_gym_shards = None
-
-    def _start_real_quant_generation(executor: ThreadPoolExecutor) -> None:
-        """Build vLLM, and NeMo-Gym on its URLs, once the trainer publishes the config.
-
-        Called once the trainer build is submitted, so the wait cannot deadlock; no
-        build task ever waits on the config.
-        """
-        quantization_config = cast(Future, real_quant_config).result()
-        if use_nemo_gym:
-            _prepare_nemo_gym(quantization_config=quantization_config)
-            submitted["nemo_gym"] = executor.submit(build_tasks["nemo_gym"])
-            submitted["generation"] = executor.submit(
-                partial(_finish_deferred_generation, generation=generation)
-            )
-        else:
-            submitted["generation"] = executor.submit(
-                partial(
-                    _build_generation,
-                    inference_cluster=inference_cluster,
-                    master_config=master_config,
-                    quantization_config=quantization_config,
-                )
-            )
-
-    # Real quant submits generation, and NeMo-Gym, after the executor starts.
-    late_build_tasks = 0
-    if real_quant_config is not None:
-        late_build_tasks = 2 if use_nemo_gym else 1
     try:
-        with ThreadPoolExecutor(
-            max_workers=len(build_tasks) + late_build_tasks
-        ) as executor:
+        with ThreadPoolExecutor(max_workers=len(build_tasks)) as executor:
             # A Megatron trainer waits for the dataset; see _TRAINER_BUILD_DATASET_WAIT_S.
             defer_trainer = (
                 overlap_dataset_load
@@ -2408,8 +2357,6 @@ def setup_single_controller(
             if early_trainer_future is not None:
                 submitted["trainer"] = early_trainer_future
             if preloaded_training_data is not None:
-                if real_quant_config is not None:
-                    _start_real_quant_generation(executor)
                 dataset, _val_dataset, env_handles, dataloader = preloaded_training_data
             else:
                 # Generation and Gym build meanwhile; the load does not write train_iters,
@@ -2439,9 +2386,6 @@ def setup_single_controller(
                                 flush=True,
                             )
                         submitted["trainer"] = executor.submit(build_tasks["trainer"])
-                    if real_quant_config is not None:
-                        # The trainer is submitted and the dataset is loading.
-                        _start_real_quant_generation(executor)
                     dataset, _val_dataset, env_handles, dataloader = (
                         load_future.result()
                     )
