@@ -82,6 +82,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     TransactionalAdmissionSampler,
     create_sampler,
 )
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     GRPOSaveState,
@@ -432,6 +433,7 @@ class SingleControllerActor:
         self._reference_logprobs_required = stage_cfg.reference_logprobs_required
         self._teacher_logprobs_required = stage_cfg.teacher_logprobs_required
         self._train_fields = stage_cfg.train_fields(master_config)
+        self._forest_step_row_multiple = actor_args.forest_step_row_multiple
         self._dp_client = actor_args.dp_client
         self._dp_backend = master_config.data_plane["backend"]
         if self._dp_backend == "mooncake_cpu":
@@ -2871,6 +2873,7 @@ class SingleControllerActor:
             consumed_metas: list[KVBatchMeta] = []
             consumed_training_claim_ids: list[str] = []
             consumed_group_count = 0
+            forest_padding_rows = 0
             step_finalizer_metrics: dict[str, list[float]] = {}
             logical_owners: set[str] = set()
             step_finalizer_rewards: list[FinalizedReward] = []
@@ -3139,6 +3142,17 @@ class SingleControllerActor:
                         self._rollout_manager.suspend_request_deadlines()
                         await asyncio.to_thread(self._gen.finish_generation)
 
+                    if self._forest_step_row_multiple > 1:
+                        with self._timer.time("data_processing"):
+                            train_meta, pad_meta = await pad_forest_step_rows(
+                                self._dp_client,
+                                self._data_plane_checkpoint_barrier,
+                                train_meta,
+                                self._forest_step_row_multiple,
+                            )
+                        if pad_meta is not None:
+                            consumed_metas.append(pad_meta)
+                            forest_padding_rows += pad_meta.size
                     if self._trainer_warmup_task is not None:
                         await self._finish_trainer_warmup()
 
@@ -3618,6 +3632,9 @@ class SingleControllerActor:
 
                 # Aggregate step metrics
                 step_metrics: dict[str, Any] = {"skipped_step": int(skipped_step)}
+                if self._forest_step_row_multiple > 1:
+                    # Copies added to fill each training batch to the row multiple.
+                    step_metrics["forest_padding_rows"] = forest_padding_rows
                 if policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)
