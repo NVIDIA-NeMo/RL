@@ -29,7 +29,7 @@ Layout under ``<checkpoint_dir>/nixl_store/``::
     manifest.json         {"version": 3, "unit_ids": [...], "shards": [...]}; a shard
                           entry holds only unit_id, file, nbytes, nblobs
     unit-<id>.shard       live blobs of one unit, back to back
-    unit-<id>.shard.index msgpack {blob_id: [off, nbytes, refs, [live gidx@field keys]]}
+    unit-<id>.shard.index msgpack {blob_id: [off, nbytes, [live gidx@field keys]]}
 
 Versions 1 (locations kept in the TQ controller) and 2 (blob index inside
 manifest.json) are rejected.
@@ -279,7 +279,7 @@ def _load_rerouted(client: Any, root: Path, manifest: dict[str, Any]) -> None:
         with open(path + ".index", "rb") as rf:
             index = msgspec.msgpack.decode(rf.read())
         with open(path, "rb") as f:
-            for b, (off, nbytes, _refs, keys) in index.items():
+            for b, (off, nbytes, keys) in index.items():
                 keep = set(keys)
                 if not keep:
                     continue

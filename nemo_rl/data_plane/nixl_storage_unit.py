@@ -269,14 +269,14 @@ class NixlStorageUnit:  # pragma: no cover
         self._pins: dict[str, list[str]] = {}  # pin_id → blob_ids
         self._pin_exp: dict[str, float] = {}  # pin_id → expiry (monotonic)
         self.retired_bytes = 0  # regions of WRITEs that never reached DONE
-        # Blobs released while a checkpoint still copies them: freed once the
-        # save's holds drop (save_shard's finally).
+        # Blobs released while a checkpoint still holds them: freed once the
+        # holds drop (_drop_holds, from save_shard's finally or release_shard).
         self._released_held: dict[str, BlobRec] = {}
         self.checkpointing = False
         self.clears_during_save = 0
         # token -> (held blobs, live keys) of a two-phase capture (capture_shard).
         self._captures: dict[
-            str, tuple[list[tuple[str, BlobRec, int]], dict[str, list[str]]]
+            str, tuple[list[tuple[str, BlobRec]], dict[str, list[str]]]
         ] = {}
         self._directory = directory  # admin/restore only; never on the op path
         self.node_id = ray.get_runtime_context().get_node_id()
@@ -1030,12 +1030,12 @@ class NixlStorageUnit:  # pragma: no cover
     def save_shard(self, path: str) -> dict[str, Any]:
         """Dump every live blob back to back into ``path``, their index into ``path + ".index"``.
 
-        Returns ``{"nblobs": n, "nbytes": total, "clears_during_save": n}``. The
-        msgpack index maps ``blob_id`` to ``[off_in_file, nbytes, refs,
-        live_keys]``. ``live_keys`` are the ``gidx@field`` keys the row index
-        points at the blob; its embedded index may still list overwritten or
-        cleared keys, which a restore must not bring back. The index can be
-        large, so it stays on this unit's disk and never travels through Ray.
+        Returns ``{"nblobs": n, "nbytes": total}``. The msgpack index maps
+        ``blob_id`` to ``[off_in_file, nbytes, live_keys]``. ``live_keys`` are
+        the ``gidx@field`` keys the row index points at the blob; its embedded
+        index may still list overwritten or cleared keys, which a restore must
+        not bring back. The index can be large, so it stays on this unit's
+        disk and never travels through Ray.
 
         The snapshot is taken under the unit lock; the file I/O runs without it
         (blocking syscalls, design §2.5), so puts, reads and clears keep being
@@ -1048,7 +1048,7 @@ class NixlStorageUnit:  # pragma: no cover
         file until the holds drop. A spill not acknowledged yet is not
         published, so it is skipped.
         """
-        held: list[tuple[str, BlobRec, int]] = []
+        held: list[tuple[str, BlobRec]] = []
         try:
             with self._mu:
                 self.checkpointing = True
@@ -1067,7 +1067,7 @@ class NixlStorageUnit:  # pragma: no cover
                 self.unit_id,
                 clears,
             )
-        return {"nblobs": nblobs, "nbytes": pos, "clears_during_save": clears}
+        return {"nblobs": nblobs, "nbytes": pos}
 
     # Two-phase save_shard. After the cut the caller may put, update and clear
     # keys: a cleared or replaced blob of the cut keeps its bytes until release.
@@ -1096,13 +1096,13 @@ class NixlStorageUnit:  # pragma: no cover
 
     def _take_holds(
         self, *, capture: bool = False
-    ) -> tuple[list[tuple[str, BlobRec, int]], dict[str, list[str]]]:
+    ) -> tuple[list[tuple[str, BlobRec]], dict[str, list[str]]]:
         """Hold every published blob; return them and each blob's live keys (caller holds ``_mu``).
 
         ``capture`` marks the holds of a retained capture, which pin no IO copy.
         """
         live: dict[str, list[str]] = {}
-        held: list[tuple[str, BlobRec, int]] = []
+        held: list[tuple[str, BlobRec]] = []
         for g, row in self.rows.items():
             for fld, ent in row.items():
                 live.setdefault(ent[0], []).append(f"{g}@{fld}")
@@ -1111,14 +1111,14 @@ class NixlStorageUnit:  # pragma: no cover
                 continue
             rec.holds += 1
             rec.captured += capture
-            held.append((b, rec, rec.refs))
+            held.append((b, rec))
         return held, live
 
     def _drop_holds(
-        self, held: list[tuple[str, BlobRec, int]], *, capture: bool = False
+        self, held: list[tuple[str, BlobRec]], *, capture: bool = False
     ) -> None:
         """Drop the holds, then free blobs released while held (caller holds ``_mu``)."""
-        for _, rec, _ in held:
+        for _, rec in held:
             rec.holds -= 1
             rec.captured -= capture
         for b, rec in list(self._released_held.items()):
@@ -1129,7 +1129,7 @@ class NixlStorageUnit:  # pragma: no cover
     def _write_shard(
         self,
         path: str,
-        held: list[tuple[str, BlobRec, int]],
+        held: list[tuple[str, BlobRec]],
         live: dict[str, list[str]],
     ) -> tuple[int, int]:
         """Write the held blobs to ``path`` and their index to ``path + ".index"``.
@@ -1141,15 +1141,13 @@ class NixlStorageUnit:  # pragma: no cover
         pos = 0
         view = memoryview(self.slab)
         with open(tmp, "wb") as f:
-            for b, rec, refs in held:
+            for b, rec in held:
                 if rec.in_slab:
                     f.write(view[rec.off : rec.off + rec.nbytes])
                 else:
                     with self._mu:
-                        # A spill whose file is not written yet: its IO copy
-                        # is complete, and a hold keeps _evict_staged off its
-                        # region even if the write ends mid-copy. A capture's
-                        # hold does not, so this copy takes one of its own.
+                        # No file yet: copy the IO copy. A capture's hold does not keep
+                        # _evict_staged off it once the file lands, so take a hold here.
                         io_off = rec.staged_off if rec.disk is None else None
                         fd = None if rec.disk is None else os.dup(rec.disk)
                         if io_off is not None:
@@ -1163,16 +1161,15 @@ class NixlStorageUnit:  # pragma: no cover
                                 rec.holds -= 1
                     elif fd is None:
                         raise RuntimeError(
-                            f"unit {self.unit_id}: blob {b} was released during "
-                            "save_shard; TransferQueue does not support clears "
-                            "during a checkpoint"
+                            f"unit {self.unit_id}: held blob {b} has no slab region, "
+                            "IO copy or file left"
                         )
                     else:
                         try:
                             _copy_out(fd, f, rec.nbytes)
                         finally:
                             _close(fd)
-                index[b] = [pos, rec.nbytes, refs, live.get(b, [])]
+                index[b] = [pos, rec.nbytes, live.get(b, [])]
                 pos += rec.nbytes
             f.flush()
             os.fsync(f.fileno())
@@ -1207,9 +1204,9 @@ class NixlStorageUnit:  # pragma: no cover
         with open(path + ".index", "rb") as rf:
             index = msgspec.msgpack.decode(rf.read())
         blobs = index if blob_ids is None else {b: index[b] for b in blob_ids}
-        live = {b: set(ent[3]) for b, ent in blobs.items()}
+        live = {b: set(ent[2]) for b, ent in blobs.items()}
         with open(path, "rb", buffering=0) as f:
-            for b, (off, nbytes, _refs, _keys) in blobs.items():
+            for b, (off, nbytes, _keys) in blobs.items():
                 nbytes = int(nbytes)
                 with self._mu:
                     if b in self.blobs:

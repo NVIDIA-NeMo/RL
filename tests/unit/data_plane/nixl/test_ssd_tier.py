@@ -555,7 +555,7 @@ def _fill_of(b):
 
 
 def _index(tmp_path) -> dict:
-    """The index file save_shard wrote: blob_id -> [off, nbytes, refs, live keys]."""
+    """The index file save_shard wrote: blob_id -> [off, nbytes, live keys]."""
     return msgspec.msgpack.decode((tmp_path / "s.index").read_bytes())
 
 
@@ -569,8 +569,8 @@ def test_checkpoint_saves_put_area_and_disk_blobs(tmp_path):
     assert sorted(index) == [f"b{i}" for i in range(8)] and res["nblobs"] == 8
     raw = (tmp_path / "s").read_bytes()
     assert res["nbytes"] == len(raw) == 8 * BLOB
-    for b, (off, n, refs, keys) in index.items():
-        assert set(_value(raw[off : off + n])) == {_fill_of(b)} and refs == 1
+    for b, (off, n, keys) in index.items():
+        assert set(_value(raw[off : off + n])) == {_fill_of(b)}
         assert keys == [key_of(b)]
     assert all(r.holds == 0 for r in u.blobs.values())
 
@@ -591,7 +591,7 @@ def test_checkpoint_copies_a_disk_blob_released_during_it_from_its_io_copy(
 
     monkeypatch.setattr(nixl_storage_unit.os, "dup", release_b7_first)
     u.save_shard(str(tmp_path / "s"))
-    off, n, _refs, _keys = _index(tmp_path)["b7"]
+    off, n, _keys = _index(tmp_path)["b7"]
     assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {8}
     assert all(r.holds == 0 for r in u.blobs.values())
     assert not u.checkpointing
@@ -617,7 +617,7 @@ def test_checkpoint_copies_a_published_spill_from_its_io_copy(tmp_path, monkeypa
     go.set()
     index = _index(tmp_path)
     assert len(index) == res["nblobs"] == 7
-    off, n, _refs, _keys = index["s"]
+    off, n, _keys = index["s"]
     assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
 
 
@@ -657,7 +657,7 @@ def test_a_retained_capture_does_not_pin_a_written_spills_io_copy(tmp_path):
     _put(u, "v", 11)  # needs room: the oldest copy, s, goes although it is held
     assert rec.staged_off is None
     u.persist_shard("t", str(tmp_path / "s"))  # reads s from its file
-    off, n, _refs, _keys = _index(tmp_path)["s"]
+    off, n, _keys = _index(tmp_path)["s"]
     assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
     assert "t1" not in _index(tmp_path) and "v" not in _index(tmp_path)  # after the cut
     assert rec.holds == rec.captured == 1  # persist took no hold of its own
@@ -830,7 +830,7 @@ def test_a_held_disk_blob_cleared_during_a_stage_read_keeps_its_file(
     _wait(lambda: u._io_jobs == 0)
     assert rec.disk is not None  # the capture still holds it: the file stays
     u.persist_shard("t", str(tmp_path / "s"))
-    off, n, _refs, _keys = _index(tmp_path)["s"]
+    off, n, _keys = _index(tmp_path)["s"]
     assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
     u.release_shard("t")
     assert rec.disk is None and not u._released_held  # closed with the last hold
@@ -850,7 +850,7 @@ def test_a_spill_cleared_before_its_file_is_written_is_still_persisted(
     go.set()
     _wait(lambda: u._io_jobs == 0)
     u.persist_shard("t", str(tmp_path / "s"))
-    off, n, _refs, _keys = _index(tmp_path)["s"]
+    off, n, _keys = _index(tmp_path)["s"]
     assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
     u.release_shard("t")
     assert u.staging_.used_bytes == 0 and not u._released_held

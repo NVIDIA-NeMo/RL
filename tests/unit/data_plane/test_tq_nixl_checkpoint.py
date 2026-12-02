@@ -218,15 +218,16 @@ def test_capture_then_put_new_keys_then_restore_the_cut(ray_cluster):
         _check(tq, keys, cut)  # the cleared keys are back: they were in the cut
 
 
-def test_old_format_checkpoint_is_rejected_before_any_change(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_old_format_checkpoint_is_rejected_before_any_change(tmp_path, version):
     from types import SimpleNamespace
 
     from nemo_rl.data_plane.adapters import tq_nixl_checkpoint as ck
 
     root = tmp_path / ck.SUBDIR
     root.mkdir()
-    (root / ck.MANIFEST).write_text(json.dumps({"version": 1, "shards": []}))
-    with pytest.raises(ValueError, match="version 1"):
+    (root / ck.MANIFEST).write_text(json.dumps({"version": version, "shards": []}))
+    with pytest.raises(ValueError, match=f"version {version}"):
         ck.load_storage_checkpoint(SimpleNamespace(unit_ids=[0]), tmp_path)
 
 

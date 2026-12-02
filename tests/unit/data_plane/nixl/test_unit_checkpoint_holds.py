@@ -46,7 +46,7 @@ def _value(data) -> bytes:
 
 
 def _index(tmp_path, name: str = "unit-0.shard") -> dict:
-    """The unit's index file: blob_id -> [off, nbytes, refs, live keys]."""
+    """The unit's index file: blob_id -> [off, nbytes, live keys]."""
     return msgspec.msgpack.decode((tmp_path / f"{name}.index").read_bytes())
 
 
@@ -87,10 +87,10 @@ def test_blob_released_mid_save_is_copied_then_freed(tmp_path, monkeypatch):
     assert seen["lock_free"]
     assert seen["free_mid_save"] == free_before  # held: not reusable yet
     assert u.alloc_.free_bytes == free_before + 4096  # freed after the copy
-    assert out["clears_during_save"] == 1
+    assert u.clears_during_save == 1
     assert not u.checkpointing and not u._released_held
     data = (tmp_path / "unit-0.shard").read_bytes()
-    off_b, n_b, _, _ = _index(tmp_path)["b"]
+    off_b, n_b, _ = _index(tmp_path)["b"]
     assert set(_value(data[off_b : off_b + n_b])) == {0xBB}
 
 
@@ -139,7 +139,7 @@ def test_load_shard_fills_regions_outside_the_lock(tmp_path):
 def test_load_shard_short_read_frees_its_region(tmp_path):
     (tmp_path / "s").write_bytes(b"\x00" * 100)
     (tmp_path / "s.index").write_bytes(
-        msgspec.msgpack.encode({"a": [0, 4096, 1, [key_of("a")]]})
+        msgspec.msgpack.encode({"a": [0, 4096, [key_of("a")]]})
     )
     u = _unit()
     free_before = u.alloc_.free_bytes
@@ -159,9 +159,9 @@ def test_two_phase_capture_ignores_new_key_puts(tmp_path):
     assert set(index) == {"a", "b"} and out["nblobs"] == 2
     assert "blobs" not in out  # the index stays on the unit's disk
     data = (tmp_path / "unit-0.shard").read_bytes()
-    off_b, n_b, _, _ = index["b"]
+    off_b, n_b, _ = index["b"]
     assert set(_value(data[off_b : off_b + n_b])) == {0xBB}
-    assert index["a"][3] == [key_of("a")] and index["b"][3] == [key_of("b")]
+    assert index["a"][2] == [key_of("a")] and index["b"][2] == [key_of("b")]
     u.release_shard("t")
     u.release_shard("t")  # idempotent
     assert all(rec.holds == 0 for rec in u.blobs.values())
@@ -187,7 +187,7 @@ def test_clear_or_update_of_a_cut_key_keeps_the_cut(tmp_path, how):
         _update(u, "b2", "b", 0xCC)
     out = u.persist_shard("t", str(tmp_path / "unit-0.shard"))
     assert out["nblobs"] == 2
-    off, n, _, live = _index(tmp_path)["b"]
+    off, n, live = _index(tmp_path)["b"]
     data = (tmp_path / "unit-0.shard").read_bytes()
     assert set(_value(data[off : off + n])) == {0xBB}  # the cut's bytes
     assert live == [key_of("b")]  # the keys of the cut
@@ -205,7 +205,7 @@ def test_a_cleared_cut_blob_keeps_its_bytes_until_release(tmp_path):
     assert "a" in u._released_held and u.alloc_.free_bytes == free
     assert off_a not in [_put(u, f"z{i}", 4096, 0x30 + i) for i in range(4)]
     u.persist_shard("t", str(tmp_path / "unit-0.shard"))
-    off, n, _, _ = _index(tmp_path)["a"]
+    off, n, _ = _index(tmp_path)["a"]
     data = (tmp_path / "unit-0.shard").read_bytes()
     assert set(_value(data[off : off + n])) == {0xAA}  # the cut's bytes
     free = u.alloc_.free_bytes
@@ -249,7 +249,7 @@ def test_rerouted_restore_reads_the_index_file_and_skips_dead_blobs(tmp_path):
     u.persist_shard("t", str(root / "unit-0.shard"))
     u.release_shard("t")
     index = _index(root)
-    index["c"][3] = []  # a blob none of whose keys is live any more
+    index["c"][2] = []  # a blob none of whose keys is live any more
     (root / "unit-0.shard.index").write_bytes(msgspec.msgpack.encode(index))
     puts = {}
 
