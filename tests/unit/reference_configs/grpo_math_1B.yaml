@@ -74,7 +74,8 @@ grpo:
   # Debug-only exact Ray payload telemetry; serialization adds runtime overhead.
   debug_payload_metrics: false
   # Optional per-prompt-group length penalties/bonuses for NeMo-Gym rollouts
-  # (binary-reward envs only). See docs/guides/length-penalty.md. null disables.
+  # (binary-reward envs, or graded ones with correct_reward_threshold).
+  # See docs/guides/length-penalty.md. null disables.
   length_penalty: null
 
   async_grpo:
