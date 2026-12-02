@@ -38,6 +38,8 @@ jobs:
   check:
     name: Check submodule fast-forward
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       failed: ${{ steps.check.outputs.failed }}
       changed: ${{ steps.check.outputs.changed }}
@@ -47,14 +49,21 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Fetch target branch reference
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
         run: |
-          git fetch origin ${{ inputs.base_ref }}
+          git fetch origin "$BASE_REF"
 
       - name: Check submodule fast-forward status
         id: check
         shell: bash -x -e {0}
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          HEAD_REF: ${{ inputs.head_ref }}
+          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           echo "Checking submodules are fast-forwarded..."
 
@@ -83,10 +92,10 @@ jobs:
             echo "Current commit: $current_commit"
 
             # Get target branch commit for this submodule
-            target_commit=$(git ls-tree origin/${{ inputs.base_ref }} "$submodule_path" | awk '{print $3}')
+            target_commit=$(git ls-tree "origin/$BASE_REF" "$submodule_path" | awk '{print $3}')
 
             if [[ -z "$target_commit" ]]; then
-              echo "✅ $submodule_name: New submodule being added (not present in ${{ inputs.base_ref }} branch)"
+              echo "✅ $submodule_name: New submodule being added (not present in ${BASE_REF} branch)"
               changed=1
               success_body+="$submodule_name: ✅ New submodule being added"$'\n'
               continue
@@ -115,29 +124,29 @@ jobs:
 
             # Case 1: Same commit
             if [[ "$current_commit" = "$target_commit" ]]; then
-              echo "✅ $submodule_name: PR branch matches ${{ inputs.base_ref }} branch (same commit)"
+              echo "✅ $submodule_name: PR branch matches ${BASE_REF} branch (same commit)"
               # No change, so don't add to changed count or comment
 
             # Case 2: Check if target commit is an ancestor of current commit (current is fast-forward)
             elif git merge-base --is-ancestor "$target_commit" "$current_commit" 2>/dev/null; then
-              echo "✅ $submodule_name: PR branch is ahead of ${{ inputs.base_ref }} branch (fast-forward)"
-              echo "📊 Commits added in PR #${{ inputs.pr_number }} (${{ inputs.head_ref }} branch):"
+              echo "✅ $submodule_name: PR branch is ahead of ${BASE_REF} branch (fast-forward)"
+              echo "📊 Commits added in PR #${PR_NUMBER} (${HEAD_REF} branch):"
               git log --oneline --graph "$target_commit".."$current_commit" 2>/dev/null || echo "   (Unable to show progression - possibly shallow clone)"
               changed=1
-              success_body+="$submodule_name: ✅ PR branch is ahead of ${{ inputs.base_ref }} branch (fast-forward)"$'\n'
+              success_body+="$submodule_name: ✅ PR branch is ahead of ${BASE_REF} branch (fast-forward)"$'\n'
 
             # Case 3: Check if current commit is an ancestor of target commit (current is behind)
             elif git merge-base --is-ancestor "$current_commit" "$target_commit" 2>/dev/null; then
-              echo "❌ $submodule_name: PR branch is BEHIND ${{ inputs.base_ref }} branch"
-              echo "   Submodule needs to be updated to include recent changes from ${{ inputs.base_ref }}"
-              echo "📊 Missing commits from ${{ inputs.base_ref }} that should be included:"
+              echo "❌ $submodule_name: PR branch is BEHIND ${BASE_REF} branch"
+              echo "   Submodule needs to be updated to include recent changes from ${BASE_REF}"
+              echo "📊 Missing commits from ${BASE_REF} that should be included:"
               git log --oneline --graph "$current_commit".."$target_commit" 2>/dev/null || echo "   (Unable to show missing commits)"
               failed=1
               changed=1
               if [[ -n "$github_repo" && "$github_repo" == https://github.com/* ]]; then
-                failed_body+="$submodule_name: ❌ PR branch is BEHIND ${{ inputs.base_ref }} branch"$'\n'
-                failed_body+="   TARGET (${{ inputs.base_ref }} branch): $github_repo/commits/$target_commit/"$'\n'
-                failed_body+="   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $github_repo/commits/$current_commit/"$'\n\n'
+                failed_body+="$submodule_name: ❌ PR branch is BEHIND ${BASE_REF} branch"$'\n'
+                failed_body+="   TARGET (${BASE_REF} branch): $github_repo/commits/$target_commit/"$'\n'
+                failed_body+="   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $github_repo/commits/$current_commit/"$'\n\n'
               fi
 
             else
@@ -157,18 +166,18 @@ jobs:
                 failed=1
                 changed=1
                 if [[ -n "$github_repo" && "$github_repo" == https://github.com/* ]]; then
-                  echo "   TARGET (${{ inputs.base_ref }} branch):  $github_repo/commits/$target_commit/"
-                  echo "   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $github_repo/commits/$current_commit/"
+                  echo "   TARGET (${BASE_REF} branch):  $github_repo/commits/$target_commit/"
+                  echo "   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $github_repo/commits/$current_commit/"
                   failed_body+="$submodule_name: ❌ Commits have DIVERGED from a common ancestor"$'\n'
-                  failed_body+="   TARGET (${{ inputs.base_ref }} branch): $github_repo/commits/$target_commit/"$'\n'
-                  failed_body+="   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $github_repo/commits/$current_commit/"$'\n\n'
+                  failed_body+="   TARGET (${BASE_REF} branch): $github_repo/commits/$target_commit/"$'\n'
+                  failed_body+="   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $github_repo/commits/$current_commit/"$'\n\n'
                 else
                   echo "   Repository: $github_repo (unable to generate GitHub URLs)"
-                  echo "   TARGET (${{ inputs.base_ref }} branch): $target_commit"
-                  echo "   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $current_commit"
+                  echo "   TARGET (${BASE_REF} branch): $target_commit"
+                  echo "   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $current_commit"
                   failed_body+="$submodule_name: ❌ Commits have DIVERGED from a common ancestor"$'\n'
-                  failed_body+="   TARGET (${{ inputs.base_ref }} branch): $target_commit"$'\n'
-                  failed_body+="   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $current_commit"$'\n\n'
+                  failed_body+="   TARGET (${BASE_REF} branch): $target_commit"$'\n'
+                  failed_body+="   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $current_commit"$'\n\n'
                 fi
               else
                 echo "❌ $submodule_name: Commits have NO COMMON ANCESTOR"
@@ -178,18 +187,18 @@ jobs:
                 failed=1
                 changed=1
                 if [[ -n "$github_repo" && "$github_repo" == https://github.com/* ]]; then
-                  echo "   TARGET (${{ inputs.base_ref }} branch):  $github_repo/commits/$target_commit/"
-                  echo "   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $github_repo/commits/$current_commit/"
+                  echo "   TARGET (${BASE_REF} branch):  $github_repo/commits/$target_commit/"
+                  echo "   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $github_repo/commits/$current_commit/"
                   failed_body+="$submodule_name: ❌ Commits have NO COMMON ANCESTOR"$'\n'
-                  failed_body+="   TARGET (${{ inputs.base_ref }} branch): $github_repo/commits/$target_commit/"$'\n'
-                  failed_body+="   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $github_repo/commits/$current_commit/"$'\n\n'
+                  failed_body+="   TARGET (${BASE_REF} branch): $github_repo/commits/$target_commit/"$'\n'
+                  failed_body+="   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $github_repo/commits/$current_commit/"$'\n\n'
                 else
                   echo "   Repository: $github_repo (unable to generate GitHub URLs)"
-                  echo "   TARGET (${{ inputs.base_ref }} branch): $target_commit"
-                  echo "   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $current_commit"
+                  echo "   TARGET (${BASE_REF} branch): $target_commit"
+                  echo "   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $current_commit"
                   failed_body+="$submodule_name: ❌ Commits have NO COMMON ANCESTOR"$'\n'
-                  failed_body+="   TARGET (${{ inputs.base_ref }} branch): $target_commit"$'\n'
-                  failed_body+="   CURRENT (PR #${{ inputs.pr_number }} from ${{ inputs.head_ref }}): $current_commit"$'\n\n'
+                  failed_body+="   TARGET (${BASE_REF} branch): $target_commit"$'\n'
+                  failed_body+="   CURRENT (PR #${PR_NUMBER} from ${HEAD_REF}): $current_commit"$'\n\n'
                 fi
               fi
             fi
@@ -218,7 +227,7 @@ jobs:
           if [[ $failed -eq 1 ]]; then
             echo ""
             echo "❌ One or more submodules are not fast-forwarded"
-            echo "Please ensure submodule commits are fast-forwards of the ${{ inputs.base_ref }} branch"
+            echo "Please ensure submodule commits are fast-forwards of the ${BASE_REF} branch"
             exit 1
           fi
 
@@ -230,24 +239,34 @@ jobs:
     needs: [check]
     runs-on: ubuntu-latest
     if: always() && needs.check.outputs.changed == '1'
+    permissions:
+      contents: read
     steps:
       - name: Create comment file
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          CHECK_FAILED: ${{ needs.check.outputs.failed }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_REF: ${{ inputs.head_ref }}
+          COMMENT_BODY: ${{ needs.check.outputs.comment_body }}
+          BASE_REF: ${{ inputs.base_ref }}
         with:
           script: |
             const fs = require('fs');
+            const { CHECK_FAILED, HEAD_SHA, PR_NUMBER, HEAD_REF, COMMENT_BODY, BASE_REF } = process.env;
 
-            const failed = '${{ needs.check.outputs.failed }}' === '1';
+            const failed = CHECK_FAILED === '1';
             const title = failed ?
               '## ❌ Submodule Fast-Forward Check Failed' :
               '## ✅ Submodule Fast-Forward Check Results';
 
             const commentBody = `${title}
 
-            **Check based on commit:** ${{ inputs.head_sha }} (PR #${{ inputs.pr_number }} from \`${{ inputs.head_ref }}\`)
+            **Check based on commit:** ${HEAD_SHA} (PR #${PR_NUMBER} from \`${HEAD_REF}\`)
 
-            ${{ needs.check.outputs.comment_body }}
-            ${failed ? 'Please ensure all submodule commits are fast-forwards of the ${{ inputs.base_ref }} branch before merging.' : 'All submodule changes look good! ✨'}`;
+            ${COMMENT_BODY}
+            ${failed ? `Please ensure all submodule commits are fast-forwards of the ${BASE_REF} branch before merging.` : 'All submodule changes look good! ✨'}`;
 
             fs.writeFileSync('comment.txt', commentBody);
             console.log('Comment body written to comment.txt');
