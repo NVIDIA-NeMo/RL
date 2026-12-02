@@ -360,20 +360,19 @@ class CheckpointManager:
             ).exists()
             if is_megatron_checkpoint:
                 maybe_enable_msc(iteration_dir)
+                # Read stored keys first, not run_config.save_optim (intent only): they
+                # sit in .metadata; current MCore puts common state in rank 0's shard.
+                if (iteration_dir / "metadata.json").exists():
+                    sharded_keys = _load_megatron_sharded_metadata_keys(iteration_dir)
+                    if any(_is_megatron_optimizer_key(key) for key in sharded_keys):
+                        return weights_path, optimizer_path
+
                 common_state_dict = _load_megatron_common_state_dict(iteration_dir)
                 if "optimizer" in common_state_dict:
                     # In Megatron, optimizer_path is only a flag to indicate that the optimizer
                     # state is embedded in the weights_path. We will actually load the optimizer
                     # state from the weights_path.
                     return weights_path, optimizer_path
-
-                # Modern torch_dist checkpoints shard optimizer tensors separately
-                # from the common state. Inspect stored keys rather than trusting
-                # run_config.save_optim, which only records configuration intent.
-                if (iteration_dir / "metadata.json").exists():
-                    sharded_keys = _load_megatron_sharded_metadata_keys(iteration_dir)
-                    if any(_is_megatron_optimizer_key(key) for key in sharded_keys):
-                        return weights_path, optimizer_path
 
             warnings.warn(
                 f"Optimizer state not found at {optimizer_path} (Automodel path), and no embedded "

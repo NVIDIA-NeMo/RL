@@ -440,6 +440,11 @@ def test_get_resume_paths_detects_megatron_optimizer(
     monkeypatch.setattr(
         checkpoint_module, "_load_megatron_common_state_dict", load_common_state
     )
+    monkeypatch.setattr(
+        checkpoint_module,
+        "_load_megatron_sharded_metadata_keys",
+        MagicMock(return_value=set()),
+    )
 
     weights_path, optimizer_path = CheckpointManager.get_resume_paths(
         checkpoint_path,
@@ -577,6 +582,11 @@ def test_get_resume_paths_propagates_megatron_load_failure(
         "_load_megatron_common_state_dict",
         MagicMock(side_effect=load_error),
     )
+    monkeypatch.setattr(
+        checkpoint_module,
+        "_load_megatron_sharded_metadata_keys",
+        MagicMock(return_value=set()),
+    )
 
     with pytest.raises(type(load_error), match=str(load_error)):
         CheckpointManager.get_resume_paths(checkpoint_path)
@@ -594,10 +604,9 @@ def test_get_resume_paths_torch_dist_megatron_optimizer(
     (iteration_path / "metadata.json").touch()
     with open(iteration_path / "run_config.yaml", "w") as f:
         yaml.safe_dump({"checkpoint": {"save_optim": True}}, f)
+    load_common_state = MagicMock(side_effect=AssertionError("must not be called"))
     monkeypatch.setattr(
-        checkpoint_module,
-        "_load_megatron_common_state_dict",
-        MagicMock(return_value={"args": {}}),
+        checkpoint_module, "_load_megatron_common_state_dict", load_common_state
     )
     load_sharded_keys = MagicMock(
         return_value={
@@ -623,6 +632,7 @@ def test_get_resume_paths_torch_dist_megatron_optimizer(
     assert weights_path == expected_weights_path
     assert optimizer_path == expected_optimizer_path
     load_sharded_keys.assert_called_once_with(iteration_path)
+    load_common_state.assert_not_called()
 
 
 def test_get_resume_paths_ignores_save_optim_without_optimizer_shards(

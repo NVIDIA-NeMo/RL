@@ -219,8 +219,15 @@ def test_get_resume_paths_enables_msc_before_megatron_load(manager, monkeypatch)
         enabled_at_load.append(MultiStorageClientFeature.is_enabled())
         return {"optimizer": {}}
 
+    def fake_keys(iteration_dir):
+        enabled_at_load.append(MultiStorageClientFeature.is_enabled())
+        return set()
+
     monkeypatch.setattr(
         "nemo_rl.utils.checkpoint._load_megatron_common_state_dict", fake_load
     )
+    monkeypatch.setattr(
+        "nemo_rl.utils.checkpoint._load_megatron_sharded_metadata_keys", fake_keys
+    )
     CheckpointManager.get_resume_paths(checkpoint, model_component="value")
-    assert enabled_at_load == [True]
+    assert enabled_at_load == [True, True]
