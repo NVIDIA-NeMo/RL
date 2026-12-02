@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13.14, <3.14"
 resolution-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
@@ -15,8 +15,8 @@ overrides = [
     { name = "apache-tvm-ffi", specifier = "==0.1.11" },
     { name = "av", marker = "sys_platform == 'never'" },
     { name = "nemo-automodel", extras = ["moe"], git = "https://github.com/NVIDIA-NeMo/Automodel.git?rev=752a71ebf731f84b19ca9af5e7c242be003082bd" },
-    { name = "nemo-lens", extras = ["sdk", "aiohttp"], git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=4d045c03186b90afdc815db46b671f6a21bc7e98" },
-    { name = "numpy", specifier = ">=2.1.0,<2.5" },
+    { name = "nemo-lens", extras = ["aiohttp", "sdk"], git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=4d045c03186b90afdc815db46b671f6a21bc7e98" },
+    { name = "numpy", specifier = ">=2.1,<2.5" },
     { name = "nvidia-cublas", marker = "sys_platform != 'darwin'", specifier = "==13.5.1.27" },
     { name = "nvidia-cudnn-cu13", marker = "sys_platform != 'darwin'", specifier = "==9.26.0.51" },
     { name = "nvidia-nccl-cu13", specifier = "==2.30.7" },
@@ -24,8 +24,8 @@ overrides = [
     { name = "opencv-python-headless", marker = "sys_platform == 'never'" },
     { name = "setuptools", specifier = ">=80.10.2" },
     { name = "timm", specifier = "<=1.0.22" },
-    { name = "transformer-engine", extras = ["pytorch", "core-cu13"], specifier = "==2.19.0" },
-    { name = "transformers", specifier = "==5.18.0" },
+    { name = "transformer-engine", extras = ["core-cu13", "pytorch"], specifier = "==2.19" },
+    { name = "transformers", specifier = "==5.18" },
 ]
 
 [[manifest.dependency-metadata]]
@@ -712,6 +712,13 @@ name = "deep-ep"
 version = "1.2.1+96e3d1f"
 source = { git = "https://github.com/deepseek-ai/DeepEP.git?rev=96e3d1fc77be942438673e88b07be21d454af8a9#96e3d1fc77be942438673e88b07be21d454af8a9" }
 dependencies = [
+    { name = "ninja" },
+    { name = "packaging" },
+    { name = "torch" },
+]
+
+[package.metadata]
+requires-dist = [
     { name = "ninja" },
     { name = "packaging" },
     { name = "torch" },
@@ -1517,6 +1524,17 @@ dependencies = [
     { name = "triton" },
 ]
 
+[package.metadata]
+requires-dist = [
+    { name = "einops" },
+    { name = "ninja" },
+    { name = "packaging" },
+    { name = "setuptools", specifier = ">=61" },
+    { name = "torch" },
+    { name = "transformers" },
+    { name = "triton" },
+]
+
 [[package]]
 name = "markdown"
 version = "3.11.3"
@@ -1601,6 +1619,13 @@ name = "megatron-fsdp"
 version = "0.5.0"
 source = { git = "https://github.com/yuhezhang-ai/Megatron-LM.git?subdirectory=megatron%2Fcore%2Fdistributed%2Ffsdp%2Fsrc&rev=455389c480af6b3acdca74c7830c68b3274eb083#455389c480af6b3acdca74c7830c68b3274eb083" }
 dependencies = [
+    { name = "einops" },
+    { name = "packaging" },
+    { name = "torch" },
+]
+
+[package.metadata]
+requires-dist = [
     { name = "einops" },
     { name = "packaging" },
     { name = "torch" },
@@ -1914,6 +1939,132 @@ moe = [
     { name = "deep-ep" },
 ]
 
+[package.metadata]
+requires-dist = [
+    { name = "albumentations", marker = "extra == 'vlm-media'" },
+    { name = "alembic", marker = "extra == 'mlflow'", specifier = "!=1.10,<2" },
+    { name = "apache-tvm-ffi", marker = "extra == 'cuda'", specifier = "<=0.1.11" },
+    { name = "av", marker = "extra == 'diffusion-media'" },
+    { name = "backoff", marker = "extra == 'vlm'" },
+    { name = "bitsandbytes", marker = "extra == 'cuda-source'" },
+    { name = "boto3", marker = "extra == 's3'", specifier = ">=1.34" },
+    { name = "causal-conv1d", marker = "extra == 'cuda'" },
+    { name = "databricks-sql-connector", marker = "extra == 'delta-databricks'", specifier = ">=4.4" },
+    { name = "datasets", specifier = ">=4" },
+    { name = "decord", marker = "platform_machine == 'x86_64' and sys_platform != 'darwin' and extra == 'vlm-media'" },
+    { name = "deep-ep", marker = "extra == 'moe'", git = "https://github.com/deepseek-ai/DeepEP.git?rev=96e3d1fc77be942438673e88b07be21d454af8a9" },
+    { name = "deltalake", marker = "extra == 'delta-databricks'", specifier = ">=1" },
+    { name = "diffusers", marker = "extra == 'diffusion'", specifier = ">=0.39" },
+    { name = "ffpa-attn", marker = "extra == 'ffpa'", specifier = ">=0.2.4" },
+    { name = "flash-attn", marker = "extra == 'fa'", specifier = "<=2.8.3" },
+    { name = "flash-linear-attention", marker = "extra == 'fla'", specifier = ">=0.4.2" },
+    { name = "flashoptim", marker = "sys_platform == 'linux'", specifier = ">=0.1.3" },
+    { name = "fmha-sm100", marker = "sys_platform == 'linux' and extra == 'msa'", git = "https://github.com/MiniMax-AI/MSA.git?rev=80434d7f67877c6570ca19cac444b84bc9855dac" },
+    { name = "ftfy", marker = "extra == 'diffusion'" },
+    { name = "imageio", marker = "extra == 'diffusion'" },
+    { name = "imageio-ffmpeg", marker = "extra == 'diffusion-media'" },
+    { name = "kernels", marker = "extra == 'diffusion-kernels'" },
+    { name = "mamba-ssm", marker = "extra == 'cuda'", git = "https://github.com/akoumpa/cute-mamba.git?rev=a8b8882fa03668613f7b06831950d504a03b647a" },
+    { name = "megatron-fsdp", git = "https://github.com/yuhezhang-ai/Megatron-LM.git?subdirectory=megatron%2Fcore%2Fdistributed%2Ffsdp%2Fsrc&rev=455389c480af6b3acdca74c7830c68b3274eb083" },
+    { name = "mistral-common", marker = "extra == 'vlm'", specifier = ">=1.13" },
+    { name = "mistral-common", extras = ["audio", "hf-hub", "sentencepiece"], specifier = ">=1.13" },
+    { name = "mixture-of-kittens", marker = "python_full_version >= '3.12' and sys_platform == 'linux' and extra == 'mok'", git = "https://github.com/balasaajay/mixture-of-kittens.git?rev=5c8c32e23d71d88a851ff90dcb6c0b663e445cad" },
+    { name = "mlflow", marker = "extra == 'mlflow-full'", specifier = ">=3.16.1" },
+    { name = "mlflow-skinny", marker = "extra == 'mlflow'", specifier = ">=3.16.1" },
+    { name = "multi-storage-client", marker = "extra == 'msc'", specifier = ">=0.13" },
+    { name = "nemo-automodel", extras = ["cli", "cuda", "delta-databricks", "diffusion", "extra", "fla", "s3", "tracking", "vlm"], marker = "extra == 'all'" },
+    { name = "nemo-automodel", extras = ["cuda", "fla"], marker = "extra == 'moe'" },
+    { name = "nemo-automodel", extras = ["diffusion"], marker = "extra == 'diffusion-kernels'" },
+    { name = "nemo-automodel", extras = ["diffusion-media", "vlm-media"], marker = "extra == 'media'" },
+    { name = "nemo-automodel", extras = ["mlflow", "trackio", "wandb"], marker = "extra == 'tracking'" },
+    { name = "nemo-automodel", extras = ["wandb"], marker = "extra == 'swanlab'" },
+    { name = "nemo-run", marker = "extra == 'cli'" },
+    { name = "ninja" },
+    { name = "numba", marker = "extra == 'vlm'" },
+    { name = "numpy", marker = "extra == 'vlm'" },
+    { name = "nvidia-cudnn-frontend", extras = ["cutedsl"], marker = "extra == 'cuda'", specifier = ">=1.27" },
+    { name = "nvidia-cutlass-dsl", marker = "sys_platform == 'linux' and extra == 'msa'", specifier = "==4.6.2" },
+    { name = "nvidia-cutlass-dsl", marker = "extra == 'ffpa'", specifier = "==4.6.2" },
+    { name = "onnxscript", marker = "extra == 'cuda'", specifier = ">=0.5.6" },
+    { name = "open-clip-torch", marker = "extra == 'vlm'" },
+    { name = "opencv-python-headless", marker = "extra == 'diffusion-media'", specifier = "==4.10.0.84" },
+    { name = "opencv-python-headless", marker = "extra == 'vlm-media'", specifier = "==4.10.0.84" },
+    { name = "perceptron", marker = "extra == 'extra'" },
+    { name = "pillow", marker = "extra == 'vlm'" },
+    { name = "pyyaml" },
+    { name = "pyyaml", marker = "extra == 'cli'" },
+    { name = "quack-kernels", marker = "sys_platform == 'linux'", specifier = "==0.6.4" },
+    { name = "qwen-omni-utils", marker = "extra == 'vlm-media'" },
+    { name = "qwen-vl-utils", marker = "extra == 'vlm-media'" },
+    { name = "sentencepiece", marker = "extra == 'extra'" },
+    { name = "soundfile", marker = "extra == 'vlm'" },
+    { name = "sqlalchemy", marker = "extra == 'mlflow'", specifier = ">=1.4,<3" },
+    { name = "swanlab", marker = "extra == 'swanlab'", specifier = ">=0.10.2,<0.11" },
+    { name = "tiktoken" },
+    { name = "tile-kernels", marker = "extra == 'cuda'", specifier = "==1" },
+    { name = "tilelang", marker = "extra == 'cuda'", specifier = ">=0.1.11" },
+    { name = "timm", marker = "extra == 'vlm'", specifier = "<=1.0.22" },
+    { name = "torch", marker = "sys_platform != 'darwin' and sys_platform != 'linux'", specifier = ">=2.8", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torch", marker = "sys_platform == 'darwin'", specifier = ">=2.8", index = "https://pypi.org/simple" },
+    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.8", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "torchao", specifier = ">=0.16" },
+    { name = "torchdata" },
+    { name = "torchvision", marker = "sys_platform == 'darwin' and extra == 'diffusion'", index = "https://pypi.org/simple" },
+    { name = "torchvision", marker = "sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'diffusion'", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torchvision", marker = "sys_platform == 'linux' and extra == 'diffusion'", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "trackio", extras = ["gpu"], marker = "extra == 'trackio'", specifier = ">=0.40" },
+    { name = "transformer-engine", extras = ["pytorch"], marker = "extra == 'cuda'", specifier = ">=2.19" },
+    { name = "transformers", specifier = "==5.18" },
+    { name = "wandb", marker = "extra == 'wandb'", specifier = ">=0.30" },
+]
+provides-extras = ["diffusion", "diffusion-kernels", "cuda", "cuda-source", "extra", "fa", "ffpa", "fla", "delta-databricks", "moe", "mok", "vlm", "cli", "s3", "msc", "vlm-media", "diffusion-media", "media", "mlflow", "mlflow-full", "wandb", "trackio", "swanlab", "tracking", "msa", "all"]
+
+[package.metadata.requires-dev]
+build = [
+    { name = "packaging" },
+    { name = "psutil" },
+    { name = "setuptools" },
+    { name = "torch", marker = "sys_platform != 'darwin' and sys_platform != 'linux'", specifier = "<=2.10", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torch", marker = "sys_platform == 'darwin'", specifier = "<=2.10", index = "https://pypi.org/simple" },
+    { name = "torch", marker = "sys_platform == 'linux'", specifier = "<=2.10", index = "https://download.pytorch.org/whl/cu130" },
+]
+dev = [
+    { name = "cut-cross-entropy", git = "https://github.com/apple/ml-cross-entropy.git?rev=87a86aba72cfd2f0d8abecaf81c13c4528ea07d8" },
+    { name = "dion", marker = "platform_machine == 'x86_64' and sys_platform != 'darwin'", git = "https://github.com/microsoft/dion.git?rev=7452a5823cf9655b93c3f1d8020b4ebb2535239b" },
+    { name = "liger-kernel", marker = "platform_machine == 'x86_64' and sys_platform != 'darwin'", git = "https://github.com/linkedin/Liger-Kernel.git?rev=1f1a4b8d6a6c3c1ddb3573a46480c41cef25bde6" },
+]
+docs = [
+    { name = "myst-parser" },
+    { name = "nvidia-sphinx-theme" },
+    { name = "sphinx" },
+    { name = "sphinx-autobuild" },
+    { name = "sphinx-autodoc2" },
+    { name = "sphinx-copybutton" },
+    { name = "sphinx-design" },
+]
+linting = [
+    { name = "bandit", specifier = "~=1.9.0" },
+    { name = "import-linter", specifier = "~=2.4" },
+    { name = "pre-commit", specifier = ">=4.2" },
+    { name = "ruff", specifier = "~=0.12.0" },
+    { name = "ty", specifier = ">=0.0.91" },
+]
+magi = [{ name = "magi-attention", git = "https://github.com/SandAI-org/MagiAttention.git?rev=2ed6ff5e2b0807325eff82e29617d7c57c662353" }]
+test = [
+    { name = "coverage" },
+    { name = "onnxruntime-gpu", marker = "platform_machine == 'x86_64' and sys_platform != 'darwin'", index = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-13/pypi/simple/" },
+    { name = "peft", specifier = ">=0.20" },
+    { name = "pytest" },
+    { name = "pytest-cov", specifier = ">=7" },
+    { name = "pytest-shard" },
+    { name = "pytest-timeout" },
+    { name = "pytest-xdist", specifier = ">=3.8" },
+    { name = "ruamel-yaml" },
+    { name = "sentence-transformers", specifier = ">=5.6" },
+    { name = "swanlab", specifier = ">=0.10.2,<0.11" },
+    { name = "wandb", specifier = ">=0.30" },
+]
+
 [[package]]
 name = "nemo-lens"
 version = "0.2.0+4d045c0"
@@ -1933,6 +2084,29 @@ sdk = [
     { name = "opentelemetry-exporter-otlp-proto-grpc" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "nemo-lens", extras = ["sdk"], marker = "extra == 'aiohttp'" },
+    { name = "nemo-lens", extras = ["sdk"], marker = "extra == 'fastapi'" },
+    { name = "opentelemetry-api", specifier = ">=1.20" },
+    { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'sdk'", specifier = ">=1.20" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'sdk'", specifier = ">=1.20" },
+    { name = "opentelemetry-instrumentation-aiohttp-client", marker = "extra == 'aiohttp'", specifier = ">=0.40b0" },
+    { name = "opentelemetry-instrumentation-fastapi", marker = "extra == 'fastapi'", specifier = ">=0.40b0" },
+    { name = "opentelemetry-sdk", marker = "extra == 'sdk'", specifier = ">=1.20" },
+]
+provides-extras = ["sdk", "fastapi", "aiohttp"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "nemo-lens", extras = ["sdk"] },
+    { name = "pre-commit", specifier = ">=3" },
+    { name = "pytest", specifier = ">=7" },
+    { name = "pytest-cov", specifier = ">=4" },
+    { name = "pyyaml", specifier = ">=6" },
+    { name = "ruff", specifier = ">=0.15,<0.16" },
 ]
 
 [[package]]
@@ -1994,208 +2168,15 @@ dependencies = [
     { name = "zstandard" },
 ]
 
-[package.metadata]
-requires-dist = [
-    { name = "accelerate", specifier = ">=0.26" },
-    { name = "ai-dynamo", marker = "extra == 'vllm'", specifier = "==1.8.0.dev20261117" },
-    { name = "ai-dynamo-runtime", marker = "extra == 'vllm'", specifier = "==1.8.0.dev20261117" },
-    { name = "apache-tvm-ffi", marker = "extra == 'automodel'", specifier = "==0.1.11" },
-    { name = "apache-tvm-ffi", marker = "extra == 'mcore'", specifier = "==0.1.12" },
-    { name = "apache-tvm-ffi", marker = "extra == 'sglang'", specifier = "==0.1.11" },
-    { name = "apache-tvm-ffi", marker = "extra == 'vllm'", specifier = "==0.1.11" },
-    { name = "awscrt", specifier = ">=0.35.0" },
-    { name = "blobfile" },
-    { name = "causal-conv1d", marker = "extra == 'automodel'", git = "https://github.com/Dao-AILab/causal-conv1d?rev=4f6ae4e26ae5fe8af9372f8d312ab25cc4595223" },
-    { name = "causal-conv1d", marker = "extra == 'mcore'", git = "https://github.com/Dao-AILab/causal-conv1d?rev=4f6ae4e26ae5fe8af9372f8d312ab25cc4595223" },
-    { name = "colored", specifier = "==2.2.3" },
-    { name = "cuda-bindings", marker = "sys_platform != 'darwin'" },
-    { name = "cuda-python", marker = "extra == 'vllm'" },
-    { name = "cupy-cuda13x", marker = "extra == 'mcore'" },
-    { name = "datasets", specifier = ">=4.0.0" },
-    { name = "debugpy" },
-    { name = "deep-ep", marker = "extra == 'automodel'", git = "https://github.com/deepseek-ai/DeepEP.git?rev=17cfb817bccec3a9c247013360cc550c2bac441e" },
-    { name = "deep-ep", marker = "extra == 'mcore'", git = "https://github.com/deepseek-ai/DeepEP.git?rev=17cfb817bccec3a9c247013360cc550c2bac441e" },
-    { name = "fastokens", specifier = ">=0.2.0" },
-    { name = "flash-attn", marker = "extra == 'automodel'", specifier = "==2.8.1" },
-    { name = "flash-attn", marker = "extra == 'mcore'", specifier = "==2.8.1" },
-    { name = "flash-attn-4", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'mcore') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'mcore')", specifier = "==4.0.0b27" },
-    { name = "flash-mla", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'mcore') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'mcore')", git = "https://github.com/deepseek-ai/FlashMLA?rev=b7643bd54521f563b839b98289b5cd048c062ba2" },
-    { name = "flashinfer-cubin", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/" },
-    { name = "flashinfer-cubin", marker = "extra == 'sglang'", specifier = "==0.6.14", index = "https://flashinfer.ai/whl/" },
-    { name = "flashinfer-cubin", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/" },
-    { name = "flashinfer-jit-cache", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache", marker = "extra == 'sglang'", specifier = "==0.6.14", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm100a", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm100a", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm103a", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm103a", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm110a", marker = "platform_machine == 'aarch64' and extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm110a", marker = "platform_machine == 'aarch64' and extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm120f", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm120f", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm121a", marker = "platform_machine == 'aarch64' and extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm121a", marker = "platform_machine == 'aarch64' and extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm80", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm80", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm89", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm89", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm90a", marker = "extra == 'mcore'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm90a", marker = "extra == 'vllm'", specifier = "==0.7.2.post1", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-python", marker = "extra == 'mcore'", specifier = "==0.7.2.post1" },
-    { name = "flashinfer-python", marker = "extra == 'sglang'", specifier = "==0.6.14" },
-    { name = "flashinfer-python", marker = "extra == 'vllm'", specifier = "==0.7.2.post1" },
-    { name = "hydra-core" },
-    { name = "kernels", marker = "extra == 'sglang'", specifier = ">=0.14.1,<0.15" },
-    { name = "mamba-ssm", marker = "extra == 'automodel'", git = "https://github.com/state-spaces/mamba.git?rev=a14b1dff0454a3bc27d9eb31355dc01e4b2490ec" },
-    { name = "mamba-ssm", marker = "extra == 'mcore'", git = "https://github.com/state-spaces/mamba.git?rev=a14b1dff0454a3bc27d9eb31355dc01e4b2490ec" },
-    { name = "math-verify" },
-    { name = "matplotlib" },
-    { name = "megatron-bridge", extras = ["ssm", "te"], marker = "extra == 'mcore'", editable = "../../../../3rdparty/Megatron-Bridge-workspace/Megatron-Bridge" },
-    { name = "megatron-energon", extras = ["av-decode"], marker = "extra == 'mcore'", specifier = "~=7.3" },
-    { name = "mistral-common", marker = "extra == 'automodel'", specifier = ">=1.11.0" },
-    { name = "mlflow", specifier = ">=3.13.0" },
-    { name = "mooncake-transfer-engine-cuda13", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", specifier = "==0.3.13.post1" },
-    { name = "multi-storage-client", extras = ["boto3"], specifier = ">=0.50" },
-    { name = "nccl-extensions", marker = "sys_platform != 'darwin'", specifier = "==0.1.0" },
-    { name = "nccl4py", marker = "sys_platform != 'darwin'" },
-    { name = "nemo-automodel", extras = ["moe"], marker = "extra == 'automodel'", editable = "../../../../3rdparty/Automodel-workspace/Automodel" },
-    { name = "nemo-gym", marker = "extra == 'nemo-gym'", editable = "../../../../3rdparty/Gym-workspace/Gym" },
-    { name = "nemo-lens", extras = ["aiohttp", "fastapi", "sdk"], git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=4d045c03186b90afdc815db46b671f6a21bc7e98" },
-    { name = "ninja" },
-    { name = "nixl", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", specifier = "==1.3.0" },
-    { name = "num2words", specifier = ">=0.5.14" },
-    { name = "num2words", marker = "extra == 'vllm'", specifier = ">=0.5.14" },
-    { name = "numpy" },
-    { name = "nv-grouped-gemm", marker = "extra == 'automodel'", git = "https://github.com/fanshiqing/grouped_gemm?tag=v1.1.4.post7" },
-    { name = "nvidia-cudnn-cu13", marker = "sys_platform != 'darwin'", specifier = "==9.26.0.51" },
-    { name = "nvidia-cudnn-frontend", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'automodel') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'automodel')", specifier = "==1.25.0" },
-    { name = "nvidia-cudnn-frontend", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'sglang') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'sglang')", specifier = "==1.25.0" },
-    { name = "nvidia-cudnn-frontend", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'trtllm') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'trtllm')", specifier = "==1.25.0" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'mcore') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'mcore')", specifier = "==4.8.0" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "extra == 'vllm'", specifier = "==4.8.0" },
-    { name = "nvidia-cutlass-dsl-libs-base", marker = "extra == 'trtllm'", specifier = "==4.8.0.dev0" },
-    { name = "nvidia-cutlass-dsl-libs-core", marker = "extra == 'trtllm'", specifier = "==4.8.0.dev0" },
-    { name = "nvidia-cutlass-dsl-libs-cu12", marker = "extra == 'trtllm'", specifier = "==4.8.0.dev0" },
-    { name = "nvidia-cutlass-dsl-libs-cu13", marker = "extra == 'trtllm'", specifier = "==4.8.0.dev0" },
-    { name = "nvidia-ml-py" },
-    { name = "nvidia-modelopt", marker = "extra == 'modelopt'", git = "https://github.com/NVIDIA/Model-Optimizer?rev=cc4b76d74625b42cca1967118628b25ed326a3d1" },
-    { name = "nvidia-nvshmem-cu13", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", specifier = ">=3.6.5" },
-    { name = "nvidia-resiliency-ext", marker = "extra == 'nvrx'", git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?tag=v0.7.0" },
-    { name = "nvshmem4py-cu13", marker = "extra == 'mcore'", specifier = ">=0.2.1" },
-    { name = "nvtx" },
-    { name = "omegaconf" },
-    { name = "open-clip-torch", specifier = ">=3.2.0" },
-    { name = "pillow", specifier = ">=12.3.0" },
-    { name = "pip" },
-    { name = "plotly" },
-    { name = "pybase64" },
-    { name = "pyzmq" },
-    { name = "quack-kernels", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'mcore') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'mcore')", specifier = ">=0.6.5" },
-    { name = "ray", extras = ["default"], specifier = ">=2.58.0" },
-    { name = "rich" },
-    { name = "sentencepiece" },
-    { name = "setuptools" },
-    { name = "sglang", marker = "extra == 'sglang'", git = "https://github.com/sgl-project/sglang.git?subdirectory=python&rev=3003d70f680d41c59d1b7acbf65cb47795dfd19e" },
-    { name = "sglang-kernel", marker = "extra == 'sglang'", specifier = "==0.4.5" },
-    { name = "sglang-router", marker = "extra == 'sglang'" },
-    { name = "soundfile", specifier = ">=0.13.1" },
-    { name = "swanlab" },
-    { name = "sympy", specifier = ">=1.14.0" },
-    { name = "tensorboard" },
-    { name = "tensordict" },
-    { name = "tensorrt-llm", marker = "extra == 'trtllm'", directory = "../../../../3rdparty/TensorRT-LLM-workspace" },
-    { name = "tiktoken" },
-    { name = "tilelang", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", specifier = ">=0.1.9,<0.1.14" },
-    { name = "tilelang", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'automodel'", specifier = "==0.1.12" },
-    { name = "tilelang", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'mcore') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'mcore')", specifier = "==0.1.13" },
-    { name = "tilelang", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'sglang') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'sglang')", specifier = "==0.1.11" },
-    { name = "tilelang", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'trtllm'", specifier = "==0.1.12" },
-    { name = "tilelang", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'vllm') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'vllm')", specifier = "==0.1.12" },
-    { name = "tilelang", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'automodel'", specifier = "==0.1.11" },
-    { name = "tilelang", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'trtllm'", specifier = "==0.1.9" },
-    { name = "timm" },
-    { name = "torch", marker = "sys_platform != 'darwin'", specifier = ">=2.11,<2.15", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torch", marker = "sys_platform == 'darwin'", specifier = ">=2.11,<2.15", index = "https://pypi.org/simple" },
-    { name = "torch", marker = "sys_platform == 'darwin' and extra == 'automodel'", specifier = "==2.13.0", index = "https://pypi.org/simple" },
-    { name = "torch", marker = "sys_platform == 'darwin' and extra == 'mcore'", specifier = "==2.13.0", index = "https://pypi.org/simple" },
-    { name = "torch", marker = "sys_platform == 'darwin' and extra == 'sglang'", specifier = "==2.11.0", index = "https://pypi.org/simple" },
-    { name = "torch", marker = "sys_platform == 'darwin' and extra == 'trtllm'", specifier = "==2.13.0", index = "https://pypi.org/simple" },
-    { name = "torch", marker = "sys_platform == 'darwin' and extra == 'vllm'", specifier = "==2.14.0", index = "https://pypi.org/simple" },
-    { name = "torch", marker = "sys_platform != 'darwin' and extra == 'automodel'", specifier = "==2.13.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torch", marker = "sys_platform != 'darwin' and extra == 'mcore'", specifier = "==2.13.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torch", marker = "sys_platform != 'darwin' and extra == 'sglang'", specifier = "==2.11.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torch", marker = "sys_platform != 'darwin' and extra == 'trtllm'", specifier = "==2.13.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torch", marker = "sys_platform != 'darwin' and extra == 'vllm'", specifier = "==2.14.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torch-memory-saver", marker = "extra == 'mcore'", specifier = ">=0.0.9.post1" },
-    { name = "torchdata" },
-    { name = "torchvision", marker = "sys_platform != 'darwin'", specifier = ">=0.26,<0.30", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torchvision", marker = "sys_platform == 'darwin'", specifier = ">=0.26,<0.30", index = "https://pypi.org/simple" },
-    { name = "torchvision", marker = "sys_platform == 'darwin' and extra == 'automodel'", specifier = "==0.28.0", index = "https://pypi.org/simple" },
-    { name = "torchvision", marker = "sys_platform == 'darwin' and extra == 'mcore'", specifier = "==0.28.0", index = "https://pypi.org/simple" },
-    { name = "torchvision", marker = "sys_platform == 'darwin' and extra == 'sglang'", specifier = "==0.26.0", index = "https://pypi.org/simple" },
-    { name = "torchvision", marker = "sys_platform == 'darwin' and extra == 'trtllm'", specifier = "==0.28.0", index = "https://pypi.org/simple" },
-    { name = "torchvision", marker = "sys_platform == 'darwin' and extra == 'vllm'", specifier = "==0.29.0", index = "https://pypi.org/simple" },
-    { name = "torchvision", marker = "sys_platform != 'darwin' and extra == 'automodel'", specifier = "==0.28.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torchvision", marker = "sys_platform != 'darwin' and extra == 'mcore'", specifier = "==0.28.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torchvision", marker = "sys_platform != 'darwin' and extra == 'sglang'", specifier = "==0.26.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torchvision", marker = "sys_platform != 'darwin' and extra == 'trtllm'", specifier = "==0.28.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torchvision", marker = "sys_platform != 'darwin' and extra == 'vllm'", specifier = "==0.29.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "transferqueue", git = "https://github.com/Ascend/TransferQueue.git?rev=05d4cc3377bee9b0f2897bbb90914ee20c0aea39" },
-    { name = "transformer-engine", extras = ["core-cu13", "pytorch"], marker = "extra == 'automodel'", git = "https://github.com/NVIDIA/TransformerEngine.git?rev=v2.14.1" },
-    { name = "transformers", specifier = ">=5.5.0,<=5.16.1" },
-    { name = "transformers", marker = "extra == 'automodel'", specifier = "==5.12.1" },
-    { name = "transformers", marker = "extra == 'mcore'", specifier = "==5.16.1" },
-    { name = "transformers", marker = "extra == 'sglang'", specifier = "==5.12.1" },
-    { name = "transformers", marker = "extra == 'trtllm'", specifier = "==5.5.4" },
-    { name = "transformers", marker = "extra == 'vllm'", specifier = "==5.16.1" },
-    { name = "triton", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "vllm", marker = "extra == 'vllm'", specifier = "==0.33.0" },
-    { name = "wandb", specifier = ">=0.30.0" },
-    { name = "zstandard" },
-]
-provides-extras = ["automodel", "vllm", "sglang", "mcore", "trtllm", "modelopt", "nvrx", "nemo-gym"]
-
-[package.metadata.requires-dev]
-build = [
-    { name = "einops" },
-    { name = "hatchling" },
-    { name = "packaging" },
-    { name = "psutil" },
-    { name = "pybind11" },
-    { name = "setuptools" },
-    { name = "torch", marker = "sys_platform != 'darwin'", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torch", marker = "sys_platform == 'darwin'", index = "https://pypi.org/simple" },
-]
-dev = [
-    { name = "pre-commit", specifier = ">=4.2.0" },
-    { name = "pyrefly", specifier = "==1.4.0" },
-    { name = "ruff", specifier = "==0.9.9" },
-    { name = "types-pyyaml" },
-    { name = "types-requests" },
-]
-docs = [
-    { name = "gitpython", specifier = ">=3.1.45" },
-    { name = "myst-parser" },
-    { name = "nvidia-sphinx-theme" },
-    { name = "python-dotenv" },
-    { name = "sphinx" },
-    { name = "sphinx-autobuild" },
-    { name = "sphinx-autodoc2" },
-    { name = "sphinx-copybutton" },
-    { name = "sphinx-design" },
-    { name = "sphinx-reredirects" },
-    { name = "sphinxcontrib-mermaid" },
-    { name = "swagger-plugin-for-sphinx" },
-]
-test = [
-    { name = "pytest", specifier = ">=8.4.2" },
-    { name = "pytest-asyncio" },
-    { name = "pytest-cov" },
-    { name = "pytest-shard" },
-    { name = "pytest-testmon" },
-    { name = "pytest-timeout" },
-]
+[package.optional-dependencies]
+automodel = []
+mcore = []
+modelopt = []
+nemo-gym = []
+nvrx = []
+sglang = []
+trtllm = []
+vllm = []
 
 [[package]]
 name = "nemo-text-processing"
@@ -2223,7 +2204,7 @@ wheels = [
 
 [[package]]
 name = "nemo-toolkit"
-version = "3.1.0+ab47d17de7"
+version = "3.1.0+ab47d17de"
 source = { git = "https://github.com/NVIDIA-NeMo/Speech.git?rev=ab47d17de7953fe1182ce1cbaab12a34fdf474f7#ab47d17de7953fe1182ce1cbaab12a34fdf474f7" }
 dependencies = [
     { name = "aistore" },
@@ -2279,6 +2260,285 @@ speechlm2 = [
     { name = "whisper-normalizer" },
 ]
 
+[package.metadata]
+requires-dist = [
+    { name = "aistore" },
+    { name = "braceexpand", marker = "extra == 'all'" },
+    { name = "braceexpand", marker = "extra == 'asr'" },
+    { name = "braceexpand", marker = "extra == 'asr-only'" },
+    { name = "braceexpand", marker = "extra == 'speechlm2'" },
+    { name = "braceexpand", marker = "extra == 'tts'" },
+    { name = "causal-conv1d", marker = "extra == 'compiled'", specifier = "==1.6.2.post1" },
+    { name = "causal-conv1d", marker = "extra == 'compiled-a100'", specifier = "==1.6.2.post1" },
+    { name = "cuda-bindings", marker = "sys_platform != 'darwin'" },
+    { name = "cuda-python", marker = "sys_platform != 'darwin' and extra == 'cu12'", specifier = ">=12,<13" },
+    { name = "cuda-python", marker = "sys_platform != 'darwin' and extra == 'cu13'", specifier = ">=13,<14" },
+    { name = "cut-cross-entropy", marker = "extra == 'compiled'", git = "https://github.com/apple/ml-cross-entropy.git?rev=87a86aba72cfd2f0d8abecaf81c13c4528ea07d8" },
+    { name = "cut-cross-entropy", marker = "extra == 'compiled-a100'", git = "https://github.com/apple/ml-cross-entropy.git?rev=87a86aba72cfd2f0d8abecaf81c13c4528ea07d8" },
+    { name = "datasets", marker = "extra == 'all'", specifier = ">=3.2" },
+    { name = "datasets", marker = "extra == 'asr'", specifier = ">=3.2" },
+    { name = "datasets", marker = "extra == 'audio'", specifier = ">=3.2" },
+    { name = "datasets", marker = "extra == 'common'", specifier = ">=3.2" },
+    { name = "datasets", marker = "extra == 'common-only'", specifier = ">=3.2" },
+    { name = "datasets", marker = "extra == 'speechlm2'", specifier = ">=3.2" },
+    { name = "datasets", marker = "extra == 'tts'", specifier = ">=3.2" },
+    { name = "deep-ep", marker = "extra == 'compiled'", git = "https://github.com/deepseek-ai/DeepEP.git?rev=7febc6e25660af0f54d95dd781ecdcd62265ecca" },
+    { name = "einops", marker = "extra == 'all'" },
+    { name = "einops", marker = "extra == 'asr'" },
+    { name = "einops", marker = "extra == 'asr-only'" },
+    { name = "einops", marker = "extra == 'audio'" },
+    { name = "einops", marker = "extra == 'common'" },
+    { name = "einops", marker = "extra == 'common-only'" },
+    { name = "einops", marker = "extra == 'speechlm2'" },
+    { name = "einops", marker = "extra == 'tts'" },
+    { name = "flash-attn", marker = "extra == 'compiled'", specifier = "==2.8.3" },
+    { name = "flash-attn", marker = "extra == 'compiled-a100'", specifier = "==2.8.3" },
+    { name = "flashoptim", marker = "extra == 'all'" },
+    { name = "flashoptim", marker = "extra == 'speechlm2'" },
+    { name = "flashoptim", marker = "extra == 'speechlm2-only'" },
+    { name = "huggingface-hub", specifier = ">=0.24" },
+    { name = "hydra-core", marker = "extra == 'all'", specifier = ">=1.3.8,<1.4" },
+    { name = "hydra-core", marker = "extra == 'asr'", specifier = ">=1.3.8,<1.4" },
+    { name = "hydra-core", marker = "extra == 'audio'", specifier = ">=1.3.8,<1.4" },
+    { name = "hydra-core", marker = "extra == 'common'", specifier = ">=1.3.8,<1.4" },
+    { name = "hydra-core", marker = "extra == 'core'", specifier = ">=1.3.8,<1.4" },
+    { name = "hydra-core", marker = "extra == 'lightning'", specifier = ">=1.3.8,<1.4" },
+    { name = "hydra-core", marker = "extra == 'speechlm2'", specifier = ">=1.3.8,<1.4" },
+    { name = "hydra-core", marker = "extra == 'tts'", specifier = ">=1.3.8,<1.4" },
+    { name = "janome", marker = "extra == 'all'" },
+    { name = "janome", marker = "extra == 'speechlm2'" },
+    { name = "janome", marker = "extra == 'tts'" },
+    { name = "jieba", marker = "extra == 'all'" },
+    { name = "jieba", marker = "extra == 'speechlm2'" },
+    { name = "jieba", marker = "extra == 'tts'" },
+    { name = "kaldialign", marker = "extra == 'all'" },
+    { name = "kaldialign", marker = "extra == 'asr'" },
+    { name = "kaldialign", marker = "extra == 'asr-only'" },
+    { name = "kaldialign", marker = "extra == 'speechlm2'" },
+    { name = "kaldialign", marker = "extra == 'tts'" },
+    { name = "lhotse", marker = "extra == 'all'", specifier = "==2a6" },
+    { name = "lhotse", marker = "extra == 'asr'", specifier = "==2a6" },
+    { name = "lhotse", marker = "extra == 'asr-only'", specifier = "==2a6" },
+    { name = "lhotse", marker = "extra == 'audio'", specifier = "==2a6" },
+    { name = "lhotse", marker = "extra == 'speechlm2'", specifier = "==2a6" },
+    { name = "lhotse", marker = "extra == 'tts'", specifier = "==2a6" },
+    { name = "librosa", marker = "extra == 'all'", specifier = ">=0.10.1" },
+    { name = "librosa", marker = "extra == 'asr'", specifier = ">=0.10.1" },
+    { name = "librosa", marker = "extra == 'asr-only'", specifier = ">=0.10.1" },
+    { name = "librosa", marker = "extra == 'audio'", specifier = ">=0.10" },
+    { name = "librosa", marker = "extra == 'speechlm2'", specifier = ">=0.10.1" },
+    { name = "librosa", marker = "extra == 'tts'", specifier = ">=0.10.1" },
+    { name = "lightning", marker = "extra == 'all'", specifier = ">=2.6.6,<2.7" },
+    { name = "lightning", marker = "extra == 'asr'", specifier = ">=2.6.6,<2.7" },
+    { name = "lightning", marker = "extra == 'audio'", specifier = ">=2.6.6,<2.7" },
+    { name = "lightning", marker = "extra == 'common'", specifier = ">=2.6.6,<2.7" },
+    { name = "lightning", marker = "extra == 'core'", specifier = ">=2.6.6,<2.7" },
+    { name = "lightning", marker = "extra == 'lightning'", specifier = ">=2.6.6,<2.7" },
+    { name = "lightning", marker = "extra == 'speechlm2'", specifier = ">=2.6.6,<2.7" },
+    { name = "lightning", marker = "extra == 'tts'", specifier = ">=2.6.6,<2.7" },
+    { name = "mamba-ssm", marker = "extra == 'compiled'", specifier = "==2.3.2.post1" },
+    { name = "mamba-ssm", marker = "extra == 'compiled-a100'", specifier = "==2.3.2.post1" },
+    { name = "matplotlib", marker = "extra == 'all'" },
+    { name = "matplotlib", marker = "extra == 'audio'" },
+    { name = "matplotlib", marker = "extra == 'speechlm2'" },
+    { name = "matplotlib", marker = "extra == 'tts'" },
+    { name = "nemo-automodel", marker = "extra == 'all'", git = "https://github.com/NVIDIA-NeMo/Automodel.git?rev=309a10098e3ea3d9b79d4b96fa397db40908b751" },
+    { name = "nemo-automodel", marker = "extra == 'speechlm2'", git = "https://github.com/NVIDIA-NeMo/Automodel.git?rev=309a10098e3ea3d9b79d4b96fa397db40908b751" },
+    { name = "nemo-automodel", marker = "extra == 'speechlm2-only'", git = "https://github.com/NVIDIA-NeMo/Automodel.git?rev=309a10098e3ea3d9b79d4b96fa397db40908b751" },
+    { name = "nemo-text-processing", marker = "'aarch' not in platform_machine and 'arm' not in platform_machine and sys_platform != 'darwin' and extra == 'all'" },
+    { name = "nemo-text-processing", marker = "'aarch' not in platform_machine and 'arm' not in platform_machine and sys_platform != 'darwin' and extra == 'speechlm2'" },
+    { name = "nemo-text-processing", marker = "'aarch' not in platform_machine and 'arm' not in platform_machine and sys_platform != 'darwin' and extra == 'tts'" },
+    { name = "nltk", marker = "extra == 'all'" },
+    { name = "nltk", marker = "extra == 'speechlm2'" },
+    { name = "nltk", marker = "extra == 'tts'" },
+    { name = "numba", marker = "sys_platform == 'darwin'" },
+    { name = "numba-cuda", extras = ["cu12"], marker = "sys_platform != 'darwin' and extra == 'cu12'" },
+    { name = "numba-cuda", extras = ["cu13"], marker = "sys_platform != 'darwin' and extra == 'cu13'" },
+    { name = "numpy", specifier = ">=1.22" },
+    { name = "nv-grouped-gemm", marker = "extra == 'compiled'", specifier = "==1.1.4.post8" },
+    { name = "nv-grouped-gemm", marker = "extra == 'compiled-a100'", specifier = "==1.1.4.post8" },
+    { name = "nv-one-logger-core", marker = "extra == 'all'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-core", marker = "extra == 'asr'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-core", marker = "extra == 'audio'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-core", marker = "extra == 'common'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-core", marker = "extra == 'core'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-core", marker = "extra == 'lightning'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-core", marker = "extra == 'speechlm2'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-core", marker = "extra == 'tts'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'all'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'asr'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'audio'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'common'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'core'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'lightning'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'speechlm2'", specifier = ">=2.3.1" },
+    { name = "nv-one-logger-training-telemetry", marker = "extra == 'tts'", specifier = ">=2.3.1" },
+    { name = "omegaconf", marker = "extra == 'all'", specifier = ">=2.3,<2.4" },
+    { name = "omegaconf", marker = "extra == 'asr'", specifier = ">=2.3,<2.4" },
+    { name = "omegaconf", marker = "extra == 'audio'", specifier = ">=2.3,<2.4" },
+    { name = "omegaconf", marker = "extra == 'common'", specifier = ">=2.3,<2.4" },
+    { name = "omegaconf", marker = "extra == 'core'", specifier = ">=2.3,<2.4" },
+    { name = "omegaconf", marker = "extra == 'lightning'", specifier = ">=2.3,<2.4" },
+    { name = "omegaconf", marker = "extra == 'speechlm2'", specifier = ">=2.3,<2.4" },
+    { name = "omegaconf", marker = "extra == 'tts'", specifier = ">=2.3,<2.4" },
+    { name = "onnx", specifier = ">=1.7" },
+    { name = "onnx-ir", marker = "extra == 'compiled'", specifier = "==0.2.1" },
+    { name = "onnx-ir", marker = "extra == 'compiled-a100'", specifier = "==0.2.1" },
+    { name = "onnxscript", marker = "extra == 'compiled'", specifier = "==0.7" },
+    { name = "onnxscript", marker = "extra == 'compiled-a100'", specifier = "==0.7" },
+    { name = "packaging", marker = "extra == 'all'" },
+    { name = "packaging", marker = "extra == 'asr'" },
+    { name = "packaging", marker = "extra == 'asr-only'" },
+    { name = "packaging", marker = "extra == 'speechlm2'" },
+    { name = "packaging", marker = "extra == 'tts'" },
+    { name = "pandas", marker = "extra == 'all'" },
+    { name = "pandas", marker = "extra == 'asr'" },
+    { name = "pandas", marker = "extra == 'audio'" },
+    { name = "pandas", marker = "extra == 'common'" },
+    { name = "pandas", marker = "extra == 'common-only'" },
+    { name = "pandas", marker = "extra == 'speechlm2'" },
+    { name = "pandas", marker = "extra == 'tts'" },
+    { name = "peft", marker = "extra == 'all'", specifier = ">=0.18.1" },
+    { name = "peft", marker = "extra == 'speechlm2'", specifier = ">=0.18.1" },
+    { name = "peft", marker = "extra == 'speechlm2-only'", specifier = ">=0.18.1" },
+    { name = "peft", marker = "extra == 'vllm'", specifier = ">=0.18.1" },
+    { name = "pesq", marker = "(platform_machine != 'x86_64' and extra == 'all') or (sys_platform != 'darwin' and extra == 'all')" },
+    { name = "pesq", marker = "(platform_machine != 'x86_64' and extra == 'audio') or (sys_platform != 'darwin' and extra == 'audio')" },
+    { name = "pyopenjtalk", marker = "extra == 'all'" },
+    { name = "pyopenjtalk", marker = "extra == 'speechlm2'" },
+    { name = "pyopenjtalk", marker = "extra == 'tts'" },
+    { name = "pypinyin", marker = "extra == 'all'" },
+    { name = "pypinyin", marker = "extra == 'speechlm2'" },
+    { name = "pypinyin", marker = "extra == 'tts'" },
+    { name = "pypinyin-dict", marker = "extra == 'all'" },
+    { name = "pypinyin-dict", marker = "extra == 'speechlm2'" },
+    { name = "pypinyin-dict", marker = "extra == 'tts'" },
+    { name = "pystoi", marker = "extra == 'all'" },
+    { name = "pystoi", marker = "extra == 'audio'" },
+    { name = "pytorch-lightning", marker = "extra == 'all'", specifier = ">=2.6.6,<2.7" },
+    { name = "pytorch-lightning", marker = "extra == 'asr'", specifier = ">=2.6.6,<2.7" },
+    { name = "pytorch-lightning", marker = "extra == 'audio'", specifier = ">=2.6.6,<2.7" },
+    { name = "pytorch-lightning", marker = "extra == 'common'", specifier = ">=2.6.6,<2.7" },
+    { name = "pytorch-lightning", marker = "extra == 'core'", specifier = ">=2.6.6,<2.7" },
+    { name = "pytorch-lightning", marker = "extra == 'lightning'", specifier = ">=2.6.6,<2.7" },
+    { name = "pytorch-lightning", marker = "extra == 'speechlm2'", specifier = ">=2.6.6,<2.7" },
+    { name = "pytorch-lightning", marker = "extra == 'tts'", specifier = ">=2.6.6,<2.7" },
+    { name = "sacrebleu", marker = "extra == 'all'" },
+    { name = "sacrebleu", marker = "extra == 'asr'" },
+    { name = "sacrebleu", marker = "extra == 'asr-only'" },
+    { name = "sacrebleu", marker = "extra == 'speechlm2'" },
+    { name = "sacrebleu", marker = "extra == 'tts'" },
+    { name = "scikit-learn" },
+    { name = "scipy", marker = "extra == 'all'", specifier = ">=0.14" },
+    { name = "scipy", marker = "extra == 'asr'", specifier = ">=0.14" },
+    { name = "scipy", marker = "extra == 'asr-only'", specifier = ">=0.14" },
+    { name = "scipy", marker = "extra == 'audio'", specifier = ">=0.14" },
+    { name = "scipy", marker = "extra == 'speechlm2'", specifier = ">=0.14" },
+    { name = "scipy", marker = "extra == 'tts'", specifier = ">=0.14" },
+    { name = "sentencepiece", marker = "extra == 'all'", specifier = "<1" },
+    { name = "sentencepiece", marker = "extra == 'asr'", specifier = "<1" },
+    { name = "sentencepiece", marker = "extra == 'audio'", specifier = "<1" },
+    { name = "sentencepiece", marker = "extra == 'common'", specifier = "<1" },
+    { name = "sentencepiece", marker = "extra == 'common-only'", specifier = "<1" },
+    { name = "sentencepiece", marker = "extra == 'speechlm2'", specifier = "<1" },
+    { name = "sentencepiece", marker = "extra == 'tts'", specifier = "<1" },
+    { name = "setuptools", specifier = ">=70" },
+    { name = "smart-open" },
+    { name = "soundfile", marker = "extra == 'all'" },
+    { name = "soundfile", marker = "extra == 'asr'" },
+    { name = "soundfile", marker = "extra == 'asr-only'" },
+    { name = "soundfile", marker = "extra == 'audio'" },
+    { name = "soundfile", marker = "extra == 'speechlm2'" },
+    { name = "soundfile", marker = "extra == 'tts'" },
+    { name = "tensorboard" },
+    { name = "text-unidecode" },
+    { name = "torch", marker = "sys_platform != 'darwin' and sys_platform != 'linux'", specifier = ">=2.7", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torch", marker = "sys_platform == 'darwin'", specifier = ">=2.7", index = "https://pypi.org/simple" },
+    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.7" },
+    { name = "torch", marker = "sys_platform == 'linux' and extra == 'cu12'", specifier = "==2.11+cu129", index = "https://download.pytorch.org/whl/cu129", conflict = { package = "nemo-toolkit", extra = "cu12" } },
+    { name = "torch", marker = "sys_platform == 'linux' and extra == 'cu13'", specifier = "==2.12+cu132", index = "https://download.pytorch.org/whl/cu132", conflict = { package = "nemo-toolkit", extra = "cu13" } },
+    { name = "torchmetrics", marker = "extra == 'all'", specifier = ">=0.11" },
+    { name = "torchmetrics", marker = "extra == 'asr'", specifier = ">=0.11" },
+    { name = "torchmetrics", marker = "extra == 'audio'", specifier = ">=0.11" },
+    { name = "torchmetrics", marker = "extra == 'common'", specifier = ">=0.11" },
+    { name = "torchmetrics", marker = "extra == 'core'", specifier = ">=0.11" },
+    { name = "torchmetrics", marker = "extra == 'lightning'", specifier = ">=0.11" },
+    { name = "torchmetrics", marker = "extra == 'speechlm2'", specifier = ">=0.11" },
+    { name = "torchmetrics", marker = "extra == 'tts'", specifier = ">=0.11" },
+    { name = "tqdm", specifier = ">=4.41" },
+    { name = "transformer-engine", extras = ["core-cu12", "pytorch"], marker = "extra == 'compiled-a100'", git = "https://github.com/NVIDIA/TransformerEngine.git?tag=v2.15" },
+    { name = "transformer-engine", extras = ["core-cu13", "pytorch"], marker = "extra == 'compiled'", git = "https://github.com/NVIDIA/TransformerEngine.git?tag=v2.15" },
+    { name = "transformers", marker = "extra == 'all'" },
+    { name = "transformers", marker = "extra == 'asr'" },
+    { name = "transformers", marker = "extra == 'audio'" },
+    { name = "transformers", marker = "extra == 'common'" },
+    { name = "transformers", marker = "extra == 'core'" },
+    { name = "transformers", marker = "extra == 'lightning'" },
+    { name = "transformers", marker = "extra == 'speechlm2'" },
+    { name = "transformers", marker = "extra == 'tts'" },
+    { name = "vllm", marker = "python_full_version >= '3.11' and sys_platform == 'linux' and extra == 'vllm'", specifier = "==0.33" },
+    { name = "wandb", marker = "extra == 'all'" },
+    { name = "wandb", marker = "extra == 'asr'" },
+    { name = "wandb", marker = "extra == 'audio'" },
+    { name = "wandb", marker = "extra == 'common'" },
+    { name = "wandb", marker = "extra == 'core'" },
+    { name = "wandb", marker = "extra == 'lightning'" },
+    { name = "wandb", marker = "extra == 'speechlm2'" },
+    { name = "wandb", marker = "extra == 'tts'" },
+    { name = "webdataset", marker = "extra == 'all'", specifier = ">=0.2.86" },
+    { name = "webdataset", marker = "extra == 'asr'", specifier = ">=0.2.86" },
+    { name = "webdataset", marker = "extra == 'audio'", specifier = ">=0.2.86" },
+    { name = "webdataset", marker = "extra == 'common'", specifier = ">=0.2.86" },
+    { name = "webdataset", marker = "extra == 'core'", specifier = ">=0.2.86" },
+    { name = "webdataset", marker = "extra == 'lightning'", specifier = ">=0.2.86" },
+    { name = "webdataset", marker = "extra == 'speechlm2'", specifier = ">=0.2.86" },
+    { name = "webdataset", marker = "extra == 'tts'", specifier = ">=0.2.86" },
+    { name = "whisper-normalizer", marker = "extra == 'all'" },
+    { name = "whisper-normalizer", marker = "extra == 'asr'" },
+    { name = "whisper-normalizer", marker = "extra == 'asr-only'" },
+    { name = "whisper-normalizer", marker = "extra == 'speechlm2'" },
+    { name = "whisper-normalizer", marker = "extra == 'tts'" },
+    { name = "wrapt" },
+]
+provides-extras = ["core", "lightning", "common-only", "asr-only", "tts", "audio", "speechlm2-only", "vllm", "all", "cu12", "cu13", "compiled", "compiled-a100", "common", "asr", "speechlm2"]
+
+[package.metadata.requires-dev]
+docs = [
+    { name = "boto3" },
+    { name = "jinja2" },
+    { name = "latexcodec" },
+    { name = "myst-parser", specifier = ">=4.0.1" },
+    { name = "numpy" },
+    { name = "nvidia-sphinx-theme", specifier = ">=0.0.8" },
+    { name = "pydata-sphinx-theme" },
+    { name = "sphinx", specifier = ">=8.1.3" },
+    { name = "sphinx-autobuild", specifier = ">=2024.10.3" },
+    { name = "sphinx-autodoc2", specifier = ">=0.5" },
+    { name = "sphinx-book-theme" },
+    { name = "sphinx-copybutton", specifier = ">=0.5.2" },
+    { name = "sphinxcontrib-bibtex" },
+    { name = "sphinxcontrib-mermaid" },
+    { name = "sphinxext-opengraph" },
+    { name = "urllib3" },
+    { name = "wrapt" },
+]
+test = [
+    { name = "black", specifier = ">=26.3.1" },
+    { name = "click", specifier = ">=8.1" },
+    { name = "coverage" },
+    { name = "isort", specifier = ">5.1,<6" },
+    { name = "parameterized" },
+    { name = "pytest" },
+    { name = "pytest-httpserver" },
+    { name = "pytest-mock" },
+    { name = "pytest-runner" },
+    { name = "pytest-shard" },
+    { name = "pytest-timeout" },
+    { name = "starlette" },
+    { name = "wandb" },
+    { name = "wrapt" },
+]
+
 [[package]]
 name = "networkx"
 version = "3.7"
@@ -2302,40 +2562,40 @@ wheels = [
 
 [[package]]
 name = "nixl"
-version = "1.3.0"
+version = "1.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "nixl-cu12" },
     { name = "nixl-cu13" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fa/a8/1e956af6efd181f44d0a94bfc9d883f1b19788467357018fbffe1fbe7a2d/nixl-1.3.0-py3-none-any.whl", hash = "sha256:000e2852040bce7863420c98f2c8ca675dc24066099c746fdbfe2bed3593ec9e", size = 10297, upload-time = "2026-06-15T23:22:51.093Z" },
+    { url = "https://files.pythonhosted.org/packages/07/25/670a0913285e12d3682520ecb10e50fb4fc01cbbb107e192a6666b6f5731/nixl-1.5.2-py3-none-any.whl", hash = "sha256:e4ef5e16f60be11622030e23333387bd73101102fc9f62efa1c99021d51550a6", size = 11806, upload-time = "2026-10-29T19:48:26.861Z" },
 ]
 
 [[package]]
 name = "nixl-cu12"
-version = "1.3.0"
+version = "1.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "torch" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/f8/9ac816a23a35da5c79ce1e1da80933a013112073a00f4da52eb576a3ee68/nixl_cu12-1.3.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:9a275d532ddb45ecdc5af00f7f47f8945a027d9a1c7a3184d688e151764da2dc", size = 49104015, upload-time = "2026-06-15T23:17:23.474Z" },
-    { url = "https://files.pythonhosted.org/packages/cf/1a/2c11c42f71c0acf164c953291ec28297caeab02f571d9a97e7eca2034b3b/nixl_cu12-1.3.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:60eef38ee2b62957de8ba7d3178618b8bb099663bfd111cb19174b5010c7bd77", size = 50558141, upload-time = "2026-06-15T23:15:00.616Z" },
+    { url = "https://files.pythonhosted.org/packages/de/59/b2b4776d3e3b879b403d51bc312cba7f7bbda47ca3764675f646171fad73/nixl_cu12-1.5.2-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:deb477622a1e82326030d658563340c1e36102d6c6241f9689912ef540028aa4", size = 66932281, upload-time = "2026-10-29T19:47:12.454Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/d0/530d7357df5c4fa664bb417d83a08c4f0658e60f07b235bd866f822295a2/nixl_cu12-1.5.2-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:dd9301bc09038d543c14e8dc77f915d7c57294e4f722febc03ff56643611db2e", size = 68655754, upload-time = "2026-10-29T19:44:14.509Z" },
 ]
 
 [[package]]
 name = "nixl-cu13"
-version = "1.3.0"
+version = "1.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "torch" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ea/ff/9f462e977a40128c088bdc698ab855635caa5d7511fca245365ebf5d5e45/nixl_cu13-1.3.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:7c42f8546cfbe4595669212d4bbf596590f61494f0ae1a3bfbd3fb4fe4abf84f", size = 43678469, upload-time = "2026-06-15T23:21:58.728Z" },
-    { url = "https://files.pythonhosted.org/packages/67/96/d01c466193e88fcc4afeb2dc29ff35512b4af497db7a2e76e95f3f75b821/nixl_cu13-1.3.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:2363d3922402f7f3b7302254c3b44cc71520e5ad6a9dc43898fa59a6ee0620a3", size = 45134021, upload-time = "2026-06-15T23:19:50.763Z" },
+    { url = "https://files.pythonhosted.org/packages/00/d9/1ba9016611e3f9d773ed55fbf37fc6bb92c0d0dac6386f37e7228c76cdd1/nixl_cu13-1.5.2-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:ac83c16b59aa0027c0604ad636bd5b8a172512db09af73038be8fefdb3eca16c", size = 75548014, upload-time = "2026-10-29T19:46:56.288Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/be/e398acacfbd26dba4c720215942681746418b2999013f8a7116744f6a4b8/nixl_cu13-1.5.2-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:f1137c583df7f98997e411f386286c045b7e5c251c08198ce4f55e3f2b464fc5", size = 77375091, upload-time = "2026-10-29T19:43:42.902Z" },
 ]
 
 [[package]]
@@ -3937,20 +4197,11 @@ dependencies = [
     { name = "nemo-rl" },
 ]
 
-[package.metadata]
-requires-dist = [{ name = "nemo-rl", editable = "../../../../" }]
-
-[package.metadata.requires-dev]
-test = [
-    { name = "pytest", specifier = ">=7.0.0" },
-    { name = "pytest-cov" },
-    { name = "pytest-timeout" },
-]
-
 [[package]]
 name = "speechlm-gspo-policy-env"
 version = "0.1.0"
 source = { virtual = "." }
+default-groups = ["build"]
 dependencies = [
     { name = "causal-conv1d" },
     { name = "deep-ep" },
@@ -3969,35 +4220,6 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
-build = [
-    { name = "einops" },
-    { name = "ninja" },
-    { name = "packaging" },
-    { name = "psutil" },
-    { name = "pybind11" },
-    { name = "setuptools" },
-    { name = "wheel" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "causal-conv1d", specifier = "==1.6.0" },
-    { name = "deep-ep", git = "https://github.com/deepseek-ai/DeepEP.git?rev=96e3d1fc77be942438673e88b07be21d454af8a9" },
-    { name = "mamba-ssm", git = "https://github.com/akoumpa/cute-mamba.git?rev=a8b8882fa03668613f7b06831950d504a03b647a" },
-    { name = "megatron-fsdp", git = "https://github.com/yuhezhang-ai/Megatron-LM.git?subdirectory=megatron%2Fcore%2Fdistributed%2Ffsdp%2Fsrc&rev=455389c480af6b3acdca74c7830c68b3274eb083" },
-    { name = "nemo-automodel", extras = ["moe"], git = "https://github.com/NVIDIA-NeMo/Automodel.git?rev=752a71ebf731f84b19ca9af5e7c242be003082bd" },
-    { name = "nemo-rl", editable = "../../../../" },
-    { name = "nemo-toolkit", extras = ["speechlm2"], git = "https://github.com/NVIDIA-NeMo/Speech.git?rev=ab47d17de7953fe1182ce1cbaab12a34fdf474f7" },
-    { name = "speechlm-gspo", editable = "../../" },
-    { name = "tilelang", marker = "platform_machine == 'x86_64'", specifier = "==0.1.11" },
-    { name = "torch", specifier = "==2.13.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "torchvision", specifier = "==0.28.0", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "transformer-engine", extras = ["pytorch", "core-cu13"], specifier = "==2.19.0" },
-    { name = "transformers", specifier = "==5.18.0" },
-    { name = "whisper-normalizer" },
-]
-
-[package.metadata.requires-dev]
 build = [
     { name = "einops" },
     { name = "ninja" },
@@ -4448,6 +4670,28 @@ dependencies = [
     { name = "ray", extra = ["default"] },
     { name = "tensordict" },
 ]
+
+[package.metadata]
+requires-dist = [
+    { name = "build", marker = "extra == 'build'" },
+    { name = "cuda-python", marker = "extra == 'mooncake'" },
+    { name = "flake8", marker = "extra == 'test'" },
+    { name = "hydra-core" },
+    { name = "mooncake-transfer-engine", marker = "extra == 'mooncake'", specifier = ">=0.3.10.post2" },
+    { name = "msgspec" },
+    { name = "numpy" },
+    { name = "omegaconf" },
+    { name = "openyuanrong-datasystem", marker = "extra == 'yuanrong'" },
+    { name = "prometheus-client", specifier = ">=0.20" },
+    { name = "psutil" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=7" },
+    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.20" },
+    { name = "pytest-mock", marker = "extra == 'test'" },
+    { name = "pyzmq" },
+    { name = "ray", extras = ["default"] },
+    { name = "tensordict", specifier = ">=0.10" },
+]
+provides-extras = ["build", "test", "yuanrong", "mooncake"]
 
 [[package]]
 name = "transformer-engine"
