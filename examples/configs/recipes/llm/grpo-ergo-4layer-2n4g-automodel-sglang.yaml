@@ -1,0 +1,94 @@
+# Ergo (Amazon-FMR/Ergo-bf16) first-4-layer GRPO bring-up: Automodel policy + SGLang rollouts on 2 GB200 nodes.
+# Layers 0-3 of the real weights (1 dense + 3 MoE blocks, 256 experts) are not a coherent model, so rewards are
+# 0 and every response runs to max_new_tokens. Checks plumbing: Ergo load in both stacks, rollout, refit
+# (torch 2.13 trainer -> torch 2.14.1 server) and train/serve logprob agreement (Generation KL error ~0.002
+# on every step). Build the 4-layer view with tools/ergo/make_layer_view.py.
+defaults: ../../grpo_math_1B_sglang.yaml
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 4
+  max_num_steps: 3
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+checkpointing:
+  enabled: false
+  checkpoint_dir: results/grpo-ergo-4layer-2n4g-automodel-sglang
+policy:
+  model_name: /path/to/ergo-bf16-4layers
+  tokenizer:
+    name: ${policy.model_name}
+  precision: bfloat16
+  # NeMo RL keeps FP32 master weights with BF16 FSDP params; Ergo casts branch inputs to
+  # compute_dtype (defaults to config.dtype = FP32), so pin it to BF16 like the Ergo SFT recipes.
+  hf_config_overrides:
+    compute_dtype: bfloat16
+  train_global_batch_size: 32
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 1024
+  make_sequence_length_divisible_by: 1
+  refit_buffer_size_gb: 2
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    name: torch.optim.AdamW
+    kwargs:
+      lr: 1.0e-06
+      weight_decay: 0.1
+      betas: [0.9, 0.95]
+      eps: 1.0e-08
+      foreach: false
+      fused: false
+  automodel_cfg:
+    expert_parallel_size: 8   # 256 experts / 8 ranks
+    activation_checkpointing: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: sdpa
+        linear: torch
+        experts: torch_mm
+        dispatcher: torch
+        rope_fusion: false
+  generation:
+    max_new_tokens: 512
+    sglang_cfg:
+      model_path: ${policy.model_name}
+      tp_size: 4   # one engine per node (Ergo requires ep_size == tp_size)
+      ep_size: 4
+      # All-reduce EP: DeepEP v2 (Ergo's default for ep_size>1) fails under the colocated memory saver
+      # ("Communicator does not support symmetric memory").
+      moe_a2a_backend: none
+      context_length: 1536
+      mem_fraction_static: 0.6
+      quantization:
+        scheme: bf16
+      sglang_server_config:
+        num_gpus: 8
+        cpu_weight_backup: false
+data:
+  max_input_seq_length: 512
+  train:
+    dataset_name: OpenMathInstruct-2
+  validation: null
+  default:
+    prompt_file: examples/prompts/cot.txt
+env:
+  math:
+    math_verify_impl: hf_math_verify
+logger:
+  log_dir: logs/grpo-ergo-4layer-2n4g-automodel-sglang
+  wandb_enabled: false
+  tensorboard_enabled: true
+cluster:
+  gpus_per_node: 4
+  num_nodes: 2

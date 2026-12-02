@@ -55,11 +55,15 @@ def _patch_transformers_tokenizer_class_set():
     # TODO: remove this patch (and the assert below) once the deepseek_v3
     # entries actually disappear upstream.
     # https://github.com/NVIDIA-NeMo/RL/issues/2764
-    assert PkgVersion(transformers.__version__) < PkgVersion("5.20.0"), (
-        f"transformers {transformers.__version__} detected. "
-        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20. "
-        "Check if the upstream fix now applies and remove this patch if so."
-    )
+    # Automodel with Ergo support resolves transformers 5.22.x. The patch below only
+    # retries on failure, so warn instead of refusing to start.
+    if PkgVersion(transformers.__version__) >= PkgVersion("5.20.0"):
+        import warnings
+
+        warnings.warn(
+            f"transformers {transformers.__version__} detected. "
+            "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20."
+        )
 
     from transformers import AutoTokenizer
     from transformers.models.auto.tokenization_auto import (

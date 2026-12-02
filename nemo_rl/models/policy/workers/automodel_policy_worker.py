@@ -261,10 +261,10 @@ def automodel_lora_params_generator(
 
 
 _ROUTED_EXPERT_STACK = re.compile(
-    r"(?:^|\.)layers\.\d+\.mlp\.experts\.(?:gate_and_up_projs|down_projs)$"
+    r"(?:^|\.)layers\.\d+\.(?:mlp|feed_forward)\.experts\.(?:gate_and_up_projs|down_projs)$"
 )
-# Suffix that marks a chunk of a stacked expert tensor; SGLang's Inkling2
-# load_weights is patched (sglang/utils/patches.py) to strip and place it.
+# Suffix that marks a chunk of a stacked expert tensor; SGLang's Inkling2 and
+# Ergo load_weights are patched (sglang/utils/patches.py) to strip and place it.
 EXPERT_CHUNK_SUFFIX = "@nemo_rl_experts_{start}_{stop}"
 
 

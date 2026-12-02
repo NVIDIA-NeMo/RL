@@ -59,10 +59,15 @@ def _write_and_verify(
 
 
 def _patch_sglang_safe_unpickler() -> None:
+    # Newer SGLang (e.g. the Ergo build) moved SafeUnpickler from utils/common.py to
+    # utils/serialization.py; use whichever file holds the allowlist.
     file_to_patch = _get_sglang_file("srt/utils/common.py")
-
     with open(file_to_patch, "r") as f:
         content = f.read()
+    if "SafeUnpickler" not in content:
+        file_to_patch = _get_sglang_file("srt/utils/serialization.py")
+        with open(file_to_patch, "r") as f:
+            content = f.read()
 
     module = "nemo_rl.models.generation.sglang.utils.train_utils"
     prefix_sentinel = f'"{module}."'
@@ -276,6 +281,110 @@ def _patch_sglang_inkling2_bucketed_refit() -> None:
     logger.info("Patched Inkling2 bucketed refit loading in %s.", file_to_patch)
 
 
+def _patch_sglang_ergo_bucketed_refit() -> None:
+    """Let Ergo accept refit weights in buckets.
+
+    sglang's ErgoForCausalLM.load_weights raises "Missing Ergo checkpoint weights"
+    unless one call carries every tensor. That holds for the initial checkpoint
+    load, but NeMo RL refits stream weights in buckets and SGLang calls
+    load_weights once per bucket. Each call has already copied its tensors when
+    the check runs, so only the first (initial) load is held to completeness;
+    name checks still apply to every bucket. Dummy loads call post_load_weights,
+    which also marks the initial load done. No-op on SGLang builds without Ergo.
+    """
+    spec = find_spec("sglang")
+    if spec is None or not spec.submodule_search_locations:
+        return
+    root = next(iter(spec.submodule_search_locations))
+    file_to_patch = os.path.join(root, "srt", "models", "ergo.py")
+    if not os.path.exists(file_to_patch):
+        return
+    with open(file_to_patch, "r") as f:
+        content = f.read()
+    flag = "_nemo_rl_initial_load_done"
+    edits = (
+        (
+            "# NeMo RL: refit buckets after the initial load carry a subset.",
+            "        if missing_names:\n"
+            '            raise ValueError(f"Missing Ergo checkpoint weights: {missing_names[:10]}")\n',
+            "        # NeMo RL: refit buckets after the initial load carry a subset.\n"
+            f'        if missing_names and not getattr(self, "{flag}", False):\n'
+            '            raise ValueError(f"Missing Ergo checkpoint weights: {missing_names[:10]}")\n'
+            f"        self.{flag} = True\n",
+        ),
+        (
+            "# NeMo RL: dummy loads mark the initial load done.",
+            '        (dummy weights) call this themselves."""\n',
+            '        (dummy weights) call this themselves."""\n'
+            "        # NeMo RL: dummy loads mark the initial load done.\n"
+            f"        self.{flag} = True\n",
+        ),
+        # ErgoResidual.refresh_coefficients rebinds its two coefficient buffers to new
+        # tensors on every load. Decode CUDA graphs captured at startup keep reading
+        # the old (freed) storage, so after a memory-saver release/resume the second
+        # refit onward generated from garbage (train/serve KL ~7). Copy in place.
+        (
+            "# NeMo RL: refresh Ergo residual coefficients in place",
+            "        scale = self.scale.data\n"
+            "        sigmoid = torch.sigmoid(scale)\n"
+            "        self.branch_coefficient = sigmoid\n"
+            "        # sqrt(1 - sigmoid^2), rewritten for large scales where it cancels.\n"
+            "        self.residual_coefficient = torch.where(\n"
+            "            scale < 1.0,\n"
+            "            torch.sqrt(1.0 - sigmoid * sigmoid),\n"
+            "            sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),\n"
+            "        )\n",
+            "        scale = self.scale.data\n"
+            "        sigmoid = torch.sigmoid(scale)\n"
+            "        # NeMo RL: refresh Ergo residual coefficients in place; CUDA graphs\n"
+            "        # captured at startup hold these buffers' addresses across refits.\n"
+            "        self.branch_coefficient.copy_(sigmoid)\n"
+            "        # sqrt(1 - sigmoid^2), rewritten for large scales where it cancels.\n"
+            "        self.residual_coefficient.copy_(torch.where(\n"
+            "            scale < 1.0,\n"
+            "            torch.sqrt(1.0 - sigmoid * sigmoid),\n"
+            "            sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),\n"
+            "        ))\n",
+        ),
+        # Chunked expert refit (expert_refit_chunk_size) names expert slices
+        # <stack>@nemo_rl_experts_<a>_<b>; Ergo's loader natively takes <stack>[a:b].
+        (
+            "# NeMo RL: chunked expert refit slab names",
+            "            name, first_expert_id = _split_expert_slab_name(checkpoint_name)\n",
+            "            # NeMo RL: chunked expert refit slab names <stack>@nemo_rl_experts_<a>_<b>.\n"
+            "            checkpoint_name = re.sub(\n"
+            '                r"@nemo_rl_experts_(\\d+)_(\\d+)$", r"[\\1:\\2]", checkpoint_name\n'
+            "            )\n"
+            "            name, first_expert_id = _split_expert_slab_name(checkpoint_name)\n",
+        ),
+        (
+            "# NeMo RL: refit buckets may carry only some of this rank's experts.",
+            "            if num_loaded != num_local_experts:\n",
+            "            # NeMo RL: refit buckets may carry only some of this rank's experts.\n"
+            "            if num_loaded != num_local_experts and not getattr(\n"
+            f'                self, "{flag}", False\n'
+            "            ):\n",
+        ),
+    )
+    patched = content
+    applied = False
+    for sentinel, anchor, replacement in edits:
+        if sentinel in patched:
+            continue
+        if patched.count(anchor) != 1:
+            raise RuntimeError(
+                f"Ergo refit patch anchor not found exactly once in {file_to_patch}: "
+                f"{anchor.strip().splitlines()[0]}"
+            )
+        patched = patched.replace(anchor, replacement, 1)
+        applied = True
+    if not applied:
+        return
+    compile(patched, file_to_patch, "exec")
+    _write_and_verify(file_to_patch, patched, tuple(s for s, _, _ in edits))
+    logger.info("Patched Ergo bucketed refit loading in %s.", file_to_patch)
+
+
 def _override_sglang_imbalance_check_env() -> None:
     """Force-disable sglang's per-GPU memory imbalance check.
 
@@ -369,6 +478,7 @@ def _apply_sglang_compat_patches() -> None:
     _patch_sglang_transformers_compat_bootstrap()
     _patch_sglang_safe_unpickler()
     _patch_sglang_inkling2_bucketed_refit()
+    _patch_sglang_ergo_bucketed_refit()
     _override_sglang_imbalance_check_env()
     _patch_megatron_dynamic_context_hook_mode()
     _patch_megatron_training_hook_mode()

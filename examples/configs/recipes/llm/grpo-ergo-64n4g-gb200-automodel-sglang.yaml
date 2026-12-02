@@ -1,0 +1,142 @@
+# Full Ergo (Amazon-FMR/Ergo-bf16, 64 layers, 256 experts top-8, ~2.2 TB BF16) GRPO on
+# 64 GB200 nodes (185 GB/GPU), colocated Automodel training + SGLang BF16 serving.
+# Untested: no run has completed yet. Launch with tools/ergo/launch_slurm.sh full64.
+# Modeled on grpo-inkling2-32n4g-gb200-automodel-sglang (Inkling2-small, ~1.2 TB BF16):
+#
+# - Training: Ergo is ~1.9x Inkling2-small, so twice the nodes keeps the per-GPU policy
+#   shard (~8.6 GB) and training state where Inkling2 fit. EP64 + HybridEP inside a
+#   16-node rack segment (an EP group never crosses an NVL72 rack); the 4 segments share
+#   experts through FSDP over ep_shard=4.
+# - Generation: BF16 weights need >= 16 GPUs per engine (2.2 TB / 16 = ~138 GB/GPU, the
+#   same per-GPU load as Inkling2 at TP8). SGLang Ergo requires ep_size == tp_size, so
+#   engines are TP16/EP16 over 4 nodes; 16 engines. All-reduce EP (moe_a2a_backend none):
+#   DeepEP v2 fails under NeMo RL ("Communicator does not support symmetric memory").
+# - Refit: SGLang starts from dummy weights (no 2.2 TB read per engine); the first refit
+#   fills them. Routed experts stream 16 at a time (4 trainer ranks of 4 = one SGLang
+#   EP rank), ~2 GB per chunk, instead of a layer's full 256-expert stack.
+defaults: ../../grpo_math_1B_sglang.yaml
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 8
+  max_num_steps: 500
+  val_period: 10
+  val_at_start: false
+  val_at_end: false
+  max_val_samples: 256
+  val_batch_size: 256
+loss_fn:
+  token_level_loss: false
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+checkpointing:
+  # First full-model bring-up: off (~13 TB per save; Ergo save/resume untested).
+  enabled: false
+  checkpoint_dir: results/grpo-ergo-64n4g-gb200-automodel-sglang
+  save_period: 50
+  keep_top_k: 1
+policy:
+  model_name: /path/to/Ergo-bf16
+  # Ergo's published chat template (default system prompt, Assistant<ctrl0><ctrl1> opener);
+  # EOS <ctrl100>.
+  tokenizer:
+    name: ${policy.model_name}
+  precision: bfloat16
+  # Activations in BF16 to match the BF16 FSDP params (Ergo's compute_dtype otherwise
+  # follows config.dtype, giving float != BFloat16 matmuls).
+  hf_config_overrides:
+    compute_dtype: bfloat16
+  refit_buffer_size_gb: 2
+  train_global_batch_size: 256
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 4096
+  make_sequence_length_divisible_by: 64
+  offload_optimizer_for_logprob: true
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    name: torch.optim.AdamW
+    kwargs:
+      lr: 1.0e-06
+      weight_decay: 0.1
+      betas: [0.9, 0.95]
+      eps: 1.0e-08
+      foreach: false
+      fused: false
+  scheduler:
+  - name: torch.optim.lr_scheduler.LinearLR
+    kwargs:
+      start_factor: 0.01
+      end_factor: 1.0
+      total_iters: 5
+  - name: torch.optim.lr_scheduler.ConstantLR
+    kwargs:
+      factor: 1.0
+      total_iters: 10000000000
+  - milestones:
+    - 5
+  automodel_cfg:
+    # 256 experts / 64 ranks = 4 experts per GPU, FSDP-sharded 4-way across racks.
+    expert_parallel_size: 64
+    activation_checkpointing: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: sdpa
+        linear: torch
+        rms_norm: torch
+        experts: torch_mm
+        dispatcher: hybridep
+        # Presize HybridEP buffers so they never regrow mid-run ("Failed to create QP").
+        dispatcher_hybridep_max_tokens_per_rank: 4096
+        rope_fusion: false
+    # Policy workers only; see grpo-inkling2-32n4g-gb200-automodel-sglang.yaml.
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: max_split_size_mb:512
+  generation:
+    max_new_tokens: 3072
+    sglang_cfg:
+      quantization:
+        scheme: bf16
+      model_path: ${policy.model_name}
+      load_format: dummy
+      dtype: bfloat16
+      tp_size: 16
+      ep_size: 16
+      moe_a2a_backend: none
+      context_length: 4096
+      mem_fraction_static: 0.8
+      expert_refit_chunk_size: 16
+      sglang_server_config:
+        num_gpus: 256
+        cpu_weight_backup: false
+data:
+  max_input_seq_length: 1024
+  train:
+    dataset_name: DAPOMath17K
+  validation:
+    dataset_name: DAPOMathAIME2024
+  default:
+    prompt_file: null
+env:
+  math:
+    num_workers: 16
+    math_verify_impl: dapo_math_verify
+logger:
+  log_dir: logs/grpo-ergo-64n4g-gb200-automodel-sglang
+  wandb_enabled: true
+  tensorboard_enabled: true
+  num_val_samples_to_print: 2
+  num_train_samples_to_print: 2
+  wandb:
+    name: grpo-ergo-64n4g-gb200-automodel-sglang
+cluster:
+  gpus_per_node: 4
+  num_nodes: 64
+  # Place workers by 16-node NVLink segment so each EP64 group stays in one rack.
+  segment_size: 16

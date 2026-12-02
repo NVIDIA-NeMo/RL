@@ -15,6 +15,8 @@
 import logging
 import multiprocessing
 import os
+import re
+import secrets
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -110,7 +112,22 @@ class SGLangGenerationWorker:
             f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}"
         )
 
-        server_args = ServerArgs(**server_args_dict)
+        # Newer SGLang builds (e.g. the Ergo one) reject some arguments older builds
+        # accepted (disable_outlines_disk_cache). Drop each rejected one with a warning.
+        server_args_dict = dict(server_args_dict)
+        while True:
+            try:
+                server_args = ServerArgs(**server_args_dict)
+                break
+            except TypeError as e:
+                m = re.search(r"[Uu]nexpected keyword argument '([^']+)'", str(e))
+                if m is None or m.group(1) not in server_args_dict:
+                    raise
+                logger.warning(
+                    "Dropping SGLang server arg %s=%r: not accepted by this SGLang build",
+                    m.group(1),
+                    server_args_dict.pop(m.group(1)),
+                )
         multiprocessing.set_start_method("spawn", force=True)
         server_args.host = server_args.host.strip("[]")
         p = multiprocessing.Process(
@@ -122,7 +139,8 @@ class SGLangGenerationWorker:
         if server_args.node_rank == 0:
             self._wait_server_healthy(
                 base_url=server_args.url(),
-                api_key=server_args.api_key,
+                api_key=server_args.api_key
+                or getattr(server_args, "admin_api_key", None),
                 process_alive_fn=lambda: p.is_alive(),
             )
 
@@ -180,7 +198,9 @@ class SGLangGenerationWorker:
             return
 
         url = f"{self.server_base_url}/{endpoint}"
-        response = requests.post(url, json=payload or {})
+        admin_key = getattr(self, "_admin_api_key", None)
+        headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else {}
+        response = requests.post(url, json=payload or {}, headers=headers)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -453,7 +473,11 @@ class SGLangGenerationWorker:
         if self.node_rank != 0:
             return
 
-        response = requests.get(f"{self.server_base_url}/flush_cache")
+        admin_key = getattr(self, "_admin_api_key", None)
+        response = requests.get(
+            f"{self.server_base_url}/flush_cache",
+            headers={"Authorization": f"Bearer {admin_key}"} if admin_key else {},
+        )
         if response.status_code != 200:
             response.raise_for_status()
             raise RuntimeError(
@@ -544,9 +568,22 @@ class SGLangGenerationWorker:
             "cuda_graph_bs_decode",
             "cuda_graph_bs_prefill",
             "load_format",
+            # MoE backend selection (Ergo: explicit "none" selects all-reduce EP, not DeepEP).
+            "moe_a2a_backend",
+            "moe_runner_backend",
         ]:
             if key in sglang_cfg_inner:
                 kwargs[key] = sglang_cfg_inner[key]
+        # sglang tracks CLI-explicit a2a choices; Ergo turns an implicit "none" with
+        # ep_size > 1 into DeepEP v2, so mark a configured backend as explicit.
+        if "moe_a2a_backend" in kwargs:
+            kwargs["_moe_a2a_backend_explicitly_set"] = True
+        # Newer sglang serves weight/memory control endpoints (release_memory_occupation,
+        # update_weights_*) only with --admin-api-key. Give each server a random one;
+        # _make_request and the health check send it as a Bearer token.
+        if not getattr(self, "_admin_api_key", None):
+            self._admin_api_key = secrets.token_hex(16)
+        kwargs["admin_api_key"] = self._admin_api_key
 
         return kwargs
 

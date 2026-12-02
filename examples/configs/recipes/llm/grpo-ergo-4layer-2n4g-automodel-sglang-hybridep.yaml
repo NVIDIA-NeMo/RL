@@ -1,0 +1,19 @@
+# 2-node check of the pieces the 64-node Ergo recipe adds on top of the 4-layer run:
+# HybridEP training dispatcher (both nodes in one NVL72 rack: --segment=2, see
+# tools/ergo/launch_slurm.sh tiny-hep), SGLang dummy load (the first refit fills every
+# weight) and chunked routed-expert refit. Generation KL error ~0.002 on every step.
+defaults: grpo-ergo-4layer-2n4g-automodel-sglang.yaml
+policy:
+  automodel_cfg:
+    automodel_kwargs:
+      backend:
+        dispatcher: hybridep
+        dispatcher_hybridep_max_tokens_per_rank: 4096
+  generation:
+    sglang_cfg:
+      load_format: dummy
+      # Trainer EP8 holds 32 experts/rank, SGLang EP4 holds 64: one chunk = 2 trainer
+      # ranks = 1 SGLang rank (same broadcast path as the 64-node recipe).
+      expert_refit_chunk_size: 64
+cluster:
+  segment_size: 2
