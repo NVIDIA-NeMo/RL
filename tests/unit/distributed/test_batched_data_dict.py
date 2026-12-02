@@ -1540,6 +1540,27 @@ def _padded_routes(batch) -> torch.Tensor:
     return pad_field("routed_experts", batch["routed_experts"], -1, width)
 
 
+@pytest.mark.parametrize("dynamic", [False, True], ids=["fixed", "dynamic"])
+def test_shard_by_batch_size_preserves_jagged_routes(dynamic: bool) -> None:
+    dynamic_args: DynamicBatchingArgs = {
+        "max_tokens_per_microbatch": 8,
+        "sequence_length_round": 1,
+        "input_key": "input_ids",
+        "input_lengths_key": "input_lengths",
+    }
+
+    dense = _routes_batch(nested=False)
+    sharded = _routes_batch(nested=True).shard_by_batch_size(
+        shards=2, batch_size=2, dynamic_batching_args=dynamic_args if dynamic else None
+    )
+    shards = sharded[0] if dynamic else sharded
+    rows_by_shard = ([1, 3, 5], [0, 2, 4]) if dynamic else ([0, 2, 4], [1, 3, 5])
+    for shard, rows in zip(shards, rows_by_shard, strict=True):
+        assert shard["routed_experts"].layout == torch.jagged
+        torch.testing.assert_close(shard["input_ids"], dense["input_ids"][rows])
+        torch.testing.assert_close(_padded_routes(shard), dense["routed_experts"][rows])
+
+
 @pytest.mark.parametrize(
     "transform",
     [
