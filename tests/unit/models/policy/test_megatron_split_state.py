@@ -852,6 +852,37 @@ class TestFinish:
         arg = w.model.scale_gradients.call_args.args[0]
         assert arg.item() == pytest.approx(1.0 / 8.0, rel=1e-4)
 
+    @pytest.mark.parametrize("sample_weight", [0.25, 1.0])
+    def test_global_token_mean_preserves_fractional_indexer_denominator(
+        self, mock_module_symbols, sample_weight: float
+    ) -> None:
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        worker = _make_worker(LossType.TOKEN_LEVEL)
+        worker.model.config.experimental_attention_variant = "dsa"
+        indexer_param = torch.nn.Parameter(torch.ones(4))
+        indexer_param.main_grad = torch.ones_like(indexer_param)
+        worker.model.named_parameters.return_value = [
+            ("decoder.attention.indexer.weight", indexer_param),
+        ]
+        worker.model.scale_gradients.side_effect = lambda factor: (
+            indexer_param.main_grad.mul_(factor.item())
+        )
+
+        worker.begin_train_step(loss_fn=_normalization_loss_fn("global_token_mean"))
+        batch = _fake_batch()
+        batch["sample_mask"].zero_()
+        batch["sample_mask"][0] = sample_weight
+        batch["token_mask"].zero_()
+        batch["token_mask"][0, 1] = 1.0
+        worker.train_microbatch(batch)
+        assert worker._train_step_state["local_valid_toks"].item() == sample_weight
+
+        worker.finish_train_step()
+
+        expected = torch.full_like(indexer_param.main_grad, 1.0 / sample_weight)
+        torch.testing.assert_close(indexer_param.main_grad, expected)
+
     def test_group_token_mean_preserves_auxiliary_token_normalization_across_dp(
         self, mock_module_symbols
     ) -> None:

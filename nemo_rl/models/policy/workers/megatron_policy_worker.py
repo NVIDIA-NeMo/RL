@@ -2491,8 +2491,9 @@ class MegatronPolicyWorkerImpl(
             )
         if has_dsa_indexer:
             indexer_tokens = to_reduce[3] if in_loss_filter else global_valid_toks
+            indexer_denominator = torch.where(indexer_tokens > 0, indexer_tokens, 1.0)
             self._scale_dsa_indexer_param_grads(
-                float((n_safe / indexer_tokens.clamp(min=1)).item())
+                float((n_safe / indexer_denominator).item())
             )
         # No more forward/backward calls remain in this step. Clear the
         # callable before optimizer/scheduler/checkpoint state can serialize it.
@@ -3752,7 +3753,7 @@ class MegatronPolicyWorkerImpl(
                 main_grad.mul_(factor)
 
     def _scale_dsa_indexer_param_grads(self, factor: float) -> None:
-        """Correct token-summed DSA auxiliary gradients to the token denominator."""
+        """Scale DSA indexer gradients to the response-token denominator."""
         if factor == 1.0:
             return
         for name, param in self.model.named_parameters():
