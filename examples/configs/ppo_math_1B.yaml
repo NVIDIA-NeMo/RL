@@ -353,6 +353,8 @@ policy:
       vllm_metrics_logger_interval: 0.5
       flat_logprobs: false # Requires async_engine: true and expose_http_server: true. Store logprobs in vLLM's FlatLogprobs (not for requests asking for prompt logprobs); avoids long GC pauses on the generation actor under large backlogs
       output_loop_yield_budget_ms: null # Requires async_engine: true. e.g. 20: make vLLM's output loops yield so refit/control calls are not starved under a backlog
+      expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
     vllm_kwargs: {}
     colocated:
       enabled: true
@@ -376,6 +378,15 @@ value:
   max_total_sequence_length: ${policy.max_total_sequence_length}
   make_sequence_length_divisible_by: ${value.automodel_cfg.tensor_parallel_size}
   precision: "bfloat16"
+
+  # Privileged value: see docs/guides/ppo.md.
+  privileged_value:
+    # Only the SingleController entrypoint supports it; run_ppo.py rejects enabled: true.
+    enabled: false
+    max_total_tokens: 32768
+    # Built-in builders under nemo_rl.algorithms.ppo_utils: ground_truth_privilege_prefix
+    # and swe_privilege_prefix (the latter needs prefix_builder_kwargs.caps).
+    prefix_builder_fqn: nemo_rl.algorithms.ppo_utils.ground_truth_privilege_prefix.build_privilege_prefix
 
   reward_model_cfg:
     enabled: true  # Automodel value worker requires reward_model_cfg.enabled=true
