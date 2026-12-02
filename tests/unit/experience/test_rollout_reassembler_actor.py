@@ -117,7 +117,6 @@ def test_finalize_forwards_loss_multiplier_to_reassembler() -> None:
         infra_failure=[True],
         canonical_sample_ids=["group_g0"],
         logical_selections=None,
-        execution_row_multiple=1,
         reward_checks=None,
         reward_log_contexts=None,
     )
@@ -229,7 +228,6 @@ def test_rpc_dataclass_fields_are_classified() -> None:
         "mask_sample",
         "loss_multiplier",
         "logical_selections",
-        "execution_row_multiple",
         "resolved_agent_name",
         "infra_failure",
         "attribution_key",

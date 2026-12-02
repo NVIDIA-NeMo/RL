@@ -4256,7 +4256,7 @@ def test_forest_router_is_validated_before_rollout_manager(
         trainer.worker_group.run_all_workers_single_data.assert_not_called()
 
 
-def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
+def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None:
     mc = _make_master_config(megatron_enabled=True)
     mc.policy.update(
         sequence_packing={"enabled": True},
@@ -4286,10 +4286,10 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
             return_value=[],
         ),
-        patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
+        patch.object(sc_setup_mod, "RolloutManager"),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert rollout_manager.call_args.kwargs["execution_row_multiple"] == 4
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert actor_args.forest_step_row_multiple == 4
 
 
 def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
@@ -4310,7 +4310,7 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     events: list[Any] = []
 
     def rollout_manager(**kwargs):
-        events.append(("rollout_manager", kwargs["execution_row_multiple"]))
+        events.append("rollout_manager")
 
     with (
         patch.object(sc_setup_mod, "_build_value", return_value=(value, 0.0)),
@@ -4323,8 +4323,9 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
         ),
         patch.object(sc_setup_mod, "RolloutManager", side_effect=rollout_manager),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert events == [trainer_check, value_check, ("rollout_manager", 3)]
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert events == [trainer_check, value_check, "rollout_manager"]
+    assert actor_args.forest_step_row_multiple == 3
     for consumer in (trainer, value):
         consumer.worker_group.run_all_workers_single_data.assert_called_once_with(
             "validate_forest_execution_padding"
