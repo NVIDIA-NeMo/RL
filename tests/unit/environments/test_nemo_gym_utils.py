@@ -449,7 +449,10 @@ def _stub_gym_spinup(run_helper):
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("forest_training", [False, True])
-def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monkeypatch):
+@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo"])
+def test_spinup_passes_parent_resolution_to_gym(
+    forest_training, generation_backend, tmp_path, monkeypatch
+):
     from nemo_gym.token_id_capture.config import TokenIdCaptureConfig
 
     monkeypatch.setenv("NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN", "test-control")
@@ -466,7 +469,7 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
                     "enabled": forest_training,
                     "selection_policy": "returned_history",
                 },
-                "generation_backend": "vllm",
+                "generation_backend": generation_backend,
                 "capture_dir": str(tmp_path),
                 "control_auth_token": "test-control",
             },
@@ -487,6 +490,12 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
         "source_history" if forest_training else "fingerprint"
     )
     assert "framework_owned_context" not in config["token_id_capture"]
+
+    expected_system_suffix = forest_training and generation_backend == "vllm"
+    assert capture.allow_system_suffix is expected_system_suffix
+    assert (
+        "allow_system_suffix" in config["token_id_capture"]
+    ) is expected_system_suffix
 
 
 def test_spinup_stops_local_gym_servers_when_external_services_time_out():
