@@ -900,6 +900,10 @@ def setup_model_and_optimizer(
     if "use_liger_kernel" not in automodel_kwargs:
         automodel_kwargs["use_liger_kernel"] = False
 
+    # DCP base-weight load plans over NCCL leave rank 0 holding P2P buffers to every
+    # peer, outside the torch allocator; Gloo keeps that exchange off the GPU.
+    automodel_kwargs.setdefault("load_metadata_with_gloo", True)
+
     # Recipe-level attn_implementation wins; pop it so it doesn't collide with
     # the explicit attn_implementation kwarg passed to from_pretrained() below.
     if "attn_implementation" in automodel_kwargs:

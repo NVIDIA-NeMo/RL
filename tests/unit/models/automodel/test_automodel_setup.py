@@ -2049,6 +2049,51 @@ class TestSetupModelAndOptimizer:
         mock_resolve_target.assert_called_once_with("some.backend.Class")
         mock_backend_class.assert_called_once_with(param1="value1")
 
+    @pytest.mark.parametrize("user_value", [None, False])
+    @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
+    @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
+    @patch("nemo_rl.models.automodel.setup.get_class")
+    def test_setup_model_load_metadata_with_gloo(
+        self,
+        mock_get_class,
+        mock_get_rank,
+        mock_lambda_lr,
+        user_value,
+        mock_config,
+        mock_runtime_config,
+        mock_distributed_context,
+        mock_checkpoint_manager,
+        mock_tokenizer,
+    ):
+        """Base-weight load metadata defaults to Gloo, and a user value is kept."""
+        mock_get_rank.return_value = 0
+        mock_lambda_lr.return_value = MagicMock()
+
+        mock_model = MagicMock()
+        mock_model.state_dict.return_value = {}
+        mock_model.config = MagicMock()
+        mock_model.config.pad_token_id = 0
+        mock_runtime_config.model_class.from_pretrained.return_value = mock_model
+        mock_runtime_config.model_config.architectures = ["GPT2LMHeadModel"]
+        mock_get_class.return_value = MagicMock(return_value=MagicMock())
+
+        if user_value is not None:
+            mock_config["automodel_cfg"]["automodel_kwargs"] = {
+                "load_metadata_with_gloo": user_value
+            }
+
+        setup_model_and_optimizer(
+            config=mock_config,
+            tokenizer=mock_tokenizer,
+            runtime_config=mock_runtime_config,
+            distributed_context=mock_distributed_context,
+            checkpoint_manager=mock_checkpoint_manager,
+        )
+
+        kwargs = mock_runtime_config.model_class.from_pretrained.call_args.kwargs
+        expected = True if user_value is None else user_value
+        assert kwargs["load_metadata_with_gloo"] is expected
+
     @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
     @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
     @patch("nemo_rl.models.automodel.setup.get_class")
