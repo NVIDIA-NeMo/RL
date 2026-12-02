@@ -138,6 +138,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
 )
+from nemo_rl.experience.reward_penalties import scored_text_checks
 from nemo_rl.models.generation.dynamo.config import (
     dynamo_enabled,
 )
@@ -1173,13 +1174,15 @@ class NemoGym(EnvironmentInterface):
         self.cfg = cfg
         capture_config = cfg.get("token_capture")
         self._forest_training = bool(
-            capture_config and capture_config.get("forest_training")
+            capture_config and capture_config["forest"]["enabled"]
         )
         if self._forest_training and not capture_config.get("enabled"):
             raise ValueError("forest training requires external token capture")
         # Setup passes the schema-resolved config; defaults live on that schema.
         self._selection_policy = (
-            capture_config["selection_policy"] if self._forest_training else None
+            capture_config["forest"]["selection_policy"]
+            if self._forest_training
+            else None
         )
         # Populated by _spinup. Declared here so a restarted actor -- Ray recreates it
         # through __init__, which does not start the Gym servers -- reports what
@@ -2242,6 +2245,7 @@ Depending on your data shape, you may want to change these values."""
             "full_result": nemo_gym_result,
             "rollout_id": rollout_id,
             "receipt": receipt,
+            "scored_text_checks": scored_text_checks(nemo_gym_result),
         }
 
     async def _postprocess_captured_history(self, row: dict, result: dict) -> dict:
@@ -2386,6 +2390,8 @@ Depending on your data shape, you may want to change these values."""
             "receipt": receipt,
             "logical_selection": selection,
             "truncated": truncated,
+            # full_result drops the response; its text checks are taken here.
+            "scored_text_checks": scored_text_checks(result),
         }
 
     @staticmethod

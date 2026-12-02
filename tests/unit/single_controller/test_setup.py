@@ -84,6 +84,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageStageConfig,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    ForestConfigDisabled,
     RolloutCheckpointConfig,
     RolloutRecoveryConfig,
     TokenCaptureConfig,
@@ -451,7 +453,8 @@ def _make_forest_master_config() -> MasterConfig:
         env={"should_use_nemo_gym": True},
         sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
     )
-    mc.token_capture.enabled = mc.token_capture.forest_training = True
+    mc.token_capture.enabled = True
+    mc.token_capture.forest = ForestConfig(enabled=True)
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.policy.update(
         sequence_packing={"enabled": False},
@@ -3437,6 +3440,7 @@ class TestSetup:
         assert actor_config.pad_token_id == 9
         assert actor_config.capture_media is with_processor
         assert actor_config.effort_config == effort
+        assert actor_config.forest_penalty_scope is None
         # Only the malformed-think-tag penalty needs a finalizer-side tokenizer.
         if think_tag_penalty:
             assert actor_config.reward_penalty_config.penalize_malformed_think_tag
@@ -4206,7 +4210,12 @@ def test_forest_router_is_validated_before_rollout_manager(
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=forest_training)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True,
+        forest=ForestConfig(enabled=True)
+        if forest_training
+        else ForestConfigDisabled(),
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4267,7 +4276,9 @@ def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True, penalty_scope="all_segments")
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4281,18 +4292,21 @@ def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None
         patch(
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
             return_value=[],
-        ),
+        ) as create_finalizers,
         patch.object(sc_setup_mod, "RolloutManager"),
     ):
         actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
     assert actor_args.forest_step_row_multiple == 4
+    assert create_finalizers.call_args.args[1].forest_penalty_scope == "all_segments"
 
 
 def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     patched_factories,
 ) -> None:
     mc = _forest_ppo_config(_make_forest_master_config())
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
     trainer.sharding_annotations.get_axis_size.return_value = 1
@@ -5446,7 +5460,9 @@ def test_load_opd_full_teacher_lm_heads_loads_one_head_per_unique_teacher(monkey
 @pytest.fixture
 def forest_config():
     mc = _make_master_config(megatron_enabled=True)
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.env = {"should_use_nemo_gym": True}
     mc.policy.update(
@@ -5466,7 +5482,6 @@ def forest_config():
         ("grpo.invalid_tool_call_advantage", 0.0, "message-level advantage"),
         ("grpo.malformed_thinking_advantage", 0.0, "message-level advantage"),
         ("token_capture.defer_routed_experts_to_policy", True, "direct routed-expert"),
-        ("reward_penalties.penalize_malformed_think_tag", True, "reward penalties"),
         ("policy.megatron_cfg.enabled", False, "non-interleaved Megatron"),
         ("policy.dynamic_batching.enabled", True, "non-interleaved Megatron"),
         (
@@ -5540,6 +5555,18 @@ def test_setup_and_advantage_share_logprob_requirements(
 @pytest.mark.parametrize("fraction", [0.5, 0.9, 1.0])
 def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
     forest_config.async_rl.rollout_failure.min_step_batch_fraction = fraction
+    validate_single_controller_config(forest_config)
+
+
+@pytest.mark.parametrize(
+    "penalties",
+    [
+        {"penalize_unwanted_tokens": True, "token_ids": {"unwanted": [7]}},
+        {"penalize_malformed_think_tag": True},
+    ],
+)
+def test_forest_startup_accepts_reward_penalties(forest_config, penalties):
+    forest_config.reward_penalties = RewardPenaltyConfig(**penalties)
     validate_single_controller_config(forest_config)
 
 
