@@ -22,7 +22,8 @@ grpo:
     target_min: 0.0
     target_max: 1.0
   adv_estimator:
-    name: reinforce_baseline
+    name: reinforce_plus_plus
+    minus_baseline: true
 
 loss_fn:
   use_importance_sampling_correction: true
@@ -141,7 +142,7 @@ async_rl:
     name: windowed
     max_staleness_versions: 1
     sample_freshest_first: false
-  # reinforce_baseline requires the global batch, so the baseline and
+  # reinforce_plus_plus requires the global batch, so the baseline and
   # whitening population is the canonical B=8 window.
   min_groups_for_streaming_train: 8
   max_inflight_prompts: 8
