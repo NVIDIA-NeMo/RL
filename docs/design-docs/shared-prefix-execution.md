@@ -257,7 +257,8 @@ Forest training (`token_capture.forest_training: true`) is supported. In forest 
 - The prompt of a row is the prompt of the first model call on its path.
 - Rows share when that prompt has the same length and the same tokens. These are the first rows of the rollouts of a prompt group and the rows that branch under the same first call.
 - A row that starts after a context rewrite, such as a compaction, has a different prompt. It stores its prompt whole unless another row of its microbatch starts with the same rewritten prompt.
-- The rows of an invalid rollout and the execution-padding rows have prompt length 0. They store all their tokens and carry no loss.
+- The rows of an invalid rollout have prompt length 0. They store all their tokens and carry no loss.
+- An execution-padding row is a copy of the last row of its training batch, written by the controller. When a step trains in chunks, the batch is the chunk. The copy carries that row's prompt length and digest and no loss. The packer treats it like any other row with that prompt.
 - Advantages are computed on the driver before packing. GRPO gives each rollout one advantage, and PPO runs GAE on each row. Packing does not change them.
 - Rows that branch below the prompt share only the prompt. The tokens of the calls they have in common are stored once per row.
 
