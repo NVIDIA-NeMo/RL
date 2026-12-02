@@ -1016,7 +1016,7 @@ class MegatronDynamoGeneration(GenerationInterface):
     def generate(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> BatchedDataDict[GenerationOutputSpec]:
-        """Not served yet: the engines register with no frontend."""
+        """Not served yet: nothing posts requests to the frontend."""
         raise NotImplementedError(
             "Megatron engines behind Dynamo do not serve rollouts yet; nothing "
             "posts requests to the frontend."
@@ -1025,7 +1025,7 @@ class MegatronDynamoGeneration(GenerationInterface):
     async def generate_async(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
-        """Not served yet: the engines register with no frontend."""
+        """Not served yet: nothing posts requests to the frontend."""
         raise NotImplementedError(
             "Megatron engines behind Dynamo do not serve rollouts yet; nothing "
             "posts requests to the frontend."
