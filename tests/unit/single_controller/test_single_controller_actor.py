@@ -91,6 +91,7 @@ from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    DP_VALUE_TRAIN_FIELDS,
     GROUP_ID_TAG,
     GROUP_TOKEN_MEAN_WEIGHT,
     ROLLOUT_METRICS,
@@ -4260,6 +4261,7 @@ def test_privileged_value_calls_carry_the_batch_prefixes() -> None:
             "train",
             {
                 "gbs": None,
+                "train_fields": DP_VALUE_TRAIN_FIELDS,
                 "privilege_prefixes": {"instance": ("sample-0", "sample-1")},
             },
         ),
