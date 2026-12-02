@@ -6042,3 +6042,25 @@ def test_partition_warmup_registers_reducer_columns(patched_factories, normaliza
     assert (GROUP_TOKEN_MEAN_WEIGHT in warmup_fields) is (
         normalization == "group_token_mean"
     )
+
+
+@pytest.mark.parametrize("token_capture", [False, True])
+@pytest.mark.parametrize("weight", [0.0, 0.3])
+def test_partition_warmup_registers_loss_rewards(token_capture, weight):
+    from nemo_rl.data_plane.schema import LOSS_REWARDS_FIELD
+
+    mc = _make_master_config(
+        loss_cfg=ClippedPGLossConfig(positive_example_nll_weight=weight)
+    )
+    mc.token_capture.enabled = token_capture
+    dp_client = MagicMock()
+    sc_setup_mod._register_single_controller_partitions(
+        dp_client,
+        master_config=mc,
+        partition_id="rollout_data",
+        include_multimodal_fields=False,
+    )
+    fields = dp_client.register_partition.call_args_list[0].kwargs["fields"]
+    # Without token capture the full rollout schema is registered either way.
+    assert (LOSS_REWARDS_FIELD in fields) is (weight > 0 or not token_capture)
+    assert fields.count(LOSS_REWARDS_FIELD) <= 1
