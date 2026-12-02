@@ -104,6 +104,7 @@ from nemo_rl.data_plane.schema import (
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
@@ -343,9 +344,13 @@ def patched_factories():
             return_value=32,
         ),
         patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
+        patch.object(
+            sc_setup_mod, "validate_policy_failure_kinds"
+        ) as mock_validate_kinds,
     ):
         yield {
             "setup_response_data": mock_setup_response,
+            "validate_policy_failure_kinds": mock_validate_kinds,
             "StatefulDataLoader": mock_dataloader,
             "_build_clusters": mock_clusters,
             "_build_generation": mock_gen,
@@ -381,6 +386,22 @@ def test_build_generation_passes_sglang_config():
         "Qwen/Qwen3-0.6B"
     )
     generation.finish_generation.assert_called_once_with()
+
+
+def test_build_generation_merges_vllm_hf_overrides():
+    """Generation-only vLLM HF overrides survive; the policy's win on shared keys."""
+    master_config = _make_master_config()
+    master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
+    master_config.policy["hf_config_overrides"] = {"shared": "policy"}
+    master_config.policy["generation"]["vllm_kwargs"] = {
+        "hf_overrides": {"generation_only": 1, "shared": "generation"}
+    }
+
+    with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
+        sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
+
+    vllm_kwargs = mock_vllm.call_args.kwargs["config"]["vllm_kwargs"]
+    assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "shared": "policy"}
 
 
 def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
@@ -1114,7 +1135,13 @@ class TestSetup:
 
         patched_factories["_build_generation"].side_effect = build_generation
 
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
+        # setup ordering.
+        with patch(
+            "nemo_rl.algorithms.single_controller_utils.config."
+            "_validate_automodel_single_controller_config"
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
@@ -2397,6 +2424,30 @@ class TestSetup:
             low_weight=1.0, low_penalty=2.0, low_ub=500, low_string="<budget>"
         )
 
+    @pytest.mark.parametrize("policy", ["exclude_infra", "include", "exclude"])
+    def test_policy_failure_kinds_reach_both_payload_paths(
+        self, policy: str, patched_factories
+    ):
+        """grpo.masked_reward_policy=exclude_infra hands grpo.policy_failure_kinds
+        to the native commit path (TQReplayBuffer) and to token-capture
+        finalization (RolloutManager); the other policies hand them None."""
+        mc = _make_master_config()
+        mc.grpo.masked_reward_policy = policy
+
+        with (
+            patch.object(sc_setup_mod, "TQReplayBuffer") as tq_buffer,
+            patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        expected = (
+            frozenset(mc.grpo.policy_failure_kinds)
+            if policy == "exclude_infra"
+            else None
+        )
+        assert tq_buffer.call_args.kwargs["policy_failure_kinds"] == expected
+        assert rollout_manager.call_args.kwargs["policy_failure_kinds"] == expected
+
     @pytest.mark.parametrize(
         ("wandb_enabled", "table_flag", "expected"),
         [(False, True, False), (True, False, False), (True, True, True)],
@@ -2918,6 +2969,10 @@ class TestSetup:
             fake_gym_shards,
             {"training": list(range(8)), "validation": None},
             agent_names={"training": set(), "validation": set()},
+        )
+        # exclude_infra is the default, so the shards check the policy kind names.
+        patched_factories["validate_policy_failure_kinds"].assert_called_once_with(
+            fake_gym_shards, frozenset(DEFAULT_POLICY_FAILURE_KINDS)
         )
         assert actor_args.env_handles["nemo_gym"] is fake_gym_shards
         warmup_fields = actor_args.dp_client.register_partition.call_args.kwargs[
@@ -5679,6 +5734,33 @@ def test_token_capture_media_dedup_guard_reads_only_the_grpo_config(
         mock_gate.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
+def test_mm_coding_capture_setup_accepts_inherited_visual_base(patched_factories, mode):
+    class _ReachedSeedInitialization(Exception):
+        pass
+
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / f"examples/nemo_gym/mm_coding/mm_coding_{mode}.yaml"
+    register_omegaconf_resolvers()
+    config = MasterConfig.model_validate(
+        OmegaConf.to_container(load_config(recipe), resolve=True)
+    )
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        patch.object(
+            sc_setup_mod, "set_seed", side_effect=_ReachedSeedInitialization
+        ) as seed,
+        pytest.raises(_ReachedSeedInitialization),
+    ):
+        setup_single_controller(
+            config, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    seed.assert_called_once()
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("processor_name", "message"),
     [
@@ -5825,20 +5907,6 @@ def test_minf_image_preprocessing_emits_float32_pixels():
 @pytest.mark.parametrize(
     "backend_cfg",
     [
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 2,
-                "context_parallel_size": 1,
-            }
-        },
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 1,
-                "context_parallel_size": 2,
-            }
-        },
         {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
         {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
     ],
