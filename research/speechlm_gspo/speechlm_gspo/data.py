@@ -89,7 +89,7 @@ def asr_data_processor(
         if cap is not None:
             if type(cap) is not int or cap < 1:
                 raise ValueError("max_output_tokens must be a positive integer")
-            info["max_output_tokens"] = cap
+            info["max_new_tokens_for_sample"] = cap
     message = {
         "role": "user",
         "content": rendered,

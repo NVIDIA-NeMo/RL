@@ -59,7 +59,7 @@ def test_asr_reference_never_enters_prompt_and_audio_buffers_are_owned(tmp_path)
     assert result["vllm_content"] == "Transcribe\n<|audio|>"
     assert tokenizer.messages == [{"role": "user", "content": "Transcribe\n<|audio|>"}]
     assert result["extra_env_info"]["ground_truth"] == "PRIVATE_REFERENCE"
-    assert result["extra_env_info"]["max_output_tokens"] == 17
+    assert result["extra_env_info"]["max_new_tokens_for_sample"] == 17
     assert result["extra_env_info"]["language"] == "hi"
     policy_waveform = result["message_log"][0]["audio_samples"].as_tensor()
     rollout_waveform, rate = result["vllm_multi_modal_data"]["audio"][0]
