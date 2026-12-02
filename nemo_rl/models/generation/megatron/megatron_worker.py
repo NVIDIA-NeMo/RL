@@ -843,6 +843,12 @@ class MegatronGenerationMixin:
         self._inference_engine_asleep = True
         print(f"[Rank {self.rank}] paused inference engine")
 
+    def elastic_decode_device(self) -> str | None:
+        """Identify this GPU while its engine has active generation requests."""
+        if self.inference_context.get_active_request_count() > 0:
+            return self.report_device_id()
+        return None
+
     async def _sleep_engine(self):
         if torch.distributed.get_rank() == 0:
             self.inference_client.pause_engines()

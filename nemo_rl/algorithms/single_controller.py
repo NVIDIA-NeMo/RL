@@ -361,6 +361,8 @@ class SingleControllerActor:
     _admission_gate_wait_started: Optional[float] = None
     _admission_gate_wait_seconds: float = 0.0
 
+    _elastic_learner = False
+
     def __init__(
         self,
         master_config: MasterConfig,
@@ -387,6 +389,11 @@ class SingleControllerActor:
         self._partition_id: str = actor_args.partition_id
 
         self._master_config = master_config
+        self._elastic_learner = (
+            master_config.policy.get("generation", {})
+            .get("colocated", {})
+            .get("elastic_learner", False)
+        )
         self._log_full_result_tables = (
             master_config.logger.wandb_enabled
             and should_log_nemo_gym_full_result_tables(
@@ -3315,10 +3322,35 @@ class SingleControllerActor:
                                             self._loss_fn,
                                         )
                                         step_open = True
+                                    elastic_kwargs = {}
+                                    if (
+                                        self._elastic_learner
+                                        and self._train_steps > 0
+                                        and self._inflight_rollouts
+                                        and groups_dispatched + num_groups
+                                        < self._target_groups_for_step(
+                                            version_during_step
+                                        )
+                                    ):
+                                        with self._timer.time(
+                                            "policy_training/elastic_activity"
+                                        ):
+                                            busy = await asyncio.to_thread(
+                                                self._gen.active_decode_devices
+                                            )
+                                        # A dropped prompt can shorten the target while the RPCs run.
+                                        if (
+                                            groups_dispatched + num_groups
+                                            < self._target_groups_for_step(
+                                                version_during_step
+                                            )
+                                        ):
+                                            elastic_kwargs["busy_devices"] = busy
                                     await asyncio.to_thread(
                                         self._trainer.train_microbatches_from_meta,
                                         train_meta,
                                         train_fields=self._train_fields,
+                                        **elastic_kwargs,
                                     )
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.

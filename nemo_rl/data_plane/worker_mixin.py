@@ -1322,6 +1322,9 @@ class TQWorkerMixin:
         accumulate in the backend's open-step state and surface once via
         ``finish_train_step_presharded``.
         """
+        if not meta.sample_ids and meta.extra_info.get("elastic_learner_idle"):
+            self._assert_step_open()["num_chunks"] += 1
+            return
         data = self._fetch(meta)
         data, row_order = self._attach_or_repack_with_order(data, meta)
         keep_mask = self.train_microbatch(  # type: ignore[attr-defined]

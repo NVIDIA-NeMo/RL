@@ -95,6 +95,8 @@ def validate(
     if frac is None:
         gen = (policy_cfg or {}).get("generation") or {}
         placement = gen.get("colocated") or {}
+        if placement.get("elastic_learner"):
+            raise ValueError("elastic_learner requires co-resident Megatron generation")
         for key in ("num_inference_gpus", "learner_gpu_indices", "engine_gpu_indices"):
             if placement.get(key) is not None:
                 raise ValueError(f"{key} requires co-resident Megatron generation")
@@ -469,6 +471,37 @@ def validate_gpu_subsets(policy_cfg: Any, world: int) -> None:
     ParallelismLayout.from_config(
         merged_inference_megatron_cfg(policy_cfg)
     ).validate_world(len(engine))
+
+
+def elastic_dp_ranks(
+    topology: list[tuple[str, int, tuple[int, ...]]],
+    busy_devices: set[str],
+    rows: int,
+    dp: int,
+    micro_batch_size: int,
+) -> list[int]:
+    """Keep dense TP/CP replicas and overlapping expert collectives indivisible."""
+    groups = []
+    for members in {members for _, _, members in topology}:
+        component = {topology[worker][1] for worker in members}
+        separate = []
+        for other in groups:
+            if component & other:
+                component.update(other)
+            else:
+                separate.append(other)
+        groups = [*separate, component]
+    busy = {rank for device, rank, _ in topology if device in busy_devices}
+    all_ranks = set(range(dp))
+    active = all_ranks
+    best = all_ranks
+    for group in sorted(groups, key=lambda group: (-len(group & busy), min(group))):
+        if not group & busy or len(active - group) * 2 < dp:
+            continue
+        active = active - group
+        if rows % (len(active) * micro_batch_size) == 0:
+            best = active
+    return sorted(best)
 
 
 def engine_rank_gpus(

@@ -239,6 +239,7 @@ policy:
       enabled: false
       # MPS inference uses all learner GPUs by default, or the first N in topology order.
       num_inference_gpus: null
+      elastic_learner: false
       learner_mps_priority: null
       inference_mps_priority: null
       resources:

@@ -238,6 +238,7 @@ class ColocationConfig(TypedDict):
     engine_weights: NotRequired[str | None]
     # Number of learner GPUs to share with inference. None shares the full pool.
     num_inference_gpus: NotRequired[int | None]
+    elastic_learner: NotRequired[bool]
     # Legacy explicit placement in the topology-sorted GPU pool. Each engine GPU must
     # be a learner GPU. None selects the full pool for the corresponding role.
     learner_gpu_indices: NotRequired[list[int] | None]

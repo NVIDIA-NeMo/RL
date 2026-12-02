@@ -67,6 +67,7 @@ from nemo_rl.data_plane.schema import (
     fields_with_optional_routed_experts,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.megatron.sm_partition import elastic_dp_ranks
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.flops_tracker import get_theoretical_tflops
@@ -691,11 +692,40 @@ class TQPolicy(TQDriverMixin, Policy):
         )
         ray.get(futures)
 
+    def _elastic_dp_ranks(self, busy_devices: set[str], rows: int) -> list[int]:
+        dp = self.sharding_annotations.get_axis_size("data_parallel")
+        if not hasattr(self, "_elastic_topology"):
+            refs = self.worker_group.run_all_workers_single_data(
+                "elastic_learner_topology"
+            )
+            topology = ray.get(refs)
+            for worker, (_, rank, members) in enumerate(topology):
+                if (
+                    worker not in members
+                    or rank
+                    != self.sharding_annotations.get_worker_coords(worker)[
+                        "data_parallel"
+                    ]
+                ):
+                    raise ValueError(
+                        "Worker DP layout disagrees with the elastic learner dispatch layout"
+                    )
+            self._elastic_topology = topology
+        return elastic_dp_ranks(
+            self._elastic_topology,
+            busy_devices,
+            rows,
+            dp,
+            self.cfg["train_micro_batch_size"],
+        )
+
     def train_microbatches_from_meta(
         self,
         meta: KVBatchMeta,
         timer: Optional[Timer] = None,
         train_fields: tuple[str, ...] = DP_TRAIN_FIELDS,
+        *,
+        busy_devices: set[str] | None = None,
     ) -> None:
         """Dispatch one meta slice (DP-sharded) into an open train step.
 
@@ -734,14 +764,40 @@ class TQPolicy(TQDriverMixin, Policy):
             want_routes=True,
         )
         with timer.time("policy_training/shard_meta") if timer else nullcontext():
-            dp_metas, _ = shard_meta_for_dp(
-                train_meta,
-                dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
-                batch_size=None,
-                sequence_packing_args=spa,
-                dynamic_batching_args=dba,
+            dp = self.sharding_annotations.get_axis_size("data_parallel")
+            ranks = (
+                self._elastic_dp_ranks(busy_devices, len(train_meta.sample_ids))
+                if busy_devices
+                else list(range(dp))
             )
+            for width in dict.fromkeys((len(ranks), dp)):
+                try:
+                    dp_metas, _ = shard_meta_for_dp(
+                        train_meta,
+                        dp_world=width,
+                        batch_size=None,
+                        sequence_packing_args=spa,
+                        dynamic_batching_args=dba,
+                    )
+                except ValueError:
+                    if width == dp:
+                        raise
+                    # Some narrow placements cannot form the required packing bins.
+                    ranks = list(range(dp))
+                    continue
+                break
 
+        if len(ranks) < dp:
+            logger.info(
+                "Elastic learner assigned %d samples to %d/%d DP replicas",
+                len(train_meta.sample_ids),
+                len(ranks),
+                dp,
+            )
+            assigned = dict(zip(ranks, dp_metas, strict=True))
+            idle = train_meta.subset([])
+            idle.extra_info = {**idle.extra_info, "elastic_learner_idle": True}
+            dp_metas = [assigned.get(rank, idle) for rank in range(dp)]
         self._dispatch_train_microbatches(dp_metas, timer=timer)
 
     def train_placed_microbatches(

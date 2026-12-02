@@ -1640,6 +1640,13 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "requires non-colocated vLLM rollout. Disable nvfp4_pertoken_rollout "
             "or use the supported GRPO entry point examples/run_grpo.py."
         )
+    if generation_config["colocated"].get("elastic_learner") and (
+        is_ppo_run(master_config)
+        or async_config.min_groups_for_streaming_train >= algo_cfg.num_prompts_per_step
+    ):
+        raise ValueError(
+            "elastic_learner requires streaming GRPO with multiple chunks per optimizer step"
+        )
     if generation_config["backend"] == "megatron":
         check_generation_calls(
             async_config.max_inflight_prompts,

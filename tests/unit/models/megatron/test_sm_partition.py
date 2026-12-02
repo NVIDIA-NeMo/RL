@@ -1046,3 +1046,22 @@ def test_validate_inference_gpu_count(count, overrides, match):
     cfg["generation"]["colocated"].update(num_inference_gpus=count, **overrides)
     with pytest.raises(ValueError, match=match):
         smp.validate_gpu_subsets(cfg, 16)
+
+
+def test_elastic_width_respects_device_placement_expert_collectives_and_packing():
+    # Non-contiguous expert groups and permuted GPU identities.
+    domains = [(0, 3), (1, 2), (4, 7), (5, 6)]
+    topology = [
+        (f"GPU-{7 - i}", i, next(group for group in domains if i in group))
+        for i in range(8)
+    ]
+    # Neither single group can be removed at this batch size (16 % 6 != 0).
+    assert smp.elastic_dp_ranks(topology, {"GPU-7", "GPU-2"}, 16, 8, 1) == [1, 2, 4, 7]
+    assert smp.elastic_dp_ranks(topology, {"GPU-7"}, 16, 8, 1) == list(range(8))
+    assert smp.elastic_dp_ranks(topology, set(), 16, 8, 1) == list(range(8))
+
+
+def test_elastic_width_keeps_dense_and_expert_groups_together():
+    # Two dense replicas each span two ranks. Expert collectives also span both replicas.
+    topology = [("a", 0, (0, 2)), ("b", 0, (1, 3)), ("c", 1, (0, 2)), ("d", 1, (1, 3))]
+    assert smp.elastic_dp_ranks(topology, {"a"}, 8, 2, 1) == [0, 1]

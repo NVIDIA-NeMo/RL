@@ -174,3 +174,23 @@ def test_train_placed_microbatches_accepts_producer_packing_shapes() -> None:
         24,
     ]
     assert [meta.task_name for meta in dispatched] == ["train", "train"]
+
+
+def test_streaming_chunk_yields_busy_replica_and_restores_full_width():
+    policy, workers = _policy()
+    policy._opd_full_teacher_index_field = None
+    policy._elastic_topology = [("busy", 0, (0,)), ("free", 1, (1,))]
+    meta = _meta(0, ["input_ids"])
+    policy.train_microbatches_from_meta(
+        meta, train_fields=("input_ids",), busy_devices={"busy"}
+    )
+    idle, active = workers.run_all_workers_sharded_data.call_args.kwargs["meta"]
+    assert idle.extra_info["elastic_learner_idle"] and idle.sample_ids == []
+    assert active.sample_ids == meta.sample_ids
+
+    policy.train_microbatches_from_meta(meta, train_fields=("input_ids",))
+    full = workers.run_all_workers_sharded_data.call_args.kwargs["meta"]
+    assert [len(shard.sample_ids) for shard in full] == [1, 1]
+    assert sorted(k for shard in full for k in shard.sample_ids) == sorted(
+        meta.sample_ids
+    )

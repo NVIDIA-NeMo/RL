@@ -485,6 +485,10 @@ class MegatronGeneration(GenerationInterface):
         """The underlying policy's worker group (fleet-health probes read dp_size)."""
         return self._policy.worker_group
 
+    def active_decode_devices(self) -> set[str]:
+        refs = self.worker_group.run_all_workers_single_data("elastic_decode_device")
+        return {device for device in ray.get(refs) if device is not None}
+
     def shard_liveness_ref(self, shard_idx: int) -> ray.ObjectRef:
         """Liveness of the worker leading this shard. The caller need not know the layout.
 

@@ -6290,3 +6290,28 @@ def test_worker_group_snapshots_fan_out_and_drop_silent_ranks(monkeypatch) -> No
 
     assert calls == ["get_data_plane_snapshot"]
     assert snapshots == [{"total_wall_ms": 1.0}]
+
+
+def test_elastic_learner_polls_only_before_the_final_chunk(monkeypatch):
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample"],
+        sequence_lengths=[1],
+        tags=_one_group_tags(1),
+    )
+    ctrl = _train_pump_controller(sampler=_ChunkedSampler(meta, chunks=2))
+    ctrl._elastic_learner = True
+    ctrl._train_steps = 1
+    ctrl._algo_cfg.max_num_steps = 2
+    ctrl._inflight_rollouts = 1
+    ctrl._gen.active_decode_devices = MagicMock(return_value={"GPU-a"})
+    ctrl._trainer.train_microbatches_from_meta = MagicMock()
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=2))
+    ctrl._gen.active_decode_devices.assert_called_once_with()
+    calls = ctrl._trainer.train_microbatches_from_meta.call_args_list
+    assert [call.kwargs.get("busy_devices") for call in calls] == [{"GPU-a"}, None]

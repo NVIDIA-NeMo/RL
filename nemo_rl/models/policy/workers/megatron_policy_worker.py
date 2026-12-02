@@ -2054,6 +2054,28 @@ class MegatronPolicyWorkerImpl(
             "saved_finalize_model_grads_func": None,
         }
 
+    def elastic_learner_topology(self) -> tuple[str, int, tuple[int, ...]]:
+        """Report the actual device and collective participants for split-step F/B."""
+        config = self._get_model_config()
+        if (
+            not isinstance(self.model, DistributedDataParallel)
+            or config.pipeline_model_parallel_size != 1
+            or getattr(config, "dynamic_context_parallel", False)
+            or getattr(config, "gtp_weight_remat_size", 1) != 1
+            or config.fp8
+            or getattr(config, "fp4", None)
+            or "global_aux_loss" in (config.moe_router_load_balancing_type or ())
+        ):
+            raise ValueError(
+                "Elastic learner requires Megatron DDP, PP=1, BF16/FP32, and no cross-DP router statistics during forward/backward"
+            )
+        group = parallel_state.get_expert_tensor_and_model_parallel_group()
+        return (
+            self.report_device_id(),
+            parallel_state.get_data_parallel_rank(),
+            tuple(torch.distributed.get_process_group_ranks(group)),
+        )
+
     def _assert_step_open(self) -> dict[str, Any]:
         state = getattr(self, "_train_step_state", None)
         if state is None:
@@ -2138,6 +2160,13 @@ class MegatronPolicyWorkerImpl(
                 module._inference_key_value_memory = None
 
         self.model.train()
+        if (
+            self.cfg.get("generation", {}).get("colocated", {}).get("elastic_learner")
+            and self._forward_pre_hook_enabled()
+        ):
+            # Materialize outstanding DP parameter gathers before a replica may
+            # skip a forward. Successful split-step finalization restores the hooks.
+            self._disable_forward_pre_hook_until_next_train_step(param_sync=True)
         self.model.zero_grad_buffer()
         self.optimizer.zero_grad()
 
