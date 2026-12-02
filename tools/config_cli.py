@@ -67,7 +67,8 @@ from pathlib import Path
 # VENDORED SECTION: Minimal self-contained config loader (no nemo_rl dependency)
 #
 # Original source: `nemo_rl/utils/config.py`
-#   - Functions adapted: `resolve_path`, `load_config_with_inheritance`, `load_config`
+#   - Functions adapted: `resolve_path`, `merge_with_override`,
+#     `load_config_with_inheritance`, `load_config`
 #   - Purpose: avoid importing from nemo_rl so this script is standalone
 #   - If upstream changes, consider updating this vendored block accordingly
 # ============================================================================
@@ -88,6 +89,12 @@ def merge_with_override(
 ) -> DictConfig:
     """Merge configs with support for _override_ marker to completely override sections."""
     for key in list(override_config.keys()):
+        # Leave mandatory values (``???``) and interpolations unresolved when composing;
+        # they are set or resolved against the composed config, not this file alone.
+        if OmegaConf.is_missing(override_config, key) or OmegaConf.is_interpolation(
+            override_config, key
+        ):
+            continue
         if isinstance(override_config[key], DictConfig):
             if override_config[key].get("_override_", False):
                 # remove the _override_ marker
