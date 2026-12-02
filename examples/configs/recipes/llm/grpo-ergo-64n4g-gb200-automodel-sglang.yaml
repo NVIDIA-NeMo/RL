@@ -1,19 +1,22 @@
 # Full Ergo (Amazon-FMR/Ergo-bf16, 64 layers, 256 experts top-8, ~2.2 TB BF16) GRPO on
 # 64 GB200 nodes (185 GB/GPU), colocated Automodel training + SGLang BF16 serving.
-# Untested: no run has completed yet. Launch with tools/ergo/launch_slurm.sh full64.
+# Launch with tools/ergo/launch_slurm.sh full64.
 # Modeled on grpo-inkling2-32n4g-gb200-automodel-sglang (Inkling2-small, ~1.2 TB BF16):
 #
-# - Training: Ergo is ~1.9x Inkling2-small, so twice the nodes keeps the per-GPU policy
-#   shard (~8.6 GB) and training state where Inkling2 fit. EP64 + HybridEP inside a
-#   16-node rack segment (an EP group never crosses an NVL72 rack); the 4 segments share
-#   experts through FSDP over ep_shard=4.
-# - Generation: BF16 weights need >= 16 GPUs per engine (2.2 TB / 16 = ~138 GB/GPU, the
-#   same per-GPU load as Inkling2 at TP8). SGLang Ergo requires ep_size == tp_size, so
-#   engines are TP16/EP16 over 4 nodes; 16 engines. All-reduce EP (moe_a2a_backend none):
-#   DeepEP v2 fails under NeMo RL ("Communicator does not support symmetric memory").
+# - Training: EP64 + HybridEP inside a 16-node rack segment (an EP group never crosses
+#   an NVL72 rack); the 4 segments share experts through FSDP over ep_shard=4. FP32
+#   master weights + grads + Adam states are ~17.6 TB, ~70 GB/GPU here.
+#   Smaller layouts do not work: 32 nodes OOMs in the first training step (~137 GB/GPU
+#   of that state), and 48 nodes cannot shard (ep_shard=3 does not divide the 8192-wide
+#   per-expert tensors; EP must divide 256 experts, so ep_shard must be a power of two).
+# - Generation: SGLang Ergo requires ep_size == tp_size. Engines are TP32/EP32 over 8
+#   nodes (~69 GB/GPU of BF16 weights), 8 engines, two per rack segment. TP16 engines
+#   OOM at the first refit (SGLang ~150 GB/GPU resumed next to the policy during the
+#   4 GiB embed/lm_head gather). All-reduce EP (moe_a2a_backend none): DeepEP v2 fails
+#   under NeMo RL ("Communicator does not support symmetric memory").
 # - Refit: SGLang starts from dummy weights (no 2.2 TB read per engine); the first refit
-#   fills them. Routed experts stream 16 at a time (4 trainer ranks of 4 = one SGLang
-#   EP rank), ~2 GB per chunk, instead of a layer's full 256-expert stack.
+#   fills them. Routed experts stream 8 at a time (2 trainer ranks of 4 = one SGLang EP
+#   rank) instead of a layer's full 256-expert stack.
 defaults: ../../grpo_math_1B_sglang.yaml
 grpo:
   num_prompts_per_step: 32
@@ -32,8 +35,12 @@ loss_fn:
   truncated_importance_sampling_ratio: 2
   ratio_clip_max: 0.28
 checkpointing:
-  # First full-model bring-up: off (~13 TB per save; Ergo save/resume untested).
-  enabled: false
+  # Weights + optimizer, ~13 TB per checkpoint. tools/ergo/launch_slurm.sh sets a fixed
+  # checkpoint_dir per mode (so the next job resumes from its latest step) and
+  # checkpoint_must_save_by = job time limit - SAVE_MARGIN_MIN, so the job saves and
+  # exits cleanly before Slurm kills it. Kept: the latest checkpoint and the best
+  # save_period-aligned one by val:accuracy.
+  enabled: true
   checkpoint_dir: results/grpo-ergo-64n4g-gb200-automodel-sglang
   save_period: 50
   keep_top_k: 1
@@ -106,12 +113,13 @@ policy:
       model_path: ${policy.model_name}
       load_format: dummy
       dtype: bfloat16
-      tp_size: 16
-      ep_size: 16
+      tp_size: 32
+      ep_size: 32
       moe_a2a_backend: none
       context_length: 4096
-      mem_fraction_static: 0.8
-      expert_refit_chunk_size: 16
+      # At refit the policy shard is still resident next to SGLang's resumed weights.
+      mem_fraction_static: 0.6
+      expert_refit_chunk_size: 8
       sglang_server_config:
         num_gpus: 256
         cpu_weight_backup: false

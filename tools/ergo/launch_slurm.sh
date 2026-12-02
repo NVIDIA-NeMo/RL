@@ -20,10 +20,9 @@
 #   ... launch_slurm.sh tiny      # first 4 layers, 2 nodes, 3 steps (torch dispatcher)
 #   ... launch_slurm.sh tiny-hep  # first 4 layers, 2 nodes in one rack: HybridEP, SGLang
 #                                 # dummy load, chunked expert refit
-#   ... launch_slurm.sh full48    # full model, 48 nodes, EP64 + HybridEP in 16-node rack
-#                                 # segments, 6 SGLang TP32/EP32 engines
+#   ... launch_slurm.sh full64    # full model, 64 nodes, EP64 + HybridEP in 16-node rack
+#                                 # segments, 8 SGLang TP32/EP32 engines
 #   ... launch_slurm.sh full32    # 32 nodes, 4 TP32/EP32 engines; OOMs in training
-#   ... launch_slurm.sh full64    # 64 nodes, 16 TP16/EP16 engines; OOMs at first refit
 #
 # Required: ACCOUNT (Slurm account), CONTAINER (NeMo RL image with the sglang and
 # automodel extras), WORKDIR (shared dir for logs, checkpoints and the HF cache).
@@ -36,8 +35,16 @@
 # NODES_OVERRIDE=N (pair with cluster.num_nodes=N and SGLang num_gpus),
 # SEGMENT_OVERRIDE=N (Slurm segment size), SECRETS_FILE (shell file sourced in a
 # subshell for WANDB_API_KEY and HF_TOKEN only; never echoed).
+#
+# full* modes checkpoint and resume: checkpoints go to a fixed dir
+# ($WORKDIR/checkpoints/ergo-<mode>; CKPT_DIR_OVERRIDE changes it) and every job resumes
+# from its latest checkpoint. Each job saves SAVE_MARGIN_MIN (default 15) minutes before
+# its time limit (or at SAVE_BY_OVERRIDE, DD:HH:MM:SS from job start), then exits.
+# CHAIN=N submits N jobs, each starting after the previous one exits cleanly (afterok),
+# so a run continues across time limits; a failed job stops the chain. All jobs of a
+# checkpoint dir log to one W&B run (id kept in <checkpoint dir>/wandb_run_id).
 set -euo pipefail
-MODE=${1:?tiny|tiny-hep|full32|full48|full64}
+MODE=${1:?tiny|tiny-hep|full32|full64}
 : "${ACCOUNT:?set ACCOUNT}" "${CONTAINER:?set CONTAINER}" "${WORKDIR:?set WORKDIR}"
 PARTITION=${PARTITION:-batch}
 RL=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)  # NeMo RL tree: nemo_rl mount, recipes, ray.sub
@@ -61,17 +68,12 @@ case $MODE in
   full32)
     RECIPE=$RECIPES/grpo-ergo-32n4g-gb200-automodel-sglang.yaml
     NODES=32; QOS=normal; TIME=04:00:00; SEGMENT=16
-    EXTRA="logger.wandb_enabled=true logger.wandb.name=grpo-ergo-32n4g-gb200-automodel-sglang-$STAMP"
-    ;;
-  full48)
-    RECIPE=$RECIPES/grpo-ergo-48n4g-gb200-automodel-sglang.yaml
-    NODES=48; QOS=normal; TIME=04:00:00; SEGMENT=16
-    EXTRA="logger.wandb_enabled=true logger.wandb.name=grpo-ergo-48n4g-gb200-automodel-sglang-$STAMP"
+    EXTRA="logger.wandb_enabled=true"
     ;;
   full64)
     RECIPE=$RECIPES/grpo-ergo-64n4g-gb200-automodel-sglang.yaml
     NODES=64; QOS=normal; TIME=04:00:00; SEGMENT=16
-    EXTRA="logger.wandb_enabled=true logger.wandb.name=grpo-ergo-64n4g-gb200-automodel-sglang-$STAMP"
+    EXTRA="logger.wandb_enabled=true"
     ;;
   *) echo "unknown mode $MODE" >&2; exit 2 ;;
 esac
@@ -79,6 +81,30 @@ QOS=${QOS_OVERRIDE:-$QOS}; TIME=${TIME_OVERRIDE:-$TIME}
 NODES=${NODES_OVERRIDE:-$NODES}; SEGMENT=${SEGMENT_OVERRIDE:-$SEGMENT}
 MOUNTS="$WORKDIR:$WORKDIR,$RL/nemo_rl:/opt/nemo-rl/nemo_rl"
 [[ -n "${DATA_MOUNTS:-}" ]] && MOUNTS="$MOUNTS,$DATA_MOUNTS"
+
+CHAIN=${CHAIN:-1}
+if [[ $MODE == full* ]]; then
+  CKPT_DIR=${CKPT_DIR_OVERRIDE:-$WORKDIR/checkpoints/ergo-$MODE}
+  mkdir -p "$CKPT_DIR"
+  # checkpoint_must_save_by (DD:HH:MM:SS from job start) = time limit - SAVE_MARGIN_MIN.
+  # Slurm time is [D-]HH:MM:SS. The margin covers one step, the ~13 TB save and teardown.
+  SAVE_MARGIN_MIN=${SAVE_MARGIN_MIN:-15}
+  t=$TIME; days=0
+  if [[ $t == *-* ]]; then days=${t%%-*}; t=${t#*-}; fi
+  IFS=: read -r hh mm ss <<<"$t"
+  save_by=$(( ((10#$days*24 + 10#$hh)*60 + 10#$mm)*60 + 10#${ss:-0} - SAVE_MARGIN_MIN*60 ))
+  (( save_by > 0 )) || { echo "TIME=$TIME is shorter than SAVE_MARGIN_MIN=$SAVE_MARGIN_MIN" >&2; exit 2; }
+  SAVE_BY=$(printf '%02d:%02d:%02d:%02d' $((save_by/86400)) $((save_by%86400/3600)) $((save_by%3600/60)) $((save_by%60)))
+  SAVE_BY=${SAVE_BY_OVERRIDE:-$SAVE_BY}
+  # One W&B run per checkpoint dir: resumed jobs append to it.
+  [[ -s $CKPT_DIR/wandb_run_id ]] || echo "ergo-$MODE-$STAMP" >"$CKPT_DIR/wandb_run_id"
+  WANDB_ID=$(cat "$CKPT_DIR/wandb_run_id")
+  EXTRA="$EXTRA checkpointing.checkpoint_must_save_by=$SAVE_BY logger.wandb.id=$WANDB_ID logger.wandb.resume=allow logger.wandb.name=grpo-$WANDB_ID"
+  echo "checkpoint_dir=$CKPT_DIR  must_save_by=$SAVE_BY (limit $TIME)  wandb id=$WANDB_ID  chain=$CHAIN"
+else
+  CKPT_DIR=$OUT/ckpt
+  (( CHAIN == 1 )) || { echo "CHAIN needs a full* mode" >&2; exit 2; }
+fi
 EXTRA="$EXTRA ${EXTRA_OVERRIDES:-}"  # e.g. EXTRA_OVERRIDES='grpo.max_num_steps=4'
 
 # Only WANDB_API_KEY and HF_TOKEN are taken from SECRETS_FILE (sourced in a subshell). Never echoed.
@@ -102,8 +128,14 @@ if [[ -n "$SEGMENT" ]]; then
   EXTRA="$EXTRA cluster.segment_size=$SEGMENT"
 fi
 cd "$RL"
-CONTAINER=$CONTAINER MOUNTS=$MOUNTS GPUS_PER_NODE=4 BASE_LOG_DIR=$OUT \
-COMMAND="$ENVS; cd /opt/nemo-rl && uv run --no-sync python examples/run_grpo.py --config $RECIPE logger.log_dir=$OUT/logs checkpointing.checkpoint_dir=$OUT/ckpt $EXTRA" \
-sbatch -A "$ACCOUNT" -p "$PARTITION" -q $QOS -N$NODES --gres=gpu:4 --exclusive -t $TIME $SEGMENT_ARG \
-  -J "ergo-$MODE-gb200-sglang" -o "$OUT/slurm-%j.out" ray.sub
+DEP=""
+for ((i = 1; i <= CHAIN; i++)); do
+  JOB=$(CONTAINER=$CONTAINER MOUNTS=$MOUNTS GPUS_PER_NODE=4 BASE_LOG_DIR=$OUT \
+    COMMAND="$ENVS; cd /opt/nemo-rl && uv run --no-sync python examples/run_grpo.py --config $RECIPE logger.log_dir=$OUT/logs checkpointing.checkpoint_dir=$CKPT_DIR $EXTRA" \
+    sbatch --parsable $DEP -A "$ACCOUNT" -p "$PARTITION" -q $QOS -N$NODES --gres=gpu:4 --exclusive -t $TIME $SEGMENT_ARG \
+      -J "ergo-$MODE-gb200-sglang" -o "$OUT/slurm-%j.out" ray.sub)
+  JOB=${JOB%%;*}  # --parsable prints "id[;cluster]"
+  echo "submitted job $JOB ($i/$CHAIN)"
+  DEP="--dependency=afterok:$JOB"
+done
 echo "logs: $OUT"

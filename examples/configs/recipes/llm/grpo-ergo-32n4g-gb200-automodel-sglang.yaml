@@ -2,7 +2,7 @@
 #
 # Does NOT fit training: refit, generation and logprobs pass, but the first training
 # step OOMs (~137 GB/GPU of FP32 master weights, grads and Adam states plus
-# activations). Kept as the reference for engine sizing; use the 48-node recipe.
+# activations). Use the 64-node recipe.
 #
 # Halving the nodes with TP16 engines would repeat Inkling 2 Small's 16-node failure:
 # at the first refit SGLang resumes its BF16 weights (~138 GB/GPU at TP16) while the
