@@ -32,8 +32,8 @@ Each row uses the same key constant as its logging site, so a rename cannot leav
 
 | Series | Unit | Logger key | Produced by |
 | --- | --- | --- | --- |
-| `rl.flops.per_gpu` | TFLOP/s | `train_flops_per_gpu` | GRPO, GRPO-sync and PPO via `print_performance_metrics`; SFT, DPO and distillation inline |
-| `rl.flops.utilization` | ratio, 0–1 | `train_fp_utilization` | the same six loops, when the device's peak is known |
+| `rl.flops.per_gpu` | TFLOP/s | `train_flops_per_gpu` | GRPO and PPO via `print_performance_metrics`; SFT, DPO and distillation inline |
+| `rl.flops.utilization` | ratio, 0–1 | `train_fp_utilization` | the same five loops, when the device's peak is known |
 | `rl.flops.per_step` | FLOP | `total_flops` | SFT v2 and the Single-Controller, which forward the raw per-step count rather than deriving a rate |
 
 The first two are rates over the driver-side `policy_training` timer, so they include dispatch and result collection, not only GPU time. The one exception: for a model the FLOP tracker does not support, GRPO and PPO on Megatron divide by the worker's GPU time instead.
@@ -46,8 +46,8 @@ The first two are rates over the driver-side `policy_training` timer, so they in
 
 None of the three is a counter, and a step that produced no number reports nothing rather than zero. Three reasons a step is absent:
 
-- The tracker does not support the model's architecture. On Megatron, GRPO, PPO, SFT, DPO and distillation then fall back to the worker's own estimate for `rl.flops.per_gpu` and `rl.flops.utilization`. GRPO-sync, SFT v2 and the Single-Controller train through `TQPolicy`, which has no fallback, so they report none of the three series for such a model.
-- Sequence packing is on **and** the loop is GRPO, GRPO-sync or PPO, which drop the block on `print_performance_metrics`' `not packing_enabled` gate. SFT, DPO and distillation still report a rate with packing on, unless the model needs the Megatron fallback, which packing turns off.
+- The tracker does not support the model's architecture. On Megatron, GRPO, PPO, SFT, DPO and distillation then fall back to the worker's own estimate for `rl.flops.per_gpu` and `rl.flops.utilization`. SFT v2 and the Single-Controller train through `TQPolicy`, which has no fallback, so they report none of the three series for such a model.
+- Sequence packing is on **and** the loop is GRPO or PPO, which drop the block on `print_performance_metrics`' `not packing_enabled` gate. SFT, DPO and distillation still report a rate with packing on, unless the model needs the Megatron fallback, which packing turns off.
 - The device's theoretical peak is unknown, which drops `rl.flops.utilization` but keeps `rl.flops.per_gpu`.
 
 Treat a gap as "not measured". A dashboard that fills forward or sums across the gap is reading something the run did not claim.
