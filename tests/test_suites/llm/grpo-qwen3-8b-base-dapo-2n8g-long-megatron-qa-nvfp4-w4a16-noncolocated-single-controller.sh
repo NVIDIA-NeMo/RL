@@ -62,12 +62,13 @@ if [[ $MAX_RECORDED_STEP -lt $MAX_STEPS ]]; then
     exit 1
 fi
 
-# train/reward is the trained-rows mean on SingleController; filtered groups make it a
-# weak lower-bound gate, so gate on unfiltered_reward, which covers every generated row.
+# train/reward is the trained-rows mean on SingleController, so gate on unfiltered_reward,
+# which covers every generated row. It is the raw [0, 1] reward, before reward scaling:
+# 0.05 matches the legacy -0.9 gate on the [-1, 1] scaled reward.
 uv run tests/check_metrics.py $JSON_METRICS \
     'median(data["train/token_mult_prob_error"]) < 1.1' \
     'max(data["train/gen_kl_error"]) < 0.003' \
-    'max(data["train/unfiltered_reward"]) > -0.9'
+    'max(data["train/unfiltered_reward"]) > 0.05'
 
 # Clean up checkpoint directory after successful run to save space.
 rm -rf "$CKPT_DIR"
