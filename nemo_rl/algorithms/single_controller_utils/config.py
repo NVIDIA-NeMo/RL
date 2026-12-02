@@ -1174,7 +1174,7 @@ def forest_execution_row_multiple(
     policy_dp: int,
     value_dp: Optional[int] = None,
 ) -> int:
-    """Rows per Forest group must split evenly for the policy and any PPO critic.
+    """Forest batch rows must split evenly for the policy and any PPO critic.
 
     Policy and reference forwards share the policy mesh and logprob MBS. A PPO
     critic is a second consumer on its own mesh; its value forward uses
@@ -2054,9 +2054,9 @@ def validate_grpo_chunk_cap_alignment(
     from an unaligned ``min_groups_for_streaming_train``, which no validator
     covers today.
 
-    Only a cap below ``num_prompts_per_step`` can bind, and Forest is exempt: its
-    producer pads each group to the policy execution row multiple, so the logical
-    group count is not the physical row count.
+    Only a cap below ``num_prompts_per_step`` can bind, and Forest is exempt:
+    execution padding brings each training batch to the execution row multiple,
+    so the logical group count is not the physical row count.
 
     Args:
         master_config: The run configuration.
@@ -2449,8 +2449,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         )
         if is_ppo_run(master_config):
             if forest_algo_cfg.value_training_mode != "whole_batch":  # type: ignore
-                # Not yet validated with Forest: group padding aligns every chunk to
-                # both models, but no test or run covers the per-chunk critic update.
+                # Not yet validated with Forest: padding aligns every chunk to both
+                # models, but no test or run covers the per-chunk critic update.
                 raise ValueError(
                     "forest training requires ppo.value_training_mode=whole_batch"
                 )
