@@ -18,7 +18,7 @@ RUNNING, UNPAUSE and SUSPEND need PAUSED, RESUME needs SUSPENDED, a broken rule
 ends the engine loop, and RESUMED is an event the engine sets on its way back to
 PAUSED. The worker's real ``suspend_for_refit`` / ``resume_after_refit`` (and so
 ``_sleep`` / ``_wake``) run on a real event loop thread, with rank zero and the
-barrier stubbed.
+ranks' shared failure flag stubbed.
 """
 
 import asyncio
@@ -64,6 +64,9 @@ class _FakeEngine:
         # While set, the loop stays alive but no transition completes: a live
         # engine stuck mid-transition.
         self.stalled = False
+        # While set, sent signals wait in ``pending``: an engine busy with a
+        # step that has not read its signals yet.
+        self.deaf = False
         self.engine_loop_task = asyncio.get_running_loop().create_task(self._run())
 
     async def wait_until(self, state: EngineState) -> None:
@@ -105,7 +108,7 @@ class _FakeEngine:
 
     async def _run(self) -> None:
         while True:
-            if self.pending:
+            if self.pending and not self.deaf:
                 self._apply(self.pending.popleft())
             await asyncio.sleep(0)
             self._transition()
@@ -139,11 +142,31 @@ class _FakeClient:
         self._send("RESUME")
 
 
+class _FailureFlag:
+    """The ranks' shared failure flag: this rank's value, or 1 if another rank failed."""
+
+    def __init__(self) -> None:
+        self.another_rank_failed = False
+        self.reports: list[int] = []
+
+    def all_reduce(self, tensor, op=None) -> None:
+        self.reports.append(int(tensor.item()))
+        if self.another_rank_failed:
+            tensor.fill_(1)
+
+
 @pytest.fixture
-def worker(monkeypatch):
+def failure_flag(monkeypatch):
+    flag = _FailureFlag()
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda *args: "gloo")
+    monkeypatch.setattr(torch.distributed, "all_reduce", flag.all_reduce)
+    return flag
+
+
+@pytest.fixture
+def worker(monkeypatch, failure_flag):
     """A Megatron generation worker with a serving fake engine on its own loop thread."""
     monkeypatch.setattr(torch.distributed, "get_rank", lambda *args: 0)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda *args: None)
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
@@ -159,6 +182,7 @@ def worker(monkeypatch):
     worker._inference_loop = loop
     worker._inference_engine_initialized = True
     worker._inference_engine_asleep = False
+    worker._engine_signal_target = None
     yield worker
     loop.call_soon_threadsafe(loop.stop)
     thread.join(_BOUND_S)
@@ -226,7 +250,7 @@ def test_a_suspend_that_failed_after_pause_is_finished_by_the_next_suspend(worke
 
 
 def test_an_engine_suspended_behind_a_stale_flag_is_not_suspended_twice(worker):
-    """The engine reached SUSPENDED but the flag was not set (the barrier raised).
+    """The engine reached SUSPENDED but the flag was not set (an earlier call raised).
 
     A second SUSPEND outside PAUSED would end Megatron's engine loop.
     """
@@ -318,3 +342,121 @@ def test_a_stalled_resume_with_a_timeout_raises_instead_of_hanging(worker):
     engine.stalled = False
     _bounded(worker.resume_after_refit)
     assert engine.state == EngineState.RUNNING
+
+
+def _stall_in(worker, settle: list[str], signal: str) -> None:
+    """Settle ``settle`` signals, then leave the engine mid-transition after ``signal``."""
+    engine = worker.dynamic_inference_engine
+    for header in settle:
+        engine.pending.append(header)
+        deadline = time.monotonic() + _BOUND_S
+        while engine.pending or engine.state.name.endswith("ING"):
+            assert time.monotonic() < deadline, "engine did not settle"
+            time.sleep(0.001)
+    engine.stalled = True
+    engine.pending.append(signal)
+    deadline = time.monotonic() + _BOUND_S
+    while engine.pending:
+        assert time.monotonic() < deadline, "signal not applied"
+        time.sleep(0.001)
+    engine.stalled = False
+
+
+# (signals that settle, signal left mid-transition) -> the state it leaves.
+_MID_TRANSITION = {
+    "PAUSING": ([], "PAUSE"),
+    "UNPAUSING": (["PAUSE"], "UNPAUSE"),
+    "SUSPENDING": (["PAUSE"], "SUSPEND"),
+    "RESUMING": (["PAUSE", "SUSPEND"], "RESUME"),
+}
+
+
+@pytest.mark.parametrize(
+    ("start", "sent"),
+    [
+        ("PAUSING", ["SUSPEND"]),
+        ("UNPAUSING", ["PAUSE", "SUSPEND"]),
+        ("SUSPENDING", []),
+        ("RESUMING", ["SUSPEND"]),
+    ],
+)
+def test_a_suspend_from_mid_transition_finishes_suspended(worker, start, sent):
+    """A timed-out call leaves the engine mid-transition; the next suspend completes."""
+    settle, signal = _MID_TRANSITION[start]
+    _stall_in(worker, settle, signal)
+    assert _state(worker).name == start
+    _bounded(worker.suspend_for_refit)
+    assert _state(worker) == EngineState.SUSPENDED
+    assert worker.inference_client.sent == sent
+
+
+@pytest.mark.parametrize(
+    ("start", "sent"),
+    [
+        ("PAUSING", ["UNPAUSE"]),
+        ("UNPAUSING", []),
+        ("SUSPENDING", ["RESUME", "UNPAUSE"]),
+        ("RESUMING", ["UNPAUSE"]),
+    ],
+)
+def test_a_resume_from_mid_transition_finishes_running(worker, start, sent):
+    settle, signal = _MID_TRANSITION[start]
+    _stall_in(worker, settle, signal)
+    assert _state(worker).name == start
+    _bounded(worker.resume_after_refit)
+    assert _state(worker) == EngineState.RUNNING
+    assert worker.inference_client.sent == sent
+
+
+def test_an_engine_whose_loop_never_started_is_not_suspended_but_cannot_resume(worker):
+    """Built, but the coordinator start failed: nothing to suspend, and resume says so."""
+    loop_task = worker.dynamic_inference_engine.engine_loop_task
+    worker.dynamic_inference_engine.engine_loop_task = None
+    try:
+        _bounded(worker.suspend_for_refit)
+        assert worker.inference_client.sent == []
+        with pytest.raises(RuntimeError, match="loop was never started"):
+            _bounded(worker.resume_after_refit)
+    finally:
+        worker.dynamic_inference_engine.engine_loop_task = loop_task
+
+
+def test_a_signal_that_lands_after_a_timed_out_suspend_is_waited_for(worker):
+    """The PAUSE outlives its timed-out wait; the resume waits for it, then unpauses.
+
+    Reading RUNNING and returning would leave the late PAUSE to stop the engine.
+    """
+    engine = worker.dynamic_inference_engine
+    engine.deaf = True
+    with pytest.raises(RuntimeError, match="did not reach SUSPENDED within 0.2 s"):
+        _bounded(lambda: worker.suspend_for_refit(timeout_s=0.2))
+    assert _state(worker) == EngineState.RUNNING
+    assert list(engine.pending) == ["PAUSE"]
+
+    def hear_late() -> None:
+        time.sleep(0.1)
+        engine.deaf = False
+
+    threading.Thread(target=hear_late, daemon=True).start()
+    _bounded(worker.resume_after_refit)
+    assert _state(worker) == EngineState.RUNNING
+    assert worker.inference_client.sent == ["PAUSE", "UNPAUSE"]
+    assert not worker._inference_engine_asleep
+
+
+def test_a_rank_that_fails_still_reports_to_the_other_ranks(worker, failure_flag):
+    """A failed rank joins the collective, so the ranks' collectives stay paired."""
+    worker.inference_client.fail_on = "PAUSE"
+    with pytest.raises(ConnectionError):
+        _bounded(worker.suspend_for_refit)
+    assert failure_flag.reports == [1]
+
+
+def test_a_failure_on_another_rank_fails_this_one(worker, failure_flag):
+    failure_flag.another_rank_failed = True
+    with pytest.raises(RuntimeError, match="another rank failed"):
+        _bounded(worker.suspend_for_refit)
+    # This rank's own engine did suspend, and the flag says so.
+    assert _state(worker) == EngineState.SUSPENDED
+    assert worker._inference_engine_asleep
+    assert failure_flag.reports == [0]

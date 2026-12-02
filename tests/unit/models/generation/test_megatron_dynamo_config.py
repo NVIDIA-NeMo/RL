@@ -477,6 +477,17 @@ def test_megatron_generation_refuses_router_replay_behind_dynamo() -> None:
         resolve_generation_class(generation).validate_settings(master_config)
 
 
+def test_megatron_generation_refuses_quantization_behind_dynamo() -> None:
+    generation = _megatron_config()
+    master_config = _master_config(generation)
+    master_config.policy["quant_cfg"] = {"algorithm": "fp8"}
+    with pytest.raises(
+        ValueError,
+        match="policy.quant_cfg must be unset when policy.generation.dynamo=true",
+    ):
+        resolve_generation_class(generation).validate_settings(master_config)
+
+
 def test_megatron_generation_refuses_disaggregation_without_dynamo() -> None:
     """Only the Dynamo fleet reads the block; without it the run would serve
     plain aggregated engines."""

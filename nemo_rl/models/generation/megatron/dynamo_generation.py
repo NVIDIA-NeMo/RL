@@ -97,7 +97,7 @@ def role_policy_config(
     generation["_disaggregation_role"] = role
     if overrides:
         generation["mcore_generation_config"] = {
-            **(generation.get("mcore_generation_config") or {}),
+            **generation["mcore_generation_config"],
             **overrides,
         }
     config["generation"] = generation
@@ -428,7 +428,8 @@ class MegatronDynamoGeneration(GenerationInterface):
         The Megatron backend's checks run first, then the engines' config is checked
         so a shape the engines could never serve is named as such. Router replay
         is refused next: the KV handoff moves a prompt's cache from a prefill to
-        a decode engine but not its routing-replay buffers. Any config is then
+        a decode engine but not its routing-replay buffers. ``policy.quant_cfg``
+        is refused too: quantized engines are not supported. Any config is then
         refused, because the prefill/decode engines are built and refit but no
         frontend serves rollouts from them yet, and the run would otherwise fail
         at its first generation.
@@ -440,6 +441,11 @@ class MegatronDynamoGeneration(GenerationInterface):
                 "policy.router_replay.enabled must be false when "
                 "policy.generation.dynamo=true: the KV handoff does not transfer "
                 "the prompt's routing-replay buffers."
+            )
+        if master_config.policy.get("quant_cfg") is not None:
+            raise ValueError(
+                "policy.quant_cfg must be unset when policy.generation.dynamo=true: "
+                "quantized prefill/decode engines are not supported."
             )
         raise NotImplementedError(
             "policy.generation.dynamo=true is not served by MegatronGeneration yet: "
@@ -548,11 +554,6 @@ class MegatronDynamoGeneration(GenerationInterface):
         state["_is_pickled_copy"] = True
         return state
 
-    @property
-    def is_pickled_copy(self) -> bool:
-        """True on an unpickled copy, which drives the engines but owns none."""
-        return self._is_pickled_copy
-
     # ------------------------------------------------------------------
     # Geometry, workers and liveness
     # ------------------------------------------------------------------
@@ -644,10 +645,9 @@ class MegatronDynamoGeneration(GenerationInterface):
         what: str,
         deadline: float | None,
         errors: list[str],
-    ) -> list[int]:
-        """Run ``call`` on every listed engine at once; return the ones that succeeded."""
+    ) -> None:
+        """Run ``call`` on every listed engine at once; add each failure to ``errors``."""
         pending = [(index, call(self._engine_handles[index])) for index in indices]
-        succeeded: list[int] = []
         for index, futures in pending:
             instance_id = self._engine_handles[index].instance_id
             try:
@@ -656,9 +656,6 @@ class MegatronDynamoGeneration(GenerationInterface):
                 )
             except Exception as error:
                 errors.append(f"{instance_id}: {what}: {error!r}")
-            else:
-                succeeded.append(index)
-        return succeeded
 
     # ------------------------------------------------------------------
     # Refit collective

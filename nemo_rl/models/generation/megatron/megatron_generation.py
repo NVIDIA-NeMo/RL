@@ -238,7 +238,7 @@ class MegatronGeneration(GenerationInterface):
         # The role is written into each prefill/decode engine's own config by
         # MegatronDynamoGeneration; those derived configs never come back
         # through here, so a role in the user's config is always a stray one
-        # that would hand the trainer's policy the Dynamo engine worker.
+        # that would make the trainer's own workers build a handoff engine.
         if "_disaggregation_role" in policy_config["generation"]:
             raise ValueError(
                 "policy.generation._disaggregation_role is set per engine by "
@@ -771,16 +771,30 @@ class MegatronGeneration(GenerationInterface):
             )
         return self._policy.preinit_nvshmem()
 
-    def suspend_for_refit(self) -> None:
-        """Suspend the inference engine for safe weight updates."""
+    def suspend_for_refit(self, *, timeout_s: float | None = None) -> None:
+        """Suspend the inference engine for safe weight updates.
+
+        Args:
+            timeout_s: Bound on each worker's suspend; ``None`` waits as long
+                as it takes.
+        """
         ray.get(
-            self._policy.worker_group.run_all_workers_single_data("suspend_for_refit")
+            self._policy.worker_group.run_all_workers_single_data(
+                "suspend_for_refit", timeout_s=timeout_s
+            )
         )
 
-    def resume_after_refit(self) -> None:
-        """Resume the inference engine after weight updates."""
+    def resume_after_refit(self, *, timeout_s: float | None = None) -> None:
+        """Resume the inference engine after weight updates.
+
+        Args:
+            timeout_s: Bound on each worker's resume; ``None`` waits as long
+                as it takes.
+        """
         ray.get(
-            self._policy.worker_group.run_all_workers_single_data("resume_after_refit")
+            self._policy.worker_group.run_all_workers_single_data(
+                "resume_after_refit", timeout_s=timeout_s
+            )
         )
 
     def prepare_refit_info(

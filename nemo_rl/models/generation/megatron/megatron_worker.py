@@ -21,6 +21,7 @@ import threading
 import time
 import warnings
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Mapping, Optional
 
@@ -352,6 +353,9 @@ class MegatronGenerationMixin:
         )
         self._inference_loop = None
         self._inference_thread = None
+        # The state the last engine signal leads to, until this worker has
+        # seen the engine reach it; see _send_and_wait.
+        self._engine_signal_target: EngineState | None = None
         self._token_capture_enabled = False
         self._request_payload_stager = None
         self._request_prompt_preparer = None
@@ -844,20 +848,69 @@ class MegatronGenerationMixin:
         after a failed one picks up where that one stopped: an engine left
         PAUSED is suspended, and one left SUSPENDED is not suspended twice (a
         second SUSPEND outside PAUSED ends Megatron's engine loop). Every rank
-        takes the barrier, whatever state it found; the barrier itself is not
+        then joins one collective, whether its transition succeeded or not,
+        and every rank raises if any rank failed; the collective itself is not
         bounded by ``timeout_s``.
 
         Args:
             timeout_s: Bound on the state transition; ``None`` waits as long
                 as it takes.
+
+        Raises:
+            RuntimeError: When this rank's transition failed or timed out, or
+                another rank's did.
         """
-        self._run_engine_transition(
-            self._sleep_engine(), timeout_s=timeout_s, target=EngineState.SUSPENDED
+        self._finish_engine_transition(
+            self._sleep_engine(),
+            timeout_s=timeout_s,
+            target=EngineState.SUSPENDED,
+            asleep=True,
         )
-        # The engine is suspended whatever the barrier below does.
-        self._inference_engine_asleep = True
-        torch.distributed.barrier()
         print(f"[Rank {self.rank}] paused inference engine")
+
+    def _finish_engine_transition(
+        self,
+        transition: Any,
+        *,
+        timeout_s: float | None,
+        target: EngineState,
+        asleep: bool,
+    ) -> None:
+        """Run ``transition``, then agree with every other rank on whether it worked.
+
+        Each rank can fail on its own (a timeout, an engine in an unexpected
+        state), so every rank reports its result in one collective before
+        anyone raises. That keeps the ranks' collectives paired: a rank that
+        failed never skips one that the others enter.
+
+        Raises:
+            RuntimeError: When this rank's transition failed or timed out, or
+                another rank's did.
+        """
+        error: Exception | None = None
+        try:
+            self._run_engine_transition(transition, timeout_s=timeout_s, target=target)
+        except Exception as caught:  # re-raised below, after the collective
+            error = caught
+        else:
+            # Set only here: this rank's engine reached the target.
+            self._inference_engine_asleep = asleep
+        failed_somewhere = self._any_rank_failed(error is not None)
+        if error is not None:
+            raise error
+        if failed_somewhere:
+            raise RuntimeError(
+                f"[Rank {self.rank}] the inference engine reached {target.name} "
+                "here, but another rank failed to"
+            )
+
+    def _any_rank_failed(self, failed: bool) -> bool:
+        """Whether ``failed`` is true on any rank; every rank must call it."""
+        # NCCL only reduces CUDA tensors.
+        device = "cuda" if torch.distributed.get_backend() == "nccl" else "cpu"
+        flag = torch.tensor([int(failed)], device=device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+        return bool(flag.item())
 
     async def _wait_for_engine_state(self, state: EngineState) -> None:
         """Wait until the engine reaches ``state``, or fail if its loop has stopped.
@@ -905,6 +958,32 @@ class MegatronGenerationMixin:
         if loop_task.done():
             self._raise_engine_loop_stopped(doing)
 
+    async def _send_and_wait(
+        self, is_sender: bool, send: Callable[[], None], state: EngineState
+    ) -> None:
+        """Have rank zero ``send`` a signal, then wait on every rank for ``state``.
+
+        Rank zero keeps the target until it sees the engine reach it. A
+        timed-out wait cancels only the wait, not the signal, which the engine
+        may still apply later; rank zero's next transition first waits for it
+        (see ``_wait_for_signal_in_flight``) instead of reading a state the
+        late signal is about to change. The other ranks need no record: they
+        only wait for the states rank zero's signals lead to.
+        """
+        if is_sender:
+            send()
+            self._engine_signal_target = state
+        await self._wait_for_engine_state(state)
+        self._engine_signal_target = None
+
+    async def _wait_for_signal_in_flight(self) -> None:
+        """Wait for the state rank zero's last unconfirmed signal leads to, if any."""
+        target = self._engine_signal_target
+        if target is None:
+            return
+        await self._wait_for_engine_state(target)
+        self._engine_signal_target = None
+
     async def _sleep_engine(self) -> None:
         """Bring the engine from wherever it is to SUSPENDED.
 
@@ -917,13 +996,14 @@ class MegatronGenerationMixin:
             # Built but never started: it serves nothing, so nothing to suspend.
             return
         self._check_engine_loop_running("suspending")
+        await self._wait_for_signal_in_flight()
         is_sender = torch.distributed.get_rank() == 0
         if engine.state == EngineState.UNPAUSING:
             await self._wait_for_engine_state(EngineState.RUNNING)
         if engine.state == EngineState.RUNNING:
-            if is_sender:
-                self.inference_client.pause_engines()
-            await self._wait_for_engine_state(EngineState.PAUSED)
+            await self._send_and_wait(
+                is_sender, self.inference_client.pause_engines, EngineState.PAUSED
+            )
         elif engine.state == EngineState.PAUSING:
             await self._wait_for_engine_state(EngineState.PAUSED)
         elif engine.state == EngineState.RESUMING:
@@ -939,28 +1019,33 @@ class MegatronGenerationMixin:
                 f"[Rank {self.rank}] cannot suspend the inference engine from "
                 f"state {engine.state.name}"
             )
-        if is_sender:
-            self.inference_client.suspend_engines()
-        await self._wait_for_engine_state(EngineState.SUSPENDED)
+        await self._send_and_wait(
+            is_sender, self.inference_client.suspend_engines, EngineState.SUSPENDED
+        )
 
     def _wake(self, timeout_s: float | None = None) -> None:
         """Resume + unpause the engine. No-op on an engine that is already running.
 
         Driven by the engine's own state, not by the asleep flag, so an engine
         a failed suspend left PAUSED or SUSPENDED is put back in service too.
-        Every rank takes the barrier, whatever state it found; the barrier
-        itself is not bounded by ``timeout_s``.
+        Every rank then joins one collective, whether its transition succeeded
+        or not, and every rank raises if any rank failed; the collective itself
+        is not bounded by ``timeout_s``.
 
         Args:
             timeout_s: Bound on the state transition; ``None`` waits as long
                 as it takes.
+
+        Raises:
+            RuntimeError: When this rank's transition failed or timed out, or
+                another rank's did.
         """
-        self._run_engine_transition(
-            self._wake_engine(), timeout_s=timeout_s, target=EngineState.RUNNING
+        self._finish_engine_transition(
+            self._wake_engine(),
+            timeout_s=timeout_s,
+            target=EngineState.RUNNING,
+            asleep=False,
         )
-        # The engine is running whatever the barrier below does.
-        self._inference_engine_asleep = False
-        torch.distributed.barrier()
         print(f"[Rank {self.rank}] resumed inference engine")
 
     async def _wake_engine(self) -> None:
@@ -971,6 +1056,7 @@ class MegatronGenerationMixin:
         """
         engine = self.dynamic_inference_engine
         self._check_engine_loop_running("resuming")
+        await self._wait_for_signal_in_flight()
         is_sender = torch.distributed.get_rank() == 0
         if engine.state == EngineState.RUNNING:
             return
@@ -980,10 +1066,10 @@ class MegatronGenerationMixin:
         if engine.state == EngineState.SUSPENDING:
             await self._wait_for_engine_state(EngineState.SUSPENDED)
         if engine.state == EngineState.SUSPENDED:
-            if is_sender:
-                self.inference_client.resume_engines()
             # RESUMED is an event, not a resting state: the engine is back in PAUSED.
-            await self._wait_for_engine_state(EngineState.RESUMED)
+            await self._send_and_wait(
+                is_sender, self.inference_client.resume_engines, EngineState.RESUMED
+            )
         elif engine.state == EngineState.RESUMING:
             await self._wait_for_engine_state(EngineState.RESUMED)
         elif engine.state == EngineState.PAUSING:
@@ -993,9 +1079,9 @@ class MegatronGenerationMixin:
                 f"[Rank {self.rank}] cannot resume the inference engine from "
                 f"state {engine.state.name}"
             )
-        if is_sender:
-            self.inference_client.unpause_engines()
-        await self._wait_for_engine_state(EngineState.RUNNING)
+        await self._send_and_wait(
+            is_sender, self.inference_client.unpause_engines, EngineState.RUNNING
+        )
 
     def _start_inference_loop_thread(self):
         """Start a background thread with a persistent event loop for inference."""

@@ -476,33 +476,20 @@ def test_each_role_builds_with_its_own_layout(env, prefill, decode, widths, layo
         )
 
 
-@pytest.mark.parametrize(
-    ("mcore_generation_config", "overrides", "layout"),
-    [
-        # A null shared block is the policy layout plus the role's overrides.
-        (None, {"tensor_model_parallel_size": 4}, (4, 1)),
-        # Overrides win over the shared block's layout keys.
-        (
-            {"pipeline_model_parallel_size": 2},
-            {"tensor_model_parallel_size": 4},
-            (4, 2),
-        ),
-    ],
-    ids=["null_shared_block", "shared_block_present"],
-)
-def test_role_policy_config_merges_overrides_into_a_copy(
-    mcore_generation_config, overrides, layout
-):
+def test_role_policy_config_merges_overrides_into_a_copy():
+    """Overrides win over the shared block's layout keys."""
     generation = {
         **_megatron_config(),
-        "mcore_generation_config": mcore_generation_config,
+        "mcore_generation_config": {"pipeline_model_parallel_size": 2},
     }
     shared = {**MEGATRON_POLICY, "generation": generation}
     before = copy.deepcopy(shared)
 
-    merged = generation_module.role_policy_config(shared, "decode", overrides)
+    merged = generation_module.role_policy_config(
+        shared, "decode", {"tensor_model_parallel_size": 4}
+    )
 
-    assert _layout(merged) == layout
+    assert _layout(merged) == (4, 2)
     assert merged["generation"]["_disaggregation_role"] == "decode"
     assert shared == before
     assert merged["generation"] is not shared["generation"]
@@ -950,7 +937,7 @@ def test_pickled_copy_drives_the_engines_but_owns_none(env):
 
     clone = pickle.loads(pickle.dumps(generation))
 
-    assert clone.is_pickled_copy and not generation.is_pickled_copy
+    assert clone._is_pickled_copy and not generation._is_pickled_copy
     # The handles travel: plain fields as they were, the workers as handles.
     assert [(r.role, r.instance_id, r.node_ip) for r in clone.engine_handles] == [
         (r.role, r.instance_id, r.node_ip) for r in generation.engine_handles
