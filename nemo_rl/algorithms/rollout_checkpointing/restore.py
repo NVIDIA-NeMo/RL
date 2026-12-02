@@ -270,11 +270,6 @@ class RolloutRestorer(_UsesRolloutParts):
             validate_forest_checkpoint_metadata(
                 self._resume.data_plane_metadata,
                 forest_training=self._master_config.token_capture.forest_training,
-                # Forest groups publish unpadded, so a checkpoint saved with
-                # per-group padding (multiple > 1) fails here.
-                execution_row_multiple=(
-                    1 if self._master_config.token_capture.forest_training else None
-                ),
             )
 
     async def _restore_privilege_prefixes(self, restored_groups: int) -> None:

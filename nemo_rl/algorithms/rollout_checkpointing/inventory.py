@@ -63,23 +63,12 @@ def capture_reward_settings(
     )
 
 
-def _step_padding_sample_ids(
-    sample_ids: set[str], expected_sample_ids: set[str]
-) -> set[str]:
-    """Return the step padding copies of expected rows among ``sample_ids``."""
-    return {
-        sample_id
-        for sample_id in sample_ids
-        if forest_step_padding_source(sample_id) in expected_sample_ids
-    }
-
-
 async def validate_replay_inventory(
     replay_metadata: TQReplayMetadataState,
     *,
     dp_client: Any,
     partition_id: str,
-    step_padding: Literal["reject", "allow", "clear"] = "reject",
+    step_padding: Literal["reject", "allow", "clear"],
 ) -> None:
     """Require the canonical TQ keys to match the SC replay index exactly.
 
@@ -105,9 +94,11 @@ async def validate_replay_inventory(
         )
     )
     if step_padding != "reject":
-        padding_ids = _step_padding_sample_ids(
-            actual_sample_ids - expected_sample_ids, expected_sample_ids
-        )
+        padding_ids = {
+            sample_id
+            for sample_id in actual_sample_ids - expected_sample_ids
+            if forest_step_padding_source(sample_id) in expected_sample_ids
+        }
         if padding_ids and step_padding == "clear":
             await call_data_plane(
                 dp_client,
