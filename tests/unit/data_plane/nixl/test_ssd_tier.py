@@ -18,6 +18,7 @@ spilled blob use its IO copy, or are pending until the file is staged back, then
 pinned. CPU-only, no Ray actor.
 """
 
+import builtins
 import os
 import threading
 import time
@@ -331,6 +332,40 @@ def test_a_released_failed_spill_does_not_make_a_healthy_unit_fail_reads(
     assert r["pending"] == ["s0"] and not r["failed"]
     with pytest.raises(DataPlaneBusy):  # and a put is Busy, not UnitFull
         u.alloc("v", BLOB, 1)
+
+
+def test_a_failed_spill_cleared_while_captured_stops_counting_as_failed(
+    tmp_path, monkeypatch
+):
+    """As above, but a capture still holds the blob when it is cleared: it is parked
+    until release() and never retried, so it must not keep the unit failing."""
+    u = _unit(tmp_path)
+    _fill(u)
+    _put(u, "s0", 7)  # an older spill with a healthy file
+    _disk_only(u, "s0")
+    real = os.pwrite
+    monkeypatch.setattr(
+        nixl_storage_unit.os,
+        "pwrite",
+        lambda *a: (_ for _ in ()).throw(OSError(5, "Input/output error")),
+    )
+    _write(u, "s1", u.alloc("s1", BLOB, 1), 5)
+    assert u.commit("s1") == "done"
+    _wait(lambda: u.stats()["spill_failures"] == 1 and u._io_jobs == 0)
+    assert u._failed_spill_bytes == u.blobs["s1"].nbytes
+    monkeypatch.setattr(nixl_storage_unit.os, "pwrite", real)
+    u.capture_shard("t")
+    assert u.release_rows([gidx_of("s1")]) == 1
+    assert "s1" in u._released_held  # parked: the capture holds it
+    assert u._failed_spill_bytes == 0 and u._spill_error == ""
+    # s1's IO copy stays held; a put in progress fills the rest of the IO area.
+    u.alloc("t2", u.staging_.capacity - BLOB, 1)
+    r = u.resolve(["s0"])
+    assert r["pending"] == ["s0"] and not r["failed"]
+    with pytest.raises(DataPlaneBusy):  # and a put is Busy, not UnitFull
+        u.alloc("v", BLOB, 1)
+    u.release_shard("t")
+    assert not u._released_held and u._failed_spill_bytes == 0
 
 
 def test_alloc_without_spill_is_unitfull_and_leaves_the_io_area_alone(tmp_path):
@@ -854,3 +889,63 @@ def test_a_spill_cleared_before_its_file_is_written_is_still_persisted(
     assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
     u.release_shard("t")
     assert u.staging_.used_bytes == 0 and not u._released_held
+
+
+def test_a_spill_written_during_the_persist_copy_keeps_its_io_copy(
+    tmp_path, monkeypatch
+):
+    # persist copies s from its IO copy; s's file write ends during that copy and
+    # new spills need the IO area: the copy's own hold must keep s's region.
+    u = _unit(tmp_path / "u")
+    _fill(u)
+    go, entered = _gate_pwrite(monkeypatch)
+    _write(u, "s", u.alloc("s", BLOB, 1), 9)
+    assert u.commit("s") == "done" and entered.wait(5)
+    u.capture_shard("t")
+    rec, real_open = u.blobs["s"], open
+
+    class Shard:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.f.__exit__(*exc)
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+        def write(self, data):
+            if len(data) == BLOB and data[0] == 9 and rec.disk is None:
+                go.set()  # s's file write ends during its copy
+                _wait(lambda: rec.disk is not None)
+                _put(u, "n0", 10)  # the IO area's other region
+                _put(u, "n1", 11)  # needs room: must evict n0, never s
+            return self.f.write(data)
+
+    def hooked_open(path, mode="r"):
+        f = real_open(path, mode)
+        return Shard(f) if str(path) == shard_tmp else f
+
+    shard_tmp = str(tmp_path / "s") + ".tmp"
+    monkeypatch.setattr(builtins, "open", hooked_open)
+    u.persist_shard("t", str(tmp_path / "s"))
+    off, n, _ = _index(tmp_path)["s"]
+    assert set(_value((tmp_path / "s").read_bytes()[off : off + n])) == {9}
+    assert u.blobs["n0"].staged_off is None  # n0 was evicted, not s
+    u.release_shard("t")
+    assert (rec.holds, rec.captured) == (0, 0)
+
+
+def test_a_put_spills_when_a_capture_holds_the_cleared_put_area(tmp_path):
+    # With the SSD tier on, room a capture holds in the put area is no problem: a
+    # put that finds the put area full goes to the IO area, not Busy or UnitFull.
+    u = _unit(tmp_path / "u")
+    _fill(u)
+    u.capture_shard("t")
+    u.release_rows([gidx_of(f"b{i}") for i in range(3)])
+    assert u.alloc_.free_bytes == 0  # the capture still holds the 3 cleared regions
+    assert u.alloc("n", BLOB, 1) >= u.staging_base  # a spill, into the IO area
+    u.release_shard("t")

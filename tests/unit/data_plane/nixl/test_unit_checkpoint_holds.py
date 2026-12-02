@@ -24,6 +24,7 @@ import pytest
 
 from nemo_rl.data_plane import nixl_storage_unit
 from nemo_rl.data_plane.nixl import blob_format
+from nemo_rl.data_plane.nixl.errors import DataPlaneBusy, UnitFull
 from tests.unit.data_plane._nixl_helpers import bare_unit, gidx_of, key_of, write_blob
 
 
@@ -286,3 +287,41 @@ def test_failed_persist_keeps_the_hold_until_release(tmp_path):
     assert u.blobs["a"].holds == 1
     u.release_shard("t")
     assert u.blobs["a"].holds == 0
+
+
+REGION = 4096
+REGIONS = 8
+
+
+def _full_unit_with_a_capture(cleared: int):
+    """A no-SSD unit with every region put, captured, then ``cleared`` rows cleared."""
+    u = _unit(REGION * REGIONS)
+    for i in range(REGIONS):
+        _put(u, f"b{i}", REGION, i + 1)
+    u.capture_shard("t")
+    u.release_rows([gidx_of(f"b{i}") for i in range(cleared)])
+    return u
+
+
+def test_a_put_waits_for_room_a_capture_still_holds_without_ssd():
+    u = _full_unit_with_a_capture(cleared=5)
+    assert u.alloc_.free_bytes == 0  # the capture holds the 5 cleared regions
+    with pytest.raises(DataPlaneBusy):
+        u.alloc("n", REGION, 1)
+    u.release_shard("t")
+    assert u.alloc("n", REGION, 1) is not None  # the room came back
+
+
+def test_a_put_waits_only_for_room_that_will_come_back_without_ssd():
+    u = _full_unit_with_a_capture(cleared=1)
+    # 1 held region comes back: a put of 1 region waits, a put of 2 can never fit.
+    with pytest.raises(DataPlaneBusy):
+        u.alloc("n", REGION, 1)
+    with pytest.raises(UnitFull):
+        u.alloc("big", 2 * REGION, 1)
+
+
+def test_a_full_unit_with_nothing_held_still_answers_unitfull_without_ssd():
+    u = _full_unit_with_a_capture(cleared=0)
+    with pytest.raises(UnitFull):
+        u.alloc("n", REGION, 1)  # no clear: nothing comes back at release()

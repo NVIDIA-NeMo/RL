@@ -835,7 +835,9 @@ caller may put, update and clear keys, as with SimpleStorage. A cleared or repla
 blob of the cut keeps its bytes (and, on the SSD tier, its file) until `release()`,
 and `persist()` writes the cut as it was at capture. A hold allocates nothing, but
 a blob cleared during a capture is freed only at `release()`, so its slab or IO-area
-room stays taken until then. With the SSD tier on, new puts spill to disk.
+room stays taken until then. With the SSD tier on, new puts spill to disk. With the
+SSD tier off, a put that needs room a capture still holds waits for `release()` and
+fails after `op_timeout_s`.
 A capture does not pin a spill's IO copy: once the spill's file is written, `persist()`
 reads the file, and the IO area can reuse the copy for new puts. A spill cleared
 before its file is written keeps its IO copy until `release()`.

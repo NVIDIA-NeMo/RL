@@ -705,13 +705,19 @@ class NixlStorageUnit:  # pragma: no cover
             off = self.alloc_.alloc(nbytes)
         except UnitFull:
             a = self.alloc_
+            # Room that comes back: pins end, and a checkpoint's holds drop.
+            returning = a.quarantined_bytes + sum(
+                align_up(r.nbytes, a.align)
+                for r in self._released_held.values()
+                if r.in_slab
+            )
             if (
                 self.ssd_dir is None
-                and a.quarantined_bytes
-                and (a.free_bytes + a.quarantined_bytes >= align_up(nbytes, a.align))
+                and returning
+                and (a.free_bytes + returning >= align_up(nbytes, a.align))
             ):
-                # Room comes back when the readers' pins end: Busy
-                # makes the client wait for it, as _alloc_io does for the IO area.
+                # Busy makes the client wait for that room, as _alloc_io does for
+                # the IO area.
                 raise DataPlaneBusy(
                     f"unit {self.unit_id} has no room for {nbytes} B yet",
                     reason="pressure",
@@ -853,6 +859,8 @@ class NixlStorageUnit:  # pragma: no cover
         """Free a gone blob's copies, or after the running copy of it ends."""
         if rec.holds:
             # A checkpoint is still copying it: free it when that copy is done.
+            # It is never retried, so it stops counting as a failed spill now.
+            self._uncount_failed_spill(rec)
             self._released_held[blob_id] = rec
         else:
             self._dispose(blob_id, rec)
