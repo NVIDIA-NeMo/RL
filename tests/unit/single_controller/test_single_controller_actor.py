@@ -4999,6 +4999,7 @@ def test_dedicated_streaming_ppo_keeps_models_resident_and_replays_split_critic(
 ) -> None:
     ctrl, metas, calls = _streaming_ppo_controller(monkeypatch, critic_epochs=2)
     ctrl._value_dedicated = True
+    ctrl._value._keep_resident = True
     ctrl._algo_cfg.value_training_mode = "split"
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
