@@ -94,10 +94,18 @@ policy:
     real_quant: true
 ```
 
+## Native KV-cache refit
+
+The policy's canonical ModelOpt metadata selects symmetric FP8 or NVFP4 KV storage, including KV-only recipes with unquantized weights. ModelOpt owns calibrated and constant-amax scale semantics. Bridge attaches Q/K/V deployment scales to their existing QKV conversion groups; NeMo RL uses the same weight transport and native vLLM reload, with no separate scale registry or tensor channel.
+
+Before reload, every rollout rank validates its mapped attention-scale coverage. After reload, ranks validate positive finite scales and stable native buffer addresses, then agree on graph invalidation. Changed scales clear cached attention launch coefficients and recapture native graphs with weights and KV awake. Attention/output quantization fusion also caches a weight-side output scale, so it requires invalidation after every complete refit. Other unchanged-scale refits reuse graphs.
+
+This consumer requires the Bridge pin to include both [online KV export #6726](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6726) and [KV-aware export validation #7057](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7057); that dependency update is separate. ModelOpt's current pin contains the stateless constant-amax functional capture support. See the [usage and qualification limits](../guides/quantization-aware-rl.md#native-fp8-and-nvfp4-kv-caches-draft).
+
 ## Limitations
 
 - Real-quant rollout requires a Megatron policy and vLLM generation.
 - Runtime support remains recipe-, model-, and pinned-vLLM-version specific.
 - IPC and collective transports are supported. NIXL, custom checkpoint engines, `nccl_reshard`, and sparse-delta refit bypass the native layerwise lifecycle and are rejected.
-- Real-quant KV-cache export and refit are outside this design.
+- Native KV refit supports standard attention, not MLA. Learner P-QDQ remains deferred; native KV storage alone does not establish exact learner/inference attention parity.
 - A partial refit requires generation-worker restart.

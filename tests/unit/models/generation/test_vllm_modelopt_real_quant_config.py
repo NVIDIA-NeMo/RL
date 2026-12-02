@@ -649,6 +649,34 @@ def test_real_quant_worker_loads_model_outside_inference_mode(monkeypatch):
         weight.copy_(torch.ones_like(weight))
 
 
+@pytest.mark.vllm
+def test_kv_graph_recapture_waits_for_cache_wakeup(monkeypatch) -> None:
+    from nemo_rl.modelopt.models.generation import vllm_quant_kv, vllm_quant_patch
+    from nemo_rl.models.generation.vllm.vllm_backend import NixlVllmWorker
+
+    worker = object.__new__(vllm_quant_patch.RealQuantWorker)
+    worker.model_runner = object()
+    worker._nrl_kv_cache_awake = True
+    worker._nrl_kv_graphs_need_recapture = False
+    captures = []
+    monkeypatch.setattr(NixlVllmWorker, "sleep", lambda self, level: None)
+    monkeypatch.setattr(NixlVllmWorker, "wake_up", lambda self, tags: None)
+    monkeypatch.setattr(
+        vllm_quant_kv, "recapture_kv_graphs", lambda runner: captures.append(runner)
+    )
+
+    worker.sleep()
+    worker.wake_up(tags=["weights"])
+    worker._on_kv_scales_changed()
+    assert worker._nrl_kv_graphs_need_recapture and not captures
+
+    worker.wake_up(tags=["kv_cache"])
+    assert captures == [worker.model_runner]
+    assert not worker._nrl_kv_graphs_need_recapture
+    worker.wake_up()
+    assert captures == [worker.model_runner]
+
+
 def test_configure_quant_engine_kwargs_for_real_quant(monkeypatch):
     worker_mod = pytest.importorskip(
         "nemo_rl.modelopt.models.generation.vllm_quant_worker"
