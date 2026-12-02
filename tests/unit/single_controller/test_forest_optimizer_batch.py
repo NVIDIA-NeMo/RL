@@ -482,7 +482,7 @@ def test_forest_step_padding_trains_and_clears_copies(monkeypatch, streaming, mu
     ctrl._forest_step_row_multiple = multiple
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
 
-    def get_values_from_meta(meta):
+    def get_values_from_meta(meta, **kwargs):
         # The real critic writes values for every row it is given, copies included.
         pad_ids = [sid for sid in meta.sample_ids if "_pad" in sid]
         if not pad_ids:
