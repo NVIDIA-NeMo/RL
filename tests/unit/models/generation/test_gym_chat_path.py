@@ -552,9 +552,13 @@ async def _dynamo(
         routed_engine=_Router(
             DynamoVllmAdapter(host, leader_worker_idx=0), stopped=stopped
         ),
-        spec=json.loads(json.dumps(chat_runtime_data(host)))[
-            chat_engine.RUNTIME_DATA_KEY
-        ],
+        spec={
+            **json.loads(json.dumps(chat_runtime_data(host)))[
+                chat_engine.RUNTIME_DATA_KEY
+            ],
+            # Registration adds the size of the blocks KV events are hashed in.
+            "kv_block_size": 16,
+        },
         capture=capture,
     )
     try:

@@ -69,6 +69,7 @@ from nemo_rl.models.generation.dynamo.vllm.chat_engine import (
     ForwardedCall,
     ForwardedMedia,
     GymEngineReply,
+    router_media_key,
 )
 from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
     CUT_PREFIXES_KEY,
@@ -308,10 +309,13 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 block_size = group["block_size"]
                 break
         model = self._host.model_name
+        runtime_data = chat_runtime_data(self._host)
+        # The frontend names a media call's items block by block, in these blocks.
+        runtime_data[RUNTIME_DATA_KEY]["kv_block_size"] = block_size
         return EngineConfig(
             model=model,
             served_model_name=model,
-            runtime_data=chat_runtime_data(self._host),
+            runtime_data=runtime_data,
             # No token budget: the engine owns overflow (dynamo-integration.md).
             llm=LlmRegistration(
                 context_length=self._max_model_len,
@@ -458,6 +462,13 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             host, chat, engine_prompt, plan, max_model_len=self._max_model_len
         )
         captured = chat in host._capture_registry
+        if media is not None:
+            # vLLM puts an item's hash on the KV events of its blocks; in this
+            # form Dynamo's router reads the item's ID from them.
+            engine_prompt["mm_hashes"] = {
+                modality: [router_media_key(mm_hash) for mm_hash in hashes]
+                for modality, hashes in engine_prompt["mm_hashes"].items()
+            }
         final_output = await self._generate(
             chat, engine_prompt, wire, engine_client, context
         )
