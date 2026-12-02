@@ -559,11 +559,12 @@ class VllmGeneration(GenerationInterface):
         assert_reload_refit_config_supported(self.cfg)
 
         extension_fqn = self.cfg.get("worker_extension_cls_fqn")
-        if extension_fqn is not None and self.cfg.get("quant_cfg") is not None:
+        if extension_fqn is not None and (
+            self.cfg.get("quant_cfg") is not None or self.cfg.get("real_quant")
+        ):
             raise ValueError(
-                "worker_extension_cls_fqn and quant_cfg are mutually exclusive: "
-                "a custom generation worker cannot be combined with ModelOpt "
-                "quantization"
+                "worker_extension_cls_fqn cannot be combined with ModelOpt "
+                "quantization (quant_cfg or real_quant)"
             )
         if extension_fqn is not None:
             # Validate registration before allocating workers or placement groups.
@@ -2453,7 +2454,10 @@ class VllmGeneration(GenerationInterface):
         """One rollout through the frontend, sampled by the engine as natively."""
         # Local import: nemo_rl.experience pulls the rollout stack, which must not
         # become a load-time dependency of the generation backend.
-        from nemo_rl.experience.failures import GenerationUnavailable
+        from nemo_rl.experience.failures import (
+            GenerationUnavailable,
+            UnsupportedOutputCap,
+        )
         from nemo_rl.models.generation.dynamo.rollout_client import (
             post_rollout,
             rollout_payload,
@@ -2464,6 +2468,12 @@ class VllmGeneration(GenerationInterface):
             f"but received batch_size={data.size}. Please handle batching "
             "outside this method."
         )
+        if (data.get("max_new_tokens_for_sample") or [None])[0] is not None:
+            raise UnsupportedOutputCap(
+                "Per-sample max_new_tokens_for_sample caps are not supported "
+                "through the Dynamo frontend; set policy.generation.dynamo=false "
+                "to use them."
+            )
         verify_right_padding(data, pad_value=self.cfg["_pad_token_id"])
         input_length = int(data["input_lengths"][0].item())
         input_ids = data["input_ids"][0]

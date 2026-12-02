@@ -25,7 +25,7 @@ import threading
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -39,6 +39,7 @@ from nemo.lens.resources.attributes import (
     extend_otel_resource_attributes,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from ray.exceptions import RayTaskError
 from ray.util.placement_group import (
     PlacementGroup,
     placement_group,
@@ -135,6 +136,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
 )
 from nemo_rl.models.generation.dynamo.config import (
     dynamo_enabled,
@@ -1732,6 +1734,18 @@ Depending on your data shape, you may want to change these values."""
                 entries[str(name)] = types
         return entries
 
+    def refused_failure_kinds(self, kinds: List[str]) -> Dict[str, str]:
+        """Map each name Gym's ``require_failure_kind`` refuses to Gym's reason."""
+        from nemo_gym.core.failure_kinds import require_failure_kind
+
+        refused: Dict[str, str] = {}
+        for kind in kinds:
+            try:
+                require_failure_kind(kind)
+            except ValueError as error:
+                refused[kind] = str(error)
+        return refused
+
     def list_environment_server_routes(self) -> dict[str, str]:
         """Cache Gym's merged taskset routes without inspecting agent internals.
 
@@ -2027,6 +2041,9 @@ Depending on your data shape, you may want to change these values."""
             row, result = await task
             if isinstance(result, Exception):
                 return row, result
+            if row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True:
+                # RL skipped capture for this rollout (validation): no manifest to read.
+                return row, self._skipped_capture_result(row, result)
             # Measure wall time with any receipt in flight, not the sum of
             # overlapping drain waits (which could exceed the batch duration).
             if active_postprocessors == 0:
@@ -2151,6 +2168,21 @@ Depending on your data shape, you may want to change these values."""
                 )
                 return manifest
             await asyncio.sleep(_CAPTURE_DRAIN_POLL_S)
+
+    @staticmethod
+    def _skipped_capture_result(nemo_gym_row: dict, nemo_gym_result: dict) -> dict:
+        """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
+
+        Gym captured none of its model calls, so there is no manifest to read.
+        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        """
+        return {
+            "message_log": [],
+            "input_message_log": [],
+            "full_result": nemo_gym_result,
+            "rollout_id": nemo_gym_row.get(_NG_ROLLOUT_ID_BODY_KEY),
+            "receipt": None,
+        }
 
     async def _postprocess_receipt_mode(
         self, nemo_gym_row: dict, nemo_gym_result: dict
@@ -3622,6 +3654,51 @@ class NemoGymShardSet:
                 print(f"Failed to release the NeMo-Gym placement group: {error}")
             self.placement_group = None
 
+    async def check_health(self, timeout_s: float) -> list[str]:
+        """Ask every actor of the set whether its Gym servers are alive.
+
+        The actors are asked concurrently and each call has its own timeout. The check
+        therefore takes at most ``timeout_s`` however many actors stay silent, and an
+        actor that fails or stays silent does not keep the others from being asked.
+
+        Args:
+            timeout_s: Seconds each actor has to answer.
+
+        Returns:
+            One message per actor that raised or did not answer in time, in the order of
+            ``all_handles``. Each message names the actor by its instance label. The
+            list is empty when every actor answered without raising.
+        """
+
+        async def check_actor(actor: Any) -> str | None:
+            """Return the problem found on one actor, or None when it is healthy."""
+            label = self.instance_label(actor)
+            try:
+                await asyncio.wait_for(actor.health_check.remote(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                return (
+                    f"environment 'nemo_gym' instance {label!r} did not answer its "
+                    f"health check within {timeout_s}s"
+                )
+            except Exception as error:
+                reason = str(error)
+                if isinstance(error, RayTaskError) and isinstance(
+                    error.cause, BaseException
+                ):
+                    # Ray's text is the remote traceback, and Gym's poll() error ends
+                    # with up to 64 KiB of the dead server's output. Keep one line.
+                    reason = str(error.cause).partition("\n")[0]
+                return (
+                    f"environment 'nemo_gym' instance {label!r} reported unhealthy: "
+                    f"{reason}"
+                )
+            return None
+
+        results = await asyncio.gather(
+            *(check_actor(actor) for actor in self.all_handles)
+        )
+        return [problem for problem in results if problem is not None]
+
 
 def _shard_instances(plan: ShardPlan) -> List[tuple[ShardSpec, int]]:
     """Expand shards into one (shard, replica_index) entry per actor."""
@@ -4218,6 +4295,20 @@ def collect_dataset_agent_names(datasets: Mapping[str, Any]) -> dict[str, set[st
         except ValueError:
             continue
     return agent_names
+
+
+def validate_policy_failure_kinds(
+    shard_set: NemoGymShardSet, kinds: Collection[str]
+) -> None:
+    """Fail at setup on a ``grpo.policy_failure_kinds`` name that Gym does not register.
+
+    The driver runs without the ``nemo_gym`` extra, so one actor checks the names.
+    """
+    refused = ray.get(
+        shard_set.all_handles[0].refused_failure_kinds.remote(sorted(kinds))
+    )
+    if refused:
+        raise ValueError(f"grpo.policy_failure_kinds has names Gym refuses: {refused}")
 
 
 def validate_dataset_agent_coverage(
