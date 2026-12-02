@@ -24,6 +24,7 @@ where vLLM is installed.
 import asyncio
 import copy
 import logging
+import secrets
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -65,7 +66,10 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_MODEL_SAMPLING_HEADER,
     NEMO_GYM_MODEL_SAMPLING_NULL,
 )
-from nemo_rl.models.generation.capture_context import resolve_capture_input
+from nemo_rl.models.generation.capture_context import (
+    SystemMessageReordered,
+    resolve_capture_input,
+)
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
 from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
 from nemo_rl.models.generation.prefix_recovery.restore import (
@@ -208,6 +212,73 @@ def reasoning_ended(
 class NeMoRLOpenAIServingMixin:
     """The chat preprocessing NeMo RL adds: prefix splice and token capture."""
 
+    async def _check_system_suffix(
+        self,
+        request: Any,
+        messages: list[dict[str, Any]],
+        render_kwargs: dict[str, Any],
+    ) -> None:
+        """Probe late system instructions without processing the request's media."""
+        last_assistant = next(
+            (
+                i
+                for i in reversed(range(len(messages)))
+                if messages[i]["role"] == "assistant"
+            ),
+            None,
+        )
+        if last_assistant is None:
+            return
+        system_indices = [
+            i
+            for i in range(last_assistant + 1, len(messages))
+            if messages[i]["role"] == "system"
+        ]
+        if not system_indices:
+            return
+        probe = deepcopy(messages)
+        for message in probe:
+            if isinstance(message.get("content"), list):
+                message["content"] = [
+                    part for part in message["content"] if part["type"] == "text"
+                ]
+        anchor = next(
+            (
+                i
+                for i in reversed(range(last_assistant))
+                if probe[i]["role"] in ("user", "tool")
+            ),
+            None,
+        )
+        indices = ([] if anchor is None else [anchor]) + system_indices
+        nonce = secrets.token_hex(16)
+        markers = [f"NRL{nonce}M{i}" for i in range(len(indices))]
+        for index, marker in zip(indices, markers):
+            probe[index]["content"] = (
+                [{"type": "text", "text": marker}]
+                if isinstance(probe[index].get("content"), list)
+                else marker
+            )
+        _, (prompt,) = await super().preprocess_chat(
+            request=request.model_copy(), messages=probe, **render_kwargs
+        )
+        text = prompt.get("prompt")
+        positions = (
+            [text.find(marker) for marker in markers] if isinstance(text, str) else []
+        )
+        if (
+            not positions
+            or any(position < 0 for position in positions)
+            or positions != sorted(positions)
+            or any(text.count(marker) != 1 for marker in markers)
+        ):
+            raise SystemMessageReordered(
+                "Cannot verify that the chat template preserves a system message "
+                "sent after the last assistant response: it drops or moves the "
+                "message, or provides no inspectable text prompt. Send the update "
+                "as a user message or use a template that preserves message order."
+            )
+
     async def _render_chat_call(
         self, request, messages, render_kwargs: dict[str, Any], *, admission
     ) -> "RenderedChat":
@@ -253,6 +324,11 @@ class NeMoRLOpenAIServingMixin:
         finally:
             if single_tool_call:
                 request.parallel_tool_calls = False
+
+        if admission is not None:
+            await self._check_system_suffix(
+                request, messages_for_replace_prefix_tokens, render_kwargs
+            )
 
         ended = None
         if isinstance(request, ChatCompletionRequest):

@@ -13,6 +13,12 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
+class SystemMessageReordered(ValueError):
+    """A captured chat template cannot preserve a late system instruction."""
+
+    code = "system_message_reordered"
+
+
 @dataclass(frozen=True)
 class CaptureInputDecision:
     """Commit a continuation link or start a new context segment."""
@@ -69,7 +75,7 @@ def decide_capture_input(
     suffix_roles = [item.role for item in suffix]
     if "system" in suffix_roles and not rendered_prefix_is_stable:
         LOGGER.warning(
-            "Call %s rewrites the rendered prefix before its system suffix; rooting a new segment.",
+            "Call %s: the template renders the history differently once a system message follows it; starting a new segment.",
             admission.model_call_id,
         )
         return CaptureInputDecision(root, root_serving, True)
