@@ -46,7 +46,9 @@ from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
+    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -1267,64 +1269,6 @@ def validate_sampler_buffer_capacity(
         )
 
 
-def uses_fused_linear_logprobs(policy_config: PolicyConfig) -> bool:
-    """Whether the Megatron policy returns fused per-token logprobs instead of logits.
-
-    The worker reads ``policy.megatron_cfg.use_fused_linear_logprobs`` directly, so
-    the loss function built on the controller must be told the same thing, or it
-    treats the ``[B, S]`` logprobs as vocabulary logits.
-
-    Args:
-        policy_config: The ``policy`` block of the run.
-
-    Returns:
-        True when the Megatron backend is on with fused linear logprobs.
-    """
-    # Both megatron_cfg and use_fused_linear_logprobs are NotRequired.
-    megatron_cfg = policy_config.get("megatron_cfg")
-    return bool(
-        megatron_cfg is not None
-        and megatron_cfg["enabled"]
-        and megatron_cfg.get("use_fused_linear_logprobs")
-    )
-
-
-def _validate_fused_linear_logprobs_config(master_config: MasterConfig) -> None:
-    """Reject the settings legacy GRPO rejects for fused linear logprobs.
-
-    Args:
-        master_config: Full SingleController config.
-
-    Raises:
-        ValueError: If fused linear logprobs is combined with sequence packing or
-            with top-k/top-p training-time filtering.
-    """
-    policy_config = master_config.policy
-    if not uses_fused_linear_logprobs(policy_config):
-        return
-    sequence_packing_config = policy_config.get("sequence_packing")
-    if sequence_packing_config is not None and sequence_packing_config["enabled"]:
-        raise ValueError(
-            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
-            "policy.sequence_packing.enabled=true: the fused forward rolls labels "
-            "over the whole packed row and would score each sequence's last token "
-            "against the next sequence's first. Disable one of them."
-        )
-    generation_config = policy_config["generation"]
-    if need_top_k_or_top_p_filtering(
-        TrainingSamplingParams(
-            top_k=generation_config["top_k"], top_p=generation_config["top_p"]
-        )
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
-            "top-k/top-p training-time filtering: the fused forward gathers "
-            "logprobs from the unfiltered logits. Set "
-            "policy.megatron_cfg.use_fused_linear_logprobs=false, or "
-            "policy.generation.top_k=null and policy.generation.top_p=1.0."
-        )
-
-
 def _validate_opd_full_config(
     master_config: MasterConfig, opd_config: OnPolicyDistillationConfig
 ) -> None:
@@ -2252,7 +2196,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     )
     _validate_algo_settings(master_config)
     _validate_automodel_single_controller_config(master_config)
-    _validate_fused_linear_logprobs_config(master_config)
+    _validate_fused_linear_logprobs_config(master_config.policy)
 
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
@@ -2388,15 +2332,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
             )
 
-        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
-        if megatron_cfg.get("enabled") and megatron_cfg.get(
-            "use_fused_linear_logprobs"
-        ):
+        if uses_fused_linear_logprobs(master_config.policy):
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
                 "need vocabulary logits; disable "
                 "policy.megatron_cfg.use_fused_linear_logprobs"
             )
+        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
         if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
             raise ValueError(
                 "loss_fn.score_centering reads the packed logits again; disable "

@@ -60,6 +60,7 @@ from nemo_rl.algorithms.grpo import (
     _get_grpo_save_state,
     _restore_adaptive_loss_state,
     exclude_infra_policy_kinds,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossFn
@@ -89,7 +90,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     is_ppo_run,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
-    uses_fused_linear_logprobs,
     validate_grpo_chunk_cap_alignment,
     validate_single_controller_config,
 )
