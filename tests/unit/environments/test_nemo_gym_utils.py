@@ -298,6 +298,7 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
 ):
     """NeMo-RL-only knobs become top-level fields; the rest is Gym's global config."""
     env_configs = _env_configs()
+    env_configs["nemo_gym"]["looping_workers"] = 2
     if truncate_noncontiguous_episodes is not None:
         env_configs["nemo_gym"]["truncate_noncontiguous_episodes"] = (
             truncate_noncontiguous_episodes
@@ -317,6 +318,7 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
     assert cfg["base_urls"] == ["http://vllm-0"]
     assert cfg["invalid_tool_call_patterns"] == ["bad_call"]
     assert cfg["thinking_tags"] == ["<think>"]
+    assert cfg["looping_workers"] == 2
     assert cfg["truncate_noncontiguous_episodes"] is (
         truncate_noncontiguous_episodes is True
     )

@@ -59,6 +59,7 @@ env:
   should_use_nemo_gym: true
   nemo_gym:
     assess_looping: true
+    looping_workers: 4
 grpo:
   reward_shaping:
     enabled: true
@@ -72,6 +73,7 @@ grpo:
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
 | `env.nemo_gym.assess_looping` | Boolean, `false` | Assess returned assistant/reasoning text. Disabled runs create no diagnostic worker and do not scan text. |
+| `env.nemo_gym.looping_workers` | Positive integer, `1` | CPU processes per Gym actor for assessment. Size this within each actor's CPU allocation. The 30-second deadline includes waiting for a worker. |
 | `grpo.reward_shaping.enabled` | Boolean, `false` | Master switch for the configured length penalties and loop zeroing. |
 | `grpo.reward_shaping.zero_looping_rewards` | Boolean, `false` | Zero learning rewards for detected loops after other configured reward adjustments. Requires the master switch and assessment on every Gym shard. |
 

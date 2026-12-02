@@ -113,6 +113,7 @@ def test_capture_stream_reads_no_manifest_for_a_rollout_rl_skipped() -> None:
 @pytest.mark.parametrize("forest_training", [False, True])
 def test_capture_stream_yields_ready_sibling_before_slow_drain(
     forest_training: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run() -> None:
         drain_started = asyncio.Event()
@@ -125,8 +126,12 @@ def test_capture_stream_yields_ready_sibling_before_slow_drain(
             return row, {"reward": 1.0, "response": {"output": []}}
 
         env, rows = _capture_stream_env(forest_training, completed)
-        env.cfg["assess_looping"] = True
-        env._looping_assessor = MagicMock(assess=AsyncMock(return_value=True))
+        env.cfg.update(assess_looping=True, looping_workers=2)
+        env._looping_assessor = None
+        assessor_factory = MagicMock(
+            return_value=MagicMock(assess=AsyncMock(return_value=True))
+        )
+        monkeypatch.setattr("nemo_gym.rollouts.LoopingAssessor", assessor_factory)
 
         async def postprocess(row: dict, result: dict) -> dict:
             result.pop("response")
@@ -160,6 +165,7 @@ def test_capture_stream_yields_ready_sibling_before_slow_drain(
             assert 0 <= last[3]["test/postprocess_results_pct"] <= 100
             with pytest.raises(StopAsyncIteration):
                 await anext(stream)
+            assessor_factory.assert_called_once_with(max_workers=2)
         finally:
             release_drain.set()
             first.cancel()

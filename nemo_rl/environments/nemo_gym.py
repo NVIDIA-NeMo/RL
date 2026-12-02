@@ -312,6 +312,7 @@ class NemoGymPostprocessConfig(BaseModel):
     thinking_tags: list[str] | None = None
     truncate_noncontiguous_episodes: bool = False
     assess_looping: bool = False
+    looping_workers: int = Field(default=1, ge=1)
 
 
 def validate_looping_reward_safeguard(env: dict[str, Any], *, enabled: bool) -> None:
@@ -740,6 +741,7 @@ class NemoGymConfig(TypedDict):
     model_name: str
     base_urls: List[str]
     assess_looping: NotRequired[bool]
+    looping_workers: int
     # The bearer token the generation server requires on its OpenAI routes, handed
     # to the Gym model server as policy_api_key. None when the server checks none.
     policy_api_key: NotRequired[Optional[str]]
@@ -2044,7 +2046,9 @@ Depending on your data shape, you may want to change these values."""
                         # Only the rollout actor needs the optional Gym dependency.
                         from nemo_gym.rollouts import LoopingAssessor
 
-                        self._looping_assessor = LoopingAssessor()
+                        self._looping_assessor = LoopingAssessor(
+                            max_workers=self.cfg["looping_workers"]
+                        )
                     result["is_looping"] = await self._looping_assessor.assess(
                         result.get("response")
                     )
@@ -3392,6 +3396,7 @@ def _build_gym_actor_config(
         invalid_tool_call_patterns=postprocess_cfg.invalid_tool_call_patterns,
         thinking_tags=postprocess_cfg.thinking_tags,
         assess_looping=postprocess_cfg.assess_looping,
+        looping_workers=postprocess_cfg.looping_workers,
         tokenizer_config=tokenizer_config,
         require_routed_experts=enable_router_replay,
         routed_experts_dtype=routed_experts_dtype,
