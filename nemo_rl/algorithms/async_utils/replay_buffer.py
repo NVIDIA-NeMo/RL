@@ -43,6 +43,9 @@ from typing import (
 import ray
 
 from nemo_rl.algorithms.async_utils.interfaces import ReplayBufferProtocol
+from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    validate_logical_owner_metadata,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.schema import (
@@ -1918,11 +1921,6 @@ class TQReplayBuffer:
                 sample_ids), disagrees with the native TQ snapshot, or exceeds
                 ``max_groups``.
         """
-        # Defer to avoid the SC setup -> replay buffer import cycle.
-        from nemo_rl.algorithms.forest_utils.logical_advantage import (
-            validate_logical_owner_metadata,
-        )
-
         if self.meta_list or self._group_ids or self._training_claims:
             raise RuntimeError(
                 "Replay-buffer checkpoint loading requires an empty local buffer"
