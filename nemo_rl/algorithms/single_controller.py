@@ -52,7 +52,7 @@ import uuid
 import warnings
 from collections import deque
 from collections.abc import AsyncIterator, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from pathlib import Path
 from typing import (
@@ -203,7 +203,7 @@ from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
-from nemo_rl.models.policy.tq_policy import TQPolicy
+from nemo_rl.models.policy.tq_policy import PolicyWorkersDidNotDrain, TQPolicy
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.telemetry.instrumentation import (
     NO_SPAN,
@@ -256,6 +256,45 @@ log = logging.getLogger(__name__)
 # budget: at this point the run is over, so the only thing a completed restart buys is a
 # cleaner exit. Not configurable for the same reason.
 _SUPERVISOR_DRAIN_TIMEOUT_S = 30.0
+_TRAIN_PUMP_DRAIN_TIMEOUT_S = 120.0
+
+
+@dataclass
+class _TrainPumpLifecycle:
+    """Own a policy step while the shielded train pump drains cancellation."""
+
+    stop_requested: bool = False
+    step_open: bool = False
+    committing: bool = False
+
+    def check_cancelled(self) -> None:
+        if self.stop_requested:
+            raise asyncio.CancelledError
+
+    async def begin(self, trainer: TQPolicy, loss_fn: Any) -> None:
+        self.check_cancelled()
+        self.step_open = True
+        await asyncio.to_thread(trainer.begin_train_step, loss_fn)
+
+    async def dispatch(
+        self, trainer: TQPolicy, meta: KVBatchMeta, train_fields: tuple[str, ...]
+    ) -> None:
+        self.check_cancelled()
+        await asyncio.to_thread(
+            trainer.train_microbatches_from_meta, meta, train_fields=train_fields
+        )
+
+    async def abort(self, trainer: TQPolicy) -> None:
+        self.step_open = False
+        await asyncio.to_thread(trainer.abort_train_step)
+
+    async def finish(self, trainer: TQPolicy) -> dict[str, Any]:
+        self.check_cancelled()
+        self.committing = True
+        result = await asyncio.to_thread(trainer.finish_train_step)
+        self.step_open = False
+        self.committing = False
+        return result
 
 
 def _latest_generation_values(
@@ -966,7 +1005,7 @@ class SingleControllerActor:
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            pump_results = await asyncio.gather(*tasks, return_exceptions=True)
             try:
                 # With the train pump stopped, publish a save that
                 # defer_async_checkpoint_finalize left pending: a failure ends the
@@ -1007,6 +1046,10 @@ class SingleControllerActor:
             finally:
                 self._logger.finish()
                 await asyncio.to_thread(self._checkpointer.shutdown)
+
+        train_result = pump_results[tasks.index(train_task)]
+        if isinstance(train_result, Exception):
+            raise train_result
 
         return {
             "train_steps": self._train_steps,
@@ -2766,6 +2809,54 @@ class SingleControllerActor:
         return target
 
     async def _train_pump(self) -> None:
+        """Drain issued policy work before aborting a cancelled partial step."""
+        lifecycle = _TrainPumpLifecycle()
+        pump = asyncio.create_task(self._train_pump_body(lifecycle))
+        quiescent = False
+        try:
+            try:
+                await asyncio.shield(pump)
+            except asyncio.CancelledError:
+                lifecycle.stop_requested = True
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(pump), timeout=_TRAIN_PUMP_DRAIN_TIMEOUT_S
+                    )
+                except asyncio.CancelledError:
+                    if not pump.done():
+                        pump.cancel()
+                        raise RuntimeError(
+                            "train RPC drain was interrupted; recover workers from a checkpoint"
+                        ) from None
+                    quiescent = True
+                except asyncio.TimeoutError as error:
+                    pump.cancel()
+                    raise RuntimeError(
+                        "train RPC did not drain; recover workers from a checkpoint"
+                    ) from error
+                except PolicyWorkersDidNotDrain:
+                    raise
+                except Exception:
+                    quiescent = pump.done()
+                    raise
+                else:
+                    quiescent = True
+                raise
+            except PolicyWorkersDidNotDrain:
+                raise
+            except Exception:
+                quiescent = True
+                raise
+            else:
+                quiescent = True
+        finally:
+            if quiescent and lifecycle.step_open and not lifecycle.committing:
+                cleanup = asyncio.create_task(lifecycle.abort(self._trainer))
+                await asyncio.wait_for(
+                    asyncio.shield(cleanup), timeout=_TRAIN_PUMP_DRAIN_TIMEOUT_S
+                )
+
+    async def _train_pump_body(self, lifecycle: _TrainPumpLifecycle) -> None:
         """Per-prompt-group streaming train loop.
 
         Per step, with 1-4 running per streaming chunk and 5-6 once the chunk
@@ -2824,6 +2915,7 @@ class SingleControllerActor:
         )
 
         while self._train_steps < self._algo_cfg.max_num_steps:
+            lifecycle.check_cancelled()
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
                 self._gen, (VllmGeneration, MegatronGeneration)
@@ -2891,6 +2983,7 @@ class SingleControllerActor:
                 while groups_dispatched < self._target_groups_for_step(
                     version_during_step
                 ):
+                    lifecycle.check_cancelled()
                     # ---- 1. Select the rollouts to train on ----
                     with self._timer.time("exposed_generation"):
                         await asyncio.sleep(0)
@@ -3310,15 +3403,12 @@ class SingleControllerActor:
                                     ),
                                 ):
                                     if not step_open:
-                                        await asyncio.to_thread(
-                                            self._trainer.begin_train_step,
-                                            self._loss_fn,
+                                        await lifecycle.begin(
+                                            self._trainer, self._loss_fn
                                         )
                                         step_open = True
-                                    await asyncio.to_thread(
-                                        self._trainer.train_microbatches_from_meta,
-                                        train_meta,
-                                        train_fields=self._train_fields,
+                                    await lifecycle.dispatch(
+                                        self._trainer, train_meta, self._train_fields
                                     )
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.
@@ -3329,8 +3419,8 @@ class SingleControllerActor:
                                         await self._rollout_snapshots.begin_optimizer_commit(
                                             drain_snapshot=True
                                         )
-                                        policy_result = await asyncio.to_thread(
-                                            self._trainer.finish_train_step
+                                        policy_result = await lifecycle.finish(
+                                            self._trainer
                                         )
                                         step_open = False
 
@@ -3474,7 +3564,7 @@ class SingleControllerActor:
                     )
                 if skipped_step:
                     if step_open:
-                        await asyncio.to_thread(self._trainer.abort_train_step)
+                        await lifecycle.abort(self._trainer)
                         step_open = False
                     await self._rollout_snapshots.begin_optimizer_commit(
                         drain_snapshot=False
@@ -3512,9 +3602,7 @@ class SingleControllerActor:
                                 tracer=self._tracer,
                             ),
                         ):
-                            policy_result = await asyncio.to_thread(
-                                self._trainer.finish_train_step
-                            )
+                            policy_result = await lifecycle.finish(self._trainer)
                         step_open = False
                     if is_policy_training_step and not self._gen.blocks_training():
                         # Publish exactly one policy version before full-batch
@@ -3593,12 +3681,10 @@ class SingleControllerActor:
                             tracer=self._tracer,
                         ),
                     ):
-                        policy_result = await asyncio.to_thread(
-                            self._trainer.finish_train_step
+                        await self._rollout_snapshots.begin_optimizer_commit(
+                            drain_snapshot=False
                         )
-                    await self._rollout_snapshots.begin_optimizer_commit(
-                        drain_snapshot=False
-                    )
+                        policy_result = await lifecycle.finish(self._trainer)
 
                 # Aggregate step metrics
                 step_metrics: dict[str, Any] = {"skipped_step": int(skipped_step)}

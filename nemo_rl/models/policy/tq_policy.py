@@ -37,7 +37,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from math import lcm
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 import ray
 
@@ -71,6 +71,36 @@ from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.flops_tracker import get_theoretical_tflops
 from nemo_rl.utils.timer import Timer
+
+_FAILED_WORKER_DRAIN_TIMEOUT_S = 120.0
+_ResultT = TypeVar("_ResultT")
+
+
+class PolicyWorkersDidNotDrain(RuntimeError):
+    """Policy worker calls are still pending after a rank failed."""
+
+
+def _get_policy_worker_results(
+    futures: list[ray.ObjectRef], get_results: Callable[[], _ResultT]
+) -> _ResultT:
+    try:
+        return get_results()
+    except ray.exceptions.RayError as error:
+        # Ray surfaces the first exception while peer ranks can still be writing
+        # to the data plane or mutating the open training step.
+        _, pending = ray.wait(
+            futures,
+            num_returns=len(futures),
+            timeout=_FAILED_WORKER_DRAIN_TIMEOUT_S,
+            fetch_local=False,
+        )
+        if pending:
+            raise PolicyWorkersDidNotDrain(
+                f"{len(pending)} policy worker call(s) did not drain after a rank failed. "
+                "Recover workers from a checkpoint."
+            ) from error
+        raise
+
 
 # ──────────────────────────────────────────────────────────────────────────
 # Per-stage aggregators that assemble per-rank worker results into the
@@ -488,7 +518,9 @@ class TQPolicy(TQDriverMixin, Policy):
                 common_kwargs={**common_kwargs, **trace_context_kwargs()},
             )
         # Wait for completion; per-rank returns are None.
-        self.worker_group.get_all_worker_results(futures)
+        _get_policy_worker_results(
+            futures.futures, lambda: self.worker_group.get_all_worker_results(futures)
+        )
 
     def get_logprobs_from_meta(
         self,
@@ -678,7 +710,7 @@ class TQPolicy(TQDriverMixin, Policy):
             mbs=micro_batch_size,
             **trace_context_kwargs(),
         )
-        ray.get(futures)
+        _get_policy_worker_results(futures, lambda: ray.get(futures))
 
     def pause_train_step_with_offloading(self) -> None:
         """Pause the step, offloading parameters and optimizer state to CPU.
@@ -847,7 +879,9 @@ class TQPolicy(TQDriverMixin, Policy):
             )
         # Wait for completion only — workers return None (metrics
         # accumulate in their open-step state until finish_train_step).
-        self.worker_group.get_all_worker_results(futures)
+        _get_policy_worker_results(
+            futures.futures, lambda: self.worker_group.get_all_worker_results(futures)
+        )
 
     def finish_train_step(self) -> dict[str, Any]:
         """Close an open train step: all_reduce, rescale, optimizer.step.
@@ -860,7 +894,7 @@ class TQPolicy(TQDriverMixin, Policy):
             "finish_train_step_presharded",
             **trace_context_kwargs(),
         )
-        results = ray.get(futures)
+        results = _get_policy_worker_results(futures, lambda: ray.get(futures))
         # Filter to DP-replica leaders only. ``run_all_workers_single_data``
         # returns one result per GPU (TP×CP×PP×DP), but TP/CP/non-last-PP
         # twins hold identical copies of their DP shard's metric list.
@@ -883,7 +917,7 @@ class TQPolicy(TQDriverMixin, Policy):
             "abort_train_step_presharded",
             **trace_context_kwargs(),
         )
-        ray.get(futures)
+        _get_policy_worker_results(futures, lambda: ray.get(futures))
 
         if self.flops_tracker is not None:
             self.flops_tracker.reset()

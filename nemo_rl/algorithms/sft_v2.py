@@ -57,7 +57,7 @@ from nemo_rl.models.megatron.alignment import (
     get_parallel_token_alignment,
 )
 from nemo_rl.models.policy import PolicyConfig
-from nemo_rl.models.policy.tq_policy import TQPolicy
+from nemo_rl.models.policy.tq_policy import PolicyWorkersDidNotDrain, TQPolicy
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
@@ -375,24 +375,27 @@ class SFTSingleControllerActor:
         started = time.monotonic()
         envelopes = self._load_envelopes()
         train_started = time.monotonic()
-        step_open = False
+        can_abort_policy = False
         try:
             with managed_span(
                 RLSpanGroup.POLICY_UPDATE,
                 "rl.sft_v2.policy_training",
                 tracer=self._tracer,
             ):
+                can_abort_policy = True
                 self._trainer.begin_train_step(self._loss_fn)
-                step_open = True
                 self._trainer.train_placed_microbatches(
                     [envelope.meta for envelope in envelopes]
                 )
+                can_abort_policy = False
                 train_results = self._trainer.finish_train_step()
-                step_open = False
             policy_seconds = time.monotonic() - train_started
             self._owner_call("commit_sft_batch")
+        except PolicyWorkersDidNotDrain:
+            # A pending worker can still be reading from the loader batch.
+            raise
         except Exception:
-            if step_open:
+            if can_abort_policy:
                 try:
                     self._trainer.abort_train_step()
                 except Exception as error:  # preserve the policy-step failure

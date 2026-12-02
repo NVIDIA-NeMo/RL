@@ -29,6 +29,7 @@ contracts cheaply:
 
 from __future__ import annotations
 
+from collections import Counter
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -106,6 +107,12 @@ def _meta() -> KVBatchMeta:
 
 
 class TestPreshardedWrappers:
+    def test_abort_clears_uncommitted_route_counts(self):
+        worker = _SplitStubWorker()
+        worker._route_fallback_counts = Counter({"missing": 3})
+        worker.abort_train_step_presharded()
+        assert not worker._route_fallback_counts
+
     def test_begin_forwards_args(self):
         w = _SplitStubWorker()
         loss_fn = object()
