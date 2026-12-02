@@ -292,6 +292,7 @@ COPY --from=nemo-rl tools/build-custom-vllm.sh ./tools/build-custom-vllm.sh
 COPY --from=nemo-rl tools/build-custom-flashinfer.sh ./tools/build-custom-flashinfer.sh
 COPY --from=nemo-rl docker/prune_setuptools_cache.sh /usr/local/libexec/prune_setuptools_cache.sh
 COPY --from=nemo-rl docker/install_mooncake.sh /usr/local/libexec/install_mooncake.sh
+COPY --from=nemo-rl docker/patch_torch_checkpoint.py docker/torch_checkpoint_retention.patch /usr/local/libexec/
 # Part of this recipe, not of the selected source: an older NRL_GIT_REF has no such script.
 COPY docker/prune_uv_cache.py /usr/local/bin/prune_uv_cache.py
 COPY --from=nemo-rl --link research/ ./research/
@@ -417,6 +418,7 @@ done < /opt/actor_venvs.tsv
 
 # Patch Mooncake libraries in the layer that creates the cache and venvs.
 bash /usr/local/libexec/install_mooncake.sh "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
+"${UV_PROJECT_ENVIRONMENT}/bin/python" /usr/local/libexec/patch_torch_checkpoint.py "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
 
 apt-get purge -y libnvidia-ml-dev
 apt-get autoremove -y
@@ -648,6 +650,7 @@ done < /opt/actor_venvs.tsv
 
 # Patch Mooncake libraries in the layer that creates the cache and venvs.
 bash /usr/local/libexec/install_mooncake.sh "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
+"${UV_PROJECT_ENVIRONMENT}/bin/python" /usr/local/libexec/patch_torch_checkpoint.py "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
 
 # The main venv was never touched (the build ran in the throwaway venv), so
 # the previous "restore the default environment" sync is no longer needed.
@@ -830,6 +833,7 @@ if [[ -n "${NEMO_GYM_PREFETCH_CONFIGS:-}" ]]; then
 fi
 # Patch any Mooncake copies added by release-stage installs or Gym prefetch.
 bash /usr/local/libexec/install_mooncake.sh "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
+"${UV_PROJECT_ENVIRONMENT}/bin/python" /usr/local/libexec/patch_torch_checkpoint.py "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
 # Release-stage editable installs and Gym prefetch can cache old build-only
 # setuptools again. Prune after the final uv install, not just backend warmups.
 bash /usr/local/libexec/prune_setuptools_cache.sh "${UV_CACHE_DIR}"

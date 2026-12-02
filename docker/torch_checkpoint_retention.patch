@@ -1,0 +1,18 @@
+--- a/filesystem.py
++++ b/filesystem.py
+@@ -448,10 +448,11 @@
+                             serialization_format,
+                         )
+                     )
+-                    tensor_dict[write_item.index.fqn] = tensor  # type: ignore[attr-defined]
+-                    metadata_dict[write_item.index.fqn] = {  # type: ignore[attr-defined]
+-                        "saved_offsets": write_item.tensor_data.chunk.offsets  # type: ignore[attr-defined]
+-                    }
++                    if serialization_format == SerializationFormat.SAFETENSORS:
++                        tensor_dict[write_item.index.fqn] = tensor  # type: ignore[attr-defined]
++                        metadata_dict[write_item.index.fqn] = {  # type: ignore[attr-defined]
++                            "saved_offsets": write_item.tensor_data.chunk.offsets  # type: ignore[attr-defined]
++                        }
+ 
+                 if serialization_format == SerializationFormat.SAFETENSORS:
+                     from safetensors.torch import save  # type: ignore[import-not-found]
