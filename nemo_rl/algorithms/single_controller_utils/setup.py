@@ -1918,9 +1918,9 @@ def setup_single_controller(
     # its data holds. So on that path the trainer is built with the unclamped value,
     # the dataset loads while all three build, and the trainer is rebuilt if the
     # clamp changed train_iters (unless the load beats _TRAINER_BUILD_DATASET_WAIT_S).
-    # Every other path, and every resume, keeps the original order.
-    # Real-quant vLLM is built from the trainer's ModelOpt export config, so the
-    # trainer is built first and the dataset loads up front, as in grpo.py.
+    # Every other path and every resume keeps the original order, except real quant:
+    # its vLLM is built from the trainer's ModelOpt export config, so the trainer
+    # builds first and the dataset loads up front, as in grpo.py.
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )
@@ -2189,6 +2189,8 @@ def setup_single_controller(
 
     real_quant_config: Optional[dict[str, Any]] = None
     if real_quant:
+        # The trainer reads this config, so write it first, as for the early build.
+        _apply_vllm_generation_config(master_config)
         trainer_result = _build_trainer_and_value()
         real_quant_config = trainer_result[0].get_real_quantization_config()
         # Consumed below like an early trainer build.

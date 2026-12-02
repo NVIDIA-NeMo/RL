@@ -62,8 +62,8 @@ if [[ $MAX_RECORDED_STEP -lt $MAX_STEPS ]]; then
     exit 1
 fi
 
-# train/reward is the trained-rows mean on SingleController, which dynamic sampling
-# keeps above -0.9 by construction; unfiltered_reward covers every generated row.
+# train/reward is the trained-rows mean on SingleController; filtered groups make it a
+# weak lower-bound gate, so gate on unfiltered_reward, which covers every generated row.
 uv run tests/check_metrics.py $JSON_METRICS \
     'median(data["train/token_mult_prob_error"]) < 1.1' \
     'max(data["train/gen_kl_error"]) < 0.003' \

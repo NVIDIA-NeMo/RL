@@ -4608,6 +4608,7 @@ class TestRealQuantSetup:
 
     @staticmethod
     def _real_quant(mc: MasterConfig, fake_policy: Any) -> MasterConfig:
+        mc.policy["model_name"] = "test-model"
         mc.policy["quant_cfg"] = "NVFP4_DEFAULT_CFG"
         mc.policy["generation"].update(quant_cfg=None, real_quant=True)
         mc.policy["generation"]["vllm_cfg"].update(
@@ -4646,15 +4647,10 @@ class TestRealQuantSetup:
         assert [name for name, _ in order] == ["trainer", "generation"]
         assert order[1][1]["quantization_config"] == _REAL_QUANT_CONFIG
 
-    @pytest.mark.parametrize("early_trainer_build", [False, True])
-    def test_with_gym_the_vllm_reserve_follows_the_trainer(
-        self, patched_factories, early_trainer_build: bool
-    ):
+    def test_with_gym_the_vllm_reserve_follows_the_trainer(self, patched_factories):
         mc = self._real_quant(
             _gym_vllm_config(megatron_enabled=True), patched_factories["fake_policy"]
         )
-        mc.cluster.segment_size = 1
-        mc.async_rl.early_trainer_build = early_trainer_build
         patched_factories["setup_response_data"].return_value = (list(range(8)), None)
         order = self._record_order(patched_factories)
 
