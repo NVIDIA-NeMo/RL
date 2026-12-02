@@ -625,15 +625,45 @@ def on_policy_sampling(
     }
 
 
-def validate_rollout_prompt(expected: list[int], actual: list[int] | None) -> None:
-    """Reject rollouts generated from a different prompt than the learner's."""
-    if actual != expected:
-        actual_length = None if actual is None else len(actual)
-        raise ValueError(
-            "vLLM processed prompt differs from the learner prompt: "
-            f"expected_length={len(expected)}, actual_length={actual_length}. "
-            "Refusing to train on a different prompt."
-        )
+def validate_rollout_prompt(
+    expected: list[int],
+    actual: list[int] | None,
+    *,
+    expanded_placeholder_token_id: int | None = None,
+) -> None:
+    """Reject changed text, allowing an explicitly declared single media expansion.
+
+    Some models keep one media placeholder token in the learner prompt and
+    expand it inside their forward, while vLLM returns the expanded run of
+    placeholder tokens. With ``expanded_placeholder_token_id`` set, only that
+    one contiguous run may differ; the prefix and suffix must match exactly.
+    Without it, the prompts must be token-identical.
+    """
+    if actual == expected:
+        return
+    if (
+        actual is not None
+        and expanded_placeholder_token_id is not None
+        and expected.count(expanded_placeholder_token_id) == 1
+    ):
+        start = expected.index(expanded_placeholder_token_id)
+        width = len(actual) - len(expected) + 1
+        if (
+            width > 1
+            and actual[:start] == expected[:start]
+            and all(
+                token == expanded_placeholder_token_id
+                for token in actual[start : start + width]
+            )
+            and actual[start + width :] == expected[start + 1 :]
+        ):
+            return
+    actual_length = None if actual is None else len(actual)
+    raise ValueError(
+        "vLLM processed prompt differs from the learner prompt: "
+        f"expected_length={len(expected)}, actual_length={actual_length}. "
+        "Refusing to train on a different prompt."
+    )
 
 
 def format_prompt_for_vllm_generation(
@@ -1329,12 +1359,12 @@ GENERATION_WORKER_OVERRIDES = {
 
 
 def resolve_generation_worker_cls(default_cls: str, config: dict) -> str:
-    """Return the quantized vLLM generation worker FQN if ``quant_cfg`` is set, else ``default_cls``.
+    """Return the ModelOpt vLLM worker for simulated or real quantization.
 
     Safe to call even when ModelOpt is not installed — returns ``default_cls``
-    unchanged whenever ``quant_cfg`` is ``None``, so the core generation path
-    stays import-free of ModelOpt.
+    unchanged when neither mode is enabled, so the core generation path stays
+    import-free of ModelOpt.
     """
-    if config.get("quant_cfg") is None:
+    if config.get("quant_cfg") is None and not config.get("real_quant"):
         return default_cls
     return GENERATION_WORKER_OVERRIDES.get(default_cls, default_cls)
