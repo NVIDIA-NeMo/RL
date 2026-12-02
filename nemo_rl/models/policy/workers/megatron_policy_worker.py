@@ -74,7 +74,7 @@ from nemo_rl.algorithms.loss.utils import (
     rescale_loss_metrics,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
-from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
+from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -167,6 +167,7 @@ from nemo_rl.models.policy.utils import (
     connect_rollout_engines_from_distributed,
     disconnect_rollout_engines_from_distributed,
     get_runtime_env_for_policy_worker,
+    is_shared_frozen_lora_param,
     make_empty_cache_best_effort_under_expandable_segments,
     send_hf_buckets_via_ipc_actor_impl,
 )
@@ -657,8 +658,8 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     """Return HF names whose Bridge tasks expose safe direct local views.
 
     Every task contributing to a grouped HF tensor must provide local specs.
-    Mappings that need transpose, interleave, or other grouped-export transforms
-    return no specs and therefore stay on the normal Bridge conversion path.
+    Canonical local views do not include grouped destination transposition;
+    those mappings must stay on the normal Bridge conversion path.
 
     The result is expert-parallel invariant. Bridge conversion tasks are
     EP-local -- each EP rank only enumerates its own ``experts.N.*`` -- while the
@@ -670,7 +671,9 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     for task in conversion_tasks:
         if task is None:
             continue
-        has_local_views = bool(task.local_hf_param_specs())
+        has_local_views = bool(task.local_hf_param_specs()) and not getattr(
+            task.mapping, "transpose_on_export", False
+        )
         for name in task.hf_param_names:
             support_by_name[name] = support_by_name.get(name, True) and has_local_views
 
@@ -1862,7 +1865,7 @@ class MegatronPolicyWorkerImpl(
                 finally:
                     self.mcore_state.cfg.model.seq_length = _orig_seq
 
-                metrics["total_flops"] = flops_per_sample * gbs * num_global_batches
+                metrics[TOTAL_FLOPS_KEY] = flops_per_sample * gbs * num_global_batches
                 metrics["num_ranks"] = torch.distributed.get_world_size()
             except Exception as e:
                 warnings.warn(f"Failed to compute FLOPs for MFU reporting: {e}")
@@ -1901,6 +1904,9 @@ class MegatronPolicyWorkerImpl(
             )
 
         return_data = BatchedDataDict[ReferenceLogprobOutputSpec]()
+        # get_logprobs returns logprobs only on the model-parallel replica leader.
+        if not self._is_replica_leader():
+            return return_data
         return_data["reference_logprobs"] = reference_logprobs["logprobs"].cpu()
         return return_data
 
@@ -2826,9 +2832,11 @@ class MegatronPolicyWorkerImpl(
             if run_logprobs:
                 t = time.perf_counter()
                 self.prepare_for_lp_inference()
-                logprobs = self.get_logprobs(data=data, require_router_replay=False)[
-                    "logprobs"
-                ]
+                # Every rank trains on these logprobs; the host-copy path returns
+                # them only on the model-parallel replica leader.
+                logprobs = self.get_logprobs(
+                    data=data, require_router_replay=False, keep_on_gpu=True
+                )["logprobs"].to(data["input_ids"].device)
                 # As in a real step: the ratio to these logprobs starts at one.
                 if logprobs.shape == data["input_ids"].shape:
                     for name in (
@@ -2887,6 +2895,8 @@ class MegatronPolicyWorkerImpl(
 
         Returns:
           a BatchedDataDict with key "logprobs" and shape [batch_size, sequence_length].
+          Without ``keep_on_gpu``, only the model-parallel replica leader gets it;
+          other ranks get an empty BatchedDataDict.
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
         """
@@ -2976,6 +2986,10 @@ class MegatronPolicyWorkerImpl(
 
         if keep_on_gpu:
             return BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+        # Only the model-parallel replica leader is consumed by the driver.
+        if not self._is_replica_leader():
+            return BatchedDataDict[LogprobOutputSpec]()
+
         # TODO: @nan: will remove in the future
         cpu_logprobs = torch.empty_like(
             logprobs,
@@ -3311,16 +3325,21 @@ class MegatronPolicyWorkerImpl(
 
         Args:
             source_state_dict: State dict to apply (e.g. reference_state_dict or saved model_state_dict).
-            raise_if_key_missing: If True, raise when a key in self.model.state_dict() is missing
+            raise_if_key_missing: If True, raise when a selected model state key is missing
                 from source_state_dict; if False, skip such keys.
             non_blocking: Passed to the in-place copies; callers staging from
                 pinned CPU memory must synchronize afterwards.
         """
-        for state_dict_key, param_or_buf in self.model.state_dict().items():
+        peft_enabled = self.cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
+        for state_dict_key, param_or_buf in self.model.state_dict(
+            keep_vars=True
+        ).items():
             if (
                 not isinstance(param_or_buf, torch.Tensor)
                 or "draft_model." in state_dict_key
             ):
+                continue
+            if is_shared_frozen_lora_param(param_or_buf, peft_enabled):
                 continue
             if state_dict_key not in source_state_dict:
                 if raise_if_key_missing:
@@ -3354,28 +3373,34 @@ class MegatronPolicyWorkerImpl(
 
     @contextmanager
     def use_reference_model(self):
-        """Context manager that temporarily swaps the reference model and active model.
+        """Temporarily load reference state and disable top-k/top-p filtering.
 
-        On entry: Moves model to CPU, moves reference_model to CUDA. Swaps the references.
-                  Also disables top-k/top-p filtering since the reference policy's distribution
-                  is different from the current policy, making filtered logprobs incompatible.
-        On exit: Restores original references and re-flips cuda/cpu, restores sampling_params.
+        PEFT swaps trainable parameters and persistent state while retaining frozen
+        base parameters on the GPU. Restore policy state, sampling parameters,
+        and forward hooks after successful scoring.
         """
         ## disable overlap param gather when swapping weights
-        if self.should_disable_forward_pre_hook:
+        reenable_forward_pre_hook = (
+            self.should_disable_forward_pre_hook and self._forward_pre_hook_enabled()
+        )
+        if reenable_forward_pre_hook:
             self.disable_forward_pre_hook()
 
         with torch.no_grad():
-            # Save original references
+            peft_enabled = (
+                self.cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
+            )
             model_state_dict = {}
-            for name, item in self.model.state_dict().items():
+            for name, item in self.model.state_dict(keep_vars=True).items():
+                if is_shared_frozen_lora_param(item, peft_enabled):
+                    continue
                 if isinstance(item, torch.Tensor):
                     item = item.detach().to(device="cpu", non_blocking=True, copy=True)
                 model_state_dict[name] = item
 
-            # Swap reference state into self.model. Use _apply_state_dict_to_model
-            # (rather than load_state_dict) so FP8 _extra_state with mismatched shape
-            # is routed through set_extra_state() correctly.
+            saved_sampling_params = self.sampling_params
+
+            # set_extra_state() handles FP8 metadata with mismatched shapes.
             self._apply_state_dict_to_model(
                 self.reference_state_dict,
                 raise_if_key_missing=True,
@@ -3385,12 +3410,7 @@ class MegatronPolicyWorkerImpl(
                 gc.collect()
                 torch.cuda.empty_cache()
 
-            # Temporarily disable top-k/top-p filtering for reference policy logprobs.
-            # The reference policy has different weights, so its top-k/top-p set is
-            # inherently different from the current policy. Using filtered logprobs
-            # would cause -inf mismatches that cannot be resolved by masking.
-            # Note: We keep temperature scaling since it was applied to prev_logprobs.
-            saved_sampling_params = self.sampling_params
+            # Reference top-k/top-p sets differ; keep the policy temperature.
             if saved_sampling_params is not None:
                 self.sampling_params = TrainingSamplingParams(
                     top_k=None,
@@ -3400,14 +3420,9 @@ class MegatronPolicyWorkerImpl(
             else:
                 self.sampling_params = None
 
-            # - self.model is the original reference_model, now on CUDA
-            # - self.reference_model is the original model, now on CPU
             yield
 
-            # Restore sampling_params
             self.sampling_params = saved_sampling_params
-
-            # Restore original policy state (weights + FP8 extra_state) from saved model_state_dict
             self._apply_state_dict_to_model(
                 model_state_dict,
                 raise_if_key_missing=True,
@@ -3418,7 +3433,7 @@ class MegatronPolicyWorkerImpl(
                 torch.cuda.empty_cache()
 
             ## re-enable overlap param gather after weight swap
-            if self.should_disable_forward_pre_hook:
+            if reenable_forward_pre_hook:
                 self.enable_forward_pre_hook()
 
     @wrap_with_nvtx_name("megatron_policy_worker/get_topk_logits")
@@ -5408,7 +5423,11 @@ class MegatronPolicyWorkerImpl(
             if not is_training:
                 self.model.eval()
 
-            if self.should_disable_forward_pre_hook:
+            reenable_forward_pre_hook = (
+                self.should_disable_forward_pre_hook
+                and self._forward_pre_hook_enabled()
+            )
+            if reenable_forward_pre_hook:
                 self.disable_forward_pre_hook()
             if self.scheduler is not None:
                 # Megatron-Bridge copies consumed_train_samples into scheduler.num_steps
@@ -5439,7 +5458,7 @@ class MegatronPolicyWorkerImpl(
                     ckpt_cfg=self.mcore_state.cfg.checkpoint,
                     blocking=True,
                 )
-            if self.should_disable_forward_pre_hook:
+            if reenable_forward_pre_hook:
                 self.enable_forward_pre_hook()
 
             if not is_training:
