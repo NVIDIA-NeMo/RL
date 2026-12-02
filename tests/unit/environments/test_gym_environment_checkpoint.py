@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -603,7 +604,7 @@ def test_prefix_snapshot_metrics_report_the_cut_outcome(
         )
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
-        return snapshot.metrics(paused_seconds=2.0)
+        return snapshot.metrics()
 
     metrics = asyncio.run(exercise())
 
@@ -620,7 +621,7 @@ def test_turn_snapshot_metrics_leave_out_generation_cuts(tmp_path: Path) -> None
         gym = gym_environment_checkpoint(gym_coordinator(FakeGymActor()), ledger)
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
-        return snapshot.metrics(paused_seconds=2.0)
+        return snapshot.metrics()
 
     metrics = asyncio.run(exercise())
 
@@ -642,13 +643,56 @@ def test_prefix_snapshot_sums_cut_counts_over_gym_instances(tmp_path: Path) -> N
         )
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
-        return snapshot.metrics(paused_seconds=1.0)
+        return snapshot.metrics()
 
     metrics = asyncio.run(exercise())
 
     assert metrics["generation_cut_calls"] == 3.0
     assert metrics["generation_cut_failed_calls"] == 1.0
     assert metrics["generation_cut_skipped_calls"] == 3.0
+
+
+_SLOW_FLUSH_S = 0.5
+
+
+class _SlowFlushGeneration(_FlushRecordingGeneration):
+    def flush_obsolete_generation_cut_rows(self, epoch, *, timeout_s=None):
+        time.sleep(_SLOW_FLUSH_S)
+        return super().flush_obsolete_generation_cut_rows(epoch, timeout_s=timeout_s)
+
+
+def test_snapshot_times_gym_steps_and_leaves_row_deletion_out_of_parked_time(
+    tmp_path: Path,
+) -> None:
+    """Gym still accepts rollouts while the obsolete cut rows are deleted."""
+
+    async def exercise() -> dict[str, float]:
+        actor = FakeGymActor()
+        gym = gym_environment_checkpoint(
+            gym_coordinator(actor, FakeGymActor()),
+            RolloutRecoveryLedger(),
+            obsolete_cut_rows=ObsoleteGenerationCutRows(
+                _SlowFlushGeneration(actor), None
+            ),
+        )
+        async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
+            assert snapshot is not None
+        assert snapshot.paused_seconds == snapshot.metrics()["gym_parked_seconds"]
+        return snapshot.metrics()
+
+    metrics = asyncio.run(exercise())
+
+    assert metrics["obsolete_cut_rows_delete_seconds"] >= _SLOW_FLUSH_S
+    assert metrics["gym_parked_seconds"] < _SLOW_FLUSH_S
+    for step in ("retire", "prepare", "renew", "commit", "reply_drain", "resume"):
+        assert 0 < metrics[f"gym_{step}_seconds"] <= metrics["gym_parked_seconds"]
+    for operation in ("prepare", "commit"):
+        assert (
+            0
+            < metrics[f"gym_{operation}_median_reply_seconds"]
+            <= metrics[f"gym_{operation}_slowest_reply_seconds"]
+            <= metrics[f"gym_{operation}_seconds"]
+        )
 
 
 def test_failed_cut_row_flush_fails_the_snapshot_before_gym_prepares(
