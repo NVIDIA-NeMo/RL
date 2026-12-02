@@ -114,6 +114,8 @@ from nemo_rl.algorithms.single_controller_utils import (
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    ForestConfigDisabled,
     TokenCaptureConfig,
     validate_single_controller_config,
 )
@@ -1184,7 +1186,9 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 ) -> None:
     """Finished replay groups must not bypass validation through an empty ledger."""
     config = _actor_master_config(tmp_path, token_capture_enabled=capture_enabled)
-    config.token_capture.forest_training = current_mode
+    config.token_capture.forest = (
+        ForestConfig(enabled=True) if current_mode else ForestConfigDisabled()
+    )
     metadata = _data_plane_checkpoint_metadata(group_count=1)
     metadata.update(
         rollout_recovery_schema_version=ROLLOUT_RECOVERY_SCHEMA_VERSION,
@@ -1277,7 +1281,7 @@ def test_forest_checkpoint_rejects_per_group_padding(
 ) -> None:
     """Forest saves row multiple 1; resume rejects groups saved with their own padding."""
     mc = _actor_master_config(tmp_path, max_num_steps=1, data_plane_checkpoint=True)
-    mc.token_capture.forest_training = True
+    mc.token_capture.forest = ForestConfig(enabled=True)
     dp_client = _FakeDPClient()
 
     async def _save() -> None:
@@ -2587,7 +2591,7 @@ class TestPeriodicRolloutCheckpoint:
         self, tmp_path: Path, anchor_step: int, claimed: bool, step_padding_copy: bool
     ) -> None:
         actor = self._actor(tmp_path)
-        actor._master_config.token_capture.forest_training = True
+        actor._master_config.token_capture.forest = ForestConfig(enabled=True)
         actor._master_config.async_rl.sampler = InOrderSamplerConfig(
             max_lookahead_versions=0
         )
@@ -4428,7 +4432,9 @@ class TestDataPlaneCheckpoint:
             ),
             SetupTimingMetrics(),
         )
-        actor._master_config.token_capture.forest_training = damage != "mode"
+        actor._master_config.token_capture.forest = (
+            ForestConfig(enabled=True) if damage != "mode" else ForestConfigDisabled()
+        )
         actor._dataloader = SimpleNamespace(dataset={7: {"idx": 7}})
         attach_rollout_checkpointing(actor)
         try:
@@ -4475,7 +4481,9 @@ class TestDataPlaneCheckpoint:
         save_state.trainer_version = 7
         save_state.current_epoch = 2
         dp_client = _FakeDPClient()
-        mc.token_capture.forest_training = forest_training
+        mc.token_capture.forest = (
+            ForestConfig(enabled=True) if forest_training else ForestConfigDisabled()
+        )
 
         actor = _ACTOR_CLS(
             mc,
@@ -6137,7 +6145,7 @@ class TestReplayBufferPersistence:
             buffer_checkpoint=True,
             data_plane_checkpoint=True,
         )
-        mc.token_capture.forest_training = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
         copy = forest_step_padding_id("g0-0", 0)
         dp_client = _FakeDPClient(sample_ids=["g0-0", "g0-1", copy])
         args = dataclasses.replace(

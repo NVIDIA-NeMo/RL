@@ -27,7 +27,10 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import BaseSampler, InOrderSampler
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import AdvantageComputer
-from nemo_rl.algorithms.single_controller_utils.config import TokenCaptureConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    TokenCaptureConfig,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
 from nemo_rl.data_plane.schema import forest_step_padding_id
@@ -92,7 +95,7 @@ def _setup(
     ctrl._master_config.loss_fn = stage._master_config.loss_fn
     ctrl._master_config.policy = {"train_global_batch_size": 2 * num_prompts}
     ctrl._master_config.token_capture = TokenCaptureConfig(
-        enabled=True, forest_training=True
+        enabled=True, forest=ForestConfig(enabled=True)
     )
     ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 1
     ctrl._advantage_estimator = stage._advantage_estimator
@@ -475,7 +478,7 @@ def test_forest_step_padding_trains_and_clears_copies(monkeypatch, streaming, mu
     """Step padding: both models see the copies; step cleanup deletes them."""
     ctrl, metas, _ = _ppo_setup(monkeypatch, streaming=streaming, padding=False)
     ctrl._master_config.token_capture = TokenCaptureConfig(
-        enabled=True, forest_training=True
+        enabled=True, forest=ForestConfig(enabled=True)
     )
     # Groups hold 3 and 5 real rows. Multiple 3: full batch pads 8 to 9, streaming
     # pads only the 5-row chunk; multiple 2 pads both streaming chunks.
