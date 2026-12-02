@@ -74,7 +74,7 @@ from nemo_rl.algorithms.loss.utils import (
     rescale_loss_metrics,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
-from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
+from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -660,8 +660,8 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     """Return HF names whose Bridge tasks expose safe direct local views.
 
     Every task contributing to a grouped HF tensor must provide local specs.
-    Mappings that need transpose, interleave, or other grouped-export transforms
-    return no specs and therefore stay on the normal Bridge conversion path.
+    Canonical local views do not include grouped destination transposition;
+    those mappings must stay on the normal Bridge conversion path.
 
     The result is expert-parallel invariant. Bridge conversion tasks are
     EP-local -- each EP rank only enumerates its own ``experts.N.*`` -- while the
@@ -673,7 +673,9 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     for task in conversion_tasks:
         if task is None:
             continue
-        has_local_views = bool(task.local_hf_param_specs())
+        has_local_views = bool(task.local_hf_param_specs()) and not getattr(
+            task.mapping, "transpose_on_export", False
+        )
         for name in task.hf_param_names:
             support_by_name[name] = support_by_name.get(name, True) and has_local_views
 
@@ -1871,7 +1873,7 @@ class MegatronPolicyWorkerImpl(
                 finally:
                     self.mcore_state.cfg.model.seq_length = _orig_seq
 
-                metrics["total_flops"] = flops_per_sample * gbs * num_global_batches
+                metrics[TOTAL_FLOPS_KEY] = flops_per_sample * gbs * num_global_batches
                 metrics["num_ranks"] = torch.distributed.get_world_size()
             except Exception as e:
                 warnings.warn(f"Failed to compute FLOPs for MFU reporting: {e}")
@@ -1910,6 +1912,9 @@ class MegatronPolicyWorkerImpl(
             )
 
         return_data = BatchedDataDict[ReferenceLogprobOutputSpec]()
+        # get_logprobs returns logprobs only on the model-parallel replica leader.
+        if not self._is_replica_leader():
+            return return_data
         return_data["reference_logprobs"] = reference_logprobs["logprobs"].cpu()
         return return_data
 
@@ -2835,9 +2840,11 @@ class MegatronPolicyWorkerImpl(
             if run_logprobs:
                 t = time.perf_counter()
                 self.prepare_for_lp_inference()
-                logprobs = self.get_logprobs(data=data, require_router_replay=False)[
-                    "logprobs"
-                ]
+                # Every rank trains on these logprobs; the host-copy path returns
+                # them only on the model-parallel replica leader.
+                logprobs = self.get_logprobs(
+                    data=data, require_router_replay=False, keep_on_gpu=True
+                )["logprobs"].to(data["input_ids"].device)
                 # As in a real step: the ratio to these logprobs starts at one.
                 if logprobs.shape == data["input_ids"].shape:
                     for name in (
@@ -2896,6 +2903,8 @@ class MegatronPolicyWorkerImpl(
 
         Returns:
           a BatchedDataDict with key "logprobs" and shape [batch_size, sequence_length].
+          Without ``keep_on_gpu``, only the model-parallel replica leader gets it;
+          other ranks get an empty BatchedDataDict.
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
         """
@@ -2985,6 +2994,10 @@ class MegatronPolicyWorkerImpl(
 
         if keep_on_gpu:
             return BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+        # Only the model-parallel replica leader is consumed by the driver.
+        if not self._is_replica_leader():
+            return BatchedDataDict[LogprobOutputSpec]()
+
         # TODO: @nan: will remove in the future
         cpu_logprobs = torch.empty_like(
             logprobs,
@@ -3371,7 +3384,10 @@ class MegatronPolicyWorkerImpl(
         On exit: Restores original references and re-flips cuda/cpu, restores sampling_params.
         """
         ## disable overlap param gather when swapping weights
-        if self.should_disable_forward_pre_hook:
+        reenable_forward_pre_hook = (
+            self.should_disable_forward_pre_hook and self._forward_pre_hook_enabled()
+        )
+        if reenable_forward_pre_hook:
             self.disable_forward_pre_hook()
 
         with torch.no_grad():
@@ -3427,7 +3443,7 @@ class MegatronPolicyWorkerImpl(
                 torch.cuda.empty_cache()
 
             ## re-enable overlap param gather after weight swap
-            if self.should_disable_forward_pre_hook:
+            if reenable_forward_pre_hook:
                 self.enable_forward_pre_hook()
 
     @wrap_with_nvtx_name("megatron_policy_worker/get_topk_logits")
@@ -5417,7 +5433,11 @@ class MegatronPolicyWorkerImpl(
             if not is_training:
                 self.model.eval()
 
-            if self.should_disable_forward_pre_hook:
+            reenable_forward_pre_hook = (
+                self.should_disable_forward_pre_hook
+                and self._forward_pre_hook_enabled()
+            )
+            if reenable_forward_pre_hook:
                 self.disable_forward_pre_hook()
             if self.scheduler is not None:
                 # Megatron-Bridge copies consumed_train_samples into scheduler.num_steps
@@ -5448,7 +5468,7 @@ class MegatronPolicyWorkerImpl(
                     ckpt_cfg=self.mcore_state.cfg.checkpoint,
                     blocking=True,
                 )
-            if self.should_disable_forward_pre_hook:
+            if reenable_forward_pre_hook:
                 self.enable_forward_pre_hook()
 
             if not is_training:

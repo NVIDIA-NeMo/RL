@@ -120,6 +120,80 @@ def _forest_sealed_ledger() -> RolloutRecoveryLedger:
     return ledger
 
 
+@pytest.fixture
+def partially_sealed_ledger() -> RolloutRecoveryLedger:
+    ledger = RolloutRecoveryLedger()
+    group = _reserve(
+        ledger,
+        group_id="g7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+    )
+    _mutate(lambda cut: ledger.mark_group_dispatched(cut, "g7"))
+    owner = group.gate_rollout_id(0)
+    _mutate(
+        lambda cut: ledger.mark_sibling_sealed(
+            cut,
+            "g7",
+            generation_index=0,
+            gate_rollout_id=owner,
+            receipt={
+                "capture_key": owner,
+                "manifest": [{"staging_key": f"{owner}/call"}],
+            },
+            reward=0.5,
+            mask_sample=False,
+            resolved_agent_name="agent",
+            attribution_key="dataset:train",
+        )
+    )
+    return ledger
+
+
+def test_narrow_identity_and_routing_reads_do_not_copy_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+    partially_sealed_ledger: RolloutRecoveryLedger,
+) -> None:
+    ledger = partially_sealed_ledger
+    group = ledger.get_group("g7")
+
+    def unexpected_copy(record: PromptGroupRecoveryRecord) -> None:
+        pytest.fail("identity/routing lookup copied the sibling group")
+
+    monkeypatch.setattr(ledger, "_copy_group", unexpected_copy)
+    assert ledger.current_gate_rollout_id("g7", 0) == group.gate_rollout_id(0)
+    assert ledger.finalization_routing("g7") == (
+        group.resolved_agent_name,
+        group.attribution_key,
+    )
+    for index in (-1, 2):
+        with pytest.raises(ValueError, match="outside group"):
+            ledger.current_gate_rollout_id("g7", index)
+    with pytest.raises(ValueError, match="unknown recovery group_id"):
+        ledger.current_gate_rollout_id("missing", 0)
+    with pytest.raises(ValueError, match="unknown recovery group_id"):
+        ledger.finalization_routing("missing")
+
+
+def test_narrow_identity_read_follows_replaced_dispatch(
+    partially_sealed_ledger: RolloutRecoveryLedger,
+) -> None:
+    ledger = partially_sealed_ledger
+    sealed = ledger.current_gate_rollout_id("g7", 0)
+    dropped = ledger.current_gate_rollout_id("g7", 1)
+    _mutate(
+        lambda cut: ledger.replace_dropped_dispatch(cut, "g7", generation_indices=[1])
+    )
+    assert ledger.current_gate_rollout_id("g7", 0) == sealed
+    assert ledger.current_gate_rollout_id("g7", 1) != dropped
+    assert ledger.current_gate_rollout_id("g7", 1) == ledger.get_group(
+        "g7"
+    ).gate_rollout_id(1)
+
+
 @pytest.mark.nemo_gym
 def test_forest_recovery_disk_round_trip_retains_completed_evidence(
     tmp_path: Path,
@@ -1471,6 +1545,9 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
                         receipt=receipt,
                         reward=float(generation_index),
                         mask_sample=generation_index == 0,
+                        failure_kind="verifier_error"
+                        if generation_index == 0
+                        else None,
                     )
                 )
             )
@@ -1485,6 +1562,9 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
                         receipt=receipt,
                         reward=float(generation_index),
                         mask_sample=generation_index == 0,
+                        failure_kind="verifier_error"
+                        if generation_index == 0
+                        else None,
                     )
                     for generation_index, receipt in enumerate(receipts)
                 },
@@ -1501,6 +1581,7 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
         mask_sample,
         evidence,
         log_contexts,
+        failure_kinds,
     ) = restored.finalization_inputs("g7")
 
     assert physical_ids == gate_ids
@@ -1509,6 +1590,20 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
     assert rewards == [0.0, 1.0]
     assert mask_sample == [True, False]
     assert log_contexts == [None, None]
+    # The raw kind survives a restart, so finalization can still tell an
+    # infrastructure failure from a policy-caused mask (exclude_infra).
+    assert failure_kinds == ["verifier_error", None]
+
+    # A version-8 ledger predates failure_kind and still loads, without one.
+    v8_state = copy.deepcopy(state)
+    v8_state["schema_version"] = 8
+    for group in v8_state["groups"]:
+        for sibling in group["siblings"]:
+            for attempt in sibling["attempts"]:
+                del attempt["failure_kind"]
+    assert RolloutRecoveryLedger.from_state_dict(v8_state).finalization_inputs("g7")[
+        7
+    ] == [None, None]
 
     state["schema_version"] = ROLLOUT_RECOVERY_SCHEMA_VERSION + 1
     with pytest.raises(ValueError, match="Unsupported rollout-recovery schema version"):
