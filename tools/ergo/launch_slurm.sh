@@ -20,12 +20,14 @@
 #   ... launch_slurm.sh tiny      # first 4 layers, 2 nodes, 3 steps (torch dispatcher)
 #   ... launch_slurm.sh tiny-hep  # first 4 layers, 2 nodes in one rack: HybridEP, SGLang
 #                                 # dummy load, chunked expert refit
+#   ... launch_slurm.sh full32    # full model, 32 nodes, EP64 + HybridEP in 16-node rack
+#                                 # segments, 4 SGLang TP32/EP32 engines (untested)
 #   ... launch_slurm.sh full64    # full model, 64 nodes, EP64 + HybridEP in 16-node rack
 #                                 # segments, 16 SGLang TP16/EP16 engines (untested)
 #
 # Required: ACCOUNT (Slurm account), CONTAINER (NeMo RL image with the sglang and
 # automodel extras), WORKDIR (shared dir for logs, checkpoints and the HF cache).
-# Set policy.model_name (tiny*: a view from tools/ergo/make_layer_view.py; full64: the
+# Set policy.model_name (tiny*: a view from tools/ergo/make_layer_view.py; full*: the
 # Ergo-bf16 checkpoint) through EXTRA_OVERRIDES or edit the recipe; DATA_MOUNTS adds
 # container mounts for it.
 #
@@ -35,7 +37,7 @@
 # SEGMENT_OVERRIDE=N (Slurm segment size), SECRETS_FILE (shell file sourced in a
 # subshell for WANDB_API_KEY and HF_TOKEN only; never echoed).
 set -euo pipefail
-MODE=${1:?tiny|tiny-hep|full64}
+MODE=${1:?tiny|tiny-hep|full32|full64}
 : "${ACCOUNT:?set ACCOUNT}" "${CONTAINER:?set CONTAINER}" "${WORKDIR:?set WORKDIR}"
 PARTITION=${PARTITION:-batch}
 RL=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)  # NeMo RL tree: nemo_rl mount, recipes, ray.sub
@@ -55,6 +57,11 @@ case $MODE in
     RECIPE=$RECIPES/grpo-ergo-4layer-2n4g-automodel-sglang-hybridep.yaml
     # HybridEP groups must stay inside one NVLink domain.
     NODES=2; QOS=interactive; TIME=01:00:00; SEGMENT=2; EXTRA=""
+    ;;
+  full32)
+    RECIPE=$RECIPES/grpo-ergo-32n4g-gb200-automodel-sglang.yaml
+    NODES=32; QOS=normal; TIME=04:00:00; SEGMENT=16
+    EXTRA="logger.wandb_enabled=true logger.wandb.name=grpo-ergo-32n4g-gb200-automodel-sglang-$STAMP"
     ;;
   full64)
     RECIPE=$RECIPES/grpo-ergo-64n4g-gb200-automodel-sglang.yaml

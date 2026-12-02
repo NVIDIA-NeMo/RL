@@ -1,0 +1,35 @@
+# grpo-ergo-64n4g-gb200-automodel-sglang on 32 GB200 nodes (185 GB/GPU). Untested.
+#
+# Halving the nodes with TP16 engines would repeat Inkling 2 Small's 16-node failure:
+# at the first refit SGLang resumes its BF16 weights (~138 GB/GPU at TP16) while the
+# policy still holds its (now doubled) shard. Wider engines halve SGLang's share:
+# 4 engines of TP32/EP32 over 8 nodes, ~69 GB/GPU of weights. Ergo needs
+# ep_size == tp_size; TP32 gives 2 query heads per rank and replicates the 8 KV heads
+# 4 ways. Each engine stays inside one 16-node rack segment.
+#
+# Training: EP64 + HybridEP inside a 16-node rack segment; the 2 segments share
+# experts through FSDP over ep_shard=2 (the Inkling 2 Small 32-node layout). Per-GPU
+# training state is about Inkling 2 Small's on 16 nodes.
+defaults: grpo-ergo-64n4g-gb200-automodel-sglang.yaml
+policy:
+  generation:
+    sglang_cfg:
+      tp_size: 32
+      ep_size: 32
+      # Weights ~69 GB/GPU; the rest is KV cache and CUDA graphs. Kept well below the
+      # 64-node recipe's 0.8: at refit the policy shard (~2x the 64-node one) is still
+      # resident next to SGLang's resumed weights.
+      mem_fraction_static: 0.6
+      # Trainer EP64 holds 4 experts/rank, SGLang EP32 holds 8: one chunk = 2 trainer
+      # ranks = 1 SGLang rank.
+      expert_refit_chunk_size: 8
+      sglang_server_config:
+        num_gpus: 128
+checkpointing:
+  checkpoint_dir: results/grpo-ergo-32n4g-gb200-automodel-sglang
+logger:
+  log_dir: logs/grpo-ergo-32n4g-gb200-automodel-sglang
+  wandb:
+    name: grpo-ergo-32n4g-gb200-automodel-sglang
+cluster:
+  num_nodes: 32
