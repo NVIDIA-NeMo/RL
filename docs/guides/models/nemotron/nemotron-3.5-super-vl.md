@@ -126,7 +126,7 @@ uvx --from huggingface-hub hf download nvidia/Nemotron-RL-agent-workplace_assist
   --repo-type dataset --local-dir $DATA_DIR/workplace_assistant
 ```
 
-For the PPO SingleController recipe, prepare the pinned Gym environment and **collate** the data to add routing metadata for `workplace_assistant_simple_agent`:
+For the PPO SingleController recipe, prepare the pinned Gym environment and **collate** the data; the recipe's default data paths point at the collated output. The command needs `HF_TOKEN` set:
 
 ```bash
 git submodule update --init --recursive 3rdparty/Gym-workspace/Gym
@@ -176,15 +176,12 @@ Run from the repository root in the allocated Ray cluster:
 
 ```bash
 export MODEL_DIR=/path/to/prepared/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
-export DATA_DIR=/path/to/collated/workplace_assistant
 export CHECKPOINT_DIR=/path/to/shared/ppo-super-vl-b360
 export NRL_MEGATRON_CHECKPOINT_DIR=/path/to/shared/megatron-initial-super-vl
 
 uv run examples/run_grpo_single_controller.py \
   --config examples/nemo_gym/nemotron-3.5-super-vl/workplace_assistant_ppo_megatron.yaml \
   policy.model_name="$MODEL_DIR" \
-  data.train.data_path="$DATA_DIR/train.jsonl" \
-  data.validation.data_path="$DATA_DIR/validation.jsonl" \
   checkpointing.checkpoint_dir="$CHECKPOINT_DIR" \
   +policy.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR" \
   +value.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR"
@@ -215,17 +212,17 @@ Training reward moves from a 0.71-0.87 band in the first ten steps to 0.86-0.95 
 
 **Agentic GRPO, NeMo Gym `workplace_assistant`** — 40 steps, async non-colocated generation on 8 training + 8 generation nodes, starting from `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16`.
 
-[Original published GRPO figure](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-assistant-16n4g.png).
+![Nemotron 3.5 Super VL workplace_assistant training curves](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-assistant-16n4g.png)
 
 Validation accuracy on the 545 held-out tasks rises from 0.80 at step 0 to **0.92 at step 40** (0.86 at step 10, 0.89 at steps 20 and 30) while the mean validation response length falls from ~910 to ~860 generated tokens. Training reward moves from a 0.76-0.92 band in the first ten steps to 0.82-0.97 after step 20. The number of agent turns per trajectory (tool calls plus the final answer) stays at 4.0 on both train and validation: the policy learns to call the right tools with the right arguments rather than to call more or fewer of them. `gen_kl_error` stays flat at 0.0022-0.0024 and `token_mult_prob_error` at 1.02 across every refit. Steps take ~5.5 minutes (rollout and training overlap); the run was two 4-hour Slurm jobs that resumed from the latest checkpoint (step 32).
 
-**Agentic PPO, batch 360, NeMo Gym `workplace_assistant`** — 100 controller steps, including 20 critic-only steps and 80 policy updates, on 12 shared policy/critic + 8 generation nodes. The [training run](https://wandb.ai/nvidia/nemo-rl-ppo-workplace-assistant/runs/n35tp4b360-9354536) reached step 62 in job 9354536 and resumed through step 100 in job 9379307 with optimizer, RNG and replay state restored. Critic warmup was not repeated.
+**Agentic PPO, batch 360, NeMo Gym `workplace_assistant`** — 100 controller steps, including 20 critic-only steps and 80 policy updates, on 12 shared policy/critic + 8 generation nodes. The run reached step 62 and resumed through step 100 with optimizer, RNG and replay state restored. Critic warmup was not repeated.
 
 ![Super VL PPO batch 360 and published GRPO learning curves](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-learning-curves.png)
 
 ![Super VL PPO batch 360 and published GRPO diagnostics](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-diagnostics.png)
 
-PPO reaches **504/545 = 92.48%** success on the complete held-out set at step 100. Each checkpoint was evaluated with one stochastic rollout per task, temperature 1, top-p 1, no top-k cutoff, driver seed 42, an 8,192-token per-call generation cap and a 16,384-token context. No separately measured PPO base point is available for this campaign. The step-10 and step-20 values are stochastic evaluations during critic-only warmup, not evidence of policy learning during that interval.
+PPO reaches **504/545 = 92.48%** success on the complete held-out set at step 100. Each checkpoint was evaluated with one stochastic rollout per task, temperature 1, top-p 1, no top-k cutoff, driver seed 42, an 8,192-token per-call generation cap and a 16,384-token context. The step-10 and step-20 checkpoints precede any policy update, so both measure the starting policy. Their 10-task difference (449 versus 439 successes) illustrates evaluation noise.
 
 | PPO checkpoint | Successes / 545 | Held-out success |
 | --- | ---: | ---: |
@@ -243,13 +240,4 @@ PPO reaches **504/545 = 92.48%** success on the complete held-out set at step 10
 
 The published GRPO figure labels validation at steps 0/10/20/30/40 as 80.4%/85.7%/88.6%/89.0%/**91.6%**; the earlier prose rounds the final value to 0.92. These results compare two different training setups: GRPO uses 1,024 rollouts per step on 64 GPUs with Automodel, while PPO uses 360 on 80 GPUs with Megatron and spends its first 20 steps training only the critic. The curves do not establish an algorithm or compute-efficiency advantage.
 
-PPO training points are exact saved W&B history. GRPO training traces are approximate digitizations of the original figure; GRPO validation points use its rounded labels, with no inferred integer success counts. Reward, generated tokens and turns show trailing five-step means with faint raw traces; KL and token probability mismatch are unsmoothed. Missing PPO policy diagnostics in steps 1–20 remain missing. The [training CSV](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-training-metrics.csv), [validation CSV](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-validation-metrics.csv), [provenance and evaluation links](../../../assets/nemotron/nemotron-3.5-super-vl-workplace-ppo-b360-provenance.json), and [plot script](../../../assets/nemotron/plot_super_vl_workplace_ppo.py) make the comparison reproducible without model checkpoints.
-
-The measured PPO run used NeMo RL [`da067f13`](https://github.com/NVIDIA-NeMo/RL/commit/da067f1331683b136022ab39172673fc05702dfe), launch configuration, and a Ray initializer workaround that explicitly passed the worker Python executable. The recipe port preserves the measured hyperparameters, but has not been rerun on GPUs at this documentation revision. These figures describe the historical run.
-
-Regenerate the comparison figures from the retained CSVs:
-
-```bash
-uv run --no-project --with matplotlib \
-  docs/assets/nemotron/plot_super_vl_workplace_ppo.py
-```
+PPO curves use exported W&B history; the GRPO traces in these figures are approximate, read off the published GRPO figure. See [#5474](https://github.com/NVIDIA-NeMo/RL/pull/5474) for the run details and how the figures were produced.
