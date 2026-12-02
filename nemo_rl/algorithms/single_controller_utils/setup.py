@@ -59,6 +59,7 @@ from nemo_rl.algorithms.grpo import (
     _get_effort_config,
     _get_grpo_save_state,
     _restore_adaptive_loss_state,
+    exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossFn
@@ -69,6 +70,7 @@ from nemo_rl.algorithms.metric_utils import (
     print_setup_timing_summary,
 )
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
+from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
 from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     BOOTSTRAP_DIRNAME,
     BootstrapCompatibilityIdentity,
@@ -125,6 +127,7 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
 )
 from nemo_rl.experience.rollout_manager import (
     RolloutManager,
@@ -164,6 +167,7 @@ from nemo_rl.models.megatron.router_replay import (
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.policy.utils import configure_lora_refit
+from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.utils.checkpoint import (
     CheckpointManager,
@@ -227,6 +231,11 @@ class SingleControllerActorArgs:
     value_loss_fn: Optional[LossFunction] = None
     ppo_group_multiple: int = 1
     ppo_min_remaining_groups: int = 0
+    # Row multiple the controller pads each Forest training batch to; 1 without
+    # Forest.
+    forest_step_row_multiple: int = 1
+    # Privileged value (value.privileged_value.enabled); None otherwise.
+    privilege_store: Optional[PrivilegePrefixStore] = None
     # warmup_first_pass's arguments when the controller runs the trainer warm-up;
     # None when setup already ran it or it does not run.
     trainer_warmup_kwargs: Optional[dict[str, Any]] = None
@@ -2444,6 +2453,10 @@ def setup_single_controller(
                 validate_dataset_agent_coverage(
                     nemo_gym_shards, route_datasets, agent_names=dataset_agent_names
                 )
+                if not is_ppo_run(master_config) and (
+                    kinds := exclude_infra_policy_kinds(cast(GRPOConfig, algo_cfg))
+                ):
+                    validate_policy_failure_kinds(nemo_gym_shards, kinds)
                 env_handles["nemo_gym"] = cast(EnvironmentInterface, nemo_gym_shards)
                 setup_timing_metrics.nemo_gym_init_time_s = gym_time
     except BaseException:
@@ -2597,6 +2610,10 @@ def setup_single_controller(
     )
 
     pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
+    # exclude_infra kinds for both payload paths; None for PPO.
+    policy_failure_kinds = exclude_infra_policy_kinds(
+        None if is_ppo_run(master_config) else cast(GRPOConfig, algo_cfg)
+    )
     tq_buffer = TQReplayBuffer(
         dp_client,
         partition_id=partition_id,
@@ -2609,6 +2626,7 @@ def setup_single_controller(
             algo_cfg.invalid_tool_call_advantage is not None
             or algo_cfg.malformed_thinking_advantage is not None
         ),
+        policy_failure_kinds=policy_failure_kinds,
         require_routed_experts=router_replay_enabled(policy_config),
         staging_partition_id=(
             token_capture_cfg.staging_partition if token_capture_cfg.enabled else None
@@ -2757,6 +2775,7 @@ def setup_single_controller(
         generation_config=generation_config,
         use_nemo_gym=use_nemo_gym,
         mask_env_flagged_samples=should_mask_flagged_samples(master_config.env),
+        policy_failure_kinds=policy_failure_kinds,
         log_full_result_tables=should_log_nemo_gym_full_result_tables(
             wandb_enabled=master_config.logger.wandb_enabled,
             wandb_config=master_config.logger.wandb,
@@ -2775,7 +2794,6 @@ def setup_single_controller(
         ),
         retry_policy=_build_retry_policy(master_config),
         forest_training=token_capture_cfg.forest_training,
-        execution_row_multiple=forest_row_multiple,
         effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
         filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,
         # The advantage stage's participation knobs; None on PPO, which has no group baseline.
@@ -2792,6 +2810,18 @@ def setup_single_controller(
     setup_timing_metrics.total_setup_time_s = total_setup_time
     setup_timing_metrics.other_setup_time_s = total_setup_time - worker_setup_time
     print_setup_timing_summary(setup_timing_metrics)
+
+    # None on a GRPO run: validation already rejected a value block without ppo.
+    privilege_cfg = (
+        master_config.value.get("privileged_value")
+        if master_config.value is not None
+        else None
+    )
+    privilege_store = (
+        PrivilegePrefixStore(tokenizer, privilege_cfg)
+        if isinstance(privilege_cfg, PrivilegedValueConfig)
+        else None
+    )
 
     if master_config.async_rl.refit_actor.enabled:
         weight_synchronizer = _move_synchronizer_to_refit_actor(
@@ -2833,5 +2863,7 @@ def setup_single_controller(
         value_loss_fn=value_loss_fn,
         ppo_group_multiple=ppo_group_multiple,
         ppo_min_remaining_groups=ppo_min_remaining_groups,
+        forest_step_row_multiple=forest_row_multiple,
+        privilege_store=privilege_store,
     )
     return actor_args, setup_timing_metrics
