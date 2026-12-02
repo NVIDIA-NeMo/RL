@@ -1923,7 +1923,7 @@ class TQReplayBuffer:
                 ``max_groups``.
         """
         # Defer to avoid the SC setup -> replay buffer import cycle.
-        from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
+        from nemo_rl.algorithms.forest_utils.logical_advantage import (
             validate_logical_owner_metadata,
         )
 

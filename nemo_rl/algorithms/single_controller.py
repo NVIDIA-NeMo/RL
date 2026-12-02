@@ -66,7 +66,6 @@ from typing import (
 )
 
 import ray
-import torch
 from ray.exceptions import RayActorError
 from wandb import Table
 
@@ -83,6 +82,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     TransactionalAdmissionSampler,
     create_sampler,
 )
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     GRPOSaveState,
@@ -178,7 +178,6 @@ from nemo_rl.data_plane.schema import (
     DP_CALIB_INPUT_FIELDS,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
-    forest_step_padding_id,
     has_logical_owners,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -3145,8 +3144,11 @@ class SingleControllerActor:
 
                     if self._forest_step_row_multiple > 1:
                         with self._timer.time("data_processing"):
-                            train_meta, pad_meta = await self._pad_forest_step_rows(
-                                train_meta
+                            train_meta, pad_meta = await pad_forest_step_rows(
+                                self._dp_client,
+                                self._data_plane_checkpoint_barrier,
+                                train_meta,
+                                self._forest_step_row_multiple,
                             )
                         if pad_meta is not None:
                             consumed_metas.append(pad_meta)
@@ -5408,68 +5410,6 @@ class SingleControllerActor:
         )
         await asyncio.to_thread(self._value.finish_inference)
         return meta.with_fields([self._advantage_cfg.values_field])
-
-    async def _pad_forest_step_rows(
-        self, meta: KVBatchMeta
-    ) -> tuple[KVBatchMeta, Optional[KVBatchMeta]]:
-        """Pad a Forest training batch once to the policy and critic row multiple.
-
-        Pad rows copy the last row under new sample IDs with ``sample_mask``
-        zeroed, so they extend the last group: the advantage stage splits a batch
-        by group only when each group's rows are contiguous. Returns the padded
-        meta and the pad rows' meta for post-step cleanup, or ``(meta, None)``.
-        """
-        num_pad = -meta.size % self._forest_step_row_multiple
-        if num_pad == 0:
-            return meta, None
-        assert meta.tags is not None
-        source = meta.size - 1
-        source_id = meta.sample_ids[source]
-        pad_ids = [forest_step_padding_id(source_id, index) for index in range(num_pad)]
-        # Fetch the source once and write it once per copy, so no data-plane
-        # call repeats a sample ID.
-        fields = await self._call_dp(
-            "get_samples",
-            sample_ids=[source_id],
-            partition_id=meta.partition_id,
-            select_fields=list(meta.fields or []),
-        )
-        fields["sample_mask"] = torch.zeros_like(fields["sample_mask"])
-        # Ownerless padding of the source's dispatch group.
-        tag = (
-            dict(meta.tags[source])
-            | {
-                "logical_rollout_id": None,
-                "logical_slot": None,
-                "segment_index": None,
-                "segment_count": 0,
-                "is_execution_padding": True,
-                "uses_borrowed_input": True,
-            }
-            | {key: 0 for key in VIOLATION_TAG_KEYS if key in meta.tags[source]}
-        )
-        async with self._data_plane_checkpoint_barrier.mutation("other"):
-            for pad_id in pad_ids:
-                await self._call_dp(
-                    "put_samples",
-                    sample_ids=[pad_id],
-                    partition_id=meta.partition_id,
-                    fields=fields,
-                    tags=[dict(tag)],
-                )
-        pad_meta = KVBatchMeta(
-            partition_id=meta.partition_id,
-            task_name=meta.task_name,
-            sample_ids=pad_ids,
-            fields=list(meta.fields or []),
-            sequence_lengths=(
-                [meta.sequence_lengths[source]] * num_pad
-                if meta.sequence_lengths is not None
-                else None
-            ),
-            tags=[dict(tag) for _ in pad_ids],
-        )
-        return meta.concat(pad_meta), pad_meta
 
     async def _value_train_epochs(
         self, metas: list[KVBatchMeta], *, num_epochs: int
