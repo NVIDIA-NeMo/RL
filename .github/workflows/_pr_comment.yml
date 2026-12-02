@@ -44,15 +44,22 @@ jobs:
   comment:
     name: Comment on PR
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
     steps:
       - name: Wait for and download artifact
         id: find-artifact
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          PR_NUMBER: ${{ inputs.pr_number }}
         with:
           script: |
-            const artifactName = ${{ toJSON(inputs.artifact_name) }};
-            const headSha = ${{ toJSON(inputs.head_sha) }};
-            const prNumber = ${{ toJSON(inputs.pr_number) }};
+            const artifactName = process.env.ARTIFACT_NAME;
+            const headSha = process.env.HEAD_SHA;
+            const prNumber = process.env.PR_NUMBER;
             const maxRetries = ${{ inputs.max_retries }};
             const sleepDuration = ${{ inputs.sleep_duration }};
 
@@ -166,10 +173,13 @@ jobs:
       - name: Comment on PR
         if: steps.find-artifact.outputs.artifact_found == 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          COMMENT_BODY: ${{ steps.extract-comment.outputs.COMMENT_BODY }}
+          PR_NUMBER: ${{ inputs.pr_number }}
         with:
           script: |
-            const commentBody = ${{ toJSON(steps.extract-comment.outputs.COMMENT_BODY) }};
-            const prNumber = ${{ toJSON(inputs.pr_number) }};
+            const commentBody = process.env.COMMENT_BODY;
+            const prNumber = process.env.PR_NUMBER;
 
             console.log(`Creating comment on PR #${prNumber}`);
 

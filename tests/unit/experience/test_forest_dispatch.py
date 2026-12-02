@@ -164,7 +164,6 @@ def test_forest_seals_failed_owner_without_claiming_its_pending_write():
     buffer = _FakeCaptureBuffer()
     manager = _make_capture_manager(buffer)
     manager._forest_training = True
-    manager._execution_row_multiple = 1
 
     async def completed(
         _sample, *, rollout_ids, generation_indices, on_completion, **kwargs
@@ -369,7 +368,6 @@ def test_forest_retry_and_restart_reuse_durable_selection(
             recovery_config=RolloutRecoveryConfig(target_level=granularity),
         )
         manager._forest_training = True
-        manager._execution_row_multiple = 1
         return manager
 
     manager = make_manager()
