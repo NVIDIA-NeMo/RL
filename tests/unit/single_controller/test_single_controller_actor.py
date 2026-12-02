@@ -1000,7 +1000,9 @@ def test_forest_policy_fetches_router_excluded_rows(monkeypatch, tmp_path, fores
         logger=LoggerConfig.model_construct(),
         env={},
         checkpointing=_checkpointing_config(tmp_path),
-        token_capture=TokenCaptureConfig.model_construct(forest_training=forest),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
     )
     controller = _init_controller(master_config, _actor_args_for_init())
     assert (ROUTER_EXCLUDED_ROWS in controller._train_fields) is forest

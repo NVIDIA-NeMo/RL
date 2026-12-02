@@ -438,7 +438,7 @@ class SingleControllerActor:
         # Workers mask these rows out of expert-bias statistics only when fetched.
         self._router_excluded_fields: tuple[str, ...] = (
             (ROUTER_EXCLUDED_ROWS,)
-            if master_config.token_capture.forest_training
+            if master_config.token_capture.forest.enabled
             else ()
         )
         self._train_fields += self._router_excluded_fields
