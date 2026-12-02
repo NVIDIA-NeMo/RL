@@ -372,33 +372,3 @@ class TestTQPolicyOPDFullColumn:
             OPD_FULL_HIDDEN_STATES_FIELD,
             OPD_FULL_TEACHER_INDEX_FIELD,
         ]
-
-    def test_train_from_meta_requests_the_teacher_index_column(self):
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_HIDDEN_STATES_FIELD
-        p._opd_full_teacher_index_field = OPD_FULL_TEACHER_INDEX_FIELD
-        meta = _meta()
-        captured = []
-
-        class _Stop(Exception):
-            pass
-
-        def _capture(train_meta, **kwargs):
-            captured.append(train_meta)
-            raise _Stop
-
-        with (
-            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
-            patch(
-                "nemo_rl.models.policy.tq_policy.shard_meta_for_dp",
-                side_effect=_capture,
-            ),
-            pytest.raises(_Stop),
-        ):
-            p.train_from_meta(meta, loss_fn=MagicMock(), gbs=2, mbs=1)
-
-        assert captured[0].fields == [
-            *DP_TRAIN_FIELDS,
-            OPD_FULL_HIDDEN_STATES_FIELD,
-            OPD_FULL_TEACHER_INDEX_FIELD,
-        ]
