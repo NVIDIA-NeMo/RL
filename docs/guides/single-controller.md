@@ -68,9 +68,7 @@ Token-level and sequence-level losses use the total valid counts across all disp
 FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
 This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.
 
-Cancellation drains issued worker RPCs before aborting an uncommitted step.
-An uncertain commit or RPC that cannot drain requires checkpoint recovery.
-Checkpoints contain committed model/optimizer state and rollout recovery metadata, not half-step gradients.
+Recovery from an interrupted streaming step restores the last committed checkpoint and its rollout metadata.
 
 Streaming is experimental.
 BF16 gradient differences require fixed-input qualification for each model and recipe.

@@ -118,7 +118,7 @@ The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so 
 
 Mark dispatch attempted before execution.
 A failure requires abort before a new step; a second dispatch cannot double-count gradients.
-The controller aborts an open step after issued worker calls drain when it stops or encounters a failure before commit. Recover from a checkpoint if a worker call cannot drain or the optimizer commit is uncertain.
+In this stage the controller never aborts an open step, because no supported configuration closes a step short: abort is exercised only by unit tests, and a failed dispatch ends the run.
 DP row validation uses a collective minimum/maximum before forward collectives.
 It rejects short and oversized batches.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
