@@ -131,6 +131,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationDatumSpec,
     GenerationInterface,
+    GenerationSamplingParams,
 )
 from nemo_rl.telemetry.instrumentation import (
     dispatch_with_trace_context,
@@ -619,6 +620,15 @@ class _Deadline:
         self._remaining = None
 
 
+@dataclass(frozen=True)
+class ValidationRollout:
+    """Per-request settings for an out-of-band validation rollout."""
+
+    task_to_env: dict[str, EnvironmentInterface]
+    num_generations_per_prompt: int
+    sampling_params: GenerationSamplingParams
+
+
 class AsyncRolloutImpl:
     """Manages per-prompt multi-turn rollouts, producing a PromptGroupRecord per call.
 
@@ -657,6 +667,7 @@ class AsyncRolloutImpl:
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
+        validation: ValidationRollout | None = None,
     ) -> PromptGroupRecord:
         """Run num_generations_per_prompt rollouts for one prompt.
 
@@ -692,8 +703,18 @@ class AsyncRolloutImpl:
         with timer.time(f"{timer_prefix}/run_rollouts"):
             results = await _gather_cancelling_siblings(
                 [
-                    self._run_single_rollout(input_sample, traj_idx)
-                    for traj_idx in range(self._num_generations_per_prompt)
+                    (
+                        self._run_single_rollout(input_sample, traj_idx)
+                        if validation is None
+                        else self._run_single_rollout(
+                            input_sample, traj_idx, validation=validation
+                        )
+                    )
+                    for traj_idx in range(
+                        self._num_generations_per_prompt
+                        if validation is None
+                        else validation.num_generations_per_prompt
+                    )
                 ]
             )
             completions = [c for c, _ in results]
@@ -718,7 +739,11 @@ class AsyncRolloutImpl:
         )
 
     async def _run_single_rollout(
-        self, input_sample: DatumSpec, traj_idx: int
+        self,
+        input_sample: DatumSpec,
+        traj_idx: int,
+        *,
+        validation: ValidationRollout | None = None,
     ) -> tuple[Completion, dict]:
         """Run one multi-turn rollout for a single generation index."""
         current_message_log = copy.deepcopy(input_sample["message_log"])
@@ -778,6 +803,11 @@ class AsyncRolloutImpl:
                     current_stop_strings,
                     native_generation_data=turn_native_generation_data,
                     output_caps=output_caps,
+                    **(
+                        {"sampling_params": validation.sampling_params}
+                        if validation is not None
+                        else {}
+                    ),
                 )
             except UnsupportedOutputCap:
                 raise
@@ -828,7 +858,9 @@ class AsyncRolloutImpl:
             # matters -- otherwise it holds a max_inflight_prompts permit forever.
             async with _Deadline(self._timeouts.env_s, "environment step"):
                 env_output = await asyncio.to_thread(
-                    calculate_rewards, sample_batch, self._task_to_env
+                    calculate_rewards,
+                    sample_batch,
+                    self._task_to_env if validation is None else validation.task_to_env,
                 )
 
             # Update reward and termination statistics
@@ -909,6 +941,7 @@ class AsyncRolloutImpl:
         *,
         native_generation_data: dict[str, Any] | None = None,
         output_caps: list[int | None] | None = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ) -> tuple[dict, torch.Tensor, dict[str, Any]]:
         """Generate a single-turn response for one sample.
 
@@ -941,6 +974,9 @@ class AsyncRolloutImpl:
             )
         if output_caps is not None:
             generation_input_data["max_new_tokens_for_sample"] = output_caps
+
+        if sampling_params is not None:
+            generation_input_data["sampling_params"] = [sampling_params]
 
         # Generate response
         # TODO: update generate_async to return a single item directly
@@ -1264,6 +1300,67 @@ class AsyncNemoGymRolloutImpl:
             loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
         )
 
+    async def run_validation_rollout(
+        self, input_sample: DatumSpec, validation: ValidationRollout
+    ) -> PromptGroupRecord:
+        """Score one Gym prompt group from environment results."""
+        inputs = self._build_inputs(
+            input_sample,
+            task_index=self._take_nemo_gym_task_index(),
+            validation=validation,
+        )
+        count = len(inputs)
+        shard_set = as_nemo_gym_shard_set(self._task_to_env["nemo_gym"])
+        results: list[dict | None] = [None] * count
+        async with _Deadline(self._timeouts.rollout_s, "Gym validation prompt"):
+            await self._stream_rows(
+                shard_set.pick_handle_for_group(inputs),
+                inputs,
+                results,
+                [None] * count,
+                count,
+                "timing/validation/rollout",
+                recovery_granularity=RecoveryGranularity.PROMPT_GROUP,
+            )
+        completions = []
+        lengths: list[int] = []
+        for result in results:
+            if result is None:
+                raise RuntimeError("NeMo-Gym validation returned an incomplete group")
+            full_result = result["full_result"]
+            response = full_result.get("response") or {}
+            usage = response.get("usage") or {}
+            output_tokens = usage.get("output_tokens")
+            if isinstance(output_tokens, int):
+                lengths.append(output_tokens)
+            message_log = result["message_log"]
+            if not message_log and response.get("output"):
+                message_log = [
+                    {
+                        "role": "assistant",
+                        "content": json.dumps(response["output"], ensure_ascii=False),
+                    }
+                ]
+            completions.append(
+                Completion(
+                    message_log=message_log,
+                    env_extras=None,
+                    truncated=False,
+                    reward=float(full_result["reward"]),
+                )
+            )
+        metrics = {}
+        if len(lengths) == count:
+            metrics["mean_gen_tokens_per_sample"] = sum(lengths) / count
+        return PromptGroupRecord(
+            prompt_idx=input_sample["idx"],
+            prompt=input_sample["message_log"],
+            extra_env_info=None,
+            metadata={"task_name": "nemo_gym"},
+            completions=completions,
+            rollout_metrics=metrics,
+        )
+
     def _validate_init_params(self) -> None:
         """Validate initialization parameters."""
         # Validate generation config.
@@ -1291,6 +1388,7 @@ class AsyncNemoGymRolloutImpl:
         task_index: int,
         rollout_ids: Optional[list[str]] = None,
         generation_indices: Optional[list[int]] = None,
+        validation: ValidationRollout | None = None,
     ) -> list[dict]:
         """Build N row dicts from input_sample, applying generation config params."""
         # Build a template row from the input_sample's extra_env_info, applying generation params.
@@ -1302,17 +1400,27 @@ class AsyncNemoGymRolloutImpl:
         # this is NOT the prompt's dataloader position. Do not mutate the source
         # sample. Row-level redispatch reuses these rows and keeps the same ID.
         template_row[NEMO_GYM_TASK_INDEX_KEY] = task_index
-        # This path trains on every rollout it collects, so none skips capture.
         template_row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
+        if validation is not None:
+            template_row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
 
         # Gym applies these to the agent's model calls. A row-level max_seq_len limit
         # would mean "max new tokens", not "total sequence length", so none is set.
         template_row[NEMO_GYM_MODEL_SAMPLING_KEY] = {
-            "temperature": self._generation_config["temperature"],
-            "top_p": self._generation_config["top_p"],
+            "temperature": self._generation_config["temperature"]
+            if validation is None
+            else validation.sampling_params.temperature,
+            "top_p": self._generation_config["top_p"]
+            if validation is None
+            else validation.sampling_params.top_p,
             "max_output_tokens": self._generation_config["max_new_tokens"],
         }
 
+        num_generations = (
+            self._num_generations_per_prompt
+            if validation is None
+            else validation.num_generations_per_prompt
+        )
         # Build N rows with distinct rowidxs so run_rollouts can sort them correctly.
         if rollout_ids is not None:
             assert len(rollout_ids) == self._num_generations_per_prompt, (
@@ -1329,12 +1437,12 @@ class AsyncNemoGymRolloutImpl:
                 f"{NEMO_GYM_GROUP_ATTEMPT_KEY} must be a non-negative integer"
             )
         indices = (
-            list(range(self._num_generations_per_prompt))
+            list(range(num_generations))
             if generation_indices is None
             else list(generation_indices)
         )
         if len(indices) != len(set(indices)) or any(
-            not 0 <= index < self._num_generations_per_prompt for index in indices
+            not 0 <= index < num_generations for index in indices
         ):
             raise ValueError(
                 "generation_indices must be unique and within the prompt group"
@@ -1528,6 +1636,13 @@ class AsyncNemoGymRolloutImpl:
                     raise ValueError(f"NeMo-Gym returned duplicate row index {rowidx}")
                 received.add(rowidx)
                 input_row = inputs_by_rowidx[rowidx]
+                if input_row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True:
+                    if result.get("receipt") is not None:
+                        raise RuntimeError(
+                            "Gym validation unexpectedly captured tokens"
+                        )
+                    results[rowidx] = result
+                    continue
                 if resolved_agent_ref is not None:
                     input_row["agent_ref"] = resolved_agent_ref
                     result["agent_ref"] = copy.deepcopy(resolved_agent_ref)
@@ -2630,6 +2745,7 @@ class RolloutManager:
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
+        validation: ValidationRollout | None = None,
     ) -> PromptGroupRecord:
         if rollout_ids is None:
             assert generation_indices is None
@@ -2637,6 +2753,12 @@ class RolloutManager:
             assert recovery_granularity is RecoveryGranularity.SIBLING
             assert environment_instance_id is None
             assert dispatch_recorder is None
+            if validation is not None:
+                if isinstance(self._impl, AsyncNemoGymRolloutImpl):
+                    return await self._impl.run_validation_rollout(
+                        input_sample, validation
+                    )
+                return await self._impl.run_rollout(input_sample, validation=validation)
             # Legacy path: keep the impl call signature byte-identical.
             return await self._impl.run_rollout(input_sample)
         return await self._impl.run_rollout(
