@@ -4701,6 +4701,37 @@ class TestRealQuantSetup:
 
         gym_shards.shutdown.assert_called_once()
 
+    @pytest.mark.parametrize("early_trainer_build", [False, True])
+    def test_with_gym_the_dataset_loads_before_the_only_trainer_build(
+        self, patched_factories, early_trainer_build: bool
+    ):
+        """Real quant turns off the dataset-load overlap: a clamp found after the
+        trainer build would rebuild it, and an early build would build it twice."""
+        # 8 steps over the patched 4-batch dataloader, so the clamp binds.
+        mc = self._real_quant(
+            _gym_vllm_config(megatron_enabled=True, max_num_steps=8),
+            patched_factories["fake_policy"],
+        )
+        mc.async_rl.early_trainer_build = early_trainer_build
+        mc.cluster.segment_size = 1
+        order: list[str] = []
+
+        def build_trainer(*args: Any, **kwargs: Any):
+            order.append("trainer")
+            return patched_factories["fake_policy"], 0.0
+
+        def setup_response_data(*args: Any, **kwargs: Any):
+            order.append("dataset")
+            return list(range(8)), None
+
+        patched_factories["_build_trainer"].side_effect = build_trainer
+        patched_factories["setup_response_data"].side_effect = setup_response_data
+
+        with TestSetup._gym_patches():
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert order == ["dataset", "trainer"]
+
     def test_ppo_reads_the_config_from_the_trainer_on_gpu(self, patched_factories):
         """A shared critic offloads the trainer while it builds."""
         mc = self._real_quant(
