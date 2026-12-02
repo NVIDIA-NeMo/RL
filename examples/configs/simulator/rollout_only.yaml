@@ -7,8 +7,8 @@
 # with the trainer replaced by a stand-in.
 mode: rollout_only
 
-# The trainer. cpu is the no-op stand-in: it trains nothing and uses no GPU.
-train_backend: cpu
+# The trainer. no_op is the stand-in: it trains nothing and uses no GPU.
+train_backend: no_op
 
 # Seconds the controller holds each step, once, after all of the step's chunks arrive,
 # where the optimizer step would run. Generation keeps serving meanwhile. The hold ends

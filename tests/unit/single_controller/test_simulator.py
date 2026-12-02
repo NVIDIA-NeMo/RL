@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.single_controller_utils import simulator as simulator_module
@@ -37,6 +38,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     NoOpWeightSynchronizer,
     SGLangNoOpWeightSynchronizer,
     SimulatorConfig,
+    apply_simulator_node_count,
     apply_simulator_overrides,
     build_simulated_weight_synchronizer,
     reject_dummy_weights_only_checkpoint,
@@ -77,7 +79,7 @@ def _raw_config(*, colocated: bool = False) -> dict[str, Any]:
     }
 
 
-def test_apply_overrides_sets_steps_nodes_and_drops_validation() -> None:
+def test_apply_overrides_sets_steps_and_drops_validation() -> None:
     raw = _raw_config()
     apply_simulator_overrides(
         raw, SimulatorConfig(num_steps=20, num_nodes=4, train_time_s=1.0)
@@ -85,32 +87,36 @@ def test_apply_overrides_sets_steps_nodes_and_drops_validation() -> None:
     assert raw["grpo"]["max_num_steps"] == 20
     # Widened so a short dataset cannot clamp the requested steps away.
     assert raw["grpo"]["max_num_epochs"] == 20
-    assert raw["policy"]["generation"]["colocated"]["resources"]["num_nodes"] == 4
-    assert raw["cluster"]["num_nodes"] == 4
+    # The node count is apply_simulator_node_count's, before the recipe resolves.
+    assert raw["policy"]["generation"]["colocated"]["resources"]["num_nodes"] == 2
+    assert raw["cluster"]["num_nodes"] == 6
     assert raw["data"]["validation"] is None
     assert "is_trajectory_collection" not in raw["env"]["nemo_gym"]
 
 
-def test_apply_overrides_sizes_sglang_engines_from_num_nodes() -> None:
+def test_node_count_sizes_sglang_engines_from_num_nodes() -> None:
     raw = _raw_config()
-    generation = raw["policy"]["generation"]
-    generation["backend"] = "sglang"
-    generation["sglang_cfg"] = {"sglang_server_config": {"num_gpus": 1}}
-    apply_simulator_overrides(raw, SimulatorConfig(num_nodes=4))
+    raw_generation = raw["policy"]["generation"]
+    raw_generation["backend"] = "sglang"
+    raw_generation["sglang_cfg"] = {"sglang_server_config": {"num_gpus": 1}}
+    config = OmegaConf.create(raw)
+    apply_simulator_node_count(config, SimulatorConfig(num_nodes=4))
+    generation = config.policy.generation
     # SGLang counts its engines from num_gpus, so it follows the node count.
-    assert generation["sglang_cfg"]["sglang_server_config"]["num_gpus"] == 4 * 8
-    assert generation["colocated"]["resources"]["num_nodes"] == 4
+    assert generation.sglang_cfg.sglang_server_config.num_gpus == 4 * 8
+    assert generation.colocated.resources.num_nodes == 4
 
 
-def test_apply_overrides_leaves_a_null_sglang_gpus_per_node_to_setup() -> None:
+def test_node_count_leaves_a_null_sglang_gpus_per_node_to_setup() -> None:
     raw = _raw_config()
     generation = raw["policy"]["generation"]
     generation["backend"] = "sglang"
     generation["colocated"]["resources"]["gpus_per_node"] = None
     generation["sglang_cfg"] = {"sglang_server_config": {"num_gpus": 1}}
+    config = OmegaConf.create(raw)
     # Setup rejects the null with a clear message; the override must not raise first.
-    apply_simulator_overrides(raw, SimulatorConfig(num_nodes=4))
-    assert generation["sglang_cfg"]["sglang_server_config"]["num_gpus"] == 1
+    apply_simulator_node_count(config, SimulatorConfig(num_nodes=4))
+    assert config.policy.generation.sglang_cfg.sglang_server_config.num_gpus == 1
 
 
 def test_apply_overrides_keeps_recipe_values_when_keys_are_unset() -> None:
@@ -131,11 +137,34 @@ def test_apply_overrides_keeps_larger_recipe_epoch_count() -> None:
     assert raw["grpo"]["max_num_epochs"] == 50
 
 
-def test_apply_overrides_colocated_recipe_only_touches_cluster_nodes() -> None:
-    raw = _raw_config(colocated=True)
-    apply_simulator_overrides(raw, SimulatorConfig(num_nodes=3))
-    assert raw["cluster"]["num_nodes"] == 3
-    assert raw["policy"]["generation"]["colocated"]["resources"]["num_nodes"] == 2
+def test_node_count_sets_generation_and_cluster_nodes() -> None:
+    config = OmegaConf.create(_raw_config())
+    apply_simulator_node_count(config, SimulatorConfig(num_nodes=4))
+    assert config.cluster.num_nodes == 4
+    assert config.policy.generation.colocated.resources.num_nodes == 4
+
+
+def test_node_count_keeps_recipe_values_when_unset() -> None:
+    config = OmegaConf.create(_raw_config())
+    apply_simulator_node_count(config, SimulatorConfig())
+    assert config.cluster.num_nodes == 6
+    assert config.policy.generation.colocated.resources.num_nodes == 2
+
+
+def test_node_count_colocated_recipe_only_touches_cluster_nodes() -> None:
+    config = OmegaConf.create(_raw_config(colocated=True))
+    apply_simulator_node_count(config, SimulatorConfig(num_nodes=3))
+    assert config.cluster.num_nodes == 3
+    assert config.policy.generation.colocated.resources.num_nodes == 2
+
+
+def test_node_count_reaches_keys_derived_from_cluster_nodes() -> None:
+    """A recipe key computed from cluster.num_nodes resolves to the simulator's count."""
+    raw = _raw_config()
+    raw["derived"] = "${cluster.num_nodes}"
+    config = OmegaConf.create(raw)
+    apply_simulator_node_count(config, SimulatorConfig(num_nodes=4))
+    assert OmegaConf.to_container(config, resolve=True)["derived"] == 4
 
 
 def test_apply_overrides_defaults_load_format_to_auto() -> None:

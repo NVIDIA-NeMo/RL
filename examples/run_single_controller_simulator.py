@@ -17,7 +17,7 @@
 Keeps the SingleController's own pumps, TransferQueue data plane, sampler and
 refit lifecycle, and swaps one side of the loop for a stand-in that uses no GPU:
 
-  rollout_only    real generation and environments, ``cpu`` train backend
+  rollout_only    real generation and environments, ``no_op`` train backend
 
 It serves a recipe's rollouts exactly as training would -- same engines, same
 Gym, same sampler, same pause/resume around every refit -- while the train pump

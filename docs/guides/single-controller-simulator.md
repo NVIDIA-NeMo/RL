@@ -2,7 +2,7 @@
 
 `examples/run_single_controller_simulator.py` runs one side of the [Single-Controller](single-controller.md) loop with the other side replaced by a stand-in that uses no GPU, on the same pumps, data plane, sampler and refit lifecycle as a training run. Use it to profile and tune one side on its own, with the recipe a training run uses.
 
-Only the `rollout_only` mode is implemented: generation, the environments (NeMo-Gym or native) and the TransferQueue data plane are real, while the trainer is a `NoOpTrainer` and the weight transfer is a `NoOpWeightSynchronizer`. The `train_only` mode and the `cpu` rollout backend are tracked in [issue #4860](https://github.com/NVIDIA-NeMo/RL/issues/4860).
+Only the `rollout_only` mode is implemented: generation, the environments (NeMo-Gym or native) and the TransferQueue data plane are real, while the trainer is a `NoOpTrainer` and the weight transfer is a `NoOpWeightSynchronizer`. The `train_only` mode and the `no_op` rollout backend are tracked in [issue #4860](https://github.com/NVIDIA-NeMo/RL/issues/4860).
 
 ## Run a Rollout-Only Simulation
 
@@ -22,7 +22,7 @@ uv run examples/run_single_controller_simulator.py \
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `mode` | `rollout_only` | Which side of the loop is real. `rollout_only` is the only value. |
-| `train_backend` | `cpu` | The trainer. `cpu` is the no-op stand-in, which trains nothing and uses no GPU. It is the only value. |
+| `train_backend` | `no_op` | The trainer. `no_op` is the stand-in, which trains nothing and uses no GPU. It is the only value. |
 | `train_time_s` | `0.0` | Seconds the controller holds each step where the optimizer step would run. |
 | `refit_time_s` | `0.0` | Seconds the stand-in weight transfer holds inside the refit pause. |
 | `num_nodes` | `null` | Inference nodes of the allocation. `null` keeps the recipe's generation node count. |
@@ -35,7 +35,7 @@ A key the schema does not know is rejected.
 The recipe is used as-is and must be an SC recipe (`data_plane.enabled: true`, `async_rl:`, `grpo.async_grpo: null`). The launcher overrides only what a rollout-only run owns:
 
 - `num_steps` sets `max_num_steps`, and widens `max_num_epochs` so a short dataset cannot clamp it.
-- `num_nodes` sets the generation node count and `cluster.num_nodes`. With SGLang it also sets `sglang_server_config.num_gpus` to the GPUs of those nodes, because SGLang counts its engines from that key.
+- `num_nodes` sets the generation node count and `cluster.num_nodes`. It is applied before the recipe is resolved, so values the recipe computes from `cluster.num_nodes` (for example `data_plane.simple.num_storage_units`) follow it. With SGLang it also sets `sglang_server_config.num_gpus` to the GPUs of those nodes, because SGLang counts its engines from that key.
 - `data.validation` is dropped.
 - With vLLM, `vllm_cfg.load_format` defaults to `auto`, so the engine loads the real checkpoint instead of dummy weights plus a first refit. An explicit `dummy` is rejected. SGLang always loads `model_path`.
 

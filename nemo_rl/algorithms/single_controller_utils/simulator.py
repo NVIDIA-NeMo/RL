@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Optional, cast
 
 import ray
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, NonNegativeFloat, PositiveInt
 from transformers import AutoConfig
 
@@ -64,7 +65,7 @@ from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 logger = logging.getLogger(__name__)
 
 SimulatorMode = Literal["rollout_only"]
-TrainBackend = Literal["cpu"]
+TrainBackend = Literal["no_op"]
 # Generation backends validated under the SC refit lifecycle with the trainer
 # stubbed out; build_simulated_weight_synchronizer dispatches on the same set.
 SIMULATOR_GENERATION_BACKENDS: tuple[str, ...] = ("vllm", "sglang")
@@ -82,8 +83,8 @@ class SimulatorConfig(BaseModel, extra="forbid", frozen=True):
 
     # Which side of the loop is real.
     mode: SimulatorMode = "rollout_only"
-    # The trainer. cpu is the no-op stand-in: it trains nothing and uses no GPU.
-    train_backend: TrainBackend = "cpu"
+    # The trainer. no_op is the stand-in: it trains nothing and uses no GPU.
+    train_backend: TrainBackend = "no_op"
     # Hold once after all chunks arrive; per-chunk forward/backward overlap is omitted.
     # End early when idle: admission waits for a version advance or, with windowed
     # sampling, buffer capacity released at step cleanup. Log the skipped time.
@@ -100,7 +101,46 @@ class SimulatorConfig(BaseModel, extra="forbid", frozen=True):
     @property
     def uses_no_op_trainer(self) -> bool:
         """Whether setup builds a :class:`NoOpTrainer` in place of ``TQPolicy``."""
-        return self.train_backend == "cpu"
+        return self.train_backend == "no_op"
+
+
+def apply_simulator_node_count(config: DictConfig, settings: SimulatorConfig) -> None:
+    """Set, in place, the simulator's node count on the unresolved recipe.
+
+    Every node of a rollout-only run serves generation, so the generation
+    resources and ``cluster.num_nodes`` are the same number. Applied before the
+    recipe's ``${...}`` values are filled in, so a key computed from
+    ``cluster.num_nodes`` (``data_plane.simple.num_storage_units``, Gym's
+    ``num_processes``) follows the simulator's count as it would follow a
+    ``cluster.num_nodes`` override on a training run.
+    SGLang's ``sglang_server_config.num_gpus`` follows, since SGLang counts its
+    engines from it rather than from the cluster.
+
+    Args:
+        config: The recipe with the CLI overrides applied, not yet resolved.
+        settings: The simulator config; a ``num_nodes`` of None keeps the
+            recipe's node counts.
+    """
+    if settings.num_nodes is None:
+        return
+    OmegaConf.update(config, "cluster.num_nodes", settings.num_nodes)
+    generation = config.policy.generation
+    if not generation.colocated.enabled:
+        OmegaConf.update(
+            config,
+            "policy.generation.colocated.resources.num_nodes",
+            settings.num_nodes,
+        )
+        if generation.get("backend") == "sglang":
+            gpus_per_node = generation.colocated.resources.gpus_per_node
+            # A null gpus_per_node is left to setup, which rejects it with a clear error.
+            if gpus_per_node is not None:
+                # SGLang sizes its engines from num_gpus, not from the cluster.
+                OmegaConf.update(
+                    config,
+                    "policy.generation.sglang_cfg.sglang_server_config.num_gpus",
+                    gpus_per_node * settings.num_nodes,
+                )
 
 
 def apply_simulator_overrides(
@@ -115,11 +155,6 @@ def apply_simulator_overrides(
     Overridden:
       - ``max_num_steps`` (and ``max_num_epochs``, so the step count is not
         clamped by a short dataset) when ``num_steps`` is set.
-      - the inference node count when ``num_nodes`` is set: every node of a
-        rollout-only run serves generation, so the generation resources and
-        ``cluster.num_nodes`` are the same number. SGLang's
-        ``sglang_server_config.num_gpus`` follows, since SGLang counts its
-        engines from it rather than from the cluster.
       - ``data.validation``: there is no validation pass without a trainer.
       - ``policy.generation.vllm_cfg.load_format`` defaults to ``auto``: the
         engine serves the checkpoint, since no refit follows to replace the
@@ -141,19 +176,6 @@ def apply_simulator_overrides(
             if recipe_epochs is None
             else max(int(recipe_epochs), settings.num_steps)
         )
-    if settings.num_nodes is not None:
-        generation = raw_config["policy"]["generation"]
-        colocated = generation["colocated"]
-        if not colocated["enabled"]:
-            colocated["resources"]["num_nodes"] = settings.num_nodes
-            gpus_per_node = colocated["resources"]["gpus_per_node"]
-            # A null gpus_per_node is left to setup, which rejects it with a clear error.
-            if generation["backend"] == "sglang" and gpus_per_node is not None:
-                # SGLang sizes its engines from num_gpus, not from the cluster.
-                generation["sglang_cfg"]["sglang_server_config"]["num_gpus"] = (
-                    gpus_per_node * settings.num_nodes
-                )
-        raw_config["cluster"]["num_nodes"] = settings.num_nodes
     raw_config["data"]["validation"] = None
     generation = raw_config["policy"]["generation"]
     if generation["backend"] == "vllm" and "vllm_cfg" in generation:
@@ -230,7 +252,7 @@ def validate_simulator_config(
     if is_ppo_run(master_config):
         raise NotImplementedError(
             "rollout_only does not support PPO: the critic is a second trainer, "
-            "and the cpu train backend stands in for neither."
+            "and the no_op train backend stands in for neither."
         )
     generation_config = cast(dict[str, Any], master_config.policy["generation"])
     backend = generation_config["backend"]
@@ -254,8 +276,9 @@ def validate_simulator_config(
             raise ValueError(
                 "rollout_only cannot run with vllm_cfg.load_format='dummy': no "
                 "refit follows to replace the dummy weights, so the engine would "
-                "serve random weights for the whole run. Drop the override; the "
-                "driver defaults load_format to 'auto'."
+                "serve random weights for the whole run. Set "
+                "policy.generation.vllm_cfg.load_format=auto (the recipe or an "
+                "override sets 'dummy')."
             )
         kv_cache_dtype = generation_config["vllm_cfg"].get("kv_cache_dtype")
         if kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES:
@@ -301,7 +324,7 @@ def validate_simulator_config(
             )
     if master_config.checkpointing.enabled:
         raise ValueError(
-            "rollout_only requires checkpointing.enabled=false: the cpu train "
+            "rollout_only requires checkpointing.enabled=false: the no_op train "
             "backend has no model state to save, and the replay-buffer "
             "checkpoint is anchored to a trainer checkpoint."
         )
@@ -323,7 +346,7 @@ def validate_simulator_config(
     if master_config.loss_fn.truncated_importance_sampling_type == "adaptive-ppo-clip":
         raise NotImplementedError(
             "loss_fn.truncated_importance_sampling_type='adaptive-ppo-clip' reads "
-            "the step's approx_entropy from the trainer, which the cpu train "
+            "the step's approx_entropy from the trainer, which the no_op train "
             "backend does not produce."
         )
     if master_config.async_rl.log_full_train_data:

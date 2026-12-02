@@ -16,7 +16,7 @@
 # Rollout-only simulator e2e with SGLang generation on the native math env:
 # examples/run_single_controller_simulator.py on
 # examples/configs/grpo_math_1B_sglang_single_controller.yaml with the trainer stubbed
-# out (cpu train backend) and a no-op refit. With SGLang the pause lives inside the
+# out (no_op train backend) and a no-op refit. With SGLang the pause lives inside the
 # synchronizer, so each simulated refit still pauses the engine, flushes its KV cache
 # and holds for refit_time_s before resuming; the gate on timing/train/weight_sync
 # checks that hold happened. Same data and overrides as grpo_dp_single_controller_sglang.sh.

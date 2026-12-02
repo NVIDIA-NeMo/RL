@@ -241,6 +241,9 @@ class SingleControllerActorArgs:
     simulator: Optional[SimulatorConfig] = None
     ppo_group_multiple: int = 1
     ppo_min_remaining_groups: int = 0
+    # Row multiple the controller pads each Forest training batch to; 1 without
+    # Forest.
+    forest_step_row_multiple: int = 1
     # Privileged value (value.privileged_value.enabled); None otherwise.
     privilege_store: Optional[PrivilegePrefixStore] = None
     # warmup_first_pass's arguments when the controller runs the trainer warm-up;
@@ -1410,7 +1413,7 @@ def setup_single_controller(
         partition_id: TQ partition the rollout writer + sampler share.
         simulator: Settings of a simulator run
             (examples/run_single_controller_simulator.py), or None for a
-            training run. With the ``cpu`` train backend no trainer is built:
+            training run. With the ``no_op`` train backend no trainer is built:
             every node is an inference node, a ``NoOpTrainer`` bootstraps the
             data plane, and the refit is the backend's
             ``NoOpWeightSynchronizer`` (see ``build_simulated_weight_synchronizer``).
@@ -2934,7 +2937,6 @@ def setup_single_controller(
         ),
         retry_policy=_build_retry_policy(master_config),
         forest_training=token_capture_cfg.forest_training,
-        execution_row_multiple=forest_row_multiple,
         effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
         filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,
         # The advantage stage's participation knobs; None on PPO, which has no group baseline.
@@ -3005,6 +3007,7 @@ def setup_single_controller(
         simulator=simulator,
         ppo_group_multiple=ppo_group_multiple,
         ppo_min_remaining_groups=ppo_min_remaining_groups,
+        forest_step_row_multiple=forest_row_multiple,
         privilege_store=privilege_store,
     )
     return actor_args, setup_timing_metrics
