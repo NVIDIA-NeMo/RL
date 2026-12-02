@@ -49,6 +49,7 @@ from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     MasterConfig as XTokenOffPolicyDistillationMasterConfig,
 )
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     validate_zero_train_gen_kl,
 )
@@ -72,9 +73,8 @@ configs_dir = Path(
 config_files = glob.glob(str(configs_dir / "**/*.yaml"), recursive=True)
 assert len(config_files) > 0, "No config files found"
 
-# Every shipped config tree. Configs outside examples/configs receive only the
-# outdated-config and local-path checks; their manifests and templates
-# may lack the training schema or contain unset environment interpolations.
+# Every shipped config tree. Training configs and MM-coding recipes get full
+# schema checks. Other manifests and templates get local-path and outdated checks.
 repo_root = Path(os.path.join(os.path.dirname(absolute_path), "../..")).resolve()
 full_config_files = config_files + [
     path
@@ -362,6 +362,17 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
     validate_zero_train_gen_kl(policy, check_environment=False)
 
 
+def _check_policy_failure_kinds(config: DictConfig) -> None:
+    kinds = OmegaConf.select(config, "grpo.policy_failure_kinds")
+    if kinds is None:
+        pytest.skip("No grpo.policy_failure_kinds")
+    missing = set(DEFAULT_POLICY_FAILURE_KINDS) - set(kinds)
+    assert not missing, (
+        f"grpo.policy_failure_kinds is missing default kinds {sorted(missing)}; "
+        "a config that sets this list must also list the defaults"
+    )
+
+
 @pytest.mark.parametrize("config_file", full_config_files)
 def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     """Load each shipped config once and report each applicable check separately."""
@@ -369,6 +380,11 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     with subtests.test(check="local_paths"):
         _check_no_local_paths(config_file)
 
+    coding_recipe = Path(
+        config_file
+    ).parent == repo_root / "examples/nemo_gym/mm_coding" and Path(
+        config_file
+    ).name.startswith("mm_coding_")
     # Load the config
     config = load_config_with_inheritance(config_file)
 
@@ -376,8 +392,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     with subtests.test(check="outdated_config"):
         _check_outdated_config(config_file, deepcopy(config))
 
-    # Check each applicable check separately if the config is in examples/configs.
-    if config_file in config_files:
+    # Training configs and MM-coding overlays share the full schema checks.
+    if config_file in config_files or coding_recipe:
         with subtests.test(check="required_keys"):
             _check_required_keys(config_file, deepcopy(config))
         with subtests.test(check="tp_size_accuracy"):
@@ -390,6 +406,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_nccl_reshard_refit_support(deepcopy(config))
         with subtests.test(check="zero_train_gen_kl"):
             _check_zero_train_gen_kl(deepcopy(config))
+        with subtests.test(check="policy_failure_kinds"):
+            _check_policy_failure_kinds(deepcopy(config))
 
 
 @pytest.mark.parametrize(
