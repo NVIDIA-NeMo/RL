@@ -662,6 +662,18 @@ class TestTimeoutChecker:
     def test_seconds_until_save_without_a_deadline(self):
         assert TimeoutChecker(timeout=None).seconds_until_save() is None
 
+    def test_long_iteration_keeps_its_deadline_reserve(self):
+        with patch.dict("os.environ", {"NRL_JOB_START_EPOCH": "100"}, clear=True):
+            checker = TimeoutChecker(timeout="00:00:02:00", fit_last_save_time=True)
+        with patch("time.time", return_value=110.0):
+            checker.start_iterations()
+        for ended in (115.0, 155.0, 160.0):
+            with patch("time.time", return_value=ended):
+                checker.mark_iteration()
+        with patch("time.time", return_value=180.0):
+            assert checker.seconds_until_save() == 0
+            assert checker.check_save() is True
+
     def test_fit_last_save_time_enabled(self):
         # Create a TimeoutChecker with a 3-second timeout and enable fit_last_save_time logic
         checker = TimeoutChecker(timeout="00:00:00:03", fit_last_save_time=True)

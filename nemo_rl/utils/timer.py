@@ -444,7 +444,7 @@ class TimeoutChecker:
 
         Args:
             timeout (str or None): Timeout in format 'DD:HH:MM:SS'. If None, timeout is considered infinite.
-            fit_last_save_time (bool): If True, considers average iteration time when checking timeout.
+            fit_last_save_time (bool): If True, reserves the longest completed iteration when checking timeout.
         """
         super().__init__()
         self.last_save_time = (
@@ -470,7 +470,7 @@ class TimeoutChecker:
             return None
         lead_time = 0.0
         if self.fit_last_save_time and self.iteration_times:
-            lead_time += sum(self.iteration_times) / len(self.iteration_times)
+            lead_time += max(self.iteration_times)
         elapsed_time = time.time() - self.start_time
         return self.last_save_time - lead_time - elapsed_time
 
