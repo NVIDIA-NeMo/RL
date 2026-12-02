@@ -16,7 +16,7 @@
 # Rollout-only simulator e2e on the SingleController + NeMo-Gym smoke recipe.
 # Mirrors grpo_async_gym_single_controller.sh (same data, SC recipe and
 # overrides) but drives examples/run_single_controller_simulator.py: real vLLM
-# generation and Gym, a cpu train backend standing in for the trainer, and a
+# generation and Gym, a no_op train backend standing in for the trainer, and a
 # no-op refit that still pauses and resumes generation on every step. The
 # sampler runs one version ahead so the simulated train step overlaps real
 # generation and the idle-skip accounting is exercised.

@@ -461,6 +461,30 @@ def test_simulator_main_passes_the_simulator_config_to_setup(
     )
 
 
+def test_simulator_node_count_reaches_keys_derived_from_cluster_nodes(
+    main_context: SimpleNamespace,
+) -> None:
+    """simulator.num_nodes is set before the recipe resolves, as a cluster.num_nodes override is."""
+    main_context.yaml_files[_RECIPE_PATH] = {
+        "cluster": {"num_nodes": 48},
+        "policy": {
+            "generation": {
+                "colocated": {"enabled": False, "resources": {"num_nodes": 32}}
+            }
+        },
+        "x": "${cluster.num_nodes}",
+    }
+    main_context.yaml_files[_SIMULATOR_PATH]["num_nodes"] = 4
+
+    run_single_controller_simulator.main()
+
+    raw_config = main_context.apply_simulator_overrides.call_args.args[0]
+    assert raw_config["x"] == 4
+    assert raw_config["cluster"]["num_nodes"] == 4
+    colocated = raw_config["policy"]["generation"]["colocated"]
+    assert colocated["resources"]["num_nodes"] == 4
+
+
 def test_simulator_main_configures_generation_as_training_without_refit_weights(
     main_context: SimpleNamespace,
 ) -> None:

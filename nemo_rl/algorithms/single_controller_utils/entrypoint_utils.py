@@ -35,6 +35,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import setup_single_controller
 from nemo_rl.algorithms.single_controller_utils.simulator import (
     SimulatorConfig,
+    apply_simulator_node_count,
     apply_simulator_overrides,
     reject_dummy_weights_only_checkpoint,
     reject_online_quantization,
@@ -137,10 +138,14 @@ def _load_config(
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
+    if simulator is not None:
+        # After the CLI overrides, so the simulator's node count wins over the
+        # recipe; before resolving, so keys derived from cluster.num_nodes follow it.
+        apply_simulator_node_count(config, simulator)
     raw_config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     check_outdated_config(raw_config)
     if simulator is not None:
-        # After the CLI overrides, so the simulator's node and step counts win over the recipe.
+        # After the CLI overrides, so the simulator's step count wins over the recipe.
         apply_simulator_overrides(raw_config, simulator)
     master_config = MasterConfig.model_validate(raw_config)
     # Keep the processor, dataset and vLLM MediaIO on one frame-count contract.

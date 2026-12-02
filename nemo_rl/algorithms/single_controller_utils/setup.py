@@ -1413,7 +1413,7 @@ def setup_single_controller(
         partition_id: TQ partition the rollout writer + sampler share.
         simulator: Settings of a simulator run
             (examples/run_single_controller_simulator.py), or None for a
-            training run. With the ``cpu`` train backend no trainer is built:
+            training run. With the ``no_op`` train backend no trainer is built:
             every node is an inference node, a ``NoOpTrainer`` bootstraps the
             data plane, and the refit is a ``NoOpWeightSynchronizer``.
 
