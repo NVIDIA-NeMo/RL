@@ -537,6 +537,8 @@ The legacy `nemo_rl.algorithms.grpo` trainers run without the data plane and rej
 |---|---|---|
 | `data_plane.simple.async_checkpoint` | `false` | Enable the optional stable-view capture API for in-memory SimpleStorage. |
 | `data_plane.simple.checkpoint_io_timeout_s` | `600.0` | Positive, finite RPC wait budget per retained-view persist/release operation. Does not interrupt filesystem calls. |
+| `data_plane.nixl.async_checkpoint` | `false` | Enable the same API for the nixl backend. Works with `data_plane.nixl.ssd.enabled`. |
+| `data_plane.nixl.checkpoint_io_timeout_s` | `600.0` | Same RPC wait budget as the simple backend, per held-cut capture/persist/release operation. |
 
 `DataPlaneClient.capture_checkpoint` returns a temporary handle or `None` when
 the adapter requests synchronous fallback. The caller must hold a global mutation
@@ -549,7 +551,7 @@ cancellation; the caller has no handle to retry with and must stop
 checkpointing.
 
 Existing `save_checkpoint` calls remain synchronous. SC checkpoints use the
-optional capture API as described below. Other backends return `None`.
+optional capture API as described below. Mooncake returns `None`.
 SimpleStorage capture requires SSD offload disabled and writes the existing
 native TQ checkpoint format, so restore does not need a new format.
 
@@ -605,13 +607,33 @@ failure cleanup and restore into fresh actors, runs in
 bash tests/functional/data_plane_simple_checkpoint_cpu.sh
 ```
 
+Nixl capture reuses the controller capture above, so the controller is not saved
+inside the barrier. It holds each unit's published blobs (the hold `save_shard`
+uses) and writes the `nixl_store/` layout. Each unit writes its blob index to
+`unit-<id>.shard.index` (msgpack) on its own disk. The index grows with the number
+of blobs, so it does not pass through Ray or the driver, and `manifest.json`
+holds only file names and blob counts. This is layout version 3: a version 2
+checkpoint (index inside `manifest.json`) is rejected on load. With
+`data_plane.nixl.async_checkpoint` true, the adapter patches the controller
+before `tq.init`, as it does for SimpleStorage. While a capture is retained, the
+caller may put, update and clear keys, as with SimpleStorage. A cleared or replaced
+blob of the cut keeps its bytes (and, on the SSD tier, its file) until `release()`,
+and `persist()` writes the cut as it was at capture. A hold allocates nothing, but
+a blob cleared during a capture is freed only at `release()`, so its slab or IO-area
+room stays taken until then. With the SSD tier on, new puts spill to disk. With the
+SSD tier off, a put that needs room a capture still holds waits for `release()` and
+fails after `op_timeout_s`.
+A capture does not pin a spill's IO copy: once the spill's file is written, `persist()`
+reads the file, and the IO area can reuse the copy for new puts. A spill cleared
+before its file is written keeps its IO copy until `release()`.
+
 ### Using `async_checkpoint` with Single-Controller checkpoints
 
-Set `data_plane.simple.async_checkpoint: true` (needs `ssd_offload.enabled: false`) to shorten the data-plane pause during SC checkpoints:
+Set `data_plane.simple.async_checkpoint: true` (needs `ssd_offload.enabled: false`) or `data_plane.nixl.async_checkpoint: true` to shorten the data-plane pause during SC checkpoints:
 
 - **Rollout snapshots:** TQ is captured under the barrier, then rollouts and Gym resume while the shards are written. The snapshot is published only after the write finishes.
 - **Trainer checkpoints** (with `checkpointing.save_data_plane: true`): same capture, but the trainer save still waits for the write before saving model weights.
-- Other backends and configurations keep the synchronous save.
+- Other backends (Mooncake) and configurations keep the synchronous save.
 - If a captured view cannot be released, checkpointing stops and keeps the unpublished directory; do not delete it while the run is alive.
 
 To measure the gain, compare `exclusive_hold_seconds` and `gym_parked_seconds` with the setting on and off. The phase names are mapped in `_CHECKPOINT_DURATION_PHASES` in `nemo_rl/telemetry/metrics.py`; see `docs/observability/metrics.md`. Inside the barrier, the inventory checks, the recovery-state build and the TQ capture run concurrently, so `exclusive_hold_seconds` tracks the longest of those phases, not their sum. Each cut lists the staging partition once; `staging_inventory_seconds` covers that listing and both the environment's and RL's checks against it.
