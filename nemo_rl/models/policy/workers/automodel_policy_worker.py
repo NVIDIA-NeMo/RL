@@ -739,10 +739,11 @@ class AutomodelPolicyWorkerImpl(
         # Initialize checkpoint manager now that distributed is set up
         # Inkling2 (Small: inkling2_model, Mini: inkling2_loop): async DCP staging copied
         # an already-invalidated storage after the timeout save ("copy_() on an invalid
-        # python storage"), so save synchronously.
+        # python storage"), so save synchronously. Ergo uses the same HF-adapted expert
+        # state and saves only at the time limit, so it does too.
         requires_synchronous_checkpoint = getattr(
             runtime_config.model_config, "model_type", None
-        ) in ("deepseek_v4", "inkling2_model", "inkling2_loop")
+        ) in ("deepseek_v4", "inkling2_model", "inkling2_loop", "ergo")
         automodel_cfg = config["automodel_cfg"]
         checkpoint_config = build_checkpoint_config(
             automodel_cfg,
