@@ -151,14 +151,14 @@ policy:
     name: ${policy.model_name}
     chat_template: default
 data:
-  add_generation_prompt: false
+  add_generation_prompt: true
   default:
     processor: sft_full_conversation_processor
 ```
 
 If your training or validation dataset entries override `data.default.processor`, set the processor on those entries too. Other processors and existing recipes behave as before. When you select a different chat model, keep `policy.tokenizer.name` tied to `policy.model_name` so the tokenizer matches the model.
 
-The formatter renders the original template and records where each assistant message's loop iteration starts and ends. With `add_generation_prompt: false`, the loss covers the complete assistant turn, including its header and terminator. With `add_generation_prompt: true`, the formatter masks the part of an assistant turn that the template's own generation prompt supplies after a user or tool message, which is typically the assistant header. Either way, the targets match incremental SFT with the same setting. System, user and tool turns are context only. Whitespace after the last turn stays in the text and belongs to the final target.
+The formatter renders the original template and records where each assistant message's loop iteration starts and ends. With `add_generation_prompt: false`, the loss covers the complete assistant turn, including its header and terminator. With `add_generation_prompt: true`, the formatter masks the part of an assistant turn that the template's own generation prompt supplies after a user or tool message, which is typically the assistant header. Either way, the targets match incremental SFT with the same setting. The example above sets `true`, so the model is not trained on a header that the generation prompt supplies at inference. With `true`, the token IDs and loss mask match Megatron-Bridge's `tokenize_chat_example` for Qwen3. System, user and tool turns are context only. Whitespace after the last turn stays in the text and belongs to the final target.
 
 The formatter tokenizes the full rendered text once and assigns each token to the segment where the token starts. No decode/encode round trip is needed. Existing SFT masking, padding, next-token shifting and `sft.only_unmask_final` work unchanged. The formatter keeps configured template overrides and default tools. Row-level tools take precedence, including an explicit empty list. Assistant tool-call messages may have missing or null content. The formatter passes these values to the template unchanged instead of replacing them with empty strings, so a template that cannot handle that message shape still raises its own error. As in Transformers, the formatter passes absent tools and documents as `None`. Tools must be dictionary schemas, not Python callables, and tool arguments must use the format the model's template accepts.
 
