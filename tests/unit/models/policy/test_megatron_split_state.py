@@ -1938,8 +1938,9 @@ class TestPauseTrainStepWithOffloading:
         w.model.config.finalize_model_grads_func = None
         return w
 
+    @pytest.mark.parametrize("park_optimizer", [False, True])
     def test_uneven_chunks_match_full_batch_gradient_and_update(
-        self, mock_module_symbols: dict[str, MagicMock]
+        self, mock_module_symbols: dict[str, MagicMock], park_optimizer: bool
     ) -> None:
         """Real backward/SGD uses one token denominator across two detours.
 
@@ -1948,6 +1949,18 @@ class TestPauseTrainStepWithOffloading:
         lifecycle, including their accumulated token counts and normalization.
         """
         from nemo_rl.algorithms.loss.interfaces import LossType
+
+        def make_optimizer(parameters):
+            if not park_optimizer:
+                return torch.optim.SGD(parameters, lr=0.05)
+            optimizer = torch.optim.Adam(parameters, lr=0.05)
+            for parameter in parameters:
+                optimizer.state[parameter] = {
+                    "step": torch.tensor(7.0),
+                    "exp_avg": torch.full_like(parameter, 0.1),
+                    "exp_avg_sq": torch.full_like(parameter, 0.01),
+                }
+            return optimizer
 
         inputs = torch.arange(36, dtype=torch.float32).reshape(6, 3, 2) / 10
         targets = torch.linspace(-1.0, 2.0, 18).reshape(6, 3)
@@ -1970,7 +1983,7 @@ class TestPauseTrainStepWithOffloading:
         reference_weight = torch.nn.Parameter(torch.tensor([0.25, -0.5]))
         reference_bias = torch.nn.Parameter(torch.tensor([0.125]))
         reference_parameters = (reference_weight, reference_bias)
-        reference_optimizer = torch.optim.SGD(reference_parameters, lr=0.05)
+        reference_optimizer = make_optimizer(reference_parameters)
         prediction = inputs @ reference_weight + reference_bias
         full_loss = ((prediction - targets).square() * mask).sum() / mask.sum()
         full_loss.backward()
@@ -1985,7 +1998,7 @@ class TestPauseTrainStepWithOffloading:
         # MCore's param.main_grad ownership.
         for parameter, buffer in zip(parameters, buffers):
             parameter.grad = buffer.grad_data.view_as(parameter)
-        optimizer = torch.optim.SGD(parameters, lr=0.05)
+        optimizer = make_optimizer(parameters)
         gradients_at_step: list[torch.Tensor] = []
 
         def optimizer_step() -> tuple[bool, float, int]:
@@ -2017,6 +2030,11 @@ class TestPauseTrainStepWithOffloading:
             return [{"loss": loss.detach().item()}]
 
         w = _make_worker(LossType.TOKEN_LEVEL)
+        if park_optimizer:
+            w.dtype = torch.bfloat16
+            w.offload_optimizer_for_refit = True
+            w.is_generation_colocated = False
+            w.fp8_cfg = None
         w.model.buffers = [buffers[0]]
         w.model.expert_parallel_buffers = [buffers[1]]
         w.model.zero_grad_buffer.side_effect = zero_grad_buffers
@@ -2099,13 +2117,17 @@ class TestPauseTrainStepWithOffloading:
                     w.scheduler.step.assert_not_called()
             assert state["num_chunks"] == 3
             assert state["local_valid_toks"].item() == 11
-            assert [call.args[0] for call in w.move_optimizer.call_args_list] == [
-                "cpu",
-                "cuda",
-                "cpu",
-                "cuda",
-            ]
+            expected_moves = (
+                ["cpu", "cpu", "cpu"]
+                if park_optimizer
+                else ["cpu", "cuda", "cpu", "cuda"]
+            )
+            assert [
+                call.args[0] for call in w.move_optimizer.call_args_list
+            ] == expected_moves
             w.finish_train_step()
+            if park_optimizer:
+                assert w.move_optimizer.call_args.args == ("cuda",)
 
         for buffer in buffers:
             assert (
@@ -2121,6 +2143,12 @@ class TestPauseTrainStepWithOffloading:
             torch.testing.assert_close(gradient, reference)
         for parameter, reference in zip(parameters, reference_parameters):
             torch.testing.assert_close(parameter, reference)
+            if park_optimizer:
+                for key in ("step", "exp_avg", "exp_avg_sq"):
+                    torch.testing.assert_close(
+                        optimizer.state[parameter][key],
+                        reference_optimizer.state[reference][key],
+                    )
         assert len(gradients_at_step) == len(reference_gradients)
         w.model.scale_gradients.assert_called_once_with(1 / 11)
         assert w.model.no_sync.call_count == 3

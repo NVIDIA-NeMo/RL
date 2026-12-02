@@ -815,6 +815,38 @@ def test_fullvocab_recipe_rejects_tropd_before_allocation(tropd_override):
         validate_single_controller_config(config)
 
 
+@pytest.mark.parametrize(
+    "packing,fused,chunk_size,draft_enabled,allowed",
+    [
+        (True, True, 2, False, True),
+        (False, True, 2, False, False),
+        (True, False, 2, False, False),
+        (True, True, None, False, False),
+        (True, True, 2, True, False),
+    ],
+)
+def test_score_centering_reuse_requires_one_packed_backward_consumer(
+    packing, fused, chunk_size, draft_enabled, allowed
+):
+    mc = _make_master_config(
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
+    mc.token_capture.enabled = True
+    mc.policy["generation"].update(
+        top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None
+    )
+    mc.policy["megatron_cfg"]["reuse_logits_storage"] = True
+    mc.policy["sequence_packing"] = {"enabled": packing, "fuse_loss": fused}
+    mc.policy["logprob_chunk_size"] = chunk_size
+    mc.policy["draft"] = SimpleNamespace(enabled=draft_enabled)
+    if allowed:
+        validate_single_controller_config(mc)
+    else:
+        with pytest.raises(ValueError, match="joint chunked packed path"):
+            validate_single_controller_config(mc)
+
+
 def test_generation_top_logprobs_requires_capture():
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
     mc.policy["generation"].update(

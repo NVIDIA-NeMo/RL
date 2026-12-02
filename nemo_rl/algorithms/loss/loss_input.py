@@ -690,7 +690,9 @@ def prepare_packed_loss_input(
     )
     logits_for_logprobs = logits if use_chunking else logits.to(torch.float32)
 
-    def sampler_topk_logprobs(ids: torch.Tensor) -> torch.Tensor:
+    def sampler_topk_logprobs(
+        ids: torch.Tensor, *, reuse_storage: bool = False
+    ) -> torch.Tensor:
         return get_policy_logprobs_at_sampler_topk(
             sampler_topk_token_ids=ids,
             next_token_logits=logits,
@@ -709,6 +711,7 @@ def prepare_packed_loss_input(
                 roll_shift=-1,
             ),
             sampling_params=sampling_params,
+            reuse_logits_storage=reuse_storage,
         )
 
     support_head = None
@@ -729,7 +732,10 @@ def prepare_packed_loss_input(
         # Gather them together so backward produces one dense logits gradient;
         # duplicate sampled/head IDs accumulate in the existing FP32 scatter.
         joint_logprobs = sampler_topk_logprobs(
-            torch.cat((input_ids.unsqueeze(-1), data["sampler_topk_token_ids"]), dim=-1)
+            torch.cat(
+                (input_ids.unsqueeze(-1), data["sampler_topk_token_ids"]), dim=-1
+            ),
+            reuse_storage=reuse_logits_storage,
         )
         logprobs = joint_logprobs[..., 0]
         support_head = joint_logprobs[..., 1:]

@@ -2563,6 +2563,38 @@ def _score_centering_packed_inputs():
     return full, ids, packed * 1.0, data  # non-leaf logits, as in training
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("reuse,leaf", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("legacy_arity", [False, True])
+def test_chunked_gather_storage_reuse_preserves_gradients(
+    single_rank_gloo_group, dtype, reuse, leaf, legacy_arity
+):
+    torch.manual_seed(23)
+    source = torch.randn(2, 7, 11, dtype=dtype, requires_grad=True)
+    logits = source if leaf else source * 1.0
+    original = logits.detach().clone()
+    ids = torch.randint(0, 11, (2, 7, 4))
+    ids[..., 1] = ids[..., 0]
+    weights = torch.randn(2, 7, 4)
+    args = (logits, ids, 0, 11, 3, single_rank_gloo_group, False)
+    if not legacy_arity:
+        args += (reuse,)
+    actual = ChunkedDistributedGatherLogprob.apply(*args)
+    (actual * weights).sum().backward()
+
+    reference = original.double().requires_grad_(True)
+    expected = reference.log_softmax(-1).gather(-1, ids)
+    (expected * weights).sum().backward()
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 1e-6
+    torch.testing.assert_close(
+        source.grad, reference.grad.to(dtype), atol=tolerance, rtol=tolerance
+    )
+    if reuse and not leaf and not legacy_arity:
+        torch.testing.assert_close(logits, source.grad)
+    else:
+        torch.testing.assert_close(logits, original)
+
+
 @pytest.fixture
 def single_rank_gloo_group(tmp_path):
     torch.distributed.init_process_group(
@@ -2610,7 +2642,10 @@ def test_packed_logits_reuse_follows_the_flag_and_chunking(
     assert seen == [reuse and chunk_size is not None]
 
 
-def test_score_centering_chunked_grad_with_activation_logits(single_rank_gloo_group):
+@pytest.mark.parametrize("reuse", [False, True])
+def test_score_centering_chunked_grad_with_activation_logits(
+    single_rank_gloo_group, reuse
+):
     """Both consumers of the packed logits get their grad from the original values."""
     from types import SimpleNamespace
 
@@ -2628,6 +2663,7 @@ def test_score_centering_chunked_grad_with_activation_logits(single_rank_gloo_gr
         vocab_parallel_rank=0,
         vocab_parallel_group=single_rank_gloo_group,
         chunk_size=2,
+        reuse_logits_storage=reuse,
     )
     mask = torch.zeros(2, 7, 1)
     mask[0, :4] = 1

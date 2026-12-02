@@ -2214,10 +2214,29 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "policy.megatron_cfg.use_fused_linear_logprobs"
             )
         if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
-            raise ValueError(
-                "loss_fn.score_centering reads the packed logits again; disable "
-                "policy.megatron_cfg.reuse_logits_storage"
+            packing = master_config.policy.get("sequence_packing") or {}
+            chunk_size = master_config.policy.get("logprob_chunk_size")
+            draft = master_config.policy.get("draft")
+            joint_packed_path = (
+                score_centering
+                and not replay
+                and packing.get("enabled")
+                and packing.get("fuse_loss")
+                and chunk_size is not None
+                and chunk_size > 0
+                and not (draft is not None and draft.enabled)
+                and not need_top_k_or_top_p_filtering(
+                    TrainingSamplingParams(
+                        top_k=generation_cfg["top_k"], top_p=generation_cfg["top_p"]
+                    )
+                )
             )
+            if not joint_packed_path:
+                raise ValueError(
+                    "policy.megatron_cfg.reuse_logits_storage with score centering "
+                    "requires the joint chunked packed path, unfiltered sampling, "
+                    "sampler replay disabled, and draft disabled"
+                )
 
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(

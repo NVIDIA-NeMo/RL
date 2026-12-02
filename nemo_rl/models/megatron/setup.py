@@ -2650,6 +2650,10 @@ def setup_model_and_optimizer(
                 for layer in model_module.decoder.layers:
                     if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
                         layer.mlp.router.weight.requires_grad = False
+                # Expert biases update outside autograd, including MTP routers.
+                for module in model_module.modules():
+                    if hasattr(module, "frozen_expert_bias"):
+                        module.frozen_expert_bias = True
 
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router])

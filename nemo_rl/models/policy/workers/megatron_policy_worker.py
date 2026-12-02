@@ -2162,6 +2162,17 @@ class MegatronPolicyWorkerImpl(
 
         self._train_step_state = state
 
+        # Optimizer moments are consumed by step(), after gradient accumulation.
+        if (
+            self.dtype == torch.bfloat16
+            and self.offload_optimizer_for_refit
+            and not self.optimizer_cpu_offload
+            and not self.is_generation_colocated
+            and not (self.fp8_cfg and self.fp8_cfg.get("enabled", False))
+        ):
+            self.move_optimizer("cpu")
+            state["optimizer_state_cpu_parked"] = True
+
     @wrap_with_nvtx_name("megatron_policy_worker/train_microbatch")
     def train_microbatch(
         self,
@@ -2535,6 +2546,9 @@ class MegatronPolicyWorkerImpl(
 
         # opt.step clips internally (clip_grad config); operates on the
         # already-rescaled grad. Returns (success, grad_norm, num_zeros).
+        if state.get("optimizer_state_cpu_parked", False):
+            self.move_optimizer("cuda")
+            state["optimizer_state_cpu_parked"] = False
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
         mtp_grad_norm = (
             self.optimizer.grad_norms_by_group.get("mtp")
@@ -5068,12 +5082,14 @@ class MegatronPolicyWorkerImpl(
         # teacher payload with it on every microbatch.
         self._stage_opd_full_teacher_lm_head_for_training()
 
-        # Training expects optimizer state on CUDA. Keep this unconditional rather
-        # than trying to mirror every path that may have offloaded it to CPU.
+        # An open split step restores parked moments immediately before step().
         if (
             hasattr(self, "optimizer")
             and self.optimizer is not None
             and not self.optimizer_cpu_offload
+            and not (self._train_step_state or {}).get(
+                "optimizer_state_cpu_parked", False
+            )
         ):
             self.move_optimizer("cuda")
 
