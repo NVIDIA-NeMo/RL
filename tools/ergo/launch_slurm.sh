@@ -43,6 +43,9 @@
 # CHAIN=N submits N jobs, each starting after the previous one exits cleanly (afterok),
 # so a run continues across time limits; a failed job stops the chain. All jobs of a
 # checkpoint dir log to one W&B run (id kept in <checkpoint dir>/wandb_run_id).
+# full* jobs are Slurm singletons (one running job per name), so chains submitted
+# separately, e.g. under two accounts, never write the same checkpoint dir at once:
+# whichever starts first trains, the others resume after it.
 set -euo pipefail
 MODE=${1:?tiny|tiny-hep|full32|full64}
 : "${ACCOUNT:?set ACCOUNT}" "${CONTAINER:?set CONTAINER}" "${WORKDIR:?set WORKDIR}"
@@ -129,6 +132,7 @@ if [[ -n "$SEGMENT" ]]; then
 fi
 cd "$RL"
 DEP=""
+[[ $MODE == full* ]] && DEP="--dependency=singleton"
 for ((i = 1; i <= CHAIN; i++)); do
   JOB=$(CONTAINER=$CONTAINER MOUNTS=$MOUNTS GPUS_PER_NODE=4 BASE_LOG_DIR=$OUT \
     COMMAND="$ENVS; cd /opt/nemo-rl && uv run --no-sync python examples/run_grpo.py --config $RECIPE logger.log_dir=$OUT/logs checkpointing.checkpoint_dir=$CKPT_DIR $EXTRA" \
@@ -137,5 +141,6 @@ for ((i = 1; i <= CHAIN; i++)); do
   JOB=${JOB%%;*}  # --parsable prints "id[;cluster]"
   echo "submitted job $JOB ($i/$CHAIN)"
   DEP="--dependency=afterok:$JOB"
+  [[ $MODE == full* ]] && DEP="$DEP,singleton"
 done
 echo "logs: $OUT"
