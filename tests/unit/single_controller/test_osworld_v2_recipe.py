@@ -228,7 +228,8 @@ def test_osworld_v2_molt_b8k8_recipe_composes_and_validates(monkeypatch):
     assert config.grpo.max_num_epochs == 100000
     assert config.grpo.max_num_steps == 300
     assert config.policy["train_global_batch_size"] == 64
-    assert config.grpo.adv_estimator.name == "reinforce_baseline"
+    assert config.grpo.adv_estimator.name == "reinforce_plus_plus"
+    assert config.grpo.adv_estimator.minus_baseline is True
     assert config.grpo.masked_reward_policy == "include"
     scaling = config.grpo.reward_scaling
     assert scaling.enabled is True
