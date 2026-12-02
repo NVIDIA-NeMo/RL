@@ -91,6 +91,11 @@ policy:
     # 256 experts / 64 ranks = 4 experts per GPU, FSDP-sharded 4-way across racks.
     expert_parallel_size: 64
     activation_checkpointing: true
+    checkpoint:
+      # Resume through host memory (~275 GB of 920 GB per node): loading the optimizer
+      # otherwise builds a full FP32 copy of its state on each GPU and runs out of memory
+      # (seen with Inkling 2 Small).
+      resume_on_cpu: true
     automodel_kwargs:
       backend:
         _target_: nemo_automodel.components.models.common.BackendConfig
