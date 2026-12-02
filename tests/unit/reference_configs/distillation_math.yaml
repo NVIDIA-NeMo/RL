@@ -101,6 +101,7 @@ policy: &POLICY_BASE
 
     megatron_cfg: &MEGATRON_BASE
         enabled: false
+        bridge_plugins: null
         checkpoint:
           async_save: false
           ckpt_assume_constant_structure: false
