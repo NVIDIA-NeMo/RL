@@ -213,6 +213,9 @@ class FinalizedGroup:
     reward_mask_sample: list[bool] = field(default_factory=list)
     reward_truncated: list[bool] = field(default_factory=list)
     reward_original: list[float] = field(default_factory=list)
+    # Under grpo.masked_reward_policy=exclude_infra, whether each of those rows is an
+    # infrastructure failure (rollouts.infra_failure_flags); None under the other policies.
+    reward_infra_failure: Optional[list[bool]] = None
     loss_multiplier: float = 1.0
     # True when the finalizer rejected the whole group as a structural outcome
     # (see drop_reason); the caller aborts the slot instead of committing it.
@@ -884,6 +887,7 @@ class RolloutReassembler:
         fallback_weight_version: int,
         prompt_idx: int,
         loss_multiplier: float = 1.0,
+        infra_failure: Optional[list[bool]] = None,
         canonical_sample_ids: Optional[list[str]] = None,
         logical_selections: Optional[list[RolloutSelection]] = None,
         reward_checks: Optional[list[RewardChecks | None]] = None,
@@ -900,7 +904,9 @@ class RolloutReassembler:
         environment masking reads the same field on both paths (placeholder
         rows already train nothing through ``sample_mask`` 0).
         ``loss_multiplier`` supplies the dataset-level weight for every valid
-        row, matching the ordinary ``record_to_train_batch`` path. ``truncated``
+        row, matching the ordinary ``record_to_train_batch`` path, except the
+        rows ``infra_failure`` flags (``grpo.masked_reward_policy:
+        exclude_infra``), which get 0 there too. ``truncated``
         is not carried from the dispatcher -- the receipt path has no real
         tokens to measure it from at dispatch time -- so it is computed here
         instead, by ``_truncated_flags``: the row fills ``max_seq_len``, or its
@@ -908,6 +914,9 @@ class RolloutReassembler:
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
+        )
+        assert infra_failure is None or len(infra_failure) == len(rollout_ids), (
+            "infra_failure must be one per rollout"
         )
         if canonical_sample_ids is None:
             canonical_sample_ids = rollout_ids
@@ -967,6 +976,13 @@ class RolloutReassembler:
                 )
             )
             mask_sample = logical.mask_sample
+        # One flag per published row: each Forest segment row takes its
+        # rollout's flag, as it takes its mask_sample.
+        row_infra_failure = (
+            [infra_failure[tag["logical_slot"]] for tag in logical.tags]
+            if logical is not None and infra_failure is not None
+            else infra_failure
+        )
         _rollouts_ms = (time.perf_counter() - _group_t0) * 1000.0
         length_metrics = self._apply_length_penalty(rows, checks_by_rollout)
         valid_rows = [row for row in rows if row.valid]
@@ -989,6 +1005,10 @@ class RolloutReassembler:
                 else 0.0
             ),
         }
+        if infra_failure is not None:
+            # grpo.masked_reward_policy=exclude_infra: the same flags give
+            # these rows a sample_mask of 0 below.
+            metrics["infra_failure_sample_rate"] = sum(infra_failure) / len(rollout_ids)
         if logical is not None:
             metrics["finalize/logical_owner_count"] = float(len(rollout_ids))
             metrics["finalize/valid_logical_owner_count"] = float(
@@ -1137,6 +1157,11 @@ class RolloutReassembler:
             truncated_flags[index] for index, _, row in reward_rows if row.valid
         ]
         reward_original = [rewards[slot] for _, slot, row in reward_rows if row.valid]
+        reward_infra_failure = (
+            [infra_failure[slot] for _, slot, row in reward_rows if row.valid]
+            if infra_failure is not None
+            else None
+        )
         metrics["finalize/truncated_count"] = 0.0
         for index, slot, row in reward_rows:
             if row.valid:
@@ -1164,6 +1189,7 @@ class RolloutReassembler:
             rows,
             slot_agent_names=slot_agent_names,
             mask_sample=mask_sample,
+            infra_failure=row_infra_failure,
             fallback_weight_version=fallback_weight_version,
             prompt_idx=prompt_idx,
             staging_keys=staging_keys,
@@ -1173,6 +1199,7 @@ class RolloutReassembler:
             reward_mask_sample=reward_mask_sample,
             reward_truncated=reward_truncated,
             reward_original=reward_original,
+            reward_infra_failure=reward_infra_failure,
             logical=logical,
             canonical_sample_ids=canonical_sample_ids,
             loss_multiplier=loss_multiplier,
@@ -1245,6 +1272,7 @@ class RolloutReassembler:
         *,
         slot_agent_names: Optional[list[Optional[str]]] = None,
         mask_sample: list[bool],
+        infra_failure: Optional[list[bool]],
         fallback_weight_version: int,
         prompt_idx: int,
         staging_keys: list[str],
@@ -1254,6 +1282,7 @@ class RolloutReassembler:
         reward_mask_sample: list[bool],
         reward_truncated: list[bool],
         reward_original: list[float],
+        reward_infra_failure: Optional[list[bool]],
         logical: Optional[_LogicalRows],
         canonical_sample_ids: list[str],
         loss_multiplier: float,
@@ -1342,7 +1371,11 @@ class RolloutReassembler:
             input_ids[i, :length] = torch.tensor(row.token_ids, dtype=torch.int64)
             token_mask[i, :length] = torch.tensor(row.token_mask, dtype=torch.float32)
             logprobs[i, :length] = torch.tensor(row.logprobs, dtype=torch.float32)
-            sample_mask[i] = float(loss_multiplier)
+            sample_mask[i] = (
+                0.0
+                if infra_failure is not None and infra_failure[i]
+                else float(loss_multiplier)
+            )
             if sampler_topk_token_ids is not None:
                 assert sampler_topk_logprobs is not None
                 assert row.sampler_topk_token_ids is not None
@@ -1509,6 +1542,7 @@ class RolloutReassembler:
             reward_mask_sample=reward_mask_sample,
             reward_truncated=reward_truncated,
             reward_original=reward_original,
+            reward_infra_failure=reward_infra_failure,
             loss_multiplier=loss_multiplier,
             valid_row_count=len(valid_rows),
             total_row_count=len(rows),

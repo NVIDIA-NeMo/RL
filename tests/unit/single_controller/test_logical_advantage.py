@@ -31,6 +31,7 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
@@ -1079,15 +1080,9 @@ def _step_padded(multiple: int = 4, *, router_rows: bool = False):
             for row, sid in enumerate(meta.sample_ids)
         }
     )
-    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
-    ctrl = object.__new__(controller_cls)
-    ctrl._dp_client = store
-    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
-    ctrl._forest_step_row_multiple = multiple
-    ctrl._master_config = SimpleNamespace(
-        token_capture=TokenCaptureConfig(forest_training=True)
+    padded, pad_meta = asyncio.run(
+        pad_forest_step_rows(store, DataPlaneCheckpointBarrier(), meta, multiple)
     )
-    padded, pad_meta = asyncio.run(ctrl._pad_forest_step_rows(meta))
     return meta, padded, pad_meta, store
 
 

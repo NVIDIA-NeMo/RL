@@ -1211,51 +1211,50 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 
 
 @pytest.mark.parametrize(
-    ("metadata", "mode", "multiple", "error"),
+    ("metadata", "mode", "error"),
     [
-        ({"rollout_recovery_schema_version": 3}, False, None, None),
-        ({"rollout_recovery_schema_version": 3}, True, 4, "checkpoint has schema 3"),
-        ({"rollout_recovery_schema_version": 2}, False, None, None),
-        ({"rollout_recovery_schema_version": 2}, True, 4, "checkpoint has schema 2"),
-        ({"rollout_recovery_schema_version": 4}, False, None, None),
-        ({"rollout_recovery_schema_version": 4}, True, 4, "checkpoint has schema 4"),
+        ({"rollout_recovery_schema_version": 3}, False, None),
+        ({"rollout_recovery_schema_version": 3}, True, "checkpoint has schema 3"),
+        ({"rollout_recovery_schema_version": 2}, False, None),
+        ({"rollout_recovery_schema_version": 2}, True, "checkpoint has schema 2"),
+        ({"rollout_recovery_schema_version": 4}, False, None),
+        ({"rollout_recovery_schema_version": 4}, True, "checkpoint has schema 4"),
         (
             {"rollout_recovery_schema_version": 5},
             False,
-            None,
             "missing forest_training",
         ),
-        ({"rollout_recovery_schema_version": 5}, True, 4, "missing forest_training"),
+        ({"rollout_recovery_schema_version": 5}, True, "missing forest_training"),
         (
             {"forest_training": False, "forest_execution_row_multiple": None},
             False,
             None,
-            None,
         ),
-        ({"forest_training": True, "forest_execution_row_multiple": 4}, True, 4, None),
+        ({"forest_training": True, "forest_execution_row_multiple": 1}, True, None),
+        (
+            {"forest_training": True, "forest_execution_row_multiple": 4},
+            True,
+            "per-group Forest padding",
+        ),
         (
             {"forest_training": 1, "forest_execution_row_multiple": 4},
             True,
-            4,
             "forest_training mismatch",
         ),
-        ({"forest_training": True}, True, 4, "padding mismatch"),
+        ({"forest_training": True}, True, "padding mismatch"),
         (
             {"forest_training": True, "forest_execution_row_multiple": True},
             True,
-            1,
             "padding mismatch",
         ),
         (
             {"forest_training": True, "forest_execution_row_multiple": 0},
             True,
-            4,
             "padding mismatch",
         ),
         (
             {"forest_training": False, "forest_execution_row_multiple": 4},
             False,
-            None,
             "padding mismatch",
         ),
     ],
@@ -1263,18 +1262,13 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 def test_forest_checkpoint_metadata_compatibility(
     metadata: DataPlaneCheckpointMetadata,
     mode: bool,
-    multiple: int | None,
     error: str | None,
 ) -> None:
     if error is None:
-        validate_forest_checkpoint_metadata(
-            metadata, forest_training=mode, execution_row_multiple=multiple
-        )
+        validate_forest_checkpoint_metadata(metadata, forest_training=mode)
     else:
         with pytest.raises(ValueError, match=error):
-            validate_forest_checkpoint_metadata(
-                metadata, forest_training=mode, execution_row_multiple=multiple
-            )
+            validate_forest_checkpoint_metadata(metadata, forest_training=mode)
 
 
 @pytest.mark.parametrize("saved_multiple", [1, 12])
