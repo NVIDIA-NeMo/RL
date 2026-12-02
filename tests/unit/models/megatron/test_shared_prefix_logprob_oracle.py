@@ -220,7 +220,7 @@ _Row = tuple[int, list[int], list[tuple[int, int]], float]
 
 
 def _forest_training_rows(tokens: Callable[[int], list[int]]) -> list[_Row]:
-    """Return one group of rows as ``token_capture.forest_training`` makes them.
+    """Return one group of rows as ``token_capture.forest.enabled`` makes them.
 
     The group has two rollouts. Row 0 holds a first call and, after 3 tokens without
     loss, a second call. Row 1 branches after the first call, whose loss row 0 owns.

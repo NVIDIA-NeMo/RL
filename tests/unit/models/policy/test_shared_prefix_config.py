@@ -24,6 +24,7 @@ from nemo_rl.algorithms.opd import (
     OnPolicyDistillationFullConfig,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
     MasterConfig,
     TokenCaptureConfig,
 )
@@ -236,7 +237,9 @@ _ACCEPTED: dict[str, MasterConfig] = {
     "top_k": _master_config({"generation": {"top_k": 32, "top_p": 1.0}}),
     # tests/unit/experience/test_forest_shared_prefix.py
     "forest_training": _master_config(
-        token_capture=TokenCaptureConfig(enabled=True, forest_training=True)
+        token_capture=TokenCaptureConfig(
+            enabled=True, forest=ForestConfig(enabled=True)
+        )
     ),
 }
 

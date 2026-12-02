@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared prefixes on the rows of ``token_capture.forest_training``, on CPU.
+"""Shared prefixes on the rows of ``token_capture.forest.enabled``, on CPU.
 
 Uses real capture, staging and finalization, the driver's ``shard_meta_for_dp`` and
 the controller's advantage stage. Generation and storage are doubles.
