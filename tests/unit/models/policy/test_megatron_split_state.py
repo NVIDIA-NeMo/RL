@@ -48,7 +48,9 @@ The bugs these catch:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -1486,6 +1488,69 @@ class TestFinishInLossSeqFilter:
 
 
 class TestAbort:
+    @pytest.mark.asyncio
+    async def test_sc_cancellation_drains_megatron_dispatch_before_abort(
+        self, mock_module_symbols
+    ):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.data_plane import KVBatchMeta
+        from tests.unit.single_controller.test_single_controller_actor import (
+            _OneThenEmptySampler,
+            _one_group_tags,
+            _train_pump_controller,
+        )
+
+        worker = _make_worker(LossType.TOKEN_LEVEL)
+        meta = KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=["sample-0"],
+            fields=[],
+            sequence_lengths=[1],
+            tags=_one_group_tags(1),
+        )
+        ctrl = _train_pump_controller(sampler=_OneThenEmptySampler(meta))
+        entered = asyncio.Event()
+        release = threading.Event()
+        dispatch_finished = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def dispatch(*args, **kwargs):
+            worker.train_microbatch(_fake_batch())
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(timeout=10)
+            dispatch_finished.set()
+
+        def abort():
+            assert dispatch_finished.is_set()
+            worker.abort_train_step()
+
+        ctrl._trainer.begin_train_step = lambda _: worker.begin_train_step(
+            loss_fn=worker._test_loss_fn
+        )
+        ctrl._trainer.train_microbatches_from_meta = dispatch
+        ctrl._trainer.finish_train_step = worker.finish_train_step
+        ctrl._trainer.abort_train_step = MagicMock(side_effect=abort)
+
+        pump = asyncio.create_task(ctrl._train_pump())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            pump.cancel()
+            await asyncio.sleep(0)
+            assert not pump.done(), (
+                "controller exited with a Megatron dispatch in flight"
+            )
+            ctrl._trainer.abort_train_step.assert_not_called()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pump, timeout=10)
+
+        ctrl._trainer.abort_train_step.assert_called_once_with()
+        assert worker._train_step_state is None
+        assert worker.model.config.grad_sync_func == "ORIGINAL_GRAD_SYNC_FUNC"
+        worker.optimizer.step.assert_not_called()
+
     def test_restores_grad_sync_func(self, mock_module_symbols):
         from nemo_rl.algorithms.loss.interfaces import LossType
 

@@ -14,13 +14,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
+import ray
 
 from nemo_rl.algorithms.sft_v2 import (
     SFT_V2_TEED_METRICS,
@@ -31,7 +35,9 @@ from nemo_rl.algorithms.sft_v2 import (
 from nemo_rl.data.energon.config import EnergonLoaderConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
 from nemo_rl.data_plane import KVBatchMeta
+from nemo_rl.distributed.worker_groups import MultiWorkerFuture
 from nemo_rl.models.policy.lm_policy import Policy
+from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.telemetry.instrumentation import TRACE_CARRIER_KWARG
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 
@@ -164,6 +170,86 @@ def test_train_step_aborts_policy_and_loader_on_training_failure() -> None:
 
     controller._trainer.abort_train_step.assert_called_once_with()
     controller._owner_call.assert_called_once_with("abort_sft_batch")
+    assert controller._save_state.total_steps == 0
+
+
+@ray.remote(num_cpus=0)
+class _RankGate:
+    def __init__(self):
+        self._released = asyncio.Event()
+
+    async def hold(self):
+        await self._released.wait()
+
+    async def release(self):
+        self._released.set()
+
+
+@ray.remote
+def _fail_training_rank():
+    raise ValueError("injected training-rank failure")
+
+
+@pytest.mark.parametrize("phase", ["begin", "dispatch"])
+def test_rank_failure_drains_before_policy_and_loader_abort(monkeypatch, phase):
+    controller = _controller()
+    trainer = object.__new__(TQPolicy)
+    trainer.cfg = {
+        "train_global_batch_size": 2,
+        "train_micro_batch_size": 1,
+        "make_sequence_length_divisible_by": 1,
+    }
+    trainer.flops_tracker = None
+    trainer.worker_group = MagicMock()
+    trainer.sharding_annotations = MagicMock()
+    trainer.sharding_annotations.get_axis_size.return_value = 2
+    monkeypatch.setattr(trainer, "_packing_args", lambda _: (None, None))
+
+    gate = _RankGate.remote()
+    peer = gate.hold.remote()
+    failed = _fail_training_rank.remote()
+    futures = [failed, peer]
+    if phase == "begin":
+        trainer.worker_group.run_all_workers_single_data.return_value = futures
+        controller._trainer.begin_train_step.side_effect = trainer.begin_train_step
+    else:
+        bundle = MultiWorkerFuture(futures)
+        trainer.worker_group.run_all_workers_sharded_data.return_value = bundle
+        trainer.worker_group.get_all_worker_results.side_effect = lambda bundle: (
+            bundle.get_results(trainer.worker_group)
+        )
+        controller._trainer.train_placed_microbatches.side_effect = (
+            trainer.train_placed_microbatches
+        )
+
+    observed = threading.Event()
+    cleanup = []
+    real_wait = ray.wait
+
+    def record_wait(*args, **kwargs):
+        observed.set()
+        return real_wait(*args, **kwargs)
+
+    def record_cleanup(action):
+        ready, _ = real_wait([peer], timeout=0)
+        cleanup.append((action, bool(ready)))
+        observed.set()
+
+    monkeypatch.setattr(ray, "wait", record_wait)
+    controller._trainer.abort_train_step.side_effect = lambda: record_cleanup("policy")
+    controller._owner_call.side_effect = record_cleanup
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        step = pool.submit(controller._run_train_step)
+        try:
+            assert observed.wait(timeout=15)
+            assert not cleanup, "SFT cleanup began with a peer rank in flight"
+        finally:
+            ray.get(gate.release.remote(), timeout=10)
+        with pytest.raises(ray.exceptions.RayTaskError, match="injected training-rank"):
+            step.result(timeout=15)
+    assert cleanup == [("policy", True), ("abort_sft_batch", True)]
+    controller._trainer.finish_train_step.assert_not_called()
     assert controller._save_state.total_steps == 0
 
 
