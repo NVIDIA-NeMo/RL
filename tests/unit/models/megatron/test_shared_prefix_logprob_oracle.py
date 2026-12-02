@@ -214,8 +214,9 @@ class _PolicyGradientLoss:
         return -weighted.sum() / global_valid_toks, {}
 
 
-# The prompt length of a row's tag, its tokens and its column spans with loss.
-_Row = tuple[int, list[int], list[tuple[int, int]]]
+# The prompt length of a row's tag, its tokens, its column spans with loss and its
+# sample mask.
+_Row = tuple[int, list[int], list[tuple[int, int]], float]
 
 
 def _forest_training_rows(tokens: Callable[[int], list[int]]) -> list[_Row]:
@@ -224,19 +225,24 @@ def _forest_training_rows(tokens: Callable[[int], list[int]]) -> list[_Row]:
     The group has two rollouts. Row 0 holds a first call and, after 3 tokens without
     loss, a second call. Row 1 branches after the first call, whose loss row 0 owns.
     Row 2 starts from a rewritten prompt, as after a compaction. Row 3 is the second
-    rollout. The two padding rows copy row 0, are invalid and have prompt length 0.
+    rollout. Rows 4 and 5 have the shape of the rows of an invalid rollout: they copy
+    the tokens of row 0, carry no loss and have prompt length 0. Rows 6 and 7 have the
+    shape of execution-padding rows: they copy row 3 with its prompt length and its
+    token mask, and their sample mask is 0.
     """
     prompt, calls = tokens(5), tokens(7)
     rewritten_prompt = [token % (_VOCAB - 1) + 1 for token in prompt]
     first = prompt + calls + tokens(6)
-    return [
-        (5, first, [(5, 9), (12, 18)]),
-        (5, prompt + calls + tokens(3), [(12, 15)]),
-        (5, rewritten_prompt + tokens(7), [(5, 12)]),
-        (5, prompt + tokens(8), [(5, 13)]),
-        (0, first, []),
-        (0, first, []),
+    rows: list[_Row] = [
+        (5, first, [(5, 9), (12, 18)], 1.0),
+        (5, prompt + calls + tokens(3), [(12, 15)], 1.0),
+        (5, rewritten_prompt + tokens(7), [(5, 12)], 1.0),
+        (5, prompt + tokens(8), [(5, 13)], 1.0),
+        (0, first, [], 0.0),
+        (0, first, [], 0.0),
     ]
+    prompt_length, last, loss_spans, _ = rows[3]
+    return rows + [(prompt_length, last, loss_spans, 0.0)] * 2
 
 
 def _build_rows(case: _Case) -> tuple[BatchedDataDict[Any], list[dict[str, int]]]:
@@ -252,20 +258,20 @@ def _build_rows(case: _Case) -> tuple[BatchedDataDict[Any], list[dict[str, int]]
         prompt = tokens(prompt_length)
         for length in randint(prompt_length + 1, _WIDTH + 1, (count,)).tolist():
             row = prompt + tokens(length - prompt_length)
-            rows.append((prompt_length, row, [(prompt_length, length)]))
+            rows.append((prompt_length, row, [(prompt_length, length)], 1.0))
     if case.forest_training:
         rows += _forest_training_rows(tokens)
     rows = [rows[index] for index in torch.randperm(len(rows), generator=generator)]
     input_ids = torch.zeros(len(rows), _WIDTH, dtype=torch.long)
     token_mask = torch.zeros(len(rows), _WIDTH)
-    for index, (_, row, loss_spans) in enumerate(rows):
+    for index, (_, row, loss_spans, _) in enumerate(rows):
         input_ids[index, : len(row)] = torch.tensor(row)
         for start, end in loss_spans:
             token_mask[index, start:end] = 1.0
-    sample_mask = torch.tensor([float(bool(loss_spans)) for *_, loss_spans in rows])
+    sample_mask = torch.tensor([row[3] for row in rows])
     data = {
         "input_ids": input_ids,
-        "input_lengths": torch.tensor([len(row) for _, row, _ in rows]),
+        "input_lengths": torch.tensor([len(row) for _, row, *_ in rows]),
         "token_mask": token_mask,
         "sample_mask": sample_mask,
         "advantages": torch.randn(len(rows), _WIDTH, generator=generator),
@@ -278,7 +284,7 @@ def _build_rows(case: _Case) -> tuple[BatchedDataDict[Any], list[dict[str, int]]
         # after the tokens before it, with log-probabilities normalized over them.
         candidate_ids = torch.zeros(len(rows), _WIDTH, case.top_k, dtype=torch.int32)
         candidate_logprobs = torch.zeros(len(rows), _WIDTH, case.top_k)
-        for index, (_, row, _) in enumerate(rows):
+        for index, (_, row, *_) in enumerate(rows):
             top = _TABLE[torch.tensor(_causal_features(row)[:-1])].topk(case.top_k)
             candidate_ids[index, 1 : len(row)] = top.indices
             candidate_logprobs[index, 1 : len(row)] = top.values.log_softmax(-1)
@@ -290,7 +296,7 @@ def _build_rows(case: _Case) -> tuple[BatchedDataDict[Any], list[dict[str, int]]
             PROMPT_LENGTH_TAG: length,
             PROMPT_DIGEST_TAG: digests.setdefault(tuple(row[:length]), len(digests)),
         }
-        for length, row, _ in rows
+        for length, row, *_ in rows
     ]
     return BatchedDataDict(data), tags
 

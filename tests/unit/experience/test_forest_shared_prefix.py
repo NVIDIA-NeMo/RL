@@ -25,6 +25,8 @@ import pytest
 
 pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 
+from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.single_controller_utils.utils import tensor_field
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
@@ -135,49 +137,43 @@ def test_rows_with_the_group_prompt_share_it_and_each_rollout_keeps_one_advantag
     }
     sibling = capture_segment(harness, "group_g1")
 
-    meta = finalize(finalizer, [[branched], [sibling]], execution_row_multiple=3).meta
+    meta = finalize(finalizer, [[branched], [sibling]]).meta
 
     assert meta.sample_ids == [
         "group_g0_s0",  # first call and the first continuation
         "group_g0_s1",  # first call and the second continuation
         "group_g0_s2",  # the rewritten root
         "group_g1_s0",
-        "group_pad0",
-        "group_pad1",
     ]
     tags = meta.tags
-    assert row_group_ids(meta) == ["group"] * 6
-    assert [tag[PROMPT_LENGTH_TAG] for tag in tags] == [2, 2, 2, 2, 0, 0]
+    assert row_group_ids(meta) == ["group"] * 4
+    assert [tag[PROMPT_LENGTH_TAG] for tag in tags] == [2, 2, 2, 2]
     digests = [tag[PROMPT_DIGEST_TAG] for tag in tags]
-    # Three rows start with the group's prompt, one with the rewritten prompt, and
-    # the padding rows have no prompt to share.
+    # Three rows start with the group's prompt and one with the rewritten prompt.
     assert digests[0] == digests[1] == digests[3]
-    assert digests[4] == digests[5]
-    assert len({digests[0], digests[2], digests[4]}) == 3
+    assert digests[0] != digests[2]
     data = plane.get_samples(meta.sample_ids, "train", meta.fields)
     token_mask = tensor_field(data, "token_mask").bool()
     # No prompt token that a row may share carries loss.
-    assert not token_mask[:4, :2].any()
+    assert not token_mask[:, :2].any()
     # The rows with the group's prompt store it once, across both rollouts.
-    assert _held_counts(meta) == [0, 1, 0, 1, 0, 0]
+    assert _held_counts(meta) == [0, 1, 0, 1]
 
     _, has_training_tokens = asyncio.run(_controller(meta, data)._advantage_stage(meta))
     assert has_training_tokens
     advantages = tensor_field(data, "advantages")
     # Rewards 1 and 2 give the rollouts -0.5 and +0.5. The three rows of group_g0 carry
-    # its one value, and the padding rows carry no loss.
-    assert [advantages[row][token_mask[row]].unique().tolist() for row in range(6)] == [
+    # its one value.
+    assert [advantages[row][token_mask[row]].unique().tolist() for row in range(4)] == [
         [-0.5],
         [-0.5],
         [-0.5],
         [0.5],
-        [],
-        [],
     ]
-    assert data["sample_mask"].flatten().tolist() == [1, 1, 1, 1, 0, 0]
+    assert data["sample_mask"].flatten().tolist() == [1, 1, 1, 1]
 
 
-def test_a_rejected_rollout_and_padding_rows_do_not_share(captured: tuple) -> None:
+def test_the_rows_of_a_rejected_rollout_do_not_share(captured: tuple) -> None:
     """Rows that publish a copy of a verified row's tokens get prompt length 0."""
     harness, plane, finalizer, _ = captured
     verified = [capture_segment(harness, "group_g0") for _ in range(3)]
@@ -186,17 +182,42 @@ def test_a_rejected_rollout_and_padding_rows_do_not_share(captured: tuple) -> No
     key = rejected["manifest"].records[-1].staging_key
     plane._partitions["staged"].rows[key]["digest_bytes"][0] ^= 1
 
-    meta = finalize(finalizer, [verified, [rejected]], execution_row_multiple=3).meta
+    meta = finalize(finalizer, [verified, [rejected]]).meta
 
-    assert [tag["uses_borrowed_input"] for tag in meta.tags] == [False] * 3 + [True] * 3
+    assert [tag["uses_borrowed_input"] for tag in meta.tags] == [False] * 3 + [True]
     input_ids = tensor_field(
         plane.get_samples(meta.sample_ids, "train", ["input_ids"]), "input_ids"
     )
     # Every published row starts with the group's prompt, borrowed or not.
-    assert input_ids[:, :2].tolist() == [[10, 11]] * 6
+    assert input_ids[:, :2].tolist() == [[10, 11]] * 4
     # Only the three rows of the verified rollout may share it.
-    assert [tag[PROMPT_LENGTH_TAG] for tag in meta.tags] == [2, 2, 2, 0, 0, 0]
+    assert [tag[PROMPT_LENGTH_TAG] for tag in meta.tags] == [2, 2, 2, 0]
     digests = [tag[PROMPT_DIGEST_TAG] for tag in meta.tags]
-    assert len(set(digests[:3])) == len(set(digests[3:])) == 1
+    assert len(set(digests[:3])) == 1
     assert digests[0] != digests[3]
-    assert _held_counts(meta) == [0, 1, 1, 0, 0, 0]
+    assert _held_counts(meta) == [0, 1, 1, 0]
+
+
+def test_execution_padding_rows_share_the_prompt_of_the_row_they_copy(
+    captured: tuple,
+) -> None:
+    """The controller's padding rows carry the prompt tags of the last row."""
+    harness, plane, finalizer, _ = captured
+    owners = [[capture_segment(harness, scope)] for scope in ("group_g0", "group_g1")]
+    meta = finalize(finalizer, owners).meta
+    assert _held_counts(meta) == [0, 1]
+
+    padded, padding = asyncio.run(
+        pad_forest_step_rows(plane, DataPlaneCheckpointBarrier(), meta, 4)
+    )
+
+    assert padded.sample_ids == meta.sample_ids + padding.sample_ids
+    is_padding = [tag["is_execution_padding"] for tag in padded.tags]
+    assert is_padding == [False, False, True, True]
+    assert [tag[PROMPT_LENGTH_TAG] for tag in padded.tags] == [2] * 4
+    assert len({tag[PROMPT_DIGEST_TAG] for tag in padded.tags}) == 1
+    # In one microbatch the two copies leave the prompt to the first row, like the
+    # row they copy.
+    assert _held_counts(padded) == [0, 1, 1, 1]
+    sample_mask = plane.get_samples(padded.sample_ids, "train", ["sample_mask"])
+    assert tensor_field(sample_mask, "sample_mask").flatten().tolist() == [1, 1, 0, 0]
