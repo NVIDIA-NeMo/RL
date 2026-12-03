@@ -59,6 +59,10 @@ policy:
   train_global_batch_size: 256
   train_micro_batch_size: 1
   logprob_batch_size: 1
+  # Ergo's 262k vocabulary: unchunked training keeps full FP32 logits and log_softmax
+  # (~4.3 GB each at 4096 tokens) alive for backward. The 64-node run OOMed in step 4
+  # backward (156 GB allocated, 5.6 GB short); chunks are recomputed in backward.
+  logprob_chunk_size: 1024
   max_total_sequence_length: 4096
   make_sequence_length_divisible_by: 64
   offload_optimizer_for_logprob: true
