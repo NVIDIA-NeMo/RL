@@ -107,6 +107,7 @@ class ChatProcessorOptions(NamedTuple):
 
     # Processes that render chat calls and build their replies.
     render_workers: int
+    prefix_cache_max_entries: int
     # The Ray cluster the chat engine's TQ reads go through.
     ray_address: str
     # Where setup_token_capture writes the capture config, on the frontend's node.
@@ -511,6 +512,7 @@ class FrontendHost:
                 dynamo_cfg=dynamo_cfg,
                 chat_options=ChatProcessorOptions(
                     render_workers=dynamo_cfg.frontend_args.render_workers,
+                    prefix_cache_max_entries=dynamo_cfg.frontend_args.prefix_cache_max_entries,
                     ray_address=ray_address,
                     capture_file=capture_file,
                     chat_settings_file=(
