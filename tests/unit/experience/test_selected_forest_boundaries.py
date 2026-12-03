@@ -1618,6 +1618,65 @@ def test_physical_row_cap_keeps_the_scored_row_in_plan_order(
     )
 
 
+@pytest.mark.parametrize("limit", [None, 1])
+@pytest.mark.parametrize("parents,scored", [([None, None, 1], 2), ([None, 0, None], 1)])
+def test_terminal_fallback_and_row_cap_share_a_rollout(
+    forest: ForestCapture,
+    limit: int | None,
+    parents: list[int | None],
+    scored: int,
+) -> None:
+    records, _ = forest.capture(parents)
+    env = _env(forest.harness)
+    env._selection_policy = "all_captured"
+    env._max_rows_per_rollout = limit
+    output = {
+        "reward": 1.0,
+        "response": {"id": "unmatched-response", "output": []},
+    }
+    processed = asyncio.run(
+        env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
+    )
+    owner_receipt = processed["receipt"]
+    assert not owner_receipt["capture_poisoned"]
+    assert owner_receipt["terminal_selection"] == "heuristic"
+    assert owner_receipt["terminal_model_call_id"] == records[scored].model_call_id
+    descriptor = processed["logical_selection"]
+    assert descriptor.response_ids == tuple(record.response_id for record in records)
+    uncapped = forest.finalizer._plan_selected_calls(
+        ["attempt"],
+        [owner_receipt],
+        [replace(descriptor, max_rows_per_rollout=None)],
+    )[0]
+    assert len(uncapped) == 2
+    plans = forest.finalizer._plan_selected_calls(
+        ["attempt"], [owner_receipt], [descriptor]
+    )[0]
+    assert len(plans) == (2 if limit is None else 1)
+    retained = {
+        response_id for plan in plans for response_id in plan.selected_response_ids
+    }
+    assert records[scored].response_id in retained
+    finalized = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [owner_receipt],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[descriptor],
+    )
+    assert finalized.valid_row_count == len(plans)
+    assert finalized.metrics["finalize/segments_dropped_by_cap"] == 2 - len(plans)
+    assert_loss_once(
+        forest,
+        [record for record in records if record.response_id in retained],
+        records,
+    )
+
+
 def test_unknown_gym_attribution_method_fails_loudly(forest, monkeypatch):
     import nemo_gym.token_id_capture.staging as staging
 
