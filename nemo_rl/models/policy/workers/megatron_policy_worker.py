@@ -49,6 +49,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV2,
 )
 from megatron.core.optimizer import ChainedOptimizer
+from megatron.core.optimizer.optimizer import GRAD_NORM_GROUP_ATTR
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.moe.moe_utils import clear_aux_losses_tracker
@@ -2360,6 +2361,8 @@ class MegatronPolicyWorkerImpl(
         draft_step_state: DraftStepState = state["draft_step_state"]
         loss_fn = state["loss_fn"]
         in_loss_filter = _uses_in_loss_seq_filter(loss_fn)
+        # Match Megatron's _get_experimental_attention_variant_loss_scale_func
+        # in megatron/core/pipeline_parallel/schedules.py.
         has_dsa_indexer = getattr(
             self._get_model_config(), "experimental_attention_variant", None
         ) in ("dsa", "dsv4_hybrid")
@@ -3691,7 +3694,7 @@ class MegatronPolicyWorkerImpl(
         for name, param in self.model.named_parameters():
             if "indexer" not in name.split(".") or not param.requires_grad:
                 continue
-            if getattr(param, "grad_norm_group", None) not in (None, "dsa_indexer"):
+            if getattr(param, GRAD_NORM_GROUP_ATTR, None) not in (None, "dsa_indexer"):
                 continue
             main_grad = getattr(param, "main_grad", None)
             if main_grad is not None:
