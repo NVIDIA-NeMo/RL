@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import errno
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
@@ -814,6 +817,56 @@ def test_published_snapshot_dirs_lists_only_what_a_restore_could_resolve(
 
     assert published_snapshot_dirs(tmp_path) == sorted(published)
     assert published_snapshot_dirs(tmp_path / "missing") == []
+
+
+@pytest.mark.parametrize("unreadable", ["checkpoint_dir", "rollout_snapshots"])
+def test_published_snapshot_dirs_raises_when_a_directory_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    """A short list would release external state a published snapshot still needs."""
+    snapshots = tmp_path / "step_1" / "rollout_snapshots"
+    (snapshots / "snapshot_000001").mkdir(parents=True)
+    failing = tmp_path if unreadable == "checkpoint_dir" else snapshots
+    scandir = os.scandir
+
+    def flaky_scandir(path):
+        if Path(path) == failing:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(snapshot_manifest.os, "scandir", flaky_scandir)
+
+    with pytest.raises(OSError, match=os.strerror(errno.EIO)):
+        published_snapshot_dirs(tmp_path)
+
+
+def test_published_snapshot_dirs_leaves_out_only_a_checkpoint_deleted_while_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoint pruning deletes old step_N directories in the background."""
+    kept = tmp_path / "step_1" / "rollout_snapshots" / "snapshot_000001"
+    kept.mkdir(parents=True)
+    (tmp_path / "step_2" / "rollout_snapshots" / "snapshot_000001").mkdir(parents=True)
+    scandir = os.scandir
+
+    class _Deleted:
+        def __init__(self, entry: os.DirEntry) -> None:
+            self.name, self.path = entry.name, entry.path
+
+        def is_dir(self) -> bool:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.path)
+
+    def scandir_deleting_step_2(path):
+        with scandir(path) as entries:
+            listed = [
+                _Deleted(entry) if entry.name == "step_2" else entry
+                for entry in entries
+            ]
+        return contextlib.nullcontext(listed)
+
+    monkeypatch.setattr(snapshot_manifest.os, "scandir", scandir_deleting_step_2)
+
+    assert published_snapshot_dirs(tmp_path) == [kept]
 
 
 def test_resolver_fails_when_no_committed_snapshot_matches_anchor(tmp_path):

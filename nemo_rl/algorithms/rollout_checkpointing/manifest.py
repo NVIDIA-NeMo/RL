@@ -651,12 +651,39 @@ def published_snapshot_dirs(checkpoint_dir: Path) -> list[Path]:
 
     Covers the snapshots of every trainer checkpoint and of the bootstrap
     anchor: every snapshot a restore could resolve.
+
+    Raises:
+        OSError: A directory could not be read. ``Path.glob`` would skip it
+            instead, and a release given the short list would delete external
+            state a snapshot still on disk needs.
     """
     return sorted(
-        path
-        for path in checkpoint_dir.glob(f"*/{ROLLOUT_SNAPSHOTS_DIRNAME}/*")
-        if path.is_dir() and _SNAPSHOT_RE.fullmatch(path.name)
+        snapshot
+        for anchor in _child_dirs(checkpoint_dir)
+        for snapshot in _child_dirs(anchor / ROLLOUT_SNAPSHOTS_DIRNAME)
+        if _SNAPSHOT_RE.fullmatch(snapshot.name)
     )
+
+
+def _child_dirs(path: Path) -> list[Path]:
+    """List the subdirectories of ``path``, none if ``path`` does not exist.
+
+    A subdirectory deleted while it is listed, as checkpoint pruning does in
+    the background, is left out; every other error is raised.
+    """
+    try:
+        listing = os.scandir(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    children = []
+    with listing as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    children.append(Path(entry.path))
+            except FileNotFoundError:
+                continue
+    return children
 
 
 def resolve_latest_snapshot(
