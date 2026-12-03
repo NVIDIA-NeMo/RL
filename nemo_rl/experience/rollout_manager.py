@@ -2676,12 +2676,14 @@ class RolloutManager:
     def record_group_rewards(
         self,
         target_step: Optional[int],
-        rewards: Sequence[float],
+        rewards: Sequence[float] | None,
         *,
         replacement_index: int,
         zero_variance: bool,
     ) -> None:
         """Record group rewards under its stamp or the supplied tally step."""
+        if rewards is None:
+            self._stats.failed_judge_groups += 1
         if target_step is None and self._tally_step_provider is not None:
             target_step = self._tally_step_provider()
         record_group_rewards(
@@ -2691,16 +2693,6 @@ class RolloutManager:
             replacement_index=replacement_index,
             zero_variance=zero_variance,
         )
-
-    def record_failed_judge_group(self, target_step: Optional[int]) -> None:
-        """Count an ungraded group without adding placeholder zeros to the reward mean."""
-        self._stats.failed_judge_groups += 1
-        if target_step is None and self._tally_step_provider is not None:
-            target_step = self._tally_step_provider()
-        if target_step is not None:
-            tally = self._step_rewards.setdefault(target_step, StepRewardStats())
-            tally.groups += 1
-            tally.failed_judge_groups += 1
 
     def drain_step_reward_metrics(self, step: int) -> dict[str, float]:
         """Report this step's rewards and retire this and older step tallies."""
@@ -2845,7 +2837,12 @@ class RolloutManager:
                     inconclusive_judgment(c.env_extras) for c in record.completions
                 ):
                     await self._tq_buffer.remove_group(tq_group_id)
-                    self.record_failed_judge_group(target_step)
+                    self.record_group_rewards(
+                        target_step,
+                        None,
+                        replacement_index=replacement_index,
+                        zero_variance=False,
+                    )
                     self._consecutive_infra_drops = 0
                     return RolloutOutcome.FILTERED
                 voting = self._voting_rewards(record)

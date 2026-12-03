@@ -190,7 +190,7 @@ class StepRewardStats:
 def record_group_rewards(
     step_rewards: dict[int, StepRewardStats],
     target_step: Optional[int],
-    rewards: Sequence[float],
+    rewards: Sequence[float] | None,
     *,
     replacement_index: int,
     zero_variance: bool,
@@ -200,19 +200,22 @@ def record_group_rewards(
     Args:
         target_step: Step the group was stamped for. ``None`` (sampler does not
             stamp steps) means there is nothing to report against, so skip.
-        rewards: Every row's reward, voting or not. ``unfiltered_reward`` is the
-            pre-filter progress signal, so it averages the whole group.
+        rewards: All rows' rewards, including non-voters. A rejected judgment
+            has no measured rewards (None) but still counts as a generated group.
         replacement_index: 0 for the originally scheduled prompt, N for its N-th
             replacement.
         zero_variance: Whether the group's *voting* rewards carry no signal.
             Passed in rather than recomputed here, so the count cannot disagree
             with the decision the filter actually made on the same group.
     """
-    if target_step is None or not rewards:
+    if target_step is None or (rewards is not None and not rewards):
         return
     tally = step_rewards.setdefault(target_step, StepRewardStats())
-    total = float(sum(rewards))
     tally.groups += 1
+    if rewards is None:
+        tally.failed_judge_groups += 1
+        return
+    total = float(sum(rewards))
     tally.zero_variance_groups += int(zero_variance)
     tally.reward_sum += total
     tally.samples += len(rewards)

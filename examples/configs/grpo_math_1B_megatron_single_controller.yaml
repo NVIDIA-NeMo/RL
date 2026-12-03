@@ -22,8 +22,6 @@ reward_penalties:
   # token_ids: {unwanted: [2], think_open: 12, think_close: 13}
 
 async_rl:
-  # GRPO dynamic sampling with Gym: replace a group with any ungraded or masked sibling.
-  exclude_failed_judge_groups: false
   sampler:
     name: in_order
     # How far generation may run ahead of the trainer.
@@ -73,6 +71,9 @@ async_rl:
     # Lengths of the synthetic sequences; null fills two microbatches near the
     # microbatch token budget.
     seqlens: null
+
+  # GRPO dynamic sampling with Gym: replace a group with any ungraded or masked sibling.
+  exclude_failed_judge_groups: false
 
   # ── Resiliency ─────────────────────────────────────────────────────────────
   # What happens to a prompt whose rollout fails. Infrastructure failures are

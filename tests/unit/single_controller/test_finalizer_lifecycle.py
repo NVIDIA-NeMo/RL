@@ -712,40 +712,30 @@ def _finalize_for_step_3(ctrl: Any) -> Any:
     )
 
 
-def test_failed_judge_releases_capture_ownership_and_replaces_before_publication():
-    actor = SimpleNamespace(finalize=_RemoteFinalize(result=_signal_result([1.0, 0.0])))
-    ctrl = _controller(actor)
-    spare = {"idx": 7}
-    _dynamic_sampling(ctrl, spares=[spare])
-    request = replace(_request(), failed_judge_group=True)
-    result = asyncio.run(
-        ctrl._finalize_with_actor(request, {}, target_step=3, replacements_used=0)
-    )
-    assert isinstance(result, FailedJudgeGroup)
-    assert result.replacement == spare and result.target_step == 3
-    assert result.reward_observations == []
-    assert actor.finalize.calls == []
-    ctrl._buffer.commit_finalized.assert_not_awaited()
-    ctrl._buffer.abort.assert_called_once_with("group")
-    assert ctrl._filtered_prompts_by_step == {3: 1}
-    assert ctrl._available_finalizers.qsize() == 1
-
-
-def test_zero_variance_group_is_rejected_before_commit_and_replaced() -> None:
+@pytest.mark.parametrize("failed_judge", [False, True])
+def test_filtered_group_is_rejected_before_commit_and_replaced(
+    failed_judge: bool,
+) -> None:
     """The spare comes from the filtered pool and is charged to the step's budget."""
     spare = {"idx": 7}
-    result = _signal_result([1.0, 1.0])
-    ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
+    result = _signal_result([1.0, 0.0 if failed_judge else 1.0])
+    actor = SimpleNamespace(finalize=_RemoteFinalize(result=result))
+    ctrl = _controller(actor)
     _dynamic_sampling(ctrl, spares=[spare])
 
-    outcome = _finalize_for_step_3(ctrl)
+    request = replace(_request(), failed_judge_group=failed_judge)
+    outcome = asyncio.run(
+        ctrl._finalize_with_actor(request, {}, target_step=3, replacements_used=0)
+    )
 
-    assert outcome == ZeroVarianceGroup(
+    assert len(actor.finalize.calls) == int(not failed_judge)
+    group_type = FailedJudgeGroup if failed_judge else ZeroVarianceGroup
+    assert outcome == group_type(
         replacement=spare,
         lineage_group_id=None,
         target_step=3,
-        reward_observations=result.reward_observations,
-        zero_variance=True,
+        reward_observations=[] if failed_judge else result.reward_observations,
+        zero_variance=not failed_judge,
     )
     ctrl._buffer.commit_finalized.assert_not_awaited()
     ctrl._buffer.abort.assert_called_once_with("group")

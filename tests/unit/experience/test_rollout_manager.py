@@ -2921,8 +2921,9 @@ class TestGenerateForFinalizationFlow:
 
     @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
     @pytest.mark.parametrize("materialized", [False, True])
-    def test_resolved_route_survives_all_sealed_restore(
-        self, granularity, materialized
+    @pytest.mark.parametrize("failed_judge", [False, True])
+    def test_resolved_route_and_judgment_survive_all_sealed_restore(
+        self, granularity, materialized, failed_judge
     ):
         prompt = {
             "prompt": "p",
@@ -2935,16 +2936,23 @@ class TestGenerateForFinalizationFlow:
                 "task_id": {"taskset": "usersim:train", "task_id": "1"},
                 "task_input": {},
             }
+        route = (
+            {"agent_ref": None, "attribution_key": attribution_key}
+            if materialized
+            else {}
+        )
         first = _make_capture_manager(
             _FakeCaptureBuffer(),
             recovery_config=RolloutRecoveryConfig(target_level=granularity),
-            verify_fields=(
-                [{"agent_ref": None, "attribution_key": attribution_key}] * 2
-                if materialized
-                else None
-            ),
+            verify_fields=[
+                {**route, "verdict": "unresolved" if failed_judge else "no"},
+                route,
+            ],
         )
+        first._exclude_failed_judge_groups = failed_judge
         request, _ = _run(first.generate_for_finalization(prompt))
+        assert request.mask_sample == (failed_judge, False)
+        assert request.failed_judge_group is failed_judge
         assert request.attribution_key == attribution_key
         assert request.resolved_agent_name == (
             None if materialized else "resolved-agent"
@@ -2957,6 +2965,7 @@ class TestGenerateForFinalizationFlow:
         restored = _make_capture_manager(
             _FakeCaptureBuffer(), on_run=unexpected_rollout
         )
+        restored._exclude_failed_judge_groups = failed_judge
         _with_cut(
             restored._tq_buffer,
             lambda cut: restored.recovery_ledger.load_state_dict(
@@ -2974,39 +2983,8 @@ class TestGenerateForFinalizationFlow:
         )
         assert recovered.attribution_key == attribution_key
         assert recovered.resolved_agent_name == request.resolved_agent_name
+        assert recovered.failed_judge_group is failed_judge
         assert recovered.receipts == request.receipts
-        assert restored._impl.seen_generation_indices is None
-
-    @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
-    def test_failed_judge_group_survives_all_sealed_restore(self, granularity):
-        prompt = {"idx": 9, "prompt": "same text"}
-        first = _make_capture_manager(
-            _FakeCaptureBuffer(),
-            recovery_config=RolloutRecoveryConfig(target_level=granularity),
-            verify_fields=[{"verdict": "unresolved"}, {"verdict": "no"}],
-        )
-        first._exclude_failed_judge_groups = True
-        request, _ = _run(first.generate_for_finalization(prompt))
-        assert request.mask_sample == (True, False)
-        assert request.failed_judge_group
-        restored = _make_capture_manager(_FakeCaptureBuffer())
-        restored._exclude_failed_judge_groups = True
-        _with_cut(
-            restored._tq_buffer,
-            lambda cut: restored.recovery_ledger.load_state_dict(
-                cut, first.recovery_ledger.state_dict()
-            ),
-        )
-        _with_cut(
-            restored._tq_buffer,
-            lambda cut: restored.recovery_ledger.prepare_for_restart(cut),
-        )
-        recovered, _ = _run(
-            restored.generate_for_finalization(
-                prompt, lineage_group_id=request.group_id
-            )
-        )
-        assert recovered.failed_judge_group
         assert restored._impl.seen_generation_indices is None
 
     def test_terminal_gym_episode_is_not_retried(self) -> None:
@@ -3596,19 +3574,23 @@ class TestStepRewardMetrics:
             ),
         ],
     )
-    def test_failed_judge_groups(self, extra, should_drop):
+    @pytest.mark.parametrize("enable_filter", [False, True])
+    def test_failed_judge_groups(self, extra, should_drop, enable_filter):
         record = _scored_record(1.0, 0.0)
         record.completions[1].env_extras = extra
         buf = _FakeBuffer()
         mgr = _make_manager(buf, _FakeImpl(record=record))
         mgr._filter_zero_variance_groups = True
-        mgr._exclude_failed_judge_groups = True
+        if enable_filter:
+            mgr._exclude_failed_judge_groups = True
+        should_drop = enable_filter and should_drop
         outcome = _run(mgr.generate_and_push({"idx": 0}, target_step=3))
         metrics = mgr.drain_step_reward_metrics(3)
         assert outcome is (
             RolloutOutcome.FILTERED if should_drop else RolloutOutcome.COMMITTED
         )
         assert len(buf.remove_calls) == int(should_drop)
+        assert mgr.stats.failed_judge_groups == int(should_drop)
         assert metrics["generated_prompt_groups"] == 1
         assert metrics["failed_judge_prompt_groups"] == int(should_drop)
         assert metrics["zero_variance_prompt_groups"] == 0
@@ -3616,18 +3598,6 @@ class TestStepRewardMetrics:
             assert "unfiltered_reward" not in metrics
         else:
             assert metrics["unfiltered_reward"] == 0.5
-
-    def test_inconclusive_judgment_group_filter_is_opt_in(self):
-        record = _scored_record(1.0, 0.0)
-        record.completions[1].env_extras = {"evaluation_completed": False}
-        mgr = _make_manager(_FakeBuffer(), _FakeImpl(record=record))
-        mgr._filter_zero_variance_groups = True
-        assert _run(mgr.generate_and_push({"idx": 0}, target_step=3)) is (
-            RolloutOutcome.COMMITTED
-        )
-        metrics = mgr.drain_step_reward_metrics(3)
-        assert metrics["failed_judge_prompt_groups"] == 0
-        assert metrics["unfiltered_reward"] == 0.5
 
     def test_dropped_zero_variance_group_still_counts_toward_the_reward(self):
         buf = _FakeBuffer()
