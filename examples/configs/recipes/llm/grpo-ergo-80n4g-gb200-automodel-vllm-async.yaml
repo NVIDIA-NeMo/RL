@@ -102,6 +102,11 @@ policy:
     # 256 experts / 64 ranks = 4 experts per GPU, FSDP-sharded 4-way.
     expert_parallel_size: 64
     activation_checkpointing: true
+    moe_parallelizer:
+      # Free each block's all-gathered weights after its forward. Automodel's MoE default
+      # (False) keeps every layer's unsharded weights until backward: 79 GiB/GPU in the
+      # 64-node run's first training step, which then ran out of memory.
+      reshard_after_forward: true
     checkpoint:
       # Resume through host memory: loading the optimizer otherwise builds a full FP32
       # copy of its state on each GPU and runs out of memory (Inkling 2 Small).
