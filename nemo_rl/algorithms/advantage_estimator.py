@@ -419,7 +419,14 @@ class ReinforcePlusPlusAdvantageEstimator(AdvantageEstimator):
             # Tokens outside the filtered policy support are excluded from the
             # actor loss; keep their -inf logprobs from poisoning the batch.
             kl = torch.where(~torch.isneginf(logprobs_policy), kl, 0.0)
-            adv = adv - self.kl_coef * kl
+            # REINFORCE++ return (arXiv:2501.03262): A_t = r - beta * sum_{i>=t} KL_i
+            # over response tokens, matching the GAE estimator's token rewards.
+            response_tokens = mask.bool()
+            if normalization_mask is not None:
+                response_tokens = response_tokens | normalization_mask.bool()
+            kl = kl * response_tokens
+            kl_to_go = kl.flip(-1).cumsum(-1).flip(-1)
+            adv = adv - self.kl_coef * kl_to_go
 
         # Statistics participation is independent of loss participation.
         stats_mask = mask if normalization_mask is None else normalization_mask
