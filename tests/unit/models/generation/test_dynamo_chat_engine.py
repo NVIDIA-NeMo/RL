@@ -28,6 +28,7 @@ pytestmark = pytest.mark.vllm
 pytest.importorskip("dynamo._core")
 pytest.importorskip("vllm")
 
+from dynamo._core import _convert_preprocessed_request  # noqa: E402
 from dynamo.llm.exceptions import (  # noqa: E402
     HttpError,
     InvalidArgument,
@@ -224,7 +225,8 @@ def _serve(pool, router, request, capture=None, context=None) -> list[dict]:
     engine = chat_engine.NemoRLChatEngine(
         pool=pool,
         routed_engine=router,
-        spec={"generation": GENERATION, "kv_block_size": KV_BLOCK},
+        spec={"generation": GENERATION},
+        kv_block_size=KV_BLOCK,
         capture=capture or _Capture(),
     )
 
@@ -342,16 +344,13 @@ def test_a_media_call_forwards_the_request_it_rendered() -> None:
     assert routed["extra_args"][chat_engine.CALL_KEY]["multimodal"] == {
         "body": body,
         "template_token_ids": [1, 3, 4],
+        "mm_hashes": {},
     }
 
 
-def _image(mm_hash: str, *, offset: int, length: int) -> MediaFeature:
-    """An image as the render pool reports it: vLLM's hash and its placeholder."""
-    return MediaFeature(mm_hash=mm_hash, offset=offset, length=length)
-
-
-CAT, DOG = "0a" * 32, "0b" * 32
-CAT_ID, DOG_ID = int(CAT[:16], 16), int(DOG[:16], 16)
+# Images as the render pool reports them, by vLLM's hash.
+CAT, DOG, BIRD = "0a" * 32, "0b" * 32, "0c" * 32
+CAT_ID, DOG_ID, BIRD_ID = (int(mm_hash[:16], 16) for mm_hash in (CAT, DOG, BIRD))
 
 
 def _named(*media_ids: int) -> dict:
@@ -361,12 +360,17 @@ def _named(*media_ids: int) -> dict:
 
 def test_a_media_call_tells_the_router_which_blocks_hold_which_image() -> None:
     # Images of one size render to the same placeholder ids (9).
-    template = [1, 9, 9, 3, 9, 9, 9, 9, 9, 9, 9, 3, 4]
+    template = [1, *[9] * 12]
+    # A caller's own id for an image is not one the router knows it by, even
+    # one that starts with 16 hex digits.
+    own_id = "0123456789abcdef-photo"
     images = [
-        # A caller's own id for an image is not one the router knows it by.
-        _image("the caller's id", offset=1, length=2),
-        _image(CAT, offset=4, length=5),
-        _image(DOG, offset=9, length=2),
+        MediaFeature(own_id, offset=1, length=2),
+        # Ends on the last id of a block.
+        MediaFeature(CAT, offset=3, length=5),
+        MediaFeature(DOG, offset=8, length=1),
+        # Reaches the 13th id, which is in no whole block.
+        MediaFeature(BIRD, offset=9, length=4),
     ]
     pool = _Pool(
         _rendered(
@@ -380,21 +384,30 @@ def test_a_media_call_tells_the_router_which_blocks_hold_which_image() -> None:
     _serve(pool, router, _call({}))
 
     (routed,) = router.requests
-    assert routed["mm_routing_info"] == {
-        # The prompt's own ids, in whole blocks of two: the cat is in blocks
-        # 2 to 4, the dog in 4 and 5, and the 13th id is in none.
+    routing_info = {
+        # The prompt's own ids, in whole blocks of two.
         "routing_token_ids": template,
         "block_mm_infos": [
             None,
-            None,
             _named(CAT_ID),
             _named(CAT_ID),
-            _named(CAT_ID, DOG_ID),
-            _named(DOG_ID),
+            _named(CAT_ID),
+            _named(DOG_ID, BIRD_ID),
+            _named(BIRD_ID),
         ],
         "expanded_prompt_len": len(template),
     }
+    assert routed["mm_routing_info"] == routing_info
     assert routed["token_ids"] == template
+    # Dynamo's own conversion of the request drops a key it does not know.
+    for fast_path in (False, True):
+        converted = _convert_preprocessed_request(routed, fast_path)
+        assert converted["mm_routing_info"] == routing_info
+    # The engine gives vLLM these keys, which carry the same IDs.
+    media = routed["extra_args"][chat_engine.CALL_KEY]["multimodal"]
+    assert media["mm_hashes"] == {
+        "image": [own_id, *(h[:16] + "0" * 48 for h in (CAT, DOG, BIRD))]
+    }
 
 
 @pytest.mark.parametrize(
@@ -416,7 +429,7 @@ def test_a_spliced_media_call_tells_the_router_its_image_in_the_final_prompt(
             admission=_admission(TOKEN_IN),
             serving_admission=_admission(TOKEN_IN),
             has_media=True,
-            media_features={"image": [_image(CAT, offset=offset, length=1)]},
+            media_features={"image": [MediaFeature(CAT, offset=offset, length=1)]},
         )
     )
     router = _Router()
@@ -643,11 +656,12 @@ def test_render_workers_start_at_registration_only_where_chat_is_served(
     monkeypatch.setattr(chat_engine, "RenderPool", _StartedPool)
     # NeMo-Gym needs the flag, and the native worker starts its server on it.
     generation = {**GENERATION, "vllm_cfg": {"expose_http_server": exposes_chat}}
-    spec = {"engine_args": {}, "generation": generation, "kv_block_size": KV_BLOCK}
+    spec = {"engine_args": {}, "generation": generation}
     model = SimpleNamespace(
         runtime_config=lambda: {"runtime_data": {chat_engine.RUNTIME_DATA_KEY: spec}},
         name=lambda: "model",
         local_dir=lambda: "/snapshots/model",
+        to_json_str=lambda: json.dumps({"kv_cache_block_size": KV_BLOCK}),
     )
 
     async def register() -> None:
@@ -702,7 +716,7 @@ def test_registration_keeps_render_workers_built_from_the_same_settings(
         "model_name": "model",
         "vllm_cfg": {"expose_http_server": True},
     }
-    spec = {"engine_args": {}, "generation": generation, "kv_block_size": KV_BLOCK}
+    spec = {"engine_args": {}, "generation": generation}
     if sent_early is not None:
         early = {
             # vLLM fills in more engine args while it builds the engine.
@@ -717,6 +731,7 @@ def test_registration_keeps_render_workers_built_from_the_same_settings(
         runtime_config=lambda: {"runtime_data": {chat_engine.RUNTIME_DATA_KEY: spec}},
         name=lambda: "model",
         local_dir=lambda: "/snapshots/registered",
+        to_json_str=lambda: json.dumps({"kv_cache_block_size": KV_BLOCK}),
     )
 
     async def launch_then_register() -> None:

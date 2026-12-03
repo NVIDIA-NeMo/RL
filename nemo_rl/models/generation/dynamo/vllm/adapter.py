@@ -69,7 +69,6 @@ from nemo_rl.models.generation.dynamo.vllm.chat_engine import (
     ForwardedCall,
     ForwardedMedia,
     GymEngineReply,
-    router_media_key,
 )
 from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
     CUT_PREFIXES_KEY,
@@ -309,13 +308,10 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 block_size = group["block_size"]
                 break
         model = self._host.model_name
-        runtime_data = chat_runtime_data(self._host)
-        # The frontend names a media call's items block by block, in these blocks.
-        runtime_data[RUNTIME_DATA_KEY]["kv_block_size"] = block_size
         return EngineConfig(
             model=model,
             served_model_name=model,
-            runtime_data=runtime_data,
+            runtime_data=chat_runtime_data(self._host),
             # No token budget: the engine owns overflow (dynamo-integration.md).
             llm=LlmRegistration(
                 context_length=self._max_model_len,
@@ -387,7 +383,8 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
     async def _render_media(self, media: ForwardedMedia) -> dict[str, Any]:
         """This engine's render of a media call, which processes its media.
 
-        Returns the engine input, in the template's coordinates.
+        Returns the engine input, in the template's coordinates, with the
+        frontend's key for each media item.
         """
         # Deferred: chat_server imports vLLM's OpenAI server stack.
         from nemo_rl.models.generation.vllm.chat_server import (
@@ -423,6 +420,9 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 "processor cache can cause this; set "
                 "policy.generation.vllm_kwargs.mm_processor_cache_gb to 0."
             )
+        # vLLM puts an item's key on the KV events of its blocks; the frontend's
+        # carries the ID its request named the item by.
+        engine_prompt["mm_hashes"] = media["mm_hashes"]
         return engine_prompt
 
     async def _serve_gym_call(
@@ -462,13 +462,6 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             host, chat, engine_prompt, plan, max_model_len=self._max_model_len
         )
         captured = chat in host._capture_registry
-        if media is not None:
-            # vLLM puts an item's hash on the KV events of its blocks; in this
-            # form Dynamo's router reads the item's ID from them.
-            engine_prompt["mm_hashes"] = {
-                modality: [router_media_key(mm_hash) for mm_hash in hashes]
-                for modality, hashes in engine_prompt["mm_hashes"].items()
-            }
         final_output = await self._generate(
             chat, engine_prompt, wire, engine_client, context
         )
