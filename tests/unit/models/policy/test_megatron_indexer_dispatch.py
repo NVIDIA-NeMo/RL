@@ -114,3 +114,77 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
             torch.full_like(indexer.main_grad, 1 / divisor),
             msg=f"Unexpected indexer gradient scale for {variant}",
         )
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("gradient_owner", ["mtp", "draft"])
+def test_indexer_scaling_preserves_other_gradient_owners(gradient_owner: str) -> None:
+    # Backend imports stay inside the selected MCore test.
+    import torch
+    from megatron.core.optimizer.optimizer import (
+        GRAD_NORM_GROUP_ATTR,
+        MTP_GRAD_NORM_GROUP,
+    )
+
+    from nemo_rl.models.megatron.draft.utils import DRAFT_GRAD_NORM_GROUP
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    indexer = torch.nn.Parameter(torch.ones(4))
+    owned_indexer = torch.nn.Parameter(torch.ones(4))
+    indexer.main_grad = torch.ones_like(indexer)
+    owned_indexer.main_grad = torch.ones_like(owned_indexer)
+    owner = {"mtp": MTP_GRAD_NORM_GROUP, "draft": DRAFT_GRAD_NORM_GROUP}[gradient_owner]
+    setattr(owned_indexer, GRAD_NORM_GROUP_ATTR, owner)
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.model = SimpleNamespace(
+        named_parameters=lambda: [
+            ("decoder.attention.indexer.weight", indexer),
+            (f"{gradient_owner}.attention.indexer.weight", owned_indexer),
+        ],
+    )
+
+    worker._scale_dsa_indexer_param_grads(0.25)
+
+    torch.testing.assert_close(indexer.main_grad, torch.full_like(indexer, 0.25))
+    torch.testing.assert_close(owned_indexer.main_grad, torch.ones_like(owned_indexer))
+
+
+@pytest.mark.mcore
+def test_indexer_scaling_skips_frozen_unrelated_and_missing_gradients() -> None:
+    # Backend imports stay inside the selected MCore test.
+    import torch
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    indexer = torch.nn.Parameter(torch.ones(4))
+    frozen_indexer = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+    unrelated = torch.nn.Parameter(torch.ones(4))
+    missing_buffer = torch.nn.Parameter(torch.ones(4))
+    empty_buffer = torch.nn.Parameter(torch.ones(4))
+    for parameter in (indexer, frozen_indexer, unrelated):
+        parameter.main_grad = torch.ones_like(parameter)
+    empty_buffer.main_grad = None
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.model = SimpleNamespace(
+        named_parameters=lambda: [
+            ("decoder.attention.indexer.weight", indexer),
+            ("decoder.attention.indexer.frozen", frozen_indexer),
+            ("decoder.attention.not_indexer.weight", unrelated),
+            ("decoder.attention.indexer.missing", missing_buffer),
+            ("decoder.attention.indexer.empty", empty_buffer),
+        ],
+    )
+
+    worker._scale_dsa_indexer_param_grads(0.25)
+
+    torch.testing.assert_close(indexer.main_grad, torch.full_like(indexer, 0.25))
+    torch.testing.assert_close(
+        frozen_indexer.main_grad, torch.ones_like(frozen_indexer)
+    )
+    torch.testing.assert_close(unrelated.main_grad, torch.ones_like(unrelated))
+    assert not hasattr(missing_buffer, "main_grad")
+    assert empty_buffer.main_grad is None
