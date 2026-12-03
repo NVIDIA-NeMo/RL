@@ -28,7 +28,6 @@ from nemo_rl.algorithms.adaptive_inflight import (
 )
 from nemo_rl.experience.rollout_manager import RolloutStats
 
-
 _make_gate = partial(
     AdaptiveInflight, restarting=False, batch_groups=4, max_replay_groups=256
 )
