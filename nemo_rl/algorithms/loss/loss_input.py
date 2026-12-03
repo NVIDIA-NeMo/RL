@@ -745,7 +745,7 @@ def prepare_packed_loss_input(
             target_is_pre_rolled=not input_is_prepacked,
             return_packed_layout=input_is_prepacked,
             # The grad may overwrite these logits only when chunked without a sampling
-            # filter. The unfiltered KL call below reads them again, but only with one.
+            # filter. With a filter, the unfiltered KL call below reads them again.
             reuse_logits_storage=reuse_logits_storage and keeps_logits_dtype,
         )
 
