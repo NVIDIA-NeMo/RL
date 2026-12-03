@@ -20,7 +20,8 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Sequence
-from dataclasses import astuple, dataclass, field, replace
+from dataclasses import astuple, dataclass, replace
+from itertools import pairwise
 from typing import Annotated, Any, Self
 
 from pydantic import BaseModel, Field, PositiveInt, model_validator
@@ -46,18 +47,17 @@ class PromptCacheConfig(BaseModel, extra="forbid"):
         points = self.probability_curve
         if not points or points[0][0] != 0 or points[-1][0] != 1:
             raise ValueError("probability_curve must cover pass rates from 0 to 1")
-        if any(a[0] >= b[0] for a, b in zip(points, points[1:])):
+        if any(a[0] >= b[0] for a, b in pairwise(points)):
             raise ValueError("probability_curve pass rates must be strictly increasing")
         return self
 
     def rerun_probability(self, pass_rate: float) -> float:
-        points = self.probability_curve
-        for (x0, p0), (x1, p1) in zip(points, points[1:]):
+        for (x0, p0), (x1, p1) in pairwise(self.probability_curve):
             if pass_rate == x1:
                 return p1
             if pass_rate < x1:
                 return p0 + (p1 - p0) * (pass_rate - x0) / (x1 - x0)
-        return points[-1][1]
+        return self.probability_curve[-1][1]
 
 
 @dataclass(frozen=True)
@@ -105,25 +105,11 @@ class VisitTotals:
         return result
 
 
-@dataclass
 class PromptCache:
-    config: PromptCacheConfig
-    rng: random.Random
-    history: dict[PromptKey, Observation] = field(default_factory=dict)
-    window: VisitTotals = field(default_factory=VisitTotals)
-    total: VisitTotals = field(default_factory=VisitTotals)
-
-    # A tracked, filtered group stays replayable until the controller releases its
-    # ledger entry. A checkpoint in that interval must omit its observation.
-    _pending_filtered: dict[str, tuple[PromptKey, Observation]] = field(
-        default_factory=dict
-    )
-
-    # Used to recognize complete passes with no possible generation on unbounded loaders.
-    deterministic_hits: int = 0
-
-    def __post_init__(self) -> None:
-        self._initial_rng_state = self.rng.getstate()
+    def __init__(self, config: PromptCacheConfig, seed: int) -> None:
+        self.config = config
+        self.seed = seed
+        self.load_state_dict(None)
 
     def should_generate(self, key: PromptKey) -> bool:
         prior = self.history.get(key)
@@ -182,12 +168,9 @@ class PromptCache:
         previous = self.history.get(key)
         if previous is not None:
             # An older rollout can finish after a revisit under newer weights.
-            latest = (
-                previous
-                if previous.policy_version > observation.policy_version
-                else observation
-            )
-            observation = replace(latest, groups=previous.groups + 1)
+            if previous.policy_version > observation.policy_version:
+                observation = previous
+            observation = replace(observation, groups=previous.groups + 1)
         self.history[key] = observation
 
     def log_window(self) -> dict[str, float]:
@@ -206,13 +189,14 @@ class PromptCache:
         }
 
     def load_state_dict(self, state: dict[str, Any] | None) -> None:
-        self._pending_filtered.clear()
+        # A tracked filter is replayable until its ledger entry is released.
+        self._pending_filtered: dict[str, tuple[PromptKey, Observation]] = {}
         self.deterministic_hits = 0
+        self.rng = random.Random(self.seed)
         if state is None or state["namespace"] != self.config.namespace:
-            self.history.clear()
+            self.history: dict[PromptKey, Observation] = {}
             self.window = VisitTotals()
             self.total = VisitTotals()
-            self.rng.setstate(self._initial_rng_state)
             return
         self.history = {key: Observation(*row) for key, row in state["history"].items()}
         self.rng.setstate(state["rng"])

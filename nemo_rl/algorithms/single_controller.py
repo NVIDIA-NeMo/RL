@@ -51,7 +51,7 @@ import time
 import uuid
 import warnings
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
 from pathlib import Path
@@ -159,9 +159,9 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
+from nemo_rl.data.dataloader import PromptCacheDataLoader
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
-from nemo_rl.data.prompt_cache_dataloader import PromptCacheDataLoader
 from nemo_rl.data_plane import (
     KVBatchMeta,
 )
@@ -1432,7 +1432,18 @@ class SingleControllerActor:
             # token-capture finalization on a pool that never fills.
             yield
             return
-        claimed = await self._wait_for_filtered_reserve(claim=True)
+        claimed = False
+        while True:
+            # No await between the check and the claim, so two groups cannot claim one spare.
+            if len(self._rollout_runtime.filtered_reserve) > (
+                self._filtered_spares_claimed
+            ):
+                self._filtered_spares_claimed += 1
+                claimed = True
+                break
+            if self._dataloader_exhausted:
+                break
+            await self._poll_filtered_spare()
         try:
             yield
         finally:
@@ -1835,21 +1846,12 @@ class SingleControllerActor:
         self._rollout_exhausted.clear()
         print("rollout_pump: starting", flush=True)
         restore_groups = self._rollout_recovery_enabled
-        cache = self._prompt_cache
-        while True:
-            observed_at_exhaustion = await self._dispatch_until_exhausted(
-                restore_groups=restore_groups
-            )
-            if (
-                observed_at_exhaustion is None
-                or cache is None
-                or cache.total.fresh == observed_at_exhaustion
-            ):
-                break
-            # A finalizer or a tracked filtered group published a grade while draining.
+        while await self._dispatch_until_exhausted(restore_groups=restore_groups):
+            # A finalizer or tracked filter published a grade while draining.
             self._dataloader_exhausted = False
             restore_groups = False
 
+        cache = self._prompt_cache
         if cache is not None:
             self._log_telemetry_metrics(
                 cache.total.metrics(),
@@ -1859,8 +1861,8 @@ class SingleControllerActor:
         self._rollout_exhausted.set()
         print(f"rollout_pump: completed {self._current_epoch} epoch(s)", flush=True)
 
-    async def _dispatch_until_exhausted(self, *, restore_groups: bool) -> int | None:
-        """Dispatch and drain one pass, returning the fresh observation count at cache exhaustion.
+    async def _dispatch_until_exhausted(self, *, restore_groups: bool) -> bool:
+        """Dispatch and drain one pass, returning whether new grades require another pass.
 
         Per batch:
           0. Under on_dropped_prompt="replace" or dynamic sampling, divert the batch
@@ -2206,23 +2208,14 @@ class SingleControllerActor:
                 self._buffer_capacity.release()
                 sem.release()
 
-        dataloader_iterator = self._iter_prompt_batches()
         observed_at_exhaustion = None
 
-        def next_batch() -> BatchedDataDict[DatumSpec] | None:
+        def prompt_batches() -> Iterator[BatchedDataDict[DatumSpec] | None]:
             nonlocal observed_at_exhaustion
-            if self._dataloader_exhausted:
-                return None
-            try:
-                return next(dataloader_iterator)
-            except StopIteration:
-                self._dataloader_exhausted = True
-                if (
-                    self._prompt_cache is not None
-                    and self._algo_cfg.max_num_epochs is None
-                ):
-                    observed_at_exhaustion = self._prompt_cache.total.fresh
-                return None
+            observed_at_exhaustion = yield from self._iter_prompt_batches()
+            self._dataloader_exhausted = True
+
+        dataloader_iterator = prompt_batches()
 
         async def maybe_refill() -> None:
             if (
@@ -2238,7 +2231,7 @@ class SingleControllerActor:
                 if self._rollout_recovery_enabled
                 else contextlib.nullcontext()
             ):
-                batch = next_batch()
+                batch = next(dataloader_iterator, None)
                 if batch is None:
                     return
                 for i in range(batch.size):
@@ -2332,19 +2325,14 @@ class SingleControllerActor:
                     ),
                 )
             waiting_for_observation = False
-            while True:
+            while not self._dataloader_exhausted:
                 if waiting_for_observation:
                     await asyncio.sleep(0.1)
                 prompt_dispatches: list[tuple[DatumSpec, Optional[str]]] = []
                 async with self._dispatch_reservation("prompt_reservations") as cut:
-                    prompt_batch = next_batch()
-                    if prompt_batch is None:
-                        if self._dataloader_exhausted:
-                            break
-                        waiting_for_observation = True
-                        continue
-                    waiting_for_observation = False
-                    if not prompt_batch.size:
+                    prompt_batch = next(dataloader_iterator, None)
+                    waiting_for_observation = prompt_batch is None
+                    if prompt_batch is None or not prompt_batch.size:
                         # Give active generations and checkpoints a turn on a cache-only batch.
                         await asyncio.sleep(0)
                         continue
@@ -2391,54 +2379,57 @@ class SingleControllerActor:
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
 
-        return observed_at_exhaustion
+        return (
+            observed_at_exhaustion is not None
+            and self._prompt_cache is not None
+            and self._prompt_cache.total.fresh != observed_at_exhaustion
+        )
 
-    def _iter_prompt_batches(self) -> Iterator[BatchedDataDict[DatumSpec] | None]:
-        """Yield data, or None while a deterministic dry pass awaits outstanding work."""
+    def _iter_prompt_batches(
+        self,
+    ) -> Generator[BatchedDataDict[DatumSpec] | None, None, int | None]:
+        """Yield admissions or wait markers. Return the fresh count at cache exhaustion."""
+        loader = self._dataloader
+        cache = self._prompt_cache
         max_epochs = self._algo_cfg.max_num_epochs
         previous_pass_all_cached = False
         while max_epochs is None or self._current_epoch < max_epochs:
-            if (
-                isinstance(self._dataloader, PromptCacheDataLoader)
-                and self._dataloader.filters_admissions
-            ):
-                cache = self._dataloader.prompt_cache
+            if isinstance(loader, PromptCacheDataLoader) and loader.filters_admissions:
                 before = cache.deterministic_hits if cache else 0
                 fresh_before = cache.total.fresh if cache else 0
                 visited = 0
-                for batch in self._dataloader:
+                for batch in loader:
                     visited += batch.size
-                    yield self._dataloader.eligible_batch(
+                    yield loader.eligible_batch(
                         batch, require_full=not self._sampler.closes_short_at_exhaustion
                     )
-                if max_epochs is None and not visited and len(self._dataloader) == 0:
-                    return
-                all_cached = (
-                    cache is not None
-                    and cache.deterministic_hits - before == visited
-                    and cache.total.fresh == fresh_before
-                    and visited > 0
-                )
-                # The first pass may start at a restored mid-epoch cursor.
-                if (
-                    max_epochs is None
-                    and all_cached
-                    and previous_pass_all_cached
-                    and self._dataloader.covers_all_future_draws(visited)
-                ):
-                    assert cache is not None
-                    while cache.total.fresh == fresh_before:
-                        active = len(self._dispatched_rollouts)
-                        if not self._rollout_runtime.filtered_reserve:
-                            active -= self._filtered_spare_waiters
-                        if not active:
-                            return
-                        # Revisiting the same cached rows would skew visit-weighted metrics.
-                        yield None
-                previous_pass_all_cached = all_cached
+                if max_epochs is None and cache is not None:
+                    if not visited and not len(loader):
+                        return None
+                    all_cached = (
+                        visited > 0
+                        and cache.deterministic_hits - before == visited
+                        and cache.total.fresh == fresh_before
+                    )
+                    # The first pass may start at a restored mid-epoch cursor.
+                    if (
+                        all_cached
+                        and previous_pass_all_cached
+                        and loader.covers_all_future_draws(visited)
+                    ):
+                        while cache.total.fresh == fresh_before:
+                            active = len(self._dispatched_rollouts)
+                            if not self._rollout_runtime.filtered_reserve:
+                                active -= self._filtered_spare_waiters
+                            if not active:
+                                return fresh_before
+                            # Revisiting the same cached rows would skew visit-weighted metrics.
+                            yield None
+                    previous_pass_all_cached = all_cached
             else:
-                yield from self._dataloader
+                yield from loader
             self._current_epoch += 1
+        return None
 
     async def _divert_batch_to_reserve(
         self, prompt_batch: BatchedDataDict[DatumSpec]
@@ -2689,22 +2680,21 @@ class SingleControllerActor:
             "reward/prompt mix."
         )
 
-    async def _wait_for_filtered_reserve(self, *, claim: bool = False) -> bool:
-        """Wait outside the mutation cut for a spare, optionally claiming it."""
+    async def _poll_filtered_spare(self) -> None:
+        # A task waiting only on the loader must not prevent cache exhaustion.
         self._filtered_spare_waiters += 1
         try:
-            while len(self._rollout_runtime.filtered_reserve) <= (
-                self._filtered_spares_claimed if claim else 0
-            ):
-                if self._dataloader_exhausted:
-                    return False
-                await asyncio.sleep(0.1)
-            # No await between the check and claim, so two finalizers cannot claim one spare.
-            if claim:
-                self._filtered_spares_claimed += 1
-            return True
+            await asyncio.sleep(0.1)
         finally:
             self._filtered_spare_waiters -= 1
+
+    async def _wait_for_filtered_reserve(self) -> None:
+        """Wait for pump refill without holding a checkpoint mutation cut."""
+        while (
+            not self._rollout_runtime.filtered_reserve
+            and not self._dataloader_exhausted
+        ):
+            await self._poll_filtered_spare()
 
     def _pop_filtered_replacement(
         self, target_step: Optional[int]

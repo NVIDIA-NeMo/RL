@@ -94,11 +94,11 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
+from nemo_rl.data.dataloader import PromptCacheDataLoader
 from nemo_rl.data.multimodal_utils import (
     WIRE_MULTIMODAL_FIELDS,
     per_token_multimodal_schema,
 )
-from nemo_rl.data.prompt_cache_dataloader import PromptCacheDataLoader
 from nemo_rl.data.utils import load_dataloader_state, setup_response_data
 from nemo_rl.data_plane import (
     DATA_PLANE_CHECKPOINT_SCHEMA_VERSION,

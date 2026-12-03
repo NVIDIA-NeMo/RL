@@ -71,9 +71,14 @@ from nemo_rl.experience.rollout_recovery import (
 )
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
+from tests.unit.data.test_dataloader import make_cache_loader, observe_prompt
 
 # Reuse fixtures from the experience tests; same shape as test_async_rollout_manager.
 from tests.unit.experience.test_rollout_manager import (
+    _FakeBuffer,
+    _FakeImpl,
+    _make_manager,
+    _scored_record,
     single_multi_step_calculator_input_sample,  # noqa: F401
 )
 from tests.unit.experience.test_rollouts import (
@@ -93,11 +98,11 @@ from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
 )
 from tests.unit.single_controller.test_finalizer_lifecycle import (
+    _controller,
     _DataPlaneClient,
     _request,
     _signal_result,
 )
-from tests.unit.single_controller.test_prompt_cache import make_loader, observe
 
 
 def _failure_cfg(
@@ -567,6 +572,7 @@ def _pump_controller(
     on_dropped_prompt: str = "replace",
     max_replacement_attempts: int = 1,
     num_prompts_per_step: int = 1,
+    controller: Any = None,
     buffer: _RecordingBuffer | None = None,
     trainer_version: int = 0,
     dynamic_sampling_max_replacements: int | None = None,
@@ -577,8 +583,10 @@ def _pump_controller(
     sets the total generation-batch allowance, including the initial batch.
     """
     buffer = _RecordingBuffer() if buffer is None else buffer
-    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
-    ctrl = object.__new__(controller_cls)
+    ctrl = controller
+    if ctrl is None:
+        ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
+        ctrl._master_config = SimpleNamespace()
     ctrl._rollout_runtime = RolloutRuntimeState()
     ctrl._buffer = buffer
     ctrl._async_cfg = SimpleNamespace(
@@ -589,10 +597,8 @@ def _pump_controller(
             max_replacement_attempts=max_replacement_attempts,
         ),
     )
-    ctrl._master_config = SimpleNamespace(
-        grpo=GRPOConfig.model_construct(
-            max_num_epochs=1, num_prompts_per_step=num_prompts_per_step
-        )
+    ctrl._master_config.grpo = GRPOConfig.model_construct(
+        max_num_epochs=1, num_prompts_per_step=num_prompts_per_step
     )
     ctrl._algo_cfg = ctrl._master_config.grpo
     ctrl._rollout_manager = manager
@@ -617,113 +623,133 @@ def _pump_controller(
     return ctrl
 
 
+def _cache_pump(*, count=4, batch_size=4, controller=None):
+    loader = make_cache_loader(
+        PromptCacheConfig(probability_curve=((0, 1), (0.5, 1), (1, 0))),
+        count=count,
+        batch_size=batch_size,
+    )
+    if controller is None:
+        record = _scored_record(0.5, 0.75)
+        for completion in record.completions:
+            completion.reward_original = 1
+        record.rollout_metrics["mean_gen_tokens_per_sample"] = 20
+        manager = _make_manager(_FakeBuffer(), _FakeImpl(record=record))
+        manager._num_generations_per_prompt = 2
+        manager._filter_zero_variance_groups = True
+        manager.prompt_cache = loader.prompt_cache
+    else:
+        manager = controller._rollout_manager
+    ctrl = _pump_controller(
+        manager,
+        loader,
+        controller=controller,
+        on_dropped_prompt="shrink",
+        num_prompts_per_step=batch_size,
+        dynamic_sampling_max_replacements=10,
+    )
+    ctrl._prompt_cache = loader.prompt_cache
+    ctrl._algo_cfg.max_num_epochs = None
+    ctrl._train_steps = 0
+    ctrl._log_telemetry_metrics = MagicMock()
+    return ctrl
+
+
+def _run_cache_pump(ctrl):
+    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
+    assert ctrl._inflight_rollouts == 0
+    assert ctrl._rollout_exhausted.is_set()
+
+
 @pytest.mark.parametrize(
     ("already_cached", "count"), [(True, 4), (False, 4), (True, 1)]
 )
 def test_unbounded_cache_finishes_when_no_replacement_draws_remain(
     already_cached, count
 ):
-    loader = make_loader(
-        PromptCacheConfig(probability_curve=((0, 1), (1, 0))), count=count
-    )
+    ctrl = _cache_pump(count=count)
+    loader = ctrl._dataloader
     cache = loader.prompt_cache
     if already_cached:
         for index in range(len(loader.dataset)):
-            observe(cache, index)
+            observe_prompt(cache, index)
 
-    async def filter_group(prompt, **kwargs):
-        observe(cache, prompt["idx"])
-        return RolloutOutcome.FILTERED
-
-    manager = MagicMock(spec=RolloutManager)
-    manager.generate_and_push = AsyncMock(side_effect=filter_group)
-    ctrl = _pump_controller(
-        manager, [], num_prompts_per_step=4, dynamic_sampling_max_replacements=10
-    )
-    ctrl._algo_cfg.max_num_epochs = None
-    ctrl._dataloader = loader
-    ctrl._prompt_cache = cache
-    ctrl._train_steps = 5
-    telemetry = []
-    ctrl._log_telemetry_metrics = lambda metrics, **kwargs: telemetry.append(metrics)
-    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
-    assert ctrl._inflight_rollouts == 0
-    assert ctrl._rollout_exhausted.is_set()
+    _run_cache_pump(ctrl)
+    metrics = ctrl._log_telemetry_metrics.call_args.args[0]
     if already_cached:
-        manager.generate_and_push.assert_not_awaited()
-        assert telemetry[-1]["cached_groups"] == 2 * len(loader) * loader.batch_size
+        assert not ctrl._rollout_manager._tq_buffer.reserve_calls
+        assert metrics["cached_groups"] == 2 * len(loader) * loader.batch_size
     else:
-        assert manager.generate_and_push.await_count > 0
-        assert telemetry[-1]["cached_groups"] >= 2
+        assert metrics["fresh_groups"] == len(
+            ctrl._rollout_manager._tq_buffer.reserve_calls
+        )
+        observation = cache.history[("vlm", 0)]
+        assert (observation.pass_rate, observation.reward, observation.length) == (
+            1,
+            0.625,
+            20,
+        )
+        assert not cache.should_generate(("vlm", 0))
+        assert metrics["cached_groups"] >= 2
 
 
 def test_cache_rescans_after_tracked_filter_publishes_its_grade() -> None:
-    loader = make_loader(PromptCacheConfig(probability_curve=((0, 1), (1, 0))), count=4)
-    cache = loader.prompt_cache
+    ctrl = _cache_pump()
+    loader = ctrl._dataloader
+    cache = ctrl._prompt_cache
     for index in range(len(loader.dataset)):
-        observe(cache, index)
-    manager = MagicMock()
-    manager.prompt_cache = cache
-    manager.discard_prompt_group.side_effect = lambda cut, group: (
-        RolloutManager.discard_prompt_group(manager, cut, group)
-    )
-    manager.reserve_prompt_group.side_effect = (f"fresh-{i}" for i in range(100))
+        observe_prompt(cache, index)
+    manager = ctrl._rollout_manager
+    buffer = manager._tq_buffer
+    manager.set_weight_version(8)
 
-    async def generate(prompt, *, lineage_group_id, **kwargs):
-        if lineage_group_id == "restored":
-            # Keep generation live past two dry passes. Waiting must leave visit totals stable.
+    async def grade(prompt):
+        assert prompt["idx"] == 0
+        restored = manager._weight_version == 8
+        if restored:
+            # Keep generation live past two dry passes without inflating visit totals.
             while cache.deterministic_hits < 2 * len(loader.dataset):
                 await asyncio.sleep(0)
             await asyncio.sleep(0.03)
             assert cache.deterministic_hits == 2 * len(loader.dataset)
-            cache.observe(
-                ("task", 0),
-                version=8,
-                expected=1,
-                raw=[0],
-                rewards=[0],
-                mean_length=10,
-                masked=False,
-                pending_filtered_group=lineage_group_id,
-            )
-            return RolloutOutcome.FILTERED
-        assert prompt["idx"] == 0
-        observe(cache, 0, version=9)
-        return RolloutOutcome.COMMITTED
+            manager.set_weight_version(9)
+        reward = 0 if restored else 1
+        record = _scored_record(reward, reward)
+        record.rollout_metrics["mean_gen_tokens_per_sample"] = 10
+        return record
+
+    generate = manager.generate_and_push
+
+    async def generate_and_check_snapshot(*args, **kwargs):
+        outcome = await generate(*args, **kwargs)
+        assert outcome is RolloutOutcome.FILTERED
+        if manager.run_rollout.await_count == 1:
+            # Until discard releases this group, a checkpoint must replay its grade.
+            state = cache.state_dict()
+            assert state["history"][("vlm", 0)][1] == 7
+            assert cache.total.fresh == len(loader.dataset)
+        return outcome
 
     async def restore(launch, admit):
-        await launch(loader.dataset[0], 0, "restored")
+        prompt = loader.dataset[0]
+        async with buffer.data_plane_checkpoint_barrier.mutation() as cut:
+            group_id = manager.reserve_prompt_group(cut, prompt, target_step=0)
+        await launch(prompt, 0, group_id)
 
-    manager.generate_and_push = AsyncMock(side_effect=generate)
-    ctrl = _pump_controller(
-        manager, [], num_prompts_per_step=4, dynamic_sampling_max_replacements=10
-    )
+    manager.run_rollout = AsyncMock(side_effect=grade)
+    manager.generate_and_push = generate_and_check_snapshot
     ctrl._rollout_recovery_enabled = True
     ctrl._rollout_restorer = SimpleNamespace(
         redispatch_restored=AsyncMock(side_effect=restore)
     )
-    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
-    ctrl._algo_cfg.max_num_epochs = None
-    ctrl._train_steps = 0
-    ctrl._log_telemetry_metrics = MagicMock()
-    ctrl._dataloader = loader
-    ctrl._prompt_cache = cache
-    ctrl._buffer_capacity = asyncio.Semaphore(100)
-    ctrl._sampler = InOrderSampler(ctrl._buffer, max_lookahead_versions=10)
-    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
-
+    ctrl._data_plane_checkpoint_barrier = buffer.data_plane_checkpoint_barrier
+    _run_cache_pump(ctrl)
     ctrl._rollout_restorer.redispatch_restored.assert_awaited_once()
-    assert manager.generate_and_push.await_count > 1
-    assert cache.history[("task", 0)].policy_version == 9
-    assert ctrl._rollout_exhausted.is_set()
+    assert manager.run_rollout.await_count > 1
+    assert cache.history[("vlm", 0)].policy_version == 9
 
 
 def test_cache_rescans_after_pending_capture_finalizes() -> None:
-    loader = make_loader(
-        PromptCacheConfig(probability_curve=((0, 1), (0.5, 1), (1, 0))),
-        count=1,
-        batch_size=1,
-    )
     first_dry_epoch = None
 
     async def finalize(request):
@@ -732,17 +758,18 @@ def test_cache_rescans_after_pending_capture_finalizes() -> None:
             first_dry_epoch = ctrl._current_epoch
         # Older in-flight visits reopen the only prompt during the first drain.
         reopened = ctrl._dataloader_exhausted and ctrl._current_epoch == first_dry_epoch
-        result = _signal_result([1, 0] if reopened else [1, 1])
+        raw = [1, 0] if reopened else [1, 1]
+        result = _signal_result([0.4, 0.4], reward_original=raw)
         result.token_metrics["mean_gen_tokens_per_sample"] = 10
         return result
 
-    manager = MagicMock()
-    manager._masked_reward_policy = "include"
-    manager._overlong_filtering = False
+    actor = SimpleNamespace(finalize=SimpleNamespace(remote=finalize))
+    ctrl = _cache_pump(count=1, batch_size=1, controller=_controller(actor))
+    ctrl._sampler = InOrderSampler(ctrl._buffer, max_lookahead_versions=100)
+    ctrl._buffer_capacity = asyncio.Semaphore(100)
+    ctrl._finalizer_actors = [actor]
+    manager = ctrl._rollout_manager
     manager.stats = SimpleNamespace(committed=0, zero_variance_groups=0)
-    manager._is_zero_variance_finalized.side_effect = lambda result: (
-        RolloutManager._is_zero_variance_finalized(manager, result)
-    )
     ids = ("group_g0", "group_g1")
     request = replace(
         _request(),
@@ -756,45 +783,17 @@ def test_cache_rescans_after_pending_capture_finalizes() -> None:
         mask_sample=(False, False),
     )
     manager.generate_for_finalization = AsyncMock(return_value=(request, {}))
-    ctrl = _pump_controller(
-        manager, [], on_dropped_prompt="shrink", dynamic_sampling_max_replacements=10
-    )
-    ctrl._master_config.token_capture = SimpleNamespace(
-        min_valid_fraction_per_group=None,
-        forest_training=False,
-        staging_partition="staging",
-    )
-    ctrl._partition_id = "canonical"
-    ctrl._dp_client = _DataPlaneClient()
-    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
-    actor = SimpleNamespace(finalize=SimpleNamespace(remote=finalize))
-    ctrl._available_finalizers = asyncio.Queue()
-    ctrl._available_finalizers.put_nowait(actor)
-    ctrl._active_finalizers = 0
-    ctrl._finalizer_waiters = 0
-    ctrl._finalizer_unknown_outcomes = 0
-    ctrl._rollout_recovery_ledger = MagicMock()
-    ctrl._rollout_recovery_ledger.__contains__.return_value = False
     ctrl._buffer.abort = MagicMock()
     ctrl._buffer.commit_finalized = AsyncMock()
-    ctrl._finalizer_actors = [actor]
-    ctrl._dataloader = loader
-    ctrl._prompt_cache = loader.prompt_cache
-    ctrl._algo_cfg.max_num_epochs = None
     ctrl._rollout_runtime.sampler_stamps_target_steps = True
-    ctrl._sampler = InOrderSampler(ctrl._buffer, max_lookahead_versions=100)
-    ctrl._buffer_capacity = asyncio.Semaphore(100)
-    ctrl._train_steps = 3
-    ctrl._log_telemetry_metrics = MagicMock()
     ctrl._rollout_recovery_ledger.mark_finalization_started.return_value = PromptRef(
-        task_name="task", sample_id="0"
+        task_name="vlm", sample_id="0"
     )
-    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
-
+    _run_cache_pump(ctrl)
     assert first_dry_epoch is not None
-    assert ctrl._rollout_manager.stats.committed > 0
-    assert not loader.prompt_cache.should_generate(("task", 0))
-    assert ctrl._rollout_exhausted.is_set()
+    assert manager.stats.committed > 0
+    assert not ctrl._prompt_cache.should_generate(("vlm", 0))
+    assert ctrl._prompt_cache.history[("vlm", 0)].reward == 0.4
 
 
 def test_filtered_group_can_draw_from_the_next_epoch() -> None:
