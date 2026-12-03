@@ -88,6 +88,11 @@ class StepAssembler:
         """Open a fresh step's assembly record at ``version``."""
         self._step_assembly = StepAssembly(version, 0, None)
 
+    def retry_step(self, version: int) -> None:
+        """Reopen the same windowed sampling version after a candidate discard."""
+        self._assembling_version = version
+        self._step_assembly = None
+
     def finish_step(self, version_during_step: int) -> None:
         """Close the step: a group lost from here on counts toward the next."""
         self._assembling_version = max(

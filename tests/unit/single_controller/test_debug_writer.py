@@ -708,3 +708,38 @@ def test_parquet_writer_republishes_a_retried_step_without_losing_the_old_dump(
     assert sorted(p.name for p in directory.iterdir()) == sorted(
         ["_manifest.json", new.ref]
     )
+
+
+@pytest.mark.parametrize("writer_type", [JsonDebugWriter, ParquetDebugWriter])
+def test_discard_removes_only_attempt_receipts_and_same_step_can_publish(
+    tmp_path, writer_type
+):
+    writer = writer_type(str(tmp_path))
+    controller = writer_type(str(tmp_path))
+    chunk = TrainChunk(
+        step=2,
+        sample_ids=["dropped"],
+        tags=None,
+        input_lengths=torch.tensor([1]),
+        sequences={"token_ids": torch.tensor([[7]])},
+        scalars={},
+    )
+    old = writer.add_chunk(chunk)
+    writer.flush()
+    controller.discard_parts(2, [old])
+    assert not list(tmp_path.rglob("*.parquet")) and not list(
+        tmp_path.rglob("*.part-*")
+    )
+    fresh = writer.add_chunk(replace(chunk, sample_ids=["fresh"]))
+    writer.flush()
+    controller.finish_step(2, [fresh])
+    if writer_type is JsonDebugWriter:
+        assert json.loads((tmp_path / "train_data_step3.jsonl").read_text())[
+            "sample_id"
+        ] == ["fresh"]
+    else:
+        import pyarrow.parquet as pq
+
+        assert pq.read_table(
+            next(tmp_path.rglob("*.parquet")), columns=["sample_id"]
+        ).to_pylist() == [{"sample_id": "fresh"}]

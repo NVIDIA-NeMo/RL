@@ -2670,6 +2670,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._message_level_advantage_penalties_enabled = False
     ctrl._async_cfg = SimpleNamespace(
         restart_discard_batches=0,
+        restart_batch_guard=None,
         min_groups_for_streaming_train=1,
         max_groups_for_streaming_train=None,
         rollout_failure=SimpleNamespace(min_step_batch_fraction=0.9),
@@ -2884,6 +2885,98 @@ def test_restart_discard_precedes_all_trainer_work(
             2 * batch_idx + (1 + entry["groups"]) / 2
         )
         assert entry["reward_mean"] == (0.5 if entry["groups"] == 2 else 0)
+
+
+@pytest.mark.parametrize(
+    ("length", "short", "long", "will_discard"),
+    [
+        (20, True, False, True),
+        (600, False, True, True),
+        (600, True, False, False),
+        (20, False, False, False),
+        (100, True, True, False),
+    ],
+)
+def test_restart_guard_streams_only_accepted_updates(
+    monkeypatch, length, short, long, will_discard
+):
+    from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
+        RestartBatchGuardConfig,
+    )
+
+    lengths = [length, length] + ([length, length] if will_discard else [])
+    metas = [
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=[str(i)],
+            fields=[],
+            sequence_lengths=[n],
+            tags=[
+                {
+                    **_one_group_tags(1, weight_version=10)[0],
+                    GROUP_ID_TAG: f"group-{i}",
+                    "generated_length": n,
+                }
+            ],
+        )
+        for i, n in enumerate(lengths)
+    ]
+    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    ctrl._train_steps = ctrl._trainer_version = 10
+    ctrl._algo_cfg.max_num_steps = 11
+    ctrl._async_cfg.max_groups_for_streaming_train = 1
+    ctrl._async_cfg.restart_batch_guard = RestartBatchGuardConfig(
+        history_steps=2, candidate_batches=2, discard_short=short, discard_long=long
+    )
+    ctrl._save_state = _initial_grpo_save_state()
+    ctrl._save_state.restart_batch_length_history = [90, 110]
+    ctrl._restart_batch_origins = {
+        "group-0": "restored_ready",
+        "group-1": "restored_unfinished",
+    }
+    ctrl._advantage_stage = AsyncMock(
+        side_effect=lambda meta, *args, **kwargs: (meta, True)
+    )
+    ctrl._release_consumed_groups = AsyncMock()
+    ctrl._trainer = MagicMock(spec=_NoOpTrainer)
+    ctrl._trainer.finish_train_step.return_value = {}
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    ctrl._log_telemetry_metrics = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
+    assert ctrl._train_steps == ctrl._trainer_version == 11
+    assert (
+        ctrl._trainer.finish_train_step.call_count
+        == ctrl._sync_weights.await_count
+        == 1
+    )
+    assert ctrl._trainer.abort_train_step.call_count == int(will_discard)
+    assert ctrl._save_state.restart_batch_length_history == [110, length]
+    assert ctrl._consumed_samples == 2
+    assert [
+        c.args[0].sample_ids
+        for c in ctrl._trainer.train_microbatches_from_meta.call_args_list
+    ] == ([["0"], ["2"], ["3"]] if will_discard else [["0"], ["1"]])
+    assert [c.args[-1] for c in ctrl._release_consumed_groups.await_args_list] == (
+        [2, 2] if will_discard else [2]
+    )
+    logs = [
+        c.args[0]
+        for c in ctrl._log_telemetry_metrics.call_args_list
+        if c.kwargs["prefix"] == "rollout/restart_batch_guard"
+    ]
+    assert logs[0]["short_flag"] == (length == 20)
+    assert logs[0]["long_flag"] == (length == 600)
+    assert (
+        logs[0]["groups/restored_ready"] == logs[0]["groups/restored_unfinished"] == 1
+    )
+    assert logs[0]["discarded"] == will_discard
+    if will_discard:
+        assert logs[1]["candidate"] == 2
+        assert logs[1]["groups/fresh"] == 2
+        assert logs[1]["discarded"] == 0
 
 
 def test_train_pump_stops_after_rollout_exhaustion_and_buffer_drain() -> None:
@@ -3863,6 +3956,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
 ) -> None:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = controller_cls.__new__(controller_cls)
+    ctrl._async_cfg = SimpleNamespace(restart_batch_guard=None)
     ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
     ctrl._weight_synchronizer = SimpleNamespace(is_stale=False)
     ctrl._rollout_manager = SimpleNamespace(

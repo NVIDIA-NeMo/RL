@@ -436,10 +436,13 @@ class AdvantageComputer:
             else None
         )
 
-    def flush_train_data_dump(self) -> None:
+    def flush_train_data_dump(self, *, discard: bool = False) -> None:
         """Wait until this process's dump chunks are written (before the merge)."""
         if self._train_data_dump is not None:
             self._train_data_dump.flush()
+            if discard:
+                self._train_data_dump.step = None
+                self._train_data_dump.rows = 0
 
     async def run(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one call's advantage stage and return its reduced results."""

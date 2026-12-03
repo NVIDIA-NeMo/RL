@@ -171,6 +171,9 @@ class DebugWriter(ABC):
                         "Training dump input length exceeds a sequence column"
                     )
 
+    def discard_parts(self, step: int, receipts: list[ChunkReceipt]) -> None:
+        """Release unpublished chunks when the backing store requires cleanup."""
+
     def finish_step(self, step: int, receipts: list[ChunkReceipt]) -> None:
         """Publish a completed optimizer step and reset the per-step state.
 
@@ -229,6 +232,10 @@ class JsonDebugWriter(DebugWriter):
     them with idx across the merged file. A failed step leaves part files, never a
     completed-looking JSONL file. Shards must share a filesystem with the controller.
     """
+
+    def discard_parts(self, step: int, receipts: list[ChunkReceipt]) -> None:
+        for ref in {r.ref for r in receipts}:
+            Path(ref).unlink(missing_ok=True)
 
     def _dump_path(self, step: int) -> Path:
         """Return the published JSONL path."""
@@ -375,6 +382,10 @@ class ParquetDebugWriter(DebugWriter):
                 f"Parquet training dump has no column(s) {unknown}; add them to "
                 "_parquet_schema."
             )
+
+    def discard_parts(self, step: int, receipts: list[ChunkReceipt]) -> None:
+        for ref in {r.ref for r in receipts}:
+            (self._step_dir(step) / ref).unlink(missing_ok=True)
 
     def _step_dir(self, step: int) -> Path:
         """Return the directory holding the step's chunk files and manifest."""

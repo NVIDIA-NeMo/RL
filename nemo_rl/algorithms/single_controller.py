@@ -139,6 +139,10 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
     make_debug_writer,
 )
+from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
+    CandidateLengths,
+    RestartBatchGuard,
+)
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
     _maybe_restore_native_data_plane_checkpoint,
@@ -400,6 +404,7 @@ class SingleControllerActor:
         )
         self._algo_cfg = algo_config(master_config)
         self._async_cfg = master_config.async_rl
+        self._restart_batch_origins: dict[str, str] = {}
         self._is_ppo: bool = is_ppo_run(master_config)
         self._streaming_ppo: bool = (
             self._is_ppo
@@ -889,6 +894,14 @@ class SingleControllerActor:
         if await self._rollout_restorer.restore():
             self._rollout_recovery_enabled = True
 
+        if self._async_cfg.restart_batch_guard is not None and self._train_steps > 0:
+            self._restart_batch_origins = dict.fromkeys(
+                self._buffer.group_ids, "restored_ready"
+            )
+            self._restart_batch_origins.update(
+                (group.group_id, "restored_unfinished")
+                for group in self._rollout_manager.recovery_ledger.groups()
+            )
         # Capture the baseline before either pump can dispatch generation.
         try:
             await asyncio.to_thread(self._gen.snapshot_step_metrics)
@@ -2924,6 +2937,16 @@ class SingleControllerActor:
         training and refit are skipped. The trainer version still advances, and the
         sampler's lookahead is widened while the policy is frozen.
         """
+        guard_config = self._async_cfg.restart_batch_guard
+        guard = (
+            RestartBatchGuard(
+                guard_config,
+                self._save_state.restart_batch_length_history,
+                self._train_steps > 0,
+            )
+            if guard_config is not None
+            else None
+        )
         if (
             0 < self._train_steps < self._algo_cfg.max_num_steps
             and self._async_cfg.restart_discard_batches
@@ -2952,6 +2975,10 @@ class SingleControllerActor:
             version_during_step = self._trainer_version
             self._step_assembler.begin_step(version_during_step)
             groups_dispatched = 0
+            candidate = CandidateLengths() if guard is not None else None
+            candidate_median = None
+            measured = False
+            discard_candidate = False
             evicted_stale_prompt_groups = 0
             sample_lags: list[int] = []
             step_open = False
@@ -3230,9 +3257,34 @@ class SingleControllerActor:
                                     float(value)
                                 )
 
+                        if candidate is not None and guard is not None:
+                            candidate.add(
+                                train_meta,
+                                self._restart_batch_origins
+                                if guard.in_window
+                                else None,
+                            )
+                            if (
+                                consumed_group_count
+                                == self._algo_cfg.num_prompts_per_step
+                            ):
+                                candidate_median = candidate.median()
+                                discard_candidate, metrics = guard.evaluate(
+                                    candidate, candidate_median, full=True
+                                )
+                                measured = True
+                                self._log_telemetry_metrics(
+                                    metrics,
+                                    step=self._train_steps,
+                                    prefix="rollout/restart_batch_guard",
+                                )
+                                if not guard.in_window:
+                                    self._restart_batch_origins.clear()
                         selected_rollout_metrics.extend(
                             train_meta.extra_info.pop(ROLLOUT_METRICS, [])
                         )
+                    if discard_candidate:
+                        break
 
                     # Safe mid-loop: colocated steps are assembled whole, so the loop closes after this.
                     # The gate reopens at the post-step _sync_weights wake, or after the save on save-bound steps.
@@ -3538,6 +3590,40 @@ class SingleControllerActor:
                             await asyncio.to_thread(self._value.prepare_for_inference)
                         value_inference_prepared = True
 
+                if discard_candidate:
+                    # Rollouts that finish while gradients and replay claims are
+                    # being released belong to the retry at this policy version.
+                    self._step_assembler.retry_step(version_during_step)
+                    self._filtered_prompts_by_step.pop(version_during_step, None)
+                    if step_open:
+                        await asyncio.to_thread(self._trainer.abort_train_step)
+                    await self._release_consumed_groups(
+                        consumed_metas,
+                        consumed_training_claim_ids,
+                        step_finalizer_group_ids,
+                        consumed_group_count,
+                    )
+                    self._step_log_dict = {k: [] for k in self._step_log_dict}
+                    self._opd_gap_sum = self._opd_stat_sum = self._opd_stat_sumsq = 0.0
+                    self._opd_stat_count = 0
+                    if self._train_data_dump is not None:
+                        await self._flush_advantage_dumps(discard=True)
+                        await asyncio.to_thread(
+                            self._train_data_dump.discard_parts,
+                            self._train_steps,
+                            self._train_data_dump_receipts,
+                        )
+                        self._train_data_dump_receipts.clear()
+                    continue
+                if candidate is not None and guard is not None and not measured:
+                    _, metrics = guard.evaluate(
+                        candidate, candidate.median(), full=False
+                    )
+                    self._log_telemetry_metrics(
+                        metrics,
+                        step=self._train_steps,
+                        prefix="rollout/restart_batch_guard",
+                    )
                 # No await separates the final target check from this advance.
                 self._step_assembler.finish_step(version_during_step)
 
@@ -3836,6 +3922,8 @@ class SingleControllerActor:
                 if not early_refit_done:
                     self._trainer_version += 1
                 self._train_steps += 1
+                if guard is not None and not skipped_step:
+                    guard.committed(candidate_median)
                 self._rollout_trace.emit(
                     "step_trained",
                     step=self._train_steps,
@@ -5622,13 +5710,19 @@ class SingleControllerActor:
         # full-batch meta carrying the union of those names is the whole result.
         return meta.with_fields(new_fields), has_valid_training_tokens
 
-    async def _flush_advantage_dumps(self) -> None:
+    async def _flush_advantage_dumps(self, *, discard: bool = False) -> None:
         """Wait until every advantage writer has stored this step's dump chunks."""
+        options = {"discard": True} if discard else {}
         if not self._advantage_actors:
-            await asyncio.to_thread(self._advantage_computer.flush_train_data_dump)
+            await asyncio.to_thread(
+                self._advantage_computer.flush_train_data_dump, **options
+            )
             return
         await asyncio.gather(
-            *(actor.flush_train_data_dump.remote() for actor in self._advantage_actors)
+            *(
+                actor.flush_train_data_dump.remote(**options)
+                for actor in self._advantage_actors
+            )
         )
 
     async def _run_advantage_stage(self, request: AdvantageRequest) -> AdvantageOutcome:

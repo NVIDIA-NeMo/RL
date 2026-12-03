@@ -1291,6 +1291,30 @@ class TestSetup:
         patched_factories["_build_clusters"].assert_not_called()
         patched_factories["_build_trainer"].assert_not_called()
 
+    def test_restart_guard_enforces_only_with_windowed_megatron(self):
+        from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
+            RestartBatchGuardConfig,
+        )
+
+        mc = _make_master_config()
+        guard = RestartBatchGuardConfig()
+        mc.async_rl.restart_batch_guard = guard
+        validate_single_controller_config(mc)
+        guard.discard_long = True
+        with pytest.raises(ValueError, match="windowed sampler and the Megatron"):
+            validate_single_controller_config(mc)
+        mc.async_rl.sampler = WindowedSamplerConfig()
+        with pytest.raises(ValueError, match="windowed sampler and the Megatron"):
+            validate_single_controller_config(mc)
+        mc = _make_master_config(
+            megatron_enabled=True, sampler_cfg=WindowedSamplerConfig()
+        )
+        mc.async_rl.restart_batch_guard = guard
+        validate_single_controller_config(mc)
+        mc.async_rl.restart_discard_batches = 1
+        with pytest.raises(ValueError, match="Choose conditional"):
+            validate_single_controller_config(mc)
+
     def test_restart_discard_requires_an_ungated_sampler(self):
         mc = _make_master_config()
         mc.async_rl.restart_discard_batches = 1
