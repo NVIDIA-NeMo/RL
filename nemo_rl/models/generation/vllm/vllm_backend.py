@@ -1163,6 +1163,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         kv_cache_dtype = str(kv_cache_dtype).lower()
         return kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
 
+    def _supports_fp8_kv_cache_refit(self, transport: WeightUpdateTransport) -> bool:
+        """Whether this reload path also owns the attention-scale lifecycle."""
+        return False
+
     @staticmethod
     def _split_policy_and_draft_weights(
         weights: list[tuple[str, torch.Tensor]],
@@ -1720,8 +1724,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if not (uses_unquantized_trtllm or uses_native_mxfp8_linear):
             return
 
-        if transport in ("ipc", "collective", "nccl_reshard") and (
-            self._uses_fp8_kv_cache()
+        if (
+            transport in ("ipc", "collective", "nccl_reshard")
+            and self._uses_fp8_kv_cache()
+            and not self._supports_fp8_kv_cache_refit(transport)
         ):
             raise RuntimeError(
                 "Native layerwise refit does not support an FP8 KV cache "
