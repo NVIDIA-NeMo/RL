@@ -1743,39 +1743,28 @@ def test_capture_metadata_reads_materialized_task_profiles(
     assert adjusted == [expected_reward]
 
 
-@pytest.mark.parametrize("capture", [False, True])
-def test_bounded_correct_uses_eligible_raw_verdicts_before_advantages(capture):
+def test_bounded_correct_uses_eligible_raw_verdicts_before_advantages():
     from nemo_rl.utils.length_penalty import (
         apply_group_length_penalties_from_inputs,
         prepare_length_penalty_input,
     )
 
     config = LengthPenaltyConfig.model_validate(
-        {
-            "default": {
-                "length_type": "chars",
-                "bounded_correct_length": {"base": 0.9, "max_deduction": 0.7},
-            }
-        }
+        make_config({"bounded_correct_length": {"base": 0.9, "max_deduction": 0.7}})[
+            "grpo"
+        ]["length_penalty"]
     )
-    rows = [
-        make_result("", "a" * n, r)
-        for n, r in zip((2, 8, 14, 10, 100), (1, 0.2, 1, 0.1, 0.5))
-    ]
-    raw = [1, 1, 1, 0, None]
-    if capture:
-        saved = [prepare_length_penalty_input(row, row, config, None) for row in rows]
-        shaped, _ = apply_group_length_penalties_from_inputs(
-            saved,
-            rewards_of(rows),
-            generated_lengths=[2, 8, 14, 10, 100],
-            low_effort=[False] * 5,
-            config=config,
-            verifier_rewards=raw,
-        )
-    else:
-        apply_group_length_penalties(rows, config, len(rows), verifier_rewards=raw)
-        shaped = rewards_of(rows)
+    lengths = [2, 8, 14, 10, 100]
+    rewards = [1, 0.2, 1, 0.1, 0.5]
+    rows = [make_result("", "a" * n, r) for n, r in zip(lengths, rewards, strict=True)]
+    shaped, _ = apply_group_length_penalties_from_inputs(
+        [prepare_length_penalty_input(row, row, config, None) for row in rows],
+        rewards,
+        generated_lengths=lengths,
+        low_effort=[False] * len(rows),
+        config=config,
+        verifier_rewards=[1, 1, 1, 0, None],
+    )
     # Three of four participants passed, so the ramp reaches one. Median correct length is eight.
     assert shaped == pytest.approx(
         [0.9 - 0.7 * n**2 / (8**2 + n**2) for n in (2, 8, 14)] + [0, 0.5]

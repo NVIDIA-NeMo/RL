@@ -181,16 +181,13 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
             if default is None and override.bounded_correct_length is None:
                 profile.pop("bounded_correct_length", None)
                 continue
-            # The agent inherits both outer settings (enabled, length_type) and
-            # nested bounded parameters. Only explicit overrides survive a reload.
-            for field in profile.keys() - override.model_fields_set:
-                del profile[field]
-            if (bounded := profile.get("bounded_correct_length")) is not None:
-                assert override.bounded_correct_length is not None
-                for field in (
-                    bounded.keys() - override.bounded_correct_length.model_fields_set
-                ):
-                    del bounded[field]
+            # Keep the caller's field selection, but persist only explicit overrides.
+            include: dict[str, Any] = dict.fromkeys(profile, True)
+            if isinstance(bounded := profile.get("bounded_correct_length"), dict):
+                include["bounded_correct_length"] = set(bounded)
+            rules["agent_overrides"][name] = override.model_dump(
+                include=include, exclude_unset=True
+            )
         return rules
 
     def resolved_defaults(self) -> dict[str, Any]:
@@ -1389,17 +1386,12 @@ def _resolve_agent_params(
         return dict(defaults)
 
     # Only keys the user set under the override replace ``default``.
-    merged = dict(defaults)
     updates = overrides.model_dump(exclude_unset=True)
-    if (
-        defaults["bounded_correct_length"] is not None
-        and updates.get("bounded_correct_length") is not None
-    ):
+    if (bounded := updates.get("bounded_correct_length")) is not None:
         updates["bounded_correct_length"] = (
-            defaults["bounded_correct_length"] | updates["bounded_correct_length"]
-        )
-    merged.update(updates)
-    return merged
+            defaults["bounded_correct_length"] or {}
+        ) | bounded
+    return defaults | updates
 
 
 def _zmad_local_outliers(
