@@ -44,7 +44,7 @@ def special_roles(tokenizer: PreTrainedTokenizerFast) -> dict[str, int | None]:
 
 
 def hard_special_ids(tokenizer: PreTrainedTokenizerFast) -> set[int]:
-    """Include hard added specials without excluding ordinary added tokens."""
+    """Return ``all_special_ids`` plus the IDs of added tokens flagged ``special``."""
     return set(tokenizer.all_special_ids) | {
         token_id
         for token_id, token in tokenizer.added_tokens_decoder.items()
@@ -186,8 +186,8 @@ def build_subtoks_table(
         max_subtokens: Positive maximum chain length; longer events are unmapped.
 
     Returns:
-        Integer tensors ``subtoks[V_source, max_subtokens]`` and
-        ``lengths[V_source]``, ready for the CSD loss table loader.
+        int64 tensors ``subtoks[len(source), max_subtokens]`` (unused entries
+        -1) and ``lengths[len(source)]`` (0 for an unmapped row).
     """
     if max_subtokens < 1:
         raise ValueError("max_subtokens must be positive")
