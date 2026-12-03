@@ -47,7 +47,9 @@ from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
+    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -61,6 +63,7 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -473,29 +476,6 @@ class GenerationRouterConfig(BaseModel, extra="allow"):
                 "Gym raises its own retry ceiling on each attempt, so returning one "
                 "would make it retry forever -- exactly the hang the router exists to "
                 "prevent. Use a 4xx outside that set, e.g. 409."
-            )
-        return self
-
-
-class WatchdogConfig(BaseModel, extra="allow"):
-    """Last-resort detection for stalls that no other layer catches."""
-
-    # How often the watchdog task runs its checks.
-    interval_s: PositiveFloat = 30.0
-    # Rollouts in flight but none committed for this long counts as a stall.
-    stall_timeout_s: PositiveFloat = 600.0
-    # Whether a detected stall only reports, or ends the run.
-    stall_action: Literal["warn", "abort"] = "warn"
-    # Poll NeMo-Gym's own RunHelper for dead subprocess servers each tick.
-    gym_subprocess_check: bool = True
-
-    @model_validator(mode="after")
-    def _check_consistent(self) -> "WatchdogConfig":
-        if self.stall_timeout_s <= self.interval_s:
-            raise ValueError(
-                f"async_rl.stall_watchdog.stall_timeout_s ({self.stall_timeout_s}) must be "
-                f"> interval_s ({self.interval_s}); otherwise the watchdog reports a "
-                "stall before it has had a chance to observe one."
             )
         return self
 
@@ -2211,6 +2191,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     )
     _validate_algo_settings(master_config)
     _validate_automodel_single_controller_config(master_config)
+    _validate_fused_linear_logprobs_config(master_config.policy)
 
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
@@ -2346,15 +2327,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
             )
 
-        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
-        if megatron_cfg.get("enabled") and megatron_cfg.get(
-            "use_fused_linear_logprobs"
-        ):
+        if uses_fused_linear_logprobs(master_config.policy):
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
                 "need vocabulary logits; disable "
                 "policy.megatron_cfg.use_fused_linear_logprobs"
             )
+        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
         if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
             raise ValueError(
                 "loss_fn.score_centering reads the packed logits again; disable "

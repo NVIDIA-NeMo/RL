@@ -65,6 +65,7 @@ from nemo_rl.algorithms.grpo import (
     _save_async_replay_buffer_checkpoint,
     _shutdown_completed_nemo_gym_startup,
     _startup_pipeline_ready,
+    _validate_fused_linear_logprobs_config,
     _validate_multimodal_dedup_capability,
     _validate_seq_logprob_error_in_loss,
     _validate_use_kl_in_reward_compat,
@@ -76,6 +77,7 @@ from nemo_rl.algorithms.grpo import (
     grpo_train,
     refit_policy_generation,
     setup,
+    uses_fused_linear_logprobs,
     validate,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
@@ -8767,6 +8769,62 @@ def test_single_forward_rejects_unsupported_configs(
                 setattr(obj, key, value)
     with pytest.raises(ValueError, match=message):
         _validate_seq_logprob_error_in_loss(config)
+
+
+def _fused_linear_logprobs_policy(**generation: Any) -> dict[str, Any]:
+    return {
+        "megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True},
+        "sequence_packing": {"enabled": False},
+        "generation": {"top_k": None, "top_p": 1.0, "temperature": 1.0, **generation},
+    }
+
+
+@pytest.mark.parametrize(
+    ("megatron_cfg", "expected"),
+    [
+        ({"enabled": True, "use_fused_linear_logprobs": True}, True),
+        ({"enabled": True, "use_fused_linear_logprobs": False}, False),
+        ({"enabled": True}, False),
+        ({"enabled": False, "use_fused_linear_logprobs": True}, False),
+        (None, False),
+    ],
+)
+def test_uses_fused_linear_logprobs(megatron_cfg, expected):
+    policy = _fused_linear_logprobs_policy()
+    if megatron_cfg is None:
+        del policy["megatron_cfg"]
+    else:
+        policy["megatron_cfg"] = megatron_cfg
+    assert uses_fused_linear_logprobs(policy) is expected
+
+
+def test_fused_linear_logprobs_config_accepts_supported_settings():
+    _validate_fused_linear_logprobs_config(_fused_linear_logprobs_policy())
+
+
+@pytest.mark.parametrize(
+    ("generation", "packing", "message"),
+    [
+        ({}, True, "policy.sequence_packing.enabled"),
+        ({"top_k": 20}, False, "top-k/top-p training-time filtering"),
+        ({"top_p": 0.9}, False, "top-k/top-p training-time filtering"),
+        ({"temperature": 0.7}, False, "policy.generation.temperature != 1.0"),
+    ],
+)
+def test_fused_linear_logprobs_config_rejects_unsupported_settings(
+    generation, packing, message
+):
+    policy = _fused_linear_logprobs_policy(**generation)
+    policy["sequence_packing"]["enabled"] = packing
+    with pytest.raises(ValueError, match=message):
+        _validate_fused_linear_logprobs_config(policy)
+
+
+def test_fused_linear_logprobs_config_skips_unfused_policy():
+    policy = _fused_linear_logprobs_policy(top_k=20, temperature=0.7)
+    policy["megatron_cfg"]["use_fused_linear_logprobs"] = False
+    policy["sequence_packing"]["enabled"] = True
+    _validate_fused_linear_logprobs_config(policy)
 
 
 def test_validate_use_kl_in_reward_rejects_force_on_policy_ratio():
