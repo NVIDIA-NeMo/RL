@@ -52,16 +52,16 @@ class DynamoFrontendArgs(BaseModel, extra="forbid"):
     # Entries are allocated as sessions start and reaped after the TTL, so the cap
     # only bounds memory; a large run holds more sessions than Dynamo's own 65,536.
     session_affinity_max_entries: PositiveInt = 16_777_216
-    # Seconds a router remembers which engine it sent a prompt to, so the other
-    # samples of that prompt go to the same engine and share the prompt's KV
-    # blocks (Dynamo's --router-predicted-ttl-secs). A router remembers only its
-    # own decisions, so NeMo-Gym then sends every sample of a prompt to one
-    # frontend. None disables it.
+    # Seconds a router remembers which engine it sent a prompt to, so it prefers
+    # that engine for the prompt's other samples, which can then share the
+    # prompt's KV blocks (Dynamo's --router-predicted-ttl-secs). A router
+    # remembers only its own decisions, so NeMo-Gym then sends every sample of a
+    # prompt to one frontend. None disables it.
     prompt_group_affinity_ttl_secs: PositiveInt | None = None
     # Frontends, spread round-robin over the generation nodes, each with its own
     # router. More than one adds --router-replica-sync; with router_mode kv, every
     # router then sees the requests the others have in flight. NeMo-Gym keeps each
-    # session on one, or with prompt_group_affinity_ttl_secs each prompt's samples.
+    # session on one.
     num_frontends: PositiveInt = 1
     # Processes that render NeMo-Gym's chat calls and build their replies (the
     # checkpoint's template, tokenizer, HF processor and vLLM's parsers); each
@@ -127,7 +127,7 @@ def dynamo_cfg(generation_config: Mapping[str, Any]) -> DynamoCfg:
 
 
 def prompt_group_affinity_enabled(generation_config: Mapping[str, Any]) -> bool:
-    """Whether Dynamo keeps a prompt's samples on one engine (``prompt_group_affinity_ttl_secs``)."""
+    """Whether a Dynamo run sets ``frontend_args.prompt_group_affinity_ttl_secs``."""
     return (
         dynamo_enabled(generation_config)
         and dynamo_cfg(generation_config).frontend_args.prompt_group_affinity_ttl_secs

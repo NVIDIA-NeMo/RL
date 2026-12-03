@@ -22,7 +22,11 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     check_top_p_has_top_k,
     need_top_k_or_top_p_filtering,
 )
-from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
+from nemo_rl.models.generation.dynamo.config import (
+    dynamo_cfg,
+    dynamo_enabled,
+    prompt_group_affinity_enabled,
+)
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
@@ -171,15 +175,15 @@ def configure_generation_config(
             "true, so it would be ignored. Set policy.generation.dynamo=true to "
             "serve generation through Dynamo, or remove dynamo_cfg."
         )
-    if (
-        dynamo_enabled(config)
-        and config["backend"] != "vllm"
-        and dynamo_cfg(config).frontend_args.prompt_group_affinity_ttl_secs is not None
+    if prompt_group_affinity_enabled(config) and (
+        config["backend"] != "vllm"
+        or config["vllm_cfg"].get("enable_prefix_caching") is False
     ):
         raise ValueError(
             "policy.generation.dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs "
-            "is supported with vLLM engines only (policy.generation.backend=vllm), "
-            f"not backend={config['backend']!r}."
+            "needs vLLM engines with prefix caching: the samples of a prompt share "
+            "its KV blocks only on such an engine. Set policy.generation.backend=vllm "
+            "and do not set policy.generation.vllm_cfg.enable_prefix_caching=false."
         )
     if not is_eval and sampler_replay_enabled(config):
         # Only vLLM returns the processed top-K log-probs replay reads; say so
@@ -224,18 +228,7 @@ def configure_generation_config(
         config["vllm_cfg"].setdefault("load_format", "auto" if is_eval else "dummy")
         if dynamo_enabled(config):
             # Validate before any Ray allocation.
-            frontend_args = dynamo_cfg(config).frontend_args
-            if (
-                frontend_args.prompt_group_affinity_ttl_secs is not None
-                and config["vllm_cfg"].get("enable_prefix_caching") is False
-            ):
-                raise ValueError(
-                    "policy.generation.dynamo_cfg.frontend_args."
-                    "prompt_group_affinity_ttl_secs sends the samples of a prompt "
-                    "to one engine so they share the prompt's KV blocks, and an "
-                    "engine shares none with "
-                    "policy.generation.vllm_cfg.enable_prefix_caching=false."
-                )
+            dynamo_cfg(config)
             if config["vllm_cfg"].get("http_server_api_key_required"):
                 raise ValueError(
                     "policy.generation.vllm_cfg.http_server_api_key_required is not "

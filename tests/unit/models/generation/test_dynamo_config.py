@@ -155,15 +155,9 @@ def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
             _vllm_config(
                 dynamo=True,
                 dynamo_cfg={"frontend_args": {"prompt_group_affinity_ttl_secs": 30}},
-                vllm_cfg={
-                    "async_engine": True,
-                    "max_model_len": 512,
-                    "tensor_parallel_size": 1,
-                    "expert_parallel_size": 1,
-                    "enable_prefix_caching": False,
-                },
+                vllm_cfg={"enable_prefix_caching": False},
             ),
-            "enable_prefix_caching=false",
+            "needs vLLM engines with prefix caching",
         ),
         # The setting is for vLLM engines.
         (
@@ -172,7 +166,7 @@ def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
                 dynamo=True,
                 dynamo_cfg={"frontend_args": {"prompt_group_affinity_ttl_secs": 30}},
             ),
-            "vLLM engines only",
+            "needs vLLM engines with prefix caching",
         ),
     ],
 )

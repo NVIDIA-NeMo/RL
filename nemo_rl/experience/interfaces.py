@@ -62,30 +62,6 @@ RETAINED_TASK_INDICES_KEY = "retained_task_indices"
 TRAINED_TASK_INDICES_KEY = "trained_task_indices"
 
 
-def nemo_gym_model_sampling(
-    *,
-    temperature: float,
-    top_p: float,
-    max_output_tokens: int,
-    endpoint_key: str | None,
-) -> dict[str, Any]:
-    """Build a row's ``_ng_model_sampling``: what Gym applies to the trained agent's model calls.
-
-    ``endpoint_key`` is the row's prompt group when
-    ``dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs`` is set: Gym then
-    sends every call that carries it to one Dynamo frontend. None leaves Gym
-    picking a frontend or engine per rollout.
-    """
-    sampling: dict[str, Any] = {
-        "temperature": temperature,
-        "top_p": top_p,
-        "max_output_tokens": max_output_tokens,
-    }
-    if endpoint_key is not None:
-        sampling["endpoint_key"] = endpoint_key
-    return sampling
-
-
 @dataclass
 class Completion:
     """A single generated completion for one prompt."""
