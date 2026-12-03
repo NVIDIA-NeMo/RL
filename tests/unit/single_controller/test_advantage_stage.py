@@ -44,7 +44,10 @@ from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
 from nemo_rl.algorithms.metric_utils import REWARD_KEY
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+from nemo_rl.algorithms.reward_functions import (
+    RewardShapingConfig,
+    apply_reward_shaping,
+)
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
@@ -66,9 +69,9 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     reduce_advantage_pump_metrics,
 )
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
-from nemo_rl.data.llm_message_utils import decompose_message_log
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import GROUP_ID_TAG, GROUP_TOKEN_MEAN_WEIGHT
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.rpc_guard import assert_metadata_only
 from nemo_rl.utils.timer import Timer
@@ -528,7 +531,7 @@ class _RowStore:
     def put_samples(self, *, sample_ids, fields, **kwargs) -> None:
         for row, sid in enumerate(sample_ids):
             for name in fields.keys():
-                self.rows[sid][name] = fields[name][row].clone()
+                self.rows.setdefault(sid, {})[name] = fields[name][row].clone()
 
 
 def _rows() -> dict[str, dict[str, torch.Tensor]]:
@@ -1043,46 +1046,36 @@ def _run_with_shaping(
     return store, advantages, metrics
 
 
-def test_token_mask_sum_is_the_response_token_length() -> None:
-    """The invariant the SC path's reward shaping rests on.
+def test_reward_shaping_length_agrees_on_v1_and_v2() -> None:
+    """v1 counts generated assistant tokens; v2 passes token_mask.sum(-1). Must agree."""
 
-    v1 reads ``response_token_lengths`` off a column that only the TQ-sync
-    producer writes; the SC stage derives the same number from ``token_mask``,
-    which it already fetches. Both mark the same predicate -- an assistant turn
-    carrying generation_logprobs -- so this pins the two definitions together.
-    A change to either function that breaks it would otherwise surface as
-    silently wrong penalties, with no column and no error to point at.
-    """
-    # One prompt-history assistant turn (no generation_logprobs, must NOT
-    # count), one user turn, and two generated turns of 3 and 2 tokens.
-    message_log = [
-        {"role": "user", "content": "q", "token_ids": torch.arange(4)},
-        {"role": "assistant", "content": "history", "token_ids": torch.arange(5)},
-        {
-            "role": "assistant",
-            "content": "gen",
-            "token_ids": torch.arange(3),
-            "generation_logprobs": torch.zeros(3),
-        },
-        {"role": "user", "content": "follow up", "token_ids": torch.arange(2)},
-        {
-            "role": "assistant",
-            "content": "gen2",
-            "token_ids": torch.arange(2),
-            "generation_logprobs": torch.zeros(2),
-        },
-    ]
-    batch = [message_log]
-    decomposed = decompose_message_log(batch)
-    # Mutates in place, and must run after decompose: its generation_logprobs
-    # backfill is what the decompose docstring warns about.
-    add_grpo_token_loss_masks_and_generation_logprobs(batch)
+    def turn(role: str, n: int, generated: bool = False) -> dict:
+        extra = {"generation_logprobs": torch.zeros(n)} if generated else {}
+        return {"role": role, "content": "", "token_ids": torch.arange(n), **extra}
 
-    token_loss_mask_total = sum(
-        int(message["token_loss_mask"].sum()) for message in message_log
+    # The history assistant turn has no generation_logprobs: only 3 + 2 tokens count.
+    log = [turn("user", 4), turn("assistant", 5), turn("assistant", 3, True)]
+    log += [turn("user", 2), turn("assistant", 2, True)]
+    cfg = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=2,
+        overlong_buffer_penalty=1,
+        max_response_length=4,
     )
-    assert int(decomposed["response_token_lengths"][0]) == 5
-    assert token_loss_mask_total == 5
+    # v1 reads the log before the loss-mask helper backfills generation_logprobs.
+    v1 = apply_reward_shaping(
+        BatchedDataDict({"total_reward": torch.ones(1), "message_log": [log]}), cfg
+    )["total_reward"]
+    add_grpo_token_loss_masks_and_generation_logprobs([log])
+    lengths = torch.cat([m["token_loss_mask"] for m in log]).sum(dim=-1, keepdim=True)
+    v2 = apply_reward_shaping(
+        BatchedDataDict(
+            {"total_reward": torch.ones(1), "response_token_lengths": lengths}
+        ),
+        cfg,
+    )["total_reward"]
+    torch.testing.assert_close(v1, torch.tensor([-0.5]))  # 1 - (5 - 2) / 2
+    torch.testing.assert_close(v2, v1)
 
 
 def _run_ppo_stage(store: _RowStore, algo: PPOConfig) -> dict[str, torch.Tensor]:

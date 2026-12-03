@@ -19,10 +19,15 @@ pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 
 from responses_api_models.vllm_model.tests import test_framework_context as gym
 
+from nemo_rl.algorithms.grpo import RewardPenaltyConfig
 from nemo_rl.data_plane.schema import ROLLOUT_METRICS
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
 from nemo_rl.environments.call_selection import select_captured_calls
-from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
+from nemo_rl.experience.reward_penalties import (
+    RewardChecks,
+    RewardLogContext,
+    compute_reward_checks,
+)
 from nemo_rl.experience.rollout_reassembler import (
     ActionOutputFlags,
     RolloutReassembler,
@@ -277,12 +282,11 @@ def test_forest_restart_retains_selection_terminal_and_once_only_loss(
         prompt_idx=7,
         canonical_sample_ids=sample_ids,
         logical_selections=[attempt.logical_selection],
-        execution_row_multiple=4,
         reward_checks=reward_checks,
         reward_log_contexts=log_contexts,
     )
     assert result.meta is not None
-    assert result.meta.size == ((expected_rows + 3) // 4) * 4
+    assert result.meta.size == expected_rows
     assert result.total_row_count == result.valid_row_count == expected_rows
     selected = (
         records if policy == "all_captured" else [records[i] for i in accepted_indices]
@@ -461,7 +465,6 @@ def test_subagent_failures_reach_final_training_rows(
         prompt_idx=99,
         canonical_sample_ids=["group_g0"],
         logical_selections=[processed["logical_selection"]],
-        execution_row_multiple=4,
     )
     selected = (
         records
@@ -474,11 +477,9 @@ def test_subagent_failures_reach_final_training_rows(
     # Termination rates count the rollout once, not once per segment row.
     assert result.metrics["finalize/truncated_count"] == float(truncated and not masked)
     if result.meta is not None:
-        for key, tag in zip(result.meta.sample_ids, result.meta.tags, strict=True):
+        for key in result.meta.sample_ids:
             row = forest.plane.rows["canonical", key]
-            assert row["truncated"].item() == (
-                truncated and not tag["is_execution_padding"]
-            )
+            assert row["truncated"].item() == truncated
     assert {key for partition, key in forest.plane.rows if partition == "staged"} == (
         {"attempt/lost"} if pending else set()
     )
@@ -541,7 +542,6 @@ def test_unsuccessful_selected_completion_masks_the_owner(
         prompt_idx=99,
         canonical_sample_ids=["group_g0"],
         logical_selections=[processed["logical_selection"]],
-        execution_row_multiple=4,
     )
     assert result.valid_row_count == 0
     assert_loss_once(forest, [], records)
@@ -762,6 +762,32 @@ def test_all_captured_never_guesses_scored_terminal(forest, contradictory):
         asyncio.run(
             env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, result)
         )
+
+
+@pytest.mark.parametrize("final_text,empty", [("Done.", False), ("", True)])
+def test_forest_text_checks_read_the_scored_response(forest, final_text, empty):
+    # Forest results keep scalar fields only, so the text checks must be taken
+    # from the scored response before it is dropped.
+    records, replies = forest.capture([None, 0])
+    env = _env(forest.harness)
+    env._selection_policy = "all_captured"
+    result = ordinary(replies)
+    result["reward"] = 1.0
+    result["response"]["output"].append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": final_text}],
+        }
+    )
+    processed = asyncio.run(
+        env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, result)
+    )
+    assert "response" not in processed["full_result"]
+    assert processed["scored_text_checks"] == (False, empty)
+    checks = compute_reward_checks({}, None, processed["scored_text_checks"])
+    assert checks.empty_final_answer is empty
+    assert not checks.duplicated_reasoning
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -1027,14 +1053,12 @@ def test_incomplete_history_masks_only_its_owner(
         prompt_idx=99,
         mask_sample=(False, False),
         logical_selections=tuple(item["logical_selection"] for item in processed),
-        execution_row_multiple=4,
     )
     cleanup_ids = request.cleanup_sample_ids
     actor = object.__new__(RolloutReassemblerActor.__ray_metadata__.modified_class)
     actor._finalizer = forest.finalizer
     result = actor.finalize(request)
     assert result.meta is not None and not result.dropped
-    assert result.meta.size == 4
     assert tuple(result.meta.sample_ids) == cleanup_ids
     assert result.valid_row_count == (1 if incomplete else 2)
     assert result.metrics["finalize/selection_not_closed_rollouts"] == int(incomplete)
@@ -1051,7 +1075,7 @@ def test_incomplete_history_masks_only_its_owner(
             assert row["generation_logprobs"][0, :length].tolist() == reference.logprobs
             assert row["total_reward"].item() == 0.75
             assert row["sample_mask"].item() == 1
-        elif incomplete or tag["is_execution_padding"]:
+        elif incomplete:
             assert row["sample_mask"].item() == 0
             assert row["token_mask"].count_nonzero().item() == 0
     assert_loss_once(
@@ -1299,12 +1323,11 @@ def test_forest_shaping_and_observations_are_per_owner(
         prompt_idx=99,
         canonical_sample_ids=["group_g0"],
         logical_selections=[selection(records)],
-        execution_row_multiple=4,
         reward_checks=[RewardChecks(False, False, True)],
         reward_log_contexts=[RewardLogContext("test-agent", None)],
     )
     assert result.valid_row_count == 3
-    assert len(result.meta.sample_ids) == 4
+    assert len(result.meta.sample_ids) == 3
     assert len(result.reward_observations) == 1
     observation = result.reward_observations[0]
     assert observation.sample_id == "group_g0"
@@ -1318,16 +1341,10 @@ def test_forest_shaping_and_observations_are_per_owner(
     assert result.reward_original == [1.0]
     assert result.loss_multiplier == 1.0
     assert result.metrics[f"finalize/effort/low/{scored_index + 1}"] == 1
-    for key in result.meta.sample_ids[:3]:
+    for key in result.meta.sample_ids:
         assert forest.plane.rows["canonical", key][
             "total_reward"
         ].item() == pytest.approx(2.0 - (scored_index + 1) / 10)
-    assert (
-        forest.plane.rows["canonical", result.meta.sample_ids[-1]][
-            "total_reward"
-        ].item()
-        == 0
-    )
 
 
 def test_ordinary_finalize_carries_nondefault_voting_fields(
@@ -1383,6 +1400,62 @@ def test_ordinary_finalize_carries_nondefault_voting_fields(
     assert result.loss_multiplier == 0.5
 
 
+_UNWANTED = 54321
+
+
+@pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
+@pytest.mark.parametrize("hit", [None, "scored", "other", "both"])
+def test_forest_penalty_scope_combines_segment_token_checks(
+    forest: ForestCapture,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    hit: str | None,
+) -> None:
+    # Calls 0-1 form the scored segment; call 2 opens an independent root.
+    complete = gym.RolloutTokenCapture.complete_call
+    completed: list[None] = []
+    hit_calls = {None: (), "scored": (2,), "other": (3,), "both": (2, 3)}[hit]
+
+    def tagged_completion(capture: Any, active: Any, **kwargs: Any) -> Any:
+        completed.append(None)
+        if len(completed) in hit_calls:
+            kwargs["generated_token_ids"] = [_UNWANTED] * len(
+                kwargs["generated_token_ids"]
+            )
+        return complete(capture, active, **kwargs)
+
+    monkeypatch.setattr(gym.RolloutTokenCapture, "complete_call", tagged_completion)
+    records, _ = forest.capture([None, 0, None])
+    forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [_UNWANTED]}
+    )
+    forest.finalizer._forest_penalty_scope = scope
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt(records, terminal=records[1])],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[selection(records)],
+    )
+    penalized = hit in ("scored", "both") or (
+        hit == "other" and scope == "all_segments"
+    )
+    assert result.valid_row_count == 2
+    assert [obs.reward for obs in result.reward_observations] == [
+        0.0 if penalized else 1.0
+    ]
+    for key in result.meta.sample_ids:
+        assert forest.plane.rows["canonical", key]["total_reward"].item() == (
+            0.0 if penalized else 1.0
+        )
+    # Counted once per owner, however many segments hit.
+    assert result.metrics["finalize/penalty_count/unwanted_token"] == float(penalized)
+
+
 def test_publication_identity_drift_preserves_staging(forest, monkeypatch):
     records, _ = forest.capture([None, 0, None])
     original = forest.finalizer._finalize_logical_rows
@@ -1408,7 +1481,7 @@ def test_publication_identity_drift_preserves_staging(forest, monkeypatch):
     ],
 )
 @pytest.mark.parametrize("masked", [False, True])
-def test_capture_lengths_count_unique_generations_before_padding(
+def test_capture_lengths_count_unique_generations(
     forest: ForestCapture, parents: list[int | None], omitted: int | None, masked: bool
 ) -> None:
     records, _ = forest.capture(parents)
@@ -1423,10 +1496,9 @@ def test_capture_lengths_count_unique_generations_before_padding(
         prompt_idx=0,
         canonical_sample_ids=["group_g0"],
         logical_selections=[selection(selected)],
-        execution_row_multiple=4,
         reward_log_contexts=[RewardLogContext("agent", None)],
     )
-    assert result.meta is not None and result.meta.size == 4
+    assert result.meta is not None
     assert ROLLOUT_METRICS not in result.meta.extra_info
     metrics = result.token_metrics
     # This harness generates exactly one token per model call. Contexts and

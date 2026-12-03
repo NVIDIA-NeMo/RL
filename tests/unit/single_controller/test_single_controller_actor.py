@@ -73,6 +73,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     AsyncRLConfig,
+    ForestConfig,
+    ForestConfigDisabled,
     MasterConfig,
     TokenCaptureConfig,
     logprob_passes_required,
@@ -257,6 +259,7 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         restored_from_rollout_snapshot=False,
         ppo_group_multiple=1,
         ppo_min_remaining_groups=0,
+        forest_step_row_multiple=1,
         trainer_warmup_kwargs=None,
     )
     args.update(overrides)
@@ -385,7 +388,9 @@ def test_ppo_chunk_alignment_skips_group_counts_under_forest(forest: bool) -> No
         policy=packed,
         value=packed,
         async_rl=AsyncRLConfig(min_groups_for_streaming_train=4),
-        token_capture=TokenCaptureConfig.model_construct(forest_training=forest),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
     )
     if forest:
         assert resolve_ppo_chunk_alignment(config, 4, 4) == (1, 2)
@@ -444,7 +449,9 @@ def _grpo_chunk_cap_config(
             "sequence_packing": {"enabled": sequence_packing},
         },
         token_capture=TokenCaptureConfig.model_construct(
-            forest_training=forest_training
+            forest=ForestConfig(enabled=True)
+            if forest_training
+            else ForestConfigDisabled()
         ),
         async_rl=AsyncRLConfig(
             min_groups_for_streaming_train=2,
@@ -512,8 +519,8 @@ def test_grpo_ignores_microbatch_sizes_when_the_consumer_bins_its_own(
     validate_grpo_chunk_cap_alignment(config, 2)
 
 
-def test_forest_is_exempt_because_its_groups_are_padded_to_execution_rows() -> None:
-    """Forest's producer pads each group to the policy execution row multiple.
+def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> None:
+    """Forest pads each training batch to the policy execution row multiple.
 
     Its logical group count is therefore not its physical row count, so the
     sample arithmetic this guard does would be measuring the wrong thing.
@@ -2666,6 +2673,8 @@ def _train_pump_controller(*, sampler) -> object:
         rollout_recovery=SimpleNamespace(generation_prefix_cuts_enabled=False),
     )
     ctrl._algo_cfg = ctrl._master_config.grpo
+    # Only __init__ sets this; 1 means no step padding.
+    ctrl._forest_step_row_multiple = 1
     ctrl._message_level_advantage_penalties_enabled = False
     ctrl._async_cfg = SimpleNamespace(
         min_groups_for_streaming_train=1,
@@ -5331,7 +5340,7 @@ def test_streaming_ppo_aligns_complete_groups_to_both_model_dp_sizes(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
-                token_capture=SimpleNamespace(forest_training=False),
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             policy_dp,
             value_dp,
@@ -5386,7 +5395,7 @@ def test_streaming_ppo_rejects_unshardable_full_batch_during_setup(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
-                token_capture=SimpleNamespace(forest_training=False),
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             8,
             4,
@@ -6113,7 +6122,7 @@ def test_advantage_stage_over_length_prompts_never_vote(policy: str) -> None:
     An over-length prompt reaches the data plane with ``sample_mask`` 0 (the
     dataset's ``loss_multiplier``). It never votes under either policy, so
     Reinforce++ normalizes over the trainable rows only and gives them
-    ``[1, -1]``, as the legacy and TransferQueue trainers do.
+    ``[1, -1]``, as the legacy trainers do.
     """
     cfg = GRPOConfig(
         masked_reward_policy=policy,
