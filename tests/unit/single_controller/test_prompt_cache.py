@@ -24,7 +24,7 @@ from nemo_rl.data.prompt_cache_dataloader import PromptCacheDataLoader
 from nemo_rl.experience.prompt_cache import PromptCache, PromptCacheConfig
 
 
-def make_loader(config, *, count=8, shuffle=False):
+def make_loader(config, *, count=8, shuffle=False, batch_size=4):
     dataset = [
         {
             "idx": i,
@@ -38,7 +38,7 @@ def make_loader(config, *, count=8, shuffle=False):
     ]
     return PromptCacheDataLoader(
         dataset,
-        batch_size=4,
+        batch_size=batch_size,
         collate_fn=rl_collate_fn,
         seed=7,
         cache_config=config,

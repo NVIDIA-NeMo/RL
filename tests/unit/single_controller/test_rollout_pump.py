@@ -20,6 +20,7 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -64,6 +65,7 @@ from nemo_rl.experience.prompt_cache import PromptCacheConfig
 from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome
 from nemo_rl.experience.rollout_reassembler import FinalizedGroup
 from nemo_rl.experience.rollout_recovery import (
+    PromptRef,
     RolloutRecoveryLedger,
     RolloutRecoveryState,
 )
@@ -615,9 +617,15 @@ def _pump_controller(
     return ctrl
 
 
-@pytest.mark.parametrize("already_cached", [True, False])
-def test_unbounded_cache_finishes_when_no_replacement_draws_remain(already_cached):
-    loader = make_loader(PromptCacheConfig(probability_curve=((0, 1), (1, 0))), count=4)
+@pytest.mark.parametrize(
+    ("already_cached", "count"), [(True, 4), (False, 4), (True, 1)]
+)
+def test_unbounded_cache_finishes_when_no_replacement_draws_remain(
+    already_cached, count
+):
+    loader = make_loader(
+        PromptCacheConfig(probability_curve=((0, 1), (1, 0))), count=count
+    )
     cache = loader.prompt_cache
     if already_cached:
         for index in range(len(loader.dataset)):
@@ -643,10 +651,71 @@ def test_unbounded_cache_finishes_when_no_replacement_draws_remain(already_cache
     assert ctrl._rollout_exhausted.is_set()
     if already_cached:
         manager.generate_and_push.assert_not_awaited()
-        assert telemetry[-1]["cached_groups"] == 2 * len(loader.dataset)
+        assert telemetry[-1]["cached_groups"] == 2 * len(loader) * loader.batch_size
     else:
         assert manager.generate_and_push.await_count > 0
         assert telemetry[-1]["cached_groups"] >= 2
+
+
+def test_cache_rescans_after_tracked_filter_publishes_its_grade() -> None:
+    loader = make_loader(PromptCacheConfig(probability_curve=((0, 1), (1, 0))), count=4)
+    cache = loader.prompt_cache
+    for index in range(len(loader.dataset)):
+        observe(cache, index)
+    manager = MagicMock()
+    manager.prompt_cache = cache
+    manager.discard_prompt_group.side_effect = lambda cut, group: (
+        RolloutManager.discard_prompt_group(manager, cut, group)
+    )
+    manager.reserve_prompt_group.side_effect = (f"fresh-{i}" for i in range(100))
+
+    async def generate(prompt, *, lineage_group_id, **kwargs):
+        if lineage_group_id == "restored":
+            # Keep generation live past two dry passes. Waiting must leave visit totals stable.
+            while cache.deterministic_hits < 2 * len(loader.dataset):
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.03)
+            assert cache.deterministic_hits == 2 * len(loader.dataset)
+            cache.observe(
+                ("task", 0),
+                version=8,
+                expected=1,
+                raw=[0],
+                rewards=[0],
+                mean_length=10,
+                masked=False,
+                pending_filtered_group=lineage_group_id,
+            )
+            return RolloutOutcome.FILTERED
+        assert prompt["idx"] == 0
+        observe(cache, 0, version=9)
+        return RolloutOutcome.COMMITTED
+
+    async def restore(launch, admit):
+        await launch(loader.dataset[0], 0, "restored")
+
+    manager.generate_and_push = AsyncMock(side_effect=generate)
+    ctrl = _pump_controller(
+        manager, [], num_prompts_per_step=4, dynamic_sampling_max_replacements=10
+    )
+    ctrl._rollout_recovery_enabled = True
+    ctrl._rollout_restorer = SimpleNamespace(
+        redispatch_restored=AsyncMock(side_effect=restore)
+    )
+    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
+    ctrl._algo_cfg.max_num_epochs = None
+    ctrl._train_steps = 0
+    ctrl._log_telemetry_metrics = MagicMock()
+    ctrl._dataloader = loader
+    ctrl._prompt_cache = cache
+    ctrl._buffer_capacity = asyncio.Semaphore(100)
+    ctrl._sampler = InOrderSampler(ctrl._buffer, max_lookahead_versions=10)
+    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
+
+    ctrl._rollout_restorer.redispatch_restored.assert_awaited_once()
+    assert manager.generate_and_push.await_count > 1
+    assert cache.history[("task", 0)].policy_version == 9
+    assert ctrl._rollout_exhausted.is_set()
 
 
 def test_filtered_group_can_draw_from_the_next_epoch() -> None:
@@ -2151,147 +2220,119 @@ def test_claiming_does_nothing_without_dynamic_sampling() -> None:
     asyncio.run(run())
 
 
+def _capture_filter_pump(finalize: Any) -> Any:
+    manager = MagicMock()
+    manager._masked_reward_policy = "include"
+    manager._overlong_filtering = False
+    manager.stats = SimpleNamespace(committed=0, zero_variance_groups=0)
+    manager._is_zero_variance_finalized.side_effect = lambda result: (
+        RolloutManager._is_zero_variance_finalized(manager, result)
+    )
+    ids = ("group_g0", "group_g1")
+    request = replace(
+        _request(),
+        prompt_idx=0,
+        rollout_ids=ids,
+        canonical_sample_ids=ids,
+        receipts=tuple(
+            {"manifest": [{"staging_key": f"{owner}/call"}]} for owner in ids
+        ),
+        rewards=(1.0, 1.0),
+        mask_sample=(False, False),
+    )
+    manager.generate_for_finalization = AsyncMock(return_value=(request, {}))
+    ctrl = _pump_controller(
+        manager, [], on_dropped_prompt="shrink", dynamic_sampling_max_replacements=10
+    )
+    ctrl._master_config.token_capture = SimpleNamespace(
+        min_valid_fraction_per_group=None,
+        forest_training=False,
+        staging_partition="staging",
+    )
+    ctrl._partition_id = "canonical"
+    ctrl._dp_client = _DataPlaneClient()
+    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
+    actor = SimpleNamespace(finalize=SimpleNamespace(remote=finalize))
+    ctrl._available_finalizers = asyncio.Queue()
+    ctrl._available_finalizers.put_nowait(actor)
+    ctrl._active_finalizers = ctrl._finalizer_waiters = (
+        ctrl._finalizer_unknown_outcomes
+    ) = 0
+    ctrl._rollout_recovery_ledger = MagicMock()
+    ctrl._rollout_recovery_ledger.__contains__.return_value = False
+    ctrl._buffer.abort = MagicMock()
+    ctrl._buffer.commit_finalized = AsyncMock()
+    ctrl._finalizer_actors = [actor]
+    return ctrl
+
+
 def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejection() -> (
     None
 ):
-    """The pump drives a real finalize that classifies and pops the filtered spare.
+    results = iter([_signal_result([1, 1]), _signal_result([1, 0])])
+    claims = []
 
-    This covers the ``_claim_filtered_spare`` wrapper around the real
-    ``_finalize_with_actor``: a finalized group whose voting rewards carry no signal
-    is classified (not mocked) inside the finalize cut, rejected, its spare popped
-    from the filtered pool, and the step refilled by the committed replacement.
-    """
-    # The first group is uniform (zero variance -> rejected); its filtered spare is
-    # the second group, which has reward spread and commits.
-    results = iter([_signal_result([1.0, 1.0]), _signal_result([1.0, 0.0])])
+    async def finalize(request):
+        claims.append(ctrl._filtered_spares_claimed)
+        return next(results)
 
-    class _ClassifyingRolloutManager:
-        """Owns the voting settings and classifies finalized capture groups."""
+    ctrl = _capture_filter_pump(finalize)
+    ctrl._async_cfg.max_inflight_prompts = 1
+    ctrl._buffer_capacity = asyncio.Semaphore(1)
+    ctrl._rollout_runtime.filtered_reserve.append({"idx": 1})
+    ctrl._dataloader = [_batch("prompt")]
+    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
 
-        def __init__(self) -> None:
-            self._masked_reward_policy = "include"
-            self._overlong_filtering = False
-            self.stats = SimpleNamespace(committed=0, zero_variance_groups=0)
-            self.record_group_rewards = MagicMock()
-            self.record_finalizer_dropped_prompt = MagicMock()
-            self.record_canonical_publication = MagicMock()
-            self.generated: list[Any] = []
+    manager = ctrl._rollout_manager
+    assert claims[0] == 1
+    assert ctrl._filtered_spares_claimed == 0
+    assert manager.stats.zero_variance_groups == 1
+    assert manager.stats.committed == 1
+    assert not ctrl._rollout_runtime.filtered_reserve
+    assert ctrl._filtered_prompts_by_step == {0: 1}
+    assert manager.generate_for_finalization.await_count == 2
+    assert [
+        call.kwargs["zero_variance"]
+        for call in manager.record_group_rewards.call_args_list
+    ] == [True, False]
 
-        def _is_zero_variance_finalized(self, finalized: FinalizedGroup) -> bool:
-            return RolloutManager._is_zero_variance_finalized(self, finalized)
 
-        async def generate_for_finalization(
-            self, prompt: Any, *, target_step: int | None = None, **kwargs: Any
-        ) -> Any:
-            del target_step, kwargs
-            self.generated.append(prompt)
-            return _request(), {}
+def test_cache_rescans_after_pending_capture_finalizes() -> None:
+    loader = make_loader(
+        PromptCacheConfig(probability_curve=((0, 1), (0.5, 1), (1, 0))),
+        count=1,
+        batch_size=1,
+    )
+    first_dry_epoch = None
 
-    manager = _ClassifyingRolloutManager()
+    async def finalize(request):
+        nonlocal first_dry_epoch
+        if ctrl._dataloader_exhausted and first_dry_epoch is None:
+            first_dry_epoch = ctrl._current_epoch
+        # Older in-flight visits reopen the only prompt during the first drain.
+        reopened = ctrl._dataloader_exhausted and ctrl._current_epoch == first_dry_epoch
+        result = _signal_result([1, 0] if reopened else [1, 1])
+        result.token_metrics["mean_gen_tokens_per_sample"] = 10
+        return result
 
-    class _ResultActor:
-        """Finalizer actor returning the next pre-built result each call."""
+    ctrl = _capture_filter_pump(finalize)
+    ctrl._dataloader = loader
+    ctrl._prompt_cache = loader.prompt_cache
+    ctrl._algo_cfg.max_num_epochs = None
+    ctrl._rollout_runtime.sampler_stamps_target_steps = True
+    ctrl._sampler = InOrderSampler(ctrl._buffer, max_lookahead_versions=100)
+    ctrl._buffer_capacity = asyncio.Semaphore(100)
+    ctrl._train_steps = 3
+    ctrl._log_telemetry_metrics = MagicMock()
+    ctrl._rollout_recovery_ledger.mark_finalization_started.return_value = PromptRef(
+        task_name="task", sample_id="0"
+    )
+    asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
 
-        def __init__(self) -> None:
-            self.finalize = SimpleNamespace(remote=self._remote)
-
-        async def _remote(self, request: Any) -> FinalizedGroup:
-            del request
-            return next(results)
-
-    actor = _ResultActor()
-
-    async def run() -> None:
-        ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
-        ctrl._async_cfg = SimpleNamespace(
-            max_inflight_prompts=1, diagnostics=False, rollout_failure=_failure_cfg()
-        )
-        ctrl._master_config = SimpleNamespace(
-            grpo=GRPOConfig.model_construct(max_num_epochs=1, num_prompts_per_step=1),
-            token_capture=SimpleNamespace(
-                min_valid_fraction_per_group=None,
-                forest_training=False,
-                staging_partition="staging",
-            ),
-        )
-        ctrl._algo_cfg = ctrl._master_config.grpo
-        ctrl._is_ppo = False
-        ctrl._partition_id = "canonical"
-        ctrl._dp_client = _DataPlaneClient()
-        ctrl._rollout_manager = manager
-        _init_pump_ledgers(ctrl)
-
-        # Run real controller finalization with fake actor and data-plane endpoints.
-        ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
-        ctrl._available_finalizers = asyncio.Queue()
-        ctrl._available_finalizers.put_nowait(actor)
-        ctrl._active_finalizers = 0
-        ctrl._finalizer_waiters = 0
-        ctrl._finalizer_unknown_outcomes = 0
-        ctrl._rollout_recovery_ledger = MagicMock()
-        ctrl._rollout_recovery_ledger.__contains__.return_value = False
-        ctrl._rollout_recovery_enabled = False
-        ctrl._refit_cuts = SimpleNamespace(tokens_by_version=lambda _: {})
-
-        # Dynamic sampling on, with one spare in the filtered pool for the
-        # zero-variance rejection to consume.
-        ctrl._dynamic_sampling_enabled = True
-        ctrl._dataloader_exhausted = False
-        ctrl._filtered_spares_claimed = 0
-        ctrl._filtered_prompt_budget = 10
-        ctrl._filtered_prompts_by_step = {}
-        ctrl._rollout_runtime.filtered_reserve = deque(
-            [{"message_log": [[{"role": "user", "content": "spare"}]], "idx": 1}]
-        )
-        ctrl._rollout_runtime.steps_allowed_short = set()
-
-        ctrl._buffer = _RecordingBuffer()
-        ctrl._buffer.commit_finalized = AsyncMock()
-        ctrl._buffer.abort = MagicMock()
-        ctrl._sampler = InOrderSampler(ctrl._buffer, max_lookahead_versions=1)
-        ctrl._finalizer_actors = [actor]
-        ctrl._dataloader = [
-            BatchedDataDict({"message_log": [[{"role": "user", "content": "prompt"}]]})
-        ]
-        ctrl._rollout_permitted = asyncio.Event()
-        ctrl._rollout_permitted.set()
-        ctrl._rollout_exhausted = asyncio.Event()
-        ctrl._buffer_capacity = asyncio.Semaphore(1)
-        ctrl._inflight_rollouts = 0
-        ctrl._inflight_by_group_id = {}
-        ctrl._dispatched_rollouts = set()
-        ctrl._trainer_version = 0
-        ctrl._current_epoch = 0
-
-        # The pump must claim the spare before the finalize cut pops it, so record
-        # the claim count held inside finalization.
-        claims_during_finalize: list[int] = []
-        finalize = ctrl._finalize_with_actor
-
-        async def finalize_with_claim(*args: Any, **kwargs: Any) -> Any:
-            claims_during_finalize.append(ctrl._filtered_spares_claimed)
-            return await finalize(*args, **kwargs)
-
-        ctrl._finalize_with_actor = finalize_with_claim
-
-        await ctrl._rollout_pump()
-
-        # The zero-variance group was classified and rejected, its spare popped
-        # from the filtered pool and charged, and the replacement committed.
-        assert manager.stats.zero_variance_groups == 1
-        assert manager.stats.committed == 1
-        assert not ctrl._rollout_runtime.filtered_reserve
-        assert ctrl._filtered_prompts_by_step == {0: 1}
-        # The pump held the spare's claim across finalization, then released it.
-        assert claims_during_finalize[0] == 1
-        assert ctrl._filtered_spares_claimed == 0
-        # Two generations: the rejected group and its filtered replacement.
-        assert len(manager.generated) == 2
-        # Both tallies recorded; the rejection carried the zero-variance verdict.
-        tallies = manager.record_group_rewards.call_args_list
-        assert [call.kwargs["zero_variance"] for call in tallies] == [True, False]
-
-    asyncio.run(run())
+    assert first_dry_epoch is not None
+    assert ctrl._rollout_manager.stats.committed > 0
+    assert not loader.prompt_cache.should_generate(("task", 0))
+    assert ctrl._rollout_exhausted.is_set()
 
 
 def test_actor_path_releases_generation_permit_before_finalization() -> None:

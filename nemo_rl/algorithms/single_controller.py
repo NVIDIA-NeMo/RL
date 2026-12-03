@@ -1831,7 +1831,36 @@ class SingleControllerActor:
 
     # ── the three pumps + the inline advantage stage ───────────────────────
     async def _rollout_pump(self) -> None:
-        """Continuously dispatch rollout tasks until cancellation.
+        """Dispatch and drain rollouts until the loader has no eligible prompts."""
+        self._rollout_exhausted.clear()
+        print("rollout_pump: starting", flush=True)
+        restore_groups = self._rollout_recovery_enabled
+        cache = self._prompt_cache
+        while True:
+            observed_at_exhaustion = await self._dispatch_until_exhausted(
+                restore_groups=restore_groups
+            )
+            if (
+                observed_at_exhaustion is None
+                or cache is None
+                or cache.total.fresh == observed_at_exhaustion
+            ):
+                break
+            # A finalizer or a tracked filtered group published a grade while draining.
+            self._dataloader_exhausted = False
+            restore_groups = False
+
+        if cache is not None:
+            self._log_telemetry_metrics(
+                cache.total.metrics(),
+                step=self._train_steps,
+                prefix="rollout/prompt_cache",
+            )
+        self._rollout_exhausted.set()
+        print(f"rollout_pump: completed {self._current_epoch} epoch(s)", flush=True)
+
+    async def _dispatch_until_exhausted(self, *, restore_groups: bool) -> int | None:
+        """Dispatch and drain one pass, returning the fresh observation count at cache exhaustion.
 
         Per batch:
           0. Under on_dropped_prompt="replace" or dynamic sampling, divert the batch
@@ -1860,8 +1889,6 @@ class SingleControllerActor:
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
         sem = asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
-        self._rollout_exhausted.clear()
-        print("rollout_pump: starting", flush=True)
 
         async def _dispatch_one_prompt(
             prompt: DatumSpec,
@@ -2180,6 +2207,22 @@ class SingleControllerActor:
                 sem.release()
 
         dataloader_iterator = self._iter_prompt_batches()
+        observed_at_exhaustion = None
+
+        def next_batch() -> BatchedDataDict[DatumSpec] | None:
+            nonlocal observed_at_exhaustion
+            if self._dataloader_exhausted:
+                return None
+            try:
+                return next(dataloader_iterator)
+            except StopIteration:
+                self._dataloader_exhausted = True
+                if (
+                    self._prompt_cache is not None
+                    and self._algo_cfg.max_num_epochs is None
+                ):
+                    observed_at_exhaustion = self._prompt_cache.total.fresh
+                return None
 
         async def maybe_refill() -> None:
             if (
@@ -2195,9 +2238,8 @@ class SingleControllerActor:
                 if self._rollout_recovery_enabled
                 else contextlib.nullcontext()
             ):
-                batch = next(dataloader_iterator, None)
+                batch = next_batch()
                 if batch is None:
-                    self._dataloader_exhausted = True
                     return
                 for i in range(batch.size):
                     prompt = cast(
@@ -2279,7 +2321,7 @@ class SingleControllerActor:
             )
 
         async with asyncio.TaskGroup() as rollout_tasks:
-            if self._rollout_recovery_enabled:
+            if restore_groups:
                 await self._rollout_restorer.redispatch_restored(
                     _launch,
                     partial(
@@ -2289,14 +2331,19 @@ class SingleControllerActor:
                         else None,
                     ),
                 )
+            waiting_for_observation = False
             while True:
+                if waiting_for_observation:
+                    await asyncio.sleep(0.1)
                 prompt_dispatches: list[tuple[DatumSpec, Optional[str]]] = []
                 async with self._dispatch_reservation("prompt_reservations") as cut:
-                    try:
-                        prompt_batch = next(dataloader_iterator)
-                    except StopIteration:
-                        self._dataloader_exhausted = True
-                        break
+                    prompt_batch = next_batch()
+                    if prompt_batch is None:
+                        if self._dataloader_exhausted:
+                            break
+                        waiting_for_observation = True
+                        continue
+                    waiting_for_observation = False
                     if not prompt_batch.size:
                         # Give active generations and checkpoints a turn on a cache-only batch.
                         await asyncio.sleep(0)
@@ -2344,17 +2391,10 @@ class SingleControllerActor:
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
 
-        if self._prompt_cache is not None:
-            self._log_telemetry_metrics(
-                self._prompt_cache.total.metrics(),
-                step=self._train_steps,
-                prefix="rollout/prompt_cache",
-            )
-        self._rollout_exhausted.set()
-        print(f"rollout_pump: completed {self._current_epoch} epoch(s)", flush=True)
+        return observed_at_exhaustion
 
-    def _iter_prompt_batches(self) -> Iterator[BatchedDataDict[DatumSpec]]:
-        """Traverse epochs for both ordinary dispatch and on-demand refills."""
+    def _iter_prompt_batches(self) -> Iterator[BatchedDataDict[DatumSpec] | None]:
+        """Yield data, or None while a deterministic dry pass awaits outstanding work."""
         max_epochs = self._algo_cfg.max_num_epochs
         previous_pass_all_cached = False
         while max_epochs is None or self._current_epoch < max_epochs:
@@ -2364,25 +2404,37 @@ class SingleControllerActor:
             ):
                 cache = self._dataloader.prompt_cache
                 before = cache.deterministic_hits if cache else 0
+                fresh_before = cache.total.fresh if cache else 0
                 visited = 0
                 for batch in self._dataloader:
                     visited += batch.size
                     yield self._dataloader.eligible_batch(
                         batch, require_full=not self._sampler.closes_short_at_exhaustion
                     )
+                if max_epochs is None and not visited and len(self._dataloader) == 0:
+                    return
                 all_cached = (
                     cache is not None
                     and cache.deterministic_hits - before == visited
+                    and cache.total.fresh == fresh_before
                     and visited > 0
                 )
                 # The first pass may start at a restored mid-epoch cursor.
-                if max_epochs is None and all_cached and previous_pass_all_cached:
-                    active = len(self._dispatched_rollouts)
-                    if not self._rollout_runtime.filtered_reserve:
-                        # Waiting for a spare cannot produce a new cache observation.
-                        active -= self._filtered_spare_waiters
-                    if not active and self._dataloader.covers_all_future_draws(visited):
-                        return
+                if (
+                    max_epochs is None
+                    and all_cached
+                    and previous_pass_all_cached
+                    and self._dataloader.covers_all_future_draws(visited)
+                ):
+                    assert cache is not None
+                    while cache.total.fresh == fresh_before:
+                        active = len(self._dispatched_rollouts)
+                        if not self._rollout_runtime.filtered_reserve:
+                            active -= self._filtered_spare_waiters
+                        if not active:
+                            return
+                        # Revisiting the same cached rows would skew visit-weighted metrics.
+                        yield None
                 previous_pass_all_cached = all_cached
             else:
                 yield from self._dataloader
