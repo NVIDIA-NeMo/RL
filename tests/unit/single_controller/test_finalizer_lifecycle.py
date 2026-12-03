@@ -42,11 +42,11 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import ROLLOUT_METRICS, ROUTE_PLAN_TAG
 from nemo_rl.experience.dynamic_sampling import (
-    reaches_pass_rate_cutoff,
     rewards_carry_no_signal,
     voting_rewards_from_finalized,
 )
 from nemo_rl.experience.reward_penalties import FinalizedReward
+from nemo_rl.experience.rollout_manager import RolloutManager
 from nemo_rl.experience.rollout_reassembler import FinalizedGroup
 from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 from nemo_rl.experience.route_plan import (
@@ -681,8 +681,15 @@ def _dynamic_sampling(
     exhausted: bool = False,
     policy: str = "include",
     overlong_filtering: bool = False,
+    cutoff: float | None = None,
     lender_step: int | None = None,
 ) -> None:
+    manager = ctrl._rollout_manager
+    manager._reject_at_or_above_pass_rate = cutoff
+    manager._overlong_filtering = overlong_filtering
+    manager.pass_rate_rejects.side_effect = (
+        lambda group: RolloutManager.pass_rate_rejects(manager, group)
+    )
     ctrl._dynamic_sampling_enabled = True
     ctrl._algo_cfg.masked_reward_policy = policy
     ctrl._algo_cfg.overlong_filtering = overlong_filtering
@@ -742,10 +749,7 @@ def test_capture_pass_rate_rejection_uses_eligible_raw_verdicts(cutoff, filtered
         truncated=[False, False, False, False, True],
     )
     ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
-    _dynamic_sampling(ctrl, spares=[{"idx": 7}], overlong_filtering=True)
-    ctrl._rollout_manager.pass_rate_rejects.side_effect = lambda group: (
-        reaches_pass_rate_cutoff(group, cutoff, overlong_filtering=True)
-    )
+    _dynamic_sampling(ctrl, spares=[{"idx": 7}], overlong_filtering=True, cutoff=cutoff)
     outcome = _finalize_for_step_3(ctrl)
     if filtered:
         assert isinstance(outcome, DynamicSamplingFilteredGroup)
@@ -760,10 +764,7 @@ def test_capture_pass_rate_rejection_uses_eligible_raw_verdicts(cutoff, filtered
 def test_capture_nonbinary_cutoff_cleans_up_published_rows():
     result = _signal_result([0.5, 1.0])
     ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
-    _dynamic_sampling(ctrl, spares=[{"idx": 7}])
-    ctrl._rollout_manager.pass_rate_rejects.side_effect = lambda group: (
-        reaches_pass_rate_cutoff(group, 0.875, overlong_filtering=False)
-    )
+    _dynamic_sampling(ctrl, spares=[{"idx": 7}], cutoff=0.875)
     with pytest.raises(ValueError, match="requires binary environment rewards"):
         _finalize_for_step_3(ctrl)
     ctrl._buffer.abort.assert_called_once_with("group")

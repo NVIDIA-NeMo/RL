@@ -14,8 +14,6 @@
 
 """Shared dynamic-sampling reward participation, filtering and step metrics."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -141,34 +139,6 @@ def voting_rewards_from_finalized(
         masked_reward_policy=masked_reward_policy,
         overlong_filtering=overlong_filtering,
     )
-
-
-class NonBinaryPassRateReward(ValueError):
-    """A binary pass rate is undefined for this group's eligible rewards."""
-
-
-def reaches_pass_rate_cutoff(
-    group: PromptGroupRecord | FinalizedGroup,
-    cutoff: float | None,
-    *,
-    overlong_filtering: bool,
-) -> bool:
-    """Check original verdicts on eligible rows, before reward shaping."""
-    if cutoff is None:
-        return False
-    if isinstance(group, PromptGroupRecord):
-        eligible = voting_rewards_from_record(
-            group, masked_reward_policy="exclude", overlong_filtering=overlong_filtering
-        )
-    else:
-        eligible = voting_rewards_from_finalized(
-            group, masked_reward_policy="exclude", overlong_filtering=overlong_filtering
-        )
-    if any(r not in (0.0, 1.0) for r in eligible):
-        raise NonBinaryPassRateReward(
-            "async_rl.reject_at_or_above_pass_rate requires binary environment rewards on eligible rows"
-        )
-    return bool(eligible) and eligible.count(1.0) / len(eligible) >= cutoff
 
 
 @dataclass

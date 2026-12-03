@@ -187,7 +187,6 @@ from nemo_rl.environments.checkpointing.interfaces import (
     EnvironmentCheckpoint,
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
-from nemo_rl.experience.dynamic_sampling import NonBinaryPassRateReward
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
@@ -196,6 +195,7 @@ from nemo_rl.experience.reward_penalties import (
     capture_reward_result_tables,
 )
 from nemo_rl.experience.rollout_manager import (
+    NonBinaryPassRateReward,
     RolloutOutcome,
 )
 from nemo_rl.experience.route_plan import decode_route_plan

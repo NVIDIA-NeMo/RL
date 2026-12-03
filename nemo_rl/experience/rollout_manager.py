@@ -61,11 +61,9 @@ from nemo_rl.environments.nemo_gym_task import (
     is_nemo_gym_task,
 )
 from nemo_rl.experience.dynamic_sampling import (
-    NonBinaryPassRateReward,
     StepRewardStats,
     drain_step_reward_metrics,
     mask_sample_flagged,
-    reaches_pass_rate_cutoff,
     record_group_rewards,
     rewards_carry_no_signal,
     voting_rewards_from_finalized,
@@ -224,6 +222,10 @@ def _nemo_gym_metric_namespace(row: Mapping[str, Any]) -> str:
     if isinstance(task_source, str) and task_source:
         return f"task-source:{task_source}"
     return "nemo_gym"
+
+
+class NonBinaryPassRateReward(ValueError):
+    """A binary pass rate is undefined for this group's eligible rewards."""
 
 
 class RolloutOutcome(str, enum.Enum):
@@ -2642,11 +2644,27 @@ class RolloutManager:
         )
 
     def pass_rate_rejects(self, group: PromptGroupRecord | FinalizedGroup) -> bool:
-        return reaches_pass_rate_cutoff(
-            group,
-            self._reject_at_or_above_pass_rate,
-            overlong_filtering=self._overlong_filtering,
-        )
+        """Check original verdicts on eligible rows, before reward shaping."""
+        cutoff = self._reject_at_or_above_pass_rate
+        if cutoff is None:
+            return False
+        if isinstance(group, PromptGroupRecord):
+            eligible = voting_rewards_from_record(
+                group,
+                masked_reward_policy="exclude",
+                overlong_filtering=self._overlong_filtering,
+            )
+        else:
+            eligible = voting_rewards_from_finalized(
+                group,
+                masked_reward_policy="exclude",
+                overlong_filtering=self._overlong_filtering,
+            )
+        if any(r not in (0.0, 1.0) for r in eligible):
+            raise NonBinaryPassRateReward(
+                "async_rl.reject_at_or_above_pass_rate requires binary environment rewards on eligible rows"
+            )
+        return bool(eligible) and eligible.count(1.0) / len(eligible) >= cutoff
 
     def _is_zero_variance_finalized(self, finalized: "FinalizedGroup") -> bool:
         """Whether a finalized capture group's voters leave every row zero advantage."""
