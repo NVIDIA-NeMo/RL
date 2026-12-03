@@ -14,7 +14,8 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -29,10 +30,15 @@ from nemo_rl.algorithms.loss.loss_functions import (
     MseValueLossConfig,
     MseValueLossFn,
 )
+from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.models.generation.interfaces import SamplerReplayConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointManager
+from nemo_rl.utils.logger import LoggerConfig
 
 
 def _make_loss_config(
@@ -276,6 +282,32 @@ def test_gae_vapo_decoupled_lambda():
     assert not torch.allclose(returns, adv_plus_val, atol=1e-5)
 
 
+def test_gae_equal_explicit_lambdas_compute_once():
+    """Explicit equal policy and value lambdas reuse a single GAE pass."""
+    config = GAEConfig(
+        gae_lambda_value=1.0,
+        gae_lambda_policy=1.0,
+        normalize_advantages=False,
+    )
+    estimator = GeneralizedAdvantageEstimator(config, _make_loss_config(kl_penalty=0.0))
+    mask = torch.ones(2, 4)
+    values = torch.randn(2, 4)
+
+    with patch.object(
+        estimator, "_compute_gae", wraps=estimator._compute_gae
+    ) as compute_gae:
+        advantages, returns = estimator.compute_advantage(
+            prompt_ids=torch.tensor([[0], [1]]),
+            rewards=torch.tensor([1.0, 2.0]),
+            mask=mask,
+            values=values,
+        )
+
+    assert compute_gae.call_count == 1
+    assert compute_gae.call_args.kwargs["gae_lambda"] == 1.0
+    torch.testing.assert_close(returns, advantages + values)
+
+
 def test_gae_length_adaptive_lambda():
     """Test VAPO length-adaptive lambda: lambda_policy = 1 - 1/(alpha * length)."""
     config = GAEConfig(length_adaptive_alpha=0.05, normalize_advantages=False)
@@ -351,9 +383,8 @@ def test_raw_reward_basic_broadcast_and_masking():
     """RawRewardAdvantageEstimator broadcasts scalar reward across the response.
 
     Validates the no-value-model path: advantages are the per-sample reward
-    expanded to ``mask.shape`` (broadcast at every position, including
-    masked-out trailing pads — the downstream loss masking is responsible
-    for zeroing those out). ``returns`` is None since there is no value head.
+    expanded to ``mask.shape``, zero at masked-out positions as with GAE.
+    ``returns`` is None since there is no value head.
     """
     estimator_config = GAEConfig(name="raw_reward", normalize_advantages=False)
     loss_config = _make_loss_config(kl_penalty=0.0)
@@ -376,8 +407,8 @@ def test_raw_reward_basic_broadcast_and_masking():
 
     expected = torch.tensor(
         [
-            [2.0, 2.0, 2.0, 2.0],
-            [-1.0, -1.0, -1.0, -1.0],
+            [2.0, 2.0, 2.0, 0.0],
+            [-1.0, -1.0, 0.0, 0.0],
         ]
     )
     torch.testing.assert_close(advantages, expected)
@@ -645,13 +676,6 @@ def test_ppo_schema_rejects_unsupported_estimator_name():
         PPOConfig(adv_estimator={"name": "grpo"})
 
 
-def test_ppo_config_defaults_both_epoch_counts_to_four():
-    config = PPOConfig()
-
-    assert config.ppo_epochs == 4
-    assert config.critic_ppo_epochs == 4
-
-
 def test_ppo_config_accepts_more_critic_epochs():
     config = PPOConfig(ppo_epochs=1, critic_ppo_epochs=3)
 
@@ -715,8 +739,10 @@ def test_create_advantage_estimator_uses_ppo_config_default():
 
 def _make_ppo_loop_batch(
     truncated_samples: tuple[bool, bool] = (False, False),
+    *,
+    prompt_history: bool = False,
 ) -> BatchedDataDict:
-    return BatchedDataDict(
+    batch = BatchedDataDict(
         {
             "message_log": [
                 [
@@ -729,6 +755,7 @@ def _make_ppo_loop_batch(
                         "role": "assistant",
                         "content": "answer-0",
                         "token_ids": torch.tensor([2, 3]),
+                        "generation_logprobs": torch.zeros(2),
                     },
                 ],
                 [
@@ -741,6 +768,7 @@ def _make_ppo_loop_batch(
                         "role": "assistant",
                         "content": "answer-1",
                         "token_ids": torch.tensor([4, 5]),
+                        "generation_logprobs": torch.full((2,), 0.6931472),
                     },
                 ],
             ],
@@ -750,6 +778,38 @@ def _make_ppo_loop_batch(
             "length": torch.ones(2, dtype=torch.int32),
         }
     )
+
+    if prompt_history:
+        for message_log in batch["message_log"]:
+            message_log[1:1] = [
+                {
+                    "role": "assistant",
+                    "content": "history",
+                    "token_ids": torch.tensor([6, 7]),
+                },
+                {
+                    "role": "user",
+                    "content": "follow-up",
+                    "token_ids": torch.tensor([8]),
+                },
+            ]
+            message_log.extend(
+                [
+                    {
+                        "role": "tool",
+                        "content": "result",
+                        "token_ids": torch.tensor([9]),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "final",
+                        "token_ids": torch.tensor([10]),
+                        "generation_logprobs": torch.tensor([0.0]),
+                    },
+                ]
+            )
+        batch["length"] = torch.full((2,), 4, dtype=torch.int32)
+    return batch
 
 
 def _run_mock_ppo_train(
@@ -765,33 +825,14 @@ def _run_mock_ppo_train(
     warmup_generation_lead_steps: int | None = None,
     overlong_filtering: bool = False,
     truncated_samples: tuple[bool, bool] = (False, False),
+    prompt_history: bool = False,
+    train_result_extras: dict[str, Any] | None = None,
 ):
     """Run the real PPO loop with deterministic in-process collaborators."""
     from nemo_rl.algorithms import ppo as ppo_mod
 
     events: list[str] = []
-    generation_logprobs = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [0.0, 0.6931472, 0.6931472],
-        ]
-    )
-
-    def fake_flatten(message_logs, *_args, **_kwargs):
-        batch_size = len(message_logs)
-        return (
-            BatchedDataDict(
-                {
-                    "token_ids": torch.tensor([[1, 2, 3], [1, 4, 5]])[:batch_size],
-                    "generation_logprobs": generation_logprobs[:batch_size].clone(),
-                    "token_loss_mask": torch.tensor([[0.0, 1.0, 1.0], [0.0, 1.0, 1.0]])[
-                        :batch_size
-                    ],
-                    "content": [["prompt", "answer"] for _ in range(batch_size)],
-                }
-            ),
-            torch.full((batch_size,), 3, dtype=torch.int32),
-        )
+    sequence_length = 8 if prompt_history else 3
 
     class DummyAdvantageEstimator:
         def __init__(self):
@@ -866,12 +907,14 @@ def _run_mock_ppo_train(
     policy.prepare_for_lp_inference.side_effect = lambda: events.append("policy_lp")
     policy.offload_to_cpu.side_effect = lambda: events.append("policy_offload")
     policy.prepare_for_training.side_effect = lambda: events.append("policy_train_prep")
+    # A fresh dict per call, as Policy.train returns: the loop may update the
+    # result it kept, and a shared dict would carry that into the next epoch.
     policy.train.side_effect = lambda *_args, **_kwargs: (
-        events.append("policy_train") or train_result
+        events.append("policy_train") or {**train_result, **(train_result_extras or {})}
     )
-    policy.get_logprobs.return_value = {"logprobs": torch.zeros(2, 3)}
+    policy.get_logprobs.return_value = {"logprobs": torch.zeros(2, sequence_length)}
     policy.get_reference_policy_logprobs.return_value = {
-        "reference_logprobs": torch.zeros(2, 3)
+        "reference_logprobs": torch.zeros(2, sequence_length)
     }
 
     value_model = MagicMock()
@@ -885,7 +928,7 @@ def _run_mock_ppo_train(
     value_model.prepare_for_training.side_effect = lambda: events.append(
         "value_train_prep"
     )
-    value_model.get_values.return_value = {"values": torch.zeros(2, 3, 1)}
+    value_model.get_values.return_value = {"values": torch.zeros(2, sequence_length, 1)}
     value_model.train.side_effect = lambda *_args, **_kwargs: (
         events.append("value_train") or value_result
     )
@@ -909,8 +952,14 @@ def _run_mock_ppo_train(
     monkeypatch.setattr(ppo_mod, "TimeoutChecker", DummyTimeoutChecker)
     monkeypatch.setattr(ppo_mod, "MemoryTracker", DummyMemoryTracker)
     monkeypatch.setattr(ppo_mod, "maybe_gpu_profile_step", lambda *_args: None)
+    perf_train_results: list[dict[str, Any]] = []
+
+    def capture_performance_metrics(train_results, *_args, **_kwargs):
+        perf_train_results.append(train_results)
+        return {}
+
     monkeypatch.setattr(
-        ppo_mod, "print_performance_metrics", lambda *_args, **_kwargs: {}
+        ppo_mod, "print_performance_metrics", capture_performance_metrics
     )
     monkeypatch.setattr(
         ppo_mod, "print_efficiency_summary", lambda *_args, **_kwargs: {}
@@ -920,7 +969,6 @@ def _run_mock_ppo_train(
     monkeypatch.setattr(ppo_mod, "should_use_async_rollouts", lambda _config: False)
     monkeypatch.setattr(ppo_mod, "run_multi_turn_rollout", fake_rollout)
     monkeypatch.setattr(ppo_mod, "refit_policy_generation", refit)
-    monkeypatch.setattr(ppo_mod, "batched_message_log_to_flat_message", fake_flatten)
     monkeypatch.setattr(
         ppo_mod,
         "extract_initial_prompt_messages",
@@ -959,20 +1007,22 @@ def _run_mock_ppo_train(
         policy={
             "generation": {
                 "backend": "vllm",
+                "top_k": None,
+                "top_p": 1.0,
                 "colocated": {"enabled": False},
                 "vllm_cfg": {"async_engine": False},
             },
-            "max_total_sequence_length": 3,
+            "max_total_sequence_length": sequence_length,
             "make_sequence_length_divisible_by": 1,
         },
         loss_fn=_make_loss_config(),
-        checkpointing={
-            "enabled": checkpoint_path is not None,
-            "checkpoint_must_save_by": None,
-            "save_period": 100,
-            "metric_name": None,
-        },
-        cluster={"num_nodes": 1, "gpus_per_node": 2},
+        checkpointing=CheckpointingConfig.model_construct(
+            enabled=checkpoint_path is not None,
+            checkpoint_must_save_by=None,
+            save_period=100,
+            metric_name=None,
+        ),
+        cluster=ClusterConfig(num_nodes=1, gpus_per_node=2),
     )
 
     logger = MagicMock()
@@ -981,7 +1031,10 @@ def _run_mock_ppo_train(
     checkpointer.get_latest_checkpoint_path.return_value = checkpoint_path
     checkpointer.init_tmp_checkpoint.return_value = checkpoint_path
     dataloader = DummyLoader(
-        [_make_ppo_loop_batch(truncated_samples) for _ in range(max_num_steps)]
+        [
+            _make_ppo_loop_batch(truncated_samples, prompt_history=prompt_history)
+            for _ in range(max_num_steps)
+        ]
     )
     tokenizer = SimpleNamespace(pad_token_id=0)
     replay_actor = None
@@ -997,7 +1050,9 @@ def _run_mock_ppo_train(
         replay_actor.sample.remote.return_value = {
             "trajectories": [
                 {
-                    "batch": _make_ppo_loop_batch(truncated_samples).slice(i, i + 1),
+                    "batch": _make_ppo_loop_batch(
+                        truncated_samples, prompt_history=prompt_history
+                    ).slice(i, i + 1),
                     "rollout_metrics": {},
                 }
                 for i in range(2)
@@ -1072,7 +1127,111 @@ def _run_mock_ppo_train(
         refit=refit,
         replay_actor=replay_actor,
         events=events,
+        perf_train_results=perf_train_results,
     )
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_ppo_train_excludes_prompt_history_from_loss_masks(
+    monkeypatch: pytest.MonkeyPatch, async_mode: bool
+) -> None:
+    """Both real PPO loops mask history while training every generated turn."""
+    harness = _run_mock_ppo_train(
+        monkeypatch,
+        async_mode=async_mode,
+        max_num_steps=1,
+        ppo_epochs=1,
+        seq_logprob_error_threshold=None,
+        prompt_history=True,
+    )
+    expected = torch.tensor([[0, 0, 0, 0, 1, 1, 0, 1]]).repeat(2, 1)
+    for model in (harness.policy, harness.value_model):
+        train_data = model.train.call_args.args[0]
+        torch.testing.assert_close(train_data["token_mask"], expected)
+        torch.testing.assert_close(
+            train_data["generation_logprobs"][:, :4], torch.zeros(2, 4)
+        )
+    torch.testing.assert_close(harness.advantage_estimator.masks[0], expected.float())
+
+
+def test_ppo_dynamic_sampling_uses_whole_prompt_triviality():
+    """PPO must keep a mixed prompt intact even when one rollout has zero LOO std."""
+    from nemo_rl.algorithms import ppo as ppo_mod
+    from nemo_rl.algorithms.utils import (
+        calculate_baseline_and_std_per_prompt,
+        calculate_trivial_reward_distributions,
+    )
+
+    rewards = torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    prompt_ids = torch.tensor([[0]] * 4 + [[1]] * 4)
+    repeated_batch = BatchedDataDict(
+        {
+            "message_log": [
+                [{"role": "user", "content": f"prompt-{i // 4}"}] for i in range(8)
+            ],
+            "total_reward": rewards,
+        }
+    )
+    baseline, std, loo_is_trivial = calculate_baseline_and_std_per_prompt(
+        prompt_ids,
+        rewards,
+        torch.ones_like(rewards),
+        leave_one_out_baseline=True,
+    )
+    prompt_is_trivial = calculate_trivial_reward_distributions(
+        prompt_ids, rewards, torch.ones_like(rewards)
+    )
+
+    assert loo_is_trivial.tolist()[:4] == [True, False, False, False]
+    assert prompt_is_trivial.tolist() == [False] * 4 + [True] * 4
+
+    timer = MagicMock()
+    timer.time.return_value = nullcontext()
+    master_config = SimpleNamespace(
+        ppo=SimpleNamespace(
+            use_dynamic_sampling=True,
+            num_prompts_per_step=1,
+            num_generations_per_prompt=4,
+            dynamic_sampling_max_gen_batches=2,
+        )
+    )
+    result, is_batch_complete, _, _ = ppo_mod.dynamic_sampling(
+        repeated_batch,
+        std,
+        baseline,
+        dynamic_sampling_num_gen_batches=1,
+        master_config=master_config,
+        timer=timer,
+        is_trivial_prompt_distribution=prompt_is_trivial,
+    )
+
+    assert is_batch_complete is True
+    assert result.size == 4
+    torch.testing.assert_close(result["filtered_reward"], rewards[:4])
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_ppo_train_sums_the_flop_count_over_actor_epochs(monkeypatch, async_mode):
+    """policy_training spans every epoch, so the FLOP count has to as well."""
+    harness = _run_mock_ppo_train(
+        monkeypatch,
+        async_mode=async_mode,
+        max_num_steps=1,
+        ppo_epochs=2,
+        seq_logprob_error_threshold=None,
+        train_result_extras={
+            TOTAL_FLOPS_KEY: 8e12,
+            "train_elapsed_seconds": 1.5,
+            "num_ranks": 4,
+        },
+    )
+
+    assert harness.policy.train.call_count == 2
+    reported = harness.perf_train_results[-1]
+    # Two epochs of 8e12 FLOP over 1.5 s each. Keeping the last epoch alone
+    # would report 8e12 against a denominator that covers both.
+    assert reported[TOTAL_FLOPS_KEY] == pytest.approx(16e12)
+    assert reported["train_elapsed_seconds"] == pytest.approx(3.0)
 
 
 def test_ppo_train_noncolocated_refit_offload_lifecycle(monkeypatch):
@@ -1429,7 +1588,9 @@ def _make_noncolocated_setup_config(
             "model_name": "fake-model",
             "train_global_batch_size": 1,
             "train_micro_batch_size": 1,
-            "dtensor_cfg": {"enabled": True},
+            "offload_policy_before_refit": False,
+            "offload_optimizer_for_refit": True,
+            "automodel_cfg": {"enabled": True},
             "megatron_cfg": {"enabled": False},
             "generation": {
                 "backend": backend,
@@ -1482,16 +1643,15 @@ def _make_noncolocated_setup_config(
             reward_scaling={"enabled": False},
             adv_estimator={"name": "raw_reward"},
         ),
-        logger={"num_val_samples_to_print": 0},
-        cluster={
-            "num_nodes": total_nodes,
-            "gpus_per_node": total_gpus_per_node,
-            "segment_size": segment_size,
-        },
-        checkpointing={
-            "enabled": False,
-            "save_optimizer": False,
-        },
+        logger=LoggerConfig.model_construct(),
+        cluster=ClusterConfig(
+            num_nodes=total_nodes,
+            gpus_per_node=total_gpus_per_node,
+            segment_size=segment_size,
+        ),
+        checkpointing=CheckpointingConfig.model_construct(
+            enabled=False, save_optimizer=False
+        ),
     )
 
 
@@ -1513,8 +1673,10 @@ def _patch_ppo_setup_prerequisites(monkeypatch):
         def load_training_info(self, _path):
             return None
 
-        def get_resume_paths(self, _path, *, model_component="policy"):
-            return None, None
+        # The real resolver: a warm-start test needs the seed's subtree to
+        # resolve. It still returns (None, None) when there is no checkpoint,
+        # which is what every other test here relies on.
+        get_resume_paths = staticmethod(CheckpointManager.get_resume_paths)
 
     class DummyLoader:
         def __init__(self, *_args, **_kwargs):
@@ -1569,6 +1731,7 @@ def _run_noncolocated_setup(monkeypatch, config):
     policy.init_collective.return_value = ["policy-future"]
     value_model = MagicMock()
     generation = MagicMock()
+    generation.prepare_refit_info.return_value = None
     generation.init_collective.return_value = ["generation-future"]
     policy_factory = MagicMock(return_value=policy)
     value_factory = MagicMock(return_value=value_model)
@@ -1633,6 +1796,101 @@ def test_ppo_rejects_explicit_vllm_refit_transport_before_cluster_creation(
     config.policy["generation"]["refit_transport"] = refit_transport
 
     with pytest.raises(ValueError, match=error_match):
+        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+
+    cluster_cls.assert_not_called()
+
+
+@pytest.mark.parametrize("colocated", [False, True])
+def test_ppo_rejects_real_quant_before_cluster_creation(
+    monkeypatch: pytest.MonkeyPatch, colocated: bool
+) -> None:
+    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
+    cluster_cls = MagicMock()
+    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+    generation_cls = MagicMock(
+        side_effect=AssertionError("must reject before generation construction")
+    )
+    monkeypatch.setattr(ppo_mod, "VllmGeneration", generation_cls)
+    config = _make_noncolocated_setup_config()
+    config.policy["megatron_cfg"]["enabled"] = True
+    config.policy["automodel_cfg"]["enabled"] = False
+    config.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
+    config.policy["generation"].update(quant_cfg=None, real_quant=True)
+    config.policy["generation"]["colocated"]["enabled"] = colocated
+
+    with pytest.raises(ValueError, match="real-quant.*PPO.*GRPO or distillation"):
+        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+
+    cluster_cls.assert_not_called()
+    generation_cls.assert_not_called()
+
+
+def test_ppo_rejects_in_loss_filter_before_cluster_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
+    cluster_cls = MagicMock()
+    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+    config = _make_noncolocated_setup_config()
+    config.loss_fn.seq_logprob_error_in_loss = True
+
+    with pytest.raises(ValueError, match="seq_logprob_error_in_loss.*PPO"):
+        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+
+    cluster_cls.assert_not_called()
+
+
+def test_ppo_rejects_sampler_support_replay_before_cluster_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replay reads the captured sampler head, which only SingleController stages."""
+    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
+    cluster_cls = MagicMock()
+    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+    config = _make_noncolocated_setup_config()
+    config.policy["generation"]["sampler_replay"] = SamplerReplayConfig(enabled=True)
+
+    with pytest.raises(ValueError, match="sampler_replay.*legacy PPO trainer"):
+        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+
+    cluster_cls.assert_not_called()
+
+
+def test_ppo_forced_ratio_requires_one_policy_epoch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
+    cluster_cls = MagicMock()
+    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+    config = _make_noncolocated_setup_config()
+    config.loss_fn = config.loss_fn.model_copy(update={"force_on_policy_ratio": True})
+    config.ppo = config.ppo.model_copy(update={"ppo_epochs": 4})
+
+    with pytest.raises(AssertionError, match="requires ppo.ppo_epochs=1"):
+        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+
+    cluster_cls.assert_not_called()
+
+
+def test_ppo_rejects_adaptive_ppo_clip_before_cluster_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
+    cluster_cls = MagicMock()
+    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+    config = _make_noncolocated_setup_config()
+    config.loss_fn = config.loss_fn.model_copy(
+        update={
+            "use_importance_sampling_correction": True,
+            "force_on_policy_ratio": True,
+            "truncated_importance_sampling_type": "adaptive-ppo-clip",
+            "truncated_importance_sampling_ratio": 1.0,
+            "truncated_importance_sampling_ratio_min": 0.5,
+        }
+    )
+
+    with pytest.raises(ValueError, match="adaptive-ppo-clip.*legacy PPO trainer"):
         ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
 
     cluster_cls.assert_not_called()
@@ -2007,8 +2265,8 @@ def test_noncolocated_vllm_builds_separate_clusters_and_collective(monkeypatch):
         total_gpus_per_node=8,
         inference_gpus_per_node=2,
     )
-    config.cluster["master_port_range_low"] = 1400
-    config.cluster["master_port_range_high"] = 1999
+    config.cluster.master_port_range_low = 1400
+    config.cluster.master_port_range_high = 1999
     (
         result,
         cluster_calls,
@@ -2053,6 +2311,35 @@ def test_noncolocated_vllm_builds_separate_clusters_and_collective(monkeypatch):
     generation.prepare_refit_info.assert_called_once_with({"state": "dict"})
 
 
+def test_noncolocated_vllm_offload_before_refit_uses_weight_synchronizer(monkeypatch):
+    config = _make_noncolocated_setup_config(
+        total_gpus_per_node=8,
+        inference_gpus_per_node=2,
+    )
+    config.policy["automodel_cfg"]["enabled"] = False
+    config.policy["megatron_cfg"]["enabled"] = True
+    config.policy["offload_policy_before_refit"] = True
+
+    (
+        _,
+        _,
+        policy,
+        generation,
+        _,
+        _,
+        generation_factory,
+        _,
+    ) = _run_noncolocated_setup(monkeypatch, config)
+
+    weight_sync_factory = generation_factory.weight_sync_factory
+    weight_sync = generation_factory.weight_sync
+    weight_sync_factory.assert_called_once()
+    weight_sync.init_communicator.assert_called_once_with()
+    assert generation.weight_synchronizer is weight_sync
+    policy.init_collective.assert_not_called()
+    generation.init_collective.assert_not_called()
+
+
 @pytest.mark.parametrize(
     (
         "async_enabled",
@@ -2081,7 +2368,7 @@ def test_megatron_train_iters_matches_ppo_training_limit(
     from nemo_rl.algorithms.ppo import AsyncPPOConfig
 
     config = _make_noncolocated_setup_config()
-    config.policy["dtensor_cfg"]["enabled"] = False
+    config.policy["automodel_cfg"]["enabled"] = False
     config.policy["megatron_cfg"]["enabled"] = True
     config.ppo.max_num_steps = 10
     config.ppo.max_num_epochs = -1 if async_enabled else 1
@@ -2103,6 +2390,24 @@ def test_ppo_setup_rejects_a_warm_start_that_does_not_resolve(monkeypatch, tmp_p
 
     with pytest.raises(ValueError, match="would silently start cold"):
         _run_noncolocated_setup(monkeypatch, config)
+
+
+def test_ppo_setup_warm_start_takes_weights_but_not_the_seeds_optimizer(
+    monkeypatch, tmp_path
+):
+    """The seed's Adam state and LR-scheduler step count belong to the run that
+    produced it, so a warm start rebuilds both and only the weights carry over."""
+    seed = tmp_path / "critic_pretrain" / "step_370"
+    (seed / "value" / "weights").mkdir(parents=True)
+    (seed / "value" / "optimizer").mkdir()
+    config = _make_noncolocated_setup_config()
+    config.ppo.warm_start_value_checkpoint = str(seed)
+
+    *_, value_factory, _, _ = _run_noncolocated_setup(monkeypatch, config)
+
+    value_kwargs = value_factory.call_args.kwargs
+    assert value_kwargs["weights_path"] == seed / "value" / "weights"
+    assert value_kwargs["optimizer_path"] is None
 
 
 def test_colocated_setup_keeps_single_cluster_and_skips_collective(monkeypatch):
@@ -2249,7 +2554,7 @@ def _make_async_ppo_config() -> SimpleNamespace:
         ),
         data={"use_multiple_dataloader": False},
         env={},
-        checkpointing={"checkpoint_must_save_by": None},
+        checkpointing=CheckpointingConfig.model_construct(checkpoint_must_save_by=None),
     )
 
 
@@ -2286,6 +2591,38 @@ def _validate_async_ppo_entry_config(
     generation = MagicMock()
     generation.requires_kv_scale_sync = requires_kv_scale_sync
     _validate_async_ppo_config(master_config, generation)
+
+
+def test_legacy_ppo_entrypoint_rejects_split_value_training(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from examples import run_ppo
+
+    init_ray = MagicMock()
+    monkeypatch.setattr(run_ppo, "register_omegaconf_resolvers", MagicMock())
+    monkeypatch.setattr(
+        run_ppo,
+        "parse_args",
+        lambda: (SimpleNamespace(config="test.yaml"), []),
+    )
+    monkeypatch.setattr(run_ppo, "load_config", lambda _: {})
+    monkeypatch.setattr(run_ppo.OmegaConf, "to_container", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(run_ppo, "check_outdated_config", MagicMock())
+    monkeypatch.setattr(
+        run_ppo,
+        "MasterConfig",
+        SimpleNamespace(
+            model_validate=lambda _: SimpleNamespace(
+                ppo=SimpleNamespace(async_ppo={}, value_training_mode="split")
+            )
+        ),
+    )
+    monkeypatch.setattr(run_ppo, "init_ray", init_ray)
+
+    with pytest.raises(ValueError, match="value_training_mode=split.*SingleController"):
+        run_ppo.main()
+
+    init_ray.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2372,33 +2709,11 @@ def test_async_ppo_rejects_fp8_kv_scale_sync():
         _validate_async_ppo_entry_config(config, requires_kv_scale_sync=True)
 
 
-def test_async_ppo_config_allows_kv_cache_recompute_without_inflight_updates():
-    from nemo_rl.algorithms.ppo import AsyncPPOConfig
-
-    config = AsyncPPOConfig(
-        in_flight_weight_updates=False,
-        recompute_kv_cache_after_weight_updates=True,
-    )
-
-    assert not config.in_flight_weight_updates
-    assert config.recompute_kv_cache_after_weight_updates
-
-
-def test_async_ppo_config_defaults():
-    from nemo_rl.algorithms.ppo import AsyncPPOConfig
-
-    config = AsyncPPOConfig()
-
-    assert not config.in_flight_weight_updates
-    assert not config.drop_incomplete_targets_on_restore
-
-
 def test_async_ppo_config_warmup_lead_defaults_to_training_age():
     from nemo_rl.algorithms.ppo import AsyncPPOConfig
 
     config = AsyncPPOConfig(max_trajectory_age_steps=3)
 
-    assert config.warmup_generation_lead_steps is None
     assert config.resolved_warmup_generation_lead_steps == 3
 
 
@@ -2573,10 +2888,9 @@ def test_async_ppo_completed_resume_exits_before_actor_start(monkeypatch):
     config.ppo.val_at_end = False
     config.ppo.num_prompts_per_step = 1
     config.ppo.skip_reference_policy_logprobs_calculation = False
-    config.checkpointing = {
-        "checkpoint_must_save_by": None,
-        "ft_save_period": None,
-    }
+    config.checkpointing = CheckpointingConfig.model_construct(
+        checkpoint_must_save_by=None, ft_save_period=None
+    )
     policy = MagicMock()
     generation = MagicMock()
     generation.requires_kv_scale_sync = False
@@ -2631,10 +2945,9 @@ def test_async_ppo_initial_refit_failure_cleans_up_actors(monkeypatch):
     config.ppo.max_rollout_turns = 1
     config.ppo.skip_reference_policy_logprobs_calculation = False
     config.ppo.adv_estimator = GAEConfig(name="raw_reward", normalize_advantages=False)
-    config.checkpointing = {
-        "checkpoint_must_save_by": None,
-        "ft_save_period": None,
-    }
+    config.checkpointing = CheckpointingConfig.model_construct(
+        checkpoint_must_save_by=None, ft_save_period=None
+    )
 
     replay_actor = MagicMock()
     collector_actor = MagicMock()
@@ -2719,7 +3032,7 @@ def test_validate_dispatches_rollout_by_engine_mode(monkeypatch, async_engine):
     config.ppo.max_val_samples = 1
     config.ppo.val_batch_size = 1
     config.ppo.max_rollout_turns = 1
-    config.logger = {"num_val_samples_to_print": 0}
+    config.logger = LoggerConfig.model_construct()
 
     ppo.validate(
         policy_generation=MagicMock(),

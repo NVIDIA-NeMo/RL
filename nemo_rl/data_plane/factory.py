@@ -15,68 +15,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Optional
-
 from nemo_rl.data_plane.interfaces import (
     DataPlaneClient,
     DataPlaneConfig,
     DataPlaneRuntimeConfig,
     LocalDataPlaneConfig,
 )
-
-if TYPE_CHECKING:
-    from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.telemetry.setup import telemetry_enabled_in_env
 
 
 def data_plane_enabled(cfg: DataPlaneConfig | None) -> bool:
     """Whether the data plane is on. ``None`` (key absent) means off."""
     return cfg is not None and bool(cfg.get("enabled", False))
-
-
-def select_sync_trainer(
-    master_config: "MasterConfig", *, label: str = "GRPO"
-) -> Callable[..., Any]:
-    """Pick the synchronous trainer based on ``data_plane.enabled``.
-
-    Shared by every launcher so trainer choice cannot drift between them.
-    Pairs with :func:`make_policy_factory`: turning the data plane on means
-    picking *both* the TQ-mediated trainer and a ``TQPolicy``, and a launcher
-    that picked only one would fail after a full model load.
-
-    Args:
-        master_config: The resolved config; only ``data_plane`` is read.
-        label: Algorithm name for the progress line (e.g. ``"VLM GRPO"``).
-    """
-    if data_plane_enabled(master_config.data_plane):
-        from nemo_rl.algorithms.grpo_sync import grpo_train_sync
-
-        print(f"🚀 Running synchronous {label} training (TransferQueue)")
-        return grpo_train_sync
-
-    from nemo_rl.algorithms.grpo import grpo_train
-
-    print(f"🚀 Running synchronous {label} training (legacy)")
-    return grpo_train
-
-
-def make_policy_factory(
-    cfg: DataPlaneConfig | None,
-) -> Optional[Callable[..., Any]]:
-    """The ``policy_factory`` for ``setup()``, or ``None`` for a plain ``Policy``.
-
-    Lives at the launcher level so the legacy trainer stays data-plane-agnostic
-    (architectural invariant — see
-    ``tests/unit/data_plane/test_architecture_invariants.py``).
-    """
-    if not data_plane_enabled(cfg):
-        return None
-
-    from nemo_rl.models.policy.tq_policy import TQPolicy
-
-    def _make_policy(**kwargs: Any) -> TQPolicy:
-        return TQPolicy(**kwargs, dp_cfg=cfg)
-
-    return _make_policy
 
 
 def maybe_configure_data_plane_env(cfg: DataPlaneConfig | None) -> None:
@@ -118,7 +68,12 @@ def maybe_configure_data_plane_env(cfg: DataPlaneConfig | None) -> None:
 
 
 def build_data_plane_client(
-    cfg: DataPlaneRuntimeConfig | None, *, bootstrap: bool = True
+    cfg: DataPlaneRuntimeConfig | None,
+    *,
+    bootstrap: bool = True,
+    checkpointing: bool = False,
+    segment_size: int | None = None,
+    storage_unit_node_ids: list[str] | None = None,
 ) -> DataPlaneClient:
     """Construct the configured data-plane client.
 
@@ -133,6 +88,17 @@ def build_data_plane_client(
         bootstrap: ``True`` on the driver — bootstraps the TQ
             controller. ``False`` on worker processes — connects to the
             existing controller (avoids creating a second named actor).
+        checkpointing: Prepare storage for saving or restoring data-plane state.
+            Derived by the caller from its existing checkpoint settings and
+            resume path. Only used at bootstrap; workers inherit the mode from TQ.
+        segment_size: mooncake_cpu only, worker processes only: Mooncake memory
+            this process owns, in place of the controller's
+            ``global_segment_size`` (0: a client that owns nothing). ``None``
+            keeps the controller's value.
+        storage_unit_node_ids: Bootstrap only: one Ray node ID per storage unit,
+            planned by the SingleController (see
+            :func:`~nemo_rl.data_plane.mooncake_storage_unit.plan_storage_unit_nodes`).
+            Storage-unit settings without a plan fail at bootstrap.
 
     Returns:
         A configured ``DataPlaneClient``; wrapped in
@@ -160,7 +126,13 @@ def build_data_plane_client(
         from nemo_rl.data_plane.adapters.transfer_queue import TQDataPlaneClient
 
         assert not isinstance(cfg, LocalDataPlaneConfig)
-        client: DataPlaneClient = TQDataPlaneClient(cfg, bootstrap=bootstrap)
+        client: DataPlaneClient = TQDataPlaneClient(
+            cfg,
+            bootstrap=bootstrap,
+            checkpointing=checkpointing,
+            segment_size=segment_size,
+            storage_unit_node_ids=storage_unit_node_ids,
+        )
     elif impl == "local":
         from nemo_rl.data_plane.adapters.local import LocalDataPlaneClient
 
@@ -178,13 +150,18 @@ def build_data_plane_client(
         if isinstance(cfg, LocalDataPlaneConfig)
         else cfg.get("observability")
     ) or {}
-    if obs.get("enabled", False):
-        from nemo_rl.data_plane.observability import (
-            MetricsDataPlaneClient,
-            log_event,
-        )
+    obs_enabled = obs.get("enabled", False)
+    # Telemetry alone installs the wrapper, for its spans.
+    if obs_enabled or telemetry_enabled_in_env():
+        from nemo_rl.data_plane.observability import MetricsDataPlaneClient
 
-        on_event = obs.get("callback") or log_event
+        # Callback and hash check are observability features; off for
+        # telemetry-only runs.
         # pyrefly: obs.get returns Any, can't narrow to the expected callback type.
-        client = MetricsDataPlaneClient(client, on_event=on_event)  # type: ignore[bad-argument-type]
+        client = MetricsDataPlaneClient(
+            client,  # type: ignore[bad-argument-type]
+            on_event=obs.get("callback") if obs_enabled else None,  # type: ignore[bad-argument-type]
+            verify_tensor_hash=obs_enabled and bool(obs.get("verify_tensor_hash")),
+            observability_enabled=obs_enabled,
+        )
     return client

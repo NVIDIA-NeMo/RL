@@ -5,7 +5,8 @@ Guides for diagnosing accuracy issues and keeping long-running distributed train
 ```{toctree}
 :maxdepth: 1
 
-dtensor-tp-accuracy
+automodel-tp-accuracy
 router-replay
+sampler-replay
 ft-launcher-guide
 ```

@@ -13,6 +13,8 @@ NUM_MINUTES=100
 exit_if_max_steps_reached
 
 # Run the experiment
+# The only nightly on data_plane.backend=nixl. Set here rather than in the YAML,
+# which three other recipes inherit.
 cd $PROJECT_ROOT
 uv run examples/run_grpo_single_controller.py \
     --config $CONFIG_PATH \
@@ -25,6 +27,8 @@ uv run examples/run_grpo_single_controller.py \
     logger.tensorboard_enabled=True \
     checkpointing.enabled=False \
     checkpointing.checkpoint_dir=$CKPT_DIR \
+    data_plane.backend=nixl \
+    data_plane.observability.verify_tensor_hash=True \
     $@ \
     2>&1 | tee $RUN_LOG
 
@@ -36,7 +40,9 @@ if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | ma
     uv run tests/check_metrics.py $JSON_METRICS \
         'median(data["train/token_mult_prob_error"]) < 1.1' \
         'data["train/token_mult_prob_error"]["10"] < 1.1' \
-        'mean(data["train/grad_norm"], 2, 0) > 0.06'
+        'mean(data["train/grad_norm"], 2, 0) > 0.06' \
+        'max({**data.get("data_plane/cluster/step/hash/mismatches", {}), **data.get("data_plane/driver/step/hash/mismatches", {})}) == 0' \
+        'max({**data.get("data_plane/cluster/step/hash/rows_checked", {}), **data.get("data_plane/driver/step/hash/rows_checked", {})}) > 0'
 
     # Clean up checkpoint directory after successful run to save space.
     rm -rf "$CKPT_DIR"

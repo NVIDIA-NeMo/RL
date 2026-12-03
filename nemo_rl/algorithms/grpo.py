@@ -13,13 +13,14 @@
 # limitations under the License.
 import gc
 import json
+import math
 import os
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
-from typing import Any, Callable, Optional, TypeVar, cast
+from typing import Any, Callable, Literal, Optional, TypeVar, cast
 
 import numpy as np
 import ray
@@ -32,10 +33,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
-    GDPOAdvantageEstimator,
-    GRPOAdvantageEstimator,
-    OPDAdvantageEstimator,
-    ReinforcePlusPlusAdvantageEstimator,
+    create_advantage_estimator,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -46,8 +44,14 @@ from nemo_rl.algorithms.loss import (
     ClippedPGLossDataDict,
     ClippedPGLossFn,
 )
-from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.loss.interfaces import LossFunction, make_objective_reduction
 from nemo_rl.algorithms.metric_utils import (
+    GRAD_NORM_KEY,
+    LOSS_KEY,
+    MEAN_GEN_TOKENS_PER_SAMPLE_KEY,
+    PERFORMANCE_PREFIX,
+    REWARD_KEY,
+    SETUP_TIMING_PREFIX,
     SetupTimingMetrics,
     print_setup_timing_summary,
 )
@@ -59,6 +63,9 @@ from nemo_rl.algorithms.reward_functions import (
 from nemo_rl.algorithms.utils import (
     WALL_CLOCK_EFFICIENCY_CATEGORIES,
     calculate_baseline_and_std_per_prompt,
+    calculate_trivial_reward_distributions,
+    compute_seq_logprob_errors,
+    finalize_draft_ratio_metrics,
     get_gdpo_reward_component_keys,
     log_generation_metrics,
     print_efficiency_summary,
@@ -74,7 +81,13 @@ from nemo_rl.data.llm_message_utils import (
     batched_message_log_to_flat_message,
     get_keys_from_message_log,
 )
-from nemo_rl.data.utils import extract_necessary_env_names, load_dataloader_state
+from nemo_rl.data.multimodal_utils import PACKED_MULTIMODAL_FIELDS, PackedTensor
+from nemo_rl.data.utils import (
+    extract_necessary_env_names,
+    load_dataloader_state,
+    save_dataloader_state,
+)
+from nemo_rl.data_plane.factory import data_plane_enabled
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
@@ -85,8 +98,17 @@ from nemo_rl.distributed.virtual_cluster import (
     prepare_segment_topology,
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym, spinup_nemo_gym_actor
+from nemo_rl.environments.nemo_gym import (
+    NemoGymShardSet,
+    build_nemo_gym_actors,
+    set_nemo_gym_log_dir,
+    should_use_nemo_gym,
+    validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
+)
+from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.interfaces import (
+    DEFAULT_POLICY_FAILURE_KINDS,
     FRONTIER_ORDINAL_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     NEXT_NEMO_GYM_TASK_INDEX_KEY,
@@ -100,47 +122,66 @@ from nemo_rl.experience.rollouts import (
     EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
     backfill_missing_routed_experts,
+    get_effort_config,
     get_nemo_gym_thinking_tags,
     run_async_multi_turn_rollout,
     run_multi_turn_rollout,
     run_nemo_gym_rollout_sync,
     should_mask_flagged_samples,
 )
-from nemo_rl.models.generation.dynamo import DynamoConfig, DynamoGeneration
+from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
     GenerationSamplingParams,
+    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron import MegatronGeneration
+from nemo_rl.models.generation.megatron.dynamo_config import (
+    reject_megatron_dynamo_outside_single_controller,
+)
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
+from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
+    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
+    normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
 from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
     router_replay_enabled,
 )
+from nemo_rl.models.megatron.zero_train_gen_mismatch import validate_zero_train_gen_kl
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy.draft_config import coerce_draft_config
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
+from nemo_rl.models.policy.utils import configure_lora_refit
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.telemetry.instrumentation import (
-    Bucket,
-    bucket_scope,
+    RL_ITERATION_ATTR,
     current_trace_carrier,
     efficiency_span,
+    evaluate_span,
+    iteration_scope,
     managed_span,
-    trace_fn,
+    umbrella_span,
+    umbrella_trace_fn,
 )
 from nemo_rl.telemetry.setup import get_telemetry_handle
 from nemo_rl.telemetry.span_groups import RLSpanGroup
-from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointManager
+from nemo_rl.telemetry.vocabulary import INIT_TOTAL_CATEGORY, WORKER_GROUP_ENV
+from nemo_rl.utils.checkpoint import (
+    CheckpointingConfig,
+    CheckpointManager,
+)
+from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import (
     Logger,
     LoggerConfig,
@@ -155,12 +196,23 @@ from nemo_rl.utils.multimodal_payload_metrics import (
     print_multimodal_payload_metrics,
 )
 from nemo_rl.utils.nsys import maybe_gpu_profile_step
+from nemo_rl.utils.path_utils import (
+    load_checkpoint_object,
+    open_path,
+    path_exists,
+    save_checkpoint_object,
+)
 from nemo_rl.utils.timer import TimeoutChecker, Timer
 from nemo_rl.utils.venvs import make_actor_runtime_env
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
 )
-from nemo_rl.weight_sync.factory import create_weight_synchronizer
+from nemo_rl.weight_sync.factory import (
+    create_weight_synchronizer,
+    validate_offload_policy_before_refit,
+)
+from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
+from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # ===============================================================================
 # Configuration
@@ -172,7 +224,7 @@ def _maybe_restore_async_replay_buffer_checkpoint(
     replay_buffer: Any,
     checkpoint_path: str,
     *,
-    load_replay_buffer: bool | None,
+    load_replay_buffer: bool,
     num_prompts_per_step: int,
     current_training_step: int,
     max_age_steps: int,
@@ -191,14 +243,14 @@ def _maybe_restore_async_replay_buffer_checkpoint(
         The restore metadata from ``load_from_path``, or ``None`` when the
         restore was skipped or no checkpoint file exists.
     """
-    if load_replay_buffer is False:
+    if not load_replay_buffer:
         print(
             "📦 Skipping replay buffer restore (checkpointing.load_replay_buffer=false)"
         )
         return None
 
     replay_buffer_path = os.path.join(checkpoint_path, "replay_buffer.pt")
-    if not os.path.exists(replay_buffer_path):
+    if not path_exists(replay_buffer_path):
         print(
             f"⚠️ No replay buffer checkpoint found at {replay_buffer_path}. "
             "Starting with an empty replay buffer."
@@ -247,6 +299,32 @@ class RewardScalingConfig(BaseModel, extra="allow"):
     target_min: float = 0.0
     target_max: float = 1.0
 
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "RewardScalingConfig":
+        """Validate enabled scaling bounds before any backend consumes them."""
+        if not self.enabled:
+            return self
+        non_finite = [
+            f"{name}={value}"
+            for name, value in (
+                ("source_min", self.source_min),
+                ("source_max", self.source_max),
+                ("target_min", self.target_min),
+                ("target_max", self.target_max),
+            )
+            if not math.isfinite(value)
+        ]
+        if non_finite:
+            raise ValueError(
+                f"reward_scaling bounds must be finite, got {', '.join(non_finite)}."
+            )
+        if self.source_min >= self.source_max:
+            raise ValueError(
+                f"reward_scaling.source_min={self.source_min} must be less "
+                f"than reward_scaling.source_max={self.source_max}."
+            )
+        return self
+
 
 class AsyncGRPOConfig(BaseModel, extra="allow"):
     enabled: bool = False
@@ -262,7 +340,7 @@ class AsyncGRPOConfig(BaseModel, extra="allow"):
     # without waiting for the pending generations to finish.
     in_flight_weight_updates: bool = False
     # Recomputes the KV cache after weight updates.
-    recompute_kv_cache_after_weight_updates: bool = False
+    recompute_kv_cache_after_weight_updates: bool = True
 
 
 class RewardPenaltyTokenIdsConfig(BaseModel, extra="allow"):
@@ -305,13 +383,43 @@ _REWARD_PENALTY_FLAGS = (
 )
 
 
+class AgentOverrideConfig(BaseModel, extra="forbid"):
+    """Per-environment GRPO settings for one attribution key (``grpo.agent_overrides``).
+
+    The key is the rows' attribution key, as in ``grpo.length_penalty.agent_overrides``:
+    the NeMo-Gym agent name for flat rows, the ``task_id.taskset`` for materialized
+    task rows. An unset field (None) inherits the run-wide value. Applied by the
+    SingleController advantage stage to the rows of that key's prompt groups, so a
+    multi-environment run can treat e.g. a judge-graded environment differently
+    from pass/fail ones.
+    """
+
+    # Overrides grpo.overlong_filtering: True leaves this environment's truncated
+    # rows out of the loss, False trains them at their reward.
+    overlong_filtering: Optional[bool] = None
+    # Overrides grpo.adv_estimator.normalize_rewards: whether this environment's
+    # group advantages are divided by the group's reward standard deviation.
+    normalize_rewards: Optional[bool] = None
+
+
 class GRPOConfig(BaseModel, extra="allow"):
     num_prompts_per_step: int = 32
     num_generations_per_prompt: int = 16
-    max_num_epochs: int = 1
+    # None trains until max_num_steps, cycling the dataset as needed.
+    max_num_epochs: int | None = 1
     max_num_steps: int = 1000000
     max_rollout_turns: int = 1
     normalize_rewards: bool = True
+    # Which rows vote in the advantage statistics; loss masks are unchanged.
+    # See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    masked_reward_policy: Literal["include", "exclude_infra", "exclude"] = (
+        "exclude_infra"
+    )
+    # Gym failure kinds the policy caused; read only by "exclude_infra". Exact
+    # match. See the same guide section.
+    policy_failure_kinds: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_POLICY_FAILURE_KINDS)
+    )
     # Clipping bounds for normalized advantages to prevent extreme values
     # When set, advantages are clipped to [advantage_clip_low, advantage_clip_high] after normalization
     # Default: null (no clipping)
@@ -345,6 +453,12 @@ class GRPOConfig(BaseModel, extra="allow"):
     # Legacy async config block; SC reads its async knobs from `async_rl` instead.
     async_grpo: AsyncGRPOConfig | None = Field(default_factory=AsyncGRPOConfig)
     overlong_filtering: bool = False
+    # Per-environment settings keyed by the rows' attribution key, as in
+    # grpo.length_penalty.agent_overrides: the Gym agent name for flat rows
+    # (e.g. rubric_judge_agent), the task_id.taskset for materialized task rows
+    # (e.g. "rubric_judge:train"). See AgentOverrideConfig.
+    # SingleController with token capture only: the legacy ``setup()`` rejects it.
+    agent_overrides: dict[str, AgentOverrideConfig] | None = None
     # whether to enable dynamic sampling, i.e.
     # whether to discard prompts whose rewards have zero standard deviation
     use_dynamic_sampling: bool = False
@@ -374,6 +488,64 @@ class GRPOConfig(BaseModel, extra="allow"):
     deduplicate_multimodal_data: bool = False
     # Emit exact-boundary and logical-vs-physical payload metrics.
     debug_payload_metrics: bool = False
+    # Optional per-prompt-group length penalties/bonuses applied to NeMo-Gym
+    # training rollout rewards (binary single-reward envs only); see
+    # docs/guides/length-penalty.md. None/absent disables the feature.
+    length_penalty: Optional[LengthPenaltyConfig] = None
+
+    @model_validator(mode="after")
+    def _validate_agent_overrides(self) -> "GRPOConfig":
+        overrides = self.agent_overrides
+        if overrides is None:
+            return self
+        if not overrides:
+            raise ValueError(
+                "grpo.agent_overrides must name at least one attribution key "
+                "(or be null)"
+            )
+        for agent, override in overrides.items():
+            if not isinstance(agent, str) or not agent:
+                raise ValueError(
+                    "grpo.agent_overrides keys must be non-empty attribution keys"
+                )
+            if (
+                override.overlong_filtering is None
+                and override.normalize_rewards is None
+            ):
+                raise ValueError(
+                    f"grpo.agent_overrides.{agent} sets nothing; set "
+                    "overlong_filtering and/or normalize_rewards"
+                )
+            if (
+                override.normalize_rewards is not None
+                and self.adv_estimator.name != "grpo"
+            ):
+                raise ValueError(
+                    f"grpo.agent_overrides.{agent}.normalize_rewards needs "
+                    f"grpo.adv_estimator.name 'grpo', got {self.adv_estimator.name!r}"
+                )
+            if (
+                override.overlong_filtering not in (None, self.overlong_filtering)
+                and self.use_dynamic_sampling
+                and self.masked_reward_policy == "exclude"
+            ):
+                # Dynamic sampling picks its voters with the run-wide
+                # overlong_filtering, so it would keep or drop this key's
+                # groups by the wrong rows.
+                raise ValueError(
+                    f"grpo.agent_overrides.{agent}.overlong_filtering differs from "
+                    "grpo.overlong_filtering, which grpo.use_dynamic_sampling with "
+                    "masked_reward_policy 'exclude' does not support"
+                )
+        return self
+
+    def agent_override_value(
+        self, agent_name: Optional[str], field_name: str, default: bool
+    ) -> bool:
+        """Return ``field_name`` for ``agent_name``, falling back to ``default``."""
+        override = (self.agent_overrides or {}).get(agent_name or "")
+        value = getattr(override, field_name, None) if override is not None else None
+        return default if value is None else bool(value)
 
 
 @dataclass
@@ -394,6 +566,12 @@ class GRPOSaveState:
     # SingleController only: exact last admitted dispatch batch. None preserves
     # compatibility with checkpoints that only recorded the trainer version.
     sampler_dispatch_index: Optional[int] = None
+    # adaptive-ppo-clip's upper-bound offset k. None when adaptive-ppo-clip is
+    # off and on checkpoints that predate it.
+    cur_adaptive_ppo_clip_k: Optional[float] = None
+    # SingleController NeMo-Gym only: next per-attempt task ID. Zero keeps
+    # checkpoints written before the counter was introduced loadable.
+    next_nemo_gym_task_index: int = 0
 
 
 def _initial_grpo_save_state() -> GRPOSaveState:
@@ -407,6 +585,7 @@ def _initial_grpo_save_state() -> GRPOSaveState:
         trainer_version=None,
         sampler_name=None,
         sampler_dispatch_index=None,
+        cur_adaptive_ppo_clip_k=None,
     )
 
 
@@ -425,8 +604,52 @@ def _get_grpo_save_state(
     return GRPOSaveState(**state_values)
 
 
-class GRPOLoggerConfig(LoggerConfig):
-    num_val_samples_to_print: int  # number of val samples to print to stdout
+def _restore_adaptive_loss_state(
+    loss_fn: ClippedPGLossFn,
+    grpo_save_state: GRPOSaveState,
+) -> None:
+    """Restore adaptive-ppo-clip's k; checkpoints without it start from k=0."""
+    if grpo_save_state.cur_adaptive_ppo_clip_k is not None:
+        loss_fn.set_adaptive_ppo_clip_k(grpo_save_state.cur_adaptive_ppo_clip_k)
+
+
+def _update_adaptive_loss_state(
+    loss_fn: LossFunction,
+    metrics: dict[str, Any],
+) -> None:
+    """Advance the adaptive loss controller from a step's aggregated metrics.
+
+    Call once per completed training step, after the per-microbatch metrics
+    are reduced, so the controller sees the step's global entropy. Logs the
+    k this step trained with; the updated k is used by the next step.
+    """
+    if (
+        not isinstance(loss_fn, ClippedPGLossFn)
+        or not loss_fn.has_adaptive_loss_state()
+    ):
+        return
+
+    # metrics_level="full" always emits approx_entropy, so a missing key means a
+    # broken metrics path. Raise instead of silently freezing k for the run.
+    if "approx_entropy" not in metrics:
+        raise KeyError(
+            "adaptive-ppo-clip needs the step's approx_entropy, but the "
+            "aggregated training metrics do not contain it"
+        )
+    metrics["cur_adaptive_ppo_clip_k"] = loss_fn.cur_adaptive_ppo_clip_k
+    loss_fn.update_adaptive_loss_state(float(metrics["approx_entropy"]))
+
+
+def _save_adaptive_loss_state(
+    grpo_save_state: GRPOSaveState,
+    loss_fn: LossFunction,
+) -> None:
+    """Copy adaptive-ppo-clip's k into the save state; None when it is off."""
+    grpo_save_state.cur_adaptive_ppo_clip_k = (
+        loss_fn.cur_adaptive_ppo_clip_k
+        if isinstance(loss_fn, ClippedPGLossFn)
+        else None
+    )
 
 
 class MasterConfig(BaseModel, extra="allow"):
@@ -435,7 +658,7 @@ class MasterConfig(BaseModel, extra="allow"):
     env: dict[str, Any]
     data: DataConfig
     grpo: GRPOConfig
-    logger: GRPOLoggerConfig
+    logger: LoggerConfig
     cluster: ClusterConfig
     checkpointing: CheckpointingConfig
     reward_penalties: RewardPenaltyConfig = Field(default_factory=RewardPenaltyConfig)
@@ -449,6 +672,110 @@ class MasterConfig(BaseModel, extra="allow"):
 # ===============================================================================
 
 
+def _validate_val_sampling(master_config: MasterConfig) -> None:
+    """Reject validation sampling params that rollouts cannot honor.
+
+    Validation-only sampling is honored only on the NeMo-Gym vLLM and TRT-LLM
+    rollout paths; everywhere else validation must sample exactly like training.
+    """
+    generation_config = master_config.policy["generation"]
+    val_sampling_overridden = (
+        generation_config["val_temperature"] != generation_config["temperature"]
+        or generation_config["val_top_p"] != generation_config["top_p"]
+        or generation_config["val_top_k"] != generation_config["top_k"]
+    )
+    if not val_sampling_overridden:
+        return
+    assert generation_config["backend"] in ("vllm", "trtllm") and should_use_nemo_gym(
+        master_config
+    ), (
+        "generation.val_temperature/val_top_p/val_top_k differing from the "
+        "train sampling params is only supported for vLLM and TRT-LLM "
+        "NeMo-Gym rollouts."
+    )
+    # NeMo-Gym requests carry only temperature/top_p; the vLLM and TRT-LLM
+    # servers pin top_k to the train or validation profile, telling them apart
+    # by those two.
+    assert (
+        generation_config["val_top_k"] == generation_config["top_k"]
+        or generation_config["val_temperature"] != generation_config["temperature"]
+        or generation_config["val_top_p"] != generation_config["top_p"]
+    ), (
+        "generation.val_top_k differs from top_k while val_temperature/val_top_p "
+        "equal the train values: the Gym server cannot tell validation requests "
+        "apart and would sample them with top_k. Change val_temperature or "
+        "val_top_p too, or keep val_top_k equal to top_k."
+    )
+
+
+def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
+    """Validate the single-forward threshold path before allocating workers.
+
+    Shared by the GRPO and SingleController trainers, whose master configs are
+    separate classes with the fields read here. SingleController also runs it
+    for PPO, whose config has a ``ppo`` block instead of ``grpo``.
+    """
+    if not master_config.loss_fn.seq_logprob_error_in_loss:
+        return
+    ppo = getattr(master_config, "ppo", None)
+    algo = ppo if ppo is not None else master_config.grpo
+    if algo.seq_logprob_error_threshold is None:
+        raise ValueError(
+            "loss_fn.seq_logprob_error_in_loss requires seq_logprob_error_threshold"
+        )
+    loss = master_config.loss_fn
+    if (
+        not loss.force_on_policy_ratio
+        or loss.resolved_normalization != "global_token_mean"
+    ):
+        raise ValueError(
+            "loss_fn.seq_logprob_error_in_loss requires force_on_policy_ratio=true "
+            "and normalization=global_token_mean"
+        )
+    # Without the policy-logprob pass, KL-in-reward would have no policy logprobs.
+    if loss.use_kl_in_reward or (ppo is None and algo.adv_estimator.name != "grpo"):
+        raise ValueError(
+            "loss_fn.seq_logprob_error_in_loss requires the grpo advantage estimator "
+            "(or PPO) without use_kl_in_reward"
+        )
+    # A forced ratio is exact only for the first optimizer step on a batch.
+    if ppo is not None and ppo.ppo_epochs != 1:
+        raise ValueError(
+            "loss_fn.seq_logprob_error_in_loss requires ppo.ppo_epochs=1, got "
+            f"ppo.ppo_epochs={ppo.ppo_epochs}"
+        )
+    # The loss cannot remove rejected rows from statistics already computed.
+    if ppo is None and algo.masked_reward_policy == "exclude":
+        raise ValueError(
+            "grpo.masked_reward_policy=exclude is incompatible with "
+            "loss_fn.seq_logprob_error_in_loss=true. Set masked_reward_policy to "
+            "exclude_infra or include, or seq_logprob_error_in_loss=false to filter "
+            "before advantage calculation."
+        )
+    if ppo is not None and ppo.adv_estimator.normalize_advantages:
+        raise ValueError(
+            "ppo.adv_estimator.normalize_advantages=true is incompatible with "
+            "loss_fn.seq_logprob_error_in_loss=true. Set normalize_advantages=false "
+            "or seq_logprob_error_in_loss=false to normalize over the filtered batch."
+        )
+    policy = master_config.policy
+    if "megatron_cfg" not in policy or not policy["megatron_cfg"]["enabled"]:
+        raise ValueError(
+            "loss_fn.seq_logprob_error_in_loss requires the Megatron backend"
+        )
+    draft = coerce_draft_config(policy.get("draft"))
+    if (
+        policy["megatron_cfg"].get("mtp_num_layers")
+        or (draft is not None and draft.enabled)
+        or loss.positive_example_nll_weight != 0
+        or opd_module.is_opd_enabled(master_config)
+    ):
+        raise ValueError(
+            "loss_fn.seq_logprob_error_in_loss does not support MTP, draft, "
+            "positive-example NLL, or distillation losses"
+        )
+
+
 def _validate_multimodal_dedup_capability(master_config: MasterConfig) -> None:
     """Reject configurations whose media transfer path is not qualified."""
     if not master_config.grpo.deduplicate_multimodal_data:
@@ -459,25 +786,6 @@ def _validate_multimodal_dedup_capability(master_config: MasterConfig) -> None:
         raise NotImplementedError(
             "grpo.deduplicate_multimodal_data=true is currently qualified "
             "only with policy.generation.backend=vllm."
-        )
-    # The data plane accepts deduplicated payloads, so the wire format is not
-    # the constraint -- but note what dedup buys there. ``to_wire`` emits one
-    # row per *logical* row, so a shared segment is concatenated once per
-    # generation: the saving is in driver RAM (the deepcopy memo), not in wire
-    # or TQ-storage bytes, which stay O(G x images). The one gap is NeMo-Gym:
-    # ``grpo_train_sync`` does not call
-    # ``attach_initial_nemo_gym_image_payloads``, which supplies the initial
-    # image tensors a Gym dataset omits from ``extra_env_info``. That helper is
-    # itself gated on ``should_use_nemo_gym``, so non-Gym recipes never needed
-    # it and are unaffected.
-    if (master_config.data_plane or {}).get("enabled", False) and (
-        should_use_nemo_gym(master_config)
-    ):
-        raise NotImplementedError(
-            "grpo.deduplicate_multimodal_data=true with data_plane.enabled=true "
-            "is not supported for NeMo-Gym runs: the TransferQueue trainer does "
-            "not attach the initial Gym image payloads. Non-Gym recipes are "
-            "supported."
         )
 
 
@@ -492,33 +800,16 @@ def _needs_hf_refit_handshake(
     return not (nccl_reshard_refit_enabled and not colocated_inference)
 
 
-def shutdown_environments(
-    task_to_env: dict[str, EnvironmentInterface] | None,
-    val_task_to_env: dict[str, EnvironmentInterface] | None,
+def _shutdown_completed_nemo_gym_startup(
+    future: Future[tuple[NemoGymShardSet, float]] | None,
 ) -> None:
-    """Shut down each unique environment actor before generation stops."""
-    seen_environment_handles: set[int] = set()
-    for environment_map in (task_to_env, val_task_to_env):
-        if environment_map is None:
-            continue
-        for task_name, environment in environment_map.items():
-            handle_id = id(environment)
-            if handle_id in seen_environment_handles:
-                continue
-            seen_environment_handles.add(handle_id)
-
-            print(f"🛑 Shutting down environment {task_name}...")
-            try:
-                ray.get(environment.shutdown.remote(), timeout=10)
-            except Exception as shutdown_error:
-                print(
-                    f"Environment {task_name} graceful shutdown failed: "
-                    f"{shutdown_error}"
-                )
-                try:
-                    ray.kill(environment)
-                except Exception as kill_error:
-                    print(f"Error stopping environment {task_name}: {kill_error}")
+    if future is None:
+        return
+    try:
+        shard_set, _ = future.result()
+    except BaseException:
+        return
+    shard_set.shutdown()
 
 
 def setup(
@@ -527,7 +818,6 @@ def setup(
     dataset: AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset],
     val_dataset: Optional[AllTaskProcessedDataset],
     processor: Optional[AutoProcessor] = None,
-    policy_factory: Optional[Callable[..., ColocatablePolicyInterface]] = None,
 ) -> tuple[
     ColocatablePolicyInterface,
     Optional[GenerationInterface],
@@ -559,6 +849,22 @@ def setup(
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
     loss_config: ClippedPGLossConfig = master_config.loss_fn
+    if data_plane_enabled(master_config.data_plane):
+        raise ValueError(
+            "data_plane.enabled=true is only supported on the SingleController "
+            "runtime (examples/run_grpo_single_controller.py)."
+        )
+    if loss_config.score_centering or sampler_replay_enabled(generation_config):
+        raise ValueError(
+            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy GRPO trainer does not capture sampler tensors."
+        )
+    megatron_cfg = policy_config.get("megatron_cfg")
+    make_objective_reduction(loss_config.resolved_normalization).validate_setup(
+        trainer="grpo",
+        algorithm="grpo",
+        megatron_enabled=megatron_cfg is not None and megatron_cfg["enabled"],
+        on_policy_distillation=opd_module.is_opd_enabled(master_config),
+    )
     env_configs = master_config.env
     data_config = master_config.data
     grpo_config = master_config.grpo
@@ -566,52 +872,63 @@ def setup(
     cluster_config = master_config.cluster
     checkpointing_config = master_config.checkpointing
 
-    checkpointing_pretrained = checkpointing_config.get("pretrained_checkpoint")
+    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
     assert generation_config is not None, (
         "A generation config in the PolicyConfig is required for GRPO"
     )
-    if generation_config["backend"] == "vllm":
-        normalize_vllm_refit_config(cast(VllmConfig, generation_config))
-    elif generation_config["backend"] == "dynamo":
-        # Validate the complete managed-Dynamo boundary before allocating Ray
-        # placement groups or starting any external services.
-        if grpo_config.async_grpo.in_flight_weight_updates:
-            raise ValueError(
-                "grpo.async_grpo.in_flight_weight_updates must be false when "
-                "policy.generation.backend='dynamo'; managed Dynamo drains "
-                "rollouts before layerwise weight refit"
-            )
-        generation_config.setdefault("vllm_kwargs", {})["hf_overrides"] = (
-            policy_config.get("hf_config_overrides") or {}
-        )
-        generation_config = DynamoConfig.model_validate(generation_config).model_dump()
-        policy_config["generation"] = generation_config
-    _validate_multimodal_dedup_capability(master_config)
-
-    # Validation-only sampling is honored only on the NeMo-Gym vLLM rollout
-    # path; everywhere else validation must sample exactly like training.
-    val_sampling_overridden = (
-        generation_config["val_temperature"] != generation_config["temperature"]
-        or generation_config["val_top_p"] != generation_config["top_p"]
-        or generation_config["val_top_k"] != generation_config["top_k"]
+    real_quant = generation_config["backend"] == "vllm" and bool(
+        generation_config.get("real_quant")
     )
-    if val_sampling_overridden:
-        assert generation_config["backend"] == "vllm" and should_use_nemo_gym(
-            master_config
-        ), (
-            "generation.val_temperature/val_top_p/val_top_k differing from the "
-            "train sampling params is only supported for vLLM NeMo-Gym rollouts."
+    if (
+        router_replay_enabled(policy_config)
+        and generation_config["backend"] == "megatron"
+    ):
+        raise NotImplementedError(
+            "Megatron-generation router replay is only supported on the "
+            "SingleController token-capture path"
         )
-        # The NeMo-Gym path only stamps temperature/top_p onto requests and
-        # rejects any top_k at rollout time, so a val_top_k override can never
-        # be honored — fail here instead of at the first validation step.
-        assert not generation_config["val_top_k"], (
-            "generation.val_top_k is not supported: the NeMo-Gym rollout path "
-            "only honors val_temperature/val_top_p. Leave val_top_k null."
+    configure_lora_refit(policy_config)
+    # Refuse before any cluster, logger or data side effect.
+    reject_megatron_dynamo_outside_single_controller(generation_config)
+    if generation_config["backend"] == "vllm":
+        normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="grpo")
+        normalize_vllm_refit_config(cast(VllmConfig, generation_config))
+        if real_quant:
+            from nemo_rl.modelopt.utils import validate_real_quant_policy_config
+
+            validate_real_quant_policy_config(policy_config)
+
+    # generation.disaggregation is written in backend-agnostic terms, but only
+    # the TRT-LLM backend implements it today: every other backend would
+    # silently ignore the block and serve aggregated, so refuse to start.
+    if (
+        resolve_disagg_layout(generation_config).enabled
+        and generation_config["backend"] != "trtllm"
+    ):
+        raise ValueError(
+            "policy.generation.disaggregation.enabled is only supported for "
+            f"backend='trtllm', got '{generation_config['backend']}'. Set it to "
+            "false, or switch the backend."
         )
+    # The disagg frontends are only reachable over HTTP, so without NeMo-Gym
+    # the whole fleet would come up and fail at the first rollout instead.
+    if resolve_disagg_layout(generation_config).enabled and not should_use_nemo_gym(
+        master_config
+    ):
+        raise ValueError(
+            "policy.generation.disaggregation.enabled requires NeMo-Gym "
+            "rollouts (env.should_use_nemo_gym=true). Set it to false, or run "
+            "through the NeMo-Gym entrypoint."
+        )
+
+    _validate_multimodal_dedup_capability(master_config)
+    _validate_seq_logprob_error_in_loss(master_config)
+    enable_nemo_gym = should_use_nemo_gym(master_config)
+
+    _validate_val_sampling(master_config)
     assert grpo_config.val_num_generations_per_prompt >= 1, (
         "grpo.val_num_generations_per_prompt must be >= 1"
     )
@@ -625,6 +942,26 @@ def setup(
         "grpo.val_num_generations_per_prompt > 1"
     )
 
+    # opd_full is implemented only on the SingleController runtime, which has its
+    # own setup(). This entry point never reads on_policy_distillation.full, so
+    # accepting it would silently train the sampled-token top-k objective while
+    # the user believes they configured the full-vocabulary reverse KL.
+    if opd_module.get_opd_full_config(master_config) is not None:
+        raise ValueError(
+            "on_policy_distillation.full is only implemented on the "
+            "SingleController runtime (examples/run_grpo_single_controller.py). "
+            "This entry point never reads it, so leaving it enabled here would "
+            "silently train the sampled-token top-k objective instead of the "
+            "full-vocabulary reverse KL."
+        )
+    if grpo_config.agent_overrides:
+        raise NotImplementedError(
+            "grpo.agent_overrides is applied by the SingleController advantage "
+            "stage (examples/run_grpo_single_controller.py); this path does not "
+            "apply it. Use the run-wide grpo.overlong_filtering / "
+            "grpo.adv_estimator.normalize_rewards here, or the SingleController path."
+        )
+
     # Set seed for all random number generators
     set_seed(grpo_config.seed)
 
@@ -632,6 +969,10 @@ def setup(
     #         Logger
     # ==========================
     logger = Logger(logger_config)
+    if enable_nemo_gym:
+        # Before log_hyperparams, so the logged config shows where the Gym
+        # server logs actually go.
+        set_nemo_gym_log_dir(env_configs, logger.base_log_dir)
     logger.log_hyperparams(master_config.model_dump())
 
     # ==========================
@@ -783,8 +1124,11 @@ def setup(
         )
 
     loss_fn = ClippedPGLossFn(
-        loss_config, use_fused_linear_logprobs=use_fused_linear_logprobs
+        loss_config,
+        use_fused_linear_logprobs=use_fused_linear_logprobs,
+        seq_logprob_error_threshold=grpo_config.seq_logprob_error_threshold,
     )
+    _restore_adaptive_loss_state(loss_fn, grpo_save_state)
 
     # Validate force_on_policy_ratio
     if loss_config.force_on_policy_ratio:
@@ -809,6 +1153,9 @@ def setup(
 
     _validate_use_kl_in_reward_compat(master_config)
 
+    # Fail on an invalid zero-KL config before Ray allocates GPUs.
+    validate_zero_train_gen_kl(policy_config, check_environment=False)
+
     # ==========================
     #          Cluster
     # ==========================
@@ -820,27 +1167,51 @@ def setup(
 
     # NeMo Gym is initialized inside setup() (rather than by the caller) so its
     # spinup can overlap with vLLM model loading via deferred model load.
-    enable_nemo_gym = should_use_nemo_gym(master_config)
     _raise_if_reward_penalties_enabled_without_nemo_gym(
+        master_config, enable_nemo_gym=enable_nemo_gym
+    )
+    _raise_if_length_penalty_enabled_without_nemo_gym(
         master_config, enable_nemo_gym=enable_nemo_gym
     )
     nemo_gym_actor = None
 
-    def _spinup_nemo_gym(base_urls, model_name):
-        """Spin up the NeMo Gym actor against the given generation server URLs."""
+    def _spinup_nemo_gym(base_urls, model_name, policy_api_key=None):
+        """Spin up the NeMo Gym stack against the given generation server URLs.
+
+        Returns a shard set, which is the one actor of an unsharded job as much
+        as it is the K of a sharded one. ``policy_api_key`` is the bearer token
+        the generation server requires on its OpenAI routes (the vLLM backend's
+        ``http_server_api_key``), or None when the server checks none.
+        """
         t0 = time.perf_counter()
-        actor = spinup_nemo_gym_actor(
+        shard_set = build_nemo_gym_actors(
             env_configs,
             base_urls=base_urls,
             model_name=model_name,
             tokenizer=tokenizer,
             enable_router_replay=router_replay_enabled(policy_config),
             use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
+            policy_api_key=policy_api_key,
+            turn_checkpointing_enabled=False,
         )
-        return actor, time.perf_counter() - t0
+        train_splits = (
+            {f"train[{name}]": split for name, split in dataset.items()}
+            if isinstance(dataset, dict)
+            else {"train": dataset}
+        )
+        try:
+            validate_dataset_agent_coverage(
+                shard_set, {**train_splits, "validation": val_dataset}
+            )
+            if (kinds := exclude_infra_policy_kinds(grpo_config)) is not None:
+                validate_policy_failure_kinds(shard_set, kinds)
+        except BaseException:
+            shard_set.shutdown()
+            raise
+        return shard_set, time.perf_counter() - t0
 
-    total_nodes = cluster_config["num_nodes"]
-    segment_size = cluster_config.get("segment_size")
+    total_nodes = cluster_config.num_nodes
+    segment_size = cluster_config.segment_size
     # Topology of nodes left over after policy/inference placement; non-colocated
     # OPD teachers are placed within it so their collectives stay on NVLink.
     teacher_segment_topology: Optional[dict[str, tuple[str, int]]] = None
@@ -875,9 +1246,9 @@ def setup(
         opd_cfg = opd_module._opd_cfg(master_config)
         teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
         for tcfg in teacher_configs:
-            assert tcfg.gpus_per_node <= cluster_config["gpus_per_node"], (
+            assert tcfg.gpus_per_node <= cluster_config.gpus_per_node, (
                 f"OPD teacher '{tcfg.alias}' requests gpus_per_node={tcfg.gpus_per_node} > "
-                f"cluster.gpus_per_node={cluster_config['gpus_per_node']}; "
+                f"cluster.gpus_per_node={cluster_config.gpus_per_node}; "
                 "each teacher placement group must fit on one node."
             )
             opd_teacher_nodes += tcfg.num_nodes
@@ -893,14 +1264,14 @@ def setup(
 
     if colocated_inference:
         if total_nodes == 1:
-            policy_gpus_per_node = cluster_config["gpus_per_node"] - rm_gpus_per_node
+            policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
             assert policy_gpus_per_node > 0, (
                 "policy.generation.colocated.resources.gpus_per_node must be > 0 "
                 "when cluster.num_nodes = 1, "
                 f"but got {policy_gpus_per_node}."
             )
         else:
-            policy_gpus_per_node = cluster_config["gpus_per_node"]
+            policy_gpus_per_node = cluster_config.gpus_per_node
 
         node_resource_constraints, policy_remaining_ids, policy_topology = (
             prepare_segment_topology(segment_size, policy_nodes)
@@ -917,8 +1288,8 @@ def setup(
             max_colocated_worker_groups=1
             if generation_config["backend"] == "megatron"
             else 2,
-            port_range_low=cluster_config.get("master_port_range_low"),
-            port_range_high=cluster_config.get("master_port_range_high"),
+            port_range_low=cluster_config.master_port_range_low,
+            port_range_high=cluster_config.master_port_range_high,
             segment_size=segment_size,
             node_resource_constraints=node_resource_constraints,
         )
@@ -937,7 +1308,7 @@ def setup(
 
     else:
         # train resources will be updated through overall and inference resources below
-        train_gpus_per_node = cluster_config["gpus_per_node"]
+        train_gpus_per_node = cluster_config.gpus_per_node
         train_nodes = policy_nodes
 
         inference_resources = generation_config["colocated"]["resources"]
@@ -968,7 +1339,7 @@ def setup(
             train_gpus_per_node -= inference_gpus_per_node + reward_gpus_to_subtract
             assert train_gpus_per_node > 0, (
                 "No enough GPUs for training, "
-                f"train_gpus_per_node:{train_gpus_per_node} = cluster_config['gpus_per_node']:{cluster_config['gpus_per_node']} - inference_gpus_per_node:{inference_gpus_per_node}"
+                f"train_gpus_per_node:{train_gpus_per_node} = cluster_config.gpus_per_node:{cluster_config.gpus_per_node} - inference_gpus_per_node:{inference_gpus_per_node}"
                 + (
                     f" - rm_gpus_per_node:{rm_gpus_per_node}"
                     if total_nodes == 1 and rm_env_enabled
@@ -984,11 +1355,11 @@ def setup(
             )
             assert (
                 inference_gpus_per_node is not None
-                and inference_gpus_per_node == cluster_config["gpus_per_node"]
+                and inference_gpus_per_node == cluster_config.gpus_per_node
             ), (
                 "policy.generation.colocated.resources.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node "
                 "when cluster.num_nodes > 1 and inference is non-colocated, "
-                f"but got inference_gpus_per_node={inference_gpus_per_node}, cluster.gpus_per_node={cluster_config['gpus_per_node']}."
+                f"but got inference_gpus_per_node={inference_gpus_per_node}, cluster.gpus_per_node={cluster_config.gpus_per_node}."
             )
             train_nodes -= inference_nodes
 
@@ -1064,14 +1435,11 @@ def setup(
                         "pipeline_parallel_size", 1
                     )
                 elif generation_config["backend"] == "trtllm":
-                    trtllm_cfg = generation_config.get("trtllm_cfg", {})
-                    gpus_per_instance = trtllm_cfg[
-                        "tensor_parallel_size"
-                    ] * trtllm_cfg.get("pipeline_parallel_size", 1)
-                elif generation_config["backend"] == "dynamo":
-                    gpus_per_instance = DynamoConfig.model_validate(
-                        generation_config
-                    ).engine_world_size
+                    # Under PD disaggregation the unit to keep inside one NVLink
+                    # domain is the whole replica, not one engine.
+                    gpus_per_instance = replica_width(
+                        cast(TrtllmConfig, generation_config)
+                    )
                 else:
                     sglang_cfg = generation_config.get("sglang_cfg", {})
                     gpus_per_instance = sglang_cfg.get("gpus_per_server", 1)
@@ -1111,8 +1479,8 @@ def setup(
             use_gpus=True,
             num_gpus_per_node=train_gpus_per_node,
             max_colocated_worker_groups=1,
-            port_range_low=cluster_config.get("master_port_range_low"),
-            port_range_high=cluster_config.get("master_port_range_high"),
+            port_range_low=cluster_config.master_port_range_low,
+            port_range_high=cluster_config.master_port_range_high,
             segment_size=segment_size,
             node_resource_constraints=node_resource_constraints,
         )
@@ -1134,8 +1502,8 @@ def setup(
             use_gpus=True,
             num_gpus_per_node=inference_gpus_per_node,
             max_colocated_worker_groups=1,
-            port_range_low=cluster_config.get("master_port_range_low"),
-            port_range_high=cluster_config.get("master_port_range_high"),
+            port_range_low=cluster_config.master_port_range_low,
+            port_range_high=cluster_config.master_port_range_high,
             segment_size=inference_segment_size,
             node_resource_constraints=inference_node_resource_constraints,
         )
@@ -1145,10 +1513,6 @@ def setup(
                 MegatronGeneration.init_cluster_placement_groups(
                     inference_cluster, policy_config
                 )
-            elif generation_config["backend"] == "dynamo":
-                # Managed Dynamo creates one single-node engine per placement
-                # group and does not need a backend-specific PG strategy.
-                inference_cluster.get_placement_groups()
             else:
                 {
                     "vllm": VllmGeneration,
@@ -1184,6 +1548,16 @@ def setup(
 
     # vllm model loading prefers clean environment, initialize policy_generation before policy in colocated mode
     backend = generation_config["backend"]
+    offload_policy_before_refit = policy_config["offload_policy_before_refit"]
+    validate_offload_policy_before_refit(
+        enabled=offload_policy_before_refit,
+        megatron_enabled=bool(
+            (policy_config.get("megatron_cfg") or {}).get("enabled", False)
+        ),
+        generation_backend=backend,
+        colocated=colocated_inference,
+        refit_transport=generation_config.get("refit_transport"),
+    )
     generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
     generation_config["_debug_payload_metrics"] = grpo_config.debug_payload_metrics
     remote_transport = None
@@ -1200,20 +1574,23 @@ def setup(
 
     if policy_config.get("megatron_cfg", {}).get("enabled", False):
         ## NOTE: this is equal to the total number of scheduler steps
-        total_train_iters = min(
-            grpo_config.max_num_steps,
-            grpo_config.max_num_epochs * train_sample_count,
-        )
+        total_train_iters = grpo_config.max_num_steps
+        if grpo_config.max_num_epochs is not None:
+            total_train_iters = min(
+                total_train_iters, grpo_config.max_num_epochs * train_sample_count
+            )
         policy_config["megatron_cfg"]["train_iters"] = total_train_iters
 
     # Megatron generation expresses recompute-after-refit engine-side via
-    # `kv_cache_management_mode="recompute"`; the loop-level flag must agree.
-    if generation_config["backend"] == "megatron":
-        async_grpo_config = grpo_config.async_grpo
-        recompute_kv_cache = bool(
-            async_grpo_config is not None
-            and async_grpo_config.recompute_kv_cache_after_weight_updates
-        )
+    # `kv_cache_management_mode="recompute"`; the async loop's flag must agree.
+    # Synchronous GRPO does not consume this flag.
+    async_grpo_config = grpo_config.async_grpo
+    if (
+        generation_config["backend"] == "megatron"
+        and async_grpo_config is not None
+        and async_grpo_config.enabled
+    ):
+        recompute_kv_cache = async_grpo_config.recompute_kv_cache_after_weight_updates
         kv_cache_mode = generation_config["mcore_generation_config"][
             "kv_cache_management_mode"
         ]
@@ -1242,19 +1619,16 @@ def setup(
             "(reference model is not loaded)."
         )
 
-    # Caller-supplied factory lets the sync trainer swap in a TQ-mediated
-    # Policy subclass without this shared setup needing to know the data
-    # plane exists. Default is the plain Policy class — legacy behavior.
-    _make_policy = policy_factory if policy_factory is not None else Policy
-
-    def init_policy(reserved_http_server_port: Optional[int] = None):
+    def init_policy(reserved_http_server_ports: Optional[dict[int, int]] = None):
         """Initialize policy training workers."""
         t0 = time.perf_counter()
         extra_policy_kwargs = {}
-        if reserved_http_server_port is not None:
+        if reserved_http_server_ports is not None:
             # Colocated Megatron generation serves HTTP from the training workers.
-            extra_policy_kwargs["reserved_http_server_port"] = reserved_http_server_port
-        p = _make_policy(
+            extra_policy_kwargs["reserved_http_server_ports"] = (
+                reserved_http_server_ports
+            )
+        p = Policy(
             cluster=train_cluster,
             config=policy_config,
             tokenizer=tokenizer,
@@ -1265,7 +1639,6 @@ def setup(
             init_reference_model=init_reference_model,
             **extra_policy_kwargs,
         )
-        # Keep custom policy_factory call signatures backward compatible.
         p.debug_payload_metrics = grpo_config.debug_payload_metrics
         if remote_transport is not None:
             assert remote_synchronizer_cls is not None
@@ -1292,7 +1665,7 @@ def setup(
         return pg, time.perf_counter() - t0
 
     def init_megatron_generation(
-        policy=None, reserved_http_server_port: Optional[int] = None
+        policy=None, reserved_http_server_ports: Optional[dict[int, int]] = None
     ):
         """Initialize Megatron generation."""
         t0 = time.perf_counter()
@@ -1303,7 +1676,7 @@ def setup(
             policy=policy if colocated_inference else None,
             processor=processor,
             skip_weight_load=not colocated_inference,
-            reserved_http_server_port=reserved_http_server_port,
+            reserved_http_server_ports=reserved_http_server_ports,
         )
         return mg, time.perf_counter() - t0
 
@@ -1400,26 +1773,30 @@ def setup(
                 flush=True,
             )
             reserve_t0 = time.perf_counter()
-            reserved_url, reserved_http_server_port, port_holder = (
-                MegatronGeneration.reserve_http_server_address(
+            reserved_urls, reserved_http_server_ports, port_holders = (
+                MegatronGeneration.reserve_http_server_addresses(
                     train_cluster if colocated_inference else inference_cluster,
                     policy_config,
                 )
             )
             reserve_time = time.perf_counter() - reserve_t0
             setup_timing_metrics.generation_init_reserve_time_s = reserve_time
-            print(f"  ✓ Reserved Megatron server URL: {reserved_url}", flush=True)
+            print(
+                f"  ✓ Reserved {len(reserved_urls)} Megatron server URL(s): "
+                f"{reserved_urls}",
+                flush=True,
+            )
 
             def init_nemo_gym():
-                """Spin up NeMo Gym servers against the reserved URL."""
-                return _spinup_nemo_gym([reserved_url], generation_config["model_name"])
+                """Spin up NeMo Gym servers against the reserved URLs."""
+                return _spinup_nemo_gym(reserved_urls, generation_config["model_name"])
 
             # Exactly one task adopts the reserved port: the policy when colocated
             # (generation wraps it), else the dedicated generation policy.
-            policy_port, generation_port = (
-                (reserved_http_server_port, None)
+            policy_ports, generation_ports = (
+                (reserved_http_server_ports, None)
                 if colocated_inference
-                else (None, reserved_http_server_port)
+                else (None, reserved_http_server_ports)
             )
 
             def init_megatron_generation_task(policy_future):
@@ -1428,15 +1805,16 @@ def setup(
                     p, _ = policy_future.result()
                     return init_megatron_generation(p)
                 return init_megatron_generation(
-                    reserved_http_server_port=generation_port
+                    reserved_http_server_ports=generation_ports
                 )
 
             print("  ⚡ Init tasks: policy, megatron_generation, nemo_gym", flush=True)
             init_tasks_t0 = time.perf_counter()
+            nemo_gym_future: Future[tuple[NemoGymShardSet, float]] | None = None
             try:
                 with ThreadPoolExecutor(max_workers=3) as executor:
                     policy_future = executor.submit(
-                        init_policy, reserved_http_server_port=policy_port
+                        init_policy, reserved_http_server_ports=policy_ports
                     )
                     generation_future = executor.submit(
                         init_megatron_generation_task, policy_future
@@ -1454,8 +1832,12 @@ def setup(
                         # so it must happen while Gym is waiting rather than after it resolves.
                         init_megatron_weight_synchronizer(policy, policy_generation)
                     nemo_gym_actor, nemo_gym_time = nemo_gym_future.result()
+            except BaseException:
+                _shutdown_completed_nemo_gym_startup(nemo_gym_future)
+                raise
             finally:
-                ray.kill(port_holder)
+                for port_holder in port_holders:
+                    ray.kill(port_holder)
 
             if colocated_inference:
                 setup_timing_metrics.parallel_init_enabled = 0.0
@@ -1515,15 +1897,16 @@ def setup(
             assert loss_config.use_importance_sampling_correction, (
                 "Importance sampling must be enabled for vLLM FP8 generation for good convergence!"
             )
-        if generation_config["vllm_cfg"]["kv_cache_dtype"].startswith("fp8"):
+        kv_cache_dtype = generation_config["vllm_cfg"]["kv_cache_dtype"]
+        if kv_cache_dtype.startswith("fp8"):
             # FP8 KV cache requires FP8 model precision
             assert generation_config["vllm_cfg"]["precision"] == "fp8", (
-                f"kv_cache_dtype='{generation_config['vllm_cfg']['kv_cache_dtype']}' requires precision='fp8'. "
+                f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'. "
                 "FP8 KV cache can only be used together with FP8 model weights."
             )
-            # FP8 KV cache compatibility checks
-            assert policy_config["dtensor_cfg"]["enabled"] == False, (
-                "DTensor backend is not supported with kv cache fp8 enabled."
+        if kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES:
+            assert not (policy_config.get("automodel_cfg") or {}).get("enabled"), (
+                "Automodel backend is not supported with kv cache fp8 enabled."
             )
             assert not should_use_async_rollouts(generation_config), (
                 "Async rollouts is not supported with kv cache fp8 enabled."
@@ -1534,9 +1917,20 @@ def setup(
 
         configure_vllm_for_router_replay(policy_config)
         vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
+        merge_vllm_hf_overrides(vllm_kwargs, policy_config)
 
-        ## make vllm hf overrides match the training policy
-        vllm_kwargs["hf_overrides"] = policy_config.get("hf_config_overrides", {})
+        # Real-quant vLLM loads the policy-exported ModelOpt config, so the
+        # policy is built first rather than in parallel with generation.
+        real_quant_policy = None
+        if real_quant:
+            from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
+
+            real_quant_policy, policy_time = init_policy()
+            setup_timing_metrics.policy_init_time_s = policy_time
+            setup_timing_metrics.parallel_init_enabled = 0.0
+            prepare_real_quant_generation_config(real_quant_policy, generation_config)
+            if colocated_inference:
+                real_quant_policy.offload_after_refit()
 
         if enable_nemo_gym:
             # ---- NeMo Gym: reserve vLLM ports up-front so we can hand the
@@ -1553,8 +1947,8 @@ def setup(
             )
             vllm_reserve_time = time.perf_counter() - vllm_reserve_t0
             print(
-                f"  ✓ Reserved {len(deferred_vllm.dp_openai_server_base_urls)} vLLM server URLs: "
-                f"{deferred_vllm.dp_openai_server_base_urls}",
+                f"  ✓ Reserved {len(deferred_vllm.client_base_urls)} vLLM server URLs: "
+                f"{deferred_vllm.client_base_urls}",
                 flush=True,
             )
 
@@ -1568,13 +1962,15 @@ def setup(
             def init_nemo_gym():
                 """Spin up NeMo Gym servers with the pre-assigned vLLM URLs."""
                 return _spinup_nemo_gym(
-                    deferred_vllm.dp_openai_server_base_urls,
+                    deferred_vllm.client_base_urls,
                     generation_config["model_name"],
+                    policy_api_key=deferred_vllm.http_server_api_key,
                 )
 
-            # Colocated: vLLM + policy share GPUs -> sequential; otherwise parallel.
-            init_tasks = {}
-            if colocated_inference:
+            init_tasks: dict[str, Callable[[], Any]] = {}
+            if real_quant:
+                init_tasks["vllm"] = init_vllm_deferred
+            elif colocated_inference:
 
                 def init_vllm_then_policy():
                     pg, vllm_t = init_vllm_deferred()
@@ -1591,31 +1987,55 @@ def setup(
                 f"  ⚡ Init tasks: {', '.join(init_tasks.keys())}",
                 flush=True,
             )
-            with ThreadPoolExecutor(max_workers=len(init_tasks)) as executor:
-                submitted = {k: executor.submit(fn) for k, fn in init_tasks.items()}
-                results = {k: f.result() for k, f in submitted.items()}
+            submitted: dict[str, Future[Any]] = {}
+            try:
+                with ThreadPoolExecutor(max_workers=len(init_tasks)) as executor:
+                    submitted = {
+                        key: executor.submit(task) for key, task in init_tasks.items()
+                    }
+                    results = {
+                        key: future.result() for key, future in submitted.items()
+                    }
+            except BaseException:
+                _shutdown_completed_nemo_gym_startup(submitted.get("nemo_gym"))
+                raise
 
-            if colocated_inference:
+            if real_quant:
+                assert real_quant_policy is not None
+                policy = real_quant_policy
+                policy_generation, vllm_load_time = results["vllm"]
+            elif colocated_inference:
                 policy_generation, vllm_load_time, policy, policy_time = results[
                     "vllm_policy"
                 ]
+                setup_timing_metrics.policy_init_time_s = policy_time
             else:
                 policy_generation, vllm_load_time = results["vllm"]
                 policy, policy_time = results["policy"]
+                setup_timing_metrics.policy_init_time_s = policy_time
             nemo_gym_actor, nemo_gym_time = results["nemo_gym"]
             setup_timing_metrics.generation_init_time_s = (
                 vllm_reserve_time + vllm_load_time
             )
             setup_timing_metrics.generation_init_reserve_time_s = vllm_reserve_time
             setup_timing_metrics.generation_init_load_time_s = vllm_load_time
-            setup_timing_metrics.policy_init_time_s = policy_time
             setup_timing_metrics.nemo_gym_init_time_s = nemo_gym_time
         else:
-            policy_generation, policy = initialize_generation_with_policy(
-                init_generation_fn=init_vllm,
-                colocated_inference=colocated_inference,
-                setup_timing_metrics=setup_timing_metrics,
-            )
+            if real_quant:
+                assert real_quant_policy is not None
+                policy = real_quant_policy
+                policy_generation, vllm_time = init_vllm()
+                setup_timing_metrics.generation_init_time_s = vllm_time
+            else:
+                policy_generation, policy = initialize_generation_with_policy(
+                    init_generation_fn=init_vllm,
+                    colocated_inference=colocated_inference,
+                    setup_timing_metrics=setup_timing_metrics,
+                )
+
+        if real_quant and colocated_inference:
+            # Reload the policy offloaded for vLLM startup.
+            policy.prepare_for_training()
 
         print(
             f"  ✓ Using vLLM backend for generation with {policy_config['model_name']}",
@@ -1668,37 +2088,6 @@ def setup(
             )
             setup_timing_metrics.nemo_gym_init_time_s = nemo_gym_time
 
-    elif backend == "dynamo":
-        # Managed Dynamo owns a fixed worker fleet on the inference virtual cluster.
-
-        def init_dynamo():
-            t0 = time.perf_counter()
-            generation = DynamoGeneration(
-                cluster=inference_cluster,
-                config=generation_config,
-                tokenizer=tokenizer,
-                tokenizer_config=policy_config["tokenizer"],
-            )
-            return generation, time.perf_counter() - t0
-
-        policy_generation, policy = initialize_generation_with_policy(
-            init_generation_fn=init_dynamo,
-            colocated_inference=False,
-            setup_timing_metrics=setup_timing_metrics,
-        )
-
-        if enable_nemo_gym:
-            nemo_gym_actor, nemo_gym_time = _spinup_nemo_gym(
-                policy_generation.dp_openai_server_base_urls,
-                generation_config["model_name"],
-            )
-            setup_timing_metrics.nemo_gym_init_time_s = nemo_gym_time
-
-        print(
-            f"  ✓ Using Dynamo backend (frontend: {policy_generation.frontend_url})",
-            flush=True,
-        )
-
     # Record when worker initialization completes (for calculating other setup time)
     worker_init_complete_time = time.perf_counter() - setup_start_time
 
@@ -1709,27 +2098,30 @@ def setup(
         generation_config.get("refit_transport") == "nccl_reshard"
     )
     if nccl_reshard_refit_enabled:
-        from nemo_rl.weight_sync.nccl_reshard_utils import (
-            check_nccl_reshard_refit_support,
-        )
-
         check_nccl_reshard_refit_support(master_config)
 
-    if generation_config.get("refit_transport") is not None and backend != "vllm":
+    refit_transport = generation_config.get("refit_transport")
+    if refit_transport is not None and not (
+        backend == "vllm"
+        or (backend == "megatron" and refit_transport in ("mcore", "nccl_reshard"))
+        or (backend == "trtllm" and refit_transport == "nccl_reshard")
+    ):
         raise NotImplementedError(
-            "Non-default refit transports are only supported for the vLLM "
-            f"generation backend, but policy.generation.backend={backend!r}. "
-            "Set policy.generation.refit_transport=null. Support for other "
-            "generation backends is tracked in "
-            "https://github.com/NVIDIA-NeMo/RL/issues/3288."
+            f"refit_transport={refit_transport!r} is not supported for "
+            f"policy.generation.backend={backend!r}. "
+            "Set policy.generation.refit_transport=null. Megatron generation "
+            "supports refit_transport='mcore' or 'nccl_reshard'; TRT-LLM "
+            "generation supports 'nccl_reshard'."
         )
 
     if backend == "megatron":
         if policy_generation.weight_synchronizer is None:
-            init_megatron_weight_synchronizer(policy, policy_generation)
+            init_megatron_weight_synchronizer(
+                policy, cast(MegatronGeneration, policy_generation)
+            )
         if enable_nemo_gym:
-            MegatronGeneration.verify_served_address(
-                policy_generation.dp_openai_server_base_urls, reserved_url
+            MegatronGeneration.verify_served_addresses(
+                policy_generation.dp_openai_server_base_urls, reserved_urls
             )
     # if it is not colocated inference, initialize collective communication for update weights
     elif (
@@ -1739,8 +2131,8 @@ def setup(
         and checkpoint_engine_config is None
     ):
         t0 = time.perf_counter()
-        # init collective
-        if nccl_reshard_refit_enabled or backend == "dynamo":
+        # init collective; these refits need an attached weight synchronizer.
+        if nccl_reshard_refit_enabled or offload_policy_before_refit:
             policy_generation.weight_synchronizer = create_weight_synchronizer(
                 policy=policy,
                 generation=policy_generation,
@@ -1828,9 +2220,10 @@ def setup(
         ) is None and _needs_hf_refit_handshake(
             backend, nccl_reshard_refit_enabled, colocated_inference
         ):
-            state_dict_info = policy.prepare_refit_info()
             if policy_generation is not None:
-                policy_generation.prepare_refit_info(state_dict_info)
+                initialize_refit_metadata(policy, policy_generation)
+            else:
+                policy.prepare_refit_info()
 
     # Spin up non-colocated OPD teacher worker groups AFTER policy / vLLM are
     # ready. Parallelizing with policy init races on Megatron-Bridge's HF->mcore
@@ -1866,7 +2259,7 @@ def setup(
     # Log worker initialization timing metrics to logger
     print_setup_timing_summary(setup_timing_metrics)
     logger.log_metrics(
-        setup_timing_metrics.to_metrics_dict(), step=0, prefix="timing/setup"
+        setup_timing_metrics.to_metrics_dict(), step=0, prefix=SETUP_TIMING_PREFIX
     )
 
     print("\n" + "=" * 60)
@@ -1904,6 +2297,7 @@ def dynamic_sampling(
     master_config: MasterConfig,
     timer: Timer,
     batch_cache: BatchedDataDict[DatumSpec] = None,
+    is_trivial_prompt_distribution: torch.Tensor | None = None,
 ) -> BatchedDataDict[DatumSpec]:
     """Implements the dynamic sampling algorithm to select prompts with non-zero standard deviation.
 
@@ -1924,6 +2318,10 @@ def dynamic_sampling(
         dynamic_sampling_num_gen_batches (int): Number of generation batches processed at the current step.
         master_config (MasterConfig): Configuration containing GRPO and policy settings.
         batch_cache (BatchedDataDict[DatumSpec], optional): Cache storing previously selected prompts with non-zero std.
+        is_trivial_prompt_distribution (torch.Tensor, optional): Exact-equality
+            mask for each sample's full prompt reward group. When provided,
+            trivial groups are filtered all-or-nothing even if floating-point
+            roundoff produces a positive std.
 
     Returns:
         tuple: A tuple containing:
@@ -1950,12 +2348,19 @@ def dynamic_sampling(
     # If sampled prompts (with non-zero std) are fewer than num_prompts_per_step * num_generations_per_prompt, continue sampling until dynamic_sampling_max_gen_batches is reached.
     if master_config.grpo.use_dynamic_sampling:
         with timer.time("dynamic_sampling"):
-            # Get the prompt indices with non-zero std
-            non_zero_std_mask = std != 0.0
+            # Exact reward equality, rather than floating-point std noise, decides
+            # whether a prompt has useful reward variation.
+            if is_trivial_prompt_distribution is None:
+                raise ValueError(
+                    "dynamic_sampling: is_trivial_prompt_distribution is None -- "
+                    "the caller must compute it before this call when "
+                    "use_dynamic_sampling is set."
+                )
+            non_trivial_reward_mask = ~is_trivial_prompt_distribution
 
             keep_prompt_indices = torch.arange(
-                len(non_zero_std_mask), device=std.device
-            )[non_zero_std_mask].tolist()
+                len(non_trivial_reward_mask), device=std.device
+            )[non_trivial_reward_mask].tolist()
 
             # Only select the inputs that have non-zero std
             # total_reward is already a part of repeated_batch so we don't need to add it again
@@ -2109,6 +2514,7 @@ def extract_initial_prompt_messages(
 
 def add_grpo_token_loss_masks_and_generation_logprobs(
     message_logs: list[LLMMessageLogType | VLMMessageLogType],
+    per_token_multimodal_fields: tuple[str, ...] = (),
 ) -> None:
     """Add GRPO loss masks and ensure generation logprobs exist in message logs.
 
@@ -2116,6 +2522,11 @@ def add_grpo_token_loss_masks_and_generation_logprobs(
     generated assistant messages have generation_logprobs, so use that field as the
     trainable-token marker. This function mutates each message in-place by adding a
     token_loss_mask and, when missing, a zero-valued generation_logprobs tensor.
+    Batches with at least one non-empty media segment also receive a per-token
+    media-validity field. Exact masks minted by the multimodal processor are
+    preserved; legacy messages fall back to PackedTensor ownership. Every other
+    message, including generated assistant text, is invalid. Batches without
+    media segments carry no media-validity field.
     Router-replay routes get the same treatment via
     :func:`backfill_missing_routed_experts`, so every per-token field is defined
     for every tokenized message before the batch is flattened.
@@ -2124,8 +2535,26 @@ def add_grpo_token_loss_masks_and_generation_logprobs(
         message_logs: Batch of tokenized message logs. Each message must contain a
             ``role`` and ``token_ids`` field. Messages that already contain
             ``generation_logprobs`` are treated as rollout-generated messages.
+        per_token_multimodal_fields: A multimodal run's fixed per-token schema;
+            messages missing one of these fields get zeros (text).
     """
     backfill_missing_routed_experts(message_logs)
+
+    def _owns_media(message: dict[str, Any]) -> bool:
+        return any(
+            key in PACKED_MULTIMODAL_FIELDS
+            and isinstance(value, PackedTensor)
+            and any(value.logical_segment_counts_by_row())
+            for key, value in message.items()
+        )
+
+    # Only add masks if some message has non-empty media. Overlength messages keep
+    # empty media, which is not stored; storing their mask anyway would make
+    # reading them together with text-only messages fail on the missing mask.
+    # A multimodal run's schema writes it on every message instead.
+    has_media = "media_token_validity_mask" in per_token_multimodal_fields or any(
+        _owns_media(message) for message_log in message_logs for message in message_log
+    )
     for message_log in message_logs:
         for message in message_log:
             role = cast(str, message["role"])
@@ -2140,6 +2569,22 @@ def add_grpo_token_loss_masks_and_generation_logprobs(
                 message["generation_logprobs"] = torch.zeros_like(
                     token_ids, dtype=torch.float32
                 )
+
+            if not has_media:
+                message.pop("media_token_validity_mask", None)
+                continue
+            existing_media_mask = message.get("media_token_validity_mask")
+            if isinstance(existing_media_mask, torch.Tensor):
+                message["media_token_validity_mask"] = existing_media_mask.bool()
+            else:
+                message["media_token_validity_mask"] = torch.full_like(
+                    token_ids,
+                    fill_value=_owns_media(message),
+                    dtype=torch.bool,
+                )
+            for key in per_token_multimodal_fields:
+                if key not in message:
+                    message[key] = torch.zeros_like(token_ids)
 
 
 def _resolve_message_level_advantage_penalties(
@@ -2180,6 +2625,26 @@ def _raise_if_reward_penalties_enabled_without_nemo_gym(
     raise ValueError(
         "reward_penalties require the NeMo-Gym path "
         "(env.should_use_nemo_gym=true); they are not supported with the native "
+        "generation path."
+    )
+
+
+def _raise_if_length_penalty_enabled_without_nemo_gym(
+    master_config: MasterConfig,
+    *,
+    enable_nemo_gym: bool,
+) -> None:
+    """Validate grpo.length_penalty is only used with NeMo-Gym.
+
+    The hook lives in the NeMo-Gym rollout postprocessor, so a native-path run
+    with the block set would train on unadjusted rewards without any error.
+    """
+    if enable_nemo_gym or master_config.grpo.length_penalty is None:
+        return
+
+    raise ValueError(
+        "grpo.length_penalty requires the NeMo-Gym path "
+        "(env.should_use_nemo_gym=true); it is not supported with the native "
         "generation path."
     )
 
@@ -2352,6 +2817,90 @@ def _build_async_grpo_train_data(
     return train_data
 
 
+# Kept in the batch so row selection and dynamic-sampling caches preserve it.
+PROMPT_GROUP_IDS_KEY = "prompt_group_ids"
+
+
+def _prompt_group_ids(
+    num_rows: int, num_generations_per_prompt: int, *, group_offset: int = 0
+) -> torch.Tensor:
+    """Name each repeated input prompt with a ``[B, 1]`` integer key.
+
+    Assign before rollout, which can rewrite the message history. A cumulative
+    offset keeps groups from successive dynamic-sampling batches disjoint.
+    """
+    if num_generations_per_prompt <= 0 or num_rows % num_generations_per_prompt:
+        raise ValueError(
+            f"repeated batch of {num_rows} rows is not a whole number of prompt "
+            f"groups of {num_generations_per_prompt}"
+        )
+    num_prompts = num_rows // num_generations_per_prompt
+    return (
+        (group_offset + torch.arange(num_prompts, dtype=torch.long))
+        .repeat_interleave(num_generations_per_prompt)
+        .reshape(-1, 1)
+    )
+
+
+def _trajectory_group_ids(trajectories: list[dict[str, Any]]) -> torch.Tensor:
+    """Name rows by their per-prompt replay entry in concatenation order."""
+    if not trajectories:
+        return torch.empty((0, 1), dtype=torch.long)
+    return torch.cat(
+        [
+            torch.full((trajectory["batch"].size, 1), position, dtype=torch.long)
+            for position, trajectory in enumerate(trajectories)
+        ]
+    )
+
+
+def _baseline_valid_mask(
+    repeated_batch: BatchedDataDict[DatumSpec], rewards: torch.Tensor
+) -> torch.Tensor:
+    """Return the binary ``[B]`` mask of rows that may vote in the group baseline/std.
+
+    This is the ``exclude`` population before overlong filtering: a row is 0 when
+    the environment flagged it with ``mask_sample`` or when it already carries
+    ``loss_multiplier == 0`` (it contributes no loss, and its reward, often a
+    synthetic placeholder, is not a measurement of the policy); every other row
+    is 1. ``grpo.masked_reward_policy`` decides whether the trainers use it
+    (``exclude``) or let every row with a nonzero dataset weight vote
+    (``include`` and ``exclude_infra``, see ``_include_valid_mask``); see
+    ``_dynamic_sampling_valid_mask`` and ``_advantage_valid_mask``.
+
+    Participation is binary because ``calculate_baseline_and_std_per_prompt``
+    multiplies rewards by the mask and divides by its sum: a nonzero fractional
+    ``loss_multiplier`` keeps the row voting with full weight and stays a
+    training loss weight only. ``repeated_batch`` is not modified.
+
+    Truncated rollouts are not excluded here: this mask is taken before
+    ``overlong_filtering`` rewrites ``loss_multiplier``. Under ``exclude``,
+    ``_dynamic_sampling_valid_mask`` folds them in; under ``include`` they keep
+    voting, as ``docs/guides/grpo.md`` documents for these loops. Rows that
+    ``compute_and_apply_seq_logprob_error_masking`` masks later in the step keep
+    voting in the statistics taken before the logprob pass under both policies,
+    because that masking runs after them; under ``exclude`` they leave the
+    population at ``_advantage_valid_mask``. The SingleController
+    ``advantage_stage`` computes no statistics before the logprob pass and, under
+    ``exclude``, binarizes its final sample mask, which folds ``mask_sample``,
+    ``truncated`` (under ``overlong_filtering``) and seq-logprob-error rows in:
+    on these row classes the two paths agree at the estimator and differ only on
+    the pre-logprob statistics of these loops.
+    """
+    valid_mask = torch.ones_like(rewards)
+    if "mask_sample" in repeated_batch:
+        mask_sample = repeated_batch["mask_sample"]
+        if isinstance(mask_sample, list):
+            mask_sample = torch.tensor(mask_sample, dtype=torch.bool)
+        valid_mask[mask_sample.bool().to(valid_mask.device)] = 0
+    if "loss_multiplier" in repeated_batch:
+        loss_multiplier = repeated_batch["loss_multiplier"]
+        if isinstance(loss_multiplier, list):
+            loss_multiplier = torch.tensor(loss_multiplier)
+        valid_mask[(loss_multiplier == 0).to(valid_mask.device)] = 0
+    return valid_mask
+
+
 def _apply_mask_sample_filter(repeated_batch: BatchedDataDict[DatumSpec]) -> int:
     """Zero loss_multiplier where mask_sample is True and return the count."""
     if "mask_sample" not in repeated_batch:
@@ -2368,6 +2917,260 @@ def _apply_mask_sample_filter(repeated_batch: BatchedDataDict[DatumSpec]) -> int
     loss_multiplier[mask_sample_bool] = 0
     repeated_batch["loss_multiplier"] = loss_multiplier
     return num_masked
+
+
+def _apply_async_sample_masks(
+    repeated_batch: BatchedDataDict[DatumSpec],
+    overlong_filtering: bool | torch.Tensor,
+    timer: Optional[Timer] = None,
+) -> tuple[dict[str, int], int]:
+    """Zero loss_multiplier for masked async rows and attribute each mask once.
+
+    Reasons are applied in precedence order (pre-existing zero loss multiplier,
+    overlong filtering, rollout ``mask_sample``), and each masked row counts
+    toward exactly one ``num_masked_seqs_by_*`` metric.
+    The final set of masked rows is the same as applying each filter
+    independently; only the attribution is exclusive.
+
+    Args:
+        repeated_batch: Training batch; ``loss_multiplier`` is updated in place.
+        overlong_filtering: Whether truncated rows are masked. When enabled,
+            ``truncated`` is required, as in the sync path. A boolean tensor of
+            one entry per row instead masks only the truncated rows whose entry
+            is True (``grpo.agent_overrides``).
+        timer: Optional timer. The overlong and mask_sample steps keep their
+            historical ``overlong_filter`` / ``mask_sample_filter`` labels.
+
+    Returns:
+        Tuple of the per-reason metrics (including ``num_masked_seqs_total``,
+        which excludes logprob-error masking applied later) and the legacy
+        ``num_mask_sample_filtered`` count: all rows flagged by ``mask_sample``,
+        including those already masked for another reason.
+    """
+    loss_multiplier = repeated_batch["loss_multiplier"].clone()
+    if loss_multiplier.ndim != 1:
+        raise ValueError(
+            "loss_multiplier must be one-dimensional, got "
+            f"shape={tuple(loss_multiplier.shape)}"
+        )
+    batch_size = loss_multiplier.numel()
+    eligible = loss_multiplier != 0
+    overlong_rows: Optional[torch.Tensor] = None
+    if isinstance(overlong_filtering, torch.Tensor):
+        overlong_rows = overlong_filtering.reshape(-1).to(
+            device=eligible.device, dtype=torch.bool
+        )
+        if overlong_rows.numel() != batch_size:
+            raise ValueError(
+                f"overlong_filtering has {overlong_rows.numel()} rows; "
+                f"expected {batch_size}"
+            )
+        overlong_filtering = bool(overlong_rows.any().item())
+    sample_mask_metrics = {
+        "num_masked_seqs_by_loss_multiplier": int((~eligible).sum().item()),
+        "num_masked_seqs_by_overlong_filtering": 0,
+        "num_masked_seqs_by_rollout": 0,
+    }
+    num_mask_sample_filtered = 0
+
+    def timed(label: str):
+        return timer.time(label) if timer is not None else nullcontext()
+
+    # TODO: support empty NeMo-Gym responses (response.output == []). Today
+    # _postprocess_nemo_gym_to_nemo_rl_result raises for these rows. Recovering
+    # them (see #4001 on super-v3.5-posttraining) needs a producer that emits a
+    # placeholder row plus a row-aligned marker column, and a reason here that
+    # masks marked rows ahead of overlong filtering and reports
+    # num_masked_seqs_by_empty_response_output. The producer runs in the shared
+    # Gym actor, so it must be opt-in until the sync, distillation,
+    # and single-controller paths also mask the placeholder rows.
+    # (field, metric, timer label, required, enabled)
+    mask_reasons = [
+        (
+            "truncated",
+            "num_masked_seqs_by_overlong_filtering",
+            "overlong_filter",
+            True,
+            overlong_filtering,
+        ),
+        (
+            "mask_sample",
+            "num_masked_seqs_by_rollout",
+            "mask_sample_filter",
+            False,
+            True,
+        ),
+    ]
+    for field_name, metric_name, timer_label, required, enabled in mask_reasons:
+        with timed(timer_label):
+            if not enabled:
+                continue
+            if field_name not in repeated_batch:
+                if required:
+                    raise KeyError(
+                        f"{field_name!r} is required to apply async sample masking"
+                    )
+                continue
+            candidate_mask = repeated_batch[field_name]
+            if not isinstance(candidate_mask, torch.Tensor):
+                candidate_mask = torch.as_tensor(candidate_mask)
+            candidate_mask = candidate_mask.reshape(-1)
+            if candidate_mask.numel() != batch_size:
+                raise ValueError(
+                    f"{field_name} has {candidate_mask.numel()} rows; "
+                    f"expected {batch_size}"
+                )
+            candidate_mask = candidate_mask.to(device=eligible.device, dtype=torch.bool)
+            if field_name == "truncated" and overlong_rows is not None:
+                candidate_mask = candidate_mask & overlong_rows
+            if field_name == "mask_sample":
+                num_mask_sample_filtered = int(candidate_mask.sum().item())
+            newly_masked = eligible & candidate_mask
+            sample_mask_metrics[metric_name] = int(newly_masked.sum().item())
+            loss_multiplier[newly_masked] = 0
+            eligible &= ~newly_masked
+
+    repeated_batch["loss_multiplier"] = loss_multiplier
+    sample_mask_metrics["num_masked_seqs_total"] = sum(sample_mask_metrics.values())
+    return sample_mask_metrics, num_mask_sample_filtered
+
+
+def _binary_participation(loss_weights: torch.Tensor) -> torch.Tensor:
+    """Binary statistics participation derived from loss weights.
+
+    The group baseline/std and the batch normalizations count rows (they divide
+    by ``valid_mask.sum()``), so a fractional loss weight must never reach them:
+    a row with a nonzero weight votes with full weight (1.0) and keeps its
+    fraction for the loss only; a row with weight 0 does not vote.
+    """
+    dtype = loss_weights.dtype if loss_weights.is_floating_point() else torch.float32
+    return (loss_weights != 0).to(dtype)
+
+
+def _votes_by_dataset_weight(grpo_config: GRPOConfig) -> bool:
+    """True for ``include`` and ``exclude_infra``, which vote by dataset weight.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    return grpo_config.masked_reward_policy in ("include", "exclude_infra")
+
+
+def exclude_infra_policy_kinds(
+    grpo_config: GRPOConfig | None,
+) -> frozenset[str] | None:
+    """``grpo.policy_failure_kinds`` under ``exclude_infra``, else ``None``.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    if grpo_config is None or grpo_config.masked_reward_policy != "exclude_infra":
+        return None
+    return frozenset(grpo_config.policy_failure_kinds)
+
+
+def _include_valid_mask(
+    dataset_loss_multiplier: torch.Tensor | list[float] | None,
+    like: torch.Tensor,
+) -> torch.Tensor:
+    """The ``include``/``exclude_infra`` population: every row whose dataset weight is nonzero.
+
+    Both keep the rows the in-trainer filters drop from the loss voting
+    (``mask_sample``, truncated rows under ``overlong_filtering``, rows masked
+    by ``seq_logprob_error_threshold``): their rewards are measurements of the
+    policy. A prompt the dataset could not fit into the sequence limit is
+    different: ``nemo_rl/data/processors.py`` cuts it to a few tokens and gives
+    it ``loss_multiplier == 0`` before any rollout, so its rows are unusable,
+    not masked rewards, and no trainer lets them vote under any policy (the
+    SingleController stage reads the same weight from its data-plane
+    ``sample_mask``). Under ``exclude_infra`` the rollout builders also give a
+    weight of 0 to every row the environment masked for an infrastructure
+    failure (its ``failure_kind`` is not in ``grpo.policy_failure_kinds``): its
+    reward measured nothing about the policy either.
+    ``dataset_loss_multiplier`` must therefore be the weight before the
+    in-trainer filters; every filter clones the column before rewriting it, so
+    a reference taken ahead of them stays the dataset weight. ``None`` (a batch
+    without the column) lets every row vote.
+    """
+    if dataset_loss_multiplier is None:
+        return torch.ones_like(like)
+    if isinstance(dataset_loss_multiplier, list):
+        dataset_loss_multiplier = torch.tensor(dataset_loss_multiplier)
+    return _binary_participation(dataset_loss_multiplier).to(
+        device=like.device, dtype=like.dtype
+    )
+
+
+def _advantage_valid_mask(
+    sample_mask: torch.Tensor,
+    grpo_config: GRPOConfig,
+    dataset_loss_multiplier: torch.Tensor | None,
+) -> torch.Tensor:
+    """Statistics participation at the estimator, per ``grpo.masked_reward_policy``.
+
+    ``include`` and ``exclude_infra`` let every row with a nonzero dataset
+    weight vote (``_include_valid_mask``); ``exclude`` lets the rows with a
+    nonzero (final) loss weight vote. All return a binary mask and leave
+    ``sample_mask`` unchanged. The legacy trainers carry no
+    synthetic placeholder rows; the SingleController stage excludes its
+    token-capture placeholders itself (see ``advantage_stage.py``).
+    """
+    if _votes_by_dataset_weight(grpo_config):
+        return _include_valid_mask(dataset_loss_multiplier, sample_mask)
+    return _binary_participation(sample_mask)
+
+
+def _logprob_sample_mask(
+    sample_mask: torch.Tensor,
+    grpo_config: GRPOConfig,
+    dataset_loss_multiplier: torch.Tensor | None,
+) -> torch.Tensor:
+    """Sample mask for the policy logprob pass (also handed to the reference pass).
+
+    Under top-k/top-p filtering the workers zero every policy logprob outside
+    ``token_mask * sample_mask`` (``mask_filtered_logprobs_outside_tokens``).
+    The reference pass is never filtered: ``use_reference_model`` disables
+    top-k/top-p, so reference logprobs are always real. A row that carries no
+    loss but votes in the advantage statistics (``include``, ``exclude_infra``)
+    would therefore reach Reinforce++'s KL-in-reward and the batch
+    normalization with a zeroed policy logprob against a real reference, so
+    the statistics rows, not the loss rows, decide which policy logprobs stay
+    real. The training
+    ``sample_mask`` is left unchanged; under ``exclude`` both masks select the
+    same rows.
+    """
+    return _advantage_valid_mask(sample_mask, grpo_config, dataset_loss_multiplier)
+
+
+def _dynamic_sampling_valid_mask(
+    repeated_batch: BatchedDataDict[DatumSpec], grpo_config: GRPOConfig
+) -> torch.Tensor:
+    """Statistics participation for the sites that run before the logprob pass.
+
+    Dynamic-sampling admission, the group baseline/std and the ``env_baseline``
+    all take this mask, so one policy decides which groups are admitted and
+    which rewards they are centred on. It runs before the in-trainer filters,
+    so ``loss_multiplier`` is still the dataset weight here: ``include`` and
+    ``exclude_infra`` let every row with a nonzero dataset weight vote
+    (``_include_valid_mask``).
+    ``exclude`` starts from ``_baseline_valid_mask`` and, under
+    ``overlong_filtering``, also drops truncated rows: the rows the loss drops
+    later in the step. Sequence-logprob-error masking runs after this stage,
+    so it only reaches ``_advantage_valid_mask``.
+    """
+    rewards = repeated_batch["total_reward"]
+    if _votes_by_dataset_weight(grpo_config):
+        return _include_valid_mask(
+            repeated_batch["loss_multiplier"]
+            if "loss_multiplier" in repeated_batch
+            else None,
+            rewards,
+        )
+    valid_mask = _baseline_valid_mask(repeated_batch, rewards)
+    if grpo_config.overlong_filtering and "truncated" in repeated_batch:
+        truncated = torch.as_tensor(
+            repeated_batch["truncated"], dtype=torch.bool, device=valid_mask.device
+        )
+        valid_mask = valid_mask * (~truncated).to(valid_mask.dtype)
+    return valid_mask
 
 
 def _should_log_nemo_gym_responses(master_config: MasterConfig) -> bool:
@@ -2405,23 +3208,18 @@ def _write_latest_checkpoint_status(
         str(checkpointer.checkpoint_dir), "latest_checkpoint_status.json"
     )
     status: dict[str, Any] = {}
-    if os.path.exists(status_path):
-        with open(status_path) as f:
+    if path_exists(status_path):
+        with open_path(status_path) as f:
             status = json.load(f)
     status["last_successful_ckpt_save_completion"] = time.time()
     status["last_checkpoint_step"] = last_checkpoint_step
-    with open(status_path, "w") as f:
+    with open_path(status_path, "w") as f:
         json.dump(status, f)
 
 
 def _get_effort_config(master_config: MasterConfig) -> Optional[EffortLevelsConfig]:
     """Return the effort-levels reward-shaping config from env.nemo_gym, if set."""
-    if "nemo_gym" not in master_config.env:
-        return None
-    effort_dict = master_config.env["nemo_gym"].get("effort_levels")
-    if effort_dict is None:
-        return None
-    return EffortLevelsConfig.model_validate(effort_dict)
+    return get_effort_config(master_config.env)
 
 
 def _pad_teacher_logprobs(teacher_logprobs: torch.Tensor, train_S: int) -> torch.Tensor:
@@ -2453,7 +3251,7 @@ def _create_advantage_estimator(master_config: MasterConfig):
         master_config: The master configuration dictionary.
 
     Returns:
-        An advantage estimator instance (GRPO, GDPO, or ReinforcePlusPlus).
+        An advantage estimator instance (GRPO, GDPO, OPD, or ReinforcePlusPlus).
 
     Raises:
         ValueError: If the advantage estimator name is not recognized.
@@ -2464,16 +3262,9 @@ def _create_advantage_estimator(master_config: MasterConfig):
     adv_estimator_config = grpo_config.adv_estimator
 
     adv_estimator_name = adv_estimator_config.name
-    if adv_estimator_name == "gdpo":
-        adv_estimator = GDPOAdvantageEstimator(adv_estimator_config, loss_config)
-        print("  ✓ Using GDPO advantage estimator (multi-reward)")
-    elif adv_estimator_name == "grpo":
-        adv_estimator = GRPOAdvantageEstimator(adv_estimator_config, loss_config)
-        print("  ✓ Using GRPO advantage estimator")
-    elif adv_estimator_name == "opd":
+    if adv_estimator_name == "opd":
         opd_module.assert_prev_logprobs_available(master_config)
-        adv_estimator = OPDAdvantageEstimator({"name": "opd"}, loss_config)
-        print("  ✓ Using OPD advantage estimator")
+        opd_module.assert_trust_region_supported(master_config)
         # Warn if loss_fn is not configured per MOPD paper recommendations.
         if not loss_config.disable_ppo_ratio:
             warnings.warn(
@@ -2488,14 +3279,8 @@ def _create_advantage_estimator(master_config: MasterConfig):
                 "OPD recommends loss_fn.truncated_importance_sampling_type: 'icepop' "
                 "(hard gate, MOPD Eq. 8)"
             )
-    elif adv_estimator_name == "reinforce_plus_plus":
-        adv_estimator = ReinforcePlusPlusAdvantageEstimator(
-            adv_estimator_config, loss_config
-        )
-        print("  ✓ Using Reinforce++ advantage estimator")
-    else:
-        raise ValueError(f"Invalid adv_estimator name: {adv_estimator_name}")
-
+    adv_estimator = create_advantage_estimator(adv_estimator_config, loss_config)
+    print(f"  ✓ Using {adv_estimator_name} advantage estimator")
     return adv_estimator
 
 
@@ -2534,21 +3319,27 @@ def refit_policy_generation(
     Returns:
         Scalar metrics reported by the selected weight synchronizer.
     """
-    # Every SGLang deployment reaches its refit through this hook: `setup`
-    # attaches an SGLang synchronizer that owns the whole lifecycle (phase
-    # transitions, engine recovery, pause/flush, transport), so SGLang never
-    # touches the branches below.
     synchronizer = getattr(policy_generation, "weight_synchronizer", None)
-    if synchronizer is not None:
-        return synchronizer.sync_weights(timer=timer, kv_scales=kv_scales) or {}
-
-    if isinstance(policy_generation, SGLangGeneration):
+    if isinstance(policy_generation, SGLangGeneration) and synchronizer is None:
         # Fail loudly rather than falling through to the vLLM branches, which
         # would call methods the SGLang path does not implement.
         raise RuntimeError(
             "SGLang refits require policy_generation.weight_synchronizer to be "
             "set. Attach one with create_weight_synchronizer(...) during setup."
         )
+
+    # Materialize deferred Megatron parameter all-gathers before any transport
+    # reads policy weights, including synchronizers that return early below.
+    sync_context = (
+        timer.time("prepare_for_generation/sync_policy_params")
+        if timer is not None
+        else nullcontext()
+    )
+    with sync_context:
+        policy.sync_params_before_refit()
+
+    if synchronizer is not None:
+        return synchronizer.sync_weights(timer=timer, kv_scales=kv_scales) or {}
 
     if colocated_inference:
         policy.offload_before_refit()
@@ -2563,10 +3354,15 @@ def refit_policy_generation(
     with timer_context:
         # update weights
         update_success = False
+        configured_buffer_size_bytes = (
+            None
+            if _refit_buffer_size_gb is None
+            else int(_refit_buffer_size_gb * 1024**3)
+        )
         if colocated_inference:
             # get model param keys, which is grouped by size
-            if _refit_buffer_size_gb is not None:
-                buffer_size_bytes = int(_refit_buffer_size_gb * (1024**3))
+            if configured_buffer_size_bytes is not None:
+                buffer_size_bytes = configured_buffer_size_bytes
             else:
                 # Empirically sets ratio as 30% to maximize efficiency.
                 # The remaining 70% is a necessary buffer reserved for the parameter all-gathering across the expert-parallelism dimension.
@@ -2589,7 +3385,7 @@ def refit_policy_generation(
             results = ray.get(futures_inference)
             update_success = all(result for result in results if result is not None)
         else:
-            # update weights through nccl (vLLM)
+            # update weights through collective transport
             futures_train = policy.broadcast_weights_for_collective(
                 kv_scales=kv_scales,
             )
@@ -2630,16 +3426,39 @@ def _log_mixed_rewards_and_advantages_information(
     metrics: dict[str, Any],
     baseline: torch.Tensor,
     advantages: torch.Tensor,
+    env_baseline: Optional[torch.Tensor] = None,
+    valid_mask: Optional[torch.Tensor] = None,
 ) -> None:
+    # The pct_* diagnostics assume binary rewards. When grpo.length_penalty
+    # rewrote total_reward, read them off the env-reward baseline instead.
+    pct_baseline = env_baseline if env_baseline is not None else baseline
+    if valid_mask is not None:
+        # Rows that did not vote in the baseline (see _baseline_valid_mask) get
+        # no reward level of their own: under the leave-one-out baseline their
+        # entry is sum(valid rewards) / (n_valid - 1), which is neither 0 nor 1
+        # and would be counted as "mixed". Report the voting population only.
+        keep = valid_mask.bool().to(baseline.device)
+        baseline = baseline[keep]
+        pct_baseline = pct_baseline[keep.to(pct_baseline.device)]
     # The histograms that are logged are logged with a prefix "train/" to the name, since that is what the remaining metrics will be logged with.
     logger.log_histogram(
         baseline.numpy(), total_steps + 1, "train/baseline_reward/histogram"
     )
-    metrics["baseline_reward/pct_0"] = 100 * (baseline == 0).float().mean().item()
-    metrics["baseline_reward/pct_1"] = 100 * (baseline == 1).float().mean().item()
-    metrics["baseline_reward/pct_mixed"] = (
-        100 - metrics["baseline_reward/pct_0"] - metrics["baseline_reward/pct_1"]
-    )
+    if pct_baseline.numel() > 0:
+        metrics["baseline_reward/pct_0"] = (
+            100 * (pct_baseline == 0).float().mean().item()
+        )
+        metrics["baseline_reward/pct_1"] = (
+            100 * (pct_baseline == 1).float().mean().item()
+        )
+        metrics["baseline_reward/pct_mixed"] = (
+            100 - metrics["baseline_reward/pct_0"] - metrics["baseline_reward/pct_1"]
+        )
+    else:
+        # No row voted, so there is no population to take percentages of.
+        metrics["baseline_reward/pct_0"] = 0.0
+        metrics["baseline_reward/pct_1"] = 0.0
+        metrics["baseline_reward/pct_mixed"] = 0.0
 
     logger.log_histogram(
         advantages.numpy(), total_steps + 1, "train/advantages/histogram"
@@ -2687,8 +3506,8 @@ def _resolve_logprob_skip_flags(
 ) -> tuple[bool, bool | None]:
     """Return (skip_prev_logprobs, skip_reference_logprobs); warn on incompatible combos.
 
-    Skip prev_logprobs when force_on_policy_ratio=True unless
-    seq_logprob_error_threshold is set (which requires prev_logprobs).
+    Skip prev_logprobs when force_on_policy_ratio=True unless the sequence
+    threshold is evaluated before training rather than inside the loss.
     Skip reference_policy_logprobs when
     ``grpo.skip_reference_policy_logprobs_calculation`` is set.
     """
@@ -2696,6 +3515,7 @@ def _resolve_logprob_skip_flags(
     if (
         master_config.loss_fn.force_on_policy_ratio
         and master_config.grpo.seq_logprob_error_threshold is not None
+        and not master_config.loss_fn.seq_logprob_error_in_loss
     ):
         warnings.warn(
             "force_on_policy_ratio=True but seq_logprob_error_threshold is set. "
@@ -2711,6 +3531,9 @@ def compute_and_apply_seq_logprob_error_masking(
     train_data: BatchedDataDict,
     rewards: torch.Tensor,
     seq_logprob_error_threshold: Optional[float],
+    *,
+    filtering_on: bool = False,
+    row_owner: Optional[torch.Tensor] = None,
 ) -> dict:
     """Compute sequence-level logprob error metrics and optionally mask high-error sequences.
 
@@ -2720,43 +3543,45 @@ def compute_and_apply_seq_logprob_error_masking(
 
     Args:
         train_data: Training data dict containing token_mask, sample_mask,
-                   prev_logprobs, and generation_logprobs. If masking is applied,
-                   sample_mask will be updated in-place.
+                   prev_logprobs, and generation_logprobs. Tokenless rows and
+                   sequences above the threshold are excluded from sample_mask.
         rewards: Reward tensor for computing statistics on masked sequences.
         seq_logprob_error_threshold: If set, mask sequences with mult_prob_error
-                                    exceeding this threshold. If None, only compute metrics.
+                                    exceeding this threshold. None disables threshold
+                                    filtering, but token/sample validity still applies.
+        filtering_on: Whether policy top-k/top-p can produce unsupported -inf tokens.
+        row_owner: Optional logical owner index per row (-1 for padding). When
+            supplied, threshold the token-weighted error across each owner's
+            rows and mask them together. Diagnostics remain per physical row.
 
     Returns:
         Dict with keys: max_seq_mult_prob_error, mean_seq_mult_prob_error,
         min_seq_mult_prob_error, max/mean/min_seq_mult_prob_error_after_mask,
         num_masked_seqs, masked_correct_pct
     """
+    # Rows without response loss tokens must not contribute to
+    # sequence-normalized losses or valid-sample counts.
+    train_data["sample_mask"] = train_data["sample_mask"] * train_data["token_mask"][
+        :, 1:
+    ].bool().any(dim=-1)
+
     # Compute sequence-level logprob error metrics (always)
     token_mask = train_data["token_mask"][:, 1:]
     sample_mask = train_data["sample_mask"]
     prev_logprobs = train_data["prev_logprobs"][:, 1:]
     generation_logprobs = train_data["generation_logprobs"][:, 1:]
-    lp_error = torch.abs(generation_logprobs - prev_logprobs)
-
-    # Use combined mask exactly as in loss function
-    mask = token_mask * sample_mask.unsqueeze(-1)
-
-    # Calculate sequence-level multiplicative prob error.
-    #
-    # NOTE: When a sequence is fully masked (mask.sum == 0), it should not contribute to
-    # min/mean/max statistics; otherwise, it would yield a spurious 0 due to denominator
-    # clamping and incorrectly drag min_seq_mult_prob_error to 0.
-    denom = mask.sum(dim=-1)
-    valid_seq_mask = denom > 0
-
-    # EXACT same calculation as token_mult_prob_error but per-sequence (for valid sequences)
-    seq_mult_prob_error = torch.zeros_like(denom, dtype=lp_error.dtype)
+    if filtering_on:
+        # Narrow only the diagnostic mask; the shared mask still owns KL terms.
+        token_mask = token_mask * (
+            ~torch.isneginf(prev_logprobs) & ~torch.isneginf(generation_logprobs)
+        ).to(token_mask.dtype)
+    seq_mult_prob_error, valid_seq_mask = compute_seq_logprob_errors(
+        policy_logprobs=prev_logprobs,
+        generation_logprobs=generation_logprobs,
+        token_mask=token_mask,
+        sample_mask=sample_mask,
+    )
     if valid_seq_mask.any():
-        num = (torch.exp(lp_error * mask) * mask).sum(dim=-1)
-        seq_mult_prob_error[valid_seq_mask] = num[valid_seq_mask] / denom[
-            valid_seq_mask
-        ].clamp(min=1)
-
         valid_errors = seq_mult_prob_error[valid_seq_mask]
         max_seq_mult_prob_error = valid_errors.max().item()
         mean_seq_mult_prob_error = valid_errors.mean().item()
@@ -2783,16 +3608,37 @@ def compute_and_apply_seq_logprob_error_masking(
 
         original_sample_mask = sample_mask.clone()
 
-        # Create mask for sequences below threshold
+        threshold_errors = seq_mult_prob_error
+        if row_owner is not None:
+            if row_owner.shape != sample_mask.shape or row_owner.dtype != torch.long:
+                raise ValueError("row_owner must be an int64 index per sample")
+            # Only generated tokens owned by this rollout contribute. Use the
+            # narrowed diagnostic mask above so unsupported tokens cannot dilute
+            # the pooled error when top-k/top-p filtering is enabled.
+            counts = (token_mask * sample_mask.unsqueeze(-1)).sum(dim=-1)
+            counts = torch.where(row_owner >= 0, counts, 0.0)
+            owners, inverse = torch.unique(row_owner, return_inverse=True)
+            error_sums = counts.new_zeros(owners.numel()).scatter_add_(
+                0,
+                inverse,
+                torch.where(counts > 0, seq_mult_prob_error * counts, 0.0),
+            )
+            token_counts = counts.new_zeros(owners.numel()).scatter_add_(
+                0, inverse, counts
+            )
+            threshold_errors = (error_sums / token_counts.clamp_min(1))[inverse]
+
+        # Create mask for sequences whose owner (or row) passes the threshold.
         seq_error_mask = (
-            seq_mult_prob_error <= seq_logprob_error_threshold
+            threshold_errors <= seq_logprob_error_threshold
         ).float() * original_sample_mask
 
-        diff_mask = original_sample_mask - seq_error_mask
-        num_masked_seqs = int(diff_mask.sum().item())
+        # Count rows, not mask mass, so non-binary sample masks cannot skew
+        # the number of masked sequences.
+        diff_mask_bool = original_sample_mask.bool() & ~seq_error_mask.bool()
+        num_masked_seqs = int(diff_mask_bool.sum().item())
 
         if num_masked_seqs > 0:
-            diff_mask_bool = diff_mask.bool()
             masked_correct_count = int(
                 (rewards.view(-1)[diff_mask_bool] == 1).sum().item()
             )
@@ -2815,7 +3661,7 @@ def compute_and_apply_seq_logprob_error_masking(
         train_data["sample_mask"] = seq_error_mask
 
         print(
-            f"  Masked {num_masked_seqs} sequences with mult_prob_error > {seq_logprob_error_threshold}",
+            f"  Masked {num_masked_seqs} sequences by logprob error (threshold={seq_logprob_error_threshold})",
             flush=True,
         )
         if num_masked_seqs > 0:
@@ -2876,8 +3722,7 @@ def _validation_early_stop_message(
     )
 
 
-@trace_fn(RLSpanGroup.JOB, "rl.grpo.job")
-def grpo_train(
+def _grpo_train_impl(
     policy: ColocatablePolicyInterface,
     policy_generation: Optional[GenerationInterface],
     wrapped_dataloader: StatefulDataLoader | MultipleDataloaderWrapper,
@@ -2897,7 +3742,7 @@ def grpo_train(
     _telemetry = get_telemetry_handle()
     _tracer = _telemetry.tracer if _telemetry is not None else None
     timeout = TimeoutChecker(
-        timeout=master_config.checkpointing["checkpoint_must_save_by"],
+        timeout=master_config.checkpointing.checkpoint_must_save_by,
         fit_last_save_time=True,
     )
     timeout.start_iterations()
@@ -2996,15 +3841,18 @@ def grpo_train(
             "See https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/grpo.md#multiple-dataloaders for more details."
         )
 
-    ft_save_period = master_config.checkpointing.get("ft_save_period")
+    ft_save_period = master_config.checkpointing.ft_save_period
 
-    while current_epoch < max_num_epochs and total_steps < max_num_steps:
+    while (
+        max_num_epochs is None or current_epoch < max_num_epochs
+    ) and total_steps < max_num_steps:
         memory_tracker.snapshot_start_of_stage("Preparing batch", dir())
         print(f"\n{'=' * 25} Epoch {current_epoch + 1}/{max_num_epochs} {'=' * 25}")
         # batch cache is used for DAPO. We store prompts with non-zero standard deviation in this cache.
         batch_cache: BatchedDataDict[DatumSpec] = None
         # This is the number of batches we processed so far at each step to generate responses whose std is non-zero. Maximum threshold is set by dynamic_sampling_max_gen_batches. Used in the case of dynamic sampling.
         dynamic_sampling_num_gen_batches = 0
+        next_prompt_group_id = 0
 
         # Run grpo/dapo training loop (single-turn)
         for batch in wrapped_dataloader:
@@ -3030,12 +3878,13 @@ def grpo_train(
             val_metrics, validation_timings = None, None
 
             with (
+                iteration_scope(total_steps + 1),
                 timer.time("total_step_time"),
-                managed_span(
-                    RLSpanGroup.STEP,
+                umbrella_span(
+                    RLSpanGroup.U_STEP,
                     "rl.grpo.step",
                     tracer=_tracer,
-                    **{"rl.iteration": total_steps + 1, "rl.epoch": current_epoch + 1},
+                    **{"rl.epoch": current_epoch + 1},
                 ),
             ):
                 # Prepare batch
@@ -3073,12 +3922,15 @@ def grpo_train(
                             enabled=master_config.grpo.debug_payload_metrics,
                         )
                     )
-                    # Convert LLMMessageLogType to FlatMessagesType for generation
-                    batched_flat, input_lengths = batched_message_log_to_flat_message(
-                        repeated_batch["message_log"],
-                        pad_value_dict={"token_ids": tokenizer.pad_token_id},
+                    prompt_group_ids = _prompt_group_ids(
+                        repeated_batch.size,
+                        master_config.grpo.num_generations_per_prompt,
+                        group_offset=next_prompt_group_id,
                     )
-                    input_ids = batched_flat["token_ids"]
+                    next_prompt_group_id += (
+                        repeated_batch.size
+                        // master_config.grpo.num_generations_per_prompt
+                    )
 
                 # Generate responses - this updates the LLMMessageLogType in repeated_batch
                 memory_tracker.snapshot_start_of_stage("Generation", dir())
@@ -3143,8 +3995,8 @@ def grpo_train(
                     policy_generation.snapshot_step_metrics()
                 with (
                     timer.time("generation"),
-                    managed_span(
-                        RLSpanGroup.ROLLOUT,
+                    umbrella_span(
+                        RLSpanGroup.U_ROLLOUT,
                         "rl.grpo.generation",
                         tracer=_tracer,
                         **{
@@ -3175,17 +4027,24 @@ def grpo_train(
                                 "max_total_sequence_length"
                             ],
                             generation_config=generation_config,
+                            num_generations_per_prompt=(
+                                master_config.grpo.num_generations_per_prompt
+                            ),
                             log_full_result_tables=should_log_nemo_gym_full_result_tables(
-                                wandb_enabled=master_config.logger["wandb_enabled"],
-                                wandb_config=master_config.logger["wandb"],
+                                wandb_enabled=master_config.logger.wandb_enabled,
+                                wandb_config=master_config.logger.wandb,
                             ),
                             max_rollout_turns=None,
                             greedy=False,
                             effort_config=_get_effort_config(master_config),
                             reward_penalty_config=master_config.reward_penalties,
+                            length_penalty_config=master_config.grpo.length_penalty,
                             thinking_tags=get_nemo_gym_thinking_tags(master_config.env),
                             mask_env_flagged_samples=should_mask_flagged_samples(
                                 master_config.env
+                            ),
+                            policy_failure_kinds=exclude_infra_policy_kinds(
+                                master_config.grpo
                             ),
                             deduplicate_multimodal_data=(
                                 master_config.grpo.deduplicate_multimodal_data
@@ -3194,7 +4053,6 @@ def grpo_train(
                                 master_config.grpo.debug_payload_metrics
                             ),
                         )
-                        input_ids = nemo_gym_rollout_result.input_ids
                         repeated_batch = nemo_gym_rollout_result.final_batch
                         rollout_metrics = nemo_gym_rollout_result.rollout_metrics
                         del nemo_gym_rollout_result
@@ -3233,6 +4091,13 @@ def grpo_train(
                                 master_config.grpo.deduplicate_multimodal_data
                             ),
                         )
+                    if prompt_group_ids.shape[0] != repeated_batch.size:
+                        raise ValueError(
+                            f"rollout returned {repeated_batch.size} rows for "
+                            f"{prompt_group_ids.shape[0]} input prompt-group ids"
+                        )
+                    repeated_batch[PROMPT_GROUP_IDS_KEY] = prompt_group_ids
+                    del prompt_group_ids
                     policy_generation.finish_generation()
                     # Collect generation logger metrics for performance reporting after each generation step
                     # inflight batch sizes and num pending samples are collected from each worker
@@ -3241,8 +4106,8 @@ def grpo_train(
                             policy_generation.get_logger_metrics()
                         )
 
-                    metrics_logging_data["mean_gen_tokens_per_sample"] = (
-                        rollout_metrics["mean_gen_tokens_per_sample"]
+                    metrics_logging_data[MEAN_GEN_TOKENS_PER_SAMPLE_KEY] = (
+                        rollout_metrics[MEAN_GEN_TOKENS_PER_SAMPLE_KEY]
                     )
                     logger.log_metrics(rollout_metrics, total_steps + 1, prefix="train")
 
@@ -3266,6 +4131,12 @@ def grpo_train(
                 ):
                     # Extract rewards from final_batch
                     rewards = repeated_batch["total_reward"]
+                    # Policy-selected participation mask for the group
+                    # statistics (see _dynamic_sampling_valid_mask), built from
+                    # the masks available before the logprob pass.
+                    valid_mask = _dynamic_sampling_valid_mask(
+                        repeated_batch, master_config.grpo
+                    )
 
                     print("▶ Computing advantages...", flush=True)
                     # For DAPO with reward shaping, compute std on the raw
@@ -3279,14 +4150,27 @@ def grpo_train(
                         and "unshaped_total_reward" in repeated_batch
                         else None
                     )
+                    is_trivial_prompt_distribution = (
+                        calculate_trivial_reward_distributions(
+                            repeated_batch[PROMPT_GROUP_IDS_KEY],
+                            std_rewards if std_rewards is not None else rewards,
+                            valid_mask,
+                        )
+                        if master_config.grpo.use_dynamic_sampling
+                        else None
+                    )
                     if master_config.grpo.calculate_advantages_on_gpu:
                         print("Computing advantages on GPU!")
                         # Just fix the device id for now
                         device_id = 0
-                        baseline, std = calculate_baseline_and_std_per_prompt(
-                            input_ids.cuda(device_id),
+                        (
+                            baseline,
+                            std,
+                            _,
+                        ) = calculate_baseline_and_std_per_prompt(
+                            repeated_batch[PROMPT_GROUP_IDS_KEY].cuda(device_id),
                             rewards.cuda(device_id),
-                            torch.ones_like(rewards).cuda(device_id),
+                            valid_mask.cuda(device_id),
                             leave_one_out_baseline=master_config.grpo.use_leave_one_out_baseline,
                             std_rewards=(
                                 std_rewards.cuda(device_id)
@@ -3297,12 +4181,30 @@ def grpo_train(
                         baseline = baseline.cpu()
                         std = std.cpu()
                     else:
-                        baseline, std = calculate_baseline_and_std_per_prompt(
-                            input_ids,
+                        (
+                            baseline,
+                            std,
+                            _,
+                        ) = calculate_baseline_and_std_per_prompt(
+                            repeated_batch[PROMPT_GROUP_IDS_KEY],
                             rewards,
-                            torch.ones_like(rewards),
+                            valid_mask,
                             leave_one_out_baseline=master_config.grpo.use_leave_one_out_baseline,
                             std_rewards=std_rewards,
+                        )
+                    if "env_reward" in repeated_batch:
+                        # grpo.length_penalty rewrote total_reward; keep a
+                        # baseline of the env reward for the pct_* diagnostics.
+                        # Stored on the batch so dynamic sampling filters it.
+                        # Same population as the training baseline: a masked
+                        # row's env reward must not vote in those diagnostics.
+                        repeated_batch["env_baseline"], _, _ = (
+                            calculate_baseline_and_std_per_prompt(
+                                repeated_batch[PROMPT_GROUP_IDS_KEY],
+                                repeated_batch["env_reward"],
+                                valid_mask,
+                                leave_one_out_baseline=master_config.grpo.use_leave_one_out_baseline,
+                            )
                         )
 
                     # Apply dynamic sampling to filter prompts with non-zero std (DAPO algorithm)
@@ -3315,6 +4217,9 @@ def grpo_train(
                             master_config,
                             timer,
                             batch_cache,
+                            is_trivial_prompt_distribution=(
+                                is_trivial_prompt_distribution
+                            ),
                         )
                     )
                     if ds_metrics:
@@ -3340,25 +4245,17 @@ def grpo_train(
 
                     # Save baseline for logging (before deletion)
                     baseline_for_log = baseline.clone()
+                    env_baseline_for_log = (
+                        repeated_batch["env_baseline"].clone()
+                        if "env_baseline" in repeated_batch
+                        else None
+                    )
 
-                    # Must precede prompt extraction: it reuses the same message
-                    # dicts, so this also protects the prompt flatten below.
+                    # Backfill before the training flatten reuses these messages.
                     backfill_missing_routed_experts(repeated_batch["message_log"])
 
-                    # Extract original prompt messages using the length field
-                    # This correctly handles multi-turn prompts that contain assistant messages
-                    initial_prompt_message_logs = extract_initial_prompt_messages(
-                        repeated_batch["message_log"],
-                        repeated_batch["length"],
-                    )
-                    prompt_batched_flat, _ = batched_message_log_to_flat_message(
-                        initial_prompt_message_logs,
-                        pad_value_dict={"token_ids": tokenizer.pad_token_id},
-                    )
-                    prompt_ids_for_adv = prompt_batched_flat["token_ids"]
-                    del initial_prompt_message_logs
-                    del prompt_batched_flat
-                    del input_ids
+                    prompt_ids_for_adv = repeated_batch[PROMPT_GROUP_IDS_KEY]
+                    del valid_mask
                     del baseline
                     del std
 
@@ -3370,6 +4267,10 @@ def grpo_train(
                         tracer=_tracer,
                     ),
                 ):
+                    # The dataset weight, before the overlong and mask_sample
+                    # filters rewrite the column: the include population
+                    # (see _include_valid_mask).
+                    dataset_loss_multiplier = repeated_batch["loss_multiplier"]
                     use_overlong_filtering = master_config.grpo.overlong_filtering
                     if use_overlong_filtering:
                         loss_multiplier = repeated_batch["loss_multiplier"].clone()
@@ -3422,13 +4323,13 @@ def grpo_train(
                             enabled=master_config.grpo.debug_payload_metrics,
                         )
                     )
-                    # Router replay (R3) on the legacy data_plane.enabled=false
-                    # driver path: routed_experts already rides flat_messages
+                    # Router replay (R3) on the legacy driver path:
+                    # routed_experts already rides flat_messages
                     # (attached to message_log during rollout, then batched into
                     # a [B, S, L, K] tensor by batched_message_log_to_flat_message),
                     # but the train_data whitelist above drops it. Copy it back so
                     # the Megatron worker's train-stage router-replay guard finds
-                    # it. Mirrors the TQ producer (sync_rollout_actor.py).
+                    # it.
                     _preserve_router_replay_routed_experts(
                         train_data, flat_messages, master_config.policy
                     )
@@ -3464,7 +4365,14 @@ def grpo_train(
                             "input_ids": train_data["input_ids"],
                             "input_lengths": train_data["input_lengths"],
                             "token_mask": flat_messages["token_loss_mask"],
-                            "sample_mask": repeated_batch["loss_multiplier"],
+                            # Statistics participation, not the loss weight (see
+                            # _logprob_sample_mask): the worker keeps real
+                            # logprobs only inside token_mask * sample_mask.
+                            "sample_mask": _logprob_sample_mask(
+                                train_data["sample_mask"],
+                                master_config.grpo,
+                                dataset_loss_multiplier,
+                            ),
                             **extra_multimodal_data,
                         }
                     )
@@ -3480,9 +4388,8 @@ def grpo_train(
                     )
 
                     if not skip_prev_logprobs:
-                        train_data["prev_logprobs"] = policy.get_logprobs(
-                            logprob_data, timer=timer
-                        )["logprobs"]
+                        prev_lp_result = policy.get_logprobs(logprob_data, timer=timer)
+                        train_data["prev_logprobs"] = prev_lp_result["logprobs"]
                     else:
                         print(
                             "▶ Skipping prev_logprobs (force_on_policy_ratio=True)...",
@@ -3511,15 +4418,29 @@ def grpo_train(
                     del logprob_data
                     del extra_multimodal_data
 
-                # Seq-level logprob error metrics/masking require real prev_logprobs
+                # Separate-pass seq-level metrics/masking require real prev_logprobs
                 if skip_prev_logprobs:
-                    # Cannot compute seq-level metrics with placeholder prev_logprobs
-                    seq_logprob_error_metrics = _placeholder_seq_logprob_error_metrics()
+                    # In-loss filtering reports counts through all_mb_metrics.
+                    # Use {} so placeholder zeros cannot overwrite those counts
+                    # when seq_logprob_error_metrics is merged after training.
+                    # Otherwise, placeholder prev_logprobs cannot provide
+                    # sequence-error metrics.
+                    seq_logprob_error_metrics = (
+                        {}
+                        if master_config.loss_fn.seq_logprob_error_in_loss
+                        else _placeholder_seq_logprob_error_metrics()
+                    )
                 else:
                     seq_error_result = compute_and_apply_seq_logprob_error_masking(
                         train_data=train_data,
                         rewards=rewards,
                         seq_logprob_error_threshold=seq_logprob_error_threshold,
+                        filtering_on=need_top_k_or_top_p_filtering(
+                            TrainingSamplingParams(
+                                top_k=master_config.policy["generation"]["top_k"],
+                                top_p=master_config.policy["generation"]["top_p"],
+                            )
+                        ),
                     )
                     seq_logprob_error_metrics = seq_error_result
                     if "num_masked_seqs" in seq_logprob_error_metrics:
@@ -3541,6 +4462,9 @@ def grpo_train(
                     token_mask = train_data["token_mask"]
                     sample_mask = train_data["sample_mask"]
                     mask = token_mask * sample_mask.unsqueeze(-1)
+                    advantage_valid_mask = _advantage_valid_mask(
+                        sample_mask, master_config.grpo, dataset_loss_multiplier
+                    )
 
                     train_data["advantages"] = adv_estimator.compute_advantage(
                         prompt_ids=prompt_ids_for_adv,
@@ -3549,18 +4473,25 @@ def grpo_train(
                         repeated_batch=repeated_batch,
                         logprobs_policy=train_data["prev_logprobs"],
                         logprobs_reference=train_data.get("reference_policy_logprobs"),
+                        valid_mask=advantage_valid_mask,
+                        normalization_mask=token_mask
+                        * advantage_valid_mask.unsqueeze(-1),
                     )
                     del prompt_ids_for_adv
 
-                    # Log rewards and advantages information
+                    # Log rewards and advantages information. The pct_*
+                    # diagnostics count the statistics population of the
+                    # configured policy: the same mask handed to compute_advantage.
                     _log_mixed_rewards_and_advantages_information(
                         logger=logger,
                         total_steps=total_steps,
                         metrics=metrics,
                         baseline=baseline_for_log,
                         advantages=train_data["advantages"],
+                        env_baseline=env_baseline_for_log,
+                        valid_mask=advantage_valid_mask,
                     )
-                    del baseline_for_log
+                    del baseline_for_log, env_baseline_for_log
 
                     penalty_metrics = (
                         _apply_configured_message_level_advantage_penalties(
@@ -3586,7 +4517,6 @@ def grpo_train(
                         RLSpanGroup.POLICY_UPDATE,
                         "rl.grpo.policy_training",
                         tracer=_tracer,
-                        **{"rl.iteration": total_steps + 1},
                     ),
                 ):
                     train_results = policy.train(
@@ -3689,9 +4619,9 @@ def grpo_train(
                 memory_tracker.snapshot_start_of_stage("Metrics", dir())
                 metrics = {
                     **metrics,
-                    "loss": train_results["loss"].numpy(),
-                    "grad_norm": train_results["grad_norm"].numpy(),
-                    "reward": rewards.numpy(),
+                    LOSS_KEY: train_results["loss"].numpy(),
+                    GRAD_NORM_KEY: train_results["grad_norm"].numpy(),
+                    REWARD_KEY: rewards.numpy(),
                     "mean_prompt_length": repeated_batch["length"].numpy(),
                     "total_num_tokens": input_lengths.numpy(),
                     # Add masked advantages tracking metrics (only for valid response tokens)
@@ -3719,8 +4649,9 @@ def grpo_train(
                         "draft_grad_norm"
                     ].numpy()
                 if master_config.grpo.use_dynamic_sampling:
-                    metrics["filtered_reward"] = rewards.numpy()
-                    metrics["reward"] = repeated_batch["total_reward"].numpy()
+                    metrics["unfiltered_reward"] = repeated_batch[
+                        "total_reward"
+                    ].numpy()
 
                 metrics.update(train_results["all_mb_metrics"])
                 metrics.update(gen_step_metrics)
@@ -3738,9 +4669,10 @@ def grpo_train(
                         )
                     elif k in {
                         "lr",
+                        "draft_lr",
                         "wd",
                         "reward",
-                        "filtered_reward",
+                        "unfiltered_reward",
                         "global_valid_seqs",
                         "global_valid_toks",
                         "mean_prompt_length",
@@ -3750,7 +4682,9 @@ def grpo_train(
                         metrics[k] = np.sum(v).item()
                     else:
                         print(f"Skipping aggregation for {k} ({type(v)})")
+                finalize_draft_ratio_metrics(metrics)
 
+                _update_adaptive_loss_state(loss_fn, metrics)
                 metrics.update(rollout_metrics)
                 metrics["generation_logger_metrics"] = generation_logger_metrics
                 total_valid_tokens += metrics["global_valid_toks"]
@@ -3767,8 +4701,7 @@ def grpo_train(
                     is_last_step
                     # Early stop saves the final state like a last step.
                     or early_stop_message is not None
-                    or (total_steps + 1) % master_config.checkpointing["save_period"]
-                    == 0
+                    or (total_steps + 1) % master_config.checkpointing.save_period == 0
                     or (
                         ft_save_period is not None
                         and (total_steps + 1) % ft_save_period == 0
@@ -3778,7 +4711,7 @@ def grpo_train(
                 should_save_by_timeout = timeout.check_save()
 
                 memory_tracker.snapshot_start_of_stage("Checkpointing", dir())
-                if master_config.checkpointing["enabled"] and (
+                if master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 ):
                     policy.prepare_for_training()
@@ -3793,17 +4726,10 @@ def grpo_train(
                     elif hasattr(grpo_save_state, "val_reward"):
                         delattr(grpo_save_state, "val_reward")
                     grpo_save_state.consumed_samples = consumed_samples
+                    _save_adaptive_loss_state(grpo_save_state, loss_fn)
 
-                    full_metric_name = master_config.checkpointing["metric_name"]
+                    full_metric_name = master_config.checkpointing.metric_name
                     if full_metric_name is not None:
-                        assert full_metric_name.startswith(
-                            "train:"
-                        ) or full_metric_name.startswith("val:"), (
-                            f"metric_name={full_metric_name} must start with 'val:' or 'train:',\n"
-                            f'followed by the corresponding name in the "val" or "train" metrics dictionary.'
-                            f"  If you are using an old config, please updated checkpointing.metric_name to the new format, "
-                            f" e.g. 'val_reward --> 'val:reward'"
-                        )
                         prefix, metric_name = full_metric_name.split(":", 1)
                         metrics_source = metrics if prefix == "train" else val_metrics
                         if not metrics_source:
@@ -3856,24 +4782,23 @@ def grpo_train(
                             tokenizer_path=os.path.join(
                                 checkpoint_path, "policy", "tokenizer"
                             ),
-                            checkpointing_cfg=master_config.checkpointing,
+                            is_final_checkpoint=(
+                                is_last_step or early_stop_message is not None
+                            ),
                         )
                         if master_config.data["use_multiple_dataloader"]:
                             for (
                                 task_name,
                                 task_dataloader,
                             ) in wrapped_dataloader.dataloaders.items():
-                                torch.save(
+                                save_dataloader_state(
                                     task_dataloader.state_dict(),
-                                    os.path.join(
-                                        checkpoint_path,
-                                        f"train_dataloader_{task_name}.pt",
-                                    ),
+                                    checkpoint_path,
+                                    suffix=f"_{task_name}",
                                 )
                         else:
-                            torch.save(
-                                wrapped_dataloader.state_dict(),
-                                os.path.join(checkpoint_path, "train_dataloader.pt"),
+                            save_dataloader_state(
+                                wrapped_dataloader.state_dict(), checkpoint_path
                             )
                         # Finalize in the background. The directory rename is
                         # deferred until any async write completes (via wait_fn);
@@ -3899,11 +4824,10 @@ def grpo_train(
                 log_data = {}
                 if "agent_ref" in repeated_batch:
                     log_data["agent_ref"] = repeated_batch["agent_ref"]
+                if "attribution_key" in repeated_batch:
+                    log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages["content"]
                 log_data["rewards"] = rewards.tolist()
-                if master_config.grpo.use_dynamic_sampling:
-                    log_data["filtered_rewards"] = rewards.tolist()
-                    log_data["rewards"] = repeated_batch["total_reward"].tolist()
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()
@@ -3936,6 +4860,12 @@ def grpo_train(
                     },
                     total_steps + 1,
                     name="train/token_mult_prob_error_plot_sample",
+                    filtering_on=need_top_k_or_top_p_filtering(
+                        TrainingSamplingParams(
+                            top_k=master_config.policy["generation"]["top_k"],
+                            top_p=master_config.policy["generation"]["top_p"],
+                        )
+                    ),
                 )
             del train_data
             if (
@@ -3957,14 +4887,20 @@ def grpo_train(
             print(f"  • Loss: {metrics['loss']:.4f}")
             if "draft_loss" in metrics:
                 print(f"  • Draft Loss: {metrics['draft_loss']:.4f}")
-            print(f"  • Generation KL Error: {metrics['gen_kl_error']:.4f}")
-            if master_config.grpo.use_dynamic_sampling:
-                print(f"  • Avg Filtered Reward: {np.mean(rewards.numpy()):.4f}")
-                print(
-                    f"  • Avg Total Reward: {np.mean(repeated_batch['total_reward'].numpy()):.4f}"
+            generation_kl_error = metrics.get("gen_kl_error")
+            print(
+                "  • Generation KL Error: "
+                + (
+                    f"{generation_kl_error:.4f}"
+                    if generation_kl_error is not None
+                    else "not reported"
                 )
-            else:
-                print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
+            )
+            print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
+            if master_config.grpo.use_dynamic_sampling:
+                print(
+                    f"  • Avg Unfiltered Reward: {np.mean(repeated_batch['total_reward'].numpy()):.4f}"
+                )
             print(
                 f"  • Mean Generation Length: {metrics_logging_data['mean_gen_tokens_per_sample']:.4f}",
                 flush=True,
@@ -3979,8 +4915,7 @@ def grpo_train(
                 * master_config.grpo.num_generations_per_prompt
             )
             total_num_gpus = (
-                master_config.cluster["num_nodes"]
-                * master_config.cluster["gpus_per_node"]
+                master_config.cluster.num_nodes * master_config.cluster.gpus_per_node
             )
 
             print(f"  • Total step time: {total_time:.2f}s", flush=True)
@@ -4013,7 +4948,7 @@ def grpo_train(
                 logger.log_metrics(refit_metrics, total_steps + 1, prefix="refit")
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             # step_finished=True here since this is the final log of our current step.
             logger.log_metrics(
@@ -4071,6 +5006,43 @@ def grpo_train(
     checkpointer.shutdown()
 
 
+@umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.grpo.job")
+def grpo_train(
+    policy: ColocatablePolicyInterface,
+    policy_generation: Optional[GenerationInterface],
+    wrapped_dataloader: StatefulDataLoader | MultipleDataloaderWrapper,
+    val_dataloader: Optional[StatefulDataLoader],
+    tokenizer: TokenizerType,
+    loss_fn: LossFunction,
+    task_to_env: dict[str, EnvironmentInterface],
+    val_task_to_env: Optional[dict[str, EnvironmentInterface]],
+    logger: Logger,
+    checkpointer: CheckpointManager,
+    grpo_save_state: GRPOSaveState,
+    master_config: MasterConfig,
+    processor: Optional[AutoProcessor] = None,
+) -> None:
+    """Run GRPO training and always tear down its environments."""
+    try:
+        _grpo_train_impl(
+            policy=policy,
+            policy_generation=policy_generation,
+            wrapped_dataloader=wrapped_dataloader,
+            val_dataloader=val_dataloader,
+            tokenizer=tokenizer,
+            loss_fn=loss_fn,
+            task_to_env=task_to_env,
+            val_task_to_env=val_task_to_env,
+            logger=logger,
+            checkpointer=checkpointer,
+            grpo_save_state=grpo_save_state,
+            master_config=master_config,
+            processor=processor,
+        )
+    finally:
+        shutdown_environments(task_to_env, val_task_to_env)
+
+
 def validate(
     policy_generation: GenerationInterface,
     val_dataloader: Optional[StatefulDataLoader],
@@ -4090,25 +5062,9 @@ def validate(
         return {}, {}
 
     timer = Timer(context={"worker": "validator"})
-    _telemetry = get_telemetry_handle()
-    _tracer = _telemetry.tracer if _telemetry is not None else None
     with (
         timer.time("total_validation_time"),
-        managed_span(
-            RLSpanGroup.EVALUATE,
-            "rl.grpo.evaluate",
-            tracer=_tracer,
-            **{"rl.step": step},
-        ),
-        # Validation generates through the same path as training rollouts, but
-        # its tokens are scored and thrown away — no weights advance. Without
-        # this the generate spans below land in productive and a validation
-        # pass reads as goodput. Effective on the sync rollout path, which is
-        # where those spans exist; async validation goes through
-        # generate_async, which carries no span yet (see the coverage gaps in
-        # nemo_rl/telemetry/README.md). The scope is set regardless so it
-        # applies as soon as that path is instrumented.
-        bucket_scope(Bucket.OVERHEAD),
+        evaluate_span("grpo", **{RL_ITERATION_ATTR: step}),
     ):
         print(f"▶ Starting validation at step {step}...", flush=True)
         # >= 1 is validated in setup().
@@ -4117,15 +5073,20 @@ def validate(
         )
 
         total_rewards = []
-        total_lengths = []
+        # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
+        total_length_tokens = 0.0
         all_message_logs = []  # Collect all message logs
 
-        max_batches = (
-            master_config.grpo.max_val_samples // master_config.grpo.val_batch_size
-        )
+        max_val_samples = master_config.grpo.max_val_samples
+        val_batch_size = master_config.grpo.val_batch_size
+        # Include the partial final batch, then trim it to the prompt cap.
+        max_batches = -(-max_val_samples // val_batch_size)
         for batch_idx, val_batch in enumerate(val_dataloader):
             if batch_idx >= max_batches:
                 break
+            num_left = max_val_samples - batch_idx * val_batch_size
+            if val_batch.size > num_left:
+                val_batch = val_batch.slice(0, num_left)
 
             if val_num_generations_per_prompt > 1:
                 val_batch = val_batch.repeat_interleave(val_num_generations_per_prompt)
@@ -4157,15 +5118,21 @@ def validate(
                     task_to_env=val_task_to_env,
                     max_seq_len=master_config.policy["max_total_sequence_length"],
                     generation_config=generation_config,
+                    num_generations_per_prompt=val_num_generations_per_prompt,
                     sampling_params=val_sampling_params,
                     log_full_result_tables=should_log_nemo_gym_full_result_tables(
-                        wandb_enabled=master_config.logger["wandb_enabled"],
-                        wandb_config=master_config.logger["wandb"],
+                        wandb_enabled=master_config.logger.wandb_enabled,
+                        wandb_config=master_config.logger.wandb,
                     ),
                     max_rollout_turns=None,
                     greedy=False,
                     effort_config=_get_effort_config(master_config),
                     reward_penalty_config=master_config.reward_penalties,
+                    # No length_penalty_config here: validation metrics
+                    # (accuracy/pass_k) must reflect the raw env reward, and the
+                    # adjustment code groups by the TRAINING stride
+                    # (num_generations_per_prompt), which does not match
+                    # val_num_generations_per_prompt.
                     thinking_tags=get_nemo_gym_thinking_tags(master_config.env),
                     mask_env_flagged_samples=should_mask_flagged_samples(
                         master_config.env
@@ -4174,6 +5141,9 @@ def validate(
                         master_config.grpo.deduplicate_multimodal_data
                     ),
                     debug_payload_metrics=master_config.grpo.debug_payload_metrics,
+                    # RL does not train on validation rollouts, so Gym captures none of their
+                    # model calls: a token-capture run stages nothing for them.
+                    skip_token_capture=True,
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics
@@ -4205,8 +5175,11 @@ def validate(
                     ),
                 )
 
-            total_rewards.extend(val_batch["total_reward"].tolist())
-            total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
+            batch_rewards = val_batch["total_reward"].tolist()
+            total_rewards.extend(batch_rewards)
+            total_length_tokens += gen_metrics["mean_gen_tokens_per_sample"] * len(
+                batch_rewards
+            )
 
             # Collect message logs for later display
             to_env = [
@@ -4241,9 +5214,7 @@ def validate(
         else:
             accuracy = 0.0
 
-        avg_length = (
-            sum(total_lengths) / len(total_lengths) if len(total_lengths) > 0 else 0.0
-        )
+        avg_length = total_length_tokens / num_samples if num_samples > 0 else 0.0
 
         val_metrics = {
             "accuracy": accuracy,
@@ -4259,7 +5230,7 @@ def validate(
                 all_message_logs,
                 total_rewards,
                 num_samples=min(
-                    master_config.logger["num_val_samples_to_print"],
+                    master_config.logger.num_val_samples_to_print,
                     len(all_message_logs),
                 ),
                 step=step,
@@ -4308,9 +5279,10 @@ def aggregate_rollout_metrics(
 
     Different metric types are aggregated according to their semantics:
     - Histogram observations: flattened into one step-level distribution
+    - Metrics ending with "/std_in_group": summarize the per-group values
     - Metrics ending with "/min" or starting with "min_" (excluding "_rate" suffix): take the minimum
     - Metrics ending with "/max" or starting with "max_" (excluding "_rate" suffix): take the maximum
-    - "total_turns": summed
+    - "total_turns" and metrics ending with "/num_groups": summed
     - Non-numeric values: passed through as-is
     - All other numeric metrics: averaged
 
@@ -4326,11 +5298,16 @@ def aggregate_rollout_metrics(
             aggregated[k] = [observation for group in v for observation in group]
         elif not isinstance(v[0], (int, float)):
             aggregated[k] = v
+        elif k.endswith("/std_in_group"):
+            aggregated[f"{k}/mean"] = sum(v) / len(v)
+            aggregated[f"{k}/p05"] = float(np.percentile(v, 5))
+            aggregated[f"{k}/p95"] = float(np.percentile(v, 95))
         elif k.endswith("/min") or (k.startswith("min_") and not k.endswith("_rate")):
             aggregated[k] = min(v)
         elif k.endswith("/max") or (k.startswith("max_") and not k.endswith("_rate")):
             aggregated[k] = max(v)
-        elif k == "total_turns":
+        elif k == "total_turns" or k.endswith("/num_groups"):
+            # Counts add up across groups; averaging would always give 1.
             aggregated[k] = sum(v)
         elif k == "trajectory_duration_s":
             sorted_v = sorted(v)
@@ -4429,7 +5406,7 @@ def _raise_if_collector_stopped(
     )
 
 
-@trace_fn(RLSpanGroup.JOB, "rl.grpo.job")
+@umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.grpo.job")
 def async_grpo_train(
     policy: ColocatablePolicyInterface,
     policy_generation: Optional[GenerationInterface],
@@ -4468,17 +5445,17 @@ def async_grpo_train(
             media to NeMo Gym prompt rows.
     """
     # Ensure we are running with a compatible async generation backend.
-    # Async GRPO supports vLLM, Megatron, TRT-LLM, and Dynamo;
+    # Async GRPO supports vLLM, Megatron, and TRT-LLM;
     # SGLang async rollouts do not support the async GRPO replay path.
     generation_config = master_config.policy["generation"]
     backend = generation_config.get("backend", "") if generation_config else ""
-    assert backend in ("vllm", "megatron", "trtllm", "dynamo"), (
-        "Async GRPO supports the vLLM, Megatron, TRT-LLM, and Dynamo generation backends; "
+    assert backend in ("vllm", "megatron", "trtllm"), (
+        "Async GRPO supports the vLLM, Megatron, and TRT-LLM generation backends; "
         f"got policy.generation.backend={backend!r}."
     )
     assert should_use_async_rollouts(generation_config), (
-        "Async GRPO requires Dynamo, Megatron, or an async vLLM or TRT-LLM "
-        "generation engine. Set policy.generation.backend=dynamo, "
+        "Async GRPO requires Megatron, or an async vLLM or TRT-LLM "
+        "generation engine. Set "
         "policy.generation.vllm_cfg.async_engine=true (vLLM), or "
         "policy.generation.trtllm_cfg.async_engine=true (TRT-LLM). "
         "Megatron Inference always uses its async engine."
@@ -4487,18 +5464,6 @@ def async_grpo_train(
         "Importance sampling correction must be enabled for async GRPO for good convergence due to off-policy samples!"
     )
     max_generation_failures = master_config.grpo.async_grpo.max_generation_failures
-
-    if router_replay_enabled(master_config.policy) and (
-        master_config.data_plane or {}
-    ).get("enabled", False):
-        raise NotImplementedError(
-            "policy.router_replay.enabled=true with async GRPO on this "
-            "entrypoint is supported only when data_plane.enabled=false. For "
-            "async + TransferQueue, use the SingleController entrypoint: "
-            "examples/run_grpo_single_controller.py with e.g. "
-            "examples/configs/recipes/llm/"
-            "grpo-qwen3-30ba3b-10n8g-megatron-cp2-r3-async-single-controller.yaml"
-        )
 
     if master_config.grpo.async_grpo.max_trajectory_age_steps > 1:
         if not master_config.grpo.async_grpo.in_flight_weight_updates:
@@ -4515,7 +5480,7 @@ def async_grpo_train(
     _tracer = _telemetry.tracer if _telemetry is not None else None
     training_wall_start = time.perf_counter()
     timeout = TimeoutChecker(
-        timeout=master_config.checkpointing["checkpoint_must_save_by"],
+        timeout=master_config.checkpointing.checkpoint_must_save_by,
         fit_last_save_time=True,
     )
     timeout.start_iterations()
@@ -4549,6 +5514,7 @@ def async_grpo_train(
     val_at_start = master_config.grpo.val_at_start
     val_at_end = master_config.grpo.val_at_end
     colocated_inference = master_config.policy["generation"]["colocated"]["enabled"]
+    refit_buffer_size_gb = master_config.policy.get("refit_buffer_size_gb")
     stop_at_validation_threshold = master_config.grpo.stop_at_validation_threshold
     stop_at_validation_metric = master_config.grpo.stop_at_validation_metric
 
@@ -4600,16 +5566,16 @@ def async_grpo_train(
         replay_buffer_restore_metadata = _maybe_restore_async_replay_buffer_checkpoint(
             replay_buffer,
             last_checkpoint_path,
-            load_replay_buffer=master_config.checkpointing.get("load_replay_buffer"),
+            load_replay_buffer=master_config.checkpointing.load_replay_buffer,
             num_prompts_per_step=num_prompts_per_step,
             current_training_step=step,
             max_age_steps=max_trajectory_age_steps,
         )
 
         rollouts_path = os.path.join(last_checkpoint_path, "rollouts.pt")
-        if os.path.exists(rollouts_path):
+        if path_exists(rollouts_path):
             # weights_only=False: this is a trusted same-job checkpoint artifact.
-            rollouts_state = torch.load(rollouts_path, weights_only=False)
+            rollouts_state = load_checkpoint_object(rollouts_path, weights_only=False)
 
     next_nemo_gym_task_index = max(
         int((rollouts_state or {}).get(NEXT_NEMO_GYM_TASK_INDEX_KEY, 0)),
@@ -4688,13 +5654,12 @@ def async_grpo_train(
         "nemo_rl.algorithms.async_utils.AsyncTrajectoryCollector",
         extra_env_vars={
             # Names this actor's spans the way RayWorkerGroup names its groups'.
-            "NRL_WORKER_GROUP": "trajectory_collector",
+            WORKER_GROUP_ENV: "trajectory_collector",
         },
     )
 
-    # Captured inside rl.grpo.job, so the collector's spans join this run's
-    # trace instead of starting their own roots. Empty unless the job group is
-    # enabled (per_step omits it) — see docs/observability/span-groups.md.
+    # Captured inside rl.grpo.job so the collector's spans join this trace.
+    # Empty if the job group is off, which degrades to roots.
     _tc_trace_carrier = current_trace_carrier()
 
     # Initialize trajectory collector with synchronized collection
@@ -4722,9 +5687,11 @@ def async_grpo_train(
         not sent yet goes with the actor -- including the last rollout batches
         of the run. Every path that reaps the collector needs this, not only the
         normal one, and collection is already running by the time this is
-        defined. The timeout covers the callee's quiesce budget *plus* its 5s
-        export; too short and it gives up mid-export, dropping the very spans
-        it exists to save.
+        defined. The timeout covers the callee's quiesce budget *plus* its
+        export budget; too short and it gives up mid-export, dropping the very
+        spans it exists to save. ``shutdown_telemetry`` enforces the latter
+        itself -- the SDK ignores the timeout it is handed -- so this stays
+        ahead of it only as long as that remains true.
         """
         try:
             ray.get(
@@ -4748,6 +5715,7 @@ def async_grpo_train(
                 policy,
                 policy_generation,
                 colocated_inference,
+                _refit_buffer_size_gb=refit_buffer_size_gb,
             )
             print("✅ Policy generation refit completed successfully", flush=True)
             POLICY_GENERATION_STALE = False
@@ -4757,7 +5725,7 @@ def async_grpo_train(
 
             traceback.print_exc()
             _flush_collector_telemetry()
-            return
+            raise
     else:
         print("🔄 Preparing policy generation for inference...")
         try:
@@ -4769,13 +5737,13 @@ def async_grpo_train(
 
             traceback.print_exc()
             _flush_collector_telemetry()
-            return
+            raise
 
     # Generation must hold the policy's real weights before any backend starts
-    # collecting. In particular, vLLM and Dynamo start with dummy weights when
+    # collecting. In particular, vLLM starts with dummy weights when
     # the first refit supplies model parameters.
     ray.get(trajectory_collector.set_weight_version.remote(weight_version))
-    trajectory_collector.start_collection.remote(CyclingDataLoader(dataloader))
+    ray.get(trajectory_collector.start_collection.remote(CyclingDataLoader(dataloader)))
     print("📦 Started continuous background trajectory collection")
 
     print("✅ Policy generation setup complete, proceeding to validation...")
@@ -4859,70 +5827,79 @@ def async_grpo_train(
     print(
         f"⏳ Waiting for replay buffer to have sufficient trajectories for step {step}..."
     )
-    timer.start("init/total")
-    wait_iterations = 0
-    while True:
-        buffer_size_current = ray.get(replay_buffer.size.remote())
-        ray.get(trajectory_collector.check_health.remote())
-        current_step_ready = ray.get(
-            replay_buffer.has_complete_batch.remote(
-                step, num_prompts_per_step, max_trajectory_age_steps
+    # Spanned as well as timed so the wait shows up in the startup waterfall
+    # rather than only as a scalar. Unbucketed by construction (see
+    # UNBUCKETED_SPAN_CATEGORIES): the generation fleet is busy for this whole
+    # window, and its spans join this trace.
+    with efficiency_span(INIT_TOTAL_CATEGORY, tracer=_tracer):
+        timer.start(INIT_TOTAL_CATEGORY)
+        wait_iterations = 0
+        while True:
+            buffer_size_current = ray.get(replay_buffer.size.remote())
+            ray.get(trajectory_collector.check_health.remote())
+            current_step_ready = ray.get(
+                replay_buffer.has_complete_batch.remote(
+                    step, num_prompts_per_step, max_trajectory_age_steps
+                )
             )
-        )
 
-        print(
-            f"  Wait iteration {wait_iterations}: buffer_size={buffer_size_current}, "
-            f"step {step} ready={current_step_ready}"
-        )
-
-        collector_status = ray.get(trajectory_collector.get_status.remote())
-        pipeline_ready = _startup_pipeline_ready(
-            replay_buffer,
-            collector_status,
-            current_step_ready=current_step_ready,
-            step=step,
-            num_prompts_per_step=num_prompts_per_step,
-            max_trajectory_age_steps=max_trajectory_age_steps,
-            max_num_steps=master_config.grpo.max_num_steps,
-        )
-        if current_step_ready and not pipeline_ready:
             print(
-                f"  Pipeline barrier: step {step} ready but "
-                f"step {step + 1} is not yet claimed — waiting for lookahead "
-                f"to prevent resume deadlock"
+                f"  Wait iteration {wait_iterations}: buffer_size={buffer_size_current}, "
+                f"step {step} ready={current_step_ready}",
+                flush=True,
             )
 
-        if pipeline_ready:
-            break
-
-        trajectories_needed = ray.get(
-            replay_buffer.get_trajectories_needed.remote(
-                step, num_prompts_per_step, max_trajectory_age_steps
+            collector_status = ray.get(trajectory_collector.get_status.remote())
+            pipeline_ready = _startup_pipeline_ready(
+                replay_buffer,
+                collector_status,
+                current_step_ready=current_step_ready,
+                step=step,
+                num_prompts_per_step=num_prompts_per_step,
+                max_trajectory_age_steps=max_trajectory_age_steps,
+                max_num_steps=master_config.grpo.max_num_steps,
             )
-        )
-        if buffer_size_current >= min_trajectories_needed and trajectories_needed > 0:
-            print(
-                f"  ⏳ Gap-filling in progress: need {trajectories_needed} more "
-                f"trajectories for step {step}"
+            if current_step_ready and not pipeline_ready:
+                print(
+                    f"  Pipeline barrier: step {step} ready but "
+                    f"step {step + 1} is not yet claimed — waiting for lookahead "
+                    f"to prevent resume deadlock"
+                )
+
+            if pipeline_ready:
+                break
+
+            trajectories_needed = ray.get(
+                replay_buffer.get_trajectories_needed.remote(
+                    step, num_prompts_per_step, max_trajectory_age_steps
+                )
+            )
+            if (
+                buffer_size_current >= min_trajectories_needed
+                and trajectories_needed > 0
+            ):
+                print(
+                    f"  ⏳ Gap-filling in progress: need {trajectories_needed} more "
+                    f"trajectories for step {step}"
+                )
+
+            awaited_target = step + 1 if current_step_ready else step
+            _raise_if_collector_stopped(
+                collector_status,
+                awaited_target=f"target={awaited_target}",
+                awaited_work="lookahead claim" if current_step_ready else "buffer fill",
+                action="start",
             )
 
-        awaited_target = step + 1 if current_step_ready else step
-        _raise_if_collector_stopped(
-            collector_status,
-            awaited_target=f"target={awaited_target}",
-            awaited_work="lookahead claim" if current_step_ready else "buffer fill",
-            action="start",
-        )
+            wait_iterations += 1
+            time.sleep(1.0)
 
-        wait_iterations += 1
-        time.sleep(1.0)
-
-    # Retained because the per-step timer.reset() below discards it; the
-    # efficiency snapshot re-supplies it every step.
-    init_total_s = timer.stop("init/total")
+        # Retained because the per-step timer.reset() below discards it; the
+        # efficiency snapshot re-supplies it every step.
+        init_total_s = timer.stop(INIT_TOTAL_CATEGORY)
     print(f"✅ Buffer ready for step {step}! Starting training loop...")
 
-    ft_save_period = master_config.checkpointing.get("ft_save_period")
+    ft_save_period = master_config.checkpointing.ft_save_period
 
     # Main training loop
     try:
@@ -4936,22 +5913,24 @@ def async_grpo_train(
                 maybe_gpu_profile_step(policy_generation, step + 1)
 
             with (
+                iteration_scope(step + 1),
                 timer.time("total_step_time"),
-                managed_span(
-                    RLSpanGroup.STEP,
+                umbrella_span(
+                    RLSpanGroup.U_STEP,
                     "rl.grpo.step",
                     tracer=_tracer,
-                    **{"rl.iteration": step + 1},
                 ),
             ):
                 num_mask_sample_filtered = 0
+                sample_mask_metrics: dict[str, int] = {}
 
                 # Sample trajectories from replay buffer
                 print("📦 Sampling from replay buffer...")
                 with timer.time("exposed_generation"):
                     buffer_size_current = ray.get(replay_buffer.size.remote())
                     print(
-                        f"📊 Step coordination: training_step={step}, max_age={max_trajectory_age_steps}, buffer_size={buffer_size_current}"
+                        f"📊 Step coordination: training_step={step}, max_age={max_trajectory_age_steps}, buffer_size={buffer_size_current}",
+                        flush=True,
                     )
 
                     # Sample the required number of per-prompt groups.
@@ -5127,24 +6106,15 @@ def async_grpo_train(
                         RLSpanGroup.REWARD, "rl.grpo.reward_calculation", tracer=_tracer
                     ),
                 ):
-                    # Must precede prompt extraction: it reuses the same message
-                    # dicts, so this also protects the prompt flatten below.
+                    # Backfill before the training flatten reuses these messages.
                     backfill_missing_routed_experts(repeated_batch["message_log"])
 
-                    # Extract original prompt messages using the length field
-                    # This correctly handles multi-turn prompts that contain assistant messages
-                    initial_prompt_message_logs = extract_initial_prompt_messages(
-                        repeated_batch["message_log"],
-                        repeated_batch["length"],
-                    )
-
-                    prompt_batched_flat, _ = batched_message_log_to_flat_message(
-                        initial_prompt_message_logs,
-                        pad_value_dict={"token_ids": tokenizer.pad_token_id},
-                    )
-                    prompt_ids_for_adv = prompt_batched_flat["token_ids"]
-                    del initial_prompt_message_logs
-                    del prompt_batched_flat
+                    prompt_ids_for_adv = _trajectory_group_ids(trajectories)
+                    if prompt_ids_for_adv.shape[0] != repeated_batch.size:
+                        raise ValueError(
+                            f"training batch has {repeated_batch.size} rows but replay "
+                            f"groups account for {prompt_ids_for_adv.shape[0]}"
+                        )
 
                     rewards = repeated_batch["total_reward"]
 
@@ -5161,23 +6131,20 @@ def async_grpo_train(
                         tracer=_tracer,
                     ),
                 ):
-                    # Apply overlong filtering - mask out truncated sequences from loss computation
-                    with timer.time("overlong_filter"):
-                        use_overlong_filtering = master_config.grpo.overlong_filtering
-                        if use_overlong_filtering:
-                            loss_multiplier = repeated_batch["loss_multiplier"].clone()
-                            truncated = repeated_batch["truncated"]
-
-                            if isinstance(truncated, list):
-                                truncated = torch.tensor(truncated, dtype=torch.bool)
-
-                            loss_multiplier[truncated] = 0
-                            repeated_batch["loss_multiplier"] = loss_multiplier
-
-                    with timer.time("mask_sample_filter"):
-                        num_mask_sample_filtered = _apply_mask_sample_filter(
-                            repeated_batch
+                    # The dataset weight, before the overlong and mask_sample
+                    # filters rewrite the column: the include population
+                    # (see _include_valid_mask).
+                    dataset_loss_multiplier = repeated_batch["loss_multiplier"]
+                    # Mask overlong and rollout-flagged rows, attributing each
+                    # masked row (including rows that arrive with a zero
+                    # loss_multiplier) to exactly one reason.
+                    sample_mask_metrics, num_mask_sample_filtered = (
+                        _apply_async_sample_masks(
+                            repeated_batch,
+                            overlong_filtering=master_config.grpo.overlong_filtering,
+                            timer=timer,
                         )
+                    )
 
                     # Add loss mask to each message
                     # Only unmask assistant messages that were actually generated (have generation_logprobs),
@@ -5241,10 +6208,21 @@ def async_grpo_train(
                         tracer=_tracer,
                     ),
                 ):
+                    # Same tensors as train_data, with the statistics participation
+                    # mask in place of the loss weights (see _logprob_sample_mask).
+                    logprob_data = BatchedDataDict[ClippedPGLossDataDict](
+                        {
+                            **train_data,
+                            "sample_mask": _logprob_sample_mask(
+                                train_data["sample_mask"],
+                                master_config.grpo,
+                                dataset_loss_multiplier,
+                            ),
+                        }
+                    )
                     if not skip_prev_logprobs:
-                        train_data["prev_logprobs"] = policy.get_logprobs(
-                            train_data, timer=timer
-                        )["logprobs"]
+                        prev_lp_result = policy.get_logprobs(logprob_data, timer=timer)
+                        train_data["prev_logprobs"] = prev_lp_result["logprobs"]
                     else:
                         train_data["prev_logprobs"] = torch.zeros_like(
                             train_data["generation_logprobs"]
@@ -5253,7 +6231,7 @@ def async_grpo_train(
                     if not skip_reference_logprobs:
                         train_data["reference_policy_logprobs"] = (
                             policy.get_reference_policy_logprobs(
-                                train_data,
+                                logprob_data,
                                 timer=timer,
                             )["reference_logprobs"]
                         )
@@ -5265,22 +6243,52 @@ def async_grpo_train(
                         train_data["reference_policy_logprobs"] = torch.zeros_like(
                             train_data["prev_logprobs"]
                         )
+                    del logprob_data
 
-                # Seq-level logprob error metrics/masking require real prev_logprobs
+                # Separate-pass seq-level metrics/masking require real prev_logprobs
                 if skip_prev_logprobs:
-                    # Cannot compute seq-level metrics with placeholder prev_logprobs
-                    seq_logprob_error_metrics = _placeholder_seq_logprob_error_metrics()
+                    # In-loss filtering reports counts through all_mb_metrics.
+                    # Use {} so placeholder zeros cannot overwrite those counts
+                    # when seq_logprob_error_metrics is merged after training.
+                    # Otherwise, placeholder prev_logprobs cannot provide
+                    # sequence-error metrics.
+                    seq_logprob_error_metrics = (
+                        {}
+                        if master_config.loss_fn.seq_logprob_error_in_loss
+                        else _placeholder_seq_logprob_error_metrics()
+                    )
                 else:
                     seq_error_result = compute_and_apply_seq_logprob_error_masking(
                         train_data=train_data,
                         rewards=rewards,
                         seq_logprob_error_threshold=seq_logprob_error_threshold,
+                        filtering_on=need_top_k_or_top_p_filtering(
+                            TrainingSamplingParams(
+                                top_k=master_config.policy["generation"]["top_k"],
+                                top_p=master_config.policy["generation"]["top_p"],
+                            )
+                        ),
                     )
                     seq_logprob_error_metrics = seq_error_result
                     if "num_masked_seqs" in seq_logprob_error_metrics:
                         seq_logprob_error_metrics[
                             "num_masked_seqs_by_logprob_error"
                         ] = seq_logprob_error_metrics.pop("num_masked_seqs")
+                # Fold pre-training logprob-error masking into the per-reason
+                # totals. With seq_logprob_error_in_loss the metrics are {} here:
+                # the loss reports num_masked_seqs_by_logprob_error through
+                # all_mb_metrics, and num_masked_seqs_total then covers only the
+                # pre-training reasons.
+                if "num_masked_seqs_by_logprob_error" in seq_logprob_error_metrics:
+                    num_logprob_error_masks = int(
+                        seq_logprob_error_metrics["num_masked_seqs_by_logprob_error"]
+                    )
+                    sample_mask_metrics["num_masked_seqs_by_logprob_error"] = (
+                        num_logprob_error_masks
+                    )
+                    sample_mask_metrics["num_masked_seqs_total"] += (
+                        num_logprob_error_masks
+                    )
 
                 # Pad teacher logprobs to match train_data sequence length.
                 if trajectory_teacher_logprobs is not None:
@@ -5302,6 +6310,9 @@ def async_grpo_train(
                     token_mask = train_data["token_mask"]
                     sample_mask = train_data["sample_mask"]
                     mask = token_mask * sample_mask.unsqueeze(-1)
+                    advantage_valid_mask = _advantage_valid_mask(
+                        sample_mask, master_config.grpo, dataset_loss_multiplier
+                    )
 
                     train_data["advantages"] = adv_estimator.compute_advantage(
                         prompt_ids=prompt_ids_for_adv,
@@ -5310,6 +6321,9 @@ def async_grpo_train(
                         repeated_batch=repeated_batch,
                         logprobs_policy=train_data["prev_logprobs"],
                         logprobs_reference=train_data.get("reference_policy_logprobs"),
+                        valid_mask=advantage_valid_mask,
+                        normalization_mask=token_mask
+                        * advantage_valid_mask.unsqueeze(-1),
                         # OPD kwargs (ignored by non-OPD estimators via **kwargs)
                         teacher_logprobs=trajectory_teacher_logprobs.to(
                             train_data["prev_logprobs"].device
@@ -5363,7 +6377,6 @@ def async_grpo_train(
                         RLSpanGroup.POLICY_UPDATE,
                         "rl.grpo.policy_training",
                         tracer=_tracer,
-                        **{"rl.iteration": step + 1},
                     ),
                 ):
                     train_results = policy.train(
@@ -5375,13 +6388,13 @@ def async_grpo_train(
                 is_last_step = step + 1 == max_num_steps
                 should_save_by_step = (
                     is_last_step
-                    or (step + 1) % master_config.checkpointing["save_period"] == 0
+                    or (step + 1) % master_config.checkpointing.save_period == 0
                     or (ft_save_period is not None and (step + 1) % ft_save_period == 0)
                 )
                 # Checked pre-validation so the wake-deferral below can see it.
                 # A crossing during refit/validation is caught by the lookahead in check_save.
                 should_save_by_timeout = timeout.check_save()
-                will_save_checkpoint = master_config.checkpointing["enabled"] and (
+                will_save_checkpoint = master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 )
                 # An early stop (known only after validation) also saves.
@@ -5442,6 +6455,7 @@ def async_grpo_train(
                                 policy,
                                 policy_generation,
                                 colocated_inference,
+                                _refit_buffer_size_gb=refit_buffer_size_gb,
                             )
                             POLICY_GENERATION_STALE = False
 
@@ -5511,7 +6525,7 @@ def async_grpo_train(
                             stop_at_validation_metric,
                         )
                         saving_this_step = will_save_checkpoint or (
-                            master_config.checkpointing["enabled"]
+                            master_config.checkpointing.enabled
                             and early_stop_message is not None
                         )
                         # Save-bound steps need the GPUs for checkpointing,
@@ -5558,10 +6572,11 @@ def async_grpo_train(
                 )
 
                 metrics = {
-                    "loss": train_results["loss"].numpy(),
-                    "reward": rewards.numpy(),
+                    LOSS_KEY: train_results["loss"].numpy(),
+                    REWARD_KEY: rewards.numpy(),
                     "num_mask_sample_filtered": num_mask_sample_filtered,
-                    "grad_norm": train_results["grad_norm"].numpy(),
+                    **sample_mask_metrics,
+                    GRAD_NORM_KEY: train_results["grad_norm"].numpy(),
                     "mean_prompt_length": repeated_batch["length"].numpy(),
                     "total_num_tokens": input_lengths.numpy(),
                     # Add masked advantages tracking metrics (only for valid response tokens)
@@ -5602,6 +6617,7 @@ def async_grpo_train(
                         )
                     elif k in {
                         "lr",
+                        "draft_lr",
                         "wd",
                         "reward",
                         "global_valid_seqs",
@@ -5611,6 +6627,8 @@ def async_grpo_train(
                         metrics[k] = np.mean(v).item()
                     else:
                         metrics[k] = np.sum(v).item()
+                finalize_draft_ratio_metrics(metrics)
+                _update_adaptive_loss_state(loss_fn, metrics)
                 metrics.update(rollout_metrics)
                 if generation_logger_metrics is not None:
                     metrics["generation_logger_metrics"] = generation_logger_metrics
@@ -5636,17 +6654,10 @@ def async_grpo_train(
                     elif hasattr(grpo_save_state, "val_reward"):
                         delattr(grpo_save_state, "val_reward")
                     grpo_save_state.consumed_samples = consumed_samples
+                    _save_adaptive_loss_state(grpo_save_state, loss_fn)
 
-                    full_metric_name = master_config.checkpointing["metric_name"]
+                    full_metric_name = master_config.checkpointing.metric_name
                     if full_metric_name is not None:
-                        assert full_metric_name.startswith(
-                            "train:"
-                        ) or full_metric_name.startswith("val:"), (
-                            f"metric_name={full_metric_name} must start with 'val:' or 'train:',\n"
-                            f'followed by the corresponding name in the "val" or "train" metrics dictionary.'
-                            f"  If you are using an old config, please updated checkpointing.metric_name to the new format, "
-                            f" e.g. 'val_reward --> 'val:accuracy'"
-                        )
                         prefix, metric_name = full_metric_name.split(":", 1)
                         metrics_source = metrics if prefix == "train" else val_metrics
                         if not metrics_source:
@@ -5696,7 +6707,9 @@ def async_grpo_train(
                             tokenizer_path=os.path.join(
                                 checkpoint_path, "policy", "tokenizer"
                             ),
-                            checkpointing_cfg=master_config.checkpointing,
+                            is_final_checkpoint=(
+                                is_last_step or early_stop_message is not None
+                            ),
                         )
                         # Save the dataloader state at the checkpoint cut
                         # rather than the live cursor; a resume re-yields the
@@ -5711,9 +6724,8 @@ def async_grpo_train(
                         )
                         dataloader_snapshot = collector_checkpoint["dataloader"]
                         rollouts_state = collector_checkpoint["rollouts"]
-                        torch.save(
-                            dataloader_snapshot["dataloader_state"],
-                            os.path.join(checkpoint_path, "train_dataloader.pt"),
+                        save_dataloader_state(
+                            dataloader_snapshot["dataloader_state"], checkpoint_path
                         )
                         _save_async_replay_buffer_checkpoint(
                             replay_buffer,
@@ -5739,7 +6751,7 @@ def async_grpo_train(
                             rollouts_state[TRAINED_TASK_INDICES_KEY] = sorted(
                                 recent_trained_task_indices
                             )
-                        torch.save(
+                        save_checkpoint_object(
                             rollouts_state,
                             os.path.join(checkpoint_path, "rollouts.pt"),
                         )
@@ -5781,12 +6793,10 @@ def async_grpo_train(
                 log_data = {}
                 if "agent_ref" in repeated_batch:
                     log_data["agent_ref"] = repeated_batch["agent_ref"]
+                if "attribution_key" in repeated_batch:
+                    log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages_content
                 log_data["rewards"] = rewards.tolist()
-                if master_config.grpo.use_dynamic_sampling:
-                    # In dynamic sampling, `rewards` corresponds to filtered rewards
-                    log_data["filtered_rewards"] = rewards.tolist()
-                    log_data["rewards"] = repeated_batch["total_reward"].tolist()
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()
@@ -5830,7 +6840,15 @@ def async_grpo_train(
             print(f"  • Loss: {metrics['loss']:.4f}")
             if "draft_loss" in metrics:
                 print(f"  • Draft Loss: {metrics['draft_loss']:.4f}")
-            print(f"  • Generation KL Error: {metrics['gen_kl_error']:.4f}")
+            generation_kl_error = metrics.get("gen_kl_error")
+            print(
+                "  • Generation KL Error: "
+                + (
+                    f"{generation_kl_error:.4f}"
+                    if generation_kl_error is not None
+                    else "not reported"
+                )
+            )
             print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             print(f"  • Buffer Size: {buffer_size_current}")
             print(f"  • Avg Trajectory Age: {avg_trajectory_age:.2f} steps")
@@ -5846,8 +6864,7 @@ def async_grpo_train(
                     print(f"  • {k}: {v:.2f}s ({percent:.1f}%)")
 
             total_num_gpus = (
-                master_config.cluster["num_nodes"]
-                * master_config.cluster["gpus_per_node"]
+                master_config.cluster.num_nodes * master_config.cluster.gpus_per_node
             )
             timing_metrics["valid_tokens_per_sec_per_gpu"] = (
                 metrics["global_valid_toks"] / total_time / total_num_gpus
@@ -5874,7 +6891,7 @@ def async_grpo_train(
             # at the end of every step drops it -- so re-supply the captured
             # value, or the series reports the real startup cost at step 1 and
             # zero for the rest of the run.
-            driver_efficiency["init/total"] = init_total_s
+            driver_efficiency[INIT_TOTAL_CATEGORY] = init_total_s
             merged_efficiency = {**driver_efficiency}
             for cat, dur in collector_efficiency.items():
                 merged_efficiency[cat] = merged_efficiency.get(cat, 0.0) + dur
@@ -5903,7 +6920,7 @@ def async_grpo_train(
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
-            logger.log_metrics(performance_metrics, step + 1, prefix="performance")
+            logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             # step_finished=True here since this is the final log of our current step.

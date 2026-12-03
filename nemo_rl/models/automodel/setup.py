@@ -19,7 +19,7 @@ import inspect
 import json
 import os
 from functools import partial
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 import torch
 from hydra.utils import get_class
@@ -43,6 +43,7 @@ from nemo_automodel.components.distributed.config import (
     MoEParallelizerConfig,
 )
 from nemo_automodel.components.distributed.mesh import MeshContext, ParallelismSizes
+from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
 from nemo_automodel.components.distributed.tensor_utils import get_cpu_state_dict
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from safetensors import safe_open
@@ -56,6 +57,10 @@ from transformers import (
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
+from nemo_rl.data.deepseek_v4_tokenizer import (
+    get_deepseek_v4_tokenizer,
+    should_use_deepseek_v4_chat_template,
+)
 from nemo_rl.models.automodel.checkpoint import (
     AutomodelCheckpointManager,
     _resolve_lora_adapter_dir,
@@ -65,14 +70,53 @@ from nemo_rl.models.automodel.config import (
     ModelAndOptimizerState,
     RuntimeConfig,
 )
-from nemo_rl.models.policy import LoRAConfig, PolicyConfig, TokenizerConfig
-from nemo_rl.models.policy.utils import configure_dynamo_cache, resolve_model_class
+from nemo_rl.models.automodel.pipeline_parallel import (
+    pipeline_loss_fn,
+    pipeline_optimizer_part_ids,
+)
+from nemo_rl.models.automodel.router_replay import (
+    enable_routing_replay_in_automodel_kwargs,
+    require_automodel_moe_model,
+    validate_automodel_router_replay_config,
+)
+from nemo_rl.models.automodel.utils import resolve_model_class
+from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.megatron.router_replay import router_replay_enabled
+from nemo_rl.models.policy import (
+    AutomodelConfig,
+    AutomodelPipelineConfig,
+    LoRAConfig,
+    PolicyConfig,
+    TokenizerConfig,
+)
+from nemo_rl.models.policy.utils import configure_dynamo_cache
+from nemo_rl.models.value.config import ValueConfig
 
 STRING_TO_DTYPE = {
     "float32": torch.float32,
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
 }
+
+
+def _has_optimizer_fp32_master(
+    optimizer_cls: type[torch.optim.Optimizer], optimizer_kwargs: dict[str, Any]
+) -> bool:
+    """Whether the resolved optimizer and kwargs provide FP32 master weights."""
+    if optimizer_kwargs.get("master_weights") is not True:
+        return False
+
+    # TE is optional; only import it when checking an optimizer with master weights.
+    try:
+        from transformer_engine.pytorch.optimizers import FusedAdam
+    except ImportError:
+        return False
+
+    # FusedAdam defaults to FP32 masters when master_weight_dtype is omitted.
+    return optimizer_cls is FusedAdam and (
+        "master_weight_dtype" not in optimizer_kwargs
+        or optimizer_kwargs["master_weight_dtype"] == torch.float32
+    )
 
 
 def _maybe_set_force_hf(automodel_kwargs: dict, model_config) -> None:
@@ -136,7 +180,7 @@ def _maybe_set_force_hf(automodel_kwargs: dict, model_config) -> None:
             f"force_hf=False but the custom model for {arch} uses an adapter that "
             f"does not implement 'convert_single_tensor_to_hf', which is required "
             f"for weight syncing. Please set "
-            f"`policy.dtensor_cfg.automodel_kwargs.force_hf=true` or file an issue "
+            f"`policy.automodel_cfg.automodel_kwargs.force_hf=true` or file an issue "
             f"at https://github.com/NVIDIA-NeMo/Automodel to add support."
         )
 
@@ -145,7 +189,7 @@ def _maybe_set_force_hf(automodel_kwargs: dict, model_config) -> None:
         f"WARNING: Custom model for {arch} uses an adapter that does not implement "
         f"'convert_single_tensor_to_hf' (required for weight syncing). "
         f"Auto-setting force_hf=True. To silence this warning, explicitly set "
-        f"`policy.dtensor_cfg.automodel_kwargs.force_hf=true` in your config."
+        f"`policy.automodel_cfg.automodel_kwargs.force_hf=true` in your config."
     )
     automodel_kwargs["force_hf"] = True
 
@@ -200,7 +244,18 @@ def get_tokenizer(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    if "chat_template" in tokenizer_config:
+    use_deepseek_v4_tokenizer = should_use_deepseek_v4_chat_template(tokenizer_config)
+    chat_template_kwargs = tokenizer_config.get("chat_template_kwargs")
+    if chat_template_kwargs is not None:
+        assert isinstance(chat_template_kwargs, dict), (
+            "chat_template_kwargs should be a dictionary"
+        )
+    if use_deepseek_v4_tokenizer:
+        print("Using vLLM 0.25.1's DeepSeek V4 chat renderer")
+        tokenizer = get_deepseek_v4_tokenizer(tokenizer, chat_template_kwargs)
+        if processor is not None:
+            processor.tokenizer = tokenizer
+    elif "chat_template" in tokenizer_config:
         if tokenizer_config["chat_template"] is None:
             print("Using passthrough chat template")
             tokenizer.chat_template = COMMON_CHAT_TEMPLATES.passthrough_prompt_response
@@ -217,15 +272,9 @@ def get_tokenizer(
     else:
         print("No chat template provided, using tokenizer's default")
 
-    if (
-        "chat_template_kwargs" in tokenizer_config
-        and tokenizer_config["chat_template_kwargs"] is not None
-    ):
-        assert isinstance(tokenizer_config["chat_template_kwargs"], dict), (
-            "chat_template_kwargs should be a dictionary"
-        )
+    if chat_template_kwargs is not None and not use_deepseek_v4_tokenizer:
         tokenizer.apply_chat_template = partial(
-            tokenizer.apply_chat_template, **tokenizer_config["chat_template_kwargs"]
+            tokenizer.apply_chat_template, **chat_template_kwargs
         )
 
     if processor is not None:
@@ -241,17 +290,18 @@ def get_tokenizer(
 
 
 def validate_and_prepare_config(
-    config: PolicyConfig,
+    config: PolicyConfig | ValueConfig,
     processor: Optional[AutoProcessor],
     rank: int,
 ) -> RuntimeConfig:
     """Validate configuration and prepare runtime settings.
 
-    This function validates the policy configuration, sets environment variables,
-    determines model configuration, and returns runtime settings as a named tuple.
+    This function validates the shared policy or value-model configuration, sets
+    environment variables, determines model configuration, and returns runtime
+    settings as a named tuple.
 
     Args:
-        config: Policy configuration dictionary
+        config: Policy or PPO value-model configuration dictionary
         processor: Optional processor for multimodal models
         rank: Current process rank
 
@@ -277,6 +327,7 @@ def validate_and_prepare_config(
             top_k=generation_cfg["top_k"],
             top_p=generation_cfg["top_p"],
             temperature=generation_cfg["temperature"],
+            sampler_replay=sampler_replay_enabled(generation_cfg),
         )
 
     # Explicitly set NCCL_CUMEM_ENABLE for non-colocated refit.
@@ -294,13 +345,20 @@ def validate_and_prepare_config(
     if precision not in STRING_TO_DTYPE:
         raise ValueError(f"Unknown precision: {precision}")
     dtype = STRING_TO_DTYPE[precision]
+    fsdp_output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
+    if fsdp_output_dtype not in STRING_TO_DTYPE:
+        raise ValueError(f"Unknown FSDP output dtype: {fsdp_output_dtype}")
 
     # Get other configuration values
-    cpu_offload = config["dtensor_cfg"]["cpu_offload"]
+    cpu_offload = config["automodel_cfg"]["cpu_offload"]
     offload_optimizer_for_logprob = config.get("offload_optimizer_for_logprob", False)
     max_grad_norm = config["max_grad_norm"]
     enable_seq_packing = config["sequence_packing"]["enabled"]
     model_name = config["model_name"]
+    # PPO values use the shared token-level regression setup.
+    is_reward_model = (
+        "reward_model_cfg" in config and config["reward_model_cfg"]["enabled"]
+    )
 
     # Validate sequence packing
     if enable_seq_packing:
@@ -308,6 +366,11 @@ def validate_and_prepare_config(
             raise ValueError(
                 "Sequence packing is not supported for VLM models. "
                 "Please set policy.sequence_packing.enabled = False to train VLM models."
+            )
+        if dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(
+                "Sequence packing requires precision='float16' or 'bfloat16' "
+                "because FlashAttention does not support float32 inputs."
             )
         print(f"[Rank {rank}] Sequence packing is enabled for model {model_name}")
         print(f"[Rank {rank}] Using FlashAttention2 for sequence packing")
@@ -317,14 +380,14 @@ def validate_and_prepare_config(
 
     rope_scaling = hf_config_overrides.get("rope_scaling") or {}
     assert rope_scaling.get("rope_type") != "yarn", (
-        "YaRN RoPE scaling is not supported with the automodel (DTensor) backend. "
+        "YaRN RoPE scaling is not supported with the Automodel backend. "
         "Please use the Megatron backend (policy.megatron_cfg.enabled=True) for YaRN."
     )
 
     # NeMoAutoModelForCausalLM uses flash_attention_2 by default
     # so we need to set it to None if sequence packing is disabled
     # See https://github.com/NVIDIA-NeMo/Automodel/blob/7e748be260651349307862426c0c168cebdeeec3/nemo_automodel/components/_transformers/auto_model.py#L180
-    cp_size_cfg = config["dtensor_cfg"]["context_parallel_size"]
+    cp_size_cfg = config["automodel_cfg"]["context_parallel_size"]
     attn_impl = (
         "flash_attention_2"
         if (enable_seq_packing and cp_size_cfg == 1)
@@ -334,7 +397,7 @@ def validate_and_prepare_config(
     # Load model config
     model_config = AutoConfig.from_pretrained(
         model_name,
-        torch_dtype=torch.float32,  # Always load in float32 for master weights
+        torch_dtype=dtype,
         trust_remote_code=True,
         attn_implementation="flash_attention_2" if enable_seq_packing else None,
         **hf_config_overrides,
@@ -348,19 +411,20 @@ def validate_and_prepare_config(
     ):
         allow_flash_attn_args = False
 
-    # Determine if reward model
-    is_reward_model = (
-        "reward_model_cfg" in config and config["reward_model_cfg"]["enabled"]
-    )
-
     if is_reward_model:
         # Validate reward model configuration
-        if enable_seq_packing:
+        rm_type = config["reward_model_cfg"]["reward_model_type"]
+        if rm_type == "bradley_terry" and cp_size_cfg > 1:
             raise NotImplementedError(
-                "Sequence packing is not supported for reward models"
+                "Context parallelism is not supported for Bradley-Terry reward "
+                "models. Set context_parallel_size=1."
+            )
+        if enable_seq_packing and rm_type != "regression":
+            raise NotImplementedError(
+                "Sequence packing is only supported for token-level regression "
+                "reward models"
             )
 
-        rm_type = config["reward_model_cfg"]["reward_model_type"]
         if rm_type == "bradley_terry":
             model_class = NeMoAutoModelForSequenceClassification
             if model_config.num_labels != 1:
@@ -383,15 +447,15 @@ def validate_and_prepare_config(
         model_class = resolve_model_class(model_config.model_type)
 
     # Get parallelization sizes
-    tp_size = config["dtensor_cfg"].get("tensor_parallel_size", 1)
-    cp_size = config["dtensor_cfg"].get("context_parallel_size", 1)
-    sequence_parallel_enabled = config["dtensor_cfg"]["sequence_parallel"]
+    tp_size = config["automodel_cfg"].get("tensor_parallel_size", 1)
+    cp_size = config["automodel_cfg"].get("context_parallel_size", 1)
+    sequence_parallel_enabled = config["automodel_cfg"]["sequence_parallel"]
 
     # Validate parallelization configuration
     if cp_size > 1 and enable_seq_packing:
         raise ValueError(
             "Context parallel is not supported for sequence packing. "
-            "Refer to https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-fsdp2 for more details."
+            "Refer to https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-automodel for more details."
         )
 
     if sequence_parallel_enabled and tp_size == 1:
@@ -463,16 +527,18 @@ def setup_distributed(
     # Extract configuration values
     dtype = runtime_config.dtype
     cpu_offload = runtime_config.cpu_offload
+    fsdp_output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
 
     # Extract parallelization config
-    tp_size = config["dtensor_cfg"].get("tensor_parallel_size", 1)
-    cp_size = config["dtensor_cfg"].get("context_parallel_size", 1)
-    ep_size = config["dtensor_cfg"].get("expert_parallel_size", 1)
-    dp_replicate_size = config["dtensor_cfg"].get("dp_replicate_size", 1)
-    sequence_parallel_enabled = config["dtensor_cfg"]["sequence_parallel"]
+    tp_size = config["automodel_cfg"].get("tensor_parallel_size", 1)
+    cp_size = config["automodel_cfg"].get("context_parallel_size", 1)
+    ep_size = config["automodel_cfg"].get("expert_parallel_size", 1)
+    pp_size = cast(AutomodelConfig, config["automodel_cfg"])["pipeline_parallel_size"]
+    dp_replicate_size = config["automodel_cfg"].get("dp_replicate_size", 1)
+    sequence_parallel_enabled = config["automodel_cfg"]["sequence_parallel"]
 
     # HSDP requires the data-parallel axis to evenly contain the replicate dim.
-    model_parallel_size = tp_size * cp_size * ep_size
+    model_parallel_size = pp_size * tp_size * cp_size
     dp_size = world_size // model_parallel_size
     if dp_size % dp_replicate_size != 0:
         raise ValueError(
@@ -482,7 +548,7 @@ def setup_distributed(
         )
 
     # Build tp_plan from custom_parallel_plan config if set, else None (auto-select)
-    tp_plan = config["dtensor_cfg"].get("custom_parallel_plan", None)
+    tp_plan = config["automodel_cfg"].get("custom_parallel_plan", None)
 
     # Create FSDP2Config
     fsdp2_config = FSDP2Config(
@@ -491,15 +557,15 @@ def setup_distributed(
         mp_policy=MixedPrecisionPolicy(
             param_dtype=dtype,
             reduce_dtype=torch.float32,
-            output_dtype=torch.float32,
+            output_dtype=STRING_TO_DTYPE[fsdp_output_dtype],
         ),
         offload_policy=CPUOffloadPolicy(pin_memory=False) if cpu_offload else None,
-        activation_checkpointing=config["dtensor_cfg"]["activation_checkpointing"],
-        defer_fsdp_grad_sync=config["dtensor_cfg"].get("defer_fsdp_grad_sync", True),
+        activation_checkpointing=config["automodel_cfg"]["activation_checkpointing"],
+        defer_fsdp_grad_sync=config["automodel_cfg"].get("defer_fsdp_grad_sync", True),
     )
 
     # Create MoEParallelizerConfig from nested moe_parallelizer options
-    moe_parallelizer_cfg = config["dtensor_cfg"].get("moe_parallelizer", {})
+    moe_parallelizer_cfg = config["automodel_cfg"].get("moe_parallelizer", {})
     moe_config = MoEParallelizerConfig(**moe_parallelizer_cfg)
 
     # Handle world_size=1 + cpu_offload
@@ -509,13 +575,13 @@ def setup_distributed(
             "If you need this feature, please file an issue on https://github.com/NVIDIA-NeMo/Automodel."
         )
 
-    # Create device meshes (dp_size is derived from world_size / (tp * cp * ep))
+    # Mesh order (pp, dp_replicate, dp_shard, cp, tp) matches the Ray worker layout.
     mesh_context = MeshContext.build(
         fsdp2_config,
         ParallelismSizes(
             dp_replicate_size=dp_replicate_size,
             tp_size=tp_size,
-            pp_size=1,
+            pp_size=pp_size,
             cp_size=cp_size,
             ep_size=ep_size,
         ),
@@ -527,6 +593,7 @@ def setup_distributed(
     resolved_dp_size = device_mesh["dp"].size()
     resolved_tp_size = device_mesh["tp"].size()
     resolved_cp_size = device_mesh["cp"].size()
+    resolved_pp_size = device_mesh["pp"].size()
 
     return DistributedContext(
         device_mesh=device_mesh,
@@ -536,6 +603,7 @@ def setup_distributed(
         dp_size=resolved_dp_size,
         tp_size=resolved_tp_size,
         cp_size=resolved_cp_size,
+        pp_size=resolved_pp_size,
     )
 
 
@@ -551,7 +619,7 @@ def _validate_lora_adapter_config(
     config_path = os.path.join(adapter_dir, "adapter_config.json")
     if not os.path.isfile(config_path):
         raise FileNotFoundError(
-            f"dtensor_cfg.lora_cfg.restore_from: {config_path} not found. The "
+            f"automodel_cfg.lora_cfg.restore_from: {config_path} not found. The "
             "donor checkpoint must carry an adapter_config.json so its "
             "provenance can be validated."
         )
@@ -559,20 +627,20 @@ def _validate_lora_adapter_config(
         adapter_config = json.load(f)
     if adapter_config.get("peft_type") != "LORA":
         raise ValueError(
-            f"dtensor_cfg.lora_cfg.restore_from: {config_path} has "
+            f"automodel_cfg.lora_cfg.restore_from: {config_path} has "
             f"peft_type={adapter_config.get('peft_type')!r}; only 'LORA' "
             "adapters can be warm-started from."
         )
     for config_key, lora_key in (("r", "dim"), ("lora_alpha", "alpha")):
         if config_key not in adapter_config:
             raise ValueError(
-                f"dtensor_cfg.lora_cfg.restore_from: {config_path} has no "
+                f"automodel_cfg.lora_cfg.restore_from: {config_path} has no "
                 f"{config_key!r} field; cannot verify compatibility with this "
                 "run's lora_cfg."
             )
         if int(adapter_config[config_key]) != int(lora_cfg[lora_key]):
             raise ValueError(
-                f"dtensor_cfg.lora_cfg.restore_from: donor adapter "
+                f"automodel_cfg.lora_cfg.restore_from: donor adapter "
                 f"{config_key}={adapter_config[config_key]} does not match this "
                 f"run's lora_cfg.{lora_key}={lora_cfg[lora_key]}. Warm starting "
                 "requires the same LoRA rank and scaling; train a new adapter "
@@ -581,7 +649,7 @@ def _validate_lora_adapter_config(
     donor_base = adapter_config.get("base_model_name_or_path")
     if donor_base and donor_base != "N/A" and donor_base != model_name:
         raise ValueError(
-            f"dtensor_cfg.lora_cfg.restore_from: donor adapter was trained on "
+            f"automodel_cfg.lora_cfg.restore_from: donor adapter was trained on "
             f"base model {donor_base!r} but this run uses model_name="
             f"{model_name!r}."
         )
@@ -604,7 +672,7 @@ def _validate_lora_adapter_keys(
         donor_keys = set(f.keys())
     if not donor_keys:
         raise ValueError(
-            f"dtensor_cfg.lora_cfg.restore_from: {adapter_dir}/"
+            f"automodel_cfg.lora_cfg.restore_from: {adapter_dir}/"
             "adapter_model.safetensors contains no tensors."
         )
     # HF PEFT exports prefix keys with "base_model.model."; the loader strips
@@ -638,7 +706,7 @@ def _validate_lora_adapter_keys(
     unexpected = sorted(normalized_donor_keys - normalized_expected_keys)
     if missing or unexpected:
         raise ValueError(
-            "dtensor_cfg.lora_cfg.restore_from: donor adapter key mismatch "
+            "automodel_cfg.lora_cfg.restore_from: donor adapter key mismatch "
             f"against this run's LoRA parameters. Missing from donor: "
             f"{missing[:5]}{' ...' if len(missing) > 5 else ''}; unexpected in "
             f"donor: {unexpected[:5]}{' ...' if len(unexpected) > 5 else ''}. "
@@ -719,9 +787,29 @@ def setup_model_and_optimizer(
     tp_size = distributed_context.tp_size
     cp_size = distributed_context.cp_size
     sequence_parallel_enabled = fsdp2_config.sequence_parallel
-    ep_size = config["dtensor_cfg"].get("expert_parallel_size", 1)
+    ep_size = config["automodel_cfg"].get("expert_parallel_size", 1)
 
     model_name = config["model_name"]
+
+    if init_optimizer:
+        optimizer_cfg = config.get("optimizer")
+        if not optimizer_cfg:
+            raise ValueError("optimizer config is required when init_optimizer=True")
+        optimizer_cls = get_class(optimizer_cfg["name"])
+        optimizer_kwargs = dict(optimizer_cfg["kwargs"])
+        # Normalize once for both load-dtype selection and optimizer construction.
+        for key, value in optimizer_kwargs.items():
+            if isinstance(value, str) and value.startswith("torch."):
+                optimizer_kwargs[key] = getattr(torch, value.removeprefix("torch."))
+        # Params are the only weight copy unless the optimizer keeps FP32 masters.
+        if _has_optimizer_fp32_master(optimizer_cls, optimizer_kwargs):
+            load_dtype = runtime_config.dtype
+        else:
+            load_dtype = torch.float32
+    else:
+        # Frozen forward-only model (distillation teacher, reward model): no
+        # optimizer, so there are no master weights to protect.
+        load_dtype = runtime_config.dtype
 
     # Validate CP configuration with model type before from_pretrained
     if cp_size > 1:
@@ -729,7 +817,7 @@ def setup_model_and_optimizer(
             raise AssertionError(
                 "Context parallel is not supported for Gemma3ForCausalLM. "
                 "Torch context parallel has many limitations. "
-                "Please refer to https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-fsdp2 for more details."
+                "Please refer to https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-automodel for more details."
             )
 
         if model_config.model_type == "gemma4_unified":
@@ -737,13 +825,13 @@ def setup_model_and_optimizer(
                 "Context parallel is not supported for the Gemma 4 unified "
                 "checkpoint (model_type='gemma4_unified'). Its global-attention "
                 "GQA uses head_dim=512, for which no CP SDPA kernel is available. "
-                "Set policy.dtensor_cfg.context_parallel_size = 1. See "
+                "Set policy.automodel_cfg.context_parallel_size = 1. See "
                 "docs/guides/models/gemma/gemma4.md."
             )
 
         if tp_size > 1 and sequence_parallel_enabled:
             raise AssertionError(
-                "It's a known issue that context parallel can't be used together with sequence parallel in DTensor worker. "
+                "It's a known issue that context parallel can't be used together with sequence parallel in the Automodel worker. "
                 "Please either set cp_size = 1 or disable sequence parallel. "
                 "See https://github.com/NVIDIA-NeMo/RL/issues/659 for more details."
             )
@@ -763,13 +851,13 @@ def setup_model_and_optimizer(
                 )
 
     # LoRA configuration
-    lora_cfg = config["dtensor_cfg"].get("lora_cfg", None)
+    lora_cfg = config["automodel_cfg"].get("lora_cfg", None)
     peft_config = None
     lora_enabled = lora_cfg is not None and lora_cfg["enabled"]
     if not lora_enabled and (lora_cfg or {}).get("restore_from"):
         raise ValueError(
-            "dtensor_cfg.lora_cfg.restore_from is set but "
-            "dtensor_cfg.lora_cfg.enabled is False. Enable LoRA to warm start "
+            "automodel_cfg.lora_cfg.restore_from is set but "
+            "automodel_cfg.lora_cfg.enabled is False. Enable LoRA to warm start "
             "from an adapter checkpoint."
         )
     if lora_enabled:
@@ -784,7 +872,9 @@ def setup_model_and_optimizer(
     print(f"[Rank {rank}] Initializing model via from_pretrained...")
 
     # Prepare automodel kwargs
-    automodel_kwargs = config["dtensor_cfg"].get("automodel_kwargs", {})
+    automodel_kwargs = config["automodel_cfg"].get("automodel_kwargs", {})
+    if router_replay_enabled(config):
+        validate_automodel_router_replay_config(config)
     if automodel_kwargs.get("backend", None) is not None:
         backend_class = _resolve_target(
             automodel_kwargs.get("backend", None)["_target_"]
@@ -816,14 +906,13 @@ def setup_model_and_optimizer(
     from torch.nn.attention import SDPBackend
 
     if cp_size > 1:
-        # Match Automodel's `get_train_context` in
-        # `components/distributed/context_parallel/utils.py`, where only flash
-        # and efficient backends are supported.
+        # Match Automodel's CP context: MATH is incompatible with DTensor.
+        # https://github.com/NVIDIA-NeMo/Automodel/blob/b916107a5ce8e77a3f18682f8b0eaa46a4b54389/nemo_automodel/components/distributed/context_parallel/utils.py#L103-L109
         sdpa_method = [
             SDPBackend.FLASH_ATTENTION,
             SDPBackend.EFFICIENT_ATTENTION,
         ]
-    elif config["dtensor_cfg"]["activation_checkpointing"]:
+    elif config["automodel_cfg"]["activation_checkpointing"]:
         # For activation checkpointing, we must disable the cudnn SDPA backend because
         # it may not be selected during recomputation.
         # In that case, we will get the following error:
@@ -838,7 +927,7 @@ def setup_model_and_optimizer(
 
     # For activation checkpointing, we also must globally disable the cudnn SDPA backend
     # to ensure that cudnn does not get selected during recomputation.
-    if config["dtensor_cfg"]["activation_checkpointing"]:
+    if config["automodel_cfg"]["activation_checkpointing"]:
         from torch.backends import cuda
 
         cuda.enable_cudnn_sdp(False)
@@ -857,18 +946,23 @@ def setup_model_and_optimizer(
     # Auto-set force_hf if the custom model's adapter doesn't support per-tensor
     # HF conversion (required for weight syncing).
     _maybe_set_force_hf(automodel_kwargs, model_config)
+    if router_replay_enabled(config):
+        require_automodel_moe_model(automodel_kwargs, model_config)
+        enable_routing_replay_in_automodel_kwargs(automodel_kwargs)
 
     # Bundle distributed topology + policies into a single DistributedSetup. Automodel
     # r0.6.0's from_pretrained rejects the old separate distributed kwargs
     # (moe_mesh/distributed_config/moe_config/activation_checkpointing/pipeline_config/tp_plan
     # -- see _reject_separate_distributed_kwargs) and requires them via distributed_setup.
-    # pipeline_config=None: PP is not used here.
+    pp_enabled = distributed_context.pp_size > 1
     distributed_setup = DistributedSetup(
         mesh_context=MeshContext.from_meshes(device_mesh, moe_mesh),
         strategy_config=fsdp2_config,
-        pipeline_config=None,
+        pipeline_config=(
+            build_pipeline_config(config, fsdp2_config) if pp_enabled else None
+        ),
         moe_parallel_config=moe_config if ep_size > 1 else None,
-        activation_checkpointing=config["dtensor_cfg"]["activation_checkpointing"],
+        activation_checkpointing=config["automodel_cfg"]["activation_checkpointing"],
     )
 
     # Create model via from_pretrained - handles meta device init, parallelization,
@@ -878,18 +972,33 @@ def setup_model_and_optimizer(
         distributed_setup=distributed_setup,
         peft_config=peft_config,
         attn_implementation=attn_impl,
-        torch_dtype=str(model_config.torch_dtype),
+        torch_dtype=load_dtype,
         trust_remote_code=True,
         sdpa_method=sdpa_method,
         **from_pretrained_kwargs,
         **automodel_kwargs,
     )
 
+    pipeline = None
+    if pp_enabled:
+        # 1F1B returns one model stage per rank.
+        pipeline = model
+        (model,) = pipeline.parts
+
     print(model)
 
     # Compute model metadata after from_pretrained
     model_state_dict_keys = list(model.state_dict().keys())
     is_moe_model = any(["expert" in key for key in model_state_dict_keys])
+    if pipeline is not None:
+        # Dense-only stages of an MoE model must use the same autocast setting.
+        has_experts = torch.tensor([is_moe_model], device="cuda")
+        torch.distributed.all_reduce(
+            has_experts,
+            op=torch.distributed.ReduceOp.MAX,
+            group=pipeline.pp_mesh.get_group(),
+        )
+        is_moe_model = bool(has_experts.item())
     is_hf_model = (
         model_config.architectures[0] not in ModelRegistry.model_arch_name_to_cls
     )
@@ -915,24 +1024,108 @@ def setup_model_and_optimizer(
             v.data = v.data.to("cpu")
         model = model.to("cpu")
 
+    # Build the DSpark draft model before optimizer construction so its params
+    # join the optimizer (and any optimizer-state resume) from the start.
+    # lm_policy.py's Policy.__init__ already coerced policy.draft into a
+    # validated Eagle3DraftConfig/DSparkDraftConfig/DFlashDraftConfig
+    # instance (and validated speculator_type in DRAFT_ALGOS when
+    # enabled=true), so this reads it by attribute rather than re-validating.
+    draft_config = config.get("draft")
+    draft_enabled = draft_config is not None and draft_config.enabled
+    draft_model = None
+    composite_model = None
+    draft_runtime = None
+    if draft_enabled:
+        draft_algo = draft_config.speculator_type
+        from nemo_rl.models.automodel.draft.runtime import build_draft_runtime
+        from nemo_rl.models.automodel.draft.setup import (
+            PolicyWithDraft,
+            build_dspark_draft_model,
+            build_eagle3_draft_model,
+        )
+
+        # Use the configured training precision, NOT model_config.torch_dtype:
+        # validate_and_prepare_config pins the policy config to float32 for
+        # master weights, and a float32 draft would double its parameter and
+        # transient memory in the already memory-tight co-training recipe.
+        # The shared optimizer's FP32 master weights preserve update precision
+        # -- without them, updates smaller than half a bf16 ULP are silently
+        # dropped, so require master weights rather than train a draft that
+        # looks like it's learning but isn't.
+        if init_optimizer and not _has_optimizer_fp32_master(
+            optimizer_cls, optimizer_kwargs
+        ):
+            raise ValueError(
+                "Draft co-training requires an optimizer with FP32 master "
+                "weights (e.g. transformer_engine's FusedAdam with "
+                "master_weights=true): without them the draft trains in pure "
+                f"{runtime_config.dtype}, silently dropping sub-ULP updates. "
+                f"Got {optimizer_cls.__name__} with "
+                f"master_weights={optimizer_kwargs.get('master_weights')!r}."
+            )
+        draft_dtype = runtime_config.dtype
+        if draft_algo == "eagle3":
+            target_text_config = (
+                getattr(model_config, "text_config", None) or model_config
+            )
+            draft_model = build_eagle3_draft_model(
+                model_name=draft_config.model_name,
+                eagle3_options=draft_config,
+                torch_dtype=draft_dtype,
+                mesh=device_mesh["dp_cp"],
+                target_num_hidden_layers=target_text_config.num_hidden_layers,
+                policy_model=model,
+            )
+        else:
+            draft_model = build_dspark_draft_model(
+                model_name=draft_config.model_name,
+                dspark_options=draft_config.model_dump(),
+                torch_dtype=draft_dtype,
+                mesh=device_mesh["dp_cp"],
+                algo=draft_algo,
+            )
+        composite_model = PolicyWithDraft(policy=model, draft=draft_model)
+        draft_runtime = build_draft_runtime(
+            draft_model=draft_model,
+            draft_config=draft_config,
+            policy_model=model,
+            policy_config=config,
+            dp_group=device_mesh["dp"].get_group(),
+            tp_group=device_mesh["tp"].get_group(),
+            cp_group=device_mesh["cp"].get_group() if cp_size > 1 else None,
+        )
+
     # Initialize optimizer
     optimizer = None
     if init_optimizer:
-        optimizer_cls = get_class(config["optimizer"]["name"])
-        optimizer_kwargs = dict(config["optimizer"]["kwargs"])
-        # Resolve string-valued torch dtypes (e.g. "torch.bfloat16" -> torch.bfloat16)
-        for key, value in optimizer_kwargs.items():
-            if isinstance(value, str) and value.startswith("torch."):
-                optimizer_kwargs[key] = getattr(torch, value.removeprefix("torch."))
         # Only pass trainable params to the optimizer. TE FusedAdam's step()
         # allocates per-param state (exp_avg/exp_avg_sq/master_param) before the
         # p.grad-is-None check, so passing frozen params (e.g. the visual
         # encoder in text-only training) causes DCP to save unused state that
         # later fails to reshard on resume.
-        optimizer = optimizer_cls(
-            (p for p in model.parameters() if p.requires_grad),
-            **optimizer_kwargs,
-        )
+        if draft_model is not None:
+            # Named [policy, draft] param groups in stable order; the layout
+            # record saved with the checkpoint validates names, order, and
+            # per-group param counts on resume (hard error on mismatch). The
+            # draft group carries its own learning rate: the policy's RL lr is
+            # orders of magnitude below the draft's native training lr, and a
+            # shared lr leaves the draft unable to track policy drift.
+            from nemo_rl.models.automodel.draft.setup import (
+                build_policy_and_draft_optimizer,
+            )
+
+            optimizer = build_policy_and_draft_optimizer(
+                optimizer_cls,
+                optimizer_kwargs,
+                model=model,
+                draft_model=draft_model,
+                draft_config=draft_config,
+            )
+        else:
+            optimizer = optimizer_cls(
+                (p for p in model.parameters() if p.requires_grad),
+                **optimizer_kwargs,
+            )
 
     # Initialize scheduler
     scheduler = None
@@ -967,13 +1160,31 @@ def setup_model_and_optimizer(
 
     # Load NeMo RL checkpoint if provided
     if weights_path:
-        checkpoint_manager.load_checkpoint(
-            model=model,
-            weights_path=weights_path,
-            optimizer=optimizer,
-            optimizer_path=optimizer_path,
-            scheduler=scheduler,
-        )
+        if draft_model is not None:
+            from nemo_rl.models.automodel.draft.checkpoint import (
+                load_checkpoint_with_draft,
+            )
+
+            load_checkpoint_with_draft(
+                checkpoint_manager,
+                model=model,
+                draft_model=draft_model,
+                composite_model=composite_model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                weights_path=weights_path,
+                optimizer_path=optimizer_path,
+                draft_config=draft_config,
+            )
+        else:
+            checkpoint_manager.load_checkpoint(
+                model=model,
+                weights_path=weights_path,
+                optimizer=optimizer,
+                optimizer_path=optimizer_path,
+                scheduler=scheduler,
+                optimizer_part_ids=pipeline_optimizer_part_ids(pipeline),
+            )
     elif lora_enabled and lora_cfg.get("restore_from") is not None:
         # Warm start: base weights were already loaded by from_pretrained above;
         # restore only the donor adapter weights. This runs before the worker
@@ -1004,4 +1215,31 @@ def setup_model_and_optimizer(
         model_config=model.config,
         peft_config=peft_config,
         autocast_enabled=autocast_enabled,
+        draft_model=draft_model,
+        composite_model=composite_model,
+        draft_runtime=draft_runtime,
+        pipeline=pipeline,
+    )
+
+
+def build_pipeline_config(
+    config: PolicyConfig, fsdp2_config: FSDP2Config
+) -> PipelineConfig:
+    """Build a 1F1B schedule with one stage per rank.
+
+    The loss function owns gradient scaling. Stage metadata uses the maximum
+    sequence length and FSDP's output dtype for inter-stage activations.
+    """
+    pipeline_cfg = AutomodelPipelineConfig.model_validate(
+        cast(AutomodelConfig, config["automodel_cfg"])["pipeline"]
+    )
+    micro_batch_size = config["train_micro_batch_size"]
+    return PipelineConfig(
+        pp_schedule="1F1B",
+        pp_microbatch_size=micro_batch_size,
+        pp_batch_size=micro_batch_size * pipeline_cfg.microbatches_per_step,
+        dtype=fsdp2_config.mp_policy.output_dtype,
+        scale_grads_in_schedule=False,
+        loss_fn=pipeline_loss_fn,
+        pp_seq_len=config["max_total_sequence_length"],
     )

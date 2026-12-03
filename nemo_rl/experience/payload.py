@@ -14,7 +14,7 @@
 
 """Producer-side payload helpers for the async-RL TQ path."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any, cast
 
 import numpy as np
@@ -29,9 +29,11 @@ from nemo_rl.data.multimodal_utils import (
 from nemo_rl.data_plane.codec import pack_jagged_fields
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
 from nemo_rl.data_plane.schema import (
+    GROUP_ID_TAG,
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
+    PROMPT_IDX_TAG,
     ROUTED_EXPERTS_FIELD,
     TRUNCATED,
 )
@@ -99,6 +101,8 @@ def record_to_train_batch(
     *,
     pad_value_dict: Mapping[str, int],
     include_message_violation_fields: bool,
+    per_token_multimodal_fields: tuple[str, ...] = (),
+    policy_failure_kinds: Collection[str] | None = None,
 ) -> BatchedDataDict[Any]:
     """Convert one prompt group's record into a packed BatchedDataDict of N rows.
 
@@ -107,6 +111,13 @@ def record_to_train_batch(
         pad_value_dict: Field-name → pad value used by batched_message_log_to_flat_message.
         include_message_violation_fields: Whether to tensorize message violation
             flags for configured advantage penalties.
+        per_token_multimodal_fields: Fixed per-token schema for a multimodal
+            run. Missing message fields get text defaults before flattening.
+        policy_failure_kinds: Under ``grpo.masked_reward_policy: exclude_infra``,
+            the ``grpo.policy_failure_kinds``: every other env-masked completion
+            gets a ``sample_mask`` (dataset weight) of 0, so it never votes in
+            the advantage statistics (see ``rollouts.infra_failure_flags``).
+            ``None`` leaves the weights alone.
 
     Returns:
         BatchedDataDict with input IDs and lengths, generation log probabilities,
@@ -126,6 +137,7 @@ def record_to_train_batch(
     from nemo_rl.experience.rollouts import (
         _mask_sample_flags,
         backfill_missing_routed_experts,
+        infra_failure_flags,
     )
 
     completions = record.completions
@@ -152,7 +164,9 @@ def record_to_train_batch(
         pad_value_dict=dict(pad_value_dict),  # type: ignore
     )
 
-    add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
+    add_grpo_token_loss_masks_and_generation_logprobs(
+        message_logs, per_token_multimodal_fields
+    )
     flat, input_lengths = batched_message_log_to_flat_message(
         message_logs,  # type: ignore
         pad_value_dict=dict(pad_value_dict),  # type: ignore
@@ -164,6 +178,11 @@ def record_to_train_batch(
     mask_sample = _mask_sample_flags(c.env_extras for c in completions)
     truncated = torch.tensor([c.truncated for c in completions], dtype=torch.bool)
     sample_mask = torch.full((n,), float(record.loss_multiplier), dtype=torch.float32)
+    if policy_failure_kinds is not None:
+        infra_failure = infra_failure_flags(
+            (c.env_extras for c in completions), policy_failure_kinds
+        )
+        sample_mask[infra_failure] = 0
 
     train_data: dict[str, Any] = {
         "input_ids": flat["token_ids"],
@@ -198,15 +217,16 @@ def pack_payload(
     Args:
         train_batch: Mapping with at least input_lengths plus the tensor/object fields to send.
         weight_version: Trainer weight version stamped on every row's tag.
-        group_id: Per-group identifier used as the sample_id prefix; the caller owns uniqueness.
+        group_id: Per-group identifier used as the sample_id prefix and stamped
+            on every row's tag; the caller owns uniqueness.
         prompt_idx: Stable dataset prompt index stamped on every row's tag.
 
     Returns:
         Sample IDs of the form ``{group_id}_g{i}``, a jagged-packed TensorDict
         containing tensor fields and encoded multimodal wire fields, and
-        per-row tags. Tags carry the weight version, prompt index, violation
-        counts, and ``<field>__row_shapes`` metadata required to reconstruct
-        packed multimodal rows.
+        per-row tags. Tags carry the weight version, prompt index, group id,
+        violation counts, and ``<field>__row_shapes`` metadata required to
+        reconstruct packed multimodal rows.
     """
     lengths = train_batch["input_lengths"]
     n = int(lengths.shape[0])
@@ -230,7 +250,12 @@ def pack_payload(
     tags = [
         {
             "weight_version": weight_version,
-            "prompt_idx": prompt_idx,
+            PROMPT_IDX_TAG: prompt_idx,
+            # Named per row rather than left implicit in the sample_id prefix:
+            # the advantage stage groups rows by this to build its baseline,
+            # and parsing it back out of "{group_id}_g{i}" would make the
+            # numerics depend on a naming convention.
+            GROUP_ID_TAG: group_id,
             **violations[i],
             **multimodal_tags[i],
         }

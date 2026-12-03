@@ -28,8 +28,24 @@ from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_groups import (
     RayWorkerBuilder,
     RayWorkerGroup,
+    _check_dp_leader_worker_indices,
     _get_initializer_env_vars,
 )
+
+
+def test_dp_leaders_may_be_an_ascending_subset_of_the_group_leaders():
+    # A disaggregated replica routes through its first engine only.
+    _check_dp_leader_worker_indices([0, 6], tied_group_leaders=[0, 2, 4, 6, 8])
+
+
+@pytest.mark.parametrize(
+    "requested",
+    [[0, 3], [6, 0]],
+    ids=["not-a-group-leader", "out-of-order"],
+)
+def test_dp_leaders_outside_the_group_leaders_are_rejected(requested):
+    with pytest.raises(ValueError, match="ascending subset"):
+        _check_dp_leader_worker_indices(requested, tied_group_leaders=[0, 2, 4, 6])
 
 
 def test_initializer_env_adds_hf_modules_cache_to_pythonpath(monkeypatch):
@@ -508,6 +524,28 @@ def test_custom_environment_variables_override_existing(
     assert custom_value == "overridden_value", (
         f"Expected CUSTOM_OVERRIDE=overridden_value, got {custom_value}"
     )
+
+    worker_group.shutdown(force=True)
+
+
+def test_excluded_driver_environment_variables_are_not_forwarded(
+    register_test_actor, virtual_cluster, monkeypatch
+):
+    """Test that NRL_WORKER_ENV_EXCLUDE drops both driver values and explicit env_vars."""
+    monkeypatch.setenv("DUMMY_DRIVER_ONLY", "driver_value")
+    monkeypatch.setenv("DUMMY_EXPLICIT", "driver_value")
+    monkeypatch.setenv("NRL_WORKER_ENV_EXCLUDE", "DUMMY_DRIVER_ONLY,DUMMY_EXPLICIT")
+
+    worker_group = RayWorkerGroup(
+        cluster=virtual_cluster,
+        remote_worker_builder=RayWorkerBuilder(register_test_actor),
+        workers_per_node=1,
+        env_vars={"DUMMY_EXPLICIT": "explicit_value"},
+    )
+    worker = worker_group.workers[0]
+
+    assert ray.get(worker.get_env_var.remote("DUMMY_DRIVER_ONLY")) is None
+    assert ray.get(worker.get_env_var.remote("DUMMY_EXPLICIT")) is None
 
     worker_group.shutdown(force=True)
 
@@ -1060,7 +1098,7 @@ def test_get_nsight_config_if_pattern_matches():
             "nemo_rl.distributed.worker_group_utils.NRL_NSYS_PROFILE_STEP_RANGE", "1:5"
         ),
     ):
-        result = get_nsight_config_if_pattern_matches("dtensor_policy_worker")
+        result = get_nsight_config_if_pattern_matches("automodel_policy_worker")
         assert result == {}
 
     # Test 3: Pattern matches with wildcard
@@ -1073,11 +1111,11 @@ def test_get_nsight_config_if_pattern_matches():
             "nemo_rl.distributed.worker_group_utils.NRL_NSYS_PROFILE_STEP_RANGE", "1:5"
         ),
     ):
-        result = get_nsight_config_if_pattern_matches("dtensor_policy_worker")
+        result = get_nsight_config_if_pattern_matches("automodel_policy_worker")
         assert "nsight" in result
         assert result["nsight"]["t"] == "cuda,nvtx"
         assert result["nsight"]["s"] == "none"
-        assert result["nsight"]["o"] == "'dtensor_policy_worker_1:5_%p'"
+        assert result["nsight"]["o"] == "'automodel_policy_worker_1:5_%p'"
         assert result["nsight"]["stop-on-exit"] == "true"
 
     # Test 4: Exact name match
@@ -1197,7 +1235,7 @@ def test_get_nsight_config_extra_options():
             {"capture-range": "none", "cuda-graph-trace": "graph"},
         ),
     ):
-        result = get_nsight_config_if_pattern_matches("dtensor_policy_worker")
+        result = get_nsight_config_if_pattern_matches("automodel_policy_worker")
         assert "nsight" in result
         nsight = result["nsight"]
         assert nsight["capture-range"] == "none"
@@ -1358,3 +1396,28 @@ def test_environment_variable_precedence_full(
                 os.environ[key] = original_env[key]
             else:
                 os.environ.pop(key, None)
+
+
+def test_large_init_args_reach_every_worker_through_the_object_store(
+    register_test_actor, virtual_cluster_4_bundles
+):
+    """Constructor arguments are shared through the object store and still arrive as values."""
+    big_arg = b"a" * (2 << 20)
+    big_kwarg = "k" * (2 << 20)
+    builder = RayWorkerBuilder(register_test_actor, big_arg, small=1, big=big_kwarg)
+    sharding = NamedSharding(layout=[[0, 1], [2, 3]], names=["dp", "tp"])
+    worker_group = RayWorkerGroup(
+        cluster=virtual_cluster_4_bundles,
+        remote_worker_builder=builder,
+        workers_per_node=None,
+        sharding_annotations=sharding,
+    )
+    try:
+        assert len(worker_group._initializer_pool) == 2
+        for worker in worker_group.workers:
+            args, kwargs = ray.get(worker.get_init_args_kwargs.remote())
+            assert args == (big_arg,)
+            assert kwargs["big"] == big_kwarg
+            assert kwargs["small"] == 1
+    finally:
+        worker_group.shutdown(force=True)

@@ -16,20 +16,32 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
 from tensordict import TensorDict
 
+from nemo_rl.algorithms.metric_utils import REWARD_KEY, TOTAL_FLOPS_KEY
 from nemo_rl.data_plane import KVBatchMeta
 
-# Reduction rules for all_mb_metrics. Mirror grpo.py / grpo_sync.py.
+if TYPE_CHECKING:
+    from nemo_rl.data.interfaces import DatumSpec
+    from nemo_rl.experience.reward_penalties import FinalizedReward
+    from nemo_rl.experience.rollout_reassembler import FinalizedGroup
+
+# Reduction rules for all_mb_metrics. Mirror grpo.py.
 _MB_METRIC_MIN: frozenset[str] = frozenset(
-    {"probs_ratio_min", "probs_ratio_clamped_min"}
+    {"probs_ratio_min", "probs_ratio_clamped_min", "opd_full_reverse_kl_min"}
 )
 _MB_METRIC_MAX: frozenset[str] = frozenset(
-    {"probs_ratio_max", "probs_ratio_clamped_max"}
+    {
+        "probs_ratio_max",
+        "probs_ratio_clamped_max",
+        "opd_full_reverse_kl_max",
+        "opd_full_decomposition_error",
+    }
 )
 _MB_METRIC_MEAN: frozenset[str] = frozenset(
     {
@@ -63,8 +75,13 @@ def aggregate_step_metrics(train_result: dict[str, Any]) -> dict[str, Any]:
         metrics["grad_norm"] = grad_norm.detach().mean().item()
     elif grad_norm is not None:
         metrics["grad_norm"] = float(grad_norm)
-    if "total_flops" in train_result:
-        metrics["total_flops"] = float(train_result["total_flops"])
+    draft_grad_norm = train_result.get("draft_grad_norm")
+    if isinstance(draft_grad_norm, torch.Tensor):
+        metrics["draft_grad_norm"] = draft_grad_norm.detach().mean().item()
+    elif draft_grad_norm is not None:
+        metrics["draft_grad_norm"] = float(draft_grad_norm)
+    if TOTAL_FLOPS_KEY in train_result:
+        metrics[TOTAL_FLOPS_KEY] = float(train_result[TOTAL_FLOPS_KEY])
     if "num_ranks" in train_result:
         metrics["num_ranks"] = int(train_result["num_ranks"])
 
@@ -99,14 +116,122 @@ def aggregate_step_metrics(train_result: dict[str, Any]) -> dict[str, Any]:
     return metrics
 
 
+@dataclass(frozen=True)
+class RewardPartial:
+    """One advantage-stage call's reward sums, already reduced.
+
+    Rewards are per-row rather than per-token, so holding the tensors was never
+    the bulk of the controller's memory. They are reduced here anyway because
+    the advantage stage is moving into its own actor, and the whole point of
+    that boundary is that nothing cohort-sized crosses it.
+    """
+
+    weighted_total: float
+    weight: float
+
+    @classmethod
+    def from_rows(
+        cls,
+        rewards: torch.Tensor,
+        sample_mask: torch.Tensor | None = None,
+    ) -> RewardPartial:
+        """Reduce one call's rewards, weighting by row validity when given.
+
+        An absent mask weights every row equally, so the merged result is the
+        plain mean and callers that never had a mask keep their old numbers.
+        """
+        flat = rewards.flatten()
+        if sample_mask is None:
+            return cls(
+                weighted_total=float(flat.sum(dtype=torch.float64)),
+                weight=float(flat.numel()),
+            )
+        mask = sample_mask.flatten().to(flat.dtype)
+        return cls(
+            weighted_total=float((flat * mask).sum(dtype=torch.float64)),
+            weight=float(mask.sum(dtype=torch.float64)),
+        )
+
+
+@dataclass(frozen=True)
+class AdvantagePartial:
+    """One advantage-stage call's token-masked advantage moments.
+
+    Replaces keeping ``torch.masked_select(advantages, mask)`` itself, which is
+    one float per trained token across the entire cohort, appended once per
+    streaming chunk and then concatenated at step close -- so the step's peak
+    was twice the accumulated size. Only the mean, min and max were ever read
+    off it, and all three merge from these four numbers.
+    """
+
+    count: int
+    total: float
+    minimum: float
+    maximum: float
+
+    @classmethod
+    def from_values(cls, values: torch.Tensor) -> AdvantagePartial:
+        """Reduce one call's masked advantages; an empty selection counts zero."""
+        if values.numel() == 0:
+            return cls(count=0, total=0.0, minimum=0.0, maximum=0.0)
+        return cls(
+            count=int(values.numel()),
+            total=float(values.sum(dtype=torch.float64)),
+            minimum=float(values.min()),
+            maximum=float(values.max()),
+        )
+
+
+@dataclass(frozen=True)
+class RejectedGroup:
+    """A finalized group the controller rejected before commit.
+
+    The group never became selectable. ``replacement`` is the spare prompt taken
+    in the same mutation cut that cleaned the group up (None when the step was
+    credited short instead), ``target_step`` the step it was reserved for, and
+    ``lineage_group_id`` its ledger reservation when rollout recovery is enabled.
+    ``reward_observations`` are the valid rows' rewards and ``zero_variance``
+    whether the rows that vote carried no signal; the pump still tallies both
+    into the step's reward metrics.
+    """
+
+    replacement: Optional[DatumSpec]
+    lineage_group_id: Optional[str]
+    target_step: Optional[int]
+    reward_observations: list[FinalizedReward]
+    zero_variance: bool
+
+
+@dataclass(frozen=True)
+class BelowValidFractionGroup(RejectedGroup):
+    """Rejected by ``token_capture.min_valid_fraction_per_group``."""
+
+    valid_count: int
+    total_count: int
+
+
+@dataclass(frozen=True)
+class ZeroVarianceGroup(RejectedGroup):
+    """Rejected by dynamic sampling: the voting rewards left every row zero advantage.
+
+    ``target_step`` is the lender's when the dropped step was filled from a later
+    step's finished group, which the replacement then repays.
+    """
+
+
+type FinalizeOutcome = FinalizedGroup | RejectedGroup | None
+"""What ``_finalize_with_actor`` returns: the group committed, a group the controller
+rejected, or ``None`` when the finalizer dropped it as a structural outcome."""
+
+
 def reduce_advantage_pump_metrics(
-    rewards: list[torch.Tensor],
-    masked_advantages: list[torch.Tensor],
+    reward_partials: list[RewardPartial],
+    advantage_partials: list[AdvantagePartial],
     sequence_lengths: list[int],
     *,
-    sample_masks: list[torch.Tensor] | None = None,
     seq_logprob_error_metrics: list[dict[str, float]] | None = None,
     num_mask_sample_filtered: list[int] | None = None,
+    sample_mask_metrics: list[dict[str, int]] | None = None,
     num_invalid_tool_calls: list[int] | None = None,
     num_malformed_thinking: list[int] | None = None,
     num_assistant_messages: list[int] | None = None,
@@ -115,18 +240,20 @@ def reduce_advantage_pump_metrics(
     """Reduce per-step accumulators from _advantage_stage into step scalars.
 
     Args:
-        rewards: One tensor per advantage_stage call; each row a sample reward.
-        masked_advantages: Token-masked advantages, one tensor per call.
-        sequence_lengths: All input_lengths trained on this step.
-        sample_masks: Row validity for each ``rewards`` entry (token-capture
+        reward_partials: One record per advantage_stage call. Already weighted
+            by row validity when the caller had a sample mask (token-capture
             placeholders and mask_sample/overlong/seq-logprob-error rows carry
-            0). Weights ``reward`` so it averages over trained rows only,
-            matching what the advantage estimator's baseline already excludes.
-            None keeps the legacy unweighted mean.
+            0), so ``reward`` averages over trained rows only, matching what
+            the advantage estimator's baseline already excludes.
+        advantage_partials: One record per advantage_stage call, over that
+            call's token-masked advantages.
+        sequence_lengths: All input_lengths trained on this step.
         seq_logprob_error_metrics: Sequence-error metrics and their aggregation
             counts, one record per streaming chunk.
         num_mask_sample_filtered: Environment-flagged sample counts, one per
             streaming chunk.
+        sample_mask_metrics: Per-reason masked-row counts, one record per
+            streaming chunk; each key is summed across chunks.
         num_invalid_tool_calls: Per-sample invalid tool-call counts.
         num_malformed_thinking: Per-sample malformed-thinking counts.
         num_assistant_messages: Per-sample assistant message counts (rate denominator).
@@ -138,24 +265,21 @@ def reduce_advantage_pump_metrics(
 
     """
     out: dict[str, float] = {}
-    if rewards:
-        cat_rewards = torch.cat([r.flatten() for r in rewards])
-        if sample_masks:
-            cat_masks = torch.cat([m.flatten() for m in sample_masks])
-            mask_sum = cat_masks.sum()
-            out["reward"] = (
-                float((cat_rewards * cat_masks).sum() / mask_sum)
-                if mask_sum > 0
-                else 0.0
-            )
-        else:
-            out["reward"] = float(cat_rewards.mean())
-    if masked_advantages:
-        cat = torch.cat([a.flatten() for a in masked_advantages])
-        if cat.numel() > 0:
-            out["advantages/mean"] = float(cat.mean())
-            out["advantages/max"] = float(cat.max())
-            out["advantages/min"] = float(cat.min())
+    if reward_partials:
+        weight = sum(partial.weight for partial in reward_partials)
+        out[REWARD_KEY] = (
+            sum(partial.weighted_total for partial in reward_partials) / weight
+            if weight > 0
+            else 0.0
+        )
+    if advantage_partials:
+        # A call whose mask selected nothing carries no min or max to merge.
+        populated = [partial for partial in advantage_partials if partial.count]
+        if populated:
+            count = sum(partial.count for partial in populated)
+            out["advantages/mean"] = sum(partial.total for partial in populated) / count
+            out["advantages/max"] = max(partial.maximum for partial in populated)
+            out["advantages/min"] = min(partial.minimum for partial in populated)
         else:
             out["advantages/mean"] = 0.0
             out["advantages/max"] = 0.0
@@ -164,6 +288,9 @@ def reduce_advantage_pump_metrics(
         out["total_num_tokens"] = float(sum(sequence_lengths))
     if num_mask_sample_filtered is not None:
         out["num_mask_sample_filtered"] = float(sum(num_mask_sample_filtered))
+    if sample_mask_metrics:
+        for key in sample_mask_metrics[0]:
+            out[key] = float(sum(record[key] for record in sample_mask_metrics))
     if seq_logprob_error_metrics:
         out.update(_reduce_seq_logprob_error_metrics(seq_logprob_error_metrics))
     n_asst = sum(num_assistant_messages or [])

@@ -31,6 +31,8 @@ import ray.exceptions
 
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
+from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
+from nemo_rl.environments.nemo_gym import NemoGymShardSet
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.rollout_manager import RolloutStats
 from nemo_rl.models.generation.fleet_health import (
@@ -94,6 +96,10 @@ def _make_controller(
     # These tests cover stall detection, not fleet health or gym routing.
     ctrl._gen_fleet = None
     ctrl._generation_router = None
+    # No fleet health, so nothing ever reaches DEAD and there is nothing to restart.
+    ctrl._engine_supervisor = None
+    # A training run; the simulator tests set their own.
+    ctrl._simulator = None
     return ctrl
 
 
@@ -113,6 +119,26 @@ async def _run_pump(pump, ticks: int):
 async def _run_ticks(ctrl, ticks: int):
     """Run the watchdog for a bounded number of ticks, then cancel it."""
     return await _run_pump(ctrl._stall_watchdog_pump(), ticks)
+
+
+async def _run_full_ticks(ctrl, ticks: int):
+    """Run the watchdog until ``ticks`` ticks have finished, then cancel it.
+
+    A tick logs its metrics first, so the metrics of the tick after ``ticks`` mean
+    that tick ``ticks`` ran to its end. Unlike ``_run_ticks``, the result does not
+    depend on how soon the process is scheduled.
+    """
+    task = asyncio.ensure_future(ctrl._stall_watchdog_pump())
+    # The bound only ends a pump that stopped ticking.
+    async with asyncio.timeout(5.0):
+        while len(ctrl._logger.metrics) <= ticks and not task.done():
+            await asyncio.sleep(0.001)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return task
 
 
 async def _run_probe_ticks(ctrl, ticks: int):
@@ -258,6 +284,7 @@ class TestGenerationFleetProbe:
             stats=RolloutStats(), inflight=0, stall_timeout_s=1000.0, **kwargs
         )
         ctrl._gen_fleet = monitor
+        ctrl._engine_supervisor = None
         # A confirmed death stands the trainers' refit deadline down, so the fixture has to
         # carry the trainer handle it fans out over. Without it the probe's except clause
         # would swallow an AttributeError and the feature would silently no-op -- which is
@@ -275,21 +302,15 @@ class TestGenerationFleetProbe:
                 ]
             )
         )
-        ctrl._gen = SimpleNamespace(
-            worker_group=SimpleNamespace(
-                get_dp_leader_worker_idx=lambda shard: shard,
-                workers=[
-                    SimpleNamespace(
-                        is_alive=SimpleNamespace(
-                            remote=(lambda alive=alive: _completed())
-                            if alive
-                            else (lambda: _failed(ray.exceptions.ActorDiedError()))
-                        )
-                    )
-                    for alive in worker_alive
-                ],
-            )
-        )
+
+        # One stub, not four nested namespaces: the probe asks the backend by shard index
+        # and the shard-to-worker layout stays the backend's business.
+        def _liveness(shard_idx):
+            if worker_alive[shard_idx]:
+                return _completed()
+            return _failed(ray.exceptions.ActorDiedError())
+
+        ctrl._gen = SimpleNamespace(shard_liveness_ref=_liveness)
         return ctrl
 
     def test_a_live_fleet_stays_serving(self):
@@ -345,6 +366,18 @@ class TestGenerationFleetProbe:
             f"generation shard is confirmed gone; saw {ctrl._stood_down}"
         )
 
+    def test_a_simulator_run_has_no_trainer_deadline_to_stand_down(self, capsys):
+        """The no-op trainer has no policy workers, so a confirmed death reports nothing about them."""
+        monitor = GenerationFleetHealth(
+            shard_count=2, policy=FleetHealthPolicy(unhealthy_threshold=99)
+        )
+        ctrl = self._with_fleet(monitor, worker_alive=[True, False])
+        ctrl._simulator = SimulatorConfig()
+        asyncio.run(ctrl._probe_generation_fleet())
+        assert monitor.state_of(1) is ShardState.DEAD
+        assert ctrl._stood_down == []
+        assert "refit:" not in capsys.readouterr().out
+
     def test_a_timeout_leaves_the_deadline_armed(self):
         """The frozen case, and the reason this is keyed on DEATH rather than silence.
 
@@ -357,7 +390,9 @@ class TestGenerationFleetProbe:
         )
         ctrl = self._with_fleet(monitor, worker_alive=[True, True])
         ctrl._async_cfg.generation_fleet_health.probe_timeout_s = 0.001
-        ctrl._gen.worker_group.workers[1].is_alive.remote = lambda: asyncio.sleep(10.0)
+        ctrl._gen.shard_liveness_ref = lambda shard_idx: (
+            asyncio.sleep(10.0) if shard_idx == 1 else _completed()
+        )
         asyncio.run(_run_probe_ticks(ctrl, 2))
         assert ctrl._stood_down == [], (
             "a probe timeout is not proof of death; standing the deadline down on one "
@@ -375,11 +410,7 @@ class TestGenerationFleetProbe:
         )
         ctrl = self._with_fleet(monitor, worker_alive=[True])
         ctrl._async_cfg.generation_fleet_health.probe_timeout_s = 0.001
-        ctrl._gen.worker_group.workers = [
-            SimpleNamespace(
-                is_alive=SimpleNamespace(remote=lambda: asyncio.sleep(10.0))
-            )
-        ]
+        ctrl._gen.shard_liveness_ref = lambda shard_idx: asyncio.sleep(10.0)
         asyncio.run(_run_probe_ticks(ctrl, 3))
         assert monitor.state_of(0) is ShardState.SUSPECT
         assert monitor.absent_shards() == []
@@ -536,10 +567,7 @@ class TestGenerationFleetProbe:
                 concurrent -= 1
 
         ctrl = self._with_fleet(monitor, worker_alive=[True] * 4)
-        ctrl._gen.worker_group.workers = [
-            SimpleNamespace(is_alive=SimpleNamespace(remote=lambda: _slow()))
-            for _ in range(4)
-        ]
+        ctrl._gen.shard_liveness_ref = lambda shard_idx: _slow()
 
         async def _main():
             task = asyncio.ensure_future(ctrl._probe_generation_fleet())
@@ -550,6 +578,36 @@ class TestGenerationFleetProbe:
             return observed
 
         assert asyncio.run(_main()) == 4
+
+
+class TestABackendThatCannotBeProbed:
+    """An unprobeable backend must not read as a dead fleet.
+
+    The probe asks the backend for liveness by shard index. A backend that does not
+    implement it raises NotImplementedError, which the generic handler below would record
+    as a failed probe -- condemning every shard within unhealthy_threshold ticks and ending
+    the run as GenerationFleetExhausted. A healthy fleet reported as a dead one, with the
+    real cause (fleet health enabled on a backend that cannot support it) nowhere in sight.
+    """
+
+    def test_it_raises_naming_the_backend_instead_of_condemning_shards(self):
+        class _Unprobeable:
+            def shard_liveness_ref(self, shard_idx):
+                raise NotImplementedError
+
+        monitor = GenerationFleetHealth(
+            shard_count=2, policy=FleetHealthPolicy(unhealthy_threshold=1)
+        )
+        ctrl = _make_controller(stats=RolloutStats(), inflight=0, stall_timeout_s=600.0)
+        ctrl._gen_fleet = monitor
+        ctrl._gen = _Unprobeable()
+
+        with pytest.raises(RuntimeError, match="does not implement shard_liveness_ref"):
+            asyncio.run(ctrl._probe_generation_fleet())
+
+        assert monitor.serving_shards() == [0, 1], (
+            "no shard may be condemned for the backend's inability to be probed"
+        )
 
 
 class TestEnvHealthCheck:
@@ -568,7 +626,7 @@ class TestEnvHealthCheck:
             gym_subprocess_check=True,
             env_handles={"nemo_gym": _Handle()},
         )
-        asyncio.run(_run_ticks(ctrl, 2))
+        asyncio.run(_run_full_ticks(ctrl, 2))
         assert calls, "health_check should have been polled"
 
     def test_an_unhealthy_environment_is_named_in_the_error(self):
@@ -615,7 +673,7 @@ class TestEnvHealthCheck:
             env_handles={"nemo_gym": _Handle()},
         )
         # Must complete its ticks rather than blowing up.
-        asyncio.run(_run_ticks(ctrl, 2))
+        asyncio.run(_run_full_ticks(ctrl, 2))
         out = capsys.readouterr().out
         assert "environment health" in out
         assert "nemo_gym" in out
@@ -645,23 +703,46 @@ class TestEnvHealthCheck:
             gym_subprocess_check=True,
             env_handles={"nemo_gym": _Handle()},
         )
-        asyncio.run(_run_ticks(ctrl, 4))
+        asyncio.run(_run_full_ticks(ctrl, 4))
         # The pump kept ticking despite the environment never answering.
         assert len(ctrl._logger.metrics) >= 2, (
             "watchdog stopped ticking while an environment was wedged"
         )
         assert never_resolves, "the health check was never actually polled"
 
-    def test_environments_without_a_health_check_are_skipped(self):
+    def test_environments_other_than_nemo_gym_are_not_asked(self):
         """Only NeMo-Gym has subprocess servers to lose; math envs must not trip this."""
+        asked = []
+
+        class _Handle:
+            health_check = SimpleNamespace(
+                remote=lambda: _completed(asked.append("math"))
+            )
+
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=1000.0,
+            # Any reported problem would end the pump with an error.
+            stall_action="abort",
+            gym_subprocess_check=True,
+            env_handles={"math": _Handle()},
+        )
+        asyncio.run(_run_full_ticks(ctrl, 2))
+        assert asked == [], "an environment other than nemo_gym was asked"
+
+    def test_a_nemo_gym_entry_without_a_health_check_is_reported(self):
+        """An entry that cannot be asked is a problem, not a healthy environment."""
         ctrl = _make_controller(
             stats=RolloutStats(),
             inflight=0,
             stall_timeout_s=1000.0,
             gym_subprocess_check=True,
-            env_handles={"math": SimpleNamespace()},
+            env_handles={"nemo_gym": SimpleNamespace()},
         )
-        asyncio.run(_run_ticks(ctrl, 2))
+        problems = asyncio.run(ctrl._check_env_health(timeout_s=5.0))
+        assert len(problems) == 1, problems
+        assert "instance 'nemo_gym' reported unhealthy" in problems[0]
 
     def test_the_check_can_be_disabled(self):
         class _Handle:
@@ -673,10 +754,45 @@ class TestEnvHealthCheck:
             stats=RolloutStats(),
             inflight=0,
             stall_timeout_s=1000.0,
+            # Any reported problem would end the pump with an error.
+            stall_action="abort",
             gym_subprocess_check=False,
             env_handles={"nemo_gym": _Handle()},
         )
-        asyncio.run(_run_ticks(ctrl, 2))
+        asyncio.run(_run_full_ticks(ctrl, 2))
+
+    def test_an_unhealthy_actor_of_the_second_shard_is_named_by_its_label(self):
+        """The pump reads a shard set under "nemo_gym" and asks each of its actors.
+
+        Only the actor of the second shard is unhealthy. The tests of
+        ``NemoGymShardSet.check_health`` in
+        ``tests/unit/environments/test_nemo_gym_utils.py`` cover how the actors are
+        asked.
+        """
+        healthy = SimpleNamespace(health_check=SimpleNamespace(remote=_completed))
+        unhealthy = SimpleNamespace(
+            health_check=SimpleNamespace(
+                remote=lambda: _failed(
+                    RuntimeError("Process `search` finished unexpectedly!")
+                )
+            )
+        )
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=1000.0,
+            stall_action="abort",
+            gym_subprocess_check=True,
+            env_handles={
+                "nemo_gym": NemoGymShardSet(
+                    handles={"tools": [healthy], "search": [unhealthy]}
+                )
+            },
+        )
+        with pytest.raises(
+            RuntimeError, match="'nemo_gym' instance 'search' reported unhealthy"
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 2))
 
 
 def _completed(_value=None):

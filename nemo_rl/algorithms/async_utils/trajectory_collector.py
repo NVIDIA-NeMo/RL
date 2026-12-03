@@ -31,6 +31,7 @@ from nemo_rl.algorithms.grpo import (
     AsyncGRPOConfig,
     GRPOConfig,
     _get_effort_config,
+    exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.grpo import (
     MasterConfig as GRPOMasterConfig,
@@ -66,8 +67,8 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.telemetry.instrumentation import (
     efficiency_span,
-    managed_span,
     remote_trace_context,
+    umbrella_span,
 )
 from nemo_rl.telemetry.setup import init_telemetry_worker, shutdown_telemetry
 from nemo_rl.telemetry.span_groups import RLSpanGroup
@@ -122,6 +123,18 @@ def _unanimous_task_index(rows: list[Any]) -> Optional[int]:
     return int(ordinal) if ordinal is not None else None
 
 
+def _caused_by_ray_actor_death(error: BaseException) -> bool:
+    """Return whether an exception chain contains a terminal actor failure."""
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ray.exceptions.ActorDiedError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 @ray.remote  # pragma: no cover
 class AsyncTrajectoryCollector:
     """Collects trajectories asynchronously and adds them to replay buffer."""
@@ -145,18 +158,13 @@ class AsyncTrajectoryCollector:
         resume_covered_task_indices: Optional[list[int]] = None,
         trace_carrier: Optional[dict[str, str]] = None,
     ) -> None:
-        # Every rollout in an async run is generated from this process, so
-        # without this the spans below are no-ops and an async trace has no
-        # rollout phase at all. rank/world_size are passed explicitly: this
-        # actor is a singleton rather than a member of a ranked group, and its
-        # runtime_env is a copy of the driver's environment, so a stray RANK
-        # there must not decide whether it exports. always_export goes with
-        # that synthetic rank -- an export_strategy picking among a group's
-        # ranks would otherwise mute this actor entirely (export_rank: 3 never
-        # matches rank 0), taking every rollout span with it.
-        _telemetry = init_telemetry_worker(rank=0, world_size=1, always_export=True)
+        # Every rollout in an async run is generated here, so without this
+        # an async trace has no rollout phase at all. rank/world_size are
+        # explicit because this actor is a singleton whose runtime_env copies
+        # the driver's, where a stray RANK would mislabel every span.
+        _telemetry = init_telemetry_worker(rank=0, world_size=1)
         self._tracer = _telemetry.tracer if _telemetry is not None else None
-        # The driver's rl.grpo.job span, so this actor's spans land in the run's
+        # The driver's rl.<algo>.job span, so this actor's spans land in the run's
         # trace rather than as loose roots. Reattached per thread below.
         self._trace_carrier = trace_carrier or {}
 
@@ -174,12 +182,17 @@ class AsyncTrajectoryCollector:
             )
             self._debug_payload_metrics = algorithm_config.debug_payload_metrics
             self._max_generation_failures = async_config.max_generation_failures
+            # Matches the driver-side span the sync path opens, so a rollout
+            # reads the same on either path. Spelled per branch rather than
+            # interpolated so both names stay greppable from the emit site.
+            self._rollout_span_name = "rl.grpo.generation"
         elif isinstance(master_config, PPOMasterConfig):
             algorithm_config = master_config.ppo
             async_config = algorithm_config.async_ppo  # type: ignore
             self._deduplicate_multimodal_data = False
             self._debug_payload_metrics = False
             self._max_generation_failures = 0
+            self._rollout_span_name = "rl.ppo.generation"
         else:
             raise TypeError(
                 "master_config must be a GRPO or PPO MasterConfig, got "
@@ -929,17 +942,13 @@ class AsyncTrajectoryCollector:
                     _collect()
 
             def _collect() -> None:
-                # The async counterpart of the driver's rl.grpo.generation.
-                # ROLLOUT is an umbrella group, so this carries no rl.bucket --
-                # several batch workers run concurrently, so their durations sum
-                # past wall time and cannot go into a bucket rollup. It is here
-                # for the trace: how long a batch took, and at which weight
-                # version. Deliberately one span per batch, not per sample:
-                # generate_async is dispatched one coroutine per sample, which
-                # would be thousands of overlapping spans per step.
-                with managed_span(
-                    RLSpanGroup.ROLLOUT,
-                    "rl.grpo.generation",
+                # The async counterpart of the driver's rl.<algo>.generation,
+                # unbucketed because batch workers overlap. One span per
+                # batch, not per sample: generate_async is dispatched one
+                # coroutine per sample, which would be thousands per step.
+                with umbrella_span(
+                    RLSpanGroup.U_ROLLOUT,
+                    self._rollout_span_name,
                     tracer=self._tracer,
                     **{
                         "rl.weight_version": generation_weight_version,
@@ -1040,10 +1049,10 @@ class AsyncTrajectoryCollector:
     def prepare_for_refit(self) -> None:
         """Pause new generation starts and optionally wait for pending generations.
 
-        Every async backend configured for in-flight weight updates, except managed
-        Dynamo, is asked to pause generation. vLLM preserves in-flight request state
-        with its native keep-mode pause. Backends without pause support warn and
-        retain their existing behavior. Managed Dynamo drains active trajectories.
+        Every async backend configured for in-flight weight updates is asked to
+        pause generation. vLLM preserves in-flight request state with its native
+        keep-mode pause. Backends without pause support warn and retain their
+        existing behavior.
 
         For non-async engines, waits for all pending generations to complete before refit.
         """
@@ -1059,16 +1068,7 @@ class AsyncTrajectoryCollector:
         # Check if we're using async engine
         generation_cfg = self.master_config.policy["generation"]
         backend = generation_cfg["backend"]
-        if backend == "dynamo":
-            # Dynamo's native layerwise reload temporarily materializes model
-            # parameters while the NCCL update is in progress.  It is not safe
-            # to execute an already-issued vLLM request concurrently with that
-            # reload (in particular for NemotronH/Mamba parameters), even when
-            # the update route accepts allow_unpaused=True.  Stop new trajectory
-            # starts above and drain every active trajectory before refitting.
-            is_async_engine = False
-        else:
-            is_async_engine = should_use_async_rollouts(generation_cfg)
+        is_async_engine = should_use_async_rollouts(generation_cfg)
         in_flight_weight_updates = self.async_config.in_flight_weight_updates
 
         if is_async_engine and in_flight_weight_updates:
@@ -1136,10 +1136,6 @@ class AsyncTrajectoryCollector:
                     )
             except Exception as e:
                 print(f"⚠️ Failed to invalidate generation backend KV caches: {e}")
-                if self.master_config.policy["generation"]["backend"] == "dynamo":
-                    raise RuntimeError(
-                        "Managed Dynamo KV cache invalidation failed after refit"
-                    ) from e
             finally:
                 self._generation_pause_requested_for_refit = False
                 self._generation_paused_for_refit = False
@@ -1204,7 +1200,7 @@ class AsyncTrajectoryCollector:
         Joins ``_live_threads`` rather than ``_inflight_threads``, and joins
         rather than polling ``is_alive``: a batch worker leaves the latter from
         inside its own ``finally``, which still sits inside the
-        ``rl.grpo.generation`` span, so neither an empty set nor a set snapshot
+        ``rl.<algo>.generation`` span, so neither an empty set nor a set snapshot
         means the spans are closed. Thread death does.
 
         The loop is woken before it is joined, since the refit and
@@ -1369,7 +1365,7 @@ class AsyncTrajectoryCollector:
     def _compute_teacher_logprobs(
         self,
         input_ids: torch.Tensor,
-        agent_refs: list[dict[str, Any]],
+        agent_refs: list[dict[str, Any]] | list[str],
         input_lengths: Optional[torch.Tensor] = None,
         multimodal_data: Optional[dict[str, Any]] = None,
     ) -> tuple[torch.Tensor, float]:
@@ -1379,7 +1375,7 @@ class AsyncTrajectoryCollector:
 
         Args:
             input_ids: [B, S] tokenized input tensor
-            agent_refs: list of B agent reference dicts
+            agent_refs: B attribution keys or legacy agent reference dicts
             input_lengths: [B] per-sample lengths (required for sequence packing)
             multimodal_data: batch-level multimodal inputs, row-aligned with
                 ``input_ids`` and sliced per teacher
@@ -1392,9 +1388,8 @@ class AsyncTrajectoryCollector:
         default_teacher_alias = opd_cfg.get("default_teacher_alias")
         strict = opd_cfg.get("strict_agent_name_match", False)
 
-        # Resolve each sample's agent -> the teacher alias it should be distilled
-        # from: the agent name is looked up in teacher_model_by_agent_name; unmapped
-        # agents fall back to default_teacher_alias (or raise if strict_agent_name_match).
+        # Route tasksets and flat-row agent names through the existing teacher map.
+        # Unmapped keys fall back to default_teacher_alias (or raise if strict_agent_name_match).
         # Returns one alias per sample, index-aligned with agent_refs.
         reference_aliases = resolve_reference_aliases(
             agent_refs,
@@ -1529,8 +1524,8 @@ class AsyncTrajectoryCollector:
                 generation_config=generation_config,
                 num_generations=num_generations,
                 log_full_result_tables=should_log_nemo_gym_full_result_tables(
-                    wandb_enabled=self.master_config.logger["wandb_enabled"],
-                    wandb_config=self.master_config.logger["wandb"],
+                    wandb_enabled=self.master_config.logger.wandb_enabled,
+                    wandb_config=self.master_config.logger.wandb,
                 ),
                 max_rollout_turns=None,
                 greedy=False,
@@ -1540,9 +1535,19 @@ class AsyncTrajectoryCollector:
                     else None
                 ),
                 reward_penalty_config=self.master_config.reward_penalties,
+                length_penalty_config=(
+                    self.master_config.grpo.length_penalty
+                    if isinstance(self.master_config, GRPOMasterConfig)
+                    else None
+                ),
                 thinking_tags=get_nemo_gym_thinking_tags(self.master_config.env),
                 mask_env_flagged_samples=should_mask_flagged_samples(
                     self.master_config.env
+                ),
+                policy_failure_kinds=exclude_infra_policy_kinds(
+                    self.master_config.grpo
+                    if isinstance(self.master_config, GRPOMasterConfig)
+                    else None
                 ),
                 deduplicate_multimodal_data=self._deduplicate_multimodal_data,
                 debug_payload_metrics=self._debug_payload_metrics,
@@ -1699,8 +1704,12 @@ class AsyncTrajectoryCollector:
 
         # Teacher inference is blocking. Keep it off this worker's event loop so
         # other completed prompt groups can continue moving toward the buffer.
-        if self._has_distillation_teachers and "agent_ref" in final_batch_cpu:
-            agent_refs = final_batch_cpu["agent_ref"]
+        if self._has_distillation_teachers and (
+            "attribution_key" in final_batch_cpu or "agent_ref" in final_batch_cpu
+        ):
+            agent_refs = final_batch_cpu.get(
+                "attribution_key", final_batch_cpu.get("agent_ref")
+            )
             if isinstance(agent_refs, list):
                 from nemo_rl.data.llm_message_utils import (
                     batched_message_log_to_flat_message,
@@ -1847,12 +1856,22 @@ class AsyncTrajectoryCollector:
         last_error: Exception | None = None
         max_attempts = 1 + (_MAX_NEMO_GYM_STREAM_RETRIES if use_nemo_gym else 0)
         for attempt in range(1, max_attempts + 1):
+            pending_before_attempt = expected_group_indices - buffered_group_indices
+            if use_nemo_gym and pending_before_attempt != expected_group_indices:
+                row_indices = [
+                    group_index * num_generations + offset
+                    for group_index in sorted(pending_before_attempt)
+                    for offset in range(num_generations)
+                ]
+                attempt_batch = repeated_batch.select_indices(row_indices)
+            else:
+                attempt_batch = repeated_batch
             push_tasks: list[asyncio.Task[None]] = []
             scheduled_group_indices: set[int] = set()
             stream_error: Exception | None = None
             try:
                 async for rollout_result in self._iter_rollout_groups(
-                    repeated_batch=repeated_batch,
+                    repeated_batch=attempt_batch,
                     num_generations=num_generations,
                     use_nemo_gym=use_nemo_gym,
                     task_index_to_group_index=task_index_to_group_index,
@@ -1904,6 +1923,8 @@ class AsyncTrajectoryCollector:
                     f"{sorted(pending_group_indices)}"
                 )
             if attempt == max_attempts or not self.running:
+                break
+            if _caused_by_ray_actor_death(last_error):
                 break
 
             retry_delay = _NEMO_GYM_RETRY_DELAY_BASE_SECONDS * (2 ** (attempt - 1))

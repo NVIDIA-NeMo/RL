@@ -12,17 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 import torch.distributed.nn.functional
-from torch.distributed.tensor import DTensor, distribute_tensor
+from torch.distributed.tensor import DTensor
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
     apply_top_k_top_p,
     need_top_k_or_top_p_filtering,
+    replays_sampler_support,
 )
+from nemo_rl.utils.sequence_lengths import CpuIntTuple
 
 if TYPE_CHECKING:
     # megatron-core (optional "mcore" extra) is imported lazily below so this
@@ -133,44 +136,6 @@ def _compute_distributed_selected_logprobs(
     return selected_logprobs
 
 
-@torch.no_grad()
-def _compute_distributed_softmax(
-    vocab_parallel_logits: torch.Tensor, group: torch.distributed.ProcessGroup
-) -> torch.Tensor:
-    """Compute a stable distributed softmax across tensor parallel workers.
-
-    Taken from: https://github.com/NVIDIA/NeMo-Aligner/blob/9faab404f21994a7eb1d6ed5890b76152b941636/nemo_aligner/utils/distributed.py#L239
-
-    Args:
-        vocab_parallel_logits (torch.Tensor): Logits tensor with shape [batch_size, seq_length, vocab_size//TP]
-            where TP is the tensor parallel size.
-        group (torch.distributed.ProcessGroup): Process group for the all-reduce operations.
-
-    Returns:
-        torch.Tensor: Softmax output with the same shape as input, normalized across the full vocabulary.
-    """
-    logits_max = torch.amax(vocab_parallel_logits, dim=-1, keepdim=True)
-    torch.distributed.all_reduce(
-        logits_max,
-        op=torch.distributed.ReduceOp.MAX,
-        group=group,
-    )
-
-    vocab_parallel_logits = vocab_parallel_logits - logits_max
-
-    exp_logits = vocab_parallel_logits.exp_()
-
-    sum_exp_logits = exp_logits.sum(-1, keepdim=True)
-    torch.distributed.all_reduce(
-        sum_exp_logits,
-        op=torch.distributed.ReduceOp.SUM,
-        group=group,
-    )
-    exp_logits.div_(sum_exp_logits)
-
-    return exp_logits
-
-
 class DistributedLogprob(torch.autograd.Function):
     """Custom autograd function for computing log probabilities in a distributed setting.
 
@@ -261,63 +226,6 @@ class DistributedLogprob(torch.autograd.Function):
         return grad_input, None, None, None, None, None, None
 
 
-class DistributedCrossEntropy(torch.autograd.Function):
-    """Compute soft-target cross entropy across TP-sharded vocab.
-
-    This returns H(p_target, q_student), which matches forward KL up to the
-    target entropy constant. Backward propagates only through student logits.
-    """
-
-    @staticmethod
-    def forward(  # pyrefly: ignore[bad-override]
-        ctx: Any,
-        student_logits: torch.Tensor,
-        target_logits: torch.Tensor,
-        group: torch.distributed.ProcessGroup,
-        inference_only: bool = False,
-    ) -> torch.Tensor:
-        if student_logits.shape != target_logits.shape:
-            raise ValueError(
-                "student_logits and target_logits must have the same shape, "
-                f"got {student_logits.shape} and {target_logits.shape}."
-            )
-
-        target_probs = _compute_distributed_softmax(
-            target_logits.to(dtype=torch.float32),
-            group=group,
-        )
-        student_log_probs = _compute_distributed_log_softmax(
-            student_logits.to(dtype=torch.float32), group=group
-        )
-        # Reuse the log-softmax buffers to avoid extra full-vocab allocations.
-        local_cross_entropy = torch.einsum(
-            "...v,...v->...", target_probs, student_log_probs
-        ).neg_()
-        torch.distributed.all_reduce(
-            local_cross_entropy,
-            op=torch.distributed.ReduceOp.SUM,
-            group=group,
-        )
-
-        if not inference_only:
-            student_probs = student_log_probs.exp_()
-            ctx.save_for_backward(target_probs, student_probs)
-
-        return local_cross_entropy.contiguous()
-
-    @staticmethod
-    def backward(
-        ctx: Any,
-        *grad_outputs: torch.Tensor,
-    ) -> tuple[torch.Tensor, None, None, None]:
-        grad_output = grad_outputs[0]
-        target_probs, student_probs = ctx.saved_tensors
-
-        # d(H(p, q))/d(z_v) = q_v - p_v
-        grad_student = (student_probs - target_probs) * grad_output.unsqueeze(-1)
-        return grad_student, None, None, None
-
-
 class ChunkedDistributedLogprob(torch.autograd.Function):
     """Custom autograd function for computing log probabilities in a distributed setting.
 
@@ -339,6 +247,7 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
         chunk_size: int,
         tp_group: torch.distributed.ProcessGroup,
         inference_only: bool = False,
+        reuse_logits_storage: bool = False,
     ) -> torch.Tensor:
         # Create a mask of valid vocab ids (1 means it needs to be masked).
         target_mask = (target < vocab_start_index) | (target >= vocab_end_index)
@@ -378,6 +287,7 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             ctx.save_for_backward(vocab_parallel_logits, target_mask, masked_target)
             ctx.chunk_size = chunk_size
             ctx.tp_group = tp_group
+            ctx.reuse_logits_storage = reuse_logits_storage
 
         return log_probs
 
@@ -385,50 +295,63 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
     def backward(
         ctx: Any,
         *grad_outputs: torch.Tensor,
-    ) -> tuple[torch.Tensor, None, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor, None, None, None, None, None, None, None]:
         grad_output = grad_outputs[0]
         vocab_parallel_logits, target_mask, masked_target = ctx.saved_tensors
         chunk_size = ctx.chunk_size
         tp_group = ctx.tp_group
 
-        partition_vocab_size = int(vocab_parallel_logits.shape[-1])
         seq_size = int(vocab_parallel_logits.shape[1])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
 
-        grad_input: torch.Tensor = torch.zeros_like(vocab_parallel_logits)
+        # Opt-in: write the grad into the logits' storage; only safe when this op is
+        # their sole consumer, as each chunk is read before its slice is overwritten.
+        reuse_logits_storage = (
+            ctx.reuse_logits_storage and not vocab_parallel_logits.is_leaf
+        )
+        grad_input: torch.Tensor = (
+            vocab_parallel_logits
+            if reuse_logits_storage
+            else torch.zeros_like(vocab_parallel_logits)
+        )
 
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * chunk_size
             chunk_end = min(seq_size, (chunk_idx + 1) * chunk_size)
 
-            logits = vocab_parallel_logits[:, chunk_start:chunk_end, :]
-            logits = logits.to(dtype=torch.float32)
-
-            softmax_output = _compute_distributed_log_softmax(
-                logits,
-                group=tp_group,
+            # Own one fp32 buffer even when the saved logits are already fp32.
+            # Reuse it for normalization and gradients; never mutate saved logits.
+            softmax_output = vocab_parallel_logits[:, chunk_start:chunk_end, :].to(
+                dtype=torch.float32, copy=True
             )
-            softmax_output = softmax_output.exp()
-
-            # 1 if it's the chosen log prob, 0 otherwise
-            is_chosen = (~(target_mask[:, chunk_start:chunk_end])).unsqueeze(
-                -1
-            ) * torch.nn.functional.one_hot(
-                masked_target[:, chunk_start:chunk_end],
-                num_classes=partition_vocab_size,
+            logits_max = softmax_output.amax(dim=-1, keepdim=True)
+            torch.distributed.all_reduce(
+                logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
             )
-
-            chunk_grad_fp32 = is_chosen.float().sub_(softmax_output)
-            chunk_grad_fp32.mul_(
-                grad_output[:, chunk_start:chunk_end].unsqueeze(dim=-1)
+            softmax_output.sub_(logits_max).exp_()
+            sum_exp_logits = softmax_output.sum(dim=-1, keepdim=True)
+            torch.distributed.all_reduce(
+                sum_exp_logits, op=torch.distributed.ReduceOp.SUM, group=tp_group
             )
-            grad_input[:, chunk_start:chunk_end, :].copy_(chunk_grad_fp32)
+            softmax_output.div_(sum_exp_logits).neg_()
 
-            # Explicitly free before next iteration allocates
-            del softmax_output, is_chosen, logits, chunk_grad_fp32
+            # Add the chosen-token term directly, avoiding an int64 [B, S, V]
+            # one-hot allocation and a second full-vocabulary gradient buffer.
+            softmax_output.scatter_add_(
+                -1,
+                masked_target[:, chunk_start:chunk_end].unsqueeze(-1),
+                (~target_mask[:, chunk_start:chunk_end])
+                .unsqueeze(-1)
+                .to(dtype=softmax_output.dtype),
+            )
+            softmax_output.mul_(grad_output[:, chunk_start:chunk_end].unsqueeze(dim=-1))
+            grad_input[:, chunk_start:chunk_end, :].copy_(softmax_output)
+
+            # Explicitly free before next iteration allocates.
+            del softmax_output, logits_max, sum_exp_logits
 
         # if you add an argument to the forward method, then you must add a corresponding None here
-        return grad_input, None, None, None, None, None, None
+        return grad_input, None, None, None, None, None, None, None
 
 
 class DistributedLogprobWithSampling(torch.autograd.Function):
@@ -710,7 +633,7 @@ class ChunkedDistributedLogprobWithSampling(torch.autograd.Function):
         num_chunks = (BS + effective_chunk_size - 1) // effective_chunk_size
         grad_output_flat = grad_output.flatten()
 
-        all_grad_chunks = []
+        grad_vocab_parallel = None
 
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * effective_chunk_size
@@ -762,12 +685,205 @@ class ChunkedDistributedLogprobWithSampling(torch.autograd.Function):
 
             # Convert back to vocab-parallel
             grad_vocab_parallel_chunk = all_to_all_sq2vp(grad_logits_local, tp_group)
-            all_grad_chunks.append(grad_vocab_parallel_chunk)
 
-        grad_vocab_parallel = torch.cat(all_grad_chunks, dim=0)
+            # Otherwise these tensors stay alive while the next chunk is filtered.
+            del logits_chunk, keep_mask, log_probs_chunk, softmax_chunk
+            del is_chosen, grad_logits_local
+
+            # The gradient is allocated here, so that the first chunk's filter runs
+            # before it exists.
+            if grad_vocab_parallel is None:
+                grad_vocab_parallel = grad_vocab_parallel_chunk.new_empty(BS, V_local)
+            grad_vocab_parallel[chunk_start:chunk_end] = grad_vocab_parallel_chunk
+            del grad_vocab_parallel_chunk
+
         grad_vocab_parallel = grad_vocab_parallel.view(B, S, V_local)
 
         return grad_vocab_parallel, None, None, None, None, None, None
+
+
+def _scatter_kept_grad(
+    grad_kept: torch.Tensor,
+    kept_ids: torch.Tensor,
+    vocab_start_index: int,
+    logits_shape: torch.Size,
+    logits_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Scatter per-candidate gradients into this rank's vocab shard (others dropped)."""
+    local_vocab = logits_shape[-1]
+    local_ids = kept_ids.long() - vocab_start_index
+    in_shard = (local_ids >= 0) & (local_ids < local_vocab)
+    return torch.zeros(
+        logits_shape, dtype=logits_dtype, device=kept_ids.device
+    ).scatter_add_(
+        -1,
+        local_ids.clamp(0, local_vocab - 1),
+        torch.where(in_shard, grad_kept, 0.0).to(logits_dtype),
+    )
+
+
+def sampler_support_ids(
+    sampler_topk_token_ids: torch.Tensor, sampler_topk_logprobs: torch.Tensor
+) -> torch.Tensor:
+    """The sampler's captured head ids with ``-1`` where its filters removed the id.
+
+    With ``top_logprobs >= top_k`` the finite entries of vLLM's processed top-K are
+    the set the sampler drew from (S_q).
+    """
+    return sampler_topk_token_ids.long().masked_fill(
+        torch.isneginf(sampler_topk_logprobs.to(sampler_topk_token_ids.device)), -1
+    )
+
+
+def check_sampler_support(
+    input_ids: torch.Tensor,
+    sampler_topk_token_ids: torch.Tensor,
+    sampler_topk_logprobs: torch.Tensor,
+    token_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Which positions' captured heads hold all of the sampler's support.
+
+    Under replay every sampled token was drawn from the finite entries of its
+    captured head. The head misses part of the support when the sampler kept more
+    tokens than it holds: vLLM's PyTorch top-k path, which it takes for fewer than
+    8 rows, keeps every token tied at the top_k-th logit. A position whose head
+    mass falls short of 1 by 1e-4 or more, or whose sampled token is missing from
+    a full head (no ``-inf`` slot), is reported, not raised on, so the caller can
+    drop it. An empty head, or a sampled token missing from a head that has a
+    ``-inf`` slot and passes the mass check, means the capture is corrupt and
+    raises.
+
+    Returns:
+        ``[B, S]`` bool, True where the head holds the whole support.
+    """
+    support = sampler_support_ids(sampler_topk_token_ids, sampler_topk_logprobs)
+    active = token_mask.to(support.device).bool()
+    if not (support[active] >= 0).any(-1).all():
+        raise ValueError(
+            "sampler replay: a response token has no finite sampler "
+            "candidate in its captured head; the top-K capture is corrupt"
+        )
+    head_mass = sampler_topk_logprobs.to(support.device).float().exp().sum(-1)
+    sampled = input_ids.to(support.device).unsqueeze(-1)
+    in_head = (support == sampled).any(-1)
+    # A head with a -inf slot and full mass holds every token the sampler kept,
+    # so a miss there is corruption; a full head can miss a tie, which is dropped.
+    full = (support >= 0).all(-1)
+    complete = (head_mass >= 1.0 - 1e-4) & (in_head | ~full)
+    if not in_head[active & complete].all():
+        raise ValueError(
+            "sampler replay: a sampled token is not in its captured sampler "
+            "support (the finite entries of its top-K head); the capture is corrupt"
+        )
+    return complete
+
+
+def sampled_logprobs_from_support(
+    head: torch.Tensor, support: torch.Tensor, input_ids: torch.Tensor
+) -> torch.Tensor:
+    """The sampled token's log-prob: the head slot holding it (``-inf`` if none).
+
+    Args:
+        head: Next-token log-probs at the support ids, ``[B, S - 1, K]``.
+        support: Token-aligned :func:`sampler_support_ids` ``[B, S, K]``.
+        input_ids: Token ids ``[B, S]``.
+    """
+    sampled = input_ids[:, 1:].to(head.device).unsqueeze(-1)
+    match = support[:, 1:].to(head.device) == sampled
+    logprobs = head.gather(-1, match.int().argmax(-1, keepdim=True)).squeeze(-1)
+    return torch.where(match.any(-1), logprobs, -float("inf"))
+
+
+class SamplerSupportLogprob(torch.autograd.Function):
+    """Log-probs at the sampler's support ids, renormalized over that support.
+
+    ``support`` holds each position's captured head ids, ``-1`` where the sampler
+    filtered the id out, so its non-negative entries are the set the sampler drew
+    from (S_q). Each output is the id's logit minus the logsumexp over the support;
+    filtered slots get ``-inf``. With vocab-parallel logits each rank gathers its
+    shard's support logits and one all-reduce sums them: no vocabulary top-k,
+    softmax or collective. The backward is local.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]  Always ignore torch.autograd.Function.forward's type since it's always more specific than the base class
+        ctx: Any,
+        logits: torch.Tensor,
+        support: torch.Tensor,
+        vocab_start_index: int,
+        group: Optional[torch.distributed.ProcessGroup],
+        chunk_size: Optional[int] = None,
+        inference_only: bool = False,
+    ) -> torch.Tensor:
+        """Support-renormalized log-probs at ``support``.
+
+        Args:
+            logits: ``[B, S, V_local]`` logits, the vocab shard starting at
+                ``vocab_start_index`` (the whole vocabulary without ``group``).
+            support: ``[B, S, K]`` distinct support ids (already shifted), ``-1``
+                for filtered slots.
+            vocab_start_index: Global id of the first local vocab entry.
+            group: Vocab-parallel process group, or None for the full vocabulary.
+            chunk_size: Sequence chunk size bounding each all-reduce.
+            inference_only: If True, don't save tensors for backward.
+
+        Returns:
+            Log-probs ``[B, S, K]``; ``-inf`` at filtered slots.
+        """
+        local_vocab = logits.shape[-1]
+        local_ids = support.long() - vocab_start_index
+        in_shard = (local_ids >= 0) & (local_ids < local_vocab)
+        seq_len = max(logits.shape[1], 1)
+        chunk_size = chunk_size or seq_len
+        chunks = []
+        for start in range(0, seq_len, chunk_size):
+            end = start + chunk_size
+            values = (
+                logits[:, start:end]
+                .detach()
+                .gather(-1, local_ids[:, start:end].clamp(0, local_vocab - 1))
+                .float()
+            )
+            values = torch.where(in_shard[:, start:end], values, 0.0)
+            if group is not None:
+                torch.distributed.all_reduce(values, group=group)
+            chunks.append(values)
+        values = torch.cat(chunks, dim=1).masked_fill(support < 0, -float("inf"))
+        # An all-filtered position (padding) stays -inf rather than NaN.
+        log_norm = values.logsumexp(-1, keepdim=True)
+        log_norm = torch.where(torch.isneginf(log_norm), 0.0, log_norm)
+        logprobs = values - log_norm
+
+        if not inference_only:
+            ctx.save_for_backward(support, logprobs.exp())
+            ctx.vocab_start_index = vocab_start_index
+            ctx.logits_shape = logits.shape
+            ctx.logits_dtype = logits.dtype
+        return logprobs
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        *grad_outputs: torch.Tensor,
+    ) -> tuple[torch.Tensor, None, None, None, None, None]:
+        """Gradient g - softmax * sum(g), on this shard's support ids."""
+        support, probs = ctx.saved_tensors
+        grad = torch.where(support >= 0, grad_outputs[0].float(), 0.0)
+        grad_kept = grad - probs * grad.sum(-1, keepdim=True)
+        return (
+            _scatter_kept_grad(
+                grad_kept,
+                support,
+                ctx.vocab_start_index,
+                ctx.logits_shape,
+                ctx.logits_dtype,
+            ),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 class ChunkedDistributedGatherLogprob(torch.autograd.Function):
@@ -1046,84 +1162,6 @@ def get_cp_sharded_next_token_logprobs(
     return logprobs[:, :-1]
 
 
-def dtensor_from_parallel_logits_to_logprobs(
-    vocab_parallel_logits: torch.Tensor,
-    target: DTensor | torch.Tensor,
-    vocab_start_index: int,
-    vocab_end_index: int,
-    tp_group: torch.distributed.ProcessGroup,
-    inference_only: bool = False,
-    seq_index: Optional[torch.Tensor] = None,
-    chunk_size: Optional[int] = None,
-    sampling_params: Optional[TrainingSamplingParams] = None,
-) -> torch.Tensor:
-    """Get log probabilities from TP+CP sharded vocab logits.
-
-    Args:
-        vocab_parallel_logits (orch.Tensor): Logits distributed across tensor parallel workers,
-            with shape [batch_size, seq_len, vocab_size/tp_size].
-        target (DTensor): Target token indices with shape [batch_size, seq_len].
-            NOTE: Must be the unmodified targets as this function will shift them internally.
-        vocab_start_index (int): Starting vocabulary index for this worker's partition.
-        vocab_end_index (int): Ending vocabulary index for this worker's partition.
-        tp_group (torch.distributed.ProcessGroup): Process group for distributed communication.
-        inference_only (bool, optional): If True, tensors won't be saved for backward pass. Defaults to False.
-        seq_index (Optional[torch.Tensor]): Sequence index tensor with shape [seq_len].
-            It is only provided for cp sharded logits. It represents how tensor is sharded across the sequence dimension.
-        chunk_size (Optional[int]): Sequence dimension chunk size for computing the log probabilities.
-        sampling_params (TrainingSamplingParams, optional): Sampling parameters for Top-k/Top-p filtering and temperature scaling.
-
-    Returns:
-        torch.Tensor: Log probabilities tensor with shape [batch_size, seq_len-1].
-            The sequence dimension is reduced by 1 due to the target shifting.
-    """
-    cp_size = 1
-
-    if (
-        isinstance(target, DTensor)
-        and target.device_mesh.mesh_dim_names is not None
-        and "cp" in target.device_mesh.mesh_dim_names
-    ):
-        cp_dim_index = target.device_mesh.mesh_dim_names.index("cp")
-        cp_size = target.device_mesh.shape[cp_dim_index]
-
-    if cp_size > 1:
-        assert seq_index is not None, "seq_index must be provided for cp sharded logits"
-        target_shape = torch.Size(target.shape)
-        cp_mesh = target.device_mesh
-        cp_placements = target.placements
-        _, sorted_indices = torch.sort(seq_index)
-        # Recover the original order of the target
-        target = target.full_tensor()[:, sorted_indices]
-        target = target.roll(shifts=-1, dims=-1)[:, seq_index]
-
-        # Reshard
-        target = distribute_tensor(target, cp_mesh, cp_placements)
-        target = target.to_local()
-    else:
-        target = target.roll(shifts=-1, dims=-1)
-
-    logprobs = _tp_target_logprobs(
-        vocab_parallel_logits,
-        target,
-        vocab_start_index=vocab_start_index,
-        vocab_end_index=vocab_end_index,
-        tp_group=tp_group,
-        chunk_size=chunk_size,
-        sampling_params=sampling_params,
-        inference_only=inference_only,
-    )
-
-    if cp_size > 1:
-        # logprobs is sharded on the sequence dimension.
-        # Get full sequence tensor, vocab dim has been reduced already.
-        logprobs_dtensor = DTensor.from_local(logprobs, cp_mesh, cp_placements)
-        logprobs = logprobs_dtensor.full_tensor()[:, sorted_indices]
-        assert logprobs.shape == target_shape
-
-    return logprobs[:, :-1]
-
-
 def from_parallel_logits_to_logprobs(
     vocab_parallel_logits: torch.Tensor,
     target: torch.Tensor,
@@ -1225,7 +1263,7 @@ def from_parallel_logits_to_logprobs(
 def from_parallel_logits_to_logprobs_packed_sequences(
     vocab_parallel_logits: torch.Tensor,
     target: torch.Tensor,
-    cu_seqlens_padded: torch.Tensor,
+    cu_seqlens_padded: CpuIntTuple,
     unpacked_seqlen: int,
     vocab_start_index: int,
     vocab_end_index: int,
@@ -1236,6 +1274,7 @@ def from_parallel_logits_to_logprobs_packed_sequences(
     sampling_params: Optional[TrainingSamplingParams] = None,
     target_is_pre_rolled: bool = False,
     return_packed_layout: bool = False,
+    reuse_logits_storage: bool = False,
 ) -> torch.Tensor:
     """Get log probabilities from TP sharded vocab logits for packed sequences.
 
@@ -1245,9 +1284,10 @@ def from_parallel_logits_to_logprobs_packed_sequences(
         target (torch.Tensor): Packed target token indices.
             If target_is_pre_rolled=False: shape [1, T] — unmodified targets, rolled internally.
             If target_is_pre_rolled=True: shape [1, T // CP] — pre-rolled and pre-CP-sharded.
-        cu_seqlens_padded (torch.Tensor): Cumulative sequence lengths tensor with shape [batch_size + 1].
+        cu_seqlens_padded: Cumulative sequence lengths with shape [batch_size + 1].
             cu_seqlens_padded[i] indicates the start position of sequence i in the packed format
-            (full, not CP-adjusted).
+            (full, not CP-adjusted). CPU-resident values avoid synchronization in
+            the host-side packing loops.
         unpacked_seqlen (int): The length of the unpacked sequence tensor.
         vocab_start_index (int): Starting vocabulary index for this worker's partition.
         vocab_end_index (int): Ending vocabulary index for this worker's partition.
@@ -1261,13 +1301,17 @@ def from_parallel_logits_to_logprobs_packed_sequences(
         return_packed_layout (bool): Keep the physical ``[1, T-1]`` layout.
             This is used when the input data was packed before it reached the
             model worker.
+        reuse_logits_storage (bool): Let the chunked path write its grad into
+            the logits' storage. After backward the logits tensor holds the grad,
+            so reading it as logits afterwards gives wrong values. Only for callers
+            whose logits have no other consumer.
 
     Returns:
         torch.Tensor: Log probabilities in unpacked ``[batch_size,
             unpacked_seqlen-1]`` layout, or physical ``[1, T-1]`` layout when
             ``return_packed_layout`` is true.
     """
-    batch_size = cu_seqlens_padded.shape[0] - 1
+    batch_size = len(cu_seqlens_padded) - 1
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
 
     if not target_is_pre_rolled:
@@ -1281,8 +1325,8 @@ def from_parallel_logits_to_logprobs_packed_sequences(
             target.shape[0] // cp_size, dtype=target.dtype, device=target.device
         )
         for i in range(batch_size):
-            start_idx = cu_seqlens_padded[i].item()
-            end_idx = cu_seqlens_padded[i + 1].item()
+            start_idx = cu_seqlens_padded[i]
+            end_idx = cu_seqlens_padded[i + 1]
 
             seq_targets = target[start_idx:end_idx]
             rolled_seq_targets = seq_targets.roll(shifts=-1, dims=0)
@@ -1326,6 +1370,7 @@ def from_parallel_logits_to_logprobs_packed_sequences(
                 chunk_size,
                 group,
                 inference_only,
+                reuse_logits_storage,
             ).contiguous()
         else:
             probs: torch.Tensor = DistributedLogprob.apply(  # type: ignore
@@ -1351,8 +1396,8 @@ def from_parallel_logits_to_logprobs_packed_sequences(
         # per-sequence cp_allgather
         final_probs = torch.zeros(probs.shape[0] * cp_size, device=probs.device)
         for i in range(batch_size):
-            start_idx = cu_seqlens_padded[i].item()
-            end_idx = cu_seqlens_padded[i + 1].item()
+            start_idx = cu_seqlens_padded[i]
+            end_idx = cu_seqlens_padded[i + 1]
             final_probs[start_idx:end_idx] = allgather_cp_sharded_tensor(
                 probs[start_idx // cp_size : end_idx // cp_size], cp_group, seq_dim=0
             )
@@ -1366,8 +1411,8 @@ def from_parallel_logits_to_logprobs_packed_sequences(
     )
     # Filter out the last token of each sequence
     for i in range(batch_size):
-        start_idx = cu_seqlens_padded[i].item()
-        end_idx = cu_seqlens_padded[i + 1].item()
+        start_idx = cu_seqlens_padded[i]
+        end_idx = cu_seqlens_padded[i + 1]
 
         # Exclude the last position (which has the rolled target from position 0)
         if end_idx - start_idx > 0:
@@ -1555,8 +1600,8 @@ class AllGatherCPTensor(torch.autograd.Function):
         )
 
         index = torch.tensor(
-            [cp_rank, (2 * cp_size - cp_rank - 1)], device="cpu", pin_memory=True
-        ).cuda(non_blocking=True)
+            [cp_rank, (2 * cp_size - cp_rank - 1)], device=grad_output.device
+        )
 
         grad_input = grad_output.index_select(seq_dim, index)
         grad_input = grad_input.view(
@@ -1564,30 +1609,6 @@ class AllGatherCPTensor(torch.autograd.Function):
         )
 
         return grad_input, None, None  # , None
-
-
-def cp_load_balanced_to_contiguous(
-    x: torch.Tensor,
-    *,
-    cp_group: Optional[torch.distributed.ProcessGroup] = None,
-    seq_dim: int = 1,
-) -> torch.Tensor:
-    """Re-layout a tensor from load-balanced CP order to this rank's contiguous window.
-
-    PyTorch ``context_parallel`` shards the sequence in a load-balanced
-    (``2*cp`` interleaved) order. :func:`allgather_cp_sharded_tensor` undoes the
-    chunking to the full contiguous sequence; this re-slices to this CP rank's
-    contiguous ``[cp_rank*L, (cp_rank+1)*L)`` window. No-op when CP world <= 1.
-    Uses the grad-preserving ``DTensor.to_local()`` so the gradient is kept.
-    """
-    if cp_group is None or torch.distributed.get_world_size(cp_group) <= 1:
-        return x
-    local = x.to_local() if isinstance(x, DTensor) else x
-    full = allgather_cp_sharded_tensor(local, cp_group, seq_dim=seq_dim)
-    cp_size = torch.distributed.get_world_size(cp_group)
-    cp_rank = torch.distributed.get_rank(cp_group)
-    local_len = full.shape[seq_dim] // cp_size
-    return full.narrow(seq_dim, cp_rank * local_len, local_len).contiguous()
 
 
 def cp_shift_next(
@@ -1746,7 +1767,6 @@ def vocab_parallel_argmax(
 def get_logprobs_from_vocab_parallel_logits(
     vocab_parallel_logits: DTensor,
     input_ids: torch.Tensor | DTensor,
-    seq_index: Optional[torch.Tensor] = None,
     chunk_size: Optional[int] = None,
     sampling_params: Optional[TrainingSamplingParams] = None,
 ):
@@ -1759,47 +1779,49 @@ def get_logprobs_from_vocab_parallel_logits(
         vocab_parallel_logits (DTensor): Logits distributed across tensor parallel workers,
             with shape [batch_size, seq_len, vocab_size/tp_size].
         input_ids (torch.Tensor | DTensor): Input token IDs for which to compute log probabilities,
-            with shape [batch_size, seq_len].
-        seq_index (Optional[torch.Tensor]): Sequence index for the input IDs,
-            with shape [sequence_length].
+            with shape [batch_size, seq_len]. NOTE: Must be the unmodified targets as this
+            function will shift them internally.
         chunk_size (Optional[int]): Sequence dimension chunk size for computing log probabilities.
         sampling_params (TrainingSamplingParams, optional): Sampling parameters for Top-k/Top-p filtering and temperature scaling.
 
     Returns:
-        torch.Tensor: Log probabilities for the given input IDs.
+        torch.Tensor: Log probabilities for the given input IDs, with shape
+            [batch_size, seq_len-1]. The sequence dimension is reduced by 1 due to the
+            target shifting.
     """
-    device_mesh = vocab_parallel_logits.device_mesh
-    if seq_index is not None:
-        assert (
-            device_mesh.mesh_dim_names is not None
-            and "cp" in device_mesh.mesh_dim_names
-        ), "seq_index must be provided for cp sharded logits"
+    # This function handles TP only. Fail loudly rather than silently mis-shifting.
+    if (
+        isinstance(input_ids, DTensor)
+        and input_ids.device_mesh.mesh_dim_names is not None
+        and "cp" in input_ids.device_mesh.mesh_dim_names
+    ):
+        raise NotImplementedError(
+            "get_logprobs_from_vocab_parallel_logits handles TP only; use "
+            "get_cp_sharded_next_token_logprobs for context parallelism."
+        )
 
-    tp_size = 1
-
-    tp_group = device_mesh.get_group("tp")
+    tp_group = vocab_parallel_logits.device_mesh.get_group("tp")
     tp_rank = tp_group.rank()
     tp_size = tp_group.size()
-
     vocab_interval_per_rank = vocab_parallel_logits.shape[-1] // tp_size
 
-    return dtensor_from_parallel_logits_to_logprobs(
+    logprobs = _tp_target_logprobs(
         vocab_parallel_logits.to_local(),
-        input_ids,
-        vocab_interval_per_rank * tp_rank,
-        (tp_rank + 1) * vocab_interval_per_rank,
-        tp_group,
-        inference_only=not torch.is_grad_enabled(),
-        seq_index=seq_index,
+        input_ids.roll(shifts=-1, dims=-1),
+        vocab_start_index=vocab_interval_per_rank * tp_rank,
+        vocab_end_index=(tp_rank + 1) * vocab_interval_per_rank,
+        tp_group=tp_group,
         chunk_size=chunk_size,
         sampling_params=sampling_params,
+        inference_only=not torch.is_grad_enabled(),
     )
+
+    return logprobs[:, :-1]
 
 
 def get_next_token_logprobs_from_logits(
     input_ids: torch.Tensor,
     next_token_logits: torch.Tensor,
-    seq_index: Optional[torch.Tensor] = None,
     vocab_parallel_rank: Optional[int] = None,
     vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
     context_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
@@ -1811,35 +1833,34 @@ def get_next_token_logprobs_from_logits(
 
     This function handles four cases:
     1. Vocab parallel (Megatron-style): uses from_parallel_logits_to_logprobs
-    2. Automodel context parallel: uses get_cp_sharded_next_token_logprobs
-    3. DTensor: uses get_logprobs_from_vocab_parallel_logits
+    2. Automodel with context parallel: uses get_cp_sharded_next_token_logprobs
+    3. Automodel without context parallel: uses get_logprobs_from_vocab_parallel_logits
     4. Non-parallel: applies top-k/top-p filtering, log_softmax, and gather
 
     Args:
         input_ids: Input token IDs of shape [batch_size, seq_len]
         next_token_logits: Logits tensor of shape [batch_size, seq_len, vocab_size]
-        seq_index: Sequence index tensor for the V1 DTensor worker's CP path
         vocab_parallel_rank: Rank in the vocab parallel group (required if vocab_parallel_group is provided)
         vocab_parallel_group: Process group for vocab parallelism
         context_parallel_group: Process group for context parallelism
         sampling_params: Sampling parameters for top-k/top-p filtering
-        chunk_size: Sequence-dim chunk size for the vocab-parallel path; only
-            applied without top-k/top-p sampling.
+        chunk_size: Sequence-dim chunk size for the vocab-parallel path.
         cp_sharder: Automodel ``ContextParallelSharder`` that sharded this
-            forward's model batch (V2 automodel worker with cp_size > 1). When
-            set, ``next_token_logits`` is this rank's CP-local shard and the
+            forward's model batch; set only when cp_size > 1. When set,
+            ``next_token_logits`` is this rank's CP-local shard and the
             sharder owns the sequence layout.
 
     Returns:
         Token log-probabilities of shape [batch_size, seq_len - 1]
     """
-    # ChunkedDistributedLogprob casts each chunk to float32 internally.
-    use_chunking = (
+    # ChunkedDistributedLogprob casts each chunk to float32 internally; the
+    # top-k/top-p kernels filter in the dtype they get, so they take float32.
+    keeps_logits_dtype = (
         vocab_parallel_group is not None
         and chunk_size is not None
         and not need_top_k_or_top_p_filtering(sampling_params)
     )
-    if not use_chunking:
+    if not keeps_logits_dtype:
         next_token_logits = next_token_logits.to(torch.float32)
 
     if vocab_parallel_group is not None:
@@ -1855,7 +1876,7 @@ def get_next_token_logprobs_from_logits(
             inference_only=False,
             cp_group=context_parallel_group,
             sampling_params=sampling_params,
-            chunk_size=chunk_size if use_chunking else None,
+            chunk_size=chunk_size,
         )
         # slice off to the correct length to remove potential CP padding
         logprobs = logprobs[:, : input_ids.shape[1] - 1]
@@ -1873,7 +1894,6 @@ def get_next_token_logprobs_from_logits(
         logprobs = get_logprobs_from_vocab_parallel_logits(
             next_token_logits,
             input_ids,
-            seq_index=seq_index,
             sampling_params=sampling_params,
         )
 
@@ -1890,12 +1910,180 @@ def get_next_token_logprobs_from_logits(
         next_token_logprobs = torch.nn.functional.log_softmax(
             next_token_logits_wo_last, dim=-1
         )
-        next_tokens = input_ids[:, 1:].cuda()  # Skip first token
+        next_tokens = input_ids[:, 1:].to(next_token_logits.device)  # Skip first token
         logprobs = next_token_logprobs.gather(
             dim=-1, index=next_tokens.unsqueeze(-1)
         ).squeeze(-1)
 
     return logprobs
+
+
+def get_policy_logprobs_at_sampler_topk(
+    sampler_topk_token_ids: torch.Tensor,
+    next_token_logits: torch.Tensor,
+    vocab_parallel_rank: Optional[int] = None,
+    vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    context_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    chunk_size: Optional[int] = None,
+    cp_sharder: Optional["ContextParallelSharder"] = None,
+    cu_seqlens_q: Optional[CpuIntTuple] = None,
+    cu_seqlens_q_padded: Optional[CpuIntTuple] = None,
+    packed_sampler_topk_token_ids: Optional[torch.Tensor] = None,
+    sampling_params: Optional[TrainingSamplingParams] = None,
+) -> torch.Tensor:
+    """Next-token log-probs at each position's sampler top-k ids.
+
+    ``sampler_topk_token_ids`` is token-aligned like ``generation_logprobs`` (row t holds the
+    ids the sampler ranked when it drew token t), so it is rolled by one to line
+    up with the logits, which predict the next token; the result is aligned with
+    :func:`get_next_token_logprobs_from_logits`. On the vocab-parallel path the
+    full-vocabulary log-softmax and its backward run in fp32 inside
+    :class:`ChunkedDistributedGatherLogprob`, so the head and tail terms of score
+    centering cancel in fp32 rather than in the logits' dtype.
+
+    Args:
+        sampler_topk_token_ids: Sampler top-k ids ``[B, S, k]``, any integer dtype.
+        next_token_logits: Logits ``[B, S, V]``, or the ``[B, S // CP, V // TP]`` shard.
+        vocab_parallel_rank: Rank in the vocab parallel group (required with the group).
+        vocab_parallel_group: Process group for vocab parallelism.
+        context_parallel_group: Process group for context parallelism.
+        chunk_size: Sequence-dim chunk size for the vocab-parallel path
+            (policy.logprob_chunk_size); the whole sequence when None.
+        cp_sharder: Automodel context-parallel sharder; not supported here.
+        cu_seqlens_q: CPU unpadded boundaries for internally packed rows.
+        cu_seqlens_q_padded: CPU padded boundaries for those same rows.
+            With packing, CP shards are reconstructed separately per sequence.
+
+        packed_sampler_topk_token_ids: Caller-packed, next-token-aligned IDs
+            ``[1, T // CP, k]``, required with packed boundaries.
+        sampling_params: Top-k/top-p filters the sampler applied. Under filters the
+            head is only defined over the sampler's own support, so they require
+            ``sampler_replay``: the ids must be :func:`sampler_support_ids`
+            and the log-probs are renormalized over that support
+            (:class:`SamplerSupportLogprob`).
+
+    Returns:
+        Log-probs ``[B, S - 1, k]``.
+    """
+    if need_top_k_or_top_p_filtering(sampling_params) and not replays_sampler_support(
+        sampling_params
+    ):
+        raise ValueError(
+            "the sampler head under top-k/top-p sampling is scored over the sampler's "
+            "captured support: set policy.generation.sampler_replay.enabled=true"
+        )
+    if cp_sharder is not None or isinstance(
+        next_token_logits, torch.distributed.tensor.DTensor
+    ):
+        raise NotImplementedError(
+            "score centering supports the Megatron vocab-parallel and single-device paths"
+        )
+    if (cu_seqlens_q is None) != (cu_seqlens_q_padded is None):
+        raise ValueError(
+            "Both packed sequence boundary tuples must be supplied together"
+        )
+    if chunk_size is None:
+        chunk_size = int(next_token_logits.shape[1])
+    cp_size = (
+        1
+        if context_parallel_group is None
+        else torch.distributed.get_world_size(context_parallel_group)
+    )
+    cp_rank = (
+        0
+        if context_parallel_group is None
+        else torch.distributed.get_rank(context_parallel_group)
+    )
+    if cu_seqlens_q is not None:
+        if packed_sampler_topk_token_ids is None:
+            raise ValueError("Packed sampler IDs must be prepared by the loss caller")
+        targets = packed_sampler_topk_token_ids.to(
+            device=next_token_logits.device, dtype=torch.long
+        )
+    else:
+        sampler_topk_token_ids = sampler_topk_token_ids.to(
+            device=next_token_logits.device, dtype=torch.long
+        )
+        full_width = next_token_logits.shape[1] * cp_size
+        if sampler_topk_token_ids.shape[1] > full_width:
+            raise ValueError(
+                "Sampler top-k sequence is longer than trainer next_token_logits"
+            )
+        padding = sampler_topk_token_ids.new_zeros(
+            sampler_topk_token_ids.shape[0],
+            full_width - sampler_topk_token_ids.shape[1],
+            sampler_topk_token_ids.shape[-1],
+        )
+        targets = torch.cat([sampler_topk_token_ids, padding], dim=1).roll(-1, dims=1)
+        if cp_size > 1:
+            targets = _get_tokens_on_this_cp_rank(targets, cp_rank, cp_size, seq_dim=1)
+
+    if replays_sampler_support(sampling_params):
+        vocab_rank = 0 if vocab_parallel_group is None else vocab_parallel_rank
+        assert vocab_rank is not None
+        head = SamplerSupportLogprob.apply(
+            next_token_logits,
+            targets,
+            vocab_rank * next_token_logits.shape[-1],
+            vocab_parallel_group,
+            chunk_size,
+            not torch.is_grad_enabled(),
+        )
+    elif vocab_parallel_group is not None:
+        assert vocab_parallel_rank is not None
+        local_vocab = next_token_logits.shape[-1]
+        head = ChunkedDistributedGatherLogprob.apply(
+            next_token_logits,
+            targets,
+            vocab_parallel_rank * local_vocab,
+            (vocab_parallel_rank + 1) * local_vocab,
+            chunk_size,
+            vocab_parallel_group,
+            False,
+        )
+    else:
+        # CPU/reference path: sequence chunking bounds the temporary FP32 vocab.
+        head = torch.cat(
+            [
+                next_token_logits[:, start : start + chunk_size]
+                .float()
+                .log_softmax(-1)
+                .gather(-1, targets[:, start : start + chunk_size])
+                for start in range(0, next_token_logits.shape[1], chunk_size)
+            ],
+            dim=1,
+        )
+
+    if cu_seqlens_q is None:
+        if cp_size > 1:
+            head = allgather_cp_sharded_tensor(head, context_parallel_group, seq_dim=1)
+        return head[:, : sampler_topk_token_ids.shape[1] - 1]
+
+    # Packed CP is load-balanced within each sequence, not across the full pack.
+    assert cu_seqlens_q_padded is not None
+    rows = []
+    for i in range(len(cu_seqlens_q) - 1):
+        start = int(cu_seqlens_q_padded[i])
+        end = int(cu_seqlens_q_padded[i + 1])
+        row = head[:, start // cp_size : end // cp_size]
+        if cp_size > 1:
+            row = allgather_cp_sharded_tensor(row, context_parallel_group, seq_dim=1)
+        width = min(end - start - 1, sampler_topk_token_ids.shape[1] - 1)
+        row = row[:, :width]
+        rows.append(
+            torch.cat(
+                [
+                    row,
+                    row.new_zeros(
+                        1,
+                        sampler_topk_token_ids.shape[1] - 1 - width,
+                        sampler_topk_token_ids.shape[-1],
+                    ),
+                ],
+                dim=1,
+            )
+        )
+    return torch.cat(rows, dim=0)
 
 
 @torch.no_grad()
@@ -2079,8 +2267,8 @@ def get_distillation_topk_logprobs_from_logits(
     # Move teacher topk indices to the same device as student logits
     teacher_topk_indices = teacher_topk_indices.to(student_logits.device)
 
-    # Automodel owns the sequence layout when a sharder is present. Neutralize
-    # the legacy CP group before deriving its size so no legacy layout work runs.
+    # Automodel owns the sequence layout when a sharder is present, so its CP group
+    # must not drive the layout work below.
     cp_group = None if cp_sharder is not None else context_parallel_group
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
 
@@ -2108,27 +2296,13 @@ def get_distillation_topk_logprobs_from_logits(
         vocab_start_index = tp_rank * V_local
         vocab_end_index = (tp_rank + 1) * V_local
 
-        # Legacy DTensor callers still derive CP from the tensor mesh. Automodel
-        # supplies its model-owned sequence layout explicitly instead.
-        if cp_sharder is None:
-            if (
-                device_mesh.mesh_dim_names is not None
-                and "cp" in device_mesh.mesh_dim_names
-            ):
-                cp_group = device_mesh.get_group("cp")
-                cp_size = cp_group.size()
-            else:
-                cp_group = None
-                cp_size = 1
-
     else:
         student_logits = student_logits
         parallel_group = None
 
-    # Automodel owns the sequence layout: shard the teacher indices into the
-    # model's local layout. The legacy CP state was neutralized above so its
-    # load-balanced relayout stays out of the way. Gather back to canonical order
-    # through the sharder once the student log-probs exist.
+    # Automodel owns the sequence layout: shard the teacher indices into the model's
+    # local layout, then gather back to canonical order through the sharder once the
+    # student log-probs exist.
     indices_for_logits = teacher_topk_indices
     if cp_sharder is not None:
         indices_for_logits = cp_sharder.shard_token_tensor(
@@ -2258,73 +2432,332 @@ class ChunkedDistributedEntropy(torch.autograd.Function):
         tp_group: torch.distributed.ProcessGroup,
         inference_only: bool = False,
     ) -> torch.Tensor:
-        B, S, _ = vocab_parallel_logits.shape
-        num_chunks = (int(S) + chunk_size - 1) // chunk_size
-        out_chunks: list[torch.Tensor] = []
-
-        for chunk_idx in range(num_chunks):
-            s0 = chunk_idx * chunk_size
-            s1 = min(int(S), (chunk_idx + 1) * chunk_size)
-
-            logits = vocab_parallel_logits[:, s0:s1, :].to(dtype=torch.float32)
-            log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
-            softmax_output = log_probs.exp()
-            H_local = (softmax_output * log_probs).sum(dim=-1)  # [B, Sc]
-            torch.distributed.all_reduce(
-                H_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
-            )
-            out_chunks.append(H_local)
-
-        H_all = torch.cat(out_chunks, dim=1) if len(out_chunks) > 1 else out_chunks[0]
+        entropy = _chunked_distributed_student_teacher_reduction(
+            vocab_parallel_logits,
+            None,
+            chunk_size=chunk_size,
+            tp_group=tp_group,
+            weight_fn=_entropy_weight,
+        )
 
         if not inference_only:
             ctx.save_for_backward(vocab_parallel_logits)
             ctx.chunk_size = int(chunk_size)
             ctx.tp_group = tp_group
 
-        return H_all.contiguous()
+        return entropy
 
     @staticmethod
     def backward(
         ctx: Any, *grad_outputs: torch.Tensor
     ) -> tuple[torch.Tensor, None, None, None]:
-        grad_output = grad_outputs[0]  # [B, S]
         (vocab_parallel_logits,) = ctx.saved_tensors
-        chunk_size: int = ctx.chunk_size
-        tp_group = ctx.tp_group
+        grad_input = _chunked_distributed_student_teacher_backward(
+            vocab_parallel_logits,
+            None,
+            grad_output=grad_outputs[0],
+            chunk_size=ctx.chunk_size,
+            tp_group=ctx.tp_group,
+            weight_fn=_entropy_weight,
+        )
+        return grad_input, None, None, None
 
-        B, S, V_local = vocab_parallel_logits.shape
-        num_chunks = (int(S) + chunk_size - 1) // chunk_size
 
-        grad_input: torch.Tensor = torch.empty_like(
-            vocab_parallel_logits, dtype=torch.float32
+class ChunkedDistributedCrossEntropyToFixedLogits(torch.autograd.Function):
+    """Compute ``CE = -sum_v p_student(v) log p_teacher(v)`` across TP with chunking.
+
+    Forward returns a ``[B, S]`` tensor of per-token cross-entropy between the
+    current student distribution and a fixed (frozen-teacher) distribution.
+    Gradients flow only through the student logits; the teacher side is a
+    constant, so its log-softmax is recomputed under ``no_grad`` semantics.
+
+    Both log-softmaxes are recomputed in backward from the saved raw logits
+    rather than cached, mirroring :class:`ChunkedDistributedEntropy`. Caching the
+    fp32 teacher log-probs would hold an extra ``[B, S, V_local]`` tensor alive
+    for the whole microbatch.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx: Any,
+        student_vocab_parallel_logits: torch.Tensor,  # [B, S, V_local]
+        teacher_vocab_parallel_logits: torch.Tensor,  # [B, S, V_local]
+        chunk_size: int,
+        tp_group: torch.distributed.ProcessGroup,
+        inference_only: bool = False,
+    ) -> torch.Tensor:
+        cross_entropy = _chunked_distributed_student_teacher_reduction(
+            student_vocab_parallel_logits,
+            teacher_vocab_parallel_logits,
+            chunk_size=chunk_size,
+            tp_group=tp_group,
+            weight_fn=_cross_entropy_weight,
         )
 
-        for chunk_idx in range(num_chunks):
-            s0 = chunk_idx * chunk_size
-            s1 = min(int(S), (chunk_idx + 1) * chunk_size)
-
-            logits = vocab_parallel_logits[:, s0:s1, :].to(dtype=torch.float32)
-            log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
-            softmax_output = log_probs.exp()
-            H_local = (softmax_output * log_probs).sum(dim=-1)
-            torch.distributed.all_reduce(
-                H_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
+        if not inference_only:
+            ctx.save_for_backward(
+                student_vocab_parallel_logits, teacher_vocab_parallel_logits
             )
+            ctx.chunk_size = int(chunk_size)
+            ctx.tp_group = tp_group
 
-            # Inplace index into the preallocated grad_input tensor
-            grad_input_chunk = grad_input[:, s0:s1, :]
+        return cross_entropy
 
-            # dH/dz = softmax * (log_probs - H_all)
-            grad_input_chunk.copy_(
-                softmax_output.mul_(log_probs - H_local.unsqueeze(-1))
-            )  # inplace copy
-            grad_input_chunk.mul_(grad_output[:, s0:s1].unsqueeze(-1))
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None, None]:
+        student_vocab_parallel_logits, teacher_vocab_parallel_logits = ctx.saved_tensors
+        grad_input = _chunked_distributed_student_teacher_backward(
+            student_vocab_parallel_logits,
+            teacher_vocab_parallel_logits,
+            grad_output=grad_outputs[0],
+            chunk_size=ctx.chunk_size,
+            tp_group=ctx.tp_group,
+            weight_fn=_cross_entropy_weight,
+        )
+        return grad_input, None, None, None, None
 
-            # Explicitly free before next iteration allocates
-            del softmax_output, log_probs, logits, H_local
 
-        return grad_input, None, None, None
+class ChunkedDistributedReverseKLToFixedLogits(torch.autograd.Function):
+    """Compute ``KL = sum_v p_student(v) (log p_student(v) - log p_teacher(v))``.
+
+    Forward returns a ``[B, S]`` tensor of per-token reverse KL between the
+    current student distribution and a fixed (frozen-teacher) distribution.
+    Gradients flow only through the student logits.
+
+    This is the full-vocabulary limit of the top-k MOPD estimator: with the
+    support spanning the whole vocabulary, the sampled-token score-function tail
+    term vanishes and only this exact expectation remains.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx: Any,
+        student_vocab_parallel_logits: torch.Tensor,  # [B, S, V_local]
+        teacher_vocab_parallel_logits: torch.Tensor,  # [B, S, V_local]
+        chunk_size: int,
+        tp_group: torch.distributed.ProcessGroup,
+        inference_only: bool = False,
+    ) -> torch.Tensor:
+        reverse_kl = _chunked_distributed_student_teacher_reduction(
+            student_vocab_parallel_logits,
+            teacher_vocab_parallel_logits,
+            chunk_size=chunk_size,
+            tp_group=tp_group,
+            weight_fn=_reverse_kl_weight,
+        )
+
+        if not inference_only:
+            ctx.save_for_backward(
+                student_vocab_parallel_logits, teacher_vocab_parallel_logits
+            )
+            ctx.chunk_size = int(chunk_size)
+            ctx.tp_group = tp_group
+
+        return reverse_kl
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None, None]:
+        student_vocab_parallel_logits, teacher_vocab_parallel_logits = ctx.saved_tensors
+        grad_input = _chunked_distributed_student_teacher_backward(
+            student_vocab_parallel_logits,
+            teacher_vocab_parallel_logits,
+            grad_output=grad_outputs[0],
+            chunk_size=ctx.chunk_size,
+            tp_group=ctx.tp_group,
+            weight_fn=_reverse_kl_weight,
+        )
+        return grad_input, None, None, None, None
+
+
+def _entropy_weight(
+    student_log_probs: torch.Tensor, teacher_log_probs: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Per-vocabulary weight whose student-probability expectation is sum_v p log p."""
+    return student_log_probs
+
+
+def _cross_entropy_weight(
+    student_log_probs: torch.Tensor, teacher_log_probs: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Per-vocabulary weight whose student-probability expectation is the CE."""
+    assert teacher_log_probs is not None
+    return -teacher_log_probs
+
+
+def _reverse_kl_weight(
+    student_log_probs: torch.Tensor, teacher_log_probs: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Per-vocabulary weight whose student-probability expectation is the KL."""
+    assert teacher_log_probs is not None
+    return student_log_probs - teacher_log_probs
+
+
+def _chunked_distributed_student_teacher_reduction(
+    student_vocab_parallel_logits: torch.Tensor,
+    teacher_vocab_parallel_logits: Optional[torch.Tensor],
+    *,
+    chunk_size: int,
+    tp_group: torch.distributed.ProcessGroup,
+    weight_fn: Callable[[torch.Tensor, Optional[torch.Tensor]], torch.Tensor],
+) -> torch.Tensor:
+    """Reduce ``sum_v p_student(v) * weight_fn(v)`` across TP, chunked over sequence.
+
+    ``weight_fn`` must depend on the student logits only through ``log p_s`` with a
+    constant ``dw/dlog p_s``: the shared backward below assumes exactly that, so a
+    weight like the forward KL (an expectation under the teacher) needs its own
+    kernel rather than a fourth ``weight_fn``.
+
+    Args:
+        student_vocab_parallel_logits: Student logits ``[B, S, V_local]``.
+        teacher_vocab_parallel_logits: Teacher logits ``[B, S, V_local]``, treated
+            as a constant. ``None`` for weights that read only the student
+            (the entropy).
+        chunk_size: Sequence-dimension chunk size bounding the live fp32 working set.
+        tp_group: Tensor-parallel process group the vocabulary is sharded over.
+        weight_fn: Maps ``(student_log_probs, teacher_log_probs)`` to the
+            per-vocabulary weight being averaged under the student distribution.
+
+    Returns:
+        Per-token reduction with shape ``[B, S]``.
+    """
+    _validate_student_teacher_logits(
+        student_vocab_parallel_logits, teacher_vocab_parallel_logits
+    )
+    seq_len = int(student_vocab_parallel_logits.shape[1])
+    num_chunks = (seq_len + chunk_size - 1) // chunk_size
+    out_chunks: list[torch.Tensor] = []
+
+    for chunk_idx in range(num_chunks):
+        s0 = chunk_idx * chunk_size
+        s1 = min(seq_len, (chunk_idx + 1) * chunk_size)
+
+        student_log_probs, teacher_log_probs = _student_teacher_log_softmax_chunk(
+            student_vocab_parallel_logits,
+            teacher_vocab_parallel_logits,
+            s0=s0,
+            s1=s1,
+            tp_group=tp_group,
+        )
+        reduction_local = (
+            student_log_probs.exp() * weight_fn(student_log_probs, teacher_log_probs)
+        ).sum(dim=-1)
+        torch.distributed.all_reduce(
+            reduction_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
+        )
+        out_chunks.append(reduction_local)
+
+        del student_log_probs, teacher_log_probs
+
+    reduction = torch.cat(out_chunks, dim=1) if len(out_chunks) > 1 else out_chunks[0]
+    return reduction.contiguous()
+
+
+def _chunked_distributed_student_teacher_backward(
+    student_vocab_parallel_logits: torch.Tensor,
+    teacher_vocab_parallel_logits: Optional[torch.Tensor],
+    *,
+    grad_output: torch.Tensor,
+    chunk_size: int,
+    tp_group: torch.distributed.ProcessGroup,
+    weight_fn: Callable[[torch.Tensor, Optional[torch.Tensor]], torch.Tensor],
+) -> torch.Tensor:
+    """Backward for :func:`_chunked_distributed_student_teacher_reduction`.
+
+    For ``L = sum_v p_s(v) w(v)`` where ``w`` depends on the student logits only
+    through ``log p_s``, the gradient is ``dL/dz = p_s * (w + dw/dlogp_s - L)``.
+    Both supported weights have a constant ``dw/dlogp_s`` (``0`` for the cross
+    entropy, ``1`` for the reverse KL), and that constant cancels against the
+    ``sum_v p_s = 1`` normalization, leaving ``dL/dz = p_s * (w - L)``.
+
+    Args:
+        student_vocab_parallel_logits: Student logits ``[B, S, V_local]``.
+        teacher_vocab_parallel_logits: Teacher logits ``[B, S, V_local]``, or
+            ``None`` for student-only weights.
+        grad_output: Upstream gradient ``[B, S]``.
+        chunk_size: Sequence-dimension chunk size.
+        tp_group: Tensor-parallel process group.
+        weight_fn: Same weight used in the forward reduction.
+
+    Returns:
+        Gradient with respect to the student logits, shape ``[B, S, V_local]``.
+    """
+    seq_len = int(student_vocab_parallel_logits.shape[1])
+    num_chunks = (seq_len + chunk_size - 1) // chunk_size
+    grad_input: torch.Tensor = torch.empty_like(student_vocab_parallel_logits)
+
+    for chunk_idx in range(num_chunks):
+        s0 = chunk_idx * chunk_size
+        s1 = min(seq_len, (chunk_idx + 1) * chunk_size)
+
+        student_log_probs, teacher_log_probs = _student_teacher_log_softmax_chunk(
+            student_vocab_parallel_logits,
+            teacher_vocab_parallel_logits,
+            s0=s0,
+            s1=s1,
+            tp_group=tp_group,
+        )
+        weight = weight_fn(student_log_probs, teacher_log_probs)
+        student_probs = student_log_probs.exp()
+        reduction_local = (student_probs * weight).sum(dim=-1)
+        torch.distributed.all_reduce(
+            reduction_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
+        )
+
+        # Both multiplies happen in fp32, before the copy_ narrows to the logits'
+        # dtype: multiplying after the cast costs an extra rounding in bf16.
+        grad_input[:, s0:s1, :].copy_(
+            student_probs.mul_(weight - reduction_local.unsqueeze(-1)).mul_(
+                grad_output[:, s0:s1].unsqueeze(-1)
+            )
+        )
+
+        # Explicitly free before next iteration allocates
+        del student_log_probs, teacher_log_probs, weight, student_probs, reduction_local
+
+    return grad_input
+
+
+def _student_teacher_log_softmax_chunk(
+    student_vocab_parallel_logits: torch.Tensor,
+    teacher_vocab_parallel_logits: Optional[torch.Tensor],
+    *,
+    s0: int,
+    s1: int,
+    tp_group: torch.distributed.ProcessGroup,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Return TP-normalized fp32 student and teacher log-probs for one chunk."""
+    student_logits = student_vocab_parallel_logits[:, s0:s1, :].to(dtype=torch.float32)
+    student_log_probs = _compute_distributed_log_softmax(student_logits, group=tp_group)
+    if teacher_vocab_parallel_logits is None:
+        return student_log_probs, None
+    teacher_logits = teacher_vocab_parallel_logits[:, s0:s1, :].to(dtype=torch.float32)
+    teacher_log_probs = _compute_distributed_log_softmax(teacher_logits, group=tp_group)
+    return student_log_probs, teacher_log_probs
+
+
+def _validate_student_teacher_logits(
+    student_vocab_parallel_logits: torch.Tensor,
+    teacher_vocab_parallel_logits: Optional[torch.Tensor],
+) -> None:
+    """Raise if the student and teacher vocabulary shards are not aligned."""
+    if student_vocab_parallel_logits.ndim != 3:
+        raise ValueError(
+            "Student logits must be rank 3 [B, S, V_local]; got "
+            f"{tuple(student_vocab_parallel_logits.shape)}."
+        )
+    if (
+        teacher_vocab_parallel_logits is not None
+        and student_vocab_parallel_logits.shape != teacher_vocab_parallel_logits.shape
+    ):
+        raise ValueError(
+            "Student and teacher logits must share the same [B, S, V_local] shape; "
+            f"got {tuple(student_vocab_parallel_logits.shape)} and "
+            f"{tuple(teacher_vocab_parallel_logits.shape)}."
+        )
 
 
 def from_parallel_hidden_states_to_logprobs(
@@ -2781,3 +3214,12 @@ def all_to_all_sq2vp(
     output_tensor = output_flat.reshape(world_size * BS_local, V_local)
 
     return output_tensor
+
+
+def to_local_if_dtensor(tensor: torch.Tensor | DTensor) -> torch.Tensor:
+    """Returns the local shard of the given tensor if it is a DTensor.
+
+    Taken and modified from: https://github.com/NVIDIA/Megatron-LM/blob/605f618f237cda8fa80132bc2ccff933512d5a0d/megatron/core/utils.py#L746
+    """
+    with torch.no_grad():
+        return tensor.to_local() if isinstance(tensor, DTensor) else tensor

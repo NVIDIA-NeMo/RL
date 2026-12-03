@@ -20,10 +20,12 @@ import json
 import math
 import statistics
 import threading as _threading
+import time
 import uuid
-from collections import Counter
-from collections.abc import AsyncIterator, Mapping
+from collections import Counter, deque
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import (
     Any,
@@ -34,18 +36,23 @@ from typing import (
     NotRequired,
     Optional,
     TypedDict,
+    cast,
+    get_args,
 )
 
 import ray
-import torch
 
 from nemo_rl.algorithms.async_utils.interfaces import ReplayBufferProtocol
+from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    validate_logical_owner_metadata,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.schema import (
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_FIELD,
+    has_logical_owners,
 )
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_TASK_INDEX_KEY,
@@ -54,6 +61,7 @@ from nemo_rl.experience.interfaces import (
     PromptGroupRecord,
 )
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
+from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
 from nemo_rl.utils.r3_trace import trace_rollout_payload
 
 DATA_PLANE_CHECKPOINT_DIR = "data_plane"
@@ -62,6 +70,37 @@ LEGACY_REPLAY_BUFFER_FILENAME = "replay_buffer.pt"
 REPLACEMENT_RESERVE_FILENAME = "replacement_reserve.pt"
 REPLAY_BUFFER_METADATA_SCHEMA_VERSION = 1
 REPLAY_BUFFER_METADATA_STORAGE: Literal["tq_checkpoint"] = "tq_checkpoint"
+
+CheckpointMutationKind = Literal[
+    "advantage_writeback",
+    "group_commits",
+    "group_removals",
+    # A Gym /run submission, on the barrier that pauses dispatch for a Gym checkpoint.
+    "gym_dispatch",
+    "other",
+    "prompt_reservations",
+    "recovery_restore",
+    "recovery_retries",
+    "sample_clears",
+    "sibling_seals",
+]
+CHECKPOINT_MUTATION_KINDS = cast(
+    tuple[CheckpointMutationKind, ...],
+    get_args(CheckpointMutationKind),
+)
+
+
+@dataclass(frozen=True)
+class DataPlaneCheckpointBarrierTelemetry:
+    """Bounded interval telemetry for checkpoint-induced mutation waits."""
+
+    blocked_by_kind: dict[CheckpointMutationKind, int]
+    wait_durations_s: tuple[float, ...]
+    active_mutations: int
+    waiting_mutations: int
+    max_waiting_mutations: int
+    checkpoint_active: bool
+
 
 # These TypedDicts describe the versioned, plain-mapping checkpoint wire
 # format. They are intentionally not dataclass instances: persisting a
@@ -111,6 +150,60 @@ class DataPlaneCheckpointMetadata(TypedDict):
     rollout_recovery_schema_version: NotRequired[int]
     rollout_recovery_payload_sha256: NotRequired[str]
     rollout_recovery_group_count: NotRequired[int]
+    forest_training: NotRequired[bool]
+    forest_execution_row_multiple: NotRequired[int | None]
+    # opd_full only: checkpoint path per teacher_index.
+    opd_full_teacher_checkpoints: NotRequired[list[str]]
+    # Resolved loss_fn normalization the buffered rows were prepared for.
+    # Absent from checkpoints written before the field existed.
+    loss_normalization: NotRequired[str]
+
+
+def validate_forest_checkpoint_metadata(
+    metadata: DataPlaneCheckpointMetadata,
+    *,
+    forest_training: bool,
+) -> None:
+    """Reject changes to the interpretation or padding of restored rows."""
+    schema = metadata.get("rollout_recovery_schema_version")
+    if forest_training and type(schema) is int and schema < 5:
+        raise ValueError(
+            "token_capture.forest.enabled needs rollout recovery schema >= 5; "
+            f"checkpoint has schema {schema}. Start a fresh run."
+        )
+    if "forest_training" not in metadata:
+        # Before schema 5, only ordinary recovery was supported.
+        if forest_training or (type(schema) is int and schema >= 5):
+            raise ValueError(
+                "Checkpoint is missing forest_training compatibility metadata; "
+                f"schema={schema!r}, current token_capture.forest.enabled={forest_training}. "
+                "Start a fresh run."
+            )
+        return
+    saved_mode = metadata["forest_training"]
+    if type(saved_mode) is not bool or saved_mode != forest_training:
+        raise ValueError(
+            "Checkpoint forest_training mismatch: "
+            f"saved={saved_mode!r}, current={forest_training}"
+        )
+    saved_multiple = metadata.get("forest_execution_row_multiple")
+    if forest_training and type(saved_multiple) is int and saved_multiple > 1:
+        raise ValueError(
+            "Checkpoint was saved with per-group Forest padding (row multiple "
+            f"{saved_multiple}); Forest now pads once per training batch and "
+            "cannot resume it. Start a fresh run."
+        )
+    # Forest groups publish unpadded (multiple 1); non-Forest records none.
+    current_multiple = 1 if forest_training else None
+    if (
+        "forest_execution_row_multiple" not in metadata
+        or (forest_training and (type(saved_multiple) is not int or saved_multiple < 1))
+        or saved_multiple != current_multiple
+    ):
+        raise ValueError(
+            "Checkpoint forest execution padding mismatch: "
+            f"saved={saved_multiple!r}, current={current_multiple!r}"
+        )
 
 
 def _canonical_manifest_value(value: Any, *, path: str) -> Any:
@@ -233,6 +326,10 @@ class DataPlaneCheckpointBarrier:
         self._active_mutations = 0
         self._section_holders: set[asyncio.Task[Any]] = set()
         self._mutation_version = 0
+        self._waiting_mutations = 0
+        self._max_waiting_mutations = 0
+        self._blocked_by_kind: Counter[CheckpointMutationKind] = Counter()
+        self._wait_durations_s: deque[float] = deque(maxlen=10_000)
 
     def _current_task(self) -> asyncio.Task[Any]:
         """Return the task entering a barrier section and reject reentrancy."""
@@ -252,11 +349,31 @@ class DataPlaneCheckpointBarrier:
         return self._mutation_version
 
     @asynccontextmanager
-    async def mutation(self) -> AsyncIterator[DataPlaneMutationCut]:
-        """Yield a live cut after any active checkpoint exits."""
+    async def mutation(
+        self, kind: CheckpointMutationKind = "other"
+    ) -> AsyncIterator[DataPlaneMutationCut]:
+        """Yield one task-local live cut after any active checkpoint exits."""
+        if kind not in CHECKPOINT_MUTATION_KINDS:
+            raise ValueError(
+                f"unknown checkpoint mutation kind {kind!r}; expected one of "
+                f"{CHECKPOINT_MUTATION_KINDS!r}"
+            )
         async with self._condition:
             task = self._current_task()
-            await self._condition.wait_for(lambda: not self._checkpoint_active)
+            wait_started: Optional[float] = None
+            if self._checkpoint_active:
+                wait_started = time.monotonic()
+                self._waiting_mutations += 1
+                self._max_waiting_mutations = max(
+                    self._max_waiting_mutations, self._waiting_mutations
+                )
+            try:
+                await self._condition.wait_for(lambda: not self._checkpoint_active)
+            finally:
+                if wait_started is not None:
+                    self._waiting_mutations -= 1
+                    self._blocked_by_kind[kind] += 1
+                    self._wait_durations_s.append(time.monotonic() - wait_started)
             self._active_mutations += 1
             self._section_holders.add(task)
             cut = DataPlaneMutationCut(self)
@@ -272,6 +389,25 @@ class DataPlaneCheckpointBarrier:
                 self._mutation_version += 1
                 if self._active_mutations == 0:
                     self._condition.notify_all()
+
+    async def drain_telemetry(self) -> DataPlaneCheckpointBarrierTelemetry:
+        """Return and reset interval waits while preserving current state."""
+        async with self._condition:
+            telemetry = DataPlaneCheckpointBarrierTelemetry(
+                blocked_by_kind={
+                    kind: self._blocked_by_kind.get(kind, 0)
+                    for kind in CHECKPOINT_MUTATION_KINDS
+                },
+                wait_durations_s=tuple(self._wait_durations_s),
+                active_mutations=self._active_mutations,
+                waiting_mutations=self._waiting_mutations,
+                max_waiting_mutations=self._max_waiting_mutations,
+                checkpoint_active=self._checkpoint_active,
+            )
+            self._blocked_by_kind.clear()
+            self._wait_durations_s.clear()
+            self._max_waiting_mutations = self._waiting_mutations
+            return telemetry
 
     @asynccontextmanager
     async def checkpoint(self) -> AsyncIterator[DataPlaneMutationCut]:
@@ -638,7 +774,7 @@ class ReplayBufferImpl(ReplayBufferProtocol):
     def save_to_path(self, path: str) -> int:
         """Serialize inside the actor without materializing the buffer on the driver."""
         state = self.state_dict()
-        torch.save(state, path)
+        save_checkpoint_object(state, path)
         num_trajectories = len(state["trajectories"])
         del state
         gc.collect()
@@ -664,7 +800,7 @@ class ReplayBufferImpl(ReplayBufferProtocol):
             groups that survived filtering — what a frontier-aligned resume
             must not regenerate).
         """
-        state = torch.load(path, weights_only=False)
+        state = load_checkpoint_object(path, weights_only=False)
         saved_task_indices = [
             int(trajectory[NEMO_GYM_TASK_INDEX_KEY])
             for trajectory in state.get("trajectories", [])
@@ -742,6 +878,22 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                     f"trajectory_versions={len(trajectory_versions)}, "
                     f"target_weight_versions={len(target_weight_versions)}"
                 )
+
+            # Checkpoints written before taskset attribution hold only flat rows,
+            # whose attribution is the agent name. Restore the column so these
+            # batches merge with newly collected ones in from_batches.
+            for trajectory in trajectories:
+                batch = (
+                    trajectory.get("batch") if isinstance(trajectory, dict) else None
+                )
+                if (
+                    batch is not None
+                    and "agent_ref" in batch
+                    and "attribution_key" not in batch
+                ):
+                    batch["attribution_key"] = [
+                        ref["name"] for ref in batch["agent_ref"]
+                    ]
 
             if "max_size" in state and state["max_size"] != self.max_size:
                 print(
@@ -948,8 +1100,12 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         num_prompts_per_step: int,
         max_age_steps: int | None = None,
     ) -> int:
-        """Return additional trajectories needed for ``target_step``."""
+        """Return additional trajectories needed for an unconsumed ``target_step``."""
         with self._lock:
+            # Training may consume the target after the collector reads the
+            # frontier. An empty consumed target must not become new work.
+            if target_step <= self.last_target_weight_already_generated:
+                return 0
             current_count = self._count_for_target(target_step, max_age_steps)
             return max(0, num_prompts_per_step - current_count)
 
@@ -1027,6 +1183,8 @@ class TQReplayBuffer:
         *,
         pad_value_dict: Mapping[str, int],
         include_message_violation_fields: bool,
+        per_token_multimodal_fields: tuple[str, ...] = (),
+        policy_failure_kinds: Collection[str] | None = None,
         staging_partition_id: Optional[str] = None,
         require_routed_experts: bool = False,
     ):
@@ -1034,6 +1192,9 @@ class TQReplayBuffer:
         self._partition_id = partition_id
         self._pad_value_dict = dict(pad_value_dict)
         self._include_message_violation_fields = include_message_violation_fields
+        self._per_token_multimodal_fields = per_token_multimodal_fields
+        # grpo.masked_reward_policy=exclude_infra only; see record_to_train_batch.
+        self._policy_failure_kinds = policy_failure_kinds
         # Token-capture mode only: the staging partition whose per-call delta
         # rows `remove` must clear alongside the canonical rows. None on the
         # legacy path.
@@ -1050,9 +1211,9 @@ class TQReplayBuffer:
         self._rollout_ids_list: list[Optional[list[str]]] = []
         self._staging_keys_list: list[Optional[list[str]]] = []
         self._data_plane_checkpoint_barrier: Optional[DataPlaneCheckpointBarrier] = None
-        self._post_write_enricher: Optional[
-            Callable[[KVBatchMeta, PromptGroupRecord], Awaitable[KVBatchMeta]]
-        ] = None
+        self._post_write_enrichers: list[
+            Callable[[KVBatchMeta, Optional[dict[str, Any]]], Awaitable[KVBatchMeta]]
+        ] = []
         # Sampler selection removes ready slots from the live replay index but
         # deliberately leaves their rows in TQ until optimizer completion.
         # Retain their metadata here so a periodic checkpoint can make an open
@@ -1079,12 +1240,14 @@ class TQReplayBuffer:
             raise RuntimeError("data-plane checkpoint barrier is not configured")
         return self._data_plane_checkpoint_barrier
 
-    def set_post_write_enricher(
+    def add_post_write_enricher(
         self,
-        enricher: Callable[[KVBatchMeta, PromptGroupRecord], Awaitable[KVBatchMeta]],
+        enricher: Callable[
+            [KVBatchMeta, Optional[dict[str, Any]]], Awaitable[KVBatchMeta]
+        ],
     ) -> None:
-        """Install the required enrichment stage run before slots become ready."""
-        self._post_write_enricher = enricher
+        """Append a required enrichment stage run, in order, before slots become ready."""
+        self._post_write_enrichers.append(enricher)
 
     @property
     def group_ids(self) -> tuple[str, ...]:
@@ -1169,7 +1332,24 @@ class TQReplayBuffer:
             record,
             pad_value_dict=self._pad_value_dict,
             include_message_violation_fields=self._include_message_violation_fields,
+            per_token_multimodal_fields=self._per_token_multimodal_fields,
+            policy_failure_kinds=self._policy_failure_kinds,
         )
+        rollout_metrics = dict(record.rollout_metrics)
+        if self._policy_failure_kinds is not None:
+            from nemo_rl.experience.rollouts import infra_failure_flags
+
+            # grpo.masked_reward_policy=exclude_infra: the same rows
+            # record_to_train_batch just gave a sample_mask of 0.
+            rollout_metrics["infra_failure_sample_rate"] = (
+                infra_failure_flags(
+                    (c.env_extras for c in record.completions),
+                    self._policy_failure_kinds,
+                )
+                .float()
+                .mean()
+                .item()
+            )
         sample_ids, fields, tags = pack_payload(
             train_batch,
             weight_version=start_weight_version,
@@ -1184,7 +1364,7 @@ class TQReplayBuffer:
                 "the async message-log flattening path."
             )
         trace_rollout_payload(keys=sample_ids, data=train_batch)
-        async with self._data_plane_checkpoint_barrier.mutation() as cut:
+        async with self._data_plane_checkpoint_barrier.mutation("group_commits") as cut:
             try:
                 await call_data_plane(
                     self._dp_client,
@@ -1203,17 +1383,17 @@ class TQReplayBuffer:
                     sample_ids=list(sample_ids),
                     fields=list(fields.keys()),
                     sequence_lengths=[int(s) for s in lengths.tolist()],
-                    extra_info={ROLLOUT_METRICS: [dict(record.rollout_metrics)]},
+                    extra_info={ROLLOUT_METRICS: [rollout_metrics]},
                     tags=[dict(t) for t in tags],
                 )
 
-                if self._post_write_enricher is not None:
-                    try:
-                        meta = await self._post_write_enricher(meta, record)
-                    except Exception as error:
-                        raise PostWriteEnrichmentError(
-                            f"post-write enrichment failed for group_id={group_id!r}"
-                        ) from error
+                try:
+                    for enricher in self._post_write_enrichers:
+                        meta = await enricher(meta, record.extra_env_info)
+                except Exception as error:
+                    raise PostWriteEnrichmentError(
+                        f"post-write enrichment failed for group_id={group_id!r}"
+                    ) from error
 
                 try:
                     idx = self._group_ids.index(group_id)
@@ -1264,7 +1444,9 @@ class TQReplayBuffer:
                 "TQReplayBuffer must be bound to the controller data-plane "
                 "checkpoint barrier before removing a group"
             )
-        async with self._data_plane_checkpoint_barrier.mutation() as cut:
+        async with self._data_plane_checkpoint_barrier.mutation(
+            "group_removals"
+        ) as cut:
             return await self._remove_groups_unlocked(
                 cut, [group_id], clear_data_plane=remove_in_dp
             )
@@ -1305,11 +1487,13 @@ class TQReplayBuffer:
         group_max_wv: int,
         *,
         staging_keys: Optional[list[str]] = None,
+        extra_env_info: Optional[dict[str, Any]] = None,
     ) -> KVBatchMeta:
         """Mark a slot ready from finalizer output (token-capture mode).
 
         Unlike :meth:`commit`, the canonical rows are already in TQ — the
-        finalizer tensorized and put them — so this only fills the slot.
+        finalizer tensorized and put them — so enrich them before filling the slot.
+        The caller owns canonical/staging cleanup if enrichment fails or is cancelled.
         The slot's effective version is the group's OLDEST call version
         (``group_min_wv``): staleness accounting stays conservative when a
         rollout straddles a refit.
@@ -1322,6 +1506,7 @@ class TQReplayBuffer:
             group_max_wv: Newest weight version any call in the group used.
             staging_keys: The group's staged delta keys, recorded so
                 :meth:`remove` can clear the staging partition too.
+            extra_env_info: Original prompt environment metadata for teacher routing.
 
         Raises:
             ValueError: group_id has no live slot (removed or never reserved).
@@ -1358,6 +1543,23 @@ class TQReplayBuffer:
                     f"provided={sorted(provided_staging_keys)!r}, "
                     f"planned={sorted(plan_cleanup_keys)!r}"
                 )
+        if self._post_write_enrichers:
+            try:
+                for enricher in self._post_write_enrichers:
+                    meta = await enricher(meta, extra_env_info)
+            except Exception as error:
+                raise PostWriteEnrichmentError(
+                    f"post-write enrichment failed for group_id={group_id!r}"
+                ) from error
+            # Enrichment awaits teacher inference. Other group removals can shift
+            # the slot index, or evict this group, while that work is in flight.
+            try:
+                idx = self._group_ids.index(group_id)
+            except ValueError:
+                raise ValueError(
+                    f"TQReplayBuffer.commit_finalized: group {group_id} was evicted "
+                    "during enrichment"
+                ) from None
         self.meta_list[idx] = meta
         self.start_weight_list[idx] = group_min_wv
         self.end_weight_list[idx] = group_max_wv
@@ -1435,7 +1637,9 @@ class TQReplayBuffer:
         # removal may shift every list index while this task waits for the barrier
         # or for DataPlane cleanup.
         drop_group_ids = [self._group_ids[i] for i in drop_idxs]
-        async with self._data_plane_checkpoint_barrier.mutation() as cut:
+        async with self._data_plane_checkpoint_barrier.mutation(
+            "group_removals"
+        ) as cut:
             return await self._remove_groups_unlocked(
                 cut, drop_group_ids, clear_data_plane=remove_in_dp
             )
@@ -1458,14 +1662,17 @@ class TQReplayBuffer:
                 "TQReplayBuffer must be bound to the controller data-plane "
                 "checkpoint barrier before claiming groups for training"
             )
-        claim_idxs = sorted(idxs, reverse=True)
-        if claim_idxs[0] >= len(self.meta_list):
+        if max(idxs) >= len(self.meta_list):
             raise IndexError(
                 "TQReplayBuffer.claim_for_training: indices out of range: "
-                f"{claim_idxs[0]}; size={len(self.meta_list)}"
+                f"{max(idxs)}; size={len(self.meta_list)}"
             )
-        claim_group_ids = [self._group_ids[i] for i in claim_idxs]
-        async with self._data_plane_checkpoint_barrier.mutation() as cut:
+        # Preserve sampler order in the checkpoint-visible training claims.
+        # _remove_groups_unlocked sorts list slots separately for safe deletion.
+        claim_group_ids = [self._group_ids[i] for i in idxs]
+        async with self._data_plane_checkpoint_barrier.mutation(
+            "group_removals"
+        ) as cut:
             return await self._remove_groups_unlocked(
                 cut,
                 claim_group_ids,
@@ -1474,7 +1681,7 @@ class TQReplayBuffer:
             )
 
     def training_owned_replay_groups(self) -> list[TQReplayGroupMetadata]:
-        """Return metadata for canonical rows owned by the open train step."""
+        """Return open-step canonical metadata in sampler selection order."""
         return copy.deepcopy(list(self._training_claims.values()))
 
     def training_owned_group_ids(self) -> set[str]:
@@ -1605,7 +1812,7 @@ class TQReplayBuffer:
         self,
         *,
         saved_capacity: int,
-        additional_groups: Optional[list[TQReplayGroupMetadata]] = None,
+        already_claimed_groups: Optional[list[TQReplayGroupMetadata]] = None,
     ) -> TQReplayMetadataState:
         """Capture the controller index for ready groups without tensor payloads.
 
@@ -1620,17 +1827,41 @@ class TQReplayBuffer:
         not required to originate specifically from :meth:`commit`.
         The advantage stage also takes a mutation slot because the periodic
         checkpoint pump runs concurrently with ``_train_pump``.
-        In-flight reservations are intentionally omitted. ``additional_groups``
+        In-flight reservations are intentionally omitted. ``already_claimed_groups``
         is used by periodic snapshots to re-index rows claimed by an unfinished
-        streamed optimizer step.
+        streamed optimizer step. These groups are saved first, in selection
+        order, ahead of the waiting ready groups.
         """
         groups: list[TQReplayGroupMetadata] = []
+        existing_group_ids: set[str] = set()
+        existing_sample_ids: set[str] = set()
+
+        def append_group(entry: TQReplayGroupMetadata) -> None:
+            group_id = entry["group_id"]
+            if group_id in existing_group_ids:
+                raise ValueError(f"replay metadata duplicates group_id={group_id!r}")
+            duplicate_sample_ids = existing_sample_ids.intersection(
+                entry["meta"].sample_ids
+            )
+            if duplicate_sample_ids:
+                raise ValueError(
+                    "replay metadata duplicates sample IDs: "
+                    f"{sorted(duplicate_sample_ids)!r}"
+                )
+            groups.append(entry)
+            existing_group_ids.add(group_id)
+            existing_sample_ids.update(entry["meta"].sample_ids)
+
+        # Save the interrupted batch ahead of groups still waiting for training.
+        for group in already_claimed_groups or []:
+            append_group(copy.deepcopy(group))
+
         for i, ready in enumerate(self.ready_list):
             if not ready:
                 continue
             meta = self.meta_list[i]
             assert meta is not None  # commit sets meta before ready=True
-            groups.append(
+            append_group(
                 {
                     "meta": meta,
                     "start_weight": self.start_weight_list[i],
@@ -1639,27 +1870,6 @@ class TQReplayBuffer:
                     "group_id": self._group_ids[i],
                 }
             )
-        existing_group_ids = {group["group_id"] for group in groups}
-        existing_sample_ids = {
-            sample_id for group in groups for sample_id in group["meta"].sample_ids
-        }
-        for group in additional_groups or []:
-            group_id = group["group_id"]
-            if group_id in existing_group_ids:
-                raise ValueError(
-                    f"additional replay metadata duplicates group_id={group_id!r}"
-                )
-            duplicate_sample_ids = existing_sample_ids.intersection(
-                group["meta"].sample_ids
-            )
-            if duplicate_sample_ids:
-                raise ValueError(
-                    "additional replay metadata duplicates sample IDs: "
-                    f"{sorted(duplicate_sample_ids)!r}"
-                )
-            groups.append(copy.deepcopy(group))
-            existing_group_ids.add(group_id)
-            existing_sample_ids.update(group["meta"].sample_ids)
         return {
             "schema_version": REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
             "storage": REPLAY_BUFFER_METADATA_STORAGE,
@@ -1697,8 +1907,8 @@ class TQReplayBuffer:
             expected_partition_id: Partition this buffer writes to; must
                 match the envelope.
             expected_group_size: num_generations_per_prompt; every group must
-                hold exactly this many rows (a changed group size silently
-                breaks the group-relative baseline).
+                hold exactly this many logical responses. Forest responses may span
+                multiple rows, with additional ownerless execution padding.
             expected_manifest_digest: Digest returned by the matching native
                 TQ checkpoint load. It must match the replay metadata file.
 
@@ -1774,8 +1984,9 @@ class TQReplayBuffer:
             num_lengths = (
                 len(meta.sequence_lengths) if meta.sequence_lengths is not None else -1
             )
-            if not (
-                len(meta.sample_ids) == num_tags == num_lengths == expected_group_size
+            logical = has_logical_owners(meta)
+            if not (len(meta.sample_ids) == num_tags == num_lengths) or (
+                not logical and len(meta.sample_ids) != expected_group_size
             ):
                 raise ValueError(
                     "Replay buffer checkpoint group misaligned: "
@@ -1783,6 +1994,15 @@ class TQReplayBuffer:
                     f"sequence_lengths={num_lengths}, "
                     f"expected_group_size={expected_group_size}"
                 )
+            if logical:
+                owners = validate_logical_owner_metadata(
+                    meta, expected_group_size=expected_group_size
+                )
+                if set(owners) != {group["group_id"]}:
+                    raise ValueError(
+                        "Forest replay group_id disagrees with owner metadata: "
+                        f"group_id={group['group_id']!r}, owners={sorted(set(owners))}"
+                    )
             for sid in meta.sample_ids:
                 if sid in seen_sample_ids:
                     raise ValueError(

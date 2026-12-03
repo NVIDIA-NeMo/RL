@@ -13,13 +13,16 @@
 # limitations under the License.
 
 
+import copy
 import hashlib
 import json
 import os
 import warnings
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import ray
 import torch
@@ -29,8 +32,10 @@ from megatron.bridge.training.post_training.checkpointing import (
     load_modelopt_state,
 )
 from megatron.core.utils import unwrap_model
+from modelopt.torch.quantization.nn import AnyQuantizer
 from modelopt.torch.quantization.nn.modules.quant_module import QuantModule
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
+from modelopt.torch.quantization.utils import apply_without_qdq
 
 import nemo_rl.models.policy.workers.megatron_policy_worker as megatron_policy_worker
 from nemo_rl.modelopt.models.policy.workers.utils import (
@@ -40,14 +45,14 @@ from nemo_rl.modelopt.models.policy.workers.utils import (
     quantize_model,
     symlink_pre_quantized_model,
 )
-from nemo_rl.modelopt.utils import (
-    MODELOPT_REAL_QUANT_ZMQ_TIMEOUT_MS,
-    resolve_nvfp4_real_quant_mode,
-)
+from nemo_rl.modelopt.utils import MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
 from nemo_rl.models.policy.utils import get_runtime_env_for_policy_worker
 from nemo_rl.models.policy.workers.megatron_policy_worker import (
     MegatronPolicyWorkerImpl,
 )
+
+if TYPE_CHECKING:
+    from megatron.bridge.models.conversion.modelopt_utils import ModelOptExportPlan
 
 
 def _quant_checkpoint_cache_suffix(config: Mapping[str, object]) -> str:
@@ -151,8 +156,12 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
         """Use a longer timeout only for ModelOpt real-quant refits."""
         super().maybe_init_zmq()
         if self._use_real_quant_refit():
-            self.zmq_socket.setsockopt(zmq.SNDTIMEO, MODELOPT_REAL_QUANT_ZMQ_TIMEOUT_MS)
-            self.zmq_socket.setsockopt(zmq.RCVTIMEO, MODELOPT_REAL_QUANT_ZMQ_TIMEOUT_MS)
+            self.zmq_socket.setsockopt(
+                zmq.SNDTIMEO, MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
+            )
+            self.zmq_socket.setsockopt(
+                zmq.RCVTIMEO, MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
+            )
 
     def __init__(self, config, *args, **kwargs):
         """Initialize the MegatronQuantPolicyWorker."""
@@ -184,6 +193,18 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
         )
         self._pre_load_checkpoint_hook = self._restore_modelopt_state_pre_load
         super().__init__(config, *args, **kwargs)
+
+        # Rendezvous on CPU after each export group so every policy rank enters
+        # the next model-parallel task in the same order.
+        self._real_quant_refit_sync_group: torch.distributed.ProcessGroup | None = None
+        if self._use_real_quant_refit() and torch.distributed.get_world_size() > 1:
+            sync_group = torch.distributed.new_group(
+                backend="gloo",
+                timeout=timedelta(milliseconds=MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS),
+            )
+            # Every rank joins, so new_group never returns NON_GROUP_MEMBER here.
+            assert isinstance(sync_group, torch.distributed.ProcessGroup)
+            self._real_quant_refit_sync_group = sync_group
 
         if hasattr(self, "reference_state_dict"):
             for name, item in self.model.state_dict().items():
@@ -304,8 +325,8 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             load_modelopt_state(unwrapped_model, model_path)
 
     @contextmanager
-    def hide_tensor_quantizers(self):
-        """Context manager that temporarily hides TensorQuantizer modules from module iteration."""
+    def hide_quantizers(self):
+        """Temporarily hide ModelOpt quantizers from DDP module iteration."""
         from megatron.core.distributed import DistributedDataParallel
 
         if not isinstance(self.model, DistributedDataParallel):
@@ -317,7 +338,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
 
         def filtered_named_modules(*args, **kwargs):
             for name, module in original_named_modules(*args, **kwargs):
-                if not isinstance(module, TensorQuantizer):
+                if not isinstance(module, AnyQuantizer):
                     yield name, module
 
         try:
@@ -327,13 +348,13 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             inner_module.named_modules = original_named_modules
 
     def enable_forward_pre_hook(self):
-        """Enable forward pre-hook, hiding TensorQuantizer modules."""
-        with self.hide_tensor_quantizers():
+        """Enable forward pre-hook, hiding ModelOpt quantizers."""
+        with self.hide_quantizers():
             super().enable_forward_pre_hook()
 
     def disable_forward_pre_hook(self, param_sync=True):
-        """Disable forward pre-hook, hiding TensorQuantizer modules."""
-        with self.hide_tensor_quantizers():
+        """Disable forward pre-hook, hiding ModelOpt quantizers."""
+        with self.hide_quantizers():
             super().disable_forward_pre_hook(param_sync=param_sync)
 
     @contextmanager
@@ -452,84 +473,117 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             return super().save_checkpoint(*args, **kwargs)
 
     def _use_real_quant_refit(self) -> bool:
-        generation_cfg = self.cfg["generation"]
+        generation_cfg = self.cfg.get("generation")
         return (
-            generation_cfg["backend"] == "vllm"
-            and generation_cfg.get("quant_cfg") is not None
+            generation_cfg is not None
+            and generation_cfg["backend"] == "vllm"
             and bool(generation_cfg.get("real_quant"))
         )
 
-    def _get_real_quant_mode(self) -> str:
-        """Resolve and cross-check the training and rollout quantization modes."""
-        cached_mode = getattr(self, "_real_quant_mode", None)
-        if cached_mode is not None:
-            return cached_mode
-
-        policy_quant_cfg = self.cfg.get("quant_cfg")
-        generation_quant_cfg = self.cfg["generation"].get("quant_cfg")
-        policy_mode = resolve_nvfp4_real_quant_mode(policy_quant_cfg)
-        generation_mode = resolve_nvfp4_real_quant_mode(generation_quant_cfg)
-        if policy_mode != generation_mode:
-            raise ValueError(
-                "Real-quant refit requires matching policy and generation "
-                f"quantization modes, got {policy_mode} from {policy_quant_cfg!r} "
-                f"and {generation_mode} from {generation_quant_cfg!r}."
+    def _build_refit_conversion_tasks(
+        self, *, exclude_param_patterns: tuple[str, ...] = ()
+    ) -> list:
+        if not self._use_real_quant_refit():
+            # Fake refit folds weights locally; only input/KV amax need HF mappings.
+            return super()._build_refit_conversion_tasks(
+                exclude_param_patterns=("*weight_quantizer*", *exclude_param_patterns)
             )
-        self._real_quant_mode = policy_mode
-        return policy_mode
+
+        return self._get_modelopt_export_plan().conversion_tasks
+
+    def _get_modelopt_export_plan(self) -> "ModelOptExportPlan":
+        plan = getattr(self, "_modelopt_export_plan", None)
+        if plan is not None:
+            return plan
+
+        from megatron.bridge.models.conversion.modelopt_utils import (
+            check_exportable_quantizers,
+        )
+
+        from nemo_rl.models.megatron.draft import draft_model_detached
+
+        # The canonical planner reads scales from the owning weights and excludes
+        # quantizer modules before Bridge validates the HF parameter mappings.
+        with draft_model_detached([self.model]):
+            # Fail instead of rolling out without quantizers the export drops (e.g. KV cache).
+            check_exportable_quantizers([self.model])
+            plan = self.megatron_bridge.build_hf_modelopt_export_plan([self.model])
+        self._modelopt_export_plan = plan
+        return plan
+
+    def get_real_quantization_config(self) -> dict:
+        """Return the canonical ModelOpt deployment config for vLLM."""
+        if not self._use_real_quant_refit():
+            raise RuntimeError("Real-quant refit is not enabled")
+        vllm_cfg = self.cfg["generation"]["vllm_cfg"]
+        if vllm_cfg["kv_cache_dtype"] != "auto":
+            raise ValueError(
+                "ModelOpt real-quant refit currently requires "
+                "generation.vllm_cfg.kv_cache_dtype=auto"
+            )
+        if self.draft_model is not None:
+            raise NotImplementedError(
+                "ModelOpt real-quant refit does not support speculative draft weights"
+            )
+        return copy.deepcopy(self._get_modelopt_export_plan().quantization_config)
+
+    def _iter_real_quant_refit_groups(
+        self,
+        kv_scales: dict[str, float] | None = None,
+    ) -> Generator[tuple[tuple[str, torch.Tensor], ...], None, None]:
+        """Export collective-complete ModelOpt deployment tensor groups."""
+        if kv_scales:
+            raise ValueError("Real-quant refit does not support KV-cache scale sync")
+        generation_cfg = self.cfg["generation"]
+        export_cpu_offload = generation_cfg["real_quant_export_cpu_offload"]
+        plan = self._get_modelopt_export_plan()
+        groups = self.megatron_bridge.export_hf_weight_groups_modelopt(
+            [self.model],
+            cpu=export_cpu_offload,
+            show_progress=False,
+            export_plan=plan,
+        )
+        # Every rank must finish consuming a group before any rank exports the next.
+        self._sync_real_quant_refit()
+        for group in groups:
+            yield group
+            del group  # release this group before the next one is exported
+            self._sync_real_quant_refit()
+
+    def _sync_real_quant_refit(self) -> None:
+        if self._real_quant_refit_sync_group is not None:
+            torch.distributed.monitored_barrier(
+                group=self._real_quant_refit_sync_group,
+                timeout=timedelta(milliseconds=MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS),
+                wait_all_ranks=True,
+            )
 
     def _iter_real_quant_refit_params(
         self,
         kv_scales: dict[str, float] | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """Export packed NVFP4 weights and scales for real-quant vLLM rollout."""
-        from nemo_rl.modelopt.utils import DEFAULT_NVFP4_IGNORE
+        """Export canonical ModelOpt deployment tensors for non-IPC transports."""
+        for group in self._iter_real_quant_refit_groups(kv_scales):
+            yield from group
+            del group  # release this group before the next one is exported
 
-        generation_cfg = self.cfg["generation"]
-        vllm_cfg = generation_cfg["vllm_cfg"]
-        ignore = generation_cfg.get("real_quant_ignore")
-        if ignore is None:
-            ignore = DEFAULT_NVFP4_IGNORE
-        mode = self._get_real_quant_mode()
-        export_cpu_offload = generation_cfg["real_quant_export_cpu_offload"]
-        yield from self.megatron_bridge.export_hf_weights_modelopt(
-            [self.model],
-            quant_mode="nvfp4" if mode == "w4a4" else "w4a16_nvfp4",
-            cpu=export_cpu_offload,
-            show_progress=False,
-            conversion_tasks=self.refit_conversion_tasks,
-            ignore_patterns=ignore,
+    @torch.no_grad()
+    def stream_weights_via_ipc_zmq(self, buffer_size_bytes=0, kv_scales=None) -> None:
+        if not self._use_real_quant_refit():
+            return super().stream_weights_via_ipc_zmq(buffer_size_bytes, kv_scales)
+
+        self.maybe_init_zmq()
+
+        from nemo_rl.models.policy.utils import stream_weights_via_ipc_zmq_impl
+
+        stream_weights_via_ipc_zmq_impl(
+            params_generator=self._iter_real_quant_refit_groups(kv_scales),
+            buffer_size_bytes=buffer_size_bytes,
+            zmq_socket=self.zmq_socket,
+            rank=self.rank,
+            worker_name=str(self),
+            drain_between_groups=True,
         )
-
-        if self.draft_model is not None:
-            from nemo_rl.models.megatron.draft import export_eagle_weights_to_hf
-
-            for name, tensor in export_eagle_weights_to_hf(self.draft_model):
-                yield f"draft.{name}", tensor
-
-        if not vllm_cfg["kv_cache_dtype"].startswith("fp8"):
-            return
-
-        from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
-            get_vllm_qkv_scale_names,
-        )
-
-        keys: list[str] = []
-        for layer_idx in range(self.megatron_bridge.transformer_config.num_layers):
-            keys.extend(get_vllm_qkv_scale_names(layer_idx).values())
-
-        for param_name in keys:
-            scale_value = (
-                kv_scales[param_name] if kv_scales and param_name in kv_scales else 1.0
-            )
-            yield (
-                param_name,
-                torch.tensor(
-                    scale_value,
-                    dtype=torch.float32,
-                    device="cuda",
-                ).reshape(1),
-            )
 
     @staticmethod
     def _find_weight_quantizer(
@@ -603,7 +657,12 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 if name not in existing_names:
                     yield name, amax
 
-    def _iter_params_with_optional_kv_scales(self, kv_scales=None):
+    def _iter_params_with_optional_kv_scales(
+        self,
+        kv_scales: dict[str, float] | None = None,
+        conversion_tasks=None,
+        include_draft: bool = True,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Pre-fold weights on-the-fly via lazy proxy tasks.
 
         Wraps each conversion task so that reading task.param_weight returns
@@ -616,6 +675,10 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 with context about which parameter caused the failure.
         """
         if self._use_real_quant_refit():
+            if conversion_tasks is not None:
+                raise NotImplementedError(
+                    "ModelOpt real-quant refit does not support filtered conversion tasks"
+                )
             yield from self._iter_real_quant_refit_params(kv_scales)
             return
 
@@ -632,7 +695,15 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 if w is None:
                     return None
                 try:
-                    return self._wq(w.float()).to(w.dtype)
+                    rows = getattr(
+                        self._task.megatron_module,
+                        "_modelopt_unquantized_output_rows",
+                        None,
+                    )
+                    folded = self._wq(w.float()).to(w.dtype, copy=rows is not None)
+                    if rows is not None:
+                        folded[rows] = apply_without_qdq(self._wq, w[rows]).to(w.dtype)
+                    return folded
                 except Exception as e:
                     raise RuntimeError(
                         f"Failed to apply weight quantizer for param "
@@ -642,9 +713,11 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             def __getattr__(self, name):
                 return getattr(self._task, name)
 
+        if conversion_tasks is None:
+            conversion_tasks = self.refit_conversion_tasks
         folded_tasks = []
         skipped_fold = []
-        for task in self.refit_conversion_tasks:
+        for task in conversion_tasks:
             matched_wq = self._find_weight_quantizer(
                 task.megatron_module, task.param_weight
             )
@@ -666,17 +739,19 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 f"that share a module with weight_quantizer: {skipped_fold[:5]}"
             )
 
-        original_tasks = self.refit_conversion_tasks
-        self.refit_conversion_tasks = folded_tasks
         try:
             yielded_names = set()
-            for name, tensor in super()._iter_params_with_optional_kv_scales(kv_scales):
+            for name, tensor in super()._iter_params_with_optional_kv_scales(
+                kv_scales,
+                conversion_tasks=folded_tasks,
+                include_draft=include_draft,
+            ):
                 if "weight_quantizer" in name:
                     continue
                 yielded_names.add(name)
                 yield name, tensor
             yield from self._iter_input_quantizer_amax_params(
-                original_tasks,
+                conversion_tasks,
                 yielded_names,
             )
         except RuntimeError:
@@ -688,5 +763,3 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 f"{skipped_fold[:5] if skipped_fold else 'none'}. "
                 f"Cause: {e}"
             ) from e
-        finally:
-            self.refit_conversion_tasks = original_tasks

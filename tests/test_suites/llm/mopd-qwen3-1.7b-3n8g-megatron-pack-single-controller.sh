@@ -26,6 +26,7 @@ MAX_STEPS=5
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
 NUM_MINUTES=18
 USES_SANDBOX=1
+USES_OPENSANDBOX=1
 USE_GYM_CONTAINER=true
 # ===== END CONFIG =====
 
@@ -43,6 +44,7 @@ uv run examples/run_grpo_single_controller.py \
     logger.tensorboard_enabled=True \
     checkpointing.enabled=False \
     checkpointing.checkpoint_dir=$CKPT_DIR \
+    data_plane.observability.verify_tensor_hash=True \
     "$@" \
     2>&1 | tee $RUN_LOG
 
@@ -55,7 +57,9 @@ if [[ $(jq 'to_entries | .[] | select(.key == "train/token_mult_prob_error") | .
         'max(data["train/on_policy_distillation/teacher_batches"]) > 0' \
         'max(data["train/on_policy_distillation/teacher_samples"]) > 0' \
         'max(data["train/on_policy_distillation/teacher_model_unique"]) == 1' \
-        'max(data["train/on_policy_distillation/adv_std"]) < 0.01'
+        'max(data["train/on_policy_distillation/adv_std"]) < 0.01' \
+        'max({**data.get("data_plane/cluster/step/hash/mismatches", {}), **data.get("data_plane/driver/step/hash/mismatches", {})}) == 0' \
+        'max({**data.get("data_plane/cluster/step/hash/rows_checked", {}), **data.get("data_plane/driver/step/hash/rows_checked", {})}) > 0'
 
     rm -rf "$CKPT_DIR"
 fi

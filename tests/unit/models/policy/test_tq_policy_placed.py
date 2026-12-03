@@ -19,7 +19,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import GLOBAL_FORWARD_PAD_SEQLEN
+from nemo_rl.data_plane.schema import (
+    GLOBAL_FORWARD_PAD_SEQLEN,
+    MICRO_BATCH_INDICES,
+    MICRO_BATCH_LENGTHS,
+)
 from nemo_rl.models.policy.tq_policy import TQPolicy
 
 
@@ -36,8 +40,13 @@ def _meta(rank: int, fields: list[str]) -> KVBatchMeta:
 
 def _policy() -> tuple[TQPolicy, MagicMock]:
     policy = object.__new__(TQPolicy)
-    policy.cfg = {"train_global_batch_size": 4, "train_micro_batch_size": 1}
+    policy.cfg = {
+        "train_global_batch_size": 4,
+        "train_micro_batch_size": 1,
+        "make_sequence_length_divisible_by": 1,
+    }
     policy._router_replay_enabled = False
+    policy._opd_full_field = None  # opd_full off, as __init__ leaves it
     policy.flops_tracker = None
     policy.sharding_annotations = MagicMock()
     policy.sharding_annotations.get_axis_size.return_value = 2
@@ -91,15 +100,77 @@ def test_train_placed_microbatches_requires_one_batch_per_dp_rank() -> None:
     worker_group.run_all_workers_sharded_data.assert_not_called()
 
 
-def test_train_placed_microbatches_rejects_sequence_packing() -> None:
+@pytest.mark.parametrize("producer_multiple,expected_length", [(1, 2368), (96, 2496)])
+def test_placed_metadata_honors_model_and_producer_alignment(
+    producer_multiple, expected_length
+) -> None:
     policy, worker_group = _policy()
-    policy.use_sequence_packing = True
-    policy.sequence_packing_args = {"algorithm": "modified_first_fit_decreasing"}
-    policy.cfg["sequence_packing"] = {"train_mb_tokens": 4096}
+    policy.cfg["make_sequence_length_divisible_by"] = 64
+    dp_metas = [_meta(0, ["input_ids"]), _meta(1, ["input_ids"])]
+    for meta in dp_metas:
+        meta.sequence_lengths = [2200, 2336]
+        meta.extra_info["pad_to_multiple"] = producer_multiple
+        meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] = 4096
+    policy.train_placed_microbatches(dp_metas)
+    dispatched = worker_group.run_all_workers_sharded_data.call_args.kwargs["meta"]
+    assert [meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] for meta in dispatched] == [
+        expected_length,
+        expected_length,
+    ]
+    assert all(meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] == 4096 for meta in dp_metas)
 
-    with pytest.raises(ValueError, match="fixed batches only"):
+
+def test_train_placed_microbatches_rejects_dynamic_batching() -> None:
+    policy, worker_group = _policy()
+    policy.use_dynamic_batches = True
+    policy.dynamic_batching_args = {}
+    policy.cfg["dynamic_batching"] = {"train_mb_tokens": 4096}
+
+    with pytest.raises(ValueError, match="dynamic batching"):
         policy.train_placed_microbatches(
             [_meta(0, ["input_ids"]), _meta(1, ["input_ids"])]
         )
 
     worker_group.run_all_workers_sharded_data.assert_not_called()
+
+
+def test_train_placed_microbatches_requires_producer_packing_shapes() -> None:
+    policy, worker_group = _policy()
+    policy.use_sequence_packing = True
+    policy.sequence_packing_args = {"algorithm": "modified_first_fit_decreasing"}
+    policy.cfg["sequence_packing"] = {"train_mb_tokens": 4096}
+
+    with pytest.raises(ValueError, match="producer microbatch shapes"):
+        policy.train_placed_microbatches(
+            [_meta(0, ["input_ids"]), _meta(1, ["input_ids"])]
+        )
+
+    worker_group.run_all_workers_sharded_data.assert_not_called()
+
+
+def test_train_placed_microbatches_accepts_producer_packing_shapes() -> None:
+    policy, worker_group = _policy()
+    policy.use_sequence_packing = True
+    policy.sequence_packing_args = {"algorithm": "modified_first_fit_decreasing"}
+    policy.cfg["sequence_packing"] = {"train_mb_tokens": 4096}
+    dp_metas = [_meta(0, ["input_ids"]), _meta(1, ["input_ids"])]
+    for meta in dp_metas:
+        meta.extra_info[MICRO_BATCH_INDICES] = [[[0, 1], [1, 2]]]
+        meta.extra_info[MICRO_BATCH_LENGTHS] = [[8, 16]]
+
+    policy.train_placed_microbatches(dp_metas)
+
+    dispatched = worker_group.run_all_workers_sharded_data.call_args.kwargs["meta"]
+    assert [meta.extra_info[MICRO_BATCH_INDICES] for meta in dispatched] == [
+        [[[0, 1], [1, 2]]],
+        [[[0, 1], [1, 2]]],
+    ]
+    assert [meta.extra_info[MICRO_BATCH_LENGTHS] for meta in dispatched] == [
+        [[8, 16]],
+        [[8, 16]],
+    ]
+    assert [meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] for meta in dispatched] == [
+        24,
+        24,
+    ]
+    assert [meta.task_name for meta in dispatched] == ["train", "train"]

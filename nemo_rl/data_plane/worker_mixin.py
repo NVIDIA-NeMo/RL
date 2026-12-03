@@ -29,30 +29,47 @@ TP=CP=PP=1) and inherit ``train`` / ``get_logprobs`` /
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections import Counter
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import numpy as np
 import torch
 
-from nemo_rl.data.llm_message_utils import attach_message_log_view
-from nemo_rl.data.multimodal_utils import PackedTensor
-from nemo_rl.data_plane.interfaces import LocalDataPlaneConfig, backend_config
+from nemo_rl.data.multimodal_utils import PER_TOKEN_MULTIMODAL_FIELDS, PackedTensor
+from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
+from nemo_rl.data_plane.codec import pad_batch
+from nemo_rl.data_plane.column_io import fetch_columns
+from nemo_rl.data_plane.interfaces import LocalDataPlaneConfig, gdr_enabled
+from nemo_rl.data_plane.observability import is_metrics_client
+from nemo_rl.data_plane.privilege_prefix import (
+    policy_view_meta,
+    prepend_privilege_prefix,
+    values_to_policy_layout,
+)
 from nemo_rl.data_plane.schema import (
     ELEM_COUNTS_PER_GB,
     GLOBAL_FORWARD_PAD_SEQLEN,
     MICRO_BATCH_INDICES,
     MICRO_BATCH_LENGTHS,
+    MICROBATCH_PADDED_FIELDS,
+    PPO_VALUE_FIELDS,
     ROUTE_PASSTHROUGH_FLAG,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_ENCODING_FIELD,
     ROUTED_EXPERTS_FIELD,
     ROUTED_EXTRAS_METADATA_FIELD,
+    SAMPLE_MASK,
     Layout,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SequencePackingArgs
-from nemo_rl.experience.route_assembly import RouteFragment, execute_route_plan
+from nemo_rl.experience.route_assembly import (
+    RouteFragment,
+    RouteLayout,
+    execute_route_plan,
+)
+from nemo_rl.telemetry.instrumentation import accepts_trace_context
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.r3_trace import trace_tq_fetch_payload
 
@@ -64,6 +81,71 @@ if TYPE_CHECKING:
     )
 
 FetchPolicy = Literal["auto", "independent", "leader_broadcast"]
+
+_ROUTE_BLOB = "_route_fragment_blob"
+_ROUTE_INDEX = "_route_fragment_index"
+
+# Per-token columns a privileged-value prefix shifts along with input_ids.
+_PRIVILEGE_SHIFT_FIELDS = tuple(sorted(PER_TOKEN_MULTIMODAL_FIELDS))
+
+
+def _pack_route_fragments(
+    plans: list[Any], fragments_by_row: list[dict[str, RouteFragment]]
+) -> tuple[torch.Tensor, np.ndarray]:
+    """Flatten the fragments each row's plan uses into one byte blob.
+
+    Returns the ``uint8`` blob (each fragment once, 8-byte aligned so it can be
+    viewed back in place) and a per-row object array of
+    ``(key, offset, nbytes, dtype, shape, encoding, extras_metadata_json)``.
+    """
+    offsets: dict[str, int] = {}
+    parts: list[torch.Tensor] = []
+    index = np.empty(len(plans), dtype=object)
+    nbytes = 0
+    for row, (plan, fragments) in enumerate(zip(plans, fragments_by_row)):
+        entries = []
+        for key in dict.fromkeys(span.staging_key for span in plan.spans):
+            if key not in fragments:
+                continue
+            fragment = fragments[key]
+            routes = fragment.routes.detach().cpu().contiguous()
+            raw = routes.view(-1).view(torch.uint8)
+            if key not in offsets:
+                pad = -nbytes % 8
+                parts += [torch.zeros(pad, dtype=torch.uint8), raw]
+                offsets[key] = nbytes + pad
+                nbytes = offsets[key] + raw.numel()
+            entries.append(
+                (
+                    key,
+                    offsets[key],
+                    raw.numel(),
+                    routes.dtype,
+                    tuple(routes.shape),
+                    fragment.encoding,
+                    fragment.extras_metadata_json,
+                )
+            )
+        index[row] = entries
+    blob = torch.cat(parts) if parts else torch.empty(0, dtype=torch.uint8)
+    return blob, index
+
+
+def _unpack_route_fragments(
+    blob: torch.Tensor, index: np.ndarray
+) -> list[dict[str, RouteFragment]]:
+    """Inverse of :func:`_pack_route_fragments`; fragments are views of ``blob``."""
+    return [
+        {
+            key: RouteFragment(
+                routes=blob[offset : offset + size].view(dtype).view(shape),
+                encoding=encoding,
+                extras_metadata_json=extras,
+            )
+            for key, offset, size, dtype, shape, encoding, extras in entries
+        }
+        for entries in index
+    ]
 
 
 def _broadcast_batched_data_dict(
@@ -78,8 +160,11 @@ def _broadcast_batched_data_dict(
     Two-phase to avoid pickling tensor payloads on the hot path: a small
     descriptor (per-key dtype/shape) ships via ``broadcast_object_list``
     first, then each tensor's data ships via ``broadcast`` on its
-    current device. The leader supplies ``data``; non-leaders pass
+    transport device. The leader supplies ``data``; non-leaders pass
     ``None`` and get an empty BatchedDataDict filled in-place.
+
+    Int16 payloads use byte views because Gloo and NCCL do not support that
+    collective dtype. This preserves the original storage without widening.
     """
     # NCCL groups can only broadcast CUDA tensors; pick the broadcast
     # device from the group backend so CPU TQ outputs are moved to GPU
@@ -87,10 +172,9 @@ def _broadcast_batched_data_dict(
     backend = torch.distributed.get_backend(group)
     bcast_device: Any = torch.cuda.current_device() if backend == "nccl" else "cpu"
 
-    # Leader-only: the flat payload of each packed field, kept from the
-    # descriptor pass so ``to_wire``'s ``torch.cat`` of the whole column runs
-    # once, not once per pass (multimodal_utils.py:203 warns about exactly this).
-    leader_flat: dict[str, torch.Tensor] = {}
+    # Leader-only: keep physical segments uncoalesced until their broadcast
+    # turn so only one packed payload is staged on the GPU at a time.
+    packed_segments: dict[str, list[torch.Tensor]] = {}
     leader_error: Exception | None = None
 
     if is_leader:
@@ -98,40 +182,27 @@ def _broadcast_batched_data_dict(
             assert data is not None, "leader must provide non-None data"
             descriptor: list[Any] = []
             for k, v in data.items():
-                if isinstance(v, torch.Tensor):
+                if isinstance(v, torch.Tensor) and v.is_nested:
+                    descriptor.append(
+                        (
+                            k,
+                            "nested",
+                            str(v.dtype),
+                            tuple(v.values().shape),
+                            v.offsets().cpu(),
+                            str(v.device),
+                        )
+                    )
+                elif isinstance(v, torch.Tensor):
                     descriptor.append(
                         (k, "tensor", str(v.dtype), tuple(v.shape), str(v.device))
                     )
                 elif isinstance(v, PackedTensor):
-                    nested, shapes = v.to_wire()
-                    if nested is None:
-                        # Every row empty -- a shard holding only media-free
-                        # samples. The key still has to cross: consumers branch on
-                        # the key set (``len(get_multimodal_dict(...)) > 0`` decides
-                        # whether the caller's position_ids are used), and the
-                        # independent-fetch path keeps it. Ship geometry alone.
-                        descriptor.append(
-                            (
-                                k,
-                                "empty_packed",
-                                len(v),
-                                v.dim_to_pack,
-                                v.pad_to_max_shape,
-                            )
-                        )
-                        continue
-                    values = nested.values()
-                    leader_flat[k] = values
+                    header, shapes, dtype, source_device, packed_segments[k] = (
+                        v.broadcast_parts()
+                    )
                     descriptor.append(
-                        (
-                            k,
-                            "packed_wire",
-                            str(values.dtype),
-                            str(values.device),
-                            nested.offsets().tolist(),
-                            shapes,
-                            v.pad_to_max_shape,
-                        )
+                        (k, "packed_tensor", header, shapes, dtype, source_device)
                     )
                 elif (
                     v is None
@@ -180,62 +251,85 @@ def _broadcast_batched_data_dict(
         kind = entry[1]
         if kind == "tensor":
             dtype_str, shape, src_device = entry[2], entry[3], entry[4]
+            dtype = getattr(torch, dtype_str.split(".")[-1])
             if is_leader:
-                tensor = out[key]
-                if tensor.device.type != torch.device(bcast_device).type:
-                    tensor = tensor.to(bcast_device)
-                    out[key] = tensor
+                # Send logical order without replacing the leader's original view.
+                tensor = (
+                    out[key]
+                    .to(
+                        device=bcast_device,
+                        memory_format=torch.contiguous_format,
+                    )
+                    .contiguous()
+                )
             else:
-                dtype = getattr(torch, dtype_str.split(".")[-1])
                 tensor = torch.empty(shape, dtype=dtype, device=bcast_device)
+            # Flatten first so scalars also support dtype reinterpretation.
+            wire = (
+                tensor.reshape(-1).view(torch.uint8) if dtype == torch.int16 else tensor
+            )
+            torch.distributed.broadcast(wire, src=src, group=group)
+            del wire
+            if not is_leader:
+                if torch.device(src_device).type != torch.device(bcast_device).type:
+                    tensor = tensor.to(src_device)
                 out[key] = tensor
-            # NCCL has no int16 ("Short") type; ship as int32 and narrow back
-            # (routed_experts rides TQ as int16).
-            if tensor.dtype == torch.int16:
-                wire = tensor.to(torch.int32)
-                torch.distributed.broadcast(wire, src=src, group=group)
-                tensor = wire.to(torch.int16)
-                out[key] = tensor
-            else:
-                torch.distributed.broadcast(tensor, src=src, group=group)
-            # Restore non-leader tensors to the leader's source device
-            # so downstream code sees the same layout pre-broadcast.
-            if (
-                not is_leader
-                and torch.device(src_device).type != torch.device(bcast_device).type
-            ):
-                out[key] = tensor.to(src_device)
-        elif kind == "packed_wire":
-            dtype_str, src_device, offsets, shapes, pad_to_max_shape = entry[2:]
+            del tensor
+        elif kind == "nested":
+            dtype_str, shape, offsets, src_device = entry[2:]
             if is_leader:
-                flat = leader_flat[key].to(bcast_device)
+                values = out[key].values().to(bcast_device)
             else:
                 dtype = getattr(torch, dtype_str.split(".")[-1])
-                flat = torch.empty(offsets[-1], dtype=dtype, device=bcast_device)
-            torch.distributed.broadcast(flat, src=src, group=group)
-            # Drop the cached CPU concat now it has shipped: holding it to
-            # the end of the loop keeps three copies of the largest column
-            # live at once (segments, concat, device copy).
-            leader_flat.pop(key, None)
-            if not is_leader:
-                nested = torch.nested.nested_tensor_from_jagged(
-                    flat, torch.tensor(offsets, dtype=torch.int64, device=flat.device)
+                values = torch.empty(shape, dtype=dtype, device=bcast_device)
+            if values.numel():
+                wire = (
+                    values.view(torch.uint8) if values.dtype == torch.int16 else values
                 )
+                torch.distributed.broadcast(wire, src=src, group=group)
+                del wire
+            if not is_leader:
                 if torch.device(src_device).type != torch.device(bcast_device).type:
-                    nested = nested.to(src_device)
-                out[key] = PackedTensor.from_wire(
-                    nested, shapes, pad_to_max_shape=pad_to_max_shape
+                    values = values.to(src_device)
+                out[key] = torch.nested.nested_tensor_from_jagged(
+                    values, offsets.to(values.device)
                 )
-        elif kind == "empty_packed":
-            # Structural only: no payload, so followers rebuild from the
-            # geometry and land on the leader's key set.
-            n_rows, dim_to_pack, pad_to_max_shape = entry[2:]
+            del values
+        elif kind == "packed_tensor":
+            header, shapes, dtype_str, source_device = entry[2:]
+            if is_leader:
+                segments = packed_segments.pop(key)
+                tensor = (
+                    torch.cat(
+                        [
+                            segment.to(bcast_device).contiguous().view(-1)
+                            for segment in segments
+                        ]
+                    )
+                    if segments
+                    else torch.empty(
+                        0,
+                        dtype=getattr(torch, dtype_str.split(".")[-1]),
+                        device=bcast_device,
+                    )
+                )
+            else:
+                dtype = getattr(torch, dtype_str.split(".")[-1])
+                numel = sum(
+                    torch.Size(shape).numel() for shape in shapes if shape is not None
+                )
+                tensor = torch.empty(numel, dtype=dtype, device=bcast_device)
+            if tensor.numel():
+                wire = (
+                    tensor.view(torch.uint8) if tensor.dtype == torch.int16 else tensor
+                )
+                torch.distributed.broadcast(wire, src=src, group=group)
+                del wire
             if not is_leader:
-                out[key] = PackedTensor(
-                    [None] * n_rows,
-                    dim_to_pack,
-                    pad_to_max_shape=pad_to_max_shape,
-                )
+                if torch.device(source_device).type != torch.device(bcast_device).type:
+                    tensor = tensor.to(source_device)
+                out[key] = header.rebuild_from_broadcast_parts(shapes, tensor)
+            del tensor
         else:
             if not is_leader:
                 out[key] = entry[2]
@@ -332,8 +426,7 @@ class TQWorkerMixin:
         # mooncake, so no GDR to order against a CUDA context.
         if (
             not isinstance(cfg, LocalDataPlaneConfig)
-            and cfg["backend"] == "mooncake_cpu"
-            and backend_config(cfg).use_gdr
+            and gdr_enabled(cfg)
             and not torch.cuda.is_initialized()
         ):
             raise RuntimeError(
@@ -343,6 +436,10 @@ class TQWorkerMixin:
         # bootstrap=False — the driver already created the named
         # controller actor; this process attaches as a client.
         self._dp_client = build_data_plane_client(cfg, bootstrap=False)
+
+    def mooncake_checkpoint(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Run an owner-local checkpoint command; return metadata, never payloads."""
+        return run_checkpoint_command(body)
 
     def _require_dp_client(self) -> DataPlaneClient:
         if self._dp_client is None:
@@ -357,17 +454,17 @@ class TQWorkerMixin:
         """NCCL group of TP×CP×PP siblings within this DP rank.
 
         ``None`` means "no siblings" (TP=CP=PP=1). Subclasses must
-        override using their parallelism state (DTensor ``device_mesh``,
+        override using their parallelism state (Automodel ``device_mesh``,
         Megatron ``parallel_state``). Returning ``None`` makes
         :meth:`_fetch` use independent fetch; returning a group makes
         it use leader-fetch + NCCL broadcast.
         """
         return None
 
-    def _routed_experts_dimensions(self) -> tuple[int, int]:
-        """Return model-owned ``(num_moe_layers, top_k)`` route dimensions."""
+    def _routed_experts_layout(self) -> RouteLayout:
+        """Return the model-owned route layout (MoE layer numbers, total layers, top-k)."""
         raise NotImplementedError(
-            "the router-replay policy worker must provide route dimensions"
+            "the router-replay policy worker must provide the route layout"
         )
 
     def _pad_value_dict(self) -> dict[str, Any]:
@@ -383,6 +480,23 @@ class TQWorkerMixin:
     def _forward_pad_seqlen(self, meta: "KVBatchMeta") -> int:
         """Cross-DP forward pad target, minted by :meth:`TQPolicy._stamp_pad_seqlen`."""
         return int((meta.extra_info or {}).get(GLOBAL_FORWARD_PAD_SEQLEN, 0))
+
+    def get_data_plane_snapshot(self) -> "dict[str, Any] | None":
+        """This rank's data-plane counters, for cluster-wide aggregation.
+
+        Returns ``None`` when observability is off or no client exists, so
+        the driver can filter rather than special-case. The payload is
+        counters only (about 1 kB), not tensors.
+
+        Closes this rank's step window (``step_wall_ms``, ``step_max_ms``) as
+        it reads, since the driver calls this once per step. Neither a sum
+        the cluster reduces with a max nor a max itself can be differenced
+        out of a cumulative counter, so without the reset the cluster's
+        per-step figures would latch at the worst call ever seen.
+        """
+        if not is_metrics_client(self._dp_client):
+            return None
+        return self._dp_client.snapshot(reset_step_window=True)
 
     def _fetch(
         self,
@@ -438,6 +552,19 @@ class TQWorkerMixin:
         if replica_group is not None and replica_group.size() > 1:
             is_leader = self._is_replica_leader()
             leader = torch.distributed.get_global_rank(replica_group, 0)
+            # Ship route fragments (~valid tokens) instead of the padded table
+            # and let every rank assemble locally; see _pack_route_fragments.
+            route_passthrough = bool(
+                (meta.extra_info or {}).get(ROUTE_PASSTHROUGH_FLAG)
+            )
+            ship_fragments = (
+                route_passthrough
+                and os.environ.get("NRL_ROUTE_BCAST", "fragments") != "dense"
+            )
+            plans = self._route_plans(meta) if ship_fragments else []
+            wire_layout = (
+                "padded" if route_passthrough and not ship_fragments else "jagged"
+            )
             if is_leader:
                 dp_client = self._require_dp_client()
                 if local_batch:
@@ -446,20 +573,22 @@ class TQWorkerMixin:
                         select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
                     )
                 else:
-                    td = dp_client.get_samples(
-                        sample_ids=meta.sample_ids,
-                        partition_id=meta.partition_id,
-                        select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
-                    )
+                    td = fetch_columns(dp_client, meta, meta.fields)
                 data = _materialize_fetched(
                     td,
                     local_batch=local_batch,
-                    layout=layout,
+                    layout=wire_layout,
                     pad_value_dict=pad_value_dict,
                     pad_to_seqlen=pad_to_seqlen,
                     tags=meta.tags,
                 )
-                data = self._maybe_assemble_routed_experts(meta, data)
+                if ship_fragments:
+                    fragments_by_row, _, _ = self._route_fragments_by_row(plans)
+                    data[_ROUTE_BLOB], data[_ROUTE_INDEX] = _pack_route_fragments(
+                        plans, fragments_by_row
+                    )
+                else:
+                    data = self._maybe_assemble_routed_experts(meta, data)
             else:
                 data = None
             data = _broadcast_batched_data_dict(
@@ -468,9 +597,17 @@ class TQWorkerMixin:
                 src=leader,
                 group=replica_group,
             )
-            # Reconstruct message_log after broadcast so the views alias
-            # the per-rank local ``input_ids`` rather than the leader's.
-            attach_message_log_view(data)
+            if wire_layout != layout:
+                data = pad_batch(
+                    data, pad_value_dict, pad_to_seqlen, skip=MICROBATCH_PADDED_FIELDS
+                )
+            if ship_fragments:
+                fragments_by_row = _unpack_route_fragments(
+                    data.pop(_ROUTE_BLOB), data.pop(_ROUTE_INDEX)
+                )
+                data = self._assemble_routed_experts(
+                    meta, data, plans, fragments_by_row, record_fallbacks=is_leader
+                )
             trace_tq_fetch_payload(
                 stage=meta.task_name or "unknown",
                 keys=meta.sample_ids,
@@ -487,11 +624,7 @@ class TQWorkerMixin:
                 select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
             )
         else:
-            td = dp_client.get_samples(
-                sample_ids=meta.sample_ids,
-                partition_id=meta.partition_id,
-                select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
-            )
+            td = fetch_columns(dp_client, meta, meta.fields)
         data = _materialize_fetched(
             td,
             local_batch=local_batch,
@@ -501,7 +634,6 @@ class TQWorkerMixin:
             tags=meta.tags,
         )
         data = self._maybe_assemble_routed_experts(meta, data)
-        attach_message_log_view(data)
         trace_tq_fetch_payload(
             stage=meta.task_name or "unknown",
             keys=meta.sample_ids,
@@ -550,12 +682,9 @@ class TQWorkerMixin:
 
     def _route_fragments_by_row(
         self,
-        plans: list[Any],
+        decoded: list[Any],
     ) -> tuple[list[dict[str, RouteFragment]], int, float]:
         """Use one normal-path batch read; isolate error retries per rollout."""
-        from nemo_rl.experience.route_plan import decode_route_plan
-
-        decoded = [decode_route_plan(plan) for plan in plans]
         partitions = {plan.staging_partition for plan in decoded}
         if len(partitions) != 1:
             raise RuntimeError(
@@ -618,11 +747,14 @@ class TQWorkerMixin:
         """Materialize deferred routes at the policy worker consumption boundary."""
         if not (meta.extra_info or {}).get(ROUTE_PASSTHROUGH_FLAG):
             return data
-
-        from nemo_rl.experience.route_plan import decode_route_plan
-        from nemo_rl.models.generation.interfaces import (
-            ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL,
+        plans = self._route_plans(meta)
+        fragments_by_row, _, _ = self._route_fragments_by_row(plans)
+        return self._assemble_routed_experts(
+            meta, data, plans, fragments_by_row, record_fallbacks=True
         )
+
+    def _route_plans(self, meta: "KVBatchMeta") -> list[Any]:
+        from nemo_rl.experience.route_plan import decode_route_plan
 
         tags = meta.tags or []
         if len(tags) != len(meta.sample_ids):
@@ -630,37 +762,46 @@ class TQWorkerMixin:
                 "deferred route tags must align with sample_ids: "
                 f"{len(tags)} tags for {len(meta.sample_ids)} rows"
             )
-        encoded_plans = []
         for index, tag in enumerate(tags):
             if ROUTE_PLAN_TAG not in tag:
                 raise RuntimeError(
                     f"deferred route plan missing for row {meta.sample_ids[index]!r}"
                 )
-            encoded_plans.append(tag[ROUTE_PLAN_TAG])
-        plans = [decode_route_plan(plan) for plan in encoded_plans]
-        fragments_by_row, _, _ = self._route_fragments_by_row(encoded_plans)
+        return [decode_route_plan(tag[ROUTE_PLAN_TAG]) for tag in tags]
 
-        # The worker supplies real model dims — the authoritative shape check.
-        num_moe_layers, top_k = self._routed_experts_dimensions()
-        input_ids = data["input_ids"]
-        input_lengths = data["input_lengths"].reshape(-1)
-        routed = torch.full(
-            (
-                len(meta.sample_ids),
-                int(input_ids.shape[1]),
-                num_moe_layers,
-                top_k,
-            ),
+    def _assemble_routed_experts(
+        self,
+        meta: "KVBatchMeta",
+        data: BatchedDataDict[Any],
+        plans: list[Any],
+        fragments_by_row: list[dict[str, RouteFragment]],
+        *,
+        record_fallbacks: bool,
+    ) -> BatchedDataDict[Any]:
+        """Build the padded routes table from already-fetched fragments."""
+        from nemo_rl.models.generation.interfaces import (
+            ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL,
+        )
+
+        # The worker supplies the real model layout — the authoritative shape
+        # check, and what lets a full-layer vLLM fragment be reduced to the
+        # MoE columns a hybrid model trains.
+        layout = self._routed_experts_layout()
+        num_moe_layers, top_k = layout.dims
+        input_lengths = data["input_lengths"].reshape(-1).cpu().long()
+        offsets = torch.nn.functional.pad(input_lengths.cumsum(0), (1, 0))
+        values = torch.full(
+            (int(offsets[-1]), num_moe_layers, top_k),
             ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL,
             dtype=torch.int16,
         )
         request_fallbacks: Counter[str] = Counter()
         for row_index, (plan, fragments) in enumerate(zip(plans, fragments_by_row)):
-            canonical_len = int(input_lengths[row_index].item())
+            canonical_len = int(input_lengths[row_index])
             tensor, reason = execute_route_plan(
                 plan,
                 fragments,
-                dims=(num_moe_layers, top_k),
+                layout=layout,
                 canonical_len=canonical_len,
             )
             if tensor is None:
@@ -668,17 +809,21 @@ class TQWorkerMixin:
                 # router for exactly these positions (counted, not fatal).
                 request_fallbacks[reason or "unknown"] += 1
             else:
-                routed[row_index, :canonical_len] = tensor
+                start = int(offsets[row_index])
+                values[start : start + canonical_len] = tensor
 
-        self._route_fallback_counts.update(request_fallbacks)
-        if request_fallbacks:
-            logging.getLogger(__name__).warning(
-                "deferred route fallback for %d/%d rollouts: %s",
-                sum(request_fallbacks.values()),
-                len(plans),
-                dict(request_fallbacks),
-            )
-        data[ROUTED_EXPERTS_FIELD] = routed
+        if record_fallbacks:
+            self._route_fallback_counts.update(request_fallbacks)
+            if request_fallbacks:
+                logging.getLogger(__name__).warning(
+                    "deferred route fallback for %d/%d rollouts: %s",
+                    sum(request_fallbacks.values()),
+                    len(plans),
+                    dict(request_fallbacks),
+                )
+        data[ROUTED_EXPERTS_FIELD] = torch.nested.nested_tensor_from_jagged(
+            values, offsets
+        )
         return data
 
     def _apply_packing_prep(self, data: BatchedDataDict[Any]) -> BatchedDataDict[Any]:
@@ -688,9 +833,19 @@ class TQWorkerMixin:
         as a side effect of the DP-shard call; the TQ presharded path receives a
         per-rank slice without them set, so we recompute here using ``self.cfg``.
         """
+        return self._apply_packing_prep_with_order(data)[0]
+
+    def _apply_packing_prep_with_order(
+        self, data: BatchedDataDict[Any]
+    ) -> tuple[BatchedDataDict[Any], Optional[list[int]]]:
+        """Like :meth:`_apply_packing_prep`, also returning the row permutation.
+
+        Packing and dynamic batching reorder rows; the second value maps each new
+        row to its index in ``data`` (None when rows keep their order).
+        """
         cfg = getattr(self, "cfg", None)
         if not isinstance(cfg, dict):
-            return data
+            return data, None
         seqpack = cfg.get("sequence_packing", {}) or {}
         dynbatch = cfg.get("dynamic_batching", {}) or {}
 
@@ -707,12 +862,12 @@ class TQWorkerMixin:
             microbatch_order = seqpack.get("microbatch_order")
             if microbatch_order is not None:
                 spa["microbatch_order"] = microbatch_order
-            packed, _ = data.shard_by_batch_size(
+            packed, order = data.shard_by_batch_size(
                 shards=1,
                 batch_size=None,
                 sequence_packing_args=spa,
             )
-            return packed[0]
+            return packed[0], cast(list[int], order)
 
         if dynbatch.get("enabled", False):
             dba = {
@@ -721,15 +876,15 @@ class TQWorkerMixin:
                 "sequence_length_round": dynbatch["sequence_length_round"],
                 "max_tokens_per_microbatch": dynbatch["train_mb_tokens"],
             }
-            sharded, _ = data.shard_by_batch_size(
+            sharded, order = data.shard_by_batch_size(
                 shards=1,
                 batch_size=None,
                 # pyrefly: ignore  # bad-argument-type
                 dynamic_batching_args=dba,
             )
-            return sharded[0]
+            return sharded[0], cast(list[int], order)
 
-        return data
+        return data, None
 
     def _attach_or_repack_pack_metadata(
         self,
@@ -745,19 +900,27 @@ class TQWorkerMixin:
         desyncs Megatron's per-microbatch collectives — trust the driver
         when it provided the metadata.
         """
+        return self._attach_or_repack_with_order(data, meta)[0]
+
+    def _attach_or_repack_with_order(
+        self,
+        data: BatchedDataDict[Any],
+        meta: "KVBatchMeta",
+    ) -> tuple[BatchedDataDict[Any], Optional[list[int]]]:
+        """:meth:`_attach_or_repack_pack_metadata` plus the local row permutation."""
         extra = meta.extra_info or {}
         if MICRO_BATCH_INDICES in extra and MICRO_BATCH_LENGTHS in extra:
             data.micro_batch_indices = extra[MICRO_BATCH_INDICES]
             data.micro_batch_lengths = extra[MICRO_BATCH_LENGTHS]
             if ELEM_COUNTS_PER_GB in extra:
                 data.elem_counts_per_gb = extra[ELEM_COUNTS_PER_GB]
-            return data
-        return self._apply_packing_prep(data)
+            return data, None
+        return self._apply_packing_prep_with_order(data)
 
     def _local_coords(self) -> dict[str, int]:
         """This worker's (axis -> local-rank) mapping.
 
-        Subclasses MUST override: DTensor reads ``device_mesh``,
+        Subclasses MUST override: Automodel reads ``device_mesh``,
         Megatron reads ``parallel_state``. There's no honest default —
         a missing impl would silently make every rank a writeback
         leader and re-create the ``-601 ILLEGAL_CLIENT`` duplicate-write
@@ -779,6 +942,48 @@ class TQWorkerMixin:
         from nemo_rl.distributed.named_sharding import REPLICATED_AXES, NamedSharding
 
         return NamedSharding.is_axis_zero(self._local_coords(), REPLICATED_AXES)
+
+    def _is_stage_local_writer(self) -> bool:
+        """True iff this rank is the TP/CP-zero rank of its own pipeline stage.
+
+        Unlike :meth:`_is_replica_leader` this does not pin the pipeline stage,
+        so it selects one rank per stage rather than one per DP rank. Callers
+        must therefore only write outputs that exist on a single stage; see
+        :meth:`_write_back_stage_local`.
+        """
+        from nemo_rl.distributed.named_sharding import NamedSharding
+
+        return NamedSharding.is_axis_zero(
+            self._local_coords(), ("tensor_parallel", "context_parallel")
+        )
+
+    def _write_back_stage_local(
+        self,
+        meta: "KVBatchMeta",
+        fields: dict[str, torch.Tensor],
+    ) -> None:
+        """Write fields produced on exactly one pipeline stage.
+
+        The ordinary :meth:`_write_back` writes from the replica leader, which
+        sits on stage 0. Outputs that only the last stage holds -- notably the
+        full-vocabulary MOPD teacher payload -- would then have to be broadcast
+        backwards just to be written, which for a per-token payload means moving
+        gigabytes across the pipeline group for nothing. This writes from the
+        stage that already owns the data instead.
+
+        Single-writer safety comes from the caller: it must pass fields that are
+        absent (``None``) on every other stage, so exactly one stage reaches this
+        and :meth:`_is_stage_local_writer` picks one rank within it.
+
+        Args:
+            meta: Per-rank ``KVBatchMeta`` for this slice.
+            fields: Map of field name to tensor to write back.
+        """
+        if not self._is_stage_local_writer() or not fields:
+            return
+        from nemo_rl.data_plane.column_io import write_columns
+
+        write_columns(self._require_dp_client(), meta, fields)
 
     def _write_back(
         self,
@@ -809,6 +1014,7 @@ class TQWorkerMixin:
         *,
         result_key: str,
         tq_field: str,
+        keep_on_gpu: bool = False,
     ) -> None:
         """Single chokepoint for ``*_presharded`` write-backs.
 
@@ -820,7 +1026,11 @@ class TQWorkerMixin:
             result: Worker output containing ``result_key``.
             result_key: Key into ``result`` for the tensor to write back.
             tq_field: Field name on the TQ side.
+            keep_on_gpu: Write the tensor from its own device instead of
+                copying it to CPU first.
         """
+        if not self._is_replica_leader():
+            return
         if self._dp_client is None:
             return
         from collections.abc import Mapping
@@ -842,8 +1052,10 @@ class TQWorkerMixin:
                 f"result[{result_key!r}] has batch dim {val.shape[0]} "
                 f"but meta.sample_ids has {len(meta.sample_ids)}."
             )
-        self._write_back(meta, {tq_field: val.detach().to("cpu")})
+        val = val.detach() if keep_on_gpu else val.detach().to("cpu")
+        self._write_back(meta, {tq_field: val})
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/train_presharded")
     def train_presharded(
         self,
@@ -852,18 +1064,42 @@ class TQWorkerMixin:
         eval_mode: bool = False,
         gbs: Optional[int] = None,
         mbs: Optional[int] = None,
+        privilege_prefixes: Optional[dict[str, torch.Tensor]] = None,
     ) -> dict[str, Any]:
-        """Per-rank training entrypoint. Fetch → packing prep → delegate."""
+        """Per-rank training entrypoint. Fetch → packing prep → delegate.
+
+        ``privilege_prefixes`` (privileged value only) switches the fetched
+        rows to the critic layout: ``meta`` carries critic lengths, and the
+        per-token targets and multimodal columns are shifted past each row's
+        reference-block prefix. The result then reports the prefix tokens this
+        rank spliced in as ``privilege_prefix_tokens``.
+        """
         data = self._fetch(meta)
+        prefix_tokens: Optional[int] = None
+        if privilege_prefixes is not None:
+            policy_tokens = int(data["input_lengths"].sum())
+            data = prepend_privilege_prefix(
+                data,
+                meta,
+                privilege_prefixes,
+                shift_fields=tuple(
+                    f for f in _PRIVILEGE_SHIFT_FIELDS + PPO_VALUE_FIELDS if f in data
+                ),
+            )
+            prefix_tokens = int(data["input_lengths"].sum()) - policy_tokens
         data = self._attach_or_repack_pack_metadata(data, meta)
-        return self.train(  # type: ignore[attr-defined]
+        result = self.train(  # type: ignore[attr-defined]
             data,
             loss_fn=loss_fn,
             eval_mode=eval_mode,
             gbs=gbs,
             mbs=mbs,
         )
+        if prefix_tokens is not None:
+            result["all_mb_metrics"]["privilege_prefix_tokens"] = [prefix_tokens]
+        return result
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/get_logprobs_presharded")
     def get_logprobs_presharded(
         self,
@@ -873,7 +1109,7 @@ class TQWorkerMixin:
         """Per-rank logprob entrypoint. Fetch → packing prep → run → write back.
 
         Returns ``None`` — the per-token tensor is committed to TQ via
-        :meth:`_write_back_result_field` under ``prev_logprobs``.
+        :meth:`_write_back_result_field` under ``prev_logprobs``;
         Callers fetch it through :meth:`TQPolicy.read_from_dataplane` —
         skipping the Ray plasma roundtrip on the (B, S) tensor.
         ``del result`` drops the local reference before returning so the
@@ -893,6 +1129,7 @@ class TQWorkerMixin:
         )
         del result
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/get_reference_policy_logprobs_presharded")
     def get_reference_policy_logprobs_presharded(
         self,
@@ -918,13 +1155,44 @@ class TQWorkerMixin:
         )
         del result
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/get_teacher_logprobs_presharded")
     def get_teacher_logprobs_presharded(
         self,
         meta: "KVBatchMeta",
         micro_batch_size: Optional[int] = None,
+        opd_full_payload: Optional[str] = None,
+        opd_full_payload_dtype: Optional[str] = None,
+        keep_outputs_on_gpu: bool = False,
+        opd_full_payload_field: Optional[str] = None,
+        opd_full_teacher_index: Optional[int] = None,
+        opd_full_teacher_index_field: Optional[str] = None,
     ) -> None:
-        """Per-rank frozen-teacher logprob entrypoint for SingleController MOPD."""
+        """Per-rank frozen-teacher logprob entrypoint for SingleController MOPD.
+
+        Args:
+            meta: Per-rank ``KVBatchMeta`` for this DP shard.
+            micro_batch_size: Overrides the configured logprob batch size.
+            opd_full_payload: When set (``"hidden_states"`` or ``"logits"``), also
+                emit the full-vocabulary teacher payload from the same forward.
+            opd_full_payload_dtype: Torch dtype name for that payload.
+            keep_outputs_on_gpu: Keep everything this call writes (logprobs
+                and any full-vocabulary payload) on this rank's GPU until the
+                data-plane PUT instead of copying it to CPU. The driver sets it
+                only on a GDR data plane (``gdr_keep_teacher_payload_on_gpu``).
+            opd_full_payload_field: Data-plane column the payload is written to.
+            opd_full_teacher_index: This teacher group's stable index (see
+                ``create_teacher_worker_groups``), tagged onto every row this
+                call writes so the student can select the matching LM head.
+            opd_full_teacher_index_field: Data-plane column the index is
+                written to; ``None`` when the run doesn't need per-sample
+                teacher routing (logits payload, or opd_full off).
+
+        Raises:
+            ValueError: If a payload is requested without a target column, or
+                if a teacher-index column is requested without an index.
+            RuntimeError: If batching metadata was not planned driver-side.
+        """
         data = self._fetch(meta)
         cfg = getattr(self, "cfg", {})
         batching_enabled = bool(
@@ -941,37 +1209,116 @@ class TQWorkerMixin:
                 "can desynchronize data-parallel collectives."
             )
         data = self._attach_or_repack_pack_metadata(data, meta)
-        result: BatchedDataDict[Any] = self.get_logprobs(  # type: ignore[attr-defined]
-            data=data,
-            micro_batch_size=micro_batch_size,
-        )
+        if opd_full_payload is None:
+            result: BatchedDataDict[Any] = self.get_logprobs(  # type: ignore[attr-defined]
+                data=data,
+                micro_batch_size=micro_batch_size,
+                keep_on_gpu=keep_outputs_on_gpu,
+            )
+        else:
+            if opd_full_payload_field is None:
+                raise ValueError(
+                    "opd_full_payload requires opd_full_payload_field naming the "
+                    "data-plane column to write the teacher payload to."
+                )
+            if opd_full_payload_dtype is None:
+                raise ValueError(
+                    "opd_full_payload requires opd_full_payload_dtype; it is "
+                    "resolved by the driver from OnPolicyDistillationFullConfig, "
+                    "which owns the default."
+                )
+            if (
+                opd_full_teacher_index_field is not None
+                and opd_full_teacher_index is None
+            ):
+                raise ValueError(
+                    "opd_full_teacher_index_field requires opd_full_teacher_index "
+                    "naming which teacher this group is. Defaulting it would tag "
+                    "every row as teacher 0 -- a valid index, so the student "
+                    "would silently project these rows through the wrong LM head."
+                )
+            result = self.get_logprobs_with_full_payload(  # type: ignore[attr-defined]
+                data=data,
+                payload=opd_full_payload,
+                payload_dtype=opd_full_payload_dtype,
+                micro_batch_size=micro_batch_size,
+                keep_on_gpu=keep_outputs_on_gpu,
+            )
+            # None off the last pipeline stage, which is what keeps this to a
+            # single writer: the payload never leaves the stage that produced it.
+            teacher_full_payload = result.get("teacher_full_payload")
+            if teacher_full_payload is not None:
+                # On GPU when keep_outputs_on_gpu is set: the GDR PUT copies it
+                # straight into TQ's staging buffer, and TQ synchronizes this
+                # device before it reads.
+                stage_local_fields = {
+                    opd_full_payload_field: teacher_full_payload.detach()
+                }
+                if opd_full_teacher_index_field is not None:
+                    # Guarded above: a column without an index already raised,
+                    # on every rank, before the forward ran.
+                    assert opd_full_teacher_index is not None
+                    # Every row in this call comes from the same physical
+                    # teacher (one TeacherWorkerGroup per checkpoint), so the
+                    # index is a constant broadcast across the batch dim.
+                    stage_local_fields[opd_full_teacher_index_field] = torch.full(
+                        (teacher_full_payload.shape[0],),
+                        int(opd_full_teacher_index),
+                        dtype=torch.int64,
+                        device=teacher_full_payload.device,
+                    )
+                self._write_back_stage_local(meta, stage_local_fields)
+            del teacher_full_payload
         self._write_back_result_field(
             meta,
             result,
             result_key="logprobs",
             tq_field="teacher_reference_logprobs",
+            keep_on_gpu=keep_outputs_on_gpu,
         )
         del result
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("value_worker/get_values_presharded")
     def get_values_presharded(
         self,
         meta: "KVBatchMeta",
         micro_batch_size: Optional[int] = None,
+        privilege_prefixes: Optional[dict[str, torch.Tensor]] = None,
     ) -> None:
         """Per-rank value-forward entrypoint. Fetch → packing prep → run → write back.
 
         Same contract as get_logprobs_presharded, and only the value workers
         mix it in: only the PPO critic implements get_values.
+
+        With ``privilege_prefixes`` (privileged value), ``meta`` carries
+        critic lengths: each row is prefixed with its reference block before the
+        forward, and the values are sliced back onto the policy's token positions
+        so ``values`` stays in the policy layout for GAE.
         """
         data = self._fetch(meta)
+        write_meta = meta
+        policy_lengths: Optional[torch.Tensor] = None
+        if privilege_prefixes is not None:
+            policy_lengths = data["input_lengths"].clone()
+            data = prepend_privilege_prefix(
+                data,
+                meta,
+                privilege_prefixes,
+                shift_fields=tuple(f for f in _PRIVILEGE_SHIFT_FIELDS if f in data),
+            )
+            write_meta = policy_view_meta(meta)
         data = self._attach_or_repack_pack_metadata(data, meta)
         result: BatchedDataDict[Any] = self.get_values(  # type: ignore[attr-defined]
             data=data,
             micro_batch_size=micro_batch_size,
         )
+        if policy_lengths is not None:
+            result["values"] = values_to_policy_layout(
+                result["values"], meta, policy_lengths
+            )
         self._write_back_result_field(
-            meta,
+            write_meta,
             result,
             result_key="values",
             tq_field="values",
@@ -987,6 +1334,7 @@ class TQWorkerMixin:
     # ``finish_train_step``, ``abort_train_step``) own the train-step
     # state machine; this mixin just gates them on TQ-presharded data.
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/begin_train_step_presharded")
     def begin_train_step_presharded(
         self,
@@ -1009,6 +1357,7 @@ class TQWorkerMixin:
             mbs=mbs,
         )
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/train_microbatch_presharded")
     def train_microbatch_presharded(
         self,
@@ -1022,11 +1371,42 @@ class TQWorkerMixin:
         ``finish_train_step_presharded``.
         """
         data = self._fetch(meta)
-        data = self._attach_or_repack_pack_metadata(data, meta)
-        self.train_microbatch(  # type: ignore[attr-defined]
+        data, row_order = self._attach_or_repack_with_order(data, meta)
+        keep_mask = self.train_microbatch(  # type: ignore[attr-defined]
             data=data,
         )
+        if keep_mask is not None:
+            self._write_back_in_loss_keep_mask(meta, data, keep_mask, row_order)
 
+    def _write_back_in_loss_keep_mask(
+        self,
+        meta: "KVBatchMeta",
+        data: BatchedDataDict[Any],
+        keep_mask: list[float],
+        row_order: Optional[list[int]],
+    ) -> None:
+        """Write the in-loss filter's rejections into ``sample_mask``.
+
+        Later consumers of the batch, such as the PPO critic, then see the rows the
+        separate policy-logprob pass would have kept. ``keep_mask`` follows ``data``
+        rows; ``row_order`` maps them back to ``meta.sample_ids``.
+        """
+        sample_mask = data[SAMPLE_MASK].detach().cpu()
+        if len(keep_mask) != sample_mask.shape[0] or sample_mask.shape[0] != len(
+            meta.sample_ids
+        ):
+            raise RuntimeError(
+                f"in-loss keep mask has {len(keep_mask)} rows for a batch of "
+                f"{sample_mask.shape[0]} rows and {len(meta.sample_ids)} sample ids"
+            )
+        kept = sample_mask * torch.tensor(keep_mask, dtype=sample_mask.dtype)
+        if row_order is not None:
+            in_meta_order = torch.empty_like(kept)
+            in_meta_order[torch.tensor(row_order, dtype=torch.long)] = kept
+            kept = in_meta_order
+        self._write_back(meta, {SAMPLE_MASK: kept})
+
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/finish_train_step_presharded")
     def finish_train_step_presharded(self) -> dict[str, Any]:
         """Close a logical train step. No fetch — pure lifecycle.
@@ -1056,6 +1436,7 @@ class TQWorkerMixin:
         self._route_fallback_counts = Counter()
         return result
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/abort_train_step_presharded")
     def abort_train_step_presharded(self) -> None:
         """Discard partial train-step state without stepping the optimizer.

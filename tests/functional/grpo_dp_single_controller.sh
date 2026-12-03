@@ -1,7 +1,7 @@
 #!/bin/bash
 # Lightweight e2e for examples/run_grpo_single_controller.py — exercises
 # setup_single_controller + SingleControllerActor
-# end-to-end. Same shape as tests/functional/grpo_dp_simple.sh (Qwen3-0.6B,
+# end-to-end. Same shape as tests/functional/grpo.sh (Qwen3-0.6B,
 # 2 GPUs, a handful of steps); data_plane.enabled=true is mandatory for SC.
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
@@ -11,7 +11,7 @@ git config --global --add safe.directory $PROJECT_ROOT
 
 set -eou pipefail
 
-EXP_NAME=$(basename $0 .sh)
+EXP_NAME=${EXP_NAME:-$(basename $0 .sh)}
 EXP_DIR=$SCRIPT_DIR/$EXP_NAME
 LOG_DIR=$EXP_DIR/logs
 JSON_METRICS=$EXP_DIR/metrics.json
@@ -60,4 +60,8 @@ if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
         'max(data["train/probs_ratio_clamped_min"]) < 1.21' \
         'min(data["train/probs_ratio_clamped_max"]) > 0.79' \
         'max(data["train/probs_ratio_clamped_max"]) < 1.21'
+fi
+
+if [[ "$*" == *generation.dynamo=true* ]]; then
+    bash $SCRIPT_DIR/check_dynamo_overlay.sh $RUN_LOG
 fi
