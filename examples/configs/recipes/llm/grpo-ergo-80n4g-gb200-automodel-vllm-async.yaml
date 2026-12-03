@@ -1,0 +1,170 @@
+# Full Ergo (Amazon-FMR/Ergo-bf16, 64 layers, 256 experts top-8, ~2.2 TB BF16) async GRPO on
+# 80 GB200 nodes (185 GB/GPU): Automodel training on 64 nodes + vLLM rollouts
+# (vllm-project/vllm#71117) on 16 dedicated nodes. Mirrors the Inkling 2 Small async layout
+# (grpo-inkling2-24n4g-automodel-vllm-mxfp8-async: 16 training + 8 generation nodes).
+# Untested at this scale; the 4-layer version is grpo-ergo-4layer-3n4g-automodel-vllm-async.
+# Launch with tools/ergo/launch_slurm.sh full80-vllm-async (normal QOS: above the short
+# QOS's 64-node cap).
+#
+# - Training: 64 nodes is the smallest valid size. 32 nodes OOMs in its first step; 48
+#   cannot shard (EP must divide 256 experts, so the FSDP replica count over EP64 must be
+#   a power of two). EP64 with the torch dispatcher, as in Inkling 2 Small's vLLM
+#   recipe, so no rack-segment placement is needed. TE FusedAdam keeps FP32 master
+#   weights as BF16 params + int16 remainders with BF16 moments (~10 B/param instead of
+#   ~16 for torch AdamW with FP32 params): ~43 GB/GPU of training state instead of ~70.
+#   The colocated 64-node SGLang run with torch AdamW trained 3 steps, then OOMed at the
+#   184 GB limit.
+# - Generation: 2 vLLM engines of TP32/EP32 over 8 nodes each (Ergo shards routed experts
+#   by EP when TP > 1), ~69 GB/GPU of BF16 weights; BF16 experts run on Triton
+#   (vllm_kwargs.moe_backend). CUDA graphs stay on: NeMo RL patches Ergo's residual
+#   coefficients to refresh in place on refit.
+# - Async: in-flight NCCL refit, trajectories at most 1 step stale (as Inkling 2 Small).
+defaults: ../../grpo_math_1B.yaml
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 8
+  max_num_steps: 500
+  use_leave_one_out_baseline: false
+  val_period: 10
+  val_at_start: false
+  val_at_end: false
+  max_val_samples: 256
+  val_batch_size: 256
+  async_grpo:
+    enabled: true
+    max_trajectory_age_steps: 1
+    in_flight_weight_updates: true
+    recompute_kv_cache_after_weight_updates: false
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  # Async trajectories may come from the previous policy.
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+checkpointing:
+  # Weights + optimizer. tools/ergo/launch_slurm.sh sets a fixed checkpoint_dir per mode
+  # (the next job resumes from its latest step) and checkpoint_must_save_by = time limit -
+  # SAVE_MARGIN_MIN, so the job saves and exits before Slurm kills it. Kept: the latest
+  # checkpoint and the best save_period-aligned one by val:accuracy.
+  enabled: true
+  checkpoint_dir: results/grpo-ergo-80n4g-gb200-automodel-vllm-async
+  save_period: 50
+  keep_top_k: 1
+policy:
+  model_name: /path/to/Ergo-bf16
+  tokenizer:
+    name: ${policy.model_name}
+  precision: bfloat16
+  # Activations in BF16 to match the BF16 FSDP params (Ergo's compute_dtype otherwise
+  # follows config.dtype).
+  hf_config_overrides:
+    compute_dtype: bfloat16
+  refit_buffer_size_gb: 2
+  train_global_batch_size: 256
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  # Ergo's 262k vocabulary: chunk the FP32 logits/log_softmax kept for backward.
+  logprob_chunk_size: 1024
+  max_total_sequence_length: 4096
+  make_sequence_length_divisible_by: 64
+  offload_optimizer_for_logprob: true
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    name: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+    kwargs:
+      lr: 1.0e-06
+      weight_decay: 0.1
+      betas: [0.9, 0.95]
+      adam_w_mode: true
+      bias_correction: true
+      master_weights: true
+      master_weight_dtype: torch.float32
+      store_param_remainders: true
+      exp_avg_dtype: torch.bfloat16
+      exp_avg_sq_dtype: torch.bfloat16
+  scheduler:
+  - name: torch.optim.lr_scheduler.LinearLR
+    kwargs:
+      start_factor: 0.01
+      end_factor: 1.0
+      total_iters: 5
+  - name: torch.optim.lr_scheduler.ConstantLR
+    kwargs:
+      factor: 1.0
+      total_iters: 10000000000
+  - milestones:
+    - 5
+  automodel_cfg:
+    # 256 experts / 64 ranks = 4 experts per GPU, FSDP-sharded 4-way.
+    expert_parallel_size: 64
+    activation_checkpointing: true
+    checkpoint:
+      # Resume through host memory: loading the optimizer otherwise builds a full FP32
+      # copy of its state on each GPU and runs out of memory (Inkling 2 Small).
+      resume_on_cpu: true
+    env_vars:
+      # Inkling 2 Small's setting: never split cached blocks > 512 MB, and keep ~5.5 GiB
+      # outside the cache for the CUDA context and NCCL (a full cache left NCCL unable to
+      # allocate 608 bytes in the colocated Ergo run).
+      PYTORCH_CUDA_ALLOC_CONF: max_split_size_mb:512,per_process_memory_fraction:0.97
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: sdpa
+        linear: torch
+        rms_norm: torch
+        experts: torch_mm
+        dispatcher: torch
+        rope_fusion: false
+  generation:
+    max_new_tokens: 3072
+    vllm_cfg:
+      async_engine: true
+      tensor_parallel_size: 32
+      expert_parallel_size: 32
+      load_format: dummy
+      # ~69 GB/GPU of weights; leaves ~45 GB for refit receive buffers (a layer's stacked
+      # BF16 experts are ~17 GB per tensor).
+      gpu_memory_utilization: 0.75
+      max_model_len: 4096
+    vllm_kwargs:
+      # BF16 experts: on Blackwell vLLM otherwise picks FlashInfer TRT-LLM BF16 MoE, which
+      # has no hook for Ergo's per-expert output norm.
+      moe_backend: triton
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+        # Generation nodes; training nodes = cluster.num_nodes - 16 = 64.
+        num_nodes: 16
+data:
+  max_input_seq_length: 1024
+  train:
+    dataset_name: DAPOMath17K
+  validation:
+    dataset_name: DAPOMathAIME2024
+  default:
+    prompt_file: null
+env:
+  math:
+    num_workers: 16
+    math_verify_impl: dapo_math_verify
+logger:
+  log_dir: logs/grpo-ergo-80n4g-gb200-automodel-vllm-async
+  wandb_enabled: true
+  tensorboard_enabled: true
+  monitor_gpus: true
+  num_val_samples_to_print: 2
+  num_train_samples_to_print: 2
+  wandb:
+    name: grpo-ergo-80n4g-gb200-automodel-vllm-async
+    # Set by tools/ergo/launch_slurm.sh (full*) so resumed jobs log to one W&B run.
+    id: null
+    resume: null
+cluster:
+  gpus_per_node: 4
+  num_nodes: 80
