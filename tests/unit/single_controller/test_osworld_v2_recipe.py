@@ -116,7 +116,7 @@ def test_osworld_v2_recipe_composes_to_initial_cc_envelope(monkeypatch):
     assert config.grpo.use_dynamic_sampling is False
     assert config.grpo.reward_shaping.enabled is False
     assert config.grpo.reward_scaling.enabled is False
-    assert config.loss_fn.token_level_loss is True
+    assert config.loss_fn.resolved_normalization == "global_token_mean"
     assert config.loss_fn.sequence_level_importance_ratios is False
     assert config.loss_fn.truncated_importance_sampling_type is None
     assert config.loss_fn.disable_ppo_ratio is False
@@ -249,7 +249,7 @@ def test_osworld_v2_molt_b8k8_recipe_composes_and_validates(monkeypatch):
     assert loss.truncated_importance_sampling_ratio_min == 0.99
     assert loss.truncated_importance_sampling_ratio == 1.01
     assert loss.sequence_level_importance_ratios is False
-    assert loss.token_level_loss is True
+    assert loss.resolved_normalization == "global_token_mean"
     assert loss.force_on_policy_ratio is True
 
     assert config.policy["max_total_sequence_length"] == 49152
