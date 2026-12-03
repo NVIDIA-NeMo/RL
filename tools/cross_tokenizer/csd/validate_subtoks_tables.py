@@ -127,12 +127,34 @@ def validate_table(
 def main() -> None:
     """Validate directional tables before starting a GPU training job."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--student-tokenizer", required=True)
-    parser.add_argument("--teacher-tokenizer", required=True)
-    parser.add_argument("--student-revision", default=None)
-    parser.add_argument("--teacher-revision", default=None)
-    parser.add_argument("--student-to-teacher", type=Path, required=True)
-    parser.add_argument("--teacher-to-student", type=Path, required=True)
+    parser.add_argument(
+        "--student-tokenizer",
+        required=True,
+        help="Hugging Face name or local path of the student tokenizer.",
+    )
+    parser.add_argument(
+        "--teacher-tokenizer",
+        required=True,
+        help="Hugging Face name or local path of the teacher tokenizer.",
+    )
+    parser.add_argument(
+        "--student-revision", default=None, help="Revision of the student tokenizer."
+    )
+    parser.add_argument(
+        "--teacher-revision", default=None, help="Revision of the teacher tokenizer."
+    )
+    parser.add_argument(
+        "--student-to-teacher",
+        type=Path,
+        required=True,
+        help="Table built with the student as source and the teacher as destination.",
+    )
+    parser.add_argument(
+        "--teacher-to-student",
+        type=Path,
+        required=True,
+        help="Table built with the teacher as source and the student as destination.",
+    )
     args = parser.parse_args()
     student = load_tokenizer(args.student_tokenizer, revision=args.student_revision)
     teacher = load_tokenizer(args.teacher_tokenizer, revision=args.teacher_revision)
