@@ -887,6 +887,69 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
     logger.info("Successfully disabled decoder-level SP-MoE for GLM DSA models.")
 
 
+def _patch_vllm_ergo_residual_coefficients_inplace(logger) -> None:
+    """Refresh Ergo's gated-residual coefficients in place on refit.
+
+    vLLM's Ergo model (vllm-project/vllm#71117) derives ``branch_coefficient``
+    and ``residual_coefficient`` from each residual ``scale`` in
+    ``process_weights_after_loading`` by assigning new tensors. NeMo RL reruns
+    that pass after every refit, after vLLM has captured CUDA graphs that read
+    the first tensors' addresses, so decode would keep using stale coefficients.
+    The first load still assigns (the buffers start in the model dtype and
+    become FP32 there, before graph capture); later loads copy in place.
+    No-op for vLLM builds without Ergo.
+    """
+    try:
+        file_to_patch = _get_vllm_file("models/ergo/nvidia/norm.py")
+    except RuntimeError:
+        return
+
+    old_snippet = """        sigmoid = torch.sigmoid(scale)
+        self.branch_coefficient = sigmoid
+        # The large-scale form avoids the cancellation in 1 - sigmoid².
+        self.residual_coefficient = torch.where(
+            scale < 1.0,
+            torch.sqrt(1.0 - sigmoid * sigmoid),
+            sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+        )
+"""
+    new_snippet = """        sigmoid = torch.sigmoid(scale)
+        # The large-scale form avoids the cancellation in 1 - sigmoid².
+        residual = torch.where(
+            scale < 1.0,
+            torch.sqrt(1.0 - sigmoid * sigmoid),
+            sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+        )
+        # NeMo RL: refits rerun this after CUDA graph capture; update the
+        # captured buffers in place (the first load still assigns FP32).
+        if (
+            self.branch_coefficient.dtype == sigmoid.dtype
+            and self.branch_coefficient.device == sigmoid.device
+        ):
+            self.branch_coefficient.copy_(sigmoid)
+            self.residual_coefficient.copy_(residual)
+        else:
+            self.branch_coefficient = sigmoid
+            self.residual_coefficient = residual
+"""
+
+    with _locked_file_patch(file_to_patch) as (content, write_back):
+        if new_snippet in content:
+            logger.info(
+                "vLLM Ergo in-place residual coefficient patch already applied."
+            )
+            return
+        if old_snippet not in content:
+            raise RuntimeError(
+                "Could not apply the vLLM Ergo residual coefficient patch: the "
+                f"expected vllm-project/vllm#71117 source was not found in {file_to_patch}. "
+                "Without it, refit leaves decode CUDA graphs on stale coefficients."
+            )
+        write_back(content.replace(old_snippet, new_snippet, 1))
+
+    logger.info("Patched vLLM Ergo to refresh residual coefficients in place.")
+
+
 def _patch_vllm_moe_routed_experts_capture(logger, *, required: bool = False) -> bool:
     """Fire the routed-experts capture hook on the monolithic fused-MoE path.
 
@@ -1205,6 +1268,7 @@ def _apply_vllm_patches(
     _patch_vllm_radio_native_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+    _patch_vllm_ergo_residual_coefficients_inplace(patch_logger)
     _patch_vllm_moe_routed_experts_capture(
         patch_logger, required=require_moe_routed_experts_capture
     )

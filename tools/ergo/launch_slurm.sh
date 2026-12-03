@@ -13,13 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Launch Ergo GRPO (Automodel policy + SGLang BF16 rollouts) on a Slurm cluster of
+# Launch Ergo GRPO (Automodel policy + SGLang or vLLM BF16 rollouts) on a Slurm cluster of
 # 4-GPU GB200 nodes through ray.sub. Submits one self-ending job.
 #
 #   ACCOUNT=<acct> CONTAINER=<image.sqsh> WORKDIR=<dir> bash tools/ergo/launch_slurm.sh tiny
 #   ... launch_slurm.sh tiny      # first 4 layers, 2 nodes, 3 steps (torch dispatcher)
 #   ... launch_slurm.sh tiny-hep  # first 4 layers, 2 nodes in one rack: HybridEP, SGLang
 #                                 # dummy load, chunked expert refit
+#   ... launch_slurm.sh tiny-vllm-async  # first 4 layers, 3 nodes: async GRPO, Automodel on 2
+#                                 # nodes + vLLM TP4/EP4 on 1 (needs a CONTAINER whose vLLM
+#                                 # serves Ergo, vllm-project/vllm#71117)
 #   ... launch_slurm.sh full64    # full model, 64 nodes, EP64 + HybridEP in 16-node rack
 #                                 # segments, 8 SGLang TP32/EP32 engines
 #   ... launch_slurm.sh full32    # 32 nodes, 4 TP32/EP32 engines; OOMs in training
@@ -44,7 +47,7 @@
 # so a run continues across time limits; a failed job stops the chain. All jobs of a
 # checkpoint dir log to one W&B run (id kept in <checkpoint dir>/wandb_run_id).
 set -euo pipefail
-MODE=${1:?tiny|tiny-hep|full32|full64}
+MODE=${1:?tiny|tiny-hep|tiny-vllm-async|full32|full64}
 : "${ACCOUNT:?set ACCOUNT}" "${CONTAINER:?set CONTAINER}" "${WORKDIR:?set WORKDIR}"
 PARTITION=${PARTITION:-batch}
 RL=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)  # NeMo RL tree: nemo_rl mount, recipes, ray.sub
@@ -64,6 +67,10 @@ case $MODE in
     RECIPE=$RECIPES/grpo-ergo-4layer-2n4g-automodel-sglang-hybridep.yaml
     # HybridEP groups must stay inside one NVLink domain.
     NODES=2; QOS=interactive; TIME=01:00:00; SEGMENT=2; EXTRA=""
+    ;;
+  tiny-vllm-async)
+    RECIPE=$RECIPES/grpo-ergo-4layer-3n4g-automodel-vllm-async.yaml
+    NODES=3; QOS=interactive; TIME=01:00:00; EXTRA=""
     ;;
   full32)
     RECIPE=$RECIPES/grpo-ergo-32n4g-gb200-automodel-sglang.yaml

@@ -1,0 +1,112 @@
+# Ergo (Amazon-FMR/Ergo-bf16) first-4-layer async GRPO bring-up: Automodel policy on 2 GB200
+# nodes + vLLM rollouts on 1 dedicated node, following grpo-inkling2-24n4g-automodel-vllm-mxfp8-async.
+# Layers 0-3 of the real weights (1 dense + 3 MoE blocks, 256 experts) are not a coherent model,
+# so rewards are 0. Checks plumbing: Ergo in vLLM (vllm-project/vllm#71117, BF16 Triton experts),
+# async rollouts, in-flight NCCL refit and train/serve logprob agreement. Decode runs with CUDA
+# graphs, which the in-place Ergo residual patch (nemo_rl/models/generation/vllm/patches.py)
+# keeps valid across refits. Build the 4-layer view with tools/ergo/make_layer_view.py.
+defaults: ../../grpo_math_1B.yaml
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 4
+  max_num_steps: 5
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+  async_grpo:
+    enabled: true
+    max_trajectory_age_steps: 1
+    in_flight_weight_updates: true
+    recompute_kv_cache_after_weight_updates: false
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  # Async trajectories may come from the previous policy.
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+checkpointing:
+  enabled: false
+  checkpoint_dir: results/grpo-ergo-4layer-3n4g-automodel-vllm-async
+policy:
+  model_name: /path/to/ergo-bf16-4layers
+  tokenizer:
+    name: ${policy.model_name}
+  precision: bfloat16
+  # NeMo RL keeps FP32 master weights with BF16 FSDP params; Ergo casts branch inputs to
+  # compute_dtype (defaults to config.dtype = FP32), so pin it to BF16 like the Ergo SFT recipes.
+  hf_config_overrides:
+    compute_dtype: bfloat16
+  train_global_batch_size: 32
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 1024
+  make_sequence_length_divisible_by: 1
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    name: torch.optim.AdamW
+    kwargs:
+      lr: 1.0e-06
+      weight_decay: 0.1
+      betas: [0.9, 0.95]
+      eps: 1.0e-08
+      foreach: false
+      fused: false
+  automodel_cfg:
+    expert_parallel_size: 8   # 256 experts / 8 training ranks
+    activation_checkpointing: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: sdpa
+        linear: torch
+        experts: torch_mm
+        dispatcher: torch
+        rope_fusion: false
+  generation:
+    max_new_tokens: 512
+    vllm_cfg:
+      # Async GRPO requires vLLM's async engine.
+      async_engine: true
+      # One engine on the generation node. Ergo shards routed experts by EP when TP > 1
+      # (each expert's output is RMS-normalized before the top-k sum).
+      tensor_parallel_size: 4
+      expert_parallel_size: 4
+      # Starts from dummy weights; the first refit fills them.
+      load_format: dummy
+      # Leaves room for the refit receive buffers: a layer's stacked BF16 experts are
+      # ~17 GB per tensor.
+      gpu_memory_utilization: 0.6
+      max_model_len: 1024
+    vllm_kwargs:
+      # BF16 experts: on Blackwell vLLM otherwise picks FlashInfer TRT-LLM BF16 MoE, which
+      # has no hook for Ergo's per-expert output norm (the PR runs BF16 experts on Triton).
+      moe_backend: triton
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+        num_nodes: 1
+data:
+  max_input_seq_length: 512
+  train:
+    dataset_name: OpenMathInstruct-2
+  validation: null
+  default:
+    prompt_file: examples/prompts/cot.txt
+env:
+  math:
+    math_verify_impl: hf_math_verify
+logger:
+  log_dir: logs/grpo-ergo-4layer-3n4g-automodel-vllm-async
+  wandb_enabled: false
+  tensorboard_enabled: true
+  wandb:
+    name: grpo-ergo-4layer-3n4g-automodel-vllm-async
+cluster:
+  gpus_per_node: 4
+  # 2 training nodes + 1 generation node.
+  num_nodes: 3
