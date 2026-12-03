@@ -174,6 +174,9 @@ class AutomodelKwargs(TypedDict):
     # auto-detected and set at runtime if not explicitly configured.
     # See: https://github.com/NVIDIA-NeMo/RL/issues/2072
     force_hf: NotRequired[bool]
+    # Use a CPU Gloo process group for DCP base-weight load planning so NCCL
+    # does not retain rank-0 P2P buffers (Automodel default: false).
+    load_metadata_with_gloo: NotRequired[bool]
 
 
 class AutomodelConfigDisabled(TypedDict):
