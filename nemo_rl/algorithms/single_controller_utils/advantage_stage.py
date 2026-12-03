@@ -43,6 +43,9 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
     create_advantage_estimator,
 )
+from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    build_logical_owner_batch,
+)
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     _apply_async_sample_masks,
@@ -70,9 +73,6 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     DebugWriterConfig,
     TrainChunk,
     make_debug_writer,
-)
-from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
-    build_logical_owner_batch,
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     AdvantagePartial,
