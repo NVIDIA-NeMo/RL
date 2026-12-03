@@ -340,6 +340,7 @@ class SingleControllerActor:
     # policy save whose async write has not been finalized and published yet.
     _defer_checkpoint_finalize: bool = False
     _prompt_cache: PromptCache | None = None
+    _filtered_spare_waiters: int = 0
     _pending_checkpoint: Optional[tuple[PathLike, int]] = None
     # rollout_checkpointing.trace's event log. Disabled by default; a disabled
     # trace holds no state, so one instance serves every controller.
@@ -1431,18 +1432,7 @@ class SingleControllerActor:
             # token-capture finalization on a pool that never fills.
             yield
             return
-        claimed = False
-        while True:
-            # No await between the check and the claim, so two groups cannot claim one spare.
-            if len(self._rollout_runtime.filtered_reserve) > (
-                self._filtered_spares_claimed
-            ):
-                self._filtered_spares_claimed += 1
-                claimed = True
-                break
-            if self._dataloader_exhausted:
-                break
-            await asyncio.sleep(0.1)
+        claimed = await self._wait_for_filtered_reserve(claim=True)
         try:
             yield
         finally:
@@ -1508,7 +1498,7 @@ class SingleControllerActor:
                 "group_commits"
             ) as cut:
                 ledger = self._rollout_recovery_ledger
-                ledger.mark_finalization_started(cut, request.group_id)
+                prompt_ref = ledger.mark_finalization_started(cut, request.group_id)
                 try:
                     rpc_submitted = True
                     finalized = await actor.finalize.remote(request)
@@ -1525,12 +1515,6 @@ class SingleControllerActor:
                 else:
                     actor_reusable = True
 
-                cache = self._prompt_cache
-                prompt_ref = (
-                    ledger.get_group(request.group_id).prompt_ref
-                    if cache is not None
-                    else None
-                )
                 zero_variance = (
                     not finalized.dropped
                     and self._rollout_manager._is_zero_variance_finalized(finalized)
@@ -1711,12 +1695,11 @@ class SingleControllerActor:
                     ] = list(finalized.reward_observations)
                     committed = True
                 if (
-                    cache is not None
-                    and prompt_ref is not None
+                    self._prompt_cache is not None
                     and not finalized.dropped
                     and not isinstance(rejected, BelowValidFractionGroup)
                 ):
-                    cache.observe(
+                    self._prompt_cache.observe(
                         (prompt_ref.task_name, int(prompt_ref.sample_id)),
                         version=finalized.group_min_wv,
                         expected=len(request.rollout_ids),
@@ -2392,16 +2375,14 @@ class SingleControllerActor:
                     and cache.deterministic_hits - before == visited
                     and visited > 0
                 )
-                if (
-                    max_epochs is None
-                    and all_cached
-                    and previous_pass_all_cached
-                    and not self._dispatched_rollouts
-                    and self._dataloader.covers_all_future_draws(visited)
-                ):
-                    # A restored cursor may start in the middle of an epoch; the
-                    # second pass establishes that the entire dataset has probability zero.
-                    return
+                # The first pass may start at a restored mid-epoch cursor.
+                if max_epochs is None and all_cached and previous_pass_all_cached:
+                    active = len(self._dispatched_rollouts)
+                    if not self._rollout_runtime.filtered_reserve:
+                        # Waiting for a spare cannot produce a new cache observation.
+                        active -= self._filtered_spare_waiters
+                    if not active and self._dataloader.covers_all_future_draws(visited):
+                        return
                 previous_pass_all_cached = all_cached
             else:
                 yield from self._dataloader
@@ -2656,13 +2637,22 @@ class SingleControllerActor:
             "reward/prompt mix."
         )
 
-    async def _wait_for_filtered_reserve(self) -> None:
-        """Wait for pump refill without holding a checkpoint mutation cut."""
-        while (
-            not self._rollout_runtime.filtered_reserve
-            and not self._dataloader_exhausted
-        ):
-            await asyncio.sleep(0.1)
+    async def _wait_for_filtered_reserve(self, *, claim: bool = False) -> bool:
+        """Wait outside the mutation cut for a spare, optionally claiming it."""
+        self._filtered_spare_waiters += 1
+        try:
+            while len(self._rollout_runtime.filtered_reserve) <= (
+                self._filtered_spares_claimed if claim else 0
+            ):
+                if self._dataloader_exhausted:
+                    return False
+                await asyncio.sleep(0.1)
+            # No await between the check and claim, so two finalizers cannot claim one spare.
+            if claim:
+                self._filtered_spares_claimed += 1
+            return True
+        finally:
+            self._filtered_spare_waiters -= 1
 
     def _pop_filtered_replacement(
         self, target_step: Optional[int]

@@ -50,6 +50,7 @@ from nemo_rl.experience.prompt_cache import PromptCache, PromptCacheConfig
 from nemo_rl.experience.reward_penalties import FinalizedReward
 from nemo_rl.experience.rollout_reassembler import FinalizedGroup
 from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
+from nemo_rl.experience.rollout_recovery import PromptRef
 from nemo_rl.experience.route_plan import (
     ROUTE_PLAN_SCHEMA_VERSION,
     RouteAssemblyPlan,
@@ -297,7 +298,7 @@ def test_completed_finalizer_updates_cache_with_original_grade_and_shaped_reward
         PromptCacheConfig(probability_curve=((0, 1), (1, 0))), random.Random(11)
     )
     ctrl._prompt_cache = cache
-    ctrl._rollout_recovery_ledger.get_group.return_value.prompt_ref = SimpleNamespace(
+    ctrl._rollout_recovery_ledger.mark_finalization_started.return_value = PromptRef(
         task_name="a", sample_id="17"
     )
     asyncio.run(

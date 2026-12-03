@@ -1754,7 +1754,8 @@ class RolloutRecoveryLedger:
         self,
         cut: DataPlaneMutationCut,
         group_id: str,
-    ) -> None:
+    ) -> PromptRef:
+        """Mark the group finalizing and return its immutable dataset locator."""
         cut.require_live()
         record = self._require_group(group_id)
         self._require_group_status(
@@ -1763,6 +1764,7 @@ class RolloutRecoveryLedger:
             transition="start finalization",
         )
         record.status = PromptGroupStatus.FINALIZING
+        return record.prompt_ref
 
     def mark_finalization_unknown(
         self,

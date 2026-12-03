@@ -65,7 +65,7 @@ class PromptCacheDataLoader(StatefulDataLoader):
         self, batch: BatchedDataDict, *, require_full: bool
     ) -> BatchedDataDict:
         cache = self.prompt_cache
-        if cache is None and not self._pending_prompts:
+        if not self.filters_admissions:
             return batch
         selected = [
             i
@@ -73,19 +73,18 @@ class PromptCacheDataLoader(StatefulDataLoader):
             if cache is None
             or cache.should_generate((batch["task_name"][i], batch["idx"][i]))
         ]
-        if len(selected) == batch.size and not self._pending_prompts:
-            return batch
-        if not require_full and not self._pending_prompts:
-            return batch.select_indices(selected) if selected else BatchedDataDict()
+        if not self._pending_prompts:
+            if len(selected) == batch.size:
+                return batch
+            if not require_full:
+                return batch.select_indices(selected) if selected else BatchedDataDict()
         # Step-stamped samplers need complete admissions even when a raw loader
         # batch contains cache hits. Keep at most one batch across draws/epochs.
         self._pending_prompts.extend(
             {k: v[i] for k, v in batch.items()} for i in selected
         )
-        if require_full and len(self._pending_prompts) < self.batch_size:
-            return BatchedDataDict()
         count = self.batch_size if require_full else len(self._pending_prompts)
-        if not count:
+        if len(self._pending_prompts) < count:
             return BatchedDataDict()
         prompts = self._pending_prompts[:count]
         del self._pending_prompts[:count]
@@ -93,7 +92,7 @@ class PromptCacheDataLoader(StatefulDataLoader):
 
     def state_dict(self) -> dict[str, Any]:
         state = super().state_dict().copy()
-        if self.prompt_cache is not None or self._pending_prompts:
+        if self.filters_admissions:
             state["prompt_cache"] = {
                 "history_state": self.prompt_cache.state_dict()
                 if self.prompt_cache

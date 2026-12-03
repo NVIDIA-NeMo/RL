@@ -60,6 +60,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
 )
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.experience.prompt_cache import PromptCacheConfig
 from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome
 from nemo_rl.experience.rollout_reassembler import FinalizedGroup
 from nemo_rl.experience.rollout_recovery import (
@@ -94,6 +95,7 @@ from tests.unit.single_controller.test_finalizer_lifecycle import (
     _request,
     _signal_result,
 )
+from tests.unit.single_controller.test_prompt_cache import make_loader, observe
 
 
 def _failure_cfg(
@@ -613,40 +615,23 @@ def _pump_controller(
     return ctrl
 
 
-def test_all_cached_prompts_finish_without_inference_or_permits():
-    from nemo_rl.data.collate_fn import rl_collate_fn
-    from nemo_rl.data.prompt_cache_dataloader import PromptCacheDataLoader
-    from nemo_rl.experience.prompt_cache import PromptCacheConfig
-
-    data = [
-        {
-            "idx": 0,
-            "task_name": "task",
-            "message_log": [],
-            "extra_env_info": {},
-            "length": 1,
-            "loss_multiplier": 1.0,
-        }
-    ]
-    loader = PromptCacheDataLoader(
-        data,
-        batch_size=1,
-        collate_fn=rl_collate_fn,
-        seed=3,
-        cache_config=PromptCacheConfig(probability_curve=((0, 1), (1, 0))),
-    )
+@pytest.mark.parametrize("already_cached", [True, False])
+def test_unbounded_cache_finishes_when_no_replacement_draws_remain(already_cached):
+    loader = make_loader(PromptCacheConfig(probability_curve=((0, 1), (1, 0))), count=4)
     cache = loader.prompt_cache
-    cache.observe(
-        ("task", 0),
-        version=5,
-        expected=1,
-        raw=[1],
-        rewards=[0.7],
-        mean_length=10,
-        masked=False,
+    if already_cached:
+        for index in range(len(loader.dataset)):
+            observe(cache, index)
+
+    async def filter_group(prompt, **kwargs):
+        observe(cache, prompt["idx"])
+        return RolloutOutcome.FILTERED
+
+    manager = MagicMock(spec=RolloutManager)
+    manager.generate_and_push = AsyncMock(side_effect=filter_group)
+    ctrl = _pump_controller(
+        manager, [], num_prompts_per_step=4, dynamic_sampling_max_replacements=10
     )
-    manager = _ScriptedRolloutManager([])
-    ctrl = _pump_controller(manager, [])
     ctrl._algo_cfg.max_num_epochs = None
     ctrl._dataloader = loader
     ctrl._prompt_cache = cache
@@ -654,10 +639,14 @@ def test_all_cached_prompts_finish_without_inference_or_permits():
     telemetry = []
     ctrl._log_telemetry_metrics = lambda metrics, **kwargs: telemetry.append(metrics)
     asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
-    assert manager.prompts_seen == []
     assert ctrl._inflight_rollouts == 0
     assert ctrl._rollout_exhausted.is_set()
-    assert telemetry[-1]["cached_groups"] == 2
+    if already_cached:
+        manager.generate_and_push.assert_not_awaited()
+        assert telemetry[-1]["cached_groups"] == 2 * len(loader.dataset)
+    else:
+        assert manager.generate_and_push.await_count > 0
+        assert telemetry[-1]["cached_groups"] >= 2
 
 
 def test_filtered_group_can_draw_from_the_next_epoch() -> None:
