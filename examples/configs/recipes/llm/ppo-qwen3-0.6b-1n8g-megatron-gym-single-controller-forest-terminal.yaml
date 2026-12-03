@@ -3,6 +3,9 @@ policy:
   max_total_sequence_length: 2048
   generation:
     max_new_tokens: 128
+    vllm_cfg:
+      http_server_serving_chat_kwargs:
+        reasoning_parser: null
 reward_penalties:
   penalize_empty_final_answer: false
   penalize_unwanted_tokens: false
