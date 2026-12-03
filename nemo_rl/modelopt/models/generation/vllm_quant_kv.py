@@ -27,11 +27,8 @@ from vllm.distributed import get_world_group
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.modelopt import (
-    ModelOptFp8Config,
     ModelOptKVCacheMethod,
     ModelOptMixedPrecisionConfig,
-    ModelOptMxFp8Config,
-    ModelOptNvFp4Config,
     ModelOptQuantConfigBase,
 )
 
@@ -43,9 +40,8 @@ class ModelOptKVConfig(ModelOptQuantConfigBase):
 
     KVCacheMethodCls = ModelOptKVCacheMethod
 
-    def __init__(self, kv_format: str) -> None:
+    def __init__(self) -> None:
         super().__init__(["*"])
-        self.kv_cache_quant_method = kv_format
 
     def get_name(self) -> str:
         return "modelopt_kv"
@@ -64,7 +60,7 @@ class ModelOptKVConfig(ModelOptQuantConfigBase):
             raise ValueError(
                 "ModelOpt KV-only loading requires KV metadata and no weight quant_algo"
             )
-        return cls(kv_format)
+        return cls()
 
     @classmethod
     def override_quantization_method(
@@ -75,7 +71,6 @@ class ModelOptKVConfig(ModelOptQuantConfigBase):
             and not hf_quant_cfg.get("quant_algo")
             and hf_quant_cfg.get("kv_cache_scheme") is not None
         ):
-            modelopt_kv_cache_format(hf_quant_cfg)
             return "modelopt_kv"
         return None
 
@@ -87,36 +82,14 @@ class ModelOptKVConfig(ModelOptQuantConfigBase):
         return super().get_quant_method(layer, prefix)
 
 
-class _KVMetadataMixin(ModelOptQuantConfigBase):
+class _MixedKVConfig(ModelOptMixedPrecisionConfig):
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Any:
         result = super().from_config(config)
-        if (
-            "quantization" not in config
-            and (kv_format := modelopt_kv_cache_format(config)) is not None
-        ):
-            # vLLM 0.33 drops ModelOpt's flat NVFP4 KV scheme.
-            if hasattr(result, "kv_cache_quant_method"):
-                result.kv_cache_quant_method = kv_format
-            if hasattr(result, "kv_cache_quant_algo"):
-                result.kv_cache_quant_algo = kv_format
+        if (kv_format := modelopt_kv_cache_format(config)) is not None:
+            # vLLM 0.33 drops flat NVFP4 KV metadata needed for Attention dispatch.
+            result.kv_cache_quant_method = kv_format
         return result
-
-
-class _FP8KVConfig(_KVMetadataMixin, ModelOptFp8Config):
-    pass
-
-
-class _NVFP4KVConfig(_KVMetadataMixin, ModelOptNvFp4Config):
-    pass
-
-
-class _MXFP8KVConfig(_KVMetadataMixin, ModelOptMxFp8Config):
-    pass
-
-
-class _MixedKVConfig(_KVMetadataMixin, ModelOptMixedPrecisionConfig):
-    pass
 
 
 def register_modelopt_kv_configs() -> None:
@@ -124,9 +97,6 @@ def register_modelopt_kv_configs() -> None:
     # test_native_kv_registry_uses_native_owner_names checks these native bindings.
     for name, config in (
         ("modelopt_kv", ModelOptKVConfig),
-        ("modelopt", _FP8KVConfig),
-        ("modelopt_fp4", _NVFP4KVConfig),
-        ("modelopt_mxfp8", _MXFP8KVConfig),
         ("modelopt_mixed", _MixedKVConfig),
     ):
         register_quantization_config(name)(config)
@@ -219,7 +189,6 @@ def refit_kv_scales(
     except Exception as exception:
         error = exception
     _sync_refit_status(model_runner, error)
-    error = None
     try:
         yield
     except Exception as exception:

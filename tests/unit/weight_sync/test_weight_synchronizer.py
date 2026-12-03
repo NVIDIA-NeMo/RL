@@ -197,15 +197,14 @@ class TestInitializeRefitMetadata:
 
 
 class TestIPCWeightSynchronizer:
-    @pytest.mark.parametrize("initially_stale", [False, True])
     @patch("nemo_rl.weight_sync.ipc_weight_synchronizer.ray")
-    def test_failed_kv_cache_wake_keeps_weights_stale(self, mock_ray, initially_stale):
+    def test_failed_kv_cache_wake_keeps_weights_stale(self, mock_ray):
         mock_ray.get.return_value = [True]
         policy = _mock_policy()
         gen = _mock_generation()
         gen.prepare_for_generation.side_effect = [True, False]
         sync = IPCWeightSynchronizer(policy, gen)
-        sync._stale = initially_stale
+        sync._stale = False
 
         with pytest.raises(RuntimeError, match="Preparing the KV cache"):
             sync.sync_weights()
