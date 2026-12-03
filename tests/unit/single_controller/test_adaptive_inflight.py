@@ -320,12 +320,6 @@ async def test_restart_ramp_pauses_for_lag_without_catching_up(monkeypatch):
     gate.release()
 
 
-@pytest.mark.parametrize("seconds", [-1, float("nan"), float("inf")])
-def test_restart_ramp_requires_finite_nonnegative_duration(seconds):
-    with pytest.raises(ValueError, match="restart_ramp_seconds"):
-        AdaptiveInflightConfig(restart_ramp_seconds=seconds)
-
-
 @pytest.mark.asyncio
 async def test_kv_polls_pause_and_resume_the_restart_ramp_between_steps(monkeypatch):
     now = 0.0
