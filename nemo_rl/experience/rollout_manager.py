@@ -127,6 +127,7 @@ from nemo_rl.experience.rollouts import (
     infra_failure_flags,
     nemo_gym_rollout_hit_max_tokens,
 )
+from nemo_rl.models.generation.dynamo.config import prompt_group_affinity_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationDatumSpec,
@@ -1319,6 +1320,10 @@ class AsyncNemoGymRolloutImpl:
                 "token-capture rollout ids must be one per generation"
             )
         group_id = template_row.get(NEMO_GYM_GROUP_ID_KEY) or uuid.uuid4().hex
+        if prompt_group_affinity_enabled(self._generation_config):
+            # Gym's model server sends the calls that share this key to one frontend.
+            sampling: dict[str, Any] = template_row[NEMO_GYM_MODEL_SAMPLING_KEY]
+            sampling["endpoint_key"] = group_id
         group_attempt = template_row.get(NEMO_GYM_GROUP_ATTEMPT_KEY, 0)
         if (
             not isinstance(group_attempt, int)
