@@ -82,7 +82,7 @@ def validate_table(
     if bool((subtoks[~valid] != -1).any()):
         raise ValueError(f"{path}: padding must be -1")
 
-    roles = role_mapping(source, destination)
+    roles = role_mapping(source=source, destination=destination)
     source_specials = hard_special_ids(source)
     destination_specials = hard_special_ids(destination)
     for source_id, destination_id in roles.items():
@@ -101,8 +101,8 @@ def validate_table(
                 or (
                     destination_ids[0] in destination_specials
                     and special_match_is_valid(
-                        source,
-                        destination,
+                        source=source,
+                        destination=destination,
                         source_id=source_id,
                         destination_id=destination_ids[0],
                     )
@@ -112,8 +112,8 @@ def validate_table(
             valid_event = not any(
                 i in destination_specials for i in destination_ids
             ) and ordinary_event_matches(
-                source,
-                destination,
+                source=source,
+                destination=destination,
                 source_id=source_id,
                 destination_ids=destination_ids,
             )
