@@ -75,6 +75,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     CheckpointMutationKind,
     DataPlaneCheckpointBarrier,
     DataPlaneMutationCut,
+    PostWriteEnrichmentError,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
@@ -608,6 +609,10 @@ class SingleControllerActor:
         # Rollout state the pumps and checkpoints share; restore fills it before
         # the pumps start.
         self._rollout_runtime = RolloutRuntimeState()
+        self._post_rollout_processors: list[
+            Callable[[KVBatchMeta, dict[str, Any] | None], Awaitable[KVBatchMeta]]
+        ] = []
+        self._post_rollout_token_counts: dict[str, dict[int, int]] = {}
         teacher_worker_groups = getattr(actor_args, "teacher_worker_groups", None) or {}
         if teacher_worker_groups:
             self._teacher_coordinator: Optional[
@@ -620,14 +625,14 @@ class SingleControllerActor:
                 ),
                 on_policy_distillation_cfg=opd_module._opd_cfg(master_config),
             )
-            self._buffer.add_post_write_enricher(self._teacher_coordinator.enrich)
+            self.register_post_rollout_processor(self._teacher_coordinator.enrich)
         else:
             self._teacher_coordinator = None
         # Privileged value: stamp each group with its reference-block prefix
         # before it becomes selectable.
         self._privilege_store = getattr(actor_args, "privilege_store", None)
         if self._privilege_store is not None:
-            self._buffer.add_post_write_enricher(self._privilege_store.enrich)
+            self.register_post_rollout_processor(self._privilege_store.enrich)
         if self._value is not None:
             self._trainer.add_data_plane_snapshot_fn(
                 _worker_group_snapshots(self._value.worker_group)
@@ -927,6 +932,76 @@ class SingleControllerActor:
         # try/finally as a path that can fall off the end of the function.
         return result
 
+    def register_post_rollout_processor(
+        self,
+        processor: Callable[
+            [KVBatchMeta, dict[str, Any] | None], Awaitable[KVBatchMeta]
+        ],
+    ) -> None:
+        """Register a processor in publication order during controller setup."""
+        self._post_rollout_processors.append(processor)
+        self._buffer.post_rollout_enabled = True
+
+    async def _process_post_rollout(
+        self, group_id: str, meta: KVBatchMeta, env_info: dict[str, Any] | None
+    ) -> None:
+        self._rollout_trace.emit("post_rollout_claimed", group_id=group_id)
+        for processor in self._post_rollout_processors:
+            try:
+                meta = await processor(meta, env_info)
+            except Exception as exc:
+                raise PostWriteEnrichmentError(
+                    f"post-write enrichment failed for group_id={group_id!r}"
+                ) from exc
+        await self._buffer.complete_post_rollout(group_id, meta)
+        self._rollout_trace.emit(
+            "group_published",
+            group_id=group_id,
+            fields=meta.fields,
+            tokens_by_version=self._post_rollout_token_counts.pop(group_id, {}),
+        )
+
+    async def _post_rollout_pump(self, producer_done: asyncio.Event) -> None:
+        async with asyncio.TaskGroup() as work:
+            while True:
+                item = self._buffer.claim_post_rollout()
+                if item is not None:
+                    work.create_task(self._process_post_rollout(*item))
+                elif producer_done.is_set():
+                    return
+                else:
+                    await asyncio.sleep(0.005)
+
+    async def _produce_ready_groups(self) -> None:
+        self._rollout_trace.emit(
+            "post_rollout_configured",
+            processors=[
+                getattr(p, "__qualname__", type(p).__qualname__)
+                for p in self._post_rollout_processors
+            ]
+            if self._rollout_trace.enabled
+            else [],
+        )
+        if not self._post_rollout_processors:
+            await self._rollout_pump()
+        else:
+            producer_done = asyncio.Event()
+            try:
+                async with asyncio.TaskGroup() as pumps:
+                    pumps.create_task(self._post_rollout_pump(producer_done))
+                    await self._rollout_pump(defer_exhaustion=True)
+                    producer_done.set()
+            finally:
+                count = await self._buffer.discard_pending_post_rollouts()
+                for _ in range(count):
+                    self._buffer_capacity.release()
+                if self._privilege_store is not None:
+                    self._privilege_store.retain(
+                        set(self._buffer.group_ids)
+                        | self._buffer.training_owned_group_ids()
+                    )
+        self._rollout_exhausted.set()
+
     async def _run_pumps(self) -> dict[str, Any]:
         """Start the rollout / train / watchdog pumps and run until one finishes."""
         await self._environment_checkpoint.check_startup()
@@ -951,7 +1026,7 @@ class SingleControllerActor:
         self._maybe_start_trainer_warmup()
 
         # Start the rollout and train pumps, plus the watchdog
-        rollout_task = asyncio.create_task(self._rollout_pump())
+        rollout_task = asyncio.create_task(self._produce_ready_groups())
         train_task = asyncio.create_task(self._train_pump())
         watchdog_task = asyncio.create_task(self._stall_watchdog_pump())
         tasks = [rollout_task, train_task, watchdog_task]
@@ -1772,11 +1847,22 @@ class SingleControllerActor:
                     # Canonical TQ rows plus replay metadata now own the completed
                     # group; keep only unfinished work in the lineage sidecar.
                     ledger.discard_group(cut, request.group_id)
-                    self._rollout_trace.emit(
-                        "group_published",
-                        group_id=request.group_id,
-                        tokens_by_version=tokens_by_version,
-                    )
+                    if (
+                        self._buffer.post_rollout_enabled
+                        and self._rollout_trace.enabled
+                    ):
+                        self._rollout_trace.emit(
+                            "finalizer_handoff", group_id=request.group_id
+                        )
+                        self._post_rollout_token_counts[request.group_id] = (
+                            tokens_by_version
+                        )
+                    else:
+                        self._rollout_trace.emit(
+                            "group_published",
+                            group_id=request.group_id,
+                            tokens_by_version=tokens_by_version,
+                        )
                     self._rollout_manager.record_canonical_publication(
                         finalized.canonical_output_tokens
                     )
@@ -1889,7 +1975,7 @@ class SingleControllerActor:
         log_step_metrics(self._logger, metrics, self._train_steps, scope)
 
     # ── the three pumps + the inline advantage stage ───────────────────────
-    async def _rollout_pump(self) -> None:
+    async def _rollout_pump(self, *, defer_exhaustion: bool = False) -> None:
         """Continuously dispatch rollout tasks until cancellation.
 
         Per batch:
@@ -2399,7 +2485,8 @@ class SingleControllerActor:
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
 
-        self._rollout_exhausted.set()
+        if not defer_exhaustion:
+            self._rollout_exhausted.set()
         print(f"rollout_pump: completed {self._current_epoch} epoch(s)", flush=True)
 
     def _iter_prompt_batches(self) -> Iterator[BatchedDataDict[DatumSpec]]:

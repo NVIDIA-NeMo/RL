@@ -27,7 +27,11 @@ import ray
 import torch
 from tensordict import TensorDict
 
-from nemo_rl.algorithms.async_utils.replay_buffer import TQReplayBuffer
+from nemo_rl.algorithms.async_utils.replay_buffer import (
+    GroupState,
+    ReplaySlot,
+    TQReplayBuffer,
+)
 from nemo_rl.algorithms.async_utils.staleness_sampler import WindowedSamplerConfig
 from nemo_rl.algorithms.grpo import GRPOConfig, _initial_grpo_save_state
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
@@ -146,11 +150,10 @@ def _prepopulate_buffer(
     buffer: TQReplayBuffer, meta: KVBatchMeta, *, weight_version: int
 ) -> None:
     """Insert a ready slot into TQReplayBuffer, mirroring what commit() sets."""
-    buffer.meta_list.append(meta)
+    buffer.slots.append(ReplaySlot(GroupState.READY, meta))
     buffer.start_weight_list.append(int(weight_version))
     buffer.end_weight_list.append(int(weight_version))
     buffer.target_step_list.append(None)
-    buffer.ready_list.append(True)
     # Group id follows pack_payload's "{group_uuid}_g{i}" convention.
     group_id = meta.sample_ids[0].rpartition("_g")[0]
     buffer._group_ids.append(group_id)

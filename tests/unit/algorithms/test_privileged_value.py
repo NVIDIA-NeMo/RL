@@ -103,11 +103,26 @@ def test_enrich_renders_the_block_as_a_system_turn():
     assert "".join(chr(int(i)) for i in prefix) == "<system>42</system>"
 
 
-def test_enrich_stamps_rows_and_shares_one_prefix_per_prompt():
+def test_enrich_stamps_rows_and_shares_one_prefix_per_prompt(monkeypatch):
     store = _store()
     env_info = {"answer": "42"}
-    meta_a = asyncio.run(store.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info))
-    meta_b = asyncio.run(store.enrich(_meta("gb", 1, [3], prompt_idx=3), env_info))
+    render = store._render
+    rendered = []
+
+    def count_render(key, info):
+        rendered.append(key)
+        return render(key, info)
+
+    monkeypatch.setattr(store, "_render", count_render)
+
+    async def enrich_both():
+        return await asyncio.gather(
+            store.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info),
+            store.enrich(_meta("gb", 1, [3], prompt_idx=3), env_info),
+        )
+
+    meta_a, meta_b = asyncio.run(enrich_both())
+    assert rendered == ["prompt3"]
 
     assert _cached(store) == 1
     for meta in (meta_a, meta_b):

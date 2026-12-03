@@ -32,6 +32,8 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     CheckpointMutationKind,
     DataPlaneCheckpointBarrier,
     DataPlaneMutationCut,
+    GroupState,
+    ReplaySlot,
     TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
@@ -180,15 +182,19 @@ class _RecordingBuffer:
         ready_list: list[bool] | None = None,
     ) -> None:
         self.target_step_list: list[int | None] = list(target_step_list or [])
-        self.ready_list: list[bool] = (
-            list(ready_list)
-            if ready_list is not None
-            else [True] * len(self.target_step_list)
-        )
+        self.post_rollout_enabled = False
+        self.slots = [
+            ReplaySlot(GroupState.READY if ready else GroupState.RESERVED)
+            for ready in (
+                ready_list
+                if ready_list is not None
+                else [True] * len(self.target_step_list)
+            )
+        ]
 
     def reserve(self, *, target_step: int | None) -> None:
         self.target_step_list.append(target_step)
-        self.ready_list.append(False)
+        self.slots.append(ReplaySlot())
 
     def count_for_target_step(self, target_step: int) -> int:
         return sum(1 for target in self.target_step_list if target == target_step)
