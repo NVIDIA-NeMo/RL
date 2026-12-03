@@ -163,3 +163,33 @@ def test_identity_is_attached_before_both_openai_formatting_paths(
             split="validation",
         ),
     ]
+
+
+@pytest.mark.parametrize("use_preserving_dataset", [False, True])
+@pytest.mark.parametrize("upstream_ids", [[7, 8], [1.5, 2.25]], ids=["int", "float"])
+def test_numeric_upstream_sample_ids_are_strings_on_both_paths(
+    tmp_path, use_preserving_dataset, upstream_ids
+):
+    # One number type per file: the JSON reader promotes a mixed int/float
+    # column to float, so 7 would load as 7.0 on the Hugging Face path only.
+    data_path = tmp_path / "numeric_ids.jsonl"
+    data_path.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "messages": [{"role": "assistant", "content": "answer"}],
+                    "sample_id": upstream_id,
+                }
+            )
+            for upstream_id in upstream_ids
+        ),
+        encoding="utf-8",
+    )
+
+    dataset = OpenAIFormatDataset(
+        str(data_path), use_preserving_dataset=use_preserving_dataset
+    )
+
+    assert [row["sample_id"] for row in dataset.dataset] == [
+        str(upstream_id) for upstream_id in upstream_ids
+    ]

@@ -141,7 +141,7 @@ def test_D1_packed_unpacked_emit_same_valid_row_set(mixed_arrow_file):
 # ---------------------------------------------------------------------------
 
 
-from datasets import Dataset  # noqa: E402
+from datasets import Dataset, load_from_disk  # noqa: E402
 
 
 def _packs_from(rows: list[dict], chars: int, task_name: str = "kd") -> list[dict]:
@@ -304,6 +304,52 @@ def test_arrow_dataset_preserves_upstream_uuid(tmp_path: Path):
     dataset = ArrowTextDataset(str(data_path))
 
     assert dataset.dataset[0]["sample_id"] == ("550e8400-e29b-41d4-a716-446655440000")
+
+
+def test_arrow_integer_upstream_sample_id_is_kept_as_string(tmp_path: Path):
+    from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
+        ArrowTextDataset,
+    )
+
+    data_path = tmp_path / "int_ids.arrow"
+    _write_arrow_file(
+        data_path,
+        [{"text": "first", "sample_id": 7}, {"text": "second", "sample_id": 8}],
+    )
+
+    dataset = ArrowTextDataset(str(data_path))
+
+    assert [row["sample_id"] for row in dataset.dataset] == ["7", "8"]
+
+
+def test_sample_id_pass_saves_only_the_id_column(tmp_path: Path):
+    from nemo_rl.data.datasets.response_datasets.response_dataset import (
+        attach_source_sample_id_column,
+        resolve_source_sample_id,
+    )
+
+    Dataset.from_list(
+        [{"text": "first", "sample_id": 7}, {"text": "second", "sample_id": None}]
+    ).save_to_disk(str(tmp_path / "source"))
+    source = load_from_disk(str(tmp_path / "source"))
+
+    dataset = attach_source_sample_id_column(
+        source, data_path="corpus", subset=None, split=None
+    )
+
+    assert dataset.column_names == ["text", "sample_id"]
+    assert [row["sample_id"] for row in dataset] == [
+        "7",
+        resolve_source_sample_id({}, 1, data_path="corpus", subset=None, split=None),
+    ]
+    source_files = {f["filename"] for f in source.cache_files}
+    id_files = [
+        f["filename"] for f in dataset.cache_files if f["filename"] not in source_files
+    ]
+    assert id_files
+    assert all(
+        Dataset.from_file(path).column_names == ["sample_id"] for path in id_files
+    )
 
 
 def test_arrow_namespace_distinguishes_path_subset_and_split(monkeypatch):
