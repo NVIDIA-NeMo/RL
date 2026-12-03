@@ -171,7 +171,15 @@ def test_stream_runs_each_group_on_its_harness_and_reports_it():
     sent = []
 
     class _Collector:
-        def run_examples(self, examples, head_server_config, route_failures_to_sidecar):
+        def run_examples(
+            self,
+            examples,
+            head_server_config,
+            route_failures_to_sidecar,
+            *,
+            enrich_results: bool = False,
+        ):
+            assert enrich_results is False
             del head_server_config, route_failures_to_sidecar
             sent.extend(deepcopy(examples))
 

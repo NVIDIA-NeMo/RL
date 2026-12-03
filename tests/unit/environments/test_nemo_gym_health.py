@@ -78,7 +78,10 @@ class _TaskSourceResolvingRolloutHelper:
         examples: list[dict[str, Any]],
         head_server_config: str,
         route_failures_to_sidecar: bool = False,
+        *,
+        enrich_results: bool = False,
     ) -> list[Any]:
+        assert enrich_results is False
         assert head_server_config == "head-server"
         # A failed /run must come back as its row so a refusal can name it.
         assert route_failures_to_sidecar is True
@@ -97,11 +100,14 @@ class _TaskSourceResolvingRolloutHelperWithResult(_TaskSourceResolvingRolloutHel
         examples: list[dict[str, Any]],
         head_server_config: str,
         route_failures_to_sidecar: bool = False,
+        *,
+        enrich_results: bool = False,
     ) -> list[Any]:
         super().run_examples(
             examples,
             head_server_config,
             route_failures_to_sidecar=route_failures_to_sidecar,
+            enrich_results=enrich_results,
         )
 
         async def completed(example):
