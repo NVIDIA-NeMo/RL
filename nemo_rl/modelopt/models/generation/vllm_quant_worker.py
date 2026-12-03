@@ -19,6 +19,7 @@ from typing import Any
 import ray
 
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
+from nemo_rl.modelopt.utils import modelopt_kv_cache_format
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.vllm_worker import (
     VllmGenerationWorkerImpl,
@@ -68,6 +69,8 @@ def _configure_quant_engine_kwargs(
                 "hf_overrides.quantization_config before vLLM initialization"
             )
         if quantization_config.get("kv_cache_scheme") is not None:
+            # Reject unsupported KV schemes before vLLM starts.
+            modelopt_kv_cache_format(quantization_config)
             # Register before vLLM builds ModelConfig, not after loading weights.
             from nemo_rl.modelopt.models.generation.vllm_quant_kv import (
                 register_modelopt_kv_configs,
