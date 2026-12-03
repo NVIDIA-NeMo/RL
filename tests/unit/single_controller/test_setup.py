@@ -100,6 +100,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     logprob_passes_required,
     validate_single_controller_config,
 )
+from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
+    RestartBatchGuardConfig,
+)
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
@@ -1298,39 +1301,35 @@ class TestSetup:
         patched_factories["_build_clusters"].assert_not_called()
         patched_factories["_build_trainer"].assert_not_called()
 
-    def test_restart_guard_enforces_only_with_windowed_megatron(self):
-        from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
-            RestartBatchGuardConfig,
-        )
-
-        mc = _make_master_config()
-        guard = RestartBatchGuardConfig()
-        mc.async_rl.restart_batch_guard = guard
-        validate_single_controller_config(mc)
-        guard.discard_long = True
-        with pytest.raises(ValueError, match="windowed sampler and the Megatron"):
-            validate_single_controller_config(mc)
-        mc.async_rl.sampler = WindowedSamplerConfig()
-        with pytest.raises(ValueError, match="windowed sampler and the Megatron"):
-            validate_single_controller_config(mc)
-        mc = _make_master_config(
-            megatron_enabled=True, sampler_cfg=WindowedSamplerConfig()
-        )
-        mc.async_rl.restart_batch_guard = guard
-        validate_single_controller_config(mc)
-        mc.async_rl.restart_discard_batches = 1
-        with pytest.raises(ValueError, match="Choose conditional"):
-            validate_single_controller_config(mc)
-
-    def test_restart_discard_requires_an_ungated_sampler(self):
-        mc = _make_master_config()
-        mc.async_rl.restart_discard_batches = 1
-        with pytest.raises(
-            ValueError, match="restart_discard_batches requires the windowed sampler"
+    @pytest.mark.parametrize(
+        "windowed,megatron,enforce,fixed,error",
+        [
+            (False, False, False, 0, None),
+            (False, False, True, 0, "windowed sampler and the Megatron"),
+            (True, False, True, 0, "windowed sampler and the Megatron"),
+            (True, True, True, 0, None),
+            (True, True, True, 1, "Choose conditional"),
+            (False, False, None, 1, "requires the windowed sampler"),
+            (True, False, None, 1, None),
+        ],
+    )
+    def test_restart_discard_compatibility(
+        self, windowed, megatron, enforce, fixed, error
+    ):
+        mc = _make_master_config(megatron_enabled=megatron)
+        if windowed:
+            mc.async_rl.sampler = WindowedSamplerConfig()
+        if enforce is not None:
+            mc.async_rl.restart_batch_guard = RestartBatchGuardConfig(
+                discard_long=enforce
+            )
+        mc.async_rl.restart_discard_batches = fixed
+        with (
+            pytest.raises(ValueError, match=error)
+            if error
+            else contextlib.nullcontext()
         ):
             validate_single_controller_config(mc)
-        mc.async_rl.sampler = WindowedSamplerConfig()
-        validate_single_controller_config(mc)
 
     def test_warns_when_rollout_telemetry_lacks_vllm_metrics(self, patched_factories):
         mc = _make_master_config()

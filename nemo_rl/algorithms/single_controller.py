@@ -142,7 +142,9 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
 )
 from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
     CandidateLengths,
+    RestartBatchDecision,
     RestartBatchGuard,
+    rollout_histogram,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
@@ -2846,9 +2848,23 @@ class SingleControllerActor:
         for _ in range(group_count):
             self._buffer_capacity.release()
 
+    def _evaluate_restart_batch(
+        self, guard: RestartBatchGuard, candidate: CandidateLengths, *, full: bool
+    ) -> RestartBatchDecision:
+        decision = guard.evaluate(candidate, full=full)
+        self._log_telemetry_metrics(
+            decision.metrics,
+            step=self._train_steps,
+            prefix="rollout/restart_batch_guard",
+        )
+        if full and not guard.in_window:
+            self._restart_batch_origins.clear()
+        return decision
+
     async def _discard_restart_batches(self) -> bool:
         """Drain eligible groups without sending them to any trainer worker."""
         batch_size = self._algo_cfg.num_prompts_per_step
+        min_chunk = self._async_cfg.min_groups_for_streaming_train
         chunk_cap = self._async_cfg.max_groups_for_streaming_train or batch_size
         for batch in range(1, self._async_cfg.restart_discard_batches + 1):
             groups = 0
@@ -2858,14 +2874,9 @@ class SingleControllerActor:
                 await self._evict_stale_groups(set())
                 maximum = min(chunk_cap, batch_size - groups)
                 exhausted = self._rollout_exhausted.is_set()
-                minimum = (
-                    1
-                    if exhausted
-                    else min(self._async_cfg.min_groups_for_streaming_train, maximum)
-                )
                 meta, count = await self._sampler.select(
                     current_train_weight=self._trainer_version,
-                    min_prompt_groups=minimum,
+                    min_prompt_groups=1 if exhausted else min(min_chunk, maximum),
                     max_prompt_groups=maximum,
                 )
                 if self._dynamic_sampling_enabled:
@@ -2878,22 +2889,14 @@ class SingleControllerActor:
                     await asyncio.sleep(0.005)
                     continue
                 group_ids = prompt_group_ids(meta)
-                for rollout_metrics in meta.extra_info.get(ROLLOUT_METRICS, []):
-                    lengths.extend(
-                        rollout_metrics.get("gen_tokens_per_sample/histogram", [])
-                    )
-                    if not self._master_config.token_capture.enabled:
-                        rewards.extend(
-                            rollout_metrics.get("total_reward/histogram", [])
-                        )
+                lengths.extend(rollout_histogram(meta, "gen_tokens_per_sample"))
                 if self._master_config.token_capture.enabled:
-                    for group_id in group_ids:
-                        rewards.extend(
-                            row.reward
-                            for row in self._rollout_runtime.finalizer_rewards_by_group.get(
-                                group_id, []
-                            )
-                        )
+                    by_group = self._rollout_runtime.finalizer_rewards_by_group
+                    rewards.extend(
+                        row.reward for gid in group_ids for row in by_group.get(gid, [])
+                    )
+                else:
+                    rewards.extend(rollout_histogram(meta, "total_reward"))
                 await self._release_consumed_groups(
                     [meta], group_ids, set(group_ids), count
                 )
@@ -2966,16 +2969,13 @@ class SingleControllerActor:
         is: 2b, 2c and 3 are skipped, and 5a is the simulated hold. Selection,
         cleanup, the version advance and the refit are the same code.
         """
-        guard_config = self._async_cfg.restart_batch_guard
-        guard = (
-            RestartBatchGuard(
+        guard = None
+        if guard_config := self._async_cfg.restart_batch_guard:
+            guard = RestartBatchGuard(
                 guard_config,
                 self._save_state.restart_batch_length_history,
-                self._train_steps > 0,
+                restarting=self._train_steps > 0,
             )
-            if guard_config is not None
-            else None
-        )
         if (
             0 < self._train_steps < self._algo_cfg.max_num_steps
             and self._async_cfg.restart_discard_batches
@@ -3008,8 +3008,7 @@ class SingleControllerActor:
             self._step_assembler.begin_step(version_during_step)
             groups_dispatched = 0
             candidate = CandidateLengths() if guard is not None else None
-            candidate_median = None
-            discard_candidate = False
+            decision = None
             evicted_stale_prompt_groups = 0
             sample_lags: list[int] = []
             step_open = False
@@ -3296,22 +3295,13 @@ class SingleControllerActor:
                                 consumed_group_count
                                 == self._algo_cfg.num_prompts_per_step
                             ):
-                                candidate_median = candidate.median()
-                                discard_candidate, metrics = guard.evaluate(
-                                    candidate, candidate_median, full=True
+                                decision = self._evaluate_restart_batch(
+                                    guard, candidate, full=True
                                 )
-                                candidate = None
-                                self._log_telemetry_metrics(
-                                    metrics,
-                                    step=self._train_steps,
-                                    prefix="rollout/restart_batch_guard",
-                                )
-                                if not guard.in_window:
-                                    self._restart_batch_origins.clear()
                         selected_rollout_metrics.extend(
                             train_meta.extra_info.pop(ROLLOUT_METRICS, [])
                         )
-                    if discard_candidate:
+                    if decision is not None and decision.discard:
                         break
 
                     # Safe mid-loop: colocated steps are assembled whole, so the loop closes after this.
@@ -3634,7 +3624,11 @@ class SingleControllerActor:
                             await asyncio.to_thread(self._value.prepare_for_inference)
                         value_inference_prepared = True
 
-                if discard_candidate:
+                if guard is not None and candidate is not None and decision is None:
+                    decision = self._evaluate_restart_batch(
+                        guard, candidate, full=False
+                    )
+                if decision is not None and decision.discard:
                     # Rollouts that finish while gradients and replay claims are
                     # being released belong to the retry at this policy version.
                     self._step_assembler.retry_step(version_during_step)
@@ -3659,15 +3653,6 @@ class SingleControllerActor:
                         )
                         self._train_data_dump_receipts.clear()
                     continue
-                if candidate is not None and guard is not None:
-                    _, metrics = guard.evaluate(
-                        candidate, candidate.median(), full=False
-                    )
-                    self._log_telemetry_metrics(
-                        metrics,
-                        step=self._train_steps,
-                        prefix="rollout/restart_batch_guard",
-                    )
                 # No await separates the final target check from this advance.
                 self._step_assembler.finish_step(version_during_step)
 
@@ -3983,7 +3968,8 @@ class SingleControllerActor:
                     self._trainer_version += 1
                 self._train_steps += 1
                 if guard is not None and not skipped_step:
-                    guard.committed(candidate_median)
+                    assert decision is not None
+                    guard.committed(decision.history_median)
                 self._rollout_trace.emit(
                     "step_trained",
                     step=self._train_steps,

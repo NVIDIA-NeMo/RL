@@ -28,96 +28,82 @@ def test_history_roundtrip_and_frozen_restart_reference():
         cfg, state.restart_batch_length_history, restarting=False
     )
     for n in (80, 90, 110):
-        assert not collecting.evaluate(candidate(n), n, full=True)[0]
-        collecting.committed(n)
+        decision = collecting.evaluate(candidate(n), full=True)
+        assert not decision.discard
+        collecting.committed(decision.history_median)
     resumed = _get_grpo_save_state(asdict(state))
     assert resumed.restart_batch_length_history == [90, 110]
     guard = RestartBatchGuard(
         cfg, resumed.restart_batch_length_history, restarting=True
     )
-    _, first = guard.evaluate(candidate(20), 20, full=True)
-    guard.committed(20)
-    discard, second = guard.evaluate(candidate(600), 600, full=True)
-    assert first["baseline_tokens"] == second["baseline_tokens"]
-    assert first["short_flag"] == 1 and not first["discarded"]
-    assert discard and second["long_flag"] == 1
-    discard, third = guard.evaluate(candidate(600), 600, full=True)
-    assert not discard and not third["in_restart_window"]
+    first = guard.evaluate(candidate(20), full=True)
+    guard.committed(first.history_median)
+    second = guard.evaluate(candidate(600), full=True)
+    assert first.metrics["baseline_tokens"] == second.metrics["baseline_tokens"]
+    assert first.metrics["short_flag"] == 1 and not first.discard
+    assert second.discard and second.metrics["long_flag"] == 1
+    third = guard.evaluate(candidate(600), full=True)
+    assert not third.discard and not third.metrics["in_restart_window"]
     assert resumed.restart_batch_length_history == [110, 20]
 
 
 @pytest.mark.parametrize(
-    ("history", "lengths", "full"),
+    "history,lengths,full,scored",
     [
-        ([100], candidate(1), True),
-        ([100, None], candidate(1), True),
-        ([100, 100], candidate(1), True),
-        ([90, 110], CandidateLengths(rows=2, lengths=[1]), True),
-        ([90, 110], candidate(1), False),
+        ([100], candidate(1), True, False),
+        ([100, None], candidate(1), True, False),
+        ([100, 100], candidate(1), True, False),
+        ([90, 110], CandidateLengths(rows=2, lengths=[1]), True, False),
+        ([90, 110], candidate(1), False, False),
+        ([99, 101], candidate(110), True, True),  # Small relative increase.
+        ([10, 300], candidate(400), True, True),  # Wide reference variation.
     ],
 )
-def test_unscorable_batch_passes(history, lengths, full):
+def test_incomplete_or_below_threshold_candidate_passes(history, lengths, full, scored):
     cfg = RestartBatchGuardConfig(
         history_steps=2, discard_short=True, discard_long=True
     )
-    discard, metrics = RestartBatchGuard(cfg, history, True).evaluate(
-        lengths, lengths.median(), full=full
-    )
-    assert not discard and not metrics["scored"]
+    decision = RestartBatchGuard(cfg, history, True).evaluate(lengths, full=full)
+    assert decision.metrics["scored"] == scored
+    assert not decision.discard and not decision.metrics["long_flag"]
 
 
-def test_collect_lengths_from_complete_histogram_and_report_origins_and_routes():
+@pytest.mark.parametrize("forest", [False, True])
+def test_histograms_count_logical_rollouts_and_groups_once(forest):
+    tags = [{GROUP_ID_TAG: group} for group in ("a", "a", "b")]
+    histograms = [
+        {
+            "gen_tokens_per_sample/histogram": [20, 40],
+            "math/gen_tokens_per_sample/histogram": [20, 40],
+        }
+    ]
+    if forest:
+        owners = ["a0", "a0", None, "b0"]
+        tags = [
+            {
+                GROUP_ID_TAG: "b" if owner == "b0" else "a",
+                "logical_rollout_id": owner,
+                "is_execution_padding": owner is None,
+            }
+            for owner in owners
+        ]
+    else:
+        histograms.append({"gen_tokens_per_sample/histogram": [60]})
     meta = KVBatchMeta(
-        partition_id="rollout_data",
-        task_name="train",
-        sample_ids=["a0", "a1", "b0"],
-        tags=[{GROUP_ID_TAG: "a"}, {GROUP_ID_TAG: "a"}, {GROUP_ID_TAG: "b"}],
-        extra_info={
-            ROLLOUT_METRICS: [
-                {
-                    "gen_tokens_per_sample/histogram": [20, 40],
-                    "math/gen_tokens_per_sample/histogram": [20, 40],
-                },
-                {"gen_tokens_per_sample/histogram": [60]},
-            ]
-        },
+        "rollout_data",
+        "train",
+        [str(i) for i in range(len(tags))],
+        tags=tags,
+        extra_info={ROLLOUT_METRICS: histograms},
     )
     lengths = CandidateLengths()
     lengths.add(meta, {"a": "restored_ready"})
-    assert lengths.median() == 40
-    _, metrics = RestartBatchGuard(RestartBatchGuardConfig(), [], True).evaluate(
-        lengths, lengths.median(), full=True
+    assert (lengths.rows, lengths.median()) == ((2, 20) if forest else (3, 40))
+    metrics = (
+        RestartBatchGuard(RestartBatchGuardConfig(), [], True)
+        .evaluate(lengths, full=True)
+        .metrics
     )
     assert metrics["groups/restored_ready"] == metrics["groups/fresh"] == 1
     assert metrics["route/math/p50_tokens"] == 20
     assert metrics["route/math/rows"] == 2
-
-
-def test_requires_both_relative_change_and_standard_deviation():
-    cfg = RestartBatchGuardConfig(history_steps=2, discard_long=True)
-    for history, median in [([99, 101], 110), ([10, 300], 400)]:
-        discard, metrics = RestartBatchGuard(cfg, history, True).evaluate(
-            candidate(median), median, full=True
-        )
-        assert metrics["scored"] and not metrics["long_flag"] and not discard
-
-
-def test_forest_histogram_counts_logical_rollouts_once():
-    meta = KVBatchMeta(
-        partition_id="rollout_data",
-        task_name="train",
-        sample_ids=["a0", "a1", "pad", "b0"],
-        tags=[
-            {
-                "logical_rollout_id": owner,
-                "is_execution_padding": owner is None,
-                GROUP_ID_TAG: "g",
-            }
-            for owner in ("a", "a", None, "b")
-        ],
-        extra_info={ROLLOUT_METRICS: [{"gen_tokens_per_sample/histogram": [20, 200]}]},
-    )
-    lengths = CandidateLengths()
-    lengths.add(meta, {})
-    assert lengths.rows == 2 and lengths.median() == 20
-    assert lengths.origins["fresh"] == 1

@@ -720,32 +720,6 @@ class TestFinish:
         w.train_microbatch(_fake_batch())
         return w
 
-    @pytest.mark.parametrize("start_lr,expected", [(None, 2e-5), (5e-6, 5e-6)])
-    def test_restart_warmup_applies_once_after_multiple_chunks(
-        self, mock_module_symbols, start_lr, expected
-    ):
-        from nemo_rl.algorithms.loss.interfaces import LossType
-
-        w = _make_worker(LossType.TOKEN_LEVEL)
-        w._restart_lr_warmup = RestartLRWarmup(5, start_lr=start_lr)
-        seen = []
-
-        def step():
-            seen.append(w.optimizer.param_groups[0]["lr"])
-            return True, 0.5, 0
-
-        w.optimizer.step.side_effect = step
-        w.begin_train_step(loss_fn=w._test_loss_fn)
-        w.train_microbatch(_fake_batch())
-        w.train_microbatch(_fake_batch())
-        assert not seen
-        w.finish_train_step()
-        assert seen == pytest.approx([expected])
-        assert w.optimizer.param_groups[0]["lr"] == 1e-4
-        reported = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
-        assert reported
-        assert all(m["lr"] == pytest.approx(seen[0]) for m in reported)
-
     def test_rescales_grads_with_inv_n(self, mock_module_symbols):
         """The 1/N rescale must happen ON the local main_grad BEFORE the
         cross-DP reduce — otherwise the reduce sees un-rescaled sums."""
@@ -1999,8 +1973,16 @@ class TestPauseTrainStepWithOffloading:
         w.model.config.finalize_model_grads_func = None
         return w
 
+    @pytest.mark.parametrize(
+        "steps,start_lr,applied_lr",
+        [(0, None, 0.05), (5, None, 0.01), (5, 0.005, 0.005)],
+    )
     def test_uneven_chunks_match_full_batch_gradient_and_update(
-        self, mock_module_symbols: dict[str, MagicMock]
+        self,
+        mock_module_symbols: dict[str, MagicMock],
+        steps: int,
+        start_lr: float | None,
+        applied_lr: float,
     ) -> None:
         """Real backward/SGD uses one token denominator across two detours.
 
@@ -2031,7 +2013,7 @@ class TestPauseTrainStepWithOffloading:
         reference_weight = torch.nn.Parameter(torch.tensor([0.25, -0.5]))
         reference_bias = torch.nn.Parameter(torch.tensor([0.125]))
         reference_parameters = (reference_weight, reference_bias)
-        reference_optimizer = torch.optim.SGD(reference_parameters, lr=0.05)
+        reference_optimizer = torch.optim.SGD(reference_parameters, lr=applied_lr)
         prediction = inputs @ reference_weight + reference_bias
         full_loss = ((prediction - targets).square() * mask).sum() / mask.sum()
         full_loss.backward()
@@ -2086,6 +2068,8 @@ class TestPauseTrainStepWithOffloading:
             set_to_none=False
         )
         w.optimizer.step.side_effect = optimizer_step
+        w._restart_lr_warmup = RestartLRWarmup(steps, start_lr)
+        w.scheduler.get_lr.return_value = 0.05
         w.optimizer.param_groups = optimizer.param_groups
         w.finalize_async_save = MagicMock()
         w.move_optimizer = MagicMock()
@@ -2168,6 +2152,9 @@ class TestPauseTrainStepWithOffloading:
             ]
             w.finish_train_step()
 
+        assert optimizer.param_groups[0]["lr"] == 0.05
+        reported = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
+        assert reported and all(m["lr"] == pytest.approx(applied_lr) for m in reported)
         for buffer in buffers:
             assert (
                 buffer.calls

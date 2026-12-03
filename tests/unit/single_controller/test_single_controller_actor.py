@@ -41,7 +41,6 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     DataPlaneCheckpointBarrier,
-    TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
@@ -88,6 +87,9 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     JsonDebugWriter,
     TrainChunk,
 )
+from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
+    RestartBatchGuardConfig,
+)
 from nemo_rl.algorithms.single_controller_utils.step_assembly import ShortfallCredit
 from nemo_rl.algorithms.single_controller_utils.utils import tensor_field
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
@@ -118,6 +120,11 @@ from nemo_rl.weight_sync.sglang_weight_synchronizer import (
 )
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
+)
+from tests.unit.single_controller.test_tq_replay_buffer import (
+    FakeDataPlaneClient,
+    _commit_finalized,
+    _make_buffer,
 )
 
 
@@ -2769,21 +2776,35 @@ def _train_pump_controller(*, sampler) -> object:
     return ctrl
 
 
-def _restart_train_controller(monkeypatch, *, start, available):
+def _exercise_restart_pump(
+    monkeypatch,
+    *,
+    start,
+    lengths,
+    trained,
+    discard_batches=0,
+    capture=False,
+    guard=None,
+):
     ctrl = _train_pump_controller(sampler=_EmptySampler())
     ctrl._train_steps = ctrl._trainer_version = start
     ctrl._algo_cfg.max_num_steps = start + 1
     ctrl._async_cfg.max_groups_for_streaming_train = 1
-    ctrl._buffer = TQReplayBuffer(
-        ctrl._dp_client,
-        ctrl._partition_id,
-        pad_value_dict={},
-        include_message_violation_fields=False,
+    ctrl._async_cfg.restart_discard_batches = discard_batches
+    ctrl._master_config.token_capture.enabled = capture
+    ctrl._async_cfg.restart_batch_guard = guard
+    ctrl._save_state = _initial_grpo_save_state()
+    ctrl._save_state.restart_batch_length_history = [90, 110]
+    ctrl._restart_batch_origins = {
+        "group-0": "restored_ready",
+        "group-1": "restored_unfinished",
+    }
+    dp = ctrl._dp_client = FakeDataPlaneClient()
+    ctrl._buffer = _make_buffer(
+        dp, checkpoint_barrier=ctrl._data_plane_checkpoint_barrier
     )
-    ctrl._buffer.set_data_plane_checkpoint_barrier(ctrl._data_plane_checkpoint_barrier)
     ctrl._sampler = WindowedSampler(ctrl._buffer, max_staleness_versions=3)
-    ctrl._buffer_capacity = asyncio.BoundedSemaphore(available)
-    ctrl._dp_client.clear_samples = MagicMock(spec=_NoOpDataPlane.clear_samples)
+    ctrl._buffer_capacity = asyncio.BoundedSemaphore(len(lengths))
     ctrl._advantage_stage = AsyncMock(
         side_effect=lambda meta, *args, **kwargs: (meta, True)
     )
@@ -2791,60 +2812,70 @@ def _restart_train_controller(monkeypatch, *, start, available):
     ctrl._trainer.finish_train_step.return_value = {}
     ctrl._sync_weights = AsyncMock(return_value=0)
     ctrl._logger = MagicMock()
-    ctrl._log_telemetry_metrics = MagicMock()
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
-
-    return ctrl
-
-
-def _run_restart_train_pump(ctrl, lengths):
-    start = ctrl._trainer_version
-    capture = ctrl._master_config.token_capture.enabled
 
     async def run():
         for index, length in enumerate(lengths):
             group = f"group-{index}"
-            await ctrl._buffer_capacity.acquire()
-            ctrl._buffer.reserve(weight_version=start, group_id=group)
+            reward = index % 2
+            tags = [
+                {
+                    GROUP_ID_TAG: group,
+                    "weight_version": start,
+                    "generated_length": length,
+                }
+            ]
+            meta = dp.put_samples([group], ctrl._partition_id, tags=tags)
+            meta.sequence_lengths = [1]
+            meta.extra_info[ROLLOUT_METRICS] = [
+                {
+                    "total_reward/histogram": [] if capture else [reward],
+                    "gen_tokens_per_sample/histogram": [length],
+                }
+            ]
             if capture:
                 ctrl._rollout_runtime.finalizer_rewards_by_group[group] = [
-                    SimpleNamespace(reward=float(index % 2))
+                    SimpleNamespace(reward=reward)
                 ]
-            meta = KVBatchMeta(
-                partition_id=ctrl._partition_id,
-                task_name="train",
-                sample_ids=[f"{group}_g0"],
-                fields=[],
-                sequence_lengths=[2],
-                tags=[
-                    {
-                        **_one_group_tags(1, weight_version=start)[0],
-                        GROUP_ID_TAG: group,
-                        "generated_length": length,
-                    }
-                ],
-                extra_info={
-                    ROLLOUT_METRICS: [
-                        {
-                            "total_reward/histogram": [] if capture else [index % 2],
-                            "gen_tokens_per_sample/histogram": [length],
-                        }
-                    ]
-                },
-            )
-            async with ctrl._data_plane_checkpoint_barrier.mutation(
-                "group_commits"
-            ) as cut:
-                await ctrl._buffer.commit_finalized(cut, group, meta, start, start)
+            await ctrl._buffer_capacity.acquire()
+            ctrl._buffer.reserve(weight_version=start, group_id=group)
+            await _commit_finalized(ctrl._buffer, group, meta, start, start)
         await ctrl._train_pump()
         for _ in lengths:
             await ctrl._buffer_capacity.acquire()
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))
+    expected_ids = [[f"group-{i}"] for i in trained]
+    for stage in (ctrl._advantage_stage, ctrl._trainer.train_microbatches_from_meta):
+        assert [
+            call.args[0].sample_ids for call in stage.call_args_list
+        ] == expected_ids
+    assert (
+        ctrl._trainer.finish_train_step.call_count
+        == ctrl._sync_weights.await_count
+        == bool(trained)
+    )
+    assert ctrl._train_steps == ctrl._trainer_version == start + bool(trained)
+    assert ctrl._consumed_samples == (
+        ctrl._algo_cfg.num_prompts_per_step if trained else 0
+    )
+    assert not ctrl._buffer.training_owned_group_ids() and len(ctrl._buffer) == 0
+    cleared = dp.clear_calls
+    assert dp.depth() == 0
+    assert sorted(sid for batch in cleared for sid in batch) == [
+        f"group-{i}" for i in range(len(lengths))
+    ]
+    prefix = "rollout/restart_batch_guard" if guard else "rollout/restart_discard"
+    logs = [
+        call.args[0]
+        for call in ctrl._logger.log_metrics.call_args_list
+        if call.kwargs.get("prefix") == prefix
+    ]
+    return ctrl, logs, cleared
 
 
 @pytest.mark.parametrize(
-    "start, discard_batches, available, expected_trained, discard_sizes, capture",
+    "start,count,available,trained,discards,capture",
     [
         (0, 1, 2, [0, 1], [], False),
         (10, 0, 2, [0, 1], [], False),
@@ -2855,52 +2886,24 @@ def _run_restart_train_pump(ctrl, lengths):
     ],
 )
 def test_restart_discard_precedes_all_trainer_work(
-    monkeypatch,
-    start,
-    discard_batches,
-    available,
-    expected_trained,
-    discard_sizes,
-    capture,
+    monkeypatch, start, count, available, trained, discards, capture
 ):
-    ctrl = _restart_train_controller(monkeypatch, start=start, available=available)
-    ctrl._async_cfg.restart_discard_batches = discard_batches
-    ctrl._master_config.token_capture.enabled = capture
-    _run_restart_train_pump(ctrl, range(1, available + 1))
-    expected_ids = [f"group-{i}_g0" for i in expected_trained]
-    assert [
-        call.args[0].sample_ids[0] for call in ctrl._advantage_stage.call_args_list
-    ] == expected_ids
-    assert [
-        call.args[0].sample_ids[0]
-        for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
-    ] == expected_ids
-    assert ctrl._trainer.finish_train_step.call_count == bool(expected_trained)
-    assert ctrl._sync_weights.await_count == bool(expected_trained)
-    assert ctrl._train_steps == ctrl._trainer_version == start + bool(expected_trained)
-    assert ctrl._consumed_samples == len(expected_trained)
-    assert not ctrl._buffer.training_owned_group_ids()
-    assert len(ctrl._buffer) == 0
-    assert sorted(
-        sid
-        for c in ctrl._dp_client.clear_samples.call_args_list
-        for sid in c.kwargs["sample_ids"]
-    ) == [f"group-{i}_g0" for i in range(available)]
-    logs = [
-        c.args[0]
-        for c in ctrl._log_telemetry_metrics.call_args_list
-        if c.kwargs["prefix"] == "rollout/restart_discard"
-    ]
-    assert [entry["groups"] for entry in logs] == discard_sizes
-    for batch_idx, entry in enumerate(logs):
-        assert entry["generated_tokens_p50"] == (
-            2 * batch_idx + (1 + entry["groups"]) / 2
-        )
-        assert entry["reward_mean"] == (0.5 if entry["groups"] == 2 else 0)
+    _, logs, _ = _exercise_restart_pump(
+        monkeypatch,
+        start=start,
+        lengths=range(1, available + 1),
+        trained=trained,
+        discard_batches=count,
+        capture=capture,
+    )
+    assert [entry["groups"] for entry in logs] == discards
+    for i, size in enumerate(discards):
+        assert logs[i]["generated_tokens_p50"] == 2 * i + (1 + size) / 2
+        assert logs[i]["reward_mean"] == (0.5 if size == 2 else 0)
 
 
 @pytest.mark.parametrize(
-    ("length", "short", "long", "will_discard"),
+    "length,short,long,discard",
     [
         (20, True, False, True),
         (600, False, True, True),
@@ -2910,55 +2913,27 @@ def test_restart_discard_precedes_all_trainer_work(
     ],
 )
 def test_restart_guard_streams_only_accepted_updates(
-    monkeypatch, length, short, long, will_discard
+    monkeypatch, length, short, long, discard
 ):
-    from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
-        RestartBatchGuardConfig,
+    ctrl, logs, cleared = _exercise_restart_pump(
+        monkeypatch,
+        start=10,
+        lengths=[length] * (4 if discard else 2),
+        trained=[0, 2, 3] if discard else [0, 1],
+        guard=RestartBatchGuardConfig(
+            history_steps=2, candidate_batches=2, discard_short=short, discard_long=long
+        ),
     )
-
-    lengths = [length, length] + ([length, length] if will_discard else [])
-    ctrl = _restart_train_controller(monkeypatch, start=10, available=len(lengths))
-    ctrl._async_cfg.restart_batch_guard = RestartBatchGuardConfig(
-        history_steps=2, candidate_batches=2, discard_short=short, discard_long=long
-    )
-    ctrl._save_state = _initial_grpo_save_state()
-    ctrl._save_state.restart_batch_length_history = [90, 110]
-    ctrl._restart_batch_origins = {
-        "group-0": "restored_ready",
-        "group-1": "restored_unfinished",
-    }
-    ctrl._release_consumed_groups = AsyncMock(wraps=ctrl._release_consumed_groups)
-    _run_restart_train_pump(ctrl, lengths)
-    assert ctrl._train_steps == ctrl._trainer_version == 11
-    assert (
-        ctrl._trainer.finish_train_step.call_count
-        == ctrl._sync_weights.await_count
-        == 1
-    )
-    assert ctrl._trainer.abort_train_step.call_count == int(will_discard)
+    assert ctrl._trainer.abort_train_step.call_count == int(discard)
     assert ctrl._save_state.restart_batch_length_history == [110, length]
-    assert ctrl._consumed_samples == 2
-    assert [
-        c.args[0].sample_ids
-        for c in ctrl._trainer.train_microbatches_from_meta.call_args_list
-    ] == [[f"group-{i}_g0"] for i in ([0, 2, 3] if will_discard else [0, 1])]
-    assert [c.args[-1] for c in ctrl._release_consumed_groups.await_args_list] == (
-        [2, 2] if will_discard else [2]
-    )
-    logs = [
-        c.args[0]
-        for c in ctrl._log_telemetry_metrics.call_args_list
-        if c.kwargs["prefix"] == "rollout/restart_batch_guard"
-    ]
-    assert logs[0]["short_flag"] == (length == 20)
-    assert logs[0]["long_flag"] == (length == 600)
-    assert (
-        logs[0]["groups/restored_ready"] == logs[0]["groups/restored_unfinished"] == 1
-    )
-    assert logs[0]["discarded"] == will_discard
-    if will_discard:
-        assert logs[1]["candidate"] == 2
-        assert logs[1]["groups/fresh"] == 2
+    assert [len(batch) for batch in cleared] == ([2, 2] if discard else [2])
+    first = logs[0]
+    assert first["short_flag"] == (length == 20)
+    assert first["long_flag"] == (length == 600)
+    assert first["groups/restored_ready"] == first["groups/restored_unfinished"] == 1
+    assert first["discarded"] == discard
+    if discard:
+        assert logs[1]["candidate"] == logs[1]["groups/fresh"] == 2
         assert logs[1]["discarded"] == 0
 
 

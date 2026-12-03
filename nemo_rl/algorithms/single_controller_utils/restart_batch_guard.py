@@ -7,7 +7,7 @@ import math
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, TypeGuard
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt
 
@@ -29,6 +29,19 @@ class RestartBatchGuardConfig(BaseModel, extra="forbid"):
     discard_short: bool = False
     discard_long: bool = False
     max_discards: NonNegativeInt = 1
+
+
+def rollout_histogram(meta: "KVBatchMeta", name: str) -> list[float]:
+    """Collect a rollout histogram across the selected prompt groups."""
+    return [
+        value
+        for group in meta.extra_info.get(ROLLOUT_METRICS, [])
+        for value in group.get(f"{name}/histogram", [])
+    ]
+
+
+def _valid_length(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
 
 
 @dataclass
@@ -55,21 +68,10 @@ class CandidateLengths:
             lengths = []
         self.rows += row_count
         if len(lengths) != row_count or any(x is None for x in lengths):
-            histogram = [
-                x
-                for group in meta.extra_info.get(ROLLOUT_METRICS, [])
-                for x in group.get("gen_tokens_per_sample/histogram", [])
-            ]
+            histogram = rollout_histogram(meta, "gen_tokens_per_sample")
             if len(histogram) == row_count:
                 lengths = histogram
-        self.lengths.extend(
-            int(x)
-            for x in lengths
-            if isinstance(x, (int, float))
-            and math.isfinite(x)
-            and x >= 0
-            and int(x) == x
-        )
+        self.lengths.extend(int(x) for x in lengths if _valid_length(x) and int(x) == x)
         suffix = "/gen_tokens_per_sample/histogram"
         for group in meta.extra_info.get(ROLLOUT_METRICS, []):
             for name, values in group.items():
@@ -90,6 +92,13 @@ class CandidateLengths:
         return None
 
 
+@dataclass(frozen=True)
+class RestartBatchDecision:
+    discard: bool
+    history_median: int | None
+    metrics: dict[str, float]
+
+
 @dataclass
 class RestartBatchGuard:
     config: RestartBatchGuardConfig
@@ -106,10 +115,9 @@ class RestartBatchGuard:
     def in_window(self) -> bool:
         return self.restarting and self.attempts < self.config.candidate_batches
 
-    def evaluate(
-        self, batch: CandidateLengths, median: int | None, *, full: bool
-    ) -> tuple[bool, dict[str, float]]:
+    def evaluate(self, batch: CandidateLengths, *, full: bool) -> RestartBatchDecision:
         """Score one candidate against the frozen baseline, then advance its ordinal."""
+        median = batch.median()
         cfg = self.config
         window = self.in_window
         reference = self.frozen if window else self.history[-cfg.history_steps :]
@@ -157,16 +165,13 @@ class RestartBatchGuard:
             discarded=float(discard), discards_this_restart=float(self.discards)
         )
         for route, lengths in batch.route_lengths.items():
-            if lengths and all(
-                isinstance(x, (int, float)) and math.isfinite(x) and x >= 0
-                for x in lengths
-            ):
+            if lengths and all(map(_valid_length, lengths)):
                 metrics[f"route/{route}/p50_tokens"] = statistics.median_low(lengths)
                 metrics[f"route/{route}/rows"] = float(len(lengths))
         if window:
             for origin in ("restored_ready", "restored_unfinished", "fresh"):
                 metrics[f"groups/{origin}"] = float(batch.origins[origin])
-        return discard, metrics
+        return RestartBatchDecision(discard, median if full else None, metrics)
 
     def committed(self, median: int | None) -> None:
         self.history.append(median)
