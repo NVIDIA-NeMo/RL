@@ -93,7 +93,7 @@ def require_supported_tokenizer(
 
 
 def role_mapping(
-    source: PreTrainedTokenizerFast, destination: PreTrainedTokenizerFast
+    *, source: PreTrainedTokenizerFast, destination: PreTrainedTokenizerFast
 ) -> dict[int, int]:
     """Map unambiguous shared special roles; never resolve aliases by order."""
     destination_roles = special_roles(destination)
@@ -118,9 +118,9 @@ def role_mapping(
 
 
 def special_match_is_valid(
+    *,
     source: PreTrainedTokenizerFast,
     destination: PreTrainedTokenizerFast,
-    *,
     source_id: int,
     destination_id: int,
 ) -> bool:
@@ -139,9 +139,9 @@ def special_match_is_valid(
 
 
 def ordinary_event_matches(
+    *,
     source: PreTrainedTokenizerFast,
     destination: PreTrainedTokenizerFast,
-    *,
     source_id: int,
     destination_ids: list[int],
 ) -> bool:
@@ -173,9 +173,9 @@ def ordinary_event_matches(
 
 
 def build_subtoks_table(
+    *,
     source: PreTrainedTokenizerFast,
     destination: PreTrainedTokenizerFast,
-    *,
     max_subtokens: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build complete destination chains for every source vocabulary ID.
@@ -197,7 +197,7 @@ def build_subtoks_table(
     lengths = torch.zeros(len(source), dtype=torch.long)
     source_specials = hard_special_ids(source)
     destination_specials = hard_special_ids(destination)
-    roles = role_mapping(source, destination)
+    roles = role_mapping(source=source, destination=destination)
     destination_vocab = destination.get_vocab()
     destination_bpe = byte_bpe_model(destination)
     byte_pair = byte_bpe_model(source) is not None and destination_bpe is not None
@@ -213,7 +213,10 @@ def build_subtoks_table(
                 exact_id is not None
                 and exact_id in destination_specials
                 and special_match_is_valid(
-                    source, destination, source_id=source_id, destination_id=exact_id
+                    source=source,
+                    destination=destination,
+                    source_id=source_id,
+                    destination_id=exact_id,
                 )
             ):
                 destination_ids = [exact_id]
@@ -222,7 +225,10 @@ def build_subtoks_table(
                 exact_id is not None
                 and exact_id not in destination_specials
                 and ordinary_event_matches(
-                    source, destination, source_id=source_id, destination_ids=[exact_id]
+                    source=source,
+                    destination=destination,
+                    source_id=source_id,
+                    destination_ids=[exact_id],
                 )
             ):
                 destination_ids = [exact_id]
@@ -233,8 +239,8 @@ def build_subtoks_table(
                     byte_pair
                     and source_id not in source.added_tokens_decoder
                     and not ordinary_event_matches(
-                        source,
-                        destination,
+                        source=source,
+                        destination=destination,
                         source_id=source_id,
                         destination_ids=candidate,
                     )
@@ -248,7 +254,10 @@ def build_subtoks_table(
                 if not any(
                     i in destination_specials for i in candidate
                 ) and ordinary_event_matches(
-                    source, destination, source_id=source_id, destination_ids=candidate
+                    source=source,
+                    destination=destination,
+                    source_id=source_id,
+                    destination_ids=candidate,
                 ):
                     destination_ids = candidate
         if 0 < len(destination_ids) <= max_subtokens:
@@ -284,7 +293,7 @@ def main() -> None:
         args.destination_tokenizer, revision=args.destination_revision
     )
     subtoks, lengths = build_subtoks_table(
-        source, destination, max_subtokens=args.max_subtokens
+        source=source, destination=destination, max_subtokens=args.max_subtokens
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(

@@ -50,7 +50,9 @@ def _byte_tokenizer(
 def _save_table(
     path: Path, source: PreTrainedTokenizerFast, destination: PreTrainedTokenizerFast
 ) -> dict:
-    subtoks, lengths = build_subtoks_table(source, destination, max_subtokens=8)
+    subtoks, lengths = build_subtoks_table(
+        source=source, destination=destination, max_subtokens=8
+    )
     table = {
         "subtoks": subtoks,
         "lengths": lengths,
@@ -71,7 +73,9 @@ def test_forward_and_reverse_tables_include_complete_chains():
         (student, teacher, "ab"),
         (teacher, student, "xy"),
     ):
-        subtoks, lengths = build_subtoks_table(source, destination, max_subtokens=8)
+        subtoks, lengths = build_subtoks_table(
+            source=source, destination=destination, max_subtokens=8
+        )
         source_id = source.convert_tokens_to_ids(word)
         assert lengths[source_id].item() == 2
         assert subtoks[source_id, :2].tolist() == destination.convert_tokens_to_ids(
@@ -85,7 +89,9 @@ def test_partial_utf8_is_preserved_as_bytes():
     destination = _byte_tokenizer(["ï¿", "ï¿½"], [("ï", "¿"), ("ï¿", "½")])
     source_id = source.convert_tokens_to_ids("âĢ")
     assert source.decode([source_id]) == "\ufffd"
-    subtoks, lengths = build_subtoks_table(source, destination, max_subtokens=8)
+    subtoks, lengths = build_subtoks_table(
+        source=source, destination=destination, max_subtokens=8
+    )
     assert lengths[source_id].item() == 2
     assert subtoks[source_id, :2].tolist() == destination.convert_tokens_to_ids(
         ["â", "Ģ"]
@@ -95,7 +101,9 @@ def test_partial_utf8_is_preserved_as_bytes():
 def test_overflow_is_unmapped_instead_of_truncating_the_event():
     source = _byte_tokenizer(["ab"], [("a", "b")])
     destination = _byte_tokenizer([], [])
-    subtoks, lengths = build_subtoks_table(source, destination, max_subtokens=1)
+    subtoks, lengths = build_subtoks_table(
+        source=source, destination=destination, max_subtokens=1
+    )
     source_id = source.convert_tokens_to_ids("ab")
     assert lengths[source_id].item() == 0
     assert subtoks[source_id].tolist() == [-1]
@@ -104,7 +112,7 @@ def test_overflow_is_unmapped_instead_of_truncating_the_event():
 def test_nonpositive_chain_limit_is_rejected():
     tokenizer = _byte_tokenizer([], [])
     with pytest.raises(ValueError, match="must be positive"):
-        build_subtoks_table(tokenizer, tokenizer, max_subtokens=0)
+        build_subtoks_table(source=tokenizer, destination=tokenizer, max_subtokens=0)
 
 
 @pytest.mark.parametrize("unsupported_side", ["source", "destination"])
@@ -133,7 +141,7 @@ def test_context_dependent_decoders_are_rejected_before_table_io(
     )
     error = "BPE model and ByteLevel decoder"
     with pytest.raises(ValueError, match=error):
-        build_subtoks_table(source, destination, max_subtokens=8)
+        build_subtoks_table(source=source, destination=destination, max_subtokens=8)
     with pytest.raises(ValueError, match=error):
         validate_table(tmp_path / "table.pt", source=source, destination=destination)
 
@@ -148,7 +156,9 @@ def test_semantic_roles_precede_shared_spelling_and_missing_roles_are_unmapped()
     source.add_special_tokens({"eos_token": "<shared>", "bos_token": "<begin>"})
     destination = _byte_tokenizer([], [])
     destination.add_special_tokens({"pad_token": "<shared>", "eos_token": "<end>"})
-    subtoks, lengths = build_subtoks_table(source, destination, max_subtokens=8)
+    subtoks, lengths = build_subtoks_table(
+        source=source, destination=destination, max_subtokens=8
+    )
     assert lengths[source.eos_token_id].item() == 1
     assert subtoks[source.eos_token_id, 0].item() == destination.eos_token_id
     assert lengths[source.bos_token_id].item() == 0
@@ -206,7 +216,9 @@ def test_ordinary_added_token_cannot_become_a_semantic_special():
     source.add_tokens(["<end>"])
     destination = _byte_tokenizer([], [])
     destination.add_special_tokens({"eos_token": "<end>"})
-    _, lengths = build_subtoks_table(source, destination, max_subtokens=8)
+    _, lengths = build_subtoks_table(
+        source=source, destination=destination, max_subtokens=8
+    )
     assert lengths[source.convert_tokens_to_ids("<end>")].item() == 0
 
 
