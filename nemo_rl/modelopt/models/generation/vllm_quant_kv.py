@@ -121,6 +121,7 @@ class _MixedKVConfig(_KVMetadataMixin, ModelOptMixedPrecisionConfig):
 
 def register_modelopt_kv_configs() -> None:
     """Register configs before engine construction and in native worker processes."""
+    # test_native_kv_registry_uses_native_owner_names checks these native bindings.
     for name, config in (
         ("modelopt_kv", ModelOptKVConfig),
         ("modelopt", _FP8KVConfig),

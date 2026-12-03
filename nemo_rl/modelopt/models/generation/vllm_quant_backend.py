@@ -45,14 +45,22 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
         "v_bmm_quantizer._amax",
     )
 
-    @contextmanager
-    def _kv_scale_refit(self) -> Iterator[None]:
+    def _modelopt_kv_cache_format(self) -> str | None:
         if not self._is_real_quant_model():
-            yield
-            return
+            return None
         hf_config = getattr(self.model_config, "hf_config", None)
         config = getattr(hf_config, "quantization_config", None)
-        kv_format = modelopt_kv_cache_format(config) if config else None
+        return modelopt_kv_cache_format(config) if config else None
+
+    def _supports_fp8_kv_cache_refit(self, transport: WeightUpdateTransport) -> bool:
+        return (
+            transport in ("ipc", "collective")
+            and self._modelopt_kv_cache_format() == "FP8"
+        )
+
+    @contextmanager
+    def _kv_scale_refit(self) -> Iterator[None]:
+        kv_format = self._modelopt_kv_cache_format()
         if kv_format is None:
             yield
             return
