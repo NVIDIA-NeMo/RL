@@ -225,7 +225,8 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         aggregated KD term), ``ce_loss``, ``kl_loss_scale``, ``accuracy``,
         ``num_valid_samples``. Per-teacher metrics are suffixed ``_t{i}`` (e.g.
         ``kl_loss_t0``, ``proj_accuracy_t0``, ``weight_t0``); ``select_teacher``
-        additionally reports ``selected_teacher``.
+        additionally reports ``selected_teacher`` and, per teacher, ``selected_t{i}``
+        (1.0 if teacher ``i`` was chosen, else 0.0).
     """
 
     loss_type = LossType.TOKEN_LEVEL
@@ -249,9 +250,11 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         # Gold-loss path: per-mb local chunk average.
         "kl_common": "mean",
         "l1_uncommon": "mean",
-        # Per-microbatch teacher weights and selected-teacher index.
+        # Per-microbatch teacher weights, selected-teacher index and 0/1
+        # selection flags.
         "weight": "mean",
         "selected_teacher": "mean",
+        "selected": "mean",
     }
 
     @classmethod
@@ -800,6 +803,8 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         )
         per_metrics: dict[str, Any] = {f"{k}_t{best}": v for k, v in m.items()}
         per_metrics["selected_teacher"] = best
+        for i in range(self.num_teachers):
+            per_metrics[f"selected_t{i}"] = float(i == best)
         return kd, per_metrics
 
     def _teacher_score_inputs(
