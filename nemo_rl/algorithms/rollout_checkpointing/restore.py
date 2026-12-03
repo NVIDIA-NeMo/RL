@@ -271,7 +271,7 @@ class RolloutRestorer(_UsesRolloutParts):
         if self._resume.data_plane_metadata is not None:
             validate_forest_checkpoint_metadata(
                 self._resume.data_plane_metadata,
-                forest_training=self._master_config.token_capture.forest_training,
+                forest_training=self._master_config.token_capture.forest.enabled,
             )
 
     async def _restore_privilege_prefixes(self, restored_groups: int) -> None:
@@ -362,7 +362,7 @@ class RolloutRestorer(_UsesRolloutParts):
             step_padding=(
                 "clear"
                 if self._resume.from_rollout_snapshot
-                and self._master_config.token_capture.forest_training
+                and self._master_config.token_capture.forest.enabled
                 else "reject"
             ),
         )
