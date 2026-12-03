@@ -48,6 +48,7 @@ from nemo_rl.experience.reward_penalties import (
 if TYPE_CHECKING:
     from nemo_rl.algorithms.async_utils.replay_buffer import TQReplayBuffer
     from nemo_rl.algorithms.async_utils.staleness_sampler import PromptGroupSampler
+    from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
     from nemo_rl.algorithms.rollout_checkpointing.trace import RolloutTrace
     from nemo_rl.experience.rollout_manager import RolloutManager
 
@@ -62,7 +63,7 @@ class RolloutCheckpointSaveResult:
 
 @dataclass
 class RolloutRuntimeState:
-    """Rollout state that the pumps change and every checkpoint saves.
+    """Rollout state shared by the pumps and checkpoint coordination.
 
     The controller owns the one instance; restore fills it before the pumps
     start, and checkpoints read it under the exclusive data-plane cut.
@@ -72,18 +73,15 @@ class RolloutRuntimeState:
     # ones. Filled only by the rollout pump, which owns the dataloader iterator;
     # see the config docstring for why a dispatch task cannot pull from it.
     replacement_reserve: deque[DatumSpec] = field(default_factory=deque)
-    # Prompts dropped from each stamped target step. A stamping sampler will
-    # only ever select num_prompts_per_step groups carrying that stamp, so a
-    # dropped prompt leaves that step permanently one short and the train pump
-    # waits on a group no one is generating. The pump subtracts these to close
-    # the step short. With an unstamped sampler the batch fills from whatever
-    # is ready, so a drop costs throughput but strands nothing.
+    # Independent raw supply for dynamic-sampling replacements.
+    filtered_reserve: deque[DatumSpec] = field(default_factory=deque)
+    # Exhausted steps use the final train-or-skip floor instead of failing early.
+    steps_allowed_short: set[int] = field(default_factory=set)
+    # Lost groups charged to each step according to the sampler's charge policy.
     batch_shortfall: dict[int, int] = field(default_factory=dict)
-    # Whether the sampler has ever handed back a target step. Only stamped
-    # prompts can strand a step, so this gates the spare pool: filling it for a
-    # sampler that never stamps would divert prompts nothing can draw on.
-    # Learned from admit rather than the sampler's type, because a custom
-    # sampler's stamping is not knowable until it answers.
+    # Transient: snapshots must wait until an awaited selection's losses are reconciled.
+    shortfall_reconciliation_pending: bool = False
+    # Whether any batch was admitted. Retain the serialized field name for compatibility.
     sampler_stamps_target_steps: bool = False
     # Finalizer results kept per group until the group is trained or dropped.
     finalizer_metrics_by_group: dict[str, dict[str, float]] = field(
@@ -107,8 +105,10 @@ class CapturedRolloutState:
     dataloader_state: dict[str, Any]
     sampler_dispatch_index: int
     next_nemo_gym_task_index: int
-    replacement_reserve: list[DatumSpec]
+    replacement_reserve: dict[str, list[DatumSpec]]
     replay_metadata: Optional[TQReplayMetadataState]
+    # Privileged value prefixes the replay groups reference; None without one.
+    privilege_state: Optional[dict[str, Any]]
     rollout_recovery_payload: Optional[bytes]
     rollout_recovery_group_count: Optional[int]
     replay_row_count: int
@@ -116,6 +116,10 @@ class CapturedRolloutState:
     rolled_back_train_group_count: int
     mutation_version: int
     tq_save_seconds: float
+    replay_inventory_seconds: float
+    recovery_state_build_seconds: float
+    recovery_state_serialize_seconds: float
+    staging_inventory_seconds: float
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,8 @@ class RolloutParts:
     data_plane_barrier: DataPlaneCheckpointBarrier
     environment_checkpoint: EnvironmentCheckpoint
     runtime_state: RolloutRuntimeState
+    # The privileged value's prefix cache; None when the critic is blind.
+    privilege_store: Optional[PrivilegePrefixStore]
     # Returns the controller's current training counters.
     read_progress: Callable[[], TrainingProgress]
     # The controller's telemetry logger.
@@ -181,6 +187,7 @@ class _UsesRolloutParts:
         self._data_plane_checkpoint_barrier = parts.data_plane_barrier
         self._environment_checkpoint = parts.environment_checkpoint
         self._rollout_runtime = parts.runtime_state
+        self._privilege_store = parts.privilege_store
         self._read_progress = parts.read_progress
         self._log_metrics = parts.log_metrics
         self._trace = parts.trace

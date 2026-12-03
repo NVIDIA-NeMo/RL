@@ -25,7 +25,7 @@ import threading
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -38,7 +38,8 @@ from nemo.lens.resources.attributes import (
     OTEL_RESOURCE_ATTRIBUTES_ENV,
     extend_otel_resource_attributes,
 )
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from ray.exceptions import RayTaskError
 from ray.util.placement_group import (
     PlacementGroup,
     placement_group,
@@ -77,6 +78,16 @@ from nemo_rl.environments.gym_checkpoint_adapter import (
     GymCheckpointPrepareSummary,
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
+from nemo_rl.environments.nemo_gym_multi_harness import (
+    HARNESS_RESULT_KEY,
+    MULTI_HARNESS_CONFIG_KEY,
+    EnvironmentServerInfo,
+    MultiHarnessConfig,
+    MultiHarnessRoutes,
+    describe_environment_server,
+    parse_multi_harness,
+    resolve_multi_harness,
+)
 from nemo_rl.environments.nemo_gym_multimodal import (
     _has_image_before_first_trainable_output,
     _index_per_turn_images,
@@ -125,6 +136,11 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
+)
+from nemo_rl.experience.reward_penalties import scored_text_checks
+from nemo_rl.models.generation.dynamo.config import (
+    dynamo_enabled,
 )
 from nemo_rl.models.generation.interfaces import (
     resolve_routed_experts_dtype_name_for_model,
@@ -287,9 +303,20 @@ def _require_resolved_agent_refs(nemo_gym_examples: list[dict]) -> None:
     )
 
 
+class NemoGymPostprocessConfig(BaseModel):
+    """NeMo-RL postprocessing options nested under ``env.nemo_gym``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    invalid_tool_call_patterns: list[str] | None = None
+    thinking_tags: list[str] | None = None
+    truncate_noncontiguous_episodes: bool = False
+
+
 def _prepare_materialized_nemo_gym_rows(
     rows: list[dict],
     environment_server_routes: Mapping[str, str],
+    multi_harness: MultiHarnessRoutes | None = None,
 ) -> None:
     """Resolve materialized task destinations and episode IDs.
 
@@ -305,7 +332,9 @@ def _prepare_materialized_nemo_gym_rows(
         if not is_nemo_gym_task(row):
             continue
         TaskId.model_validate(row["task_id"])
-        server_name = get_nemo_gym_route_name(row, environment_server_routes)
+        server_name = get_nemo_gym_route_name(
+            row, environment_server_routes, multi_harness
+        )
         row["_ng_environment_server"] = server_name
         if maybe_rollout_id_from_run_body(row) is None:
             # Sync training and validation carry RL group coordinates instead
@@ -499,10 +528,6 @@ def should_use_nemo_gym(master_config: NemoGymCompatibleConfig) -> bool:
         ).get("expose_http_server")
     elif generation_config["backend"] == "trtllm":
         should_expose_http_server = generation_config.get("trtllm_cfg", {}).get(
-            "expose_http_server"
-        )
-    elif generation_config["backend"] == "dynamo":
-        should_expose_http_server = generation_config.get("vllm_cfg", {}).get(
             "expose_http_server"
         )
     else:
@@ -724,6 +749,9 @@ class NemoGymConfig(TypedDict):
     pad_dynamic_image_shapes: NotRequired[
         bool
     ]  # Preserve heterogeneous shapes for native-resolution patchification
+    # Opt-in recovery for token-prefix discontinuities in multi-turn rollouts.
+    # The default is supplied by NemoGymPostprocessConfig.
+    truncate_noncontiguous_episodes: bool
     # Ledger-authoritative token capture (token_capture.enabled): the dumped
     # TokenCaptureConfig. Turns on external staging in Gym's policy model
     # server, switches run_rollouts to receipt mode, and assembles receipts
@@ -788,8 +816,8 @@ def _reject_typed_environment_servers(global_config: Mapping[str, Any]) -> None:
     )
     if typed:
         raise ValueError(
-            "rollout_recovery.target_level='turn' does not support environment "
-            f"servers with a typed episode protocol yet: {typed}; route these "
+            "rollout_recovery.target_level='turn' or 'prefix' does not support "
+            f"environment servers with a typed episode protocol yet: {typed}; route these "
             "rows through a legacy_agent environment server or use 'sibling'"
         )
 
@@ -801,9 +829,11 @@ def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
         return "vllm_worker"
     if generation_backend == "megatron":
         return "megatron_worker"
+    if generation_backend == "dynamo":
+        return "dynamo_worker"
     raise ValueError(
         "token_capture.enabled requires setup-derived generation_backend to be "
-        f"'vllm' or 'megatron'; got {generation_backend!r}"
+        f"'vllm', 'megatron' or 'dynamo'; got {generation_backend!r}"
     )
 
 
@@ -1144,13 +1174,15 @@ class NemoGym(EnvironmentInterface):
         self.cfg = cfg
         capture_config = cfg.get("token_capture")
         self._forest_training = bool(
-            capture_config and capture_config.get("forest_training")
+            capture_config and capture_config["forest"]["enabled"]
         )
         if self._forest_training and not capture_config.get("enabled"):
             raise ValueError("forest training requires external token capture")
         # Setup passes the schema-resolved config; defaults live on that schema.
         self._selection_policy = (
-            capture_config["selection_policy"] if self._forest_training else None
+            capture_config["forest"]["selection_policy"]
+            if self._forest_training
+            else None
         )
         # Populated by _spinup. Declared here so a restarted actor -- Ray recreates it
         # through __init__, which does not start the Gym servers -- reports what
@@ -1165,6 +1197,9 @@ class NemoGym(EnvironmentInterface):
         self._control_headers: Dict[str, str] = {}
         self._control_timeout_s = 60.0
         self._environment_server_routes: dict[str, str] | None = None
+        # Installed by set_multi_harness_routes after the driver has matched
+        # env.nemo_gym.multi_harness to the servers of every actor.
+        self._multi_harness: MultiHarnessRoutes | None = None
         # Installed by set_tokenizer at spinup, not passed per rollout call. Declared
         # here rather than in _spinup so a second spinup cannot wipe an installed
         # tokenizer and then report that set_tokenizer was never called.
@@ -1230,6 +1265,7 @@ class NemoGym(EnvironmentInterface):
         self.head_server_port = _get_free_port_local(_gym_port_low, _gym_port_high)
 
         from nemo_gym.cli import GlobalConfigDictParserConfig, RunHelper
+        from nemo_gym.config import MODEL_CALL_SAMPLING_BLOCK
         from nemo_gym.rollout_collection import RolloutCollectionHelper
         from nemo_gym.server_utils import (
             HEAD_SERVER_KEY_NAME,
@@ -1250,6 +1286,7 @@ class NemoGym(EnvironmentInterface):
         # NeMo-Gym server (same pattern as the pops in run_grpo_nemo_gym.py).
         initial_global_config_dict.pop("effort_levels", None)
         initial_global_config_dict.pop("pad_dynamic_image_shapes", None)
+        initial_global_config_dict.pop(MULTI_HARNESS_CONFIG_KEY, None)
         # Policy information
         initial_global_config_dict["policy_model_name"] = self.cfg["model_name"]
         # The Gym model server sends this as the bearer token of every request to
@@ -1331,6 +1368,38 @@ Depending on your data shape, you may want to change these values."""
             "port": self.head_server_port,
         }
 
+        # Gym applies each row's _ng_model_sampling to these servers' calls and
+        # refuses one without them: policy_model, servers that _copy it, and any
+        # the recipe lists. Resources servers keep their own sampling.
+        sampling_block = dict(
+            initial_global_config_dict.get(MODEL_CALL_SAMPLING_BLOCK) or {}
+        )
+        required = [_POLICY_SERVER_NAME] + [
+            name
+            for name, block in initial_global_config_dict.items()
+            if isinstance(block, Mapping) and block.get("_copy") == _POLICY_SERVER_NAME
+        ]
+        for name in sampling_block.get("required_model_servers") or []:
+            if name not in required:
+                required.append(name)
+        initial_global_config_dict[MODEL_CALL_SAMPLING_BLOCK] = {
+            **sampling_block,
+            "required_model_servers": required,
+        }
+        policy_model_server = (
+            (initial_global_config_dict.get(_POLICY_SERVER_NAME) or {})
+            .get("responses_api_models", {})
+            .get("vllm_model", {})
+        )
+        if policy_model_server.get("sampling_overrides"):
+            raise ValueError(
+                f"env.nemo_gym.{_POLICY_SERVER_NAME} sets sampling_overrides, but the "
+                "agent NeMo-RL trains samples with policy.generation: temperature and "
+                "top_p, val_temperature and val_top_p for validation, and "
+                "max_new_tokens. Remove sampling_overrides; to pin an untrained "
+                "agent such as a judge, give it a model server of its own."
+            )
+
         # Ledger-authoritative token capture: enable external staging in the
         # policy model server (via the policy_model global-config override
         # block the env yamls already use) and disable the legacy token echo.
@@ -1351,7 +1420,8 @@ Depending on your data shape, you may want to change these values."""
             )
             policy_overrides["return_token_id_information"] = False
             if (
-                _external_staging_backend(token_capture) == "vllm_worker"
+                _external_staging_backend(token_capture)
+                in ("vllm_worker", "dynamo_worker")
                 and token_capture.get("top_logprobs", 0) > 0
             ):
                 policy_overrides.setdefault("sampling_overrides", {}).update(
@@ -1667,6 +1737,18 @@ Depending on your data shape, you may want to change these values."""
                 entries[str(name)] = types
         return entries
 
+    def refused_failure_kinds(self, kinds: List[str]) -> Dict[str, str]:
+        """Map each name Gym's ``require_failure_kind`` refuses to Gym's reason."""
+        from nemo_gym.core.failure_kinds import require_failure_kind
+
+        refused: Dict[str, str] = {}
+        for kind in kinds:
+            try:
+                require_failure_kind(kind)
+            except ValueError as error:
+                refused[kind] = str(error)
+        return refused
+
     def list_environment_server_routes(self) -> dict[str, str]:
         """Cache Gym's merged taskset routes without inspecting agent internals.
 
@@ -1701,6 +1783,46 @@ Depending on your data shape, you may want to change these values."""
             )
         self._environment_server_routes = dict(routes)
         return dict(self._environment_server_routes)
+
+    def _selected_harness(self, row: Mapping[str, Any]) -> str | None:
+        """Name the agent a multi-harness taskset's row runs on, or None."""
+        if self._multi_harness is None or not is_nemo_gym_task(row):
+            return None
+        taskset = _get_materialized_taskset(row)
+        if not self._multi_harness.covers(taskset):
+            return None
+        return self._multi_harness.select(
+            taskset, row.get(NEMO_GYM_GROUP_ID_KEY)
+        ).harness
+
+    def describe_environment_servers(
+        self, server_names: list[str]
+    ) -> dict[str, EnvironmentServerInfo]:
+        """Describe each named Environment Server this actor's Gym config has.
+
+        The driver matches env.nemo_gym.multi_harness to the servers of every
+        shard, so each actor reports only the servers its own config resolved.
+        """
+        if self.rh is None:
+            raise RuntimeError(
+                "describe_environment_servers() needs a running Gym stack; "
+                "call _spinup() first."
+            )
+
+        # Gym is installed only in the actor's runtime environment.
+        from nemo_gym.global_config import get_global_config_dict
+
+        resolved = get_global_config_dict()
+        descriptions: dict[str, EnvironmentServerInfo] = {}
+        for name in server_names:
+            description = describe_environment_server(name, resolved)
+            if description is not None:
+                descriptions[name] = description
+        return descriptions
+
+    def set_multi_harness_routes(self, routes: MultiHarnessRoutes) -> None:
+        """Install the multi-harness routes the driver resolved at startup."""
+        self._multi_harness = routes
 
     @accepts_trace_context
     async def run_rollouts(
@@ -1812,6 +1934,7 @@ Depending on your data shape, you may want to change these values."""
             _prepare_materialized_nemo_gym_rows(
                 nemo_gym_examples,
                 self.list_environment_server_routes(),
+                self._multi_harness,
             )
 
         timer = Timer()
@@ -1893,6 +2016,11 @@ Depending on your data shape, you may want to change these values."""
                     )
                 except (GymTransportError, RolloutDataFailure) as error:
                     return nemo_gym_row, error
+                # Label the result for metrics; the row sent to Gym names only the server.
+                if is_nemo_gym_task(nemo_gym_row):
+                    harness = self._selected_harness(nemo_gym_row)
+                    if harness is not None:
+                        result[HARNESS_RESULT_KEY] = harness
                 return nemo_gym_row, result
             if not isinstance(failure, GymAdmissionClosed):
                 # A refusal is expected while a checkpoint is open; only a real
@@ -1916,6 +2044,9 @@ Depending on your data shape, you may want to change these values."""
             row, result = await task
             if isinstance(result, Exception):
                 return row, result
+            if row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True:
+                # RL skipped capture for this rollout (validation): no manifest to read.
+                return row, self._skipped_capture_result(row, result)
             # Measure wall time with any receipt in flight, not the sum of
             # overlapping drain waits (which could exceed the batch duration).
             if active_postprocessors == 0:
@@ -2041,6 +2172,21 @@ Depending on your data shape, you may want to change these values."""
                 return manifest
             await asyncio.sleep(_CAPTURE_DRAIN_POLL_S)
 
+    @staticmethod
+    def _skipped_capture_result(nemo_gym_row: dict, nemo_gym_result: dict) -> dict:
+        """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
+
+        Gym captured none of its model calls, so there is no manifest to read.
+        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        """
+        return {
+            "message_log": [],
+            "input_message_log": [],
+            "full_result": nemo_gym_result,
+            "rollout_id": nemo_gym_row.get(_NG_ROLLOUT_ID_BODY_KEY),
+            "receipt": None,
+        }
+
     async def _postprocess_receipt_mode(
         self, nemo_gym_row: dict, nemo_gym_result: dict
     ) -> dict:
@@ -2099,6 +2245,7 @@ Depending on your data shape, you may want to change these values."""
             "full_result": nemo_gym_result,
             "rollout_id": rollout_id,
             "receipt": receipt,
+            "scored_text_checks": scored_text_checks(nemo_gym_result),
         }
 
     async def _postprocess_captured_history(self, row: dict, result: dict) -> dict:
@@ -2243,6 +2390,8 @@ Depending on your data shape, you may want to change these values."""
             "receipt": receipt,
             "logical_selection": selection,
             "truncated": truncated,
+            # full_result drops the response; its text checks are taken here.
+            "scored_text_checks": scored_text_checks(result),
         }
 
     @staticmethod
@@ -2287,15 +2436,19 @@ Depending on your data shape, you may want to change these values."""
         ``verify_and_linearize`` tolerates rows unreferenced by the terminal
         chain.
 
-        Poisoning is fail-closed with one carve-out. A failure row whose
-        reason is ``request_finished_without_staged_coordinates`` is a call
-        that never returned a completion (the ledger commit precedes the
-        response leaving the server) and can never be a lineage parent (an
-        uncommitted call has no row to resolve against) — e.g. the doomed
-        final call of a rollout that exhausted the model's context window,
-        or a call cancelled mid-flight when the harness ends the session at
-        its budget. Such rows are structurally off-chain and do not poison;
-        if the *terminal* request itself died this way, the
+        Poisoning is fail-closed with one carve-out. A call with a failure
+        row whose reason is in Gym's ``UNSERVED_CALL_FAILURE_REASONS``, and
+        no other failure row, returned no completion the inference engine
+        generated. Its row is either ``engine_refused_request`` (the engine
+        refused the request and the Model Server passed the refusal on to
+        the agent) or ``request_finished_without_staged_coordinates`` (the
+        request finished without worker commit coordinates, e.g. a call
+        cancelled mid-flight when the harness ends the session at its
+        budget, or a context-window refusal that the Model Server answered
+        with an empty completion of its own). Such a call can never be a
+        lineage parent (it has no committed ledger row, or the agent never
+        received its completion), so its row is structurally off-chain and
+        does not poison; if the *terminal* request itself died this way, the
         missing-terminal-row check below still masks the rollout. Every
         other failure reason (for example ``worker_capture_failed``,
         ``invalid_worker_commit_coordinates``, or ``unresolved_parent``; a
@@ -2308,7 +2461,7 @@ Depending on your data shape, you may want to change these values."""
         from cleanup ownership.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
-        from nemo_gym.token_id_capture import UNCOMMITTED_CALL_REASON
+        from nemo_gym.token_id_capture import UNSERVED_CALL_FAILURE_REASONS
         from nemo_gym.token_id_capture.staging import resolve_terminal
         from nemo_gym.token_id_capture.staging.records import CallRecord
         from nemo_gym.token_id_capture.staging.terminal import select_terminal_call
@@ -2360,7 +2513,7 @@ Depending on your data shape, you may want to change these values."""
         poisoning_failures = [
             failure
             for failure in failures
-            if str(failure.get("reason") or "") != UNCOMMITTED_CALL_REASON
+            if str(failure.get("reason") or "") not in UNSERVED_CALL_FAILURE_REASONS
         ]
         failure_reason = None
         if poisoning_failures:
@@ -2531,6 +2684,7 @@ Depending on your data shape, you may want to change these values."""
         media_geometry_failed = False
         seen_token_ids: List[int] = []
         batch_decode_items = []
+        nemo_gym_result["noncontiguous_truncated"] = False
         reasoning_text = nemo_gym_result.get("reasoning_text")
         answer_text = nemo_gym_result.get("answer_text")
         response_token_counts = None
@@ -2552,10 +2706,19 @@ Depending on your data shape, you may want to change these values."""
             if not _is_trainable_output_item(output_item_dict):
                 continue
 
-            assert (
+            is_contiguous = (
                 seen_token_ids
                 == output_item_dict["prompt_token_ids"][: len(seen_token_ids)]
-            ), f"""Non-contiguous messages found! This may be a tokenization issue where certain tokens are combined when messages are concatenated, or it may be due to part of the chat history being truncated (like if super long history is truncated or if reasoning is stripped out).
+            )
+            if not is_contiguous and self.cfg["truncate_noncontiguous_episodes"]:
+                print(
+                    "[nemo_gym] WARNING: non-contiguous turn; truncating episode "
+                    f"at {len(nemo_rl_message_log)} messages "
+                    f"(seen={len(seen_token_ids)} tokens); dropping corrupted tail."
+                )
+                nemo_gym_result["noncontiguous_truncated"] = True
+                break
+            assert is_contiguous, f"""Non-contiguous messages found! This may be a tokenization issue where certain tokens are combined when messages are concatenated, or it may be due to part of the chat history being truncated (like if super long history is truncated or if reasoning is stripped out).
 Seen token IDs: {seen_token_ids}
 Output prompt token IDs: {output_item_dict["prompt_token_ids"]}
 output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(seen_token_ids)]}
@@ -2915,8 +3078,7 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
     generation_config = config.policy["generation"]
 
     # Enable the backend's OpenAI-compatible server.
-    if generation_config["backend"] in ("vllm", "dynamo"):
-        # Dynamo uses these flags to expose its token wrapper to Gym.
+    if generation_config["backend"] == "vllm":
         generation_config["vllm_cfg"]["async_engine"] = True
         generation_config["vllm_cfg"]["expose_http_server"] = True
     elif generation_config["backend"] == "megatron":
@@ -2932,13 +3094,19 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
         generation_config["trtllm_cfg"]["expose_http_server"] = True
     else:
         raise ValueError(
-            "NeMo-Gym setup supports vllm, dynamo, megatron, or trtllm "
+            "NeMo-Gym setup supports vllm, megatron, or trtllm "
             f"generation; got {generation_config['backend']!r}"
         )
 
     # Stop strings or token ids are not supported
     generation_config["stop_strings"] = None
     generation_config["stop_token_ids"] = None
+
+    if dynamo_enabled(generation_config):
+        # Gym's policy model calls the Dynamo frontend in Gym's Dynamo dialect.
+        # Each actor applies it to its own composed config (_apply_dynamo_dialect),
+        # so it never becomes a policy_model overlay that a shard must claim.
+        config.env.setdefault("nemo_gym", {})["dynamo_dialect"] = True
 
     # For VLM runs, plumb the tokenizer config into the gym env config so the
     # NemoGym actor can reconstruct the processor inside itself (needed for
@@ -2956,6 +3124,7 @@ def build_nemo_gym_config(
     enable_router_replay: bool,
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
+    generation_prefix_cuts_enabled: bool = False,
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
 ) -> NemoGymConfig:
@@ -2968,7 +3137,7 @@ def build_nemo_gym_config(
     Args:
         env_configs: The master_config.env mapping; env_configs["nemo_gym"] supplies
             the Gym global config plus NeMo-RL detection knobs (invalid_tool_call_patterns,
-            thinking_tags, num_gpu_nodes).
+            thinking_tags, truncate_noncontiguous_episodes, num_gpu_nodes).
         base_urls: Per-DP-rank OpenAI-compatible server base URLs from the generation backend.
         model_name: Served model name the Gym rollouts should target.
         enable_router_replay: Sets ``require_routed_experts`` and selects the
@@ -2977,6 +3146,9 @@ def build_nemo_gym_config(
             actor patches its tokenizer the same way the driver does.
         turn_checkpointing_enabled: Install Gym v2 checkpoint participants and
             validate their discovery during actor startup.
+        generation_prefix_cuts_enabled: Let Gym cut active model calls at a
+            checkpoint so a restore resumes them from their decoded prefix.
+            Requires ``turn_checkpointing_enabled``.
         policy_api_key: The bearer token the generation server requires on its
             OpenAI routes (VllmGeneration.http_server_api_key), or None when it
             checks none.
@@ -3011,9 +3183,46 @@ def build_nemo_gym_config(
             replica_index=0,
         ),
         turn_checkpointing_enabled=turn_checkpointing_enabled,
+        generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
     )
+
+
+def _apply_dynamo_dialect(nemo_gym_dict: dict[str, Any], *, frontends: int) -> None:
+    """Point Gym's `policy_model` server in one NemoGym actor's config at the Dynamo frontend.
+
+    The frontend takes token data in nvext instead of vLLM's request extensions.
+    With more than one frontend, Gym moves a failing frontend's sessions to the others.
+    Applied to the actor's composed config (a shard's overrides included), so
+    settings the user wrote there win. Sets ``policy_model`` on ``nemo_gym_dict``
+    in place, so pass a per-actor copy; the nested policy_model levels are
+    copied, so dicts shared with the user's config are not mutated.
+    """
+    policy_model = dict(nemo_gym_dict.get("policy_model") or {})
+    models = dict(policy_model.get("responses_api_models") or {})
+    vllm_model = dict(models.get("vllm_model") or {})
+    # Gym puts the keys of both blocks on every request as top-level fields.
+    for block in ("extra_body", "sampling_overrides"):
+        fields = vllm_model.get(block) or {}
+        if "bad_words" in fields:
+            raise ValueError(
+                f"vllm_model.{block}.bad_words is not supported with "
+                "policy.generation.dynamo=true: the Dynamo frontend answers every "
+                "request carrying it with HTTP 400."
+            )
+    vllm_model["dynamo_frontend"] = True
+    # The frontend reads `reasoning` as another name for `reasoning_content` and
+    # refuses an echoed assistant turn that carries both, Gym's default.
+    vllm_model.setdefault("reasoning_field", "reasoning_content")
+    if frontends > 1:
+        # Nothing restarts a dead frontend, and Gym retries a refused connection
+        # without limit by default: the calls of its sessions would never return.
+        vllm_model.setdefault("route_around_failing_endpoints", True)
+        vllm_model.setdefault("endpoint_connection_retry_timeout_s", 60.0)
+    models["vllm_model"] = vllm_model
+    policy_model["responses_api_models"] = models
+    nemo_gym_dict["policy_model"] = policy_model
 
 
 def _build_gym_actor_config(
@@ -3025,6 +3234,7 @@ def _build_gym_actor_config(
     use_fastokens: bool,
     checkpoint_instance: GymCheckpointInstance,
     turn_checkpointing_enabled: bool,
+    generation_prefix_cuts_enabled: bool,
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
 ) -> NemoGymConfig:
@@ -3033,7 +3243,25 @@ def _build_gym_actor_config(
     Shared by the unsharded path and by each shard, so every actor gets the
     same treatment of NeMo-RL-side keys regardless of how it was composed.
     """
-    nemo_gym_dict = dict(nemo_gym_dict)
+    postprocess_cfg = NemoGymPostprocessConfig.model_validate(nemo_gym_dict)
+    nemo_gym_dict = {
+        key: value
+        for key, value in nemo_gym_dict.items()
+        if key not in NemoGymPostprocessConfig.model_fields
+    }
+    if postprocess_cfg.truncate_noncontiguous_episodes:
+        if enable_router_replay:
+            raise ValueError(
+                "truncate_noncontiguous_episodes is not compatible with router replay: "
+                "the next contiguous prompt is required to repair the retained prefix's "
+                "final route."
+            )
+        if token_capture and token_capture.get("enabled"):
+            raise ValueError(
+                "truncate_noncontiguous_episodes is not compatible with "
+                "token_capture.enabled: receipt mode bypasses the legacy token-prefix "
+                "check, so it cannot truncate non-contiguous episodes."
+            )
 
     # NeMo-RL-only keys are consumed here and must never reach Gym: the merged
     # config is serialized into every Gym child process, and unrecognized
@@ -3043,9 +3271,12 @@ def _build_gym_actor_config(
 
     # NeMo-RL-side detection knobs are top-level NemoGymConfig fields
     # (where the detector reads them), not part of Gym's global config.
-    invalid_tool_call_patterns = nemo_gym_dict.pop("invalid_tool_call_patterns", None)
-    thinking_tags = nemo_gym_dict.pop("thinking_tags", None)
     tokenizer_config = nemo_gym_dict.pop("tokenizer_config", None)
+    # The driver resolves the multi-harness routes and sends them to each actor
+    # once it has started (see _install_multi_harness_routes).
+    nemo_gym_dict.pop(MULTI_HARNESS_CONFIG_KEY, None)
+    if nemo_gym_dict.pop("dynamo_dialect", False):
+        _apply_dynamo_dialect(nemo_gym_dict, frontends=len(base_urls))
     external_service_readiness = extract_external_service_readiness(nemo_gym_dict)
     port_range = {
         key: value
@@ -3116,17 +3347,20 @@ def _build_gym_actor_config(
             .setdefault("vllm_model", {})
         )
         policy_overrides["checkpoint"] = {"policy": True}
+        if generation_prefix_cuts_enabled:
+            policy_overrides["checkpoint"]["generation_cuts"] = True
 
     return NemoGymConfig(
         model_name=model_name,
         base_urls=base_urls,
         policy_api_key=policy_api_key,
-        invalid_tool_call_patterns=invalid_tool_call_patterns,
-        thinking_tags=thinking_tags,
+        invalid_tool_call_patterns=postprocess_cfg.invalid_tool_call_patterns,
+        thinking_tags=postprocess_cfg.thinking_tags,
         tokenizer_config=tokenizer_config,
         require_routed_experts=enable_router_replay,
         routed_experts_dtype=routed_experts_dtype,
         use_fastokens=use_fastokens,
+        truncate_noncontiguous_episodes=postprocess_cfg.truncate_noncontiguous_episodes,
         external_service_readiness=external_service_readiness,
         initial_global_config_dict=nemo_gym_dict,
         token_capture=instance_token_capture,
@@ -3149,10 +3383,20 @@ def _get_materialized_taskset(row: Mapping[str, Any]) -> str:
 def get_nemo_gym_route_name(
     row: Mapping[str, Any],
     environment_server_routes: Mapping[str, str] | None = None,
+    multi_harness: MultiHarnessRoutes | None = None,
 ) -> str:
-    """Resolve a materialized task row or flat row to its Gym server entry name."""
+    """Resolve a materialized task row or flat row to its Gym server entry name.
+
+    A taskset in ``multi_harness`` routes by the row's prompt-group ID, so all
+    rows of one group resolve to the same harness's Environment Server. Setup
+    refuses a taskset that is also in ``environment_server_routes``.
+    """
     if is_nemo_gym_task(row):
         taskset = _get_materialized_taskset(row)
+        if multi_harness is not None and multi_harness.covers(taskset):
+            return multi_harness.select(
+                taskset, row.get(NEMO_GYM_GROUP_ID_KEY)
+            ).environment_server
         if (
             environment_server_routes is None
             or taskset not in environment_server_routes
@@ -3194,6 +3438,8 @@ class NemoGymShardSet:
             Empty when unsharded, where every row goes to the only actor.
         environment_server_routes: Taskset names to Environment Server
             names, read from the actors' resolved Gym configuration.
+        multi_harness: Each multi-harness taskset's servers, one chosen per
+            prompt group, or None.
         placement_group: The STRICT_SPREAD group pinning shards to distinct
             nodes, or None when unsharded.
     """
@@ -3201,6 +3447,7 @@ class NemoGymShardSet:
     handles: Dict[str, List[ray.actor.ActorHandle]]
     route_to_shard: Dict[str, str] = field(default_factory=dict)
     environment_server_routes: Dict[str, str] = field(default_factory=dict)
+    multi_harness: Optional[MultiHarnessRoutes] = None
     placement_group: Optional[PlacementGroup] = None
     _next_replica: Dict[str, int] = field(default_factory=dict, repr=False)
     _replica_lock: threading.Lock = field(
@@ -3296,7 +3543,9 @@ class NemoGymShardSet:
             if resolve_in_actor and is_nemo_gym_task(row)
             else (
                 "server",
-                get_nemo_gym_route_name(row, self.environment_server_routes),
+                get_nemo_gym_route_name(
+                    row, self.environment_server_routes, self.multi_harness
+                ),
             )
             for row in rows
         }
@@ -3389,6 +3638,51 @@ class NemoGymShardSet:
                 print(f"Failed to release the NeMo-Gym placement group: {error}")
             self.placement_group = None
 
+    async def check_health(self, timeout_s: float) -> list[str]:
+        """Ask every actor of the set whether its Gym servers are alive.
+
+        The actors are asked concurrently and each call has its own timeout. The check
+        therefore takes at most ``timeout_s`` however many actors stay silent, and an
+        actor that fails or stays silent does not keep the others from being asked.
+
+        Args:
+            timeout_s: Seconds each actor has to answer.
+
+        Returns:
+            One message per actor that raised or did not answer in time, in the order of
+            ``all_handles``. Each message names the actor by its instance label. The
+            list is empty when every actor answered without raising.
+        """
+
+        async def check_actor(actor: Any) -> str | None:
+            """Return the problem found on one actor, or None when it is healthy."""
+            label = self.instance_label(actor)
+            try:
+                await asyncio.wait_for(actor.health_check.remote(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                return (
+                    f"environment 'nemo_gym' instance {label!r} did not answer its "
+                    f"health check within {timeout_s}s"
+                )
+            except Exception as error:
+                reason = str(error)
+                if isinstance(error, RayTaskError) and isinstance(
+                    error.cause, BaseException
+                ):
+                    # Ray's text is the remote traceback, and Gym's poll() error ends
+                    # with up to 64 KiB of the dead server's output. Keep one line.
+                    reason = str(error.cause).partition("\n")[0]
+                return (
+                    f"environment 'nemo_gym' instance {label!r} reported unhealthy: "
+                    f"{reason}"
+                )
+            return None
+
+        results = await asyncio.gather(
+            *(check_actor(actor) for actor in self.all_handles)
+        )
+        return [problem for problem in results if problem is not None]
+
 
 def _shard_instances(plan: ShardPlan) -> List[tuple[ShardSpec, int]]:
     """Expand shards into one (shard, replica_index) entry per actor."""
@@ -3419,6 +3713,7 @@ def build_nemo_gym_actors(
     enable_router_replay: bool,
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
+    generation_prefix_cuts_enabled: bool = False,
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
     pg_ready_timeout: float = DEFAULT_SHARD_PG_READY_TIMEOUT_SECONDS,
@@ -3437,6 +3732,9 @@ def build_nemo_gym_actors(
             per rollout call. See ``NemoGym.set_tokenizer`` for why.
         turn_checkpointing_enabled: Install and discover one Gym v2 checkpoint
             coordinator per actor without triggering checkpoint saves.
+        generation_prefix_cuts_enabled: Let Gym cut active model calls at a
+            checkpoint so a restore resumes them from their decoded prefix.
+            Requires ``turn_checkpointing_enabled``.
 
     Returns:
         A :class:`NemoGymShardSet` whose actors are all running and validated.
@@ -3448,6 +3746,8 @@ def build_nemo_gym_actors(
     """
     nemo_gym_dict = dict(env_configs["nemo_gym"])
     plan = parse_shard_plan(nemo_gym_dict)
+    # Checked before any actor starts; servers are matched to agents after.
+    multi_harness = parse_multi_harness(nemo_gym_dict.get(MULTI_HARNESS_CONFIG_KEY))
 
     if plan is None:
         return _build_single_gym_actor(
@@ -3458,8 +3758,10 @@ def build_nemo_gym_actors(
             enable_router_replay=enable_router_replay,
             use_fastokens=use_fastokens,
             turn_checkpointing_enabled=turn_checkpointing_enabled,
+            generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
             token_capture=token_capture,
             policy_api_key=policy_api_key,
+            multi_harness=multi_harness,
         )
 
     return _build_sharded_gym_actors(
@@ -3471,10 +3773,12 @@ def build_nemo_gym_actors(
         enable_router_replay=enable_router_replay,
         use_fastokens=use_fastokens,
         turn_checkpointing_enabled=turn_checkpointing_enabled,
+        generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
         pg_ready_timeout=pg_ready_timeout,
         spinup_timeout=spinup_timeout,
+        multi_harness=multi_harness,
     )
 
 
@@ -3487,8 +3791,10 @@ def _build_single_gym_actor(
     enable_router_replay: bool,
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
+    generation_prefix_cuts_enabled: bool,
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
+    multi_harness: MultiHarnessConfig | None = None,
 ) -> NemoGymShardSet:
     """Start one actor and read its resolved taskset routes."""
     actor_config = _build_gym_actor_config(
@@ -3502,6 +3808,7 @@ def _build_single_gym_actor(
             replica_index=0,
         ),
         turn_checkpointing_enabled=turn_checkpointing_enabled,
+        generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
     )
@@ -3527,11 +3834,18 @@ def _build_single_gym_actor(
         )
         if turn_checkpointing_enabled:
             ray.get(actor.initialize_checkpoint_adapter.remote())
-        if routes:
-            shard_set.environment_server_routes = build_environment_server_routes(
-                {DEFAULT_SHARD_NAME: routes},
-                {DEFAULT_SHARD_NAME: ray.get(actor.list_entries.remote())},
-            )
+        if routes or multi_harness is not None:
+            entries_by_shard = {
+                DEFAULT_SHARD_NAME: ray.get(actor.list_entries.remote())
+            }
+            if routes:
+                shard_set.environment_server_routes = build_environment_server_routes(
+                    {DEFAULT_SHARD_NAME: routes}, entries_by_shard
+                )
+            if multi_harness is not None:
+                shard_set.multi_harness = _install_multi_harness_routes(
+                    shard_set, multi_harness, entries_by_shard, routes
+                )
     except BaseException:
         shard_set.shutdown(
             timeout=NEMO_GYM_GRACEFUL_SHUTDOWN_TIMEOUT_S,
@@ -3551,10 +3865,12 @@ def _build_sharded_gym_actors(
     enable_router_replay: bool,
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
+    generation_prefix_cuts_enabled: bool,
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
     pg_ready_timeout: float,
     spinup_timeout: float,
+    multi_harness: MultiHarnessConfig | None = None,
 ) -> NemoGymShardSet:
     instances = _shard_instances(plan)
 
@@ -3584,6 +3900,14 @@ def _build_sharded_gym_actors(
         shard.name: apply_shard_overlay(base_gym_dict, plan, shard)
         for shard in plan.shards
     }
+    # The driver resolves one set of multi-harness routes for all shards, so a
+    # shard's override of the block would be ignored. Refuse it instead.
+    for shard_name, merged in merged_by_shard.items():
+        if parse_multi_harness(merged.get(MULTI_HARNESS_CONFIG_KEY)) != multi_harness:
+            raise ShardConfigError(
+                f"Shard {shard_name!r} overrides env.nemo_gym.multi_harness; every "
+                "shard must use the shared block."
+            )
 
     # This may create a temporary all-node placement group while materializing
     # the actor venv. Finish it before the shard group reserves those CPUs.
@@ -3640,6 +3964,7 @@ def _build_sharded_gym_actors(
                         replica_index=replica,
                     ),
                     turn_checkpointing_enabled=turn_checkpointing_enabled,
+                    generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
                     token_capture=token_capture,
                     policy_api_key=policy_api_key,
                 )
@@ -3655,7 +3980,8 @@ def _build_sharded_gym_actors(
         (
             shard_set.route_to_shard,
             shard_set.environment_server_routes,
-        ) = _discover_shard_routes(shard_set, plan)
+            shard_set.multi_harness,
+        ) = _discover_shard_routes(shard_set, plan, multi_harness)
     except BaseException:
         # A ray.get timeout does not cancel the actor-side work, so a
         # half-started stack would keep running with nothing left to stop it.
@@ -3760,16 +4086,19 @@ def _spinup_shards_concurrently(
 
 
 def _discover_shard_routes(
-    shard_set: NemoGymShardSet, plan: ShardPlan
-) -> tuple[Dict[str, str], Dict[str, str]]:
+    shard_set: NemoGymShardSet,
+    plan: ShardPlan,
+    multi_harness: MultiHarnessConfig | None = None,
+) -> tuple[Dict[str, str], Dict[str, str], MultiHarnessRoutes | None]:
     """Ask one replica per shard what it spawned, then build routing metadata.
 
     Replicas of a shard are stamped from one merge, so they host identical
     entries and only the first needs to be asked.
 
     Returns:
-        A pair of mappings: routable Gym entry names to hosting shard names,
-        and taskset names to Environment Server entry names, in that order.
+        Routable Gym entry names to hosting shard names, taskset names to
+        Environment Server entry names, and the resolved multi-harness routes
+        (None without a ``multi_harness`` block), in that order.
     """
     entries_by_shard = {
         shard.name: ray.get(shard_set.handles[shard.name][0].list_entries.remote())
@@ -3784,14 +4113,88 @@ def _discover_shard_routes(
     environment_server_routes = build_environment_server_routes(
         routes_by_shard, entries_by_shard
     )
-    return (
-        build_route_shard_map(
-            entries_by_shard,
-            plan.allowed_duplicate_entries,
-            environment_server_routes=environment_server_routes,
-        ),
-        environment_server_routes,
+    route_to_shard = build_route_shard_map(
+        entries_by_shard,
+        plan.allowed_duplicate_entries,
+        environment_server_routes=environment_server_routes,
+        multi_harness_servers=multi_harness.servers if multi_harness else (),
     )
+    multi_harness_routes = (
+        _install_multi_harness_routes(
+            shard_set, multi_harness, entries_by_shard, environment_server_routes
+        )
+        if multi_harness is not None
+        else None
+    )
+    return route_to_shard, environment_server_routes, multi_harness_routes
+
+
+def _install_multi_harness_routes(
+    shard_set: NemoGymShardSet,
+    multi_harness: MultiHarnessConfig,
+    entries_by_shard: Mapping[str, Mapping[str, list[str]]],
+    environment_server_routes: Mapping[str, str],
+) -> MultiHarnessRoutes:
+    """Match each listed server to the agent it runs and send the routes to every actor.
+
+    A taskset is routed by ``environment_server_routes`` or by
+    ``multi_harness.routes``, never both. Each listed server must run in
+    exactly one shard; its replicas are fine. The shard's first actor
+    describes the server from its own Gym config, so the match sees the
+    servers of every shard.
+
+    Raises:
+        ShardConfigError: A taskset is in both route settings.
+        ShardSetupError: A listed server is not running, or runs in several shards.
+        ValueError: A taskset's servers would run or score it inconsistently.
+    """
+    doubly_routed = sorted(multi_harness.tasksets & set(environment_server_routes))
+    if doubly_routed:
+        raise ShardConfigError(
+            f"Tasksets {doubly_routed} are in both environment_server_routes and "
+            "env.nemo_gym.multi_harness.routes. Route each taskset with one of them."
+        )
+    owners = {
+        server: [
+            shard_name
+            for shard_name, entries in entries_by_shard.items()
+            if "environment_servers" in entries.get(server, [])
+        ]
+        for server in sorted(multi_harness.servers)
+    }
+    missing = sorted(server for server, shards in owners.items() if not shards)
+    if missing:
+        raise ShardSetupError(
+            "env.nemo_gym.multi_harness.routes lists names that are not "
+            f"Environment Servers any Gym actor runs: {missing}."
+        )
+    duplicated = {
+        server: shards for server, shards in owners.items() if len(shards) > 1
+    }
+    if duplicated:
+        raise ShardSetupError(
+            "Each Environment Server in env.nemo_gym.multi_harness.routes must run "
+            f"in exactly one shard; found {duplicated}."
+        )
+    descriptions: dict[str, EnvironmentServerInfo] = {}
+    for shard_name in entries_by_shard:
+        hosted = [server for server, shards in owners.items() if shards == [shard_name]]
+        if hosted:
+            descriptions.update(
+                ray.get(
+                    shard_set.handles[shard_name][
+                        0
+                    ].describe_environment_servers.remote(hosted)
+                )
+            )
+    routes = resolve_multi_harness(multi_harness, descriptions)
+    ray.get(
+        [
+            handle.set_multi_harness_routes.remote(routes)
+            for handle in shard_set.all_handles
+        ]
+    )
+    return routes
 
 
 def spinup_nemo_gym_actor(
@@ -3855,9 +4258,39 @@ def spinup_nemo_gym_actor(
     ).sole_handle()
 
 
+def collect_dataset_agent_names(datasets: Mapping[str, Any]) -> dict[str, set[str]]:
+    """Map each split to the route names its rows reference; needs no shard.
+
+    A split this scan cannot resolve, such as one with taskset rows, whose
+    routes only the running Gym stack knows, is left for the coverage check.
+    """
+    agent_names: dict[str, set[str]] = {}
+    for split, dataset in datasets.items():
+        try:
+            agent_names[split] = _iter_dataset_agent_names(dataset)
+        except ValueError:
+            continue
+    return agent_names
+
+
+def validate_policy_failure_kinds(
+    shard_set: NemoGymShardSet, kinds: Collection[str]
+) -> None:
+    """Fail at setup on a ``grpo.policy_failure_kinds`` name that Gym does not register.
+
+    The driver runs without the ``nemo_gym`` extra, so one actor checks the names.
+    """
+    refused = ray.get(
+        shard_set.all_handles[0].refused_failure_kinds.remote(sorted(kinds))
+    )
+    if refused:
+        raise ValueError(f"grpo.policy_failure_kinds has names Gym refuses: {refused}")
+
+
 def validate_dataset_agent_coverage(
     shard_set: NemoGymShardSet,
     datasets: Mapping[str, Any],
+    agent_names: Optional[Mapping[str, set[str]]] = None,
 ) -> None:
     """Fail at setup if any row names a route no shard hosts.
 
@@ -3878,6 +4311,8 @@ def validate_dataset_agent_coverage(
             built at setup; an unsharded set is asked for its entries here.
         datasets: Split name to dataset, for the error message. ``None`` values
             and datasets without gym rows are skipped.
+        agent_names: ``collect_dataset_agent_names`` of these datasets, if
+            already scanned. Splits it lacks are scanned here.
 
     Raises:
         ShardSetupError: A split references routes no shard hosts.
@@ -3892,18 +4327,25 @@ def validate_dataset_agent_coverage(
             build_route_shard_map(
                 {DEFAULT_SHARD_NAME: entries},
                 environment_server_routes=shard_set.environment_server_routes,
+                multi_harness_servers=(
+                    shard_set.multi_harness.servers if shard_set.multi_harness else ()
+                ),
             )
         )
     for split, dataset in datasets.items():
-        try:
-            referenced = _iter_dataset_agent_names(
-                dataset,
-                shard_set.environment_server_routes,
-            )
-        except ValueError as error:
-            raise ShardSetupError(
-                f"The {split} dataset failed NeMo-Gym validation: {error}"
-            ) from error
+        if agent_names is not None and split in agent_names:
+            referenced = agent_names[split]
+        else:
+            try:
+                referenced = _iter_dataset_agent_names(
+                    dataset,
+                    shard_set.environment_server_routes,
+                    shard_set.multi_harness,
+                )
+            except ValueError as error:
+                raise ShardSetupError(
+                    f"The {split} dataset failed NeMo-Gym validation: {error}"
+                ) from error
         unhosted = sorted(referenced - hosted)
         if unhosted:
             raise ShardSetupError(
@@ -3915,9 +4357,12 @@ def validate_dataset_agent_coverage(
 def _iter_dataset_agent_names(
     dataset: Any,
     environment_server_routes: Mapping[str, str] | None = None,
+    multi_harness: MultiHarnessRoutes | None = None,
 ) -> set[str]:
     """Collect the Gym entry names a dataset's rows reference.
 
+    A row of a multi-harness taskset references every server its groups can be
+    sent to.
     A stable source file is scanned once and its names cached; a custom or
     changed source falls back to scanning the loaded rows.
     """
@@ -3929,6 +4374,7 @@ def _iter_dataset_agent_names(
                 _iter_dataset_agent_names(
                     nested,
                     environment_server_routes,
+                    multi_harness,
                 )
                 for nested in dataset.values()
             )
@@ -3945,6 +4391,7 @@ def _iter_dataset_agent_names(
             names = _load_agent_names_from_source(
                 source,
                 routes_cache_key,
+                multi_harness,
             )
             if names is None:
                 break
@@ -3960,12 +4407,13 @@ def _iter_dataset_agent_names(
         extra_env_info = row.get("extra_env_info") if hasattr(row, "get") else None
         if isinstance(extra_env_info, str):
             extra_env_info = json.loads(extra_env_info)
-        agent_name = _get_agent_name(
-            extra_env_info,
-            environment_server_routes,
+        names.update(
+            _get_route_names(
+                extra_env_info,
+                environment_server_routes,
+                multi_harness,
+            )
         )
-        if agent_name is not None:
-            names.add(agent_name)
     return names
 
 
@@ -3973,6 +4421,7 @@ def _iter_dataset_agent_names(
 def _load_agent_names_from_source(
     source: NemoGymSourceIdentity,
     environment_server_routes: tuple[tuple[str, str], ...] = (),
+    multi_harness: MultiHarnessRoutes | None = None,
 ) -> frozenset[str] | None:
     """Read a stable Gym source once per route mapping."""
     try:
@@ -3984,12 +4433,13 @@ def _load_agent_names_from_source(
         routes = dict(environment_server_routes)
         with open(source.path) as source_file:
             for raw_row in source_file:
-                agent_name = _get_agent_name(
-                    json.loads(raw_row),
-                    routes,
+                names.update(
+                    _get_route_names(
+                        json.loads(raw_row),
+                        routes,
+                        multi_harness,
+                    )
                 )
-                if agent_name is not None:
-                    names.add(agent_name)
 
         source_stat_after_read = os.stat(source.path)
         if not source.matches(source_stat_after_read):
@@ -3997,6 +4447,20 @@ def _load_agent_names_from_source(
     except (OSError, json.JSONDecodeError):
         return None
     return frozenset(names)
+
+
+def _get_route_names(
+    row: object,
+    environment_server_routes: Mapping[str, str] | None = None,
+    multi_harness: MultiHarnessRoutes | None = None,
+) -> tuple[str, ...]:
+    """Name every Gym entry a dataset row can be dispatched to."""
+    if multi_harness is not None and isinstance(row, dict) and is_nemo_gym_task(row):
+        taskset = _get_materialized_taskset(row)
+        if multi_harness.covers(taskset):
+            return multi_harness.servers_for(taskset)
+    agent_name = _get_agent_name(row, environment_server_routes)
+    return () if agent_name is None else (agent_name,)
 
 
 def _get_agent_name(

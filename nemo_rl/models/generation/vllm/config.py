@@ -25,6 +25,7 @@ from pydantic import (
     PositiveInt,
 )
 
+from nemo_rl.models.generation.dynamo.config import DynamoCfg
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     get_num_routed_experts,
@@ -36,6 +37,7 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NvFp4PerTokenRolloutConfig,
     resolve_boundary_ignore_patterns,
 )
+from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_dp_size
 
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
@@ -83,6 +85,12 @@ class VllmSpecificArgs(TypedDict):
     # fits within max_model_len. This is needed when multimodal processing makes
     # the training prompt longer than its text-only representation.
     cap_max_tokens_to_context: NotRequired[bool]
+    # Media placeholder token that the learner prompt keeps as one token while
+    # vLLM expands it into a contiguous run (for example, one audio token that
+    # becomes an encoder-length run). When set, rollout prompt validation accepts
+    # exactly that one expansion; any other prompt difference still fails.
+    # Absent or null: generation and learner prompts must be token-identical.
+    expanded_placeholder_token: NotRequired[str | None]
     # Use ModelOpt MXFP8 quantization when precision is fp8.
     is_mx: NotRequired[bool]
     # With is_mx, quantize weights to MXFP8 on the trainer during refit and
@@ -125,6 +133,9 @@ class VllmSpecificArgs(TypedDict):
     # Exposing vLLM as a server is useful in instances where the multi-turn rollout is performed with utilities outside of NeMo RL, but the user still wants to take advantage of the refit logic in NeMo RL that keeps the policy and generation up to date.
     # Currently it will expose the /tokenize and /v1/chat/completions endpoints. Later on we may expose /v1/completions or /v1/responses.
     expose_http_server: NotRequired[bool]
+    # Positive frontend process count sharing one engine and socket; 1
+    # keeps a single frontend. Multiple processes require async HTTP serving.
+    http_api_server_count: NotRequired[int]
     # Require `Authorization: Bearer <key>` on the exposed server's OpenAI routes
     # (/v1/* and /tokenize). VllmGeneration generates one random key per job, hands
     # it to the workers, and exposes it as `http_server_api_key` for the NeMo-Gym
@@ -170,6 +181,20 @@ def vllm_fp32_lm_head_enabled(
 ) -> bool:
     """Return whether vLLM should compute logits with an fp32 LM head."""
     return bool(vllm_cfg.get("fp32_lm_head"))
+
+
+def merge_vllm_hf_overrides(
+    vllm_kwargs: dict[str, Any], policy_config: Mapping[str, Any]
+) -> None:
+    """Make vLLM HF overrides match the policy while keeping generation-only keys.
+
+    Policy ``hf_config_overrides`` win on shared keys so generation and training
+    see the same model config.
+    """
+    vllm_kwargs["hf_overrides"] = {
+        **(vllm_kwargs.get("hf_overrides") or {}),
+        **(policy_config.get("hf_config_overrides") or {}),
+    }
 
 
 class VllmDeltaCompressionConfig(BaseModel, extra="allow"):
@@ -256,22 +281,27 @@ class VllmConfig(GenerationConfig):
     # ``merged`` to opt into materializing and refitting full ``W + BA`` weights.
     lora_refit_mode: NotRequired[LoraRefitMode]
 
-    # quantization config
+    # ModelOpt recipe used for simulated quantization in vLLM.
     quant_cfg: NotRequired[str | None]
-    # When set with ``quant_cfg``, initialize rollout vLLM with real ModelOpt
-    # NVFP4 kernels and stream packed quantized weights instead of fake-quant
-    # modules. This is intended for ModelOpt NVFP4 rollout experiments.
+    # Initialize vLLM from the policy-produced ModelOpt deployment config and
+    # stream canonical packed weights instead of simulated-quant tensors.
     real_quant: NotRequired[bool]
-    # CPU offload remains the default. Disabling it is supported only for
-    # colocated CUDA-IPC refit, where packed export tensors can stay on GPU.
+    # Required when real_quant is true. Disabling CPU offload keeps packed export
+    # tensors on GPU for default CUDA-IPC or collective refit.
     real_quant_export_cpu_offload: NotRequired[bool]
-    real_quant_ignore: NotRequired[list[str]]
 
     # FQN of a worker extension class to use instead of the resolved default
     # generation worker. Must be a subclass of the resolved worker and cannot
     # be combined with quant_cfg. Its runtime environment must already be in
     # ACTOR_ENVIRONMENT_REGISTRY.
     worker_extension_cls_fqn: NotRequired[str | None]
+
+    # Serve these same workers behind Dynamo's frontend (OpenAI API and KV-aware
+    # router). Every other vLLM setting keeps its meaning. Implies
+    # vllm_cfg.async_engine, since Dynamo drives the engine's AsyncLLM.
+    dynamo: NotRequired[bool]
+    # Optional frontend and registration settings; DynamoCfg holds the defaults.
+    dynamo_cfg: NotRequired[DynamoCfg]
 
 
 def resolve_vllm_logprobs_mode(config: VllmConfig) -> str | None:
@@ -345,6 +375,33 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
     vllm_cfg = config.get("vllm_cfg")
     if vllm_cfg is None:
         return
+    api_server_count = vllm_cfg.get("http_api_server_count", 1)
+    if api_server_count < 1:
+        raise ValueError("http_api_server_count must be a positive integer")
+    if api_server_count > 1:
+        if not (vllm_cfg.get("async_engine") and vllm_cfg.get("expose_http_server")):
+            raise ValueError(
+                "Multiple API servers require async_engine=true and expose_http_server=true"
+            )
+        if config.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
+            raise ValueError("Multiple HTTP API servers do not support sparse refit")
+        vllm_kwargs = config.get("vllm_kwargs") or {}
+        data_parallel_size = vllm_kwargs.get("data_parallel_size")
+        tp_size = vllm_cfg.get("tensor_parallel_size")
+        ep_size = vllm_cfg.get("expert_parallel_size")
+        if (
+            (data_parallel_size is not None and data_parallel_size != 1)
+            or vllm_kwargs.get("data_parallel_backend") == "ray"
+            or (
+                tp_size is not None
+                and ep_size is not None
+                and resolve_vllm_dp_size(tp_size, ep_size) != 1
+            )
+        ):
+            raise ValueError(
+                "Multiple HTTP API servers require local vLLM DP=1 and "
+                "data_parallel_backend other than 'ray'"
+            )
     if vllm_cfg.get("flat_logprobs") and not (
         vllm_cfg.get("async_engine") and vllm_cfg.get("expose_http_server")
     ):

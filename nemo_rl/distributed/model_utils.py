@@ -301,7 +301,6 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
         chunk_size = ctx.chunk_size
         tp_group = ctx.tp_group
 
-        partition_vocab_size = int(vocab_parallel_logits.shape[-1])
         seq_size = int(vocab_parallel_logits.shape[1])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
 
@@ -320,31 +319,36 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             chunk_start = chunk_idx * chunk_size
             chunk_end = min(seq_size, (chunk_idx + 1) * chunk_size)
 
-            logits = vocab_parallel_logits[:, chunk_start:chunk_end, :]
-            logits = logits.to(dtype=torch.float32)
-
-            softmax_output = _compute_distributed_log_softmax(
-                logits,
-                group=tp_group,
+            # Own one fp32 buffer even when the saved logits are already fp32.
+            # Reuse it for normalization and gradients; never mutate saved logits.
+            softmax_output = vocab_parallel_logits[:, chunk_start:chunk_end, :].to(
+                dtype=torch.float32, copy=True
             )
-            softmax_output = softmax_output.exp()
-
-            # 1 if it's the chosen log prob, 0 otherwise
-            is_chosen = (~(target_mask[:, chunk_start:chunk_end])).unsqueeze(
-                -1
-            ) * torch.nn.functional.one_hot(
-                masked_target[:, chunk_start:chunk_end],
-                num_classes=partition_vocab_size,
+            logits_max = softmax_output.amax(dim=-1, keepdim=True)
+            torch.distributed.all_reduce(
+                logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
             )
-
-            chunk_grad_fp32 = is_chosen.float().sub_(softmax_output)
-            chunk_grad_fp32.mul_(
-                grad_output[:, chunk_start:chunk_end].unsqueeze(dim=-1)
+            softmax_output.sub_(logits_max).exp_()
+            sum_exp_logits = softmax_output.sum(dim=-1, keepdim=True)
+            torch.distributed.all_reduce(
+                sum_exp_logits, op=torch.distributed.ReduceOp.SUM, group=tp_group
             )
-            grad_input[:, chunk_start:chunk_end, :].copy_(chunk_grad_fp32)
+            softmax_output.div_(sum_exp_logits).neg_()
 
-            # Explicitly free before next iteration allocates
-            del softmax_output, is_chosen, logits, chunk_grad_fp32
+            # Add the chosen-token term directly, avoiding an int64 [B, S, V]
+            # one-hot allocation and a second full-vocabulary gradient buffer.
+            softmax_output.scatter_add_(
+                -1,
+                masked_target[:, chunk_start:chunk_end].unsqueeze(-1),
+                (~target_mask[:, chunk_start:chunk_end])
+                .unsqueeze(-1)
+                .to(dtype=softmax_output.dtype),
+            )
+            softmax_output.mul_(grad_output[:, chunk_start:chunk_end].unsqueeze(dim=-1))
+            grad_input[:, chunk_start:chunk_end, :].copy_(softmax_output)
+
+            # Explicitly free before next iteration allocates.
+            del softmax_output, logits_max, sum_exp_logits
 
         # if you add an argument to the forward method, then you must add a corresponding None here
         return grad_input, None, None, None, None, None, None, None
@@ -629,7 +633,7 @@ class ChunkedDistributedLogprobWithSampling(torch.autograd.Function):
         num_chunks = (BS + effective_chunk_size - 1) // effective_chunk_size
         grad_output_flat = grad_output.flatten()
 
-        all_grad_chunks = []
+        grad_vocab_parallel = None
 
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * effective_chunk_size
@@ -681,9 +685,18 @@ class ChunkedDistributedLogprobWithSampling(torch.autograd.Function):
 
             # Convert back to vocab-parallel
             grad_vocab_parallel_chunk = all_to_all_sq2vp(grad_logits_local, tp_group)
-            all_grad_chunks.append(grad_vocab_parallel_chunk)
 
-        grad_vocab_parallel = torch.cat(all_grad_chunks, dim=0)
+            # Otherwise these tensors stay alive while the next chunk is filtered.
+            del logits_chunk, keep_mask, log_probs_chunk, softmax_chunk
+            del is_chosen, grad_logits_local
+
+            # The gradient is allocated here, so that the first chunk's filter runs
+            # before it exists.
+            if grad_vocab_parallel is None:
+                grad_vocab_parallel = grad_vocab_parallel_chunk.new_empty(BS, V_local)
+            grad_vocab_parallel[chunk_start:chunk_end] = grad_vocab_parallel_chunk
+            del grad_vocab_parallel_chunk
+
         grad_vocab_parallel = grad_vocab_parallel.view(B, S, V_local)
 
         return grad_vocab_parallel, None, None, None, None, None, None
@@ -1831,8 +1844,7 @@ def get_next_token_logprobs_from_logits(
         vocab_parallel_group: Process group for vocab parallelism
         context_parallel_group: Process group for context parallelism
         sampling_params: Sampling parameters for top-k/top-p filtering
-        chunk_size: Sequence-dim chunk size for the vocab-parallel path; only
-            applied without top-k/top-p sampling.
+        chunk_size: Sequence-dim chunk size for the vocab-parallel path.
         cp_sharder: Automodel ``ContextParallelSharder`` that sharded this
             forward's model batch; set only when cp_size > 1. When set,
             ``next_token_logits`` is this rank's CP-local shard and the
@@ -1841,13 +1853,14 @@ def get_next_token_logprobs_from_logits(
     Returns:
         Token log-probabilities of shape [batch_size, seq_len - 1]
     """
-    # ChunkedDistributedLogprob casts each chunk to float32 internally.
-    use_chunking = (
+    # ChunkedDistributedLogprob casts each chunk to float32 internally; the
+    # top-k/top-p kernels filter in the dtype they get, so they take float32.
+    keeps_logits_dtype = (
         vocab_parallel_group is not None
         and chunk_size is not None
         and not need_top_k_or_top_p_filtering(sampling_params)
     )
-    if not use_chunking:
+    if not keeps_logits_dtype:
         next_token_logits = next_token_logits.to(torch.float32)
 
     if vocab_parallel_group is not None:
@@ -1863,7 +1876,7 @@ def get_next_token_logprobs_from_logits(
             inference_only=False,
             cp_group=context_parallel_group,
             sampling_params=sampling_params,
-            chunk_size=chunk_size if use_chunking else None,
+            chunk_size=chunk_size,
         )
         # slice off to the correct length to remove potential CP padding
         logprobs = logprobs[:, : input_ids.shape[1] - 1]

@@ -22,6 +22,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     check_top_p_has_top_k,
     need_top_k_or_top_p_filtering,
 )
+from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
@@ -107,19 +108,13 @@ def resolve_generation_class(
 
         return SGLangGeneration
     if backend == "megatron":
-        from nemo_rl.models.generation.megatron.megatron_generation import (
-            MegatronGeneration,
-        )
+        from nemo_rl.models.generation.megatron import megatron_generation_cls
 
-        return MegatronGeneration
+        return megatron_generation_cls(generation_config)
     if backend == "trtllm":
         from nemo_rl.models.generation.trtllm import TrtllmGeneration
 
         return TrtllmGeneration
-    if backend == "dynamo":
-        from nemo_rl.models.generation.dynamo import DynamoGeneration
-
-        return DynamoGeneration
     raise ValueError(f"Unknown generation backend: {backend!r}")
 
 
@@ -163,6 +158,19 @@ def configure_generation_config(
             "extend the training worker instead."
         )
 
+    if dynamo_enabled(config) and config["backend"] not in ("vllm", "megatron"):
+        raise ValueError(
+            "policy.generation.dynamo=true serves NeMo RL's vLLM workers or "
+            "Megatron prefill/decode engines through Dynamo and does not apply to "
+            f"backend={config['backend']!r}. Set policy.generation.backend=vllm or "
+            "policy.generation.backend=megatron, or remove policy.generation.dynamo."
+        )
+    if config.get("dynamo_cfg") is not None and not dynamo_enabled(config):
+        raise ValueError(
+            "policy.generation.dynamo_cfg is set but policy.generation.dynamo is not "
+            "true, so it would be ignored. Set policy.generation.dynamo=true to "
+            "serve generation through Dynamo, or remove dynamo_cfg."
+        )
     if not is_eval and sampler_replay_enabled(config):
         # Only vLLM returns the processed top-K log-probs replay reads; say so
         # before asking for top_k/top_logprobs, which other backends reject anyway.
@@ -198,18 +206,47 @@ def configure_generation_config(
     if config["stop_token_ids"] is None:
         config["stop_token_ids"] = [tokenizer.eos_token_id]
 
-    # vLLM setting shared by the standard and managed Dynamo backends.
-    if config["backend"] in ("vllm", "dynamo"):
-        vllm_backed_config = cast(VllmConfig, config)
+    if config["backend"] == "vllm":
+        config = cast(VllmConfig, config)
         # Respect explicit checkpoint-loading overrides. Dummy loading relies
         # on startup refit to initialize all generator weights, including frozen
         # vision parameters; freezing alone does not exclude them from refit.
-        vllm_backed_config["vllm_cfg"].setdefault(
-            "load_format", "auto" if is_eval else "dummy"
-        )
-
-    if config["backend"] == "vllm":
-        config = cast(VllmConfig, config)
+        config["vllm_cfg"].setdefault("load_format", "auto" if is_eval else "dummy")
+        if dynamo_enabled(config):
+            # Validate before any Ray allocation.
+            dynamo_cfg(config)
+            if config["vllm_cfg"].get("http_server_api_key_required"):
+                raise ValueError(
+                    "policy.generation.vllm_cfg.http_server_api_key_required is not "
+                    "supported with policy.generation.dynamo=true: the Dynamo "
+                    "frontend serves the same engines on 0.0.0.0 and checks no "
+                    "bearer token."
+                )
+            if config["vllm_cfg"].get("http_api_server_count", 1) > 1:
+                raise ValueError(
+                    "policy.generation.vllm_cfg.http_api_server_count > 1 is not "
+                    "supported with policy.generation.dynamo=true: NeMo-Gym's calls "
+                    "go through the Dynamo frontend, so the extra vLLM HTTP "
+                    "frontends would serve none of them. Size "
+                    "dynamo_cfg.frontend_args.render_workers instead."
+                )
+            colocated = config.get("colocated")
+            if colocated is not None and colocated["enabled"]:
+                raise ValueError(
+                    "policy.generation.dynamo=true requires non-colocated generation "
+                    "(policy.generation.colocated.enabled=false): a colocated engine "
+                    "sleeps while the policy trains, and the Dynamo frontend would "
+                    "keep routing requests to it."
+                )
+            if not config["vllm_cfg"]["async_engine"]:
+                # Dynamo serves the engine's AsyncLLM, so turning the async engine
+                # on is the switch; settings Dynamo cannot serve are rejected above.
+                print(
+                    "  [Dynamo] policy.generation.dynamo=true: using the async "
+                    "vLLM engine (vllm_cfg.async_engine=true)",
+                    flush=True,
+                )
+                config["vllm_cfg"]["async_engine"] = True
         validate_vllm_quantization_config(config)
         validate_nvfp4_pertoken_generation(config, is_eval=is_eval)
         # Training replays the sampler's top-k/top-p on the policy logits,
@@ -236,13 +273,12 @@ def configure_generation_config(
                 )
             colocated = config.get("colocated")
             if not export_cpu_offload and (
-                colocated is None
-                or not colocated["enabled"]
-                or config.get("refit_transport") is not None
+                colocated is None or config.get("refit_transport") is not None
             ):
                 raise ValueError(
                     "generation.real_quant_export_cpu_offload=false requires "
-                    "colocated CUDA-IPC refit with no explicit refit_transport"
+                    "colocated CUDA-IPC or non-colocated collective refit "
+                    "with no explicit refit_transport"
                 )
 
         # set load_format

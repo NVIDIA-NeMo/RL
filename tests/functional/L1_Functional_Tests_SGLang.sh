@@ -44,6 +44,7 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_sglang_nixl_non_colo
 #   uv run --no-sync bash tests/functional/grpo_sglang_nixl_non_colocated_tp2.sh
 run_test env EXPECT=survival uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
 run_test env EXPECT=bounded_failure uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
+run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_sglang.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then
