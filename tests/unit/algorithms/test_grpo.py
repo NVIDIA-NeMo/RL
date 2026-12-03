@@ -15,7 +15,7 @@
 import math
 import os
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -219,9 +219,11 @@ def test_restore_async_replay_buffer_checkpoint_missing_file(tmp_path):
     replay_buffer.load_from_path.remote.assert_not_called()
 
 
+@pytest.mark.parametrize("generation_ready", [False, True])
 @patch("nemo_rl.algorithms.grpo.ray")
 def test_refit_policy_generation_forwards_kv_scales_on_colocated_ipc(
     mock_ray: MagicMock,
+    generation_ready: bool,
 ) -> None:
     mock_ray.get.return_value = [True]
     policy = MagicMock()
@@ -230,20 +232,28 @@ def test_refit_policy_generation_forwards_kv_scales_on_colocated_ipc(
     # weight_synchronizer and refit_policy_generation would delegate to it instead
     # of taking the colocated IPC path under test.
     policy_generation.weight_synchronizer = None
+    policy_generation.prepare_for_generation.side_effect = [True, generation_ready]
     kv_scales = {"layer.0": 0.5}
 
-    refit_policy_generation(
-        policy,
-        policy_generation,
-        colocated_inference=True,
-        _refit_buffer_size_gb=1.0,
-        kv_scales=kv_scales,
-    )
+    with (
+        nullcontext()
+        if generation_ready
+        else pytest.raises(RuntimeError, match="Preparing the KV cache")
+    ):
+        refit_policy_generation(
+            policy,
+            policy_generation,
+            colocated_inference=True,
+            _refit_buffer_size_gb=1.0,
+            kv_scales=kv_scales,
+        )
 
     policy.stream_weights_via_ipc_zmq.assert_called_once_with(
         buffer_size_bytes=1024**3,
         kv_scales=kv_scales,
     )
+    policy.offload_after_refit.assert_called_once()
+    policy_generation.prepare_for_generation.assert_any_call(tags=["kv_cache"])
 
 
 @patch("nemo_rl.algorithms.grpo.ray")

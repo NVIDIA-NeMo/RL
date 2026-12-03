@@ -97,6 +97,81 @@ def test_flat_nvfp4_weight_and_kv_metadata_reaches_native_parser() -> None:
     assert native.quant_method == "NVFP4"
 
 
+@pytest.mark.vllm
+def test_native_kv_registry_uses_native_owner_names() -> None:
+    from vllm.model_executor.layers.quantization import get_quantization_config
+
+    from nemo_rl.modelopt.models.generation import vllm_quant_kv as module
+
+    fp8 = module.ModelOptFp8Config("FP8", True, "FP8", [])
+    nvfp4 = module.ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
+    mxfp8 = module.ModelOptMxFp8Config(True, "FP8", [])
+    mixed = module.ModelOptMixedPrecisionConfig(
+        kv_cache_quant_method="FP8",
+        exclude_modules=[],
+        quantized_layers={},
+        fp8_config=fp8,
+        nvfp4_config=nvfp4,
+        w4a16_nvfp4_config=module.ModelOptNvFp4Config(
+            quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
+        ),
+        mxfp8_config=mxfp8,
+    )
+
+    module.register_modelopt_kv_configs()
+
+    for owner, adapter in (
+        (module.ModelOptKVConfig("FP8"), module.ModelOptKVConfig),
+        (fp8, module._FP8KVConfig),
+        (nvfp4, module._NVFP4KVConfig),
+        (mxfp8, module._MXFP8KVConfig),
+        (mixed, module._MixedKVConfig),
+    ):
+        assert get_quantization_config(owner.get_name()) is adapter
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("transport", ["ipc", "collective", "nccl_reshard"])
+@pytest.mark.parametrize("has_kv_metadata", [False, True])
+def test_native_mxfp8_fp8_kv_refit_requires_modelopt_scale_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, transport: str, has_kv_metadata: bool
+) -> None:
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        FlashInferCutedslMxfp8LinearKernel,
+    )
+
+    from nemo_rl.modelopt.models.generation.vllm_quant_backend import (
+        VllmQuantInternalWorkerExtension,
+    )
+
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(
+        kernel=object.__new__(FlashInferCutedslMxfp8LinearKernel)
+    )
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+    extension = object.__new__(VllmQuantInternalWorkerExtension)
+    extension.model_runner = SimpleNamespace(
+        model=model,
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(cache_dtype="fp8_e4m3")
+        ),
+    )
+    extension.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            quantization_config=_config("FP8") if has_kv_metadata else None
+        )
+    )
+    monkeypatch.setattr(extension, "_is_real_quant_model", lambda: True)
+
+    assert extension._get_mxfp8_linear_reload_roots() == (linear,)
+    if has_kv_metadata and transport in ("ipc", "collective"):
+        extension._validate_native_layerwise_refit(transport)
+    else:
+        with pytest.raises(RuntimeError, match="FP8 KV cache"):
+            extension._validate_native_layerwise_refit(transport)
+
+
 def _runner(
     module: ModuleType, kv_format: str
 ) -> tuple[SimpleNamespace, torch.nn.Module]:
@@ -140,9 +215,9 @@ def test_scale_change_refreshes_coefficients_and_explicitly_recaptures(
     fused: bool,
 ) -> None:
     module = _native_module()
+    import vllm.config
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
     from vllm.compilation.cuda_graph import CUDAGraphWrapper
-    import vllm.config
 
     runner, layer = _runner(module, kv_format)
     runner.compilation_config.pass_config.fuse_attn_quant = fused
