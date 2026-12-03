@@ -39,8 +39,8 @@ from nemo_rl.environments.nemo_gym import NemoGymShardSet
 from nemo_rl.experience.failures import FailureClass, classify_rollout_failure
 
 GYM_CHECKPOINT_MANIFEST_FILENAME = "gym_checkpoint.json"
-# 2: records the participants that committed each instance.
-GYM_CHECKPOINT_SCHEMA_VERSION = 2
+# Capture lineage must include the configured model identity to preserve token masks.
+GYM_CHECKPOINT_SCHEMA_VERSION = 3
 # Upper bound on how long past a call's deadline RL waits for Gym's reply. Gym
 # answers by the deadline once it runs the call, so this only covers the reply
 # crossing Ray; a call still unanswered after it was never run.
@@ -210,7 +210,7 @@ class GymCheckpointManifest:
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> GymCheckpointManifest:
         """Parse a manifest RL wrote; __post_init__ checks what it means."""
-        # Before any field: an older manifest lacks fields this version requires.
+        # Validate compatibility before loading any participant's capture state.
         _require_schema_version(raw.get("schema_version"))
         return cls(
             schema_version=raw["schema_version"],
@@ -232,8 +232,11 @@ def _require_schema_version(version: Any) -> None:
     if version != GYM_CHECKPOINT_SCHEMA_VERSION:
         raise ValueError(
             f"unsupported Gym checkpoint schema version {version!r}: this NeMo RL "
-            f"reads version {GYM_CHECKPOINT_SCHEMA_VERSION}. Resume with the NeMo RL "
-            "that wrote the checkpoint, or start without the Gym checkpoint."
+            f"reads version {GYM_CHECKPOINT_SCHEMA_VERSION}. Resume with the NeMo RL/Gym "
+            "versions that wrote the checkpoint, or set "
+            "rollout_checkpointing.restore_mode=trainer_checkpoint to restart unfinished "
+            "episodes from the last trainer checkpoint (with no trainer checkpoint yet, "
+            "use a new checkpointing.checkpoint_dir)."
         )
 
 
