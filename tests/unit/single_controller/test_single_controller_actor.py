@@ -2769,39 +2769,11 @@ def _train_pump_controller(*, sampler) -> object:
     return ctrl
 
 
-@pytest.mark.parametrize(
-    (
-        "start",
-        "discard_batches",
-        "available",
-        "expected_trained",
-        "discard_sizes",
-        "capture",
-    ),
-    [
-        (0, 1, 2, [0, 1], [], False),
-        (10, 0, 2, [0, 1], [], False),
-        (10, 1, 4, [2, 3], [2], False),
-        (10, 2, 6, [4, 5], [2, 2], False),
-        (10, 1, 1, [], [1], False),
-        (10, 1, 1, [], [1], True),
-    ],
-)
-def test_restart_discard_precedes_all_trainer_work(
-    monkeypatch,
-    start,
-    discard_batches,
-    available,
-    expected_trained,
-    discard_sizes,
-    capture,
-):
+def _restart_train_controller(monkeypatch, *, start, available):
     ctrl = _train_pump_controller(sampler=_EmptySampler())
     ctrl._train_steps = ctrl._trainer_version = start
     ctrl._algo_cfg.max_num_steps = start + 1
-    ctrl._async_cfg.restart_discard_batches = discard_batches
     ctrl._async_cfg.max_groups_for_streaming_train = 1
-    ctrl._master_config.token_capture.enabled = capture
     ctrl._buffer = TQReplayBuffer(
         ctrl._dp_client,
         ctrl._partition_id,
@@ -2822,8 +2794,15 @@ def test_restart_discard_precedes_all_trainer_work(
     ctrl._log_telemetry_metrics = MagicMock()
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
 
+    return ctrl
+
+
+def _run_restart_train_pump(ctrl, lengths):
+    start = ctrl._trainer_version
+    capture = ctrl._master_config.token_capture.enabled
+
     async def run():
-        for index in range(available):
+        for index, length in enumerate(lengths):
             group = f"group-{index}"
             await ctrl._buffer_capacity.acquire()
             ctrl._buffer.reserve(weight_version=start, group_id=group)
@@ -2841,14 +2820,14 @@ def test_restart_discard_precedes_all_trainer_work(
                     {
                         **_one_group_tags(1, weight_version=start)[0],
                         GROUP_ID_TAG: group,
-                        "generated_length": index + 1,
+                        "generated_length": length,
                     }
                 ],
                 extra_info={
                     ROLLOUT_METRICS: [
                         {
                             "total_reward/histogram": [] if capture else [index % 2],
-                            "gen_tokens_per_sample/histogram": [index + 1],
+                            "gen_tokens_per_sample/histogram": [length],
                         }
                     ]
                 },
@@ -2858,10 +2837,36 @@ def test_restart_discard_precedes_all_trainer_work(
             ) as cut:
                 await ctrl._buffer.commit_finalized(cut, group, meta, start, start)
         await ctrl._train_pump()
-        for _ in range(available):
+        for _ in lengths:
             await ctrl._buffer_capacity.acquire()
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize(
+    "start, discard_batches, available, expected_trained, discard_sizes, capture",
+    [
+        (0, 1, 2, [0, 1], [], False),
+        (10, 0, 2, [0, 1], [], False),
+        (10, 1, 4, [2, 3], [2], False),
+        (10, 2, 6, [4, 5], [2, 2], False),
+        (10, 1, 1, [], [1], False),
+        (10, 1, 1, [], [1], True),
+    ],
+)
+def test_restart_discard_precedes_all_trainer_work(
+    monkeypatch,
+    start,
+    discard_batches,
+    available,
+    expected_trained,
+    discard_sizes,
+    capture,
+):
+    ctrl = _restart_train_controller(monkeypatch, start=start, available=available)
+    ctrl._async_cfg.restart_discard_batches = discard_batches
+    ctrl._master_config.token_capture.enabled = capture
+    _run_restart_train_pump(ctrl, range(1, available + 1))
     expected_ids = [f"group-{i}_g0" for i in expected_trained]
     assert [
         call.args[0].sample_ids[0] for call in ctrl._advantage_stage.call_args_list
@@ -2912,27 +2917,7 @@ def test_restart_guard_streams_only_accepted_updates(
     )
 
     lengths = [length, length] + ([length, length] if will_discard else [])
-    metas = [
-        KVBatchMeta(
-            partition_id="rollout_data",
-            task_name="train",
-            sample_ids=[str(i)],
-            fields=[],
-            sequence_lengths=[n],
-            tags=[
-                {
-                    **_one_group_tags(1, weight_version=10)[0],
-                    GROUP_ID_TAG: f"group-{i}",
-                    "generated_length": n,
-                }
-            ],
-        )
-        for i, n in enumerate(lengths)
-    ]
-    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
-    ctrl._train_steps = ctrl._trainer_version = 10
-    ctrl._algo_cfg.max_num_steps = 11
-    ctrl._async_cfg.max_groups_for_streaming_train = 1
+    ctrl = _restart_train_controller(monkeypatch, start=10, available=len(lengths))
     ctrl._async_cfg.restart_batch_guard = RestartBatchGuardConfig(
         history_steps=2, candidate_batches=2, discard_short=short, discard_long=long
     )
@@ -2942,17 +2927,8 @@ def test_restart_guard_streams_only_accepted_updates(
         "group-0": "restored_ready",
         "group-1": "restored_unfinished",
     }
-    ctrl._advantage_stage = AsyncMock(
-        side_effect=lambda meta, *args, **kwargs: (meta, True)
-    )
-    ctrl._release_consumed_groups = AsyncMock()
-    ctrl._trainer = MagicMock(spec=_NoOpTrainer)
-    ctrl._trainer.finish_train_step.return_value = {}
-    ctrl._sync_weights = AsyncMock(return_value=0)
-    ctrl._logger = MagicMock()
-    ctrl._log_telemetry_metrics = MagicMock()
-    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
-    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
+    ctrl._release_consumed_groups = AsyncMock(wraps=ctrl._release_consumed_groups)
+    _run_restart_train_pump(ctrl, lengths)
     assert ctrl._train_steps == ctrl._trainer_version == 11
     assert (
         ctrl._trainer.finish_train_step.call_count
@@ -2965,7 +2941,7 @@ def test_restart_guard_streams_only_accepted_updates(
     assert [
         c.args[0].sample_ids
         for c in ctrl._trainer.train_microbatches_from_meta.call_args_list
-    ] == ([["0"], ["2"], ["3"]] if will_discard else [["0"], ["1"]])
+    ] == [[f"group-{i}_g0"] for i in ([0, 2, 3] if will_discard else [0, 1])]
     assert [c.args[-1] for c in ctrl._release_consumed_groups.await_args_list] == (
         [2, 2] if will_discard else [2]
     )

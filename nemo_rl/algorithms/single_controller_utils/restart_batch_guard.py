@@ -84,10 +84,10 @@ class CandidateLengths:
             self.origins.update(restored.get(key, "fresh") for key in ids)
 
     def median(self) -> int | None:
-        if not self.rows or len(self.lengths) != self.rows:
-            return None
         # Match the nearest-rank p50 of the consumed-generation-length diagnostic.
-        return sorted(self.lengths)[(self.rows - 1) // 2]
+        if self.rows and len(self.lengths) == self.rows:
+            return statistics.median_low(self.lengths)
+        return None
 
 
 @dataclass
@@ -106,14 +106,6 @@ class RestartBatchGuard:
     def in_window(self) -> bool:
         return self.restarting and self.attempts < self.config.candidate_batches
 
-    @property
-    def can_discard(self) -> bool:
-        return (
-            self.in_window
-            and self.discards < self.config.max_discards
-            and (self.config.discard_short or self.config.discard_long)
-        )
-
     def evaluate(
         self, batch: CandidateLengths, median: int | None, *, full: bool
     ) -> tuple[bool, dict[str, float]]:
@@ -121,6 +113,7 @@ class RestartBatchGuard:
         cfg = self.config
         window = self.in_window
         reference = self.frozen if window else self.history[-cfg.history_steps :]
+        known = [value for value in reference if value is not None]
         self.attempts += int(window)
         metrics = {
             "in_restart_window": float(window),
@@ -128,7 +121,7 @@ class RestartBatchGuard:
             "rows": float(batch.rows),
             "known_lengths": float(len(batch.lengths)),
             "full_batch": float(full),
-            "baseline_steps": float(sum(x is not None for x in reference)),
+            "baseline_steps": float(len(known)),
             "short_flag": 0.0,
             "long_flag": 0.0,
             "scored": 0.0,
@@ -136,10 +129,8 @@ class RestartBatchGuard:
         if median is not None:
             metrics["p50_tokens"] = float(median)
         discard = False
-        if len(reference) == cfg.history_steps and all(
-            x is not None for x in reference
-        ):
-            logs = [math.log1p(x) for x in reference if x is not None]
+        if len(known) == cfg.history_steps:
+            logs = [math.log1p(x) for x in known]
             center = statistics.fmean(logs)
             baseline = math.expm1(center)
             scale = statistics.stdev(logs)
@@ -170,9 +161,7 @@ class RestartBatchGuard:
                 isinstance(x, (int, float)) and math.isfinite(x) and x >= 0
                 for x in lengths
             ):
-                metrics[f"route/{route}/p50_tokens"] = sorted(lengths)[
-                    (len(lengths) - 1) // 2
-                ]
+                metrics[f"route/{route}/p50_tokens"] = statistics.median_low(lengths)
                 metrics[f"route/{route}/rows"] = float(len(lengths))
         if window:
             for origin in ("restored_ready", "restored_unfinished", "fresh"):

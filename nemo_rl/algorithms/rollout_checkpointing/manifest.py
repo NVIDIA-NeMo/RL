@@ -389,10 +389,6 @@ def bootstrap_compatibility_identity(
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
     _normalize_capture_reward_config(dumped)
-    # Discard starts only after a trained checkpoint and cannot affect bootstrap rollouts.
-    if "async_rl" in dumped:
-        dumped["async_rl"].pop("restart_discard_batches", None)
-        dumped["async_rl"].pop("restart_batch_guard", None)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
         raise TypeError("rollout_checkpointing config must be a mapping")
@@ -409,12 +405,20 @@ def bootstrap_compatibility_identity(
     parsed_excluded_paths = tuple(
         tuple(excluded_path.split(".")) for excluded_path in excluded_paths
     )
+    # Resume-only settings cannot affect bootstrap rollouts. Older anchors
+    # already include the serialized exclusion list in their fingerprint.
+    resume_only_paths = (
+        ("async_rl", "restart_discard_batches"),
+        ("async_rl", "restart_batch_guard"),
+        ("policy", "megatron_cfg", "restart_lr_warmup_steps"),
+        ("policy", "megatron_cfg", "restart_lr_warmup_start_lr"),
+    )
     return BootstrapCompatibilityIdentity(
         schema_version=BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION,
         excluded_paths=excluded_paths,
         config=_drop_excluded_paths(
             dumped,
-            excluded_paths=parsed_excluded_paths,
+            excluded_paths=parsed_excluded_paths + resume_only_paths,
         ),
     )
 

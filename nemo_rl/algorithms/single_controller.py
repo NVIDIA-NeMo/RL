@@ -2816,6 +2816,15 @@ class SingleControllerActor:
             )
         return target
 
+    async def _evict_stale_groups(self, selected_group_ids: set[str]) -> int:
+        # The replay buffer owns the non-reentrant mutation cut for group removal.
+        evicted = await self._sampler.evict(current_train_weight=self._trainer_version)
+        if evicted:
+            for _ in range(evicted):
+                self._buffer_capacity.release()
+            self._prune_finalizer_state(selected_group_ids)
+        return evicted
+
     async def _release_consumed_groups(
         self,
         metas: list[KVBatchMeta],
@@ -2846,13 +2855,7 @@ class SingleControllerActor:
             rewards: list[float] = []
             lengths: list[float] = []
             while groups < batch_size:
-                evicted = await self._sampler.evict(
-                    current_train_weight=self._trainer_version
-                )
-                if evicted:
-                    for _ in range(evicted):
-                        self._buffer_capacity.release()
-                    self._prune_finalizer_state(set())
+                await self._evict_stale_groups(set())
                 maximum = min(chunk_cap, batch_size - groups)
                 exhausted = self._rollout_exhausted.is_set()
                 minimum = (
@@ -3006,7 +3009,6 @@ class SingleControllerActor:
             groups_dispatched = 0
             candidate = CandidateLengths() if guard is not None else None
             candidate_median = None
-            measured = False
             discard_candidate = False
             evicted_stale_prompt_groups = 0
             sample_lags: list[int] = []
@@ -3075,12 +3077,8 @@ class SingleControllerActor:
                     with self._timer.time("exposed_generation"):
                         await asyncio.sleep(0)
 
-                        # Evict stale groups
-                        # TQReplayBuffer.remove() owns the group-removal mutation
-                        # cut. Acquiring another cut here would nest the same
-                        # non-reentrant barrier section in this task.
-                        evicted = await self._sampler.evict(
-                            current_train_weight=self._trainer_version,
+                        evicted = await self._evict_stale_groups(
+                            step_finalizer_group_ids
                         )
                         evicted_stale_prompt_groups += evicted
                         if evicted:
@@ -3088,9 +3086,6 @@ class SingleControllerActor:
                                 f"  evicted {evicted} stale prompt group(s)",
                                 flush=True,
                             )
-                            for _ in range(evicted):
-                                self._buffer_capacity.release()
-                            self._prune_finalizer_state(step_finalizer_group_ids)
 
                         # Select a batch. Read the target again rather than reusing
                         # the loop condition's value: the awaits above are a window in
@@ -3305,7 +3300,7 @@ class SingleControllerActor:
                                 discard_candidate, metrics = guard.evaluate(
                                     candidate, candidate_median, full=True
                                 )
-                                measured = True
+                                candidate = None
                                 self._log_telemetry_metrics(
                                     metrics,
                                     step=self._train_steps,
@@ -3664,7 +3659,7 @@ class SingleControllerActor:
                         )
                         self._train_data_dump_receipts.clear()
                     continue
-                if candidate is not None and guard is not None and not measured:
+                if candidate is not None and guard is not None:
                     _, metrics = guard.evaluate(
                         candidate, candidate.median(), full=False
                     )
