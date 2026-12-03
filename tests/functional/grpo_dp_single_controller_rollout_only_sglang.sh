@@ -19,7 +19,7 @@
 # out (no_op train backend) and a no-op refit. With SGLang the pause lives inside the
 # synchronizer, so each simulated refit still pauses the engine, flushes its KV cache
 # and holds for refit_time_s before resuming; the gate on timing/train/weight_sync
-# checks that hold happened. Same data and overrides as grpo_dp_single_controller_sglang.sh.
+# checks that hold happened. Uses the same math data as grpo_dp_single_controller_sglang.sh.
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 PROJECT_ROOT=$(realpath $SCRIPT_DIR/../..)
@@ -39,6 +39,7 @@ rm -rf $EXP_DIR $LOG_DIR
 mkdir -p $EXP_DIR $LOG_DIR
 
 cd $PROJECT_ROOT
+# The 512-token context must fit a final answer for the math verifier.
 uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
     $PROJECT_ROOT/examples/run_single_controller_simulator.py \
     --config $PROJECT_ROOT/examples/configs/grpo_math_1B_sglang_single_controller.yaml \
@@ -47,6 +48,7 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     simulator.train_time_s=10 \
     simulator.refit_time_s=3 \
     policy.model_name=Qwen/Qwen3-0.6B \
+    'policy.tokenizer.chat_template_kwargs={enable_thinking:false}' \
     grpo.num_prompts_per_step=2 \
     grpo.num_generations_per_prompt=4 \
     grpo.seq_logprob_error_threshold=1000 \
