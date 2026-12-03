@@ -20,20 +20,38 @@ import pytest
 from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
-@pytest.mark.parametrize("value", [True, False, None])
-@pytest.mark.parametrize("new_key", [{}, {"forest_training": True}])
-def test_context_compaction_key_requires_explicit_migration(value, new_key):
-    with pytest.raises(ValueError, match="renamed to token_capture.forest_training"):
-        check_outdated_config(
-            {"token_capture": {"context_compaction": value, **new_key}}
-        )
+@pytest.mark.parametrize(
+    "old_key,new_key",
+    [
+        ("context_compaction", "enabled"),
+        ("forest_training", "enabled"),
+        ("selection_policy", "selection_policy"),
+    ],
+)
+@pytest.mark.parametrize("value", [True, False, None, "returned_history"])
+@pytest.mark.parametrize("forest", [{}, {"forest": {"enabled": True}}])
+def test_moved_forest_keys_require_explicit_migration(old_key, new_key, value, forest):
+    with pytest.raises(
+        ValueError,
+        match=rf"token_capture\.{old_key} -> token_capture\.forest\.{new_key}",
+    ):
+        check_outdated_config({"token_capture": {old_key: value, **forest}})
 
 
 @pytest.mark.parametrize(
     "config",
-    [{}, {"token_capture": {}}, {"token_capture": {"forest_training": True}}],
+    [
+        {},
+        {"token_capture": {}},
+        {"token_capture": {"forest": {"enabled": False}}},
+        {
+            "token_capture": {
+                "forest": {"enabled": True, "selection_policy": "all_captured"}
+            }
+        },
+    ],
 )
-def test_forest_config_has_no_obsolete_switch(config):
+def test_forest_block_has_no_moved_keys(config):
     check_outdated_config(config)
 
 
@@ -65,7 +83,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # The entrypoints under test are every file under ENTRYPOINTS_DIRS that imports
 # MasterConfig, plus ENTRYPOINTS_EXTRA_FILES.
 ENTRYPOINTS_DIRS = ["examples", "research"]
-ENTRYPOINTS_EXTRA_FILES = [REPO_ROOT / "tools" / "refit_verifier.py"]
+ENTRYPOINTS_EXTRA_FILES = [
+    REPO_ROOT / "tools" / "refit_verifier.py",
+    # The SingleController launchers under examples/ resolve their config here.
+    REPO_ROOT / "nemo_rl/algorithms/single_controller_utils/entrypoint_utils.py",
+]
 
 
 def _entrypoints() -> list[Path]:

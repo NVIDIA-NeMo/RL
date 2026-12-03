@@ -4,14 +4,9 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 
 ---
 
-## `test_architecture_invariants.py` (7 test functions)
+## `test_architecture_invariants.py` (4 test functions)
 
-- `test_select_sync_trainer_dispatches_both_trainers` — `data_plane.factory.select_sync_trainer` returns `grpo_train` vs `grpo_train_sync` per config.
-- `test_make_policy_factory_pairs_tq_policy_with_the_sync_trainer` — `make_policy_factory` returns `None` when the data plane is off, and threads `dp_cfg` into a `TQPolicy` when it is on.
-- `test_launchers_dispatch_through_the_shared_helpers` — Parametrized over `run_grpo.py` / `run_vlm_grpo.py`: each launcher must call both helpers, so a third launcher inherits the invariant.
-- `test_sync_trainer_is_call_compatible_with_legacy_trainer` — Sync and legacy trainers keep the same call signature.
-- `test_both_trainers_wire_deduplicate_multimodal_data_into_repeat_interleave` — Both trainers pass the dedup flag through.
-- `test_sync_trainer_rejects_message_level_advantage_penalties` — Sync trainer hard-fails on an unsupported penalty shape.
+- `test_grpo_trainer_wires_deduplicate_multimodal_data_into_repeat_interleave` — The legacy trainer passes the dedup flag through.
 - `test_data_plane_client_abc_method_present` — Parametrized: renaming an ABC method is a wire break — keep the swap surface stable.
 
 ## `test_codec_jagged.py` (9 tests)
@@ -126,23 +121,6 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_bootstrap_that_skips_the_wrapped_popen_is_a_drift_error` — A bootstrap that launches the master by another route fails loudly instead of silently keeping 9003.
 - `test_init_tq_reserves_every_master_port_from_the_band` — Metadata, master RPC and metrics ports all come from the data-plane band, and no `metrics_port` config key is sent.
 
-## `test_message_log_decompose.py` (14 tests)
-
-- `test_decompose_message_log_basic_shapes` — Basic shapes of decompose output.
-- `test_decompose_message_log_no_assistant_turn` — No-assistant case handled.
-- `test_decompose_message_log_sums_assistant_turns` — Multiple generated assistant turns → `response_token_lengths` is their total.
-- `test_decompose_message_log_excludes_prompt_history` — Prompt history stays in turn metadata but contributes no response tokens, including when generated turns are empty or absent.
-- `test_decompose_message_log_jagged_turn_count` — Different turn counts pad `turn_lengths` with zeros.
-- `test_decompose_message_log_missing_role_raises` — Missing `role` raises KeyError loudly.
-- `test_reconstruct_message_log_roundtrip` — decompose → flatten → reconstruct equivalent message_log.
-- `test_reconstruct_message_log_returns_views` — Per-turn `token_ids` are views into local storage.
-- `test_reconstruct_message_log_attaches_generation_logprobs` — Attached only to assistant turns.
-- `test_attach_message_log_view_populates_batch` — `attach_message_log_view` populates batch view.
-- `test_attach_message_log_view_noop_when_fields_absent` — Without decomposed fields, attach is a no-op.
-- `test_attach_message_log_view_idempotent` — Calling twice produces same shape.
-- `test_decompose_realistic_multi_turn_jagged_count` — Jagged turn counts (1, 4, 2) with alternating roles: `turn_lengths` padded with zeros, non-padding lengths and roles match the source.
-- `test_decompose_reconstruct_roundtrip_realistic_multi_turn` — decompose → flat `input_ids` → reconstruct on jagged turn counts (1, 3, 4) preserves roles, contents, and token ids per turn.
-
 ## `test_observability.py` (8 tests)
 
 - `test_put_records_bytes_and_count` — Observability decorator records put bytes + count.
@@ -175,25 +153,18 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_dynbatch_legacy_equals_tq[simple|mooncake_cpu]` — Same claim for dynamic batching.
 - `test_no_packing_legacy_equals_tq[simple|mooncake_cpu]` — Sanity: lossless transport even without packing/dynbatch.
 
-## `test_smoke.py` (5 tests)
+## `test_smoke.py` (2 tests)
 
-- `test_sync_utils_module_imports` — Catches FQN drift after `algorithms.sync_utils` consolidation.
-- `test_sync_rollout_actor_registered_under_vllm_tier` — Multinode dep: tensordict must be on the vLLM tier.
 - `test_kvbatchmeta_schema_unchanged` — Schema-pin: KVBatchMeta is the cross-process boundary.
 - `test_dataplane_client_abc_surface` — Catches accidental ABC method removal/rename.
-- `test_async_and_sync_actors_share_env_tier` — Sync mirrors async's env tier (both drive vLLM).
 
-## `test_sync_one_hop.py` (9 tests)
+## `test_sync_one_hop.py` (6 tests)
 
 - `test_write_columns_lands_in_tq` — write_columns lands fields in TQ.
 - `test_read_columns_returns_only_requested_fields` — read_columns honors `select_fields`.
 - `test_write_then_read_roundtrip_after_train_window` — Full lifecycle: rollout puts → driver deltas → read deltas back.
 - `test_meta_keys_identity_across_dp_shards` — `shard_meta_for_dp` must NOT mint new keys.
 - `test_kv_clear_uses_meta_keys_minted_at_rollout` — Step-end clear targets the SAME keys rollout minted.
-- `test_apply_dynamic_sampling_filters_zero_std` — Drops zero-std uids and clears their TQ payload.
-- `test_apply_dynamic_sampling_completes_when_train_size_reached` — When cache hits train_prompts_size, is_complete=True.
-- `test_apply_dynamic_sampling_overflow_slices_and_clears` — Overflow: slice + clear discards.
-- `test_apply_dynamic_sampling_raises_on_max_gen_batches` — Exceeding max_gen_batches raises loudly.
 
 ## `test_tq_lifecycle.py` (5 tests, some ×2 backends)
 
@@ -216,7 +187,7 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 | `kv_first_write_carries_multimodal_extras` | `test_correctness.py::test_kv_first_write_carries_multimodal_extras_through_tq` + `test_preshard_extras.py::test_kv_first_write_carries_multimodal_extras` | Pure dup. Keep `test_preshard_extras.py`. |
 | ABC surface checks | `test_smoke.py::test_dataplane_client_abc_surface` + `test_architecture_invariants.py::test_abc_method_present` + `test_interface_contract.py` (covers same surface end-to-end) | Three angles on the same invariant. Keep `test_architecture_invariants.py` (most explicit); drop the smoke one. |
 | Codec tests across 3 files | `test_codec_jagged.py` (9), `test_codec_mooncake.py` (4), `test_codec_wire_stripped.py` (5) | Distinct paths but small files — could merge into a single `test_codec.py` with `# ── jagged ──` / `# ── mooncake ──` / `# ── wire_stripped ──` sections. Saves 2 file headers. |
-| `test_smoke.py` — 5 narrow checks | various | These are best as a single fast "import-this-stuff" smoke test, not 5 separate ones. Consider folding into a parametrized `test_imports_unchanged`. |
+| `test_smoke.py` — 2 narrow checks | various | These are best as a single fast "import-this-stuff" smoke test, not 2 separate ones. Consider folding into a parametrized `test_imports_unchanged`. |
 
 ### Likely to drop
 
@@ -236,7 +207,7 @@ If you want a one-pass cull, the safest deletes are:
 
 - Merge `test_codec_{jagged,mooncake,wire_stripped}.py` → `test_codec.py` (3 files → 1, same 18 tests)
 - Merge `test_factory.py` into `test_interface_contract.py` (or vice-versa) since they share scope
-- `test_smoke.py` is just 5 import/registration checks — could move into `test_architecture_invariants.py`
+- `test_smoke.py` is just 2 import/registration checks — could move into `test_architecture_invariants.py`
 
 ### File-count target
 
