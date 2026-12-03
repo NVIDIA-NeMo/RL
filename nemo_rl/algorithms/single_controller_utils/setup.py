@@ -152,6 +152,7 @@ from nemo_rl.models.generation.generation_router import (
     GenerationRouterImpl,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
@@ -231,6 +232,9 @@ class SingleControllerActorArgs:
     value_loss_fn: Optional[LossFunction] = None
     ppo_group_multiple: int = 1
     ppo_min_remaining_groups: int = 0
+    # Row multiple the controller pads each Forest training batch to; 1 without
+    # Forest.
+    forest_step_row_multiple: int = 1
     # Privileged value (value.privileged_value.enabled); None otherwise.
     privilege_store: Optional[PrivilegePrefixStore] = None
     # warmup_first_pass's arguments when the controller runs the trainer warm-up;
@@ -769,7 +773,9 @@ def _build_generation(
         # at the dispatch and never reaches here.
         # The inference and trainer policies build in parallel;
         # the inference engine only becomes live at the initial refit, which delivers weights.
-        gen = MegatronGeneration(
+        # With policy.generation.dynamo=true this is MegatronDynamoGeneration, which
+        # builds one engine per prefill/decode role instead of one inference policy.
+        gen = megatron_generation_cls(generation_config)(
             config=master_config.policy,
             tokenizer=tokenizer,
             cluster=inference_cluster,
@@ -2801,7 +2807,6 @@ def setup_single_controller(
         ),
         retry_policy=_build_retry_policy(master_config),
         forest_training=token_capture_cfg.forest.enabled,
-        execution_row_multiple=forest_row_multiple,
         effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
         filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,
         # The advantage stage's participation knobs; None on PPO, which has no group baseline.
@@ -2871,6 +2876,7 @@ def setup_single_controller(
         value_loss_fn=value_loss_fn,
         ppo_group_multiple=ppo_group_multiple,
         ppo_min_remaining_groups=ppo_min_remaining_groups,
+        forest_step_row_multiple=forest_row_multiple,
         privilege_store=privilege_store,
     )
     return actor_args, setup_timing_metrics

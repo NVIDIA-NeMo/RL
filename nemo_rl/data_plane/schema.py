@@ -13,6 +13,7 @@
 # limitations under the License.
 """Shared constants and type aliases for the data-plane meta contract."""
 
+import re
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Literal, Optional, Sequence
 
@@ -30,8 +31,7 @@ GLOBAL_FORWARD_PAD_SEQLEN = "global_forward_pad_seqlen"
 
 # Per-prompt-group rollout metrics: a list of one metrics dict per group.
 # Unlike the packing keys above, this is not copied to each shard: the train
-# pump pops it off the meta before dispatch. sync_rollout_actor.py writes the
-# same string with a flat-dict shape, so this constant is not a drop-in there.
+# pump pops it off the meta before dispatch.
 ROLLOUT_METRICS = "rollout_metrics"
 
 # Per-row key in `KVBatchMeta.tags` naming the prompt group a row was generated
@@ -157,9 +157,8 @@ VALUE_SEED_FIELDS = LP_SEED_FIELDS
 
 # Fields requested for KV-scale calibration. Positive include-list:
 # calibration only handles seq-dim tensor inputs, so we name them
-# explicitly. Train-side deltas (logprobs/advantages/masks) and
-# wire-only message-log bulk fields are skipped by virtue of not being
-# in this list. VLM extras are not named here — they are per-batch, so
+# explicitly. Train-side deltas (logprobs/advantages/masks) are
+# skipped by virtue of not being in this list. VLM extras are not named here — they are per-batch, so
 # callers add the ones actually present via
 # ``multimodal_utils.present_multimodal_fields``.
 DP_CALIB_INPUT_FIELDS = (INPUT_IDS, INPUT_LENGTHS)
@@ -271,21 +270,22 @@ def forest_segment_id(owner_id: str, segment_index: int) -> str:
 
 
 def forest_row_ids(
-    group_id: str,
-    owner_ids: Sequence[str],
-    segment_counts: Sequence[int],
-    *,
-    execution_row_multiple: int,
+    owner_ids: Sequence[str], segment_counts: Sequence[int]
 ) -> tuple[str, ...]:
-    """One publication/cleanup plan: owner segments followed by execution padding."""
-    if type(execution_row_multiple) is not int or execution_row_multiple < 1:
-        raise ValueError("execution_row_multiple must be a positive integer")
-    real_ids = tuple(
+    """One publication/cleanup plan: each owner's segment row IDs, in order."""
+    return tuple(
         forest_segment_id(owner, index)
         for owner, count in zip(owner_ids, segment_counts, strict=True)
         for index in range(count)
     )
-    return real_ids + tuple(
-        f"{group_id}_pad{index}"
-        for index in range(-len(real_ids) % execution_row_multiple)
-    )
+
+
+def forest_step_padding_id(source_id: str, index: int) -> str:
+    """Sample ID of a step-padding copy of row ``source_id``."""
+    return f"{source_id}_pad{index}"
+
+
+def forest_step_padding_source(sample_id: str) -> Optional[str]:
+    """Source row of a step-padding copy, or None for any other sample ID."""
+    match = re.fullmatch(r"(.+)_pad\d+", sample_id)
+    return match.group(1) if match is not None else None

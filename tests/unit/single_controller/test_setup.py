@@ -3868,9 +3868,14 @@ class TestSetup:
             ) as mock_spinup,
             patch.object(sc_setup_mod, "router_replay_enabled", return_value=False),
             patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch.object(
+                sc_setup_mod, "megatron_generation_cls"
+            ) as mock_megatron_generation_cls,
             patch.object(sc_setup_mod, "ray") as mock_ray,
             router_patch,
         ):
+            # The non-colocated build picks its class through the factory.
+            mock_megatron_generation_cls.return_value = mock_megatron
             mock_megatron.reserve_http_server_addresses.return_value = (
                 reserved_urls,
                 reserved_http_server_ports,
@@ -4262,7 +4267,7 @@ def test_forest_router_is_validated_before_rollout_manager(
         trainer.worker_group.run_all_workers_single_data.assert_not_called()
 
 
-def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
+def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None:
     mc = _make_master_config(megatron_enabled=True)
     mc.policy.update(
         sequence_packing={"enabled": True},
@@ -4294,10 +4299,10 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
             return_value=[],
         ) as create_finalizers,
-        patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
+        patch.object(sc_setup_mod, "RolloutManager"),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert rollout_manager.call_args.kwargs["execution_row_multiple"] == 4
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert actor_args.forest_step_row_multiple == 4
     assert create_finalizers.call_args.args[1].forest_penalty_scope == "all_segments"
 
 
@@ -4321,7 +4326,7 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     events: list[Any] = []
 
     def rollout_manager(**kwargs):
-        events.append(("rollout_manager", kwargs["execution_row_multiple"]))
+        events.append("rollout_manager")
 
     with (
         patch.object(sc_setup_mod, "_build_value", return_value=(value, 0.0)),
@@ -4334,8 +4339,9 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
         ),
         patch.object(sc_setup_mod, "RolloutManager", side_effect=rollout_manager),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert events == [trainer_check, value_check, ("rollout_manager", 3)]
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert events == [trainer_check, value_check, "rollout_manager"]
+    assert actor_args.forest_step_row_multiple == 3
     for consumer in (trainer, value):
         consumer.worker_group.run_all_workers_single_data.assert_called_once_with(
             "validate_forest_execution_padding"
