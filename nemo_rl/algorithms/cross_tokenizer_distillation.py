@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from typing import Any, NotRequired, Optional, TypedDict, cast
 
 import numpy as np
@@ -54,6 +53,7 @@ from nemo_rl.algorithms.loss.cross_tokenizer.x_token import (
     CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )
+from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
@@ -117,38 +117,31 @@ def xtoken_non_student_seq_keys(
     return frozenset(keys)
 
 
-# Per-microbatch metrics that are *intensive* — rates, ratios, per-chunk
-# averages, and global-batch constants replicated onto every microbatch. Their
-# per-step value is the mean over the flat per-(microbatch, DP rank) list;
-# everything else is an *extensive* per-microbatch contribution (loss shares
-# normalized by a global denominator, counts) whose per-step value is the sum.
-MEAN_REDUCED_MB_METRICS = frozenset(
-    {
-        "lr",
-        "wd",
-        "global_valid_seqs",
-        "global_valid_toks",
-        "accuracy",
-        "proj_accuracy",
-        "kl_loss_scale",
-        # Gold-loss path: per-mb local chunk average.
-        "kl_common",
-        "l1_uncommon",
-        # Per-microbatch teacher weights and selected-teacher index.
-        "weight",
-        "selected_teacher",
-    }
-)
-
-# Per-teacher metrics are suffixed ``_t{i}`` by the loss fn's aggregation.
-_TEACHER_METRIC_SUFFIX = re.compile(r"_t\d+$")
+# Reductions of the metrics the worker and the training loop add. Global-batch
+# constants replicated onto every microbatch take the mean; ``grad_norm`` is one
+# value per step. With a draft model, the worker's loss wrapper also adds
+# ``total_loss`` and the draft model's ``draft_*`` loss shares and counts, which
+# are summed. Every other metric comes from the loss fn, which declares its
+# reduction in ``CrossTokenizerDistillationLossFn.METRIC_REDUCTIONS``.
+_WORKER_METRIC_REDUCTIONS = {
+    LEARNING_RATE_KEY: "mean",
+    "draft_lr": "mean",
+    "wd": "mean",
+    "global_valid_seqs": "mean",
+    "global_valid_toks": "mean",
+    "grad_norm": "sum",
+}
 
 
-def reduce_mb_metric(key: str, values: Any) -> float:
+def reduce_mb_metric(
+    key: str, values: Any, loss_fn: CrossTokenizerDistillationLossFn
+) -> float:
     """Reduce one metric's per-(microbatch, DP rank) list to its per-step scalar."""
-    if _TEACHER_METRIC_SUFFIX.sub("", key) in MEAN_REDUCED_MB_METRICS:
-        return float(np.mean(values))
-    return float(np.sum(values))
+    rule = _WORKER_METRIC_REDUCTIONS.get(key)
+    if rule is None:
+        is_draft_metric = key == "total_loss" or key.startswith("draft_")
+        rule = "sum" if is_draft_metric else loss_fn.metric_reduction(key)
+    return float(np.mean(values) if rule == "mean" else np.sum(values))
 
 
 # ===============================================================================
@@ -821,7 +814,7 @@ def xtoken_off_policy_distillation_train(
                 # the gold-loss path emits kl_common/l1_uncommon. Either set
                 # may be present — reduce both via the same rules.
                 for k, v in metrics.items():
-                    metrics[k] = reduce_mb_metric(k, v)
+                    metrics[k] = reduce_mb_metric(k, v, loss_fn)
                 if "global_valid_toks" in metrics:
                     total_valid_tokens += int(metrics["global_valid_toks"])
 

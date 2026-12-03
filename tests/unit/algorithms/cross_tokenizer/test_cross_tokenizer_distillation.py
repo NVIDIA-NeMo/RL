@@ -265,6 +265,8 @@ def mock_xtoken_components():
     loss_fn = MagicMock()
     loss_fn.num_teachers = 1
     loss_fn.projection_matrix_paths = ["/tmp/dummy-projection.pt"]
+    # The trainer also asks the loss fn how to reduce each metric it returns.
+    loss_fn.metric_reduction = CrossTokenizerDistillationLossFn.metric_reduction
     logger = MagicMock()
 
     checkpointer = MagicMock()
@@ -682,14 +684,30 @@ def test_resumed_run_first_teacher_forward_finds_optimizer_offloaded(
         ("selected_teacher", 0.5),
         ("kl_common_t0", 0.5),
         ("proj_accuracy_t1", 0.5),
+        ("draft_lr", 0.5),
         ("kl_loss", 2.0),
         ("kl_loss_t0", 2.0),
+        ("total_loss", 2.0),
+        ("draft_loss", 2.0),
+        ("draft_accept_rate_num@1", 2.0),
     ],
 )
 def test_reduce_mb_metric_averages_rates_and_sums_loss_shares(key, expected):
-    """Rates, per-chunk averages and teacher weights are averaged over the
-    per-(microbatch, DP rank) list; loss shares are summed."""
-    assert reduce_mb_metric(key, [0.25, 0.75, 0.25, 0.75]) == pytest.approx(expected)
+    """Rates, per-chunk averages, teacher weights and learning rates are averaged
+    over the per-(microbatch, DP rank) list; loss shares and counts, a draft
+    model's included, are summed."""
+    reduced = reduce_mb_metric(
+        key, [0.25, 0.75, 0.25, 0.75], CrossTokenizerDistillationLossFn
+    )
+    assert reduced == pytest.approx(expected)
+
+
+def test_reduce_mb_metric_rejects_undeclared_loss_metric():
+    """A metric the loss fn does not declare raises instead of being summed."""
+    with pytest.raises(KeyError):
+        reduce_mb_metric(
+            "undeclared_t0", [0.25, 0.75], CrossTokenizerDistillationLossFn
+        )
 
 
 # ---------------------------------------------------------------------------
