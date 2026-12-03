@@ -164,12 +164,12 @@ def refit_kv_scales(
     state_dict_info: Mapping[str, Any],
     kv_format: str,
     *,
-    on_scales_changed: Callable[[], None] | None = None,
+    on_scales_changed: Callable[[], None],
 ) -> Iterator[None]:
-    """Validate scale coverage and refresh native graphs only when scales change.
+    """Validate native attention scales and notify when graphs need recapture.
 
-    Called with rollout drained, around the complete native reload operation.
-    vLLM owns attention copy-back; do not register a second set of scale buffers.
+    vLLM owns scale storage and copy-back. The caller schedules recapture
+    with both weights and KV awake after the complete native reload.
     """
     model = model_runner.model
     if hasattr(model, "unwrap"):
@@ -262,10 +262,7 @@ def refit_kv_scales(
             if hasattr(layer.impl, name):
                 setattr(layer.impl, name, None)
         layer._o_scale_float = None
-    if on_scales_changed is not None:
-        on_scales_changed()
-    else:
-        recapture_kv_graphs(model_runner)
+    on_scales_changed()
 
 
 def recapture_kv_graphs(model_runner: Any) -> None:
