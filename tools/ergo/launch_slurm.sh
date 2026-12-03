@@ -38,7 +38,7 @@
 # Optional: PARTITION (batch), QOS_OVERRIDE / TIME_OVERRIDE (per-mode QOS/time limit),
 # EXTRA_OVERRIDES='key=value ...' (config overrides), DATA_MOUNTS='src:dst,...',
 # NODES_OVERRIDE=N (pair with cluster.num_nodes=N and SGLang num_gpus),
-# SEGMENT_OVERRIDE=N (Slurm segment size), SECRETS_FILE (shell file sourced in a
+# SEGMENT_OVERRIDE=N (Slurm segment size), NODELIST=host,... (sbatch -w), SECRETS_FILE (shell file sourced in a
 # subshell for WANDB_API_KEY and HF_TOKEN only; never echoed).
 #
 # full* modes checkpoint and resume: checkpoints go to a fixed dir
@@ -147,7 +147,7 @@ DEP=""
 for ((i = 1; i <= CHAIN; i++)); do
   JOB=$(CONTAINER=$CONTAINER MOUNTS=$MOUNTS GPUS_PER_NODE=4 BASE_LOG_DIR=$OUT \
     COMMAND="$ENVS; cd /opt/nemo-rl && uv run --no-sync python examples/run_grpo.py --config $RECIPE logger.log_dir=$OUT/logs checkpointing.checkpoint_dir=$CKPT_DIR $EXTRA" \
-    sbatch --parsable $DEP -A "$ACCOUNT" -p "$PARTITION" -q $QOS -N$NODES --gres=gpu:4 --exclusive -t $TIME $SEGMENT_ARG \
+    sbatch --parsable $DEP -A "$ACCOUNT" -p "$PARTITION" -q $QOS -N$NODES --gres=gpu:4 --exclusive -t $TIME $SEGMENT_ARG ${NODELIST:+-w "$NODELIST"} \
       -J "ergo-$MODE-gb200-sglang" -o "$OUT/slurm-%j.out" ray.sub)
   JOB=${JOB%%;*}  # --parsable prints "id[;cluster]"
   echo "submitted job $JOB ($i/$CHAIN)"
