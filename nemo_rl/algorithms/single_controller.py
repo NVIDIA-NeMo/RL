@@ -1563,7 +1563,7 @@ class SingleControllerActor:
         the caller holds ``_claim_filtered_spare`` across this call so the pool
         is not empty when the group is rejected.
         """
-        if request.failed_judge_group:
+        if any(request.mask_sample) and self._async_cfg.exclude_failed_judge_groups:
             async with self._data_plane_checkpoint_barrier.mutation(
                 "group_removals"
             ) as cut:

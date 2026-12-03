@@ -2952,7 +2952,6 @@ class TestGenerateForFinalizationFlow:
         first._exclude_failed_judge_groups = failed_judge
         request, _ = _run(first.generate_for_finalization(prompt))
         assert request.mask_sample == (failed_judge, False)
-        assert request.failed_judge_group is failed_judge
         assert request.attribution_key == attribution_key
         assert request.resolved_agent_name == (
             None if materialized else "resolved-agent"
@@ -2983,7 +2982,7 @@ class TestGenerateForFinalizationFlow:
         )
         assert recovered.attribution_key == attribution_key
         assert recovered.resolved_agent_name == request.resolved_agent_name
-        assert recovered.failed_judge_group is failed_judge
+        assert recovered.mask_sample == request.mask_sample
         assert recovered.receipts == request.receipts
         assert restored._impl.seen_generation_indices is None
 

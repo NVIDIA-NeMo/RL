@@ -79,8 +79,6 @@ class ReassemblyRequest:
     resolved_agent_name: Optional[str] = None
     # Taskset or flat-agent attribution, persisted with sealed receipts.
     attribution_key: Optional[str] = None
-    # Known from the sealed Gym results before canonical rows are written.
-    failed_judge_group: bool = False
 
     @property
     def capture_receipts(self) -> tuple[Optional[dict[str, Any]], ...]:

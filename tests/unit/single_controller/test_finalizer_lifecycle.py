@@ -723,7 +723,8 @@ def test_filtered_group_is_rejected_before_commit_and_replaced(
     ctrl = _controller(actor)
     _dynamic_sampling(ctrl, spares=[spare])
 
-    request = replace(_request(), failed_judge_group=failed_judge)
+    ctrl._async_cfg = SimpleNamespace(exclude_failed_judge_groups=failed_judge)
+    request = replace(_request(), mask_sample=(True,))
     outcome = asyncio.run(
         ctrl._finalize_with_actor(request, {}, target_step=3, replacements_used=0)
     )

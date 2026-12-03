@@ -3491,8 +3491,6 @@ class RolloutManager:
                 fallback_weight_version=start_version,
                 prompt_idx=int(recovery_group.prompt_id),
                 mask_sample=tuple(mask_sample),
-                failed_judge_group=self._exclude_failed_judge_groups
-                and any(mask_sample),
                 infra_failure=infra_failure,
                 loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
                 logical_selections=(
