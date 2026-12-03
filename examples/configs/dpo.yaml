@@ -41,6 +41,7 @@ checkpointing:
 policy:
   model_name: "meta-llama/Llama-3.2-1B-Instruct"
   tokenizer:
+    use_gigatoken: false # Accelerate text encoding in the driver and Megatron HTTP server (requires mcore).
     name: "meta-llama/Llama-3.2-1B-Instruct"
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
 
