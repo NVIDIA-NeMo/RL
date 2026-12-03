@@ -17,6 +17,8 @@ import json
 from collections.abc import Mapping
 from typing import Any, Optional
 
+from datasets import Dataset, Features, Value, concatenate_datasets
+
 from nemo_rl.data.datasets.raw_dataset import RawDataset
 from nemo_rl.data.datasets.utils import load_dataset_from_path
 
@@ -90,6 +92,41 @@ def attach_source_sample_id(
     }
 
 
+def attach_source_sample_id_column(
+    dataset: Dataset,
+    *,
+    data_path: str,
+    subset: str | None,
+    split: str | None,
+) -> Dataset:
+    """Add a string ``sample_id`` column to untouched source rows.
+
+    The map writes only the ``sample_id`` column to its cache file, and the
+    source columns are joined beside it without a copy. A source ``sample_id``
+    column is replaced by the resolved string IDs.
+
+    Args:
+        dataset: Unmodified source rows.
+        data_path: Local path, shard/glob, URL, or Hugging Face dataset name.
+        subset: Optional Hugging Face subset/config name.
+        split: Requested source split. ``None`` has the loader's effective
+            default of ``"train"``.
+
+    Returns:
+        The source columns plus a string ``sample_id`` column.
+    """
+    sample_ids = dataset.map(
+        attach_source_sample_id,
+        with_indices=True,
+        remove_columns=dataset.column_names,
+        features=Features({"sample_id": Value("string")}),
+        fn_kwargs={"data_path": data_path, "subset": subset, "split": split},
+    )
+    if "sample_id" in dataset.column_names:
+        dataset = dataset.remove_columns("sample_id")
+    return concatenate_datasets([dataset, sample_ids], axis=1)
+
+
 class ResponseDataset(RawDataset):
     """Dataset class for response data which can be loaded from a JSON file.
 
@@ -133,17 +170,8 @@ class ResponseDataset(RawDataset):
         self.dataset = load_dataset_from_path(data_path, subset, split)
 
         # Attach IDs first: formatting drops columns and the split reorders rows.
-        self.dataset = self.dataset.map(
-            attach_source_sample_id,
-            with_indices=True,
-            remove_columns=["sample_id"]
-            if "sample_id" in self.dataset.column_names
-            else None,
-            fn_kwargs={
-                "data_path": data_path,
-                "subset": subset,
-                "split": split,
-            },
+        self.dataset = attach_source_sample_id_column(
+            self.dataset, data_path=data_path, subset=subset, split=split
         )
 
         # format the dataset

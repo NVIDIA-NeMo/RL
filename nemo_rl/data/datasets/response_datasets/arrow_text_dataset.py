@@ -28,7 +28,7 @@ from datasets import Dataset
 
 from nemo_rl.data.datasets.raw_dataset import RawDataset
 from nemo_rl.data.datasets.response_datasets.response_dataset import (
-    attach_source_sample_id,
+    attach_source_sample_id_column,
 )
 from nemo_rl.data.datasets.utils import load_dataset_from_path
 
@@ -76,15 +76,8 @@ class ArrowTextDataset(RawDataset):
 
         raw = load_dataset_from_path(data_files, subset, split)
         # Attach IDs before filtering so each kept row keeps its source ID.
-        raw = raw.map(
-            attach_source_sample_id,
-            with_indices=True,
-            remove_columns=["sample_id"] if "sample_id" in raw.column_names else None,
-            fn_kwargs={
-                "data_path": data_files,
-                "subset": subset,
-                "split": split,
-            },
+        raw = attach_source_sample_id_column(
+            raw, data_path=data_files, subset=subset, split=split
         )
         # Filter at the source so the packed and non-packed branches see the
         # same corpus (the packed path also drops empty/non-string rows).

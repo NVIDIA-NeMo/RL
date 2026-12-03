@@ -21,6 +21,7 @@ from datasets import load_dataset
 from nemo_rl.data.datasets.raw_dataset import RawDataset
 from nemo_rl.data.datasets.response_datasets.response_dataset import (
     attach_source_sample_id,
+    attach_source_sample_id_column,
 )
 
 
@@ -148,17 +149,8 @@ class OpenAIFormatDataset(RawDataset):
         if not use_preserving_dataset:
             # Use the standard HuggingFace approach (faster and more standard)
             original_dataset = load_dataset("json", data_files=data_path)["train"]
-            original_dataset = original_dataset.map(
-                attach_source_sample_id,
-                with_indices=True,
-                remove_columns=["sample_id"]
-                if "sample_id" in original_dataset.column_names
-                else None,
-                fn_kwargs={
-                    "data_path": data_path,
-                    "subset": subset,
-                    "split": split,
-                },
+            original_dataset = attach_source_sample_id_column(
+                original_dataset, data_path=data_path, subset=subset, split=split
             )
             # Format the dataset
             self.dataset = original_dataset.map(self.format_data)
