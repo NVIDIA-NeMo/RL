@@ -405,11 +405,9 @@ def bootstrap_compatibility_identity(
     parsed_excluded_paths = tuple(
         tuple(excluded_path.split(".")) for excluded_path in excluded_paths
     )
-    # Resume-only settings cannot affect bootstrap rollouts. Older anchors
-    # already include the serialized exclusion list in their fingerprint.
-    resume_only_paths = (
-        ("async_rl", "restart_discard_batches"),
-        ("async_rl", "restart_batch_guard"),
+    # Warmup only applies after optimizer restore. Preserve older bootstrap
+    # fingerprints, including their serialized list of exclusions.
+    parsed_excluded_paths += (
         ("policy", "megatron_cfg", "restart_lr_warmup_steps"),
         ("policy", "megatron_cfg", "restart_lr_warmup_start_lr"),
     )
@@ -418,7 +416,7 @@ def bootstrap_compatibility_identity(
         excluded_paths=excluded_paths,
         config=_drop_excluded_paths(
             dumped,
-            excluded_paths=parsed_excluded_paths + resume_only_paths,
+            excluded_paths=parsed_excluded_paths,
         ),
     )
 
