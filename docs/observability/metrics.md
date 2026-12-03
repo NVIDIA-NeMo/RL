@@ -1,6 +1,6 @@
 # Metrics
 
-NeMo-RL emits seven namespaces of metrics: async efficiency metrics (`rl.efficiency.*`), startup phase durations (`rl.setup.duration`), training scalars (`rl.reward.*`, `rl.policy.*`, …), vLLM engine metrics (`rl.vllm.*`), driver-side vLLM generation metrics (`gen_ai.*`, following the OTel GenAI semantic conventions), per-host memory (`rl.host.memory.*`), and rollout checkpoint metrics (`rl.checkpoint.*`).
+NeMo-RL emits eight namespaces of metrics: async efficiency metrics (`rl.efficiency.*`), startup phase durations (`rl.setup.duration`), training scalars (`rl.reward.*`, `rl.policy.*`, …), FLOPs (`rl.flops.*`), vLLM engine metrics (`rl.vllm.*`), driver-side vLLM generation metrics (`gen_ai.*`, following the OTel GenAI semantic conventions), per-host memory (`rl.host.memory.*`), and rollout checkpoint metrics (`rl.checkpoint.*`).
 
 Metrics are emitted **only when telemetry is exporting**. Most pass through the metrics logger of the process that logs them, via its process-local telemetry handle: the driver in the v1 loops, and the Single-Controller actor in v2, which owns the Logger there and so emits the training scalars, `rl.setup.duration` and `rl.checkpoint.*`. `rl.host.memory.*` is scraped from every node by a driver-side monitor on its own timer. Resource attributes identify the producing process.
 
@@ -8,7 +8,7 @@ Every `rl.*` series is **declared by NeMo-RL**, not by lens. lens provides a con
 
 ## The tee
 
-The tee lives outside the algorithm code: `nemo_rl/telemetry/metrics.py` hooks `nemo_rl.utils.logger.Logger.log_metrics`, so after `log_metrics` fans a step out to the file / W&B / MLflow backends it calls `tee_rl_metrics_to_otel(metrics, prefix)`. It is best-effort — the prefixes read include the per-step `train` dicts (`prefix in ("train", "")`) and the one-off `timing/setup` dict at step 0, plus completed `timing/rollout_checkpoint` and `timing/rollout_recovery` dictionaries and the per-attempt `rollout/checkpoint_outcome` dictionary. Other prefixes are skipped, non-scalar values are ignored, and the whole path is a no-op unless telemetry is actively exporting. The numbers you already see in W&B are therefore the same series you get in your OTLP backend, with no double bookkeeping.
+The tee lives outside the algorithm code: `nemo_rl/telemetry/metrics.py` hooks `nemo_rl.utils.logger.Logger.log_metrics`, so after `log_metrics` fans a step out to the file / W&B / MLflow backends it calls `tee_rl_metrics_to_otel(metrics, prefix)`. It is best-effort — the prefixes read include the per-step `train` dicts (`prefix in ("train", "")`) and the one-off `timing/setup` dict at step 0, plus completed `timing/rollout_checkpoint` and `timing/rollout_recovery` dictionaries and the per-attempt `rollout/checkpoint_outcome` dictionary. The per-step `performance` dict is read too, but for declared scalars alone. Other prefixes are skipped, non-scalar values are ignored, and the whole path is a no-op unless telemetry is actively exporting. The numbers you already see in W&B are therefore the same series you get in your OTLP backend, with no double bookkeeping.
 
 Each family has its own exception handler, so a bad value in one cannot silence the others.
 
@@ -17,6 +17,7 @@ Each family has its own exception handler, so a bad value in one cannot silence 
 Mirrored as gauges from the keys the algorithms already log. Each series is a `TeedMetric` row pairing a logger key with an `rl.*` name, declared in the module that logs the key:
 
 - `TRAINING_TEED_METRICS` in `nemo_rl/algorithms/metric_utils.py`: the scalars every training loop logs (reward, policy loss, gradient norm, learning rate, response length).
+- `FLOPS_TEED_METRICS` in `nemo_rl/algorithms/metric_utils.py`: the FLOP tracker's output — see below.
 - `LOSS_TEED_METRICS` in `nemo_rl/algorithms/loss/loss_functions.py`: KL divergence and entropy.
 - `CRITIC_TEED_METRICS` in `nemo_rl/algorithms/ppo.py`: the PPO value loss.
 - `SFT_V2_TEED_METRICS` in `nemo_rl/algorithms/sft_v2.py`: the SFT v2 controller's step timings and throughput. SFT v2 logs from its controller actor, which initializes telemetry before its first metric is logged.
@@ -24,6 +25,32 @@ Mirrored as gauges from the keys the algorithms already log. Each series is a `T
 `kl_penalty` is named for the penalty but holds the divergence — the coefficient is divided back out in `loss_functions.py` — which is why the metric is named `rl.kl.divergence`.
 
 Each row uses the same key constant as its logging site, so a rename cannot leave a gauge silently reporting nothing.
+
+## FLOPs (`rl.flops.*`)
+
+`nemo_rl/utils/flops_tracker.py` counts the FLOPs a training step costs and reads the device's theoretical peak. Three series carry its output, because the loops consume it in two different shapes:
+
+| Series | Unit | Logger key | Produced by |
+| --- | --- | --- | --- |
+| `rl.flops.per_gpu` | TFLOP/s | `train_flops_per_gpu` | GRPO and PPO via `print_performance_metrics`; SFT, DPO and distillation inline |
+| `rl.flops.utilization` | ratio, 0–1 | `train_fp_utilization` | the same five loops, when the device's peak is known |
+| `rl.flops.per_step` | FLOP | `total_flops` | SFT v2 and the Single-Controller, which forward the raw per-step count rather than deriving a rate |
+
+The first two are rates over the driver-side `policy_training` timer, so they include dispatch and result collection, not only GPU time. The one exception: for a model the FLOP tracker does not support, GRPO and PPO on Megatron divide by the worker's GPU time instead.
+
+`rl.flops.utilization` is the model FLOP utilization: achieved TFLOPS over `get_theoretical_tflops()` for the device and dtype. TF32 and the various reduced precisions have different peaks, so the denominator follows the run's dtype.
+
+`rl.flops.per_step` is the last optimizer epoch's count rather than the step's total. Under the Single-Controller, multi-epoch PPO overwrites the policy result each epoch, so the series undercounts by about `ppo_epochs` — see the `TODO(#2625)` in `nemo_rl/algorithms/single_controller.py`. It is exact at `ppo_epochs = 1`, which covers GRPO and every single-epoch recipe.
+
+### Gaps are expected, and are not zeros
+
+None of the three is a counter, and a step that produced no number reports nothing rather than zero. Three reasons a step is absent:
+
+- The tracker does not support the model's architecture. On Megatron, GRPO, PPO, SFT, DPO and distillation then fall back to the worker's own estimate for `rl.flops.per_gpu` and `rl.flops.utilization`. SFT v2 and the Single-Controller train through `TQPolicy`, which has no fallback, so they report none of the three series for such a model.
+- Sequence packing is on **and** the loop is GRPO or PPO, which drop the block on `print_performance_metrics`' `not packing_enabled` gate. SFT, DPO and distillation still report a rate with packing on, unless the model needs the Megatron fallback, which packing turns off.
+- The device's theoretical peak is unknown, which drops `rl.flops.utilization` but keeps `rl.flops.per_gpu`.
+
+Treat a gap as "not measured". A dashboard that fills forward or sums across the gap is reading something the run did not claim.
 
 ## Startup phases
 
@@ -69,7 +96,7 @@ The rollout checkpoint benchmark focuses on the following questions:
 
 Each prefix is one dictionary built in `nemo_rl/algorithms/single_controller.py` or, for rollout checkpointing, in `nemo_rl/algorithms/rollout_checkpointing/`; the fields are the keys of that dictionary:
 
-- `rollout/throughput`, from `_collect_and_log_rollout_throughput_metrics`: raw backend decoding throughput compared with output committed for training, plus how many live data-plane mutations an exclusive checkpoint delayed and for how long. The raw throughput is absent when the backend does not expose compatible cumulative counters. With token capture, committed tokens are counted exactly from valid staged rows; without it, they are estimated by multiplying the reported per-sample mean by the number of completions, so compare like-for-like runs.
+- `rollout/throughput`, from `_collect_and_log_rollout_throughput_metrics`: raw backend decoding throughput compared with output committed for training, plus how many live data-plane mutations an exclusive checkpoint delayed and for how long. The raw throughput is absent when the backend does not expose compatible cumulative counters. With token capture, committed tokens are counted exactly from valid staged rows; without it, they are estimated by multiplying the reported per-sample mean by the number of completions, so compare like-for-like runs. `admission_gate_wait_seconds_total` is the cumulative time the rollout pump waited for the sampler to admit the next batch (generation held back so it does not run too far ahead of the trainer); it restarts from 0 after a resume. `buffer_ready_groups` is how many buffered groups are committed and ready for training, where `buffer_occupancy_groups` also counts reserved slots that are not committed yet (groups still generating or being finalized).
 - `timing/rollout_checkpoint`, from `RolloutSnapshotter.save_snapshot`: end-to-end save latency and its storage, fencing, controller-sidecar and atomic-publication components, and the logical volume the snapshot captured. `controller_sidecar_bytes` excludes the native TQ payload, because the current TQ checkpoint API does not report bytes written; NeMo-RL deliberately does not scan the shared checkpoint directory, because that scan would perturb the benchmark.
 - `rollout/checkpoint_outcome`, from `RolloutSnapshotter._log_outcome`: the result, reason and effective cadence of every scheduled snapshot attempt.
 - `timing/rollout_recovery`, from `RolloutRestorer._log_restore_metrics` and `RolloutRestorer.redispatch_restored` (the load timings start in `single_controller_utils/setup.py`): restore latency, where `total_load_seconds` is the sum of the disjoint restore phases, then the training-ready groups restored without generation, the unfinished groups found for redispatch, and the sibling work preserved or rerun.
@@ -86,7 +113,7 @@ The `timing/rollout_checkpoint` and `timing/rollout_recovery` dictionaries descr
 
 Each series, with its kind and unit, is declared in `_metric_specs()` in `nemo_rl/telemetry/metrics.py`. The mapping from logger key to `rl.checkpoint.phase` / `rl.checkpoint.category` is `_CHECKPOINT_DURATION_PHASES` and `_CHECKPOINT_LEVELS` in the same file. Every point carries `rl.checkpoint.operation` (`save` or `restore`); durations add `rl.checkpoint.phase`, and the other series add `rl.checkpoint.category`.
 
-Missing phases are absent, not zero. Save phases nest inside `total` (barrier wait, exclusive hold, sidecar save and publication all overlap it; `tq_capture` sits inside exclusive hold, and with `data_plane.simple.async_checkpoint` the `tq_persist`, `tq_release` and `recovery_state_serialize` phases come after it), so **do not sum save phases into checkpoint latency or goodput**. On the synchronous path, `tq_capture` holds the whole TQ save. Restore phases are disjoint and `total` is their sum, excluding `redispatch_schedule`, which is logged separately after the controller is ready.
+Missing phases are absent, not zero. Save phases nest inside `total` (barrier wait, exclusive hold, sidecar save and publication all overlap it; `tq_capture` sits inside exclusive hold, and with `data_plane.simple.async_checkpoint` or `data_plane.nixl.async_checkpoint` the `tq_persist`, `tq_release` and `recovery_state_serialize` phases come after it), so **do not sum save phases into checkpoint latency or goodput**. On the synchronous path, `tq_capture` holds the whole TQ save. Restore phases are disjoint and `total` is their sum, excluding `redispatch_schedule`, which is logged separately after the controller is ready.
 The restore total is not allocation-to-ready wall time. These metrics describe completed operations, not a pending checkpoint's current phase.
 
 All points come from the Single-Controller actor process. The two duration histograms use the SDK's default bucket bounds (0, 5, 10, 25, ... seconds), so every phase under 5 s and every skipped attempt land in one bucket. For useful percentiles, set `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION=base2_exponential_bucket_histogram` in the launch environment (Ray passes it to every actor); the backend must accept exponential histograms (Prometheus only with native histograms on). No step, checkpoint, rollout, or model-call IDs are metric labels.
@@ -142,9 +169,9 @@ Two deliberate metric/span disagreements to know about before comparing a metric
 
 Read from the vLLM engine's own Prometheus registry, delta'd per step. `snapshot_step_metrics()` takes a baseline before generation and `get_step_metrics()` a second reading after, both fanned out to the DP-leader workers; the same snapshot pair also feeds the spec-decode metrics, so the wider coverage costs no extra RPC.
 
-Each series, its kind and the vLLM family it is derived from are declared in `VLLM_TEED_METRICS` in `nemo_rl/models/generation/vllm/metric_names.py`: prompt and generation token counters, mean prompt and generation lengths, and counters of `ok` and `failed` generations.
+Each series, its kind and the vLLM family it is derived from are declared in `VLLM_TEED_METRICS` in `nemo_rl/models/generation/vllm/metric_names.py`: prompt and generation token counters, mean prompt and generation lengths, counters of `ok` and `failed` generations, prefix-cache token counters (queried and hit), the prefix-cache hit rate, and a preemption counter.
 
-The counters carry the step's delta, so summing them across steps reconstructs the run total. The means come from each histogram's `sum`/`count` delta, so they are exact rather than bucket-interpolated; a step in which the engine served no request omits them rather than reporting a zero-length sequence.
+The counters carry the step's delta, so summing them across steps reconstructs the run total. `rl.vllm.prefix_cache.hit_rate` is hits over queries for the step; it is omitted when the step queried no tokens (for example with prefix caching off). Average it across steps; do not sum it. The means come from each histogram's `sum`/`count` delta, so they are exact rather than bucket-interpolated; a step in which the engine served no request omits them rather than reporting a zero-length sequence.
 
 **What counts as failed.** vLLM's finish reasons are `stop`, `length`, `abort`, `error` and `repetition`. Only `stop` and `length` leave a usable sample behind, and `length` is a normal RL outcome — a rollout routinely runs to `max_tokens` — so those two are `ok` and *everything else* is `failed`. Counting the remainder rather than an explicit deny-list keeps `ok + failed` equal to the engine's own total even if a future vLLM adds a reason we have not heard of.
 

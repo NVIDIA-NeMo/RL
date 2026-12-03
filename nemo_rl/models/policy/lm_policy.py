@@ -15,7 +15,7 @@ import os
 import warnings
 from collections import defaultdict
 from contextlib import nullcontext
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Union, cast
 
 import numpy as np
 import ray
@@ -24,6 +24,7 @@ from ray.util.queue import Queue as RayQueue
 from transformers import AutoProcessor, PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.data.megatron_sft_packed import (
     MEGATRON_SFT_PACKED_BATCH_FIELDS,
     is_direct_packed_row,
@@ -45,6 +46,7 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.policy import (
     BLOCK_DRAFT_ALGOS,
+    AutomodelConfig,
     PolicyConfig,
 )
 from nemo_rl.models.policy.draft_config import coerce_draft_config
@@ -59,6 +61,7 @@ from nemo_rl.models.policy.utils import (
     DETERMINISTIC_ENV_VARS,
     aggregate_per_sample_handles,
     resolve_policy_worker_cls,
+    validate_automodel_pipeline_config,
     validate_fp32_lm_head_config,
     validate_lora_refit_policy_config,
 )
@@ -88,7 +91,7 @@ def _aggregate_megatron_flops_metrics(
     Called when the Megatron worker returns total_flops directly (no FLOPTracker).
     """
     aggregated: dict = {}
-    aggregated["total_flops"] = results[0]["total_flops"]
+    aggregated[TOTAL_FLOPS_KEY] = results[0][TOTAL_FLOPS_KEY]
     aggregated["num_ranks"] = results[0].get("num_ranks", world_size)
     if "train_elapsed_seconds" in results[0]:
         aggregated["train_elapsed_seconds"] = results[0]["train_elapsed_seconds"]
@@ -130,24 +133,14 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "worker_extension_cls_fqn was set to different values in the "
                 "policy config and Policy constructor"
             )
-        extension_fqn = (
-            configured_extension_fqn
-            if configured_extension_fqn is not None
-            else worker_extension_cls_fqn
-        )
-        # Only the config-supplied FQN is mutually exclusive with quant_cfg: a config
-        # author cannot know which worker quant_cfg resolves to, so silently replacing
-        # it would be a footgun. The constructor argument is exempt because callers
-        # passing it already see the resolved class name and are expected to subclass
-        # it, which has always been supported alongside quantization.
-        if configured_extension_fqn is not None and config.get("quant_cfg") is not None:
-            raise ValueError(
-                "worker_extension_cls_fqn and quant_cfg are mutually exclusive: "
-                "a custom policy worker cannot be combined with ModelOpt quantization"
+        if worker_extension_cls_fqn is not None:
+            warnings.warn(
+                "Policy(worker_extension_cls_fqn=...) is deprecated; set "
+                "policy.worker_extension_cls_fqn in the config instead.",
+                DeprecationWarning,
+                stacklevel=2,
             )
-        if extension_fqn is not None:
-            # Validate registration before allocating workers or placement groups.
-            get_actor_python_env(extension_fqn)
+            config["worker_extension_cls_fqn"] = worker_extension_cls_fqn
 
         if weights_path:
             weights_path = checkpoint_abspath(weights_path)
@@ -345,17 +338,25 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
             tp_size = config["automodel_cfg"]["tensor_parallel_size"]
             cp_size = config["automodel_cfg"]["context_parallel_size"]
+            pp_size = cast(AutomodelConfig, config["automodel_cfg"])[
+                "pipeline_parallel_size"
+            ]
+            if pp_size != 1:
+                validate_automodel_pipeline_config(
+                    config,
+                    is_vlm=processor is not None,
+                    model_config=get_hf_config(
+                        config["model_name"],
+                        **(config.get("hf_config_overrides") or {}),
+                    ),
+                )
 
             env_vars = config["automodel_cfg"].get("env_vars", {})
             if config["automodel_cfg"].get("deterministic"):
                 env_vars = {**(env_vars or {}), **DETERMINISTIC_ENV_VARS}
 
-        # If a worker extension class is provided, use it instead of the default worker builder class
-        if extension_fqn is not None:
-            print(
-                f"Using worker extension class: {extension_fqn}, please make sure it is a subclass of {worker_builder_cls_fqn}."
-            )
-            worker_builder_cls_fqn = extension_fqn
+        # Validate the resolved worker before allocating workers or placement groups.
+        get_actor_python_env(worker_builder_cls_fqn)
 
         # Validate world_size compatibility with parallelism configuration
         model_parallel_size = pp_size * cp_size * tp_size
@@ -1066,7 +1067,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             aggregated_results["draft_grad_norm"] = results[0]["draft_grad_norm"]
 
         if self.flops_tracker is not None:
-            aggregated_results["total_flops"] = self.flops_tracker.total_flops
+            aggregated_results[TOTAL_FLOPS_KEY] = self.flops_tracker.total_flops
             aggregated_results["num_ranks"] = self.worker_group.cluster.world_size()
             gpus_per_worker = self.worker_group.cluster.world_size() / len(results)
 
@@ -1077,7 +1078,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 )
             except Exception as e:
                 warnings.warn(f"Error getting theoretical flops: {e}")
-        elif results and "total_flops" in results[0]:
+        elif results and TOTAL_FLOPS_KEY in results[0]:
             aggregated_results.update(
                 _aggregate_megatron_flops_metrics(
                     results, self.worker_group.cluster.world_size()
@@ -1220,6 +1221,15 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         results = ray.get(futures)
         # Only get the first worker's info since all workers will have the same result
         return results[0]
+
+    def get_real_quantization_config(self) -> dict[str, Any]:
+        """Return the canonical real-quant config agreed by every policy rank."""
+        configs = self.run_all_workers_single_data("get_real_quantization_config")
+        if not configs:
+            raise RuntimeError("No policy workers returned a real-quant config")
+        if any(config != configs[0] for config in configs[1:]):
+            raise RuntimeError("Policy ranks produced different real-quant configs")
+        return configs[0]
 
     def enable_refit_prequantize(
         self, param_names: list[str]

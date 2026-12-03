@@ -20,6 +20,7 @@ the world_size compatibility validation that prevents confusing reshape errors
 when the cluster size is insufficient for the specified parallelism configuration.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -124,6 +125,7 @@ def create_automodel_config(
             "activation_checkpointing": False,
             "tensor_parallel_size": tp,
             "context_parallel_size": cp,
+            "pipeline_parallel_size": pp,
         },
         "dynamic_batching": {
             "enabled": True,
@@ -485,6 +487,9 @@ def test_policy_selects_worker_extension_from_config_or_constructor(
         ),
         patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
         patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup"),
+        pytest.warns(DeprecationWarning, match="constructor|deprecated")
+        if explicit_extension_fqn is not None
+        else nullcontext(),
     ):
         Policy(
             cluster=create_mock_cluster(world_size=1),
@@ -494,23 +499,125 @@ def test_policy_selects_worker_extension_from_config_or_constructor(
         )
 
     assert worker_builder.call_args.args[0] == "tests.extensions.CustomPolicyWorker"
+    assert config["worker_extension_cls_fqn"] == "tests.extensions.CustomPolicyWorker"
 
 
-def test_policy_constructor_worker_extension_allows_quantization() -> None:
-    """The constructor argument may extend the quant-resolved worker; the config field may not."""
-    config = create_automodel_config("test-model", tp=1)
+@pytest.mark.parametrize(
+    ("backend", "expected_worker"),
+    [
+        (
+            "automodel",
+            "nemo_rl.modelopt.models.policy.workers.automodel_quant_policy_worker.AutomodelQuantPolicyWorker",
+        ),
+        (
+            "megatron",
+            "nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker.MegatronQuantPolicyWorker",
+        ),
+    ],
+)
+@pytest.mark.parametrize("source", ["implicit", "config", "constructor"])
+def test_policy_quant_worker_is_selected_from_config(
+    backend: str, expected_worker: str, source: str, monkeypatch
+) -> None:
+    """Legacy recipes and explicit FQNs must launch the same registered worker."""
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "9.0")
+    config = (
+        create_megatron_config("test-model", tp=1)
+        if backend == "megatron"
+        else create_automodel_config("test-model", tp=1)
+    )
+
     config["quant_cfg"] = "NVFP4"
+    if source == "config":
+        config["worker_extension_cls_fqn"] = expected_worker
 
     with (
         patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup"),
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        pytest.warns(UserWarning, match="setting it automatically")
+        if source == "implicit"
+        else pytest.warns(DeprecationWarning, match="deprecated")
+        if source == "constructor"
+        else nullcontext(),
+    ):
+        Policy(
+            cluster=create_mock_cluster(world_size=1),
+            config=config,
+            tokenizer=create_mock_tokenizer(),
+            worker_extension_cls_fqn=expected_worker
+            if source == "constructor"
+            else None,
+        )
+
+    assert worker_builder.call_args.args[0] == expected_worker
+    assert (
+        worker_builder.call_args.args[1]["worker_extension_cls_fqn"] == expected_worker
+    )
+    assert config["worker_extension_cls_fqn"] == expected_worker
+
+
+_MEGATRON_WORKERS = "nemo_rl.models.policy.workers.megatron_policy_worker."
+
+
+def _construct_megatron_policy(config: PolicyConfig) -> tuple[MagicMock, MagicMock]:
+    """Build a Policy with the Ray side mocked; return the worker builder and group mocks."""
+    with (
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch.dict("os.environ", {"TORCH_CUDA_ARCH_LIST": "9.0"}),
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
+    ):
+        Policy(
+            cluster=create_mock_cluster(world_size=1),
+            config=config,
+            tokenizer=create_mock_tokenizer(),
+        )
+    return worker_builder, worker_group
+
+
+@pytest.mark.parametrize("role", [None, "prefill", "decode"])
+def test_every_megatron_engine_role_uses_the_one_policy_worker(
+    role: str | None,
+) -> None:
+    """A prefill or decode engine behind Dynamo is a plain MegatronPolicyWorker.
+
+    Its Dynamo hooks act on ``generation._disaggregation_role`` inside the worker, so
+    there is no second actor class (or venv) to pick.
+    """
+    config = create_megatron_config("test-model", tp=1)
+    config["generation"]["backend"] = "megatron"
+    if role is not None:
+        config["generation"]["_disaggregation_role"] = role
+
+    worker_builder, _ = _construct_megatron_policy(config)
+
+    assert (
+        worker_builder.call_args.args[0] == _MEGATRON_WORKERS + "MegatronPolicyWorker"
+    )
+
+
+def test_a_worker_extension_is_kept_for_a_dynamo_engine() -> None:
+    """An extension built on MegatronPolicyWorkerImpl keeps the Dynamo hooks."""
+    config = create_megatron_config("test-model", tp=1)
+    config["generation"]["backend"] = "megatron"
+    config["generation"]["_disaggregation_role"] = "decode"
+
+    with (
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch.dict("os.environ", {"TORCH_CUDA_ARCH_LIST": "9.0"}),
         patch.dict(
             "nemo_rl.distributed.ray_actor_environment_registry.ACTOR_ENVIRONMENT_REGISTRY",
             {"tests.extensions.CustomPolicyWorker": "python"},
         ),
         patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
         patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup"),
-        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
-        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
     ):
         Policy(
             cluster=create_mock_cluster(world_size=1),
@@ -531,7 +638,12 @@ def test_policy_constructor_worker_extension_allows_quantization() -> None:
                 "quant_cfg": "NVFP4",
             },
             None,
-            "worker_extension_cls_fqn and quant_cfg are mutually exclusive",
+            "quantization requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
+        ),
+        (
+            {"quant_cfg": "NVFP4"},
+            "tests.extensions.CustomPolicyWorker",
+            "quantization requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
         ),
         (
             {"worker_extension_cls_fqn": "tests.extensions.ConfigWorker"},
@@ -548,13 +660,18 @@ def test_policy_rejects_invalid_worker_extension_config(
     config = create_automodel_config("test-model", tp=1)
     config.update(config_updates)
 
-    with pytest.raises(ValueError, match=error_match):
+    cluster = create_mock_cluster(world_size=1)
+    with (
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
+        pytest.raises(ValueError, match=error_match),
+    ):
         Policy(
-            cluster=create_mock_cluster(world_size=1),
+            cluster=cluster,
             config=config,
             tokenizer=create_mock_tokenizer(),
             worker_extension_cls_fqn=explicit_extension_fqn,
         )
+    worker_builder.assert_not_called()
 
 
 @pytest.mark.parametrize("from_config", [False, True])
@@ -577,13 +694,34 @@ def test_policy_rejects_unregistered_worker_extension(from_config: bool) -> None
         )
 
     worker_group.assert_not_called()
-    cluster._init_placement_groups.assert_not_called()
+
+
+def test_policy_rejects_unregistered_resolved_worker_without_worker_extension() -> None:
+    """The resolved worker is checked even when the config names no extension."""
+    config = create_automodel_config("test-model", tp=1)
+    cluster = create_mock_cluster(world_size=1)
+
+    with (
+        patch(
+            "nemo_rl.models.policy.lm_policy.resolve_policy_worker_cls",
+            return_value="tests.extensions.UnregisteredPolicyWorker",
+        ),
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
+        pytest.raises(ValueError, match="No actor environment registered"),
+    ):
+        Policy(cluster=cluster, config=config, tokenizer=create_mock_tokenizer())
+
+    assert config.get("worker_extension_cls_fqn") is None
+    worker_group.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "world_size,tp,cp,should_pass,expected_error_type,description",
     [
-        # Valid cases - Automodel backend (PP is always 1 for Automodel)
+        # Valid cases - Automodel backend (all cases here use PP=1)
         (8, 8, 1, True, None, "Valid: DP=1, TP=8, PP=1, CP=1"),
         (16, 8, 1, True, None, "Valid: DP=2, TP=8, PP=1, CP=1"),
         (8, 4, 2, True, None, "Valid: DP=1, TP=4, PP=1, CP=2"),
@@ -612,14 +750,12 @@ def test_world_size_validation_automodel(
 ):
     """Test world_size validation with Automodel backend.
 
-    Note: Automodel backend always uses PP=1 (no pipeline parallelism support).
+    Note: all cases here use PP=1.
     Tests the constraint: world_size = DP * PP * CP * TP where DP >= 1 and DP must be integer.
     """
     cluster = create_mock_cluster(world_size)
     tokenizer = create_mock_tokenizer()
-    config = create_automodel_config(
-        tiny_llama_model_path, tp, pp=1, cp=cp
-    )  # Automodel always has PP=1
+    config = create_automodel_config(tiny_llama_model_path, tp, pp=1, cp=cp)
 
     # Mock RayWorkerGroup to prevent actual worker creation
     mock_worker_group_instance = MagicMock()
@@ -630,7 +766,7 @@ def test_world_size_validation_automodel(
         try:
             policy = Policy(cluster=cluster, config=config, tokenizer=tokenizer)
             # Verify the calculated DP makes sense
-            expected_dp = world_size // (1 * cp * tp)  # PP=1 for Automodel
+            expected_dp = world_size // (1 * cp * tp)  # PP=1
             assert expected_dp >= 1, f"Expected DP should be >= 1, got {expected_dp}"
             # Verify that worker group was created (validation passed)
             mock_ray_worker_group.assert_called_once()
@@ -791,7 +927,7 @@ def test_world_size_validation_megatron(
 ):
     """Test world_size validation with Megatron backend.
 
-    Megatron backend supports pipeline parallelism (PP > 1) unlike Automodel.
+    Megatron backend supports pipeline parallelism (PP > 1).
     Tests the constraint: world_size = DP * PP * CP * TP where DP >= 1 and DP must be integer.
     Note: Expert Parallelism (EP) is handled internally by Megatron-Core, not at the worker level.
     """
