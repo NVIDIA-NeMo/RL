@@ -27,38 +27,49 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any, Literal, ParamSpec, TypeVar, cast, get_args
+from typing import Any, ParamSpec, TypeVar, cast
 
+from nemo_rl.algorithms.metric_utils import (
+    PREFIX_CUT_FAILURE_REASONS,
+    PrefixCutFailureReason,
+)
 from nemo_rl.telemetry.instrumentation import is_span_group_enabled, umbrella_span
+from nemo_rl.telemetry.metrics import (
+    RL_CHECKPOINT_DETAIL_CALLS_METRIC,
+    RL_CHECKPOINT_DETAIL_CUMULATIVE_TOKENS_METRIC,
+    RL_CHECKPOINT_DETAIL_DELTA_POSITIONS_METRIC,
+    RL_CHECKPOINT_DETAIL_DURATION_METRIC,
+    RL_CHECKPOINT_DETAIL_ESTIMATED_PAYLOAD_METRIC,
+    RL_CHECKPOINT_DETAIL_FAILED_CALLS_METRIC,
+    RL_CHECKPOINT_DETAIL_PREPARED_ROWS_METRIC,
+    RL_CHECKPOINT_DETAIL_ROUTE_BYTES_METRIC,
+    RL_CHECKPOINT_DETAIL_THREAD_CPU_METRIC,
+    RL_CHECKPOINT_OUTCOME_ATTR,
+    RL_CHECKPOINT_PHASE_ATTR,
+    RL_CHECKPOINT_REASON_ATTR,
+    record_rl_metrics,
+    warn_once,
+)
 from nemo_rl.telemetry.setup import get_telemetry_handle
 from nemo_rl.telemetry.span_groups import RLSpanGroup
+from nemo_rl.telemetry.vocabulary import registry_key
 
 P = ParamSpec("P")
 R = TypeVar("R")
 INSTANCE_ATTR = "rl.checkpoint.instance_id"
+CHECKPOINT_ID_ATTR = "rl.checkpoint.id"
 OPERATION_ATTR = "rl.checkpoint.control_operation"
-_PHASE_ATTR = "rl.checkpoint.phase"
-_OUTCOME_ATTR = "rl.checkpoint.outcome"
-_REASON_ATTR = "rl.checkpoint.reason"
+_DURATION_KEY = registry_key(RL_CHECKPOINT_DETAIL_DURATION_METRIC)
+_THREAD_CPU_KEY = registry_key(RL_CHECKPOINT_DETAIL_THREAD_CPU_METRIC)
+_PREPARED_ROWS_KEY = registry_key(RL_CHECKPOINT_DETAIL_PREPARED_ROWS_METRIC)
+_DELTA_POSITIONS_KEY = registry_key(RL_CHECKPOINT_DETAIL_DELTA_POSITIONS_METRIC)
+_CUMULATIVE_TOKENS_KEY = registry_key(RL_CHECKPOINT_DETAIL_CUMULATIVE_TOKENS_METRIC)
+_ESTIMATED_PAYLOAD_KEY = registry_key(RL_CHECKPOINT_DETAIL_ESTIMATED_PAYLOAD_METRIC)
+_ROUTE_BYTES_KEY = registry_key(RL_CHECKPOINT_DETAIL_ROUTE_BYTES_METRIC)
+_CALLS_KEY = registry_key(RL_CHECKPOINT_DETAIL_CALLS_METRIC)
+_FAILED_CALLS_KEY = registry_key(RL_CHECKPOINT_DETAIL_FAILED_CALLS_METRIC)
 
-# The reasons ``PrefixRecovery._failed_ack`` tallies. Its ``reason`` parameter
-# takes this type, so a new reason cannot silently be counted as ``other``.
-PrefixCutFailureReason = Literal[
-    "uncuttable_request",
-    "observation_error",
-    "missing_output_limit",
-    "zero_generated_tokens",
-    "incomplete_utf8_boundary",
-    "routed_experts_unavailable",
-    "sampler_topk_unavailable",
-    "cut_error",
-    "control_deadline",
-    "no_capture_or_completed_state",
-    "completed_not_staged",
-    "completed_missing_output_limit",
-    "completed_missing_finish_reason",
-]
-_FAILURE_REASONS: frozenset[str] = frozenset(get_args(PrefixCutFailureReason))
+_FAILURE_REASONS: frozenset[str] = frozenset(PREFIX_CUT_FAILURE_REASONS)
 
 
 def checkpoint_details_enabled() -> bool:
@@ -70,20 +81,8 @@ def checkpoint_details_enabled() -> bool:
 
 
 def _record(values: Mapping[str, float], attributes: Mapping[str, str]) -> None:
-    # Deferred: metrics imports this module's callers while registering owners.
-    from nemo_rl.telemetry.metrics import (
-        RL_METRIC_GROUP,
-        ensure_metric_group_registered,
-        warn_once,
-    )
-
     try:
-        handle = get_telemetry_handle()
-        if handle is None or not ensure_metric_group_registered():
-            return
-        from nemo.lens.instruments import record_metrics
-
-        record_metrics(handle.meter, RL_METRIC_GROUP, values, attributes=attributes)
+        record_rl_metrics(values, attributes)
     except Exception:
         # An instrumentation failure must not turn a durable cut into a failure.
         warn_once("checkpoint_detail", "could not record checkpoint detail metrics")
@@ -96,21 +95,40 @@ def checkpoint_phase(
     thread_cpu: bool = False,
     generator_step: bool = False,
     instance_id: str | None = None,
+    checkpoint_id: str | None = None,
     operation: str | None = None,
 ) -> Iterator[None]:
-    """Time one bounded phase; instance identity is trace-only."""
+    """Time one bounded checkpoint phase as a span plus detail metrics.
+
+    A no-op unless the ``checkpoint_detail`` group is enabled and exporting.
+
+    Args:
+        phase: Phase name; the span is ``rl.checkpoint.detail.<phase>`` and the
+            metric points carry it as ``rl.checkpoint.phase``.
+        thread_cpu: Also record ``thread_cpu`` for this thread. Only for
+            synchronous phases; an event-loop thread runs other coroutines.
+        generator_step: The block advances a generator, so ``StopIteration``
+            (the generator returning) counts as ``completed``, not ``failed``.
+        instance_id: Gym instance, set on the span only, never a metric label.
+        checkpoint_id: Checkpoint the phase belongs to, set on the span only,
+            never a metric label.
+        operation: Control operation, recorded as
+            ``rl.checkpoint.control_operation``.
+    """
     if not checkpoint_details_enabled():
         yield
         return
     started = time.perf_counter()
     cpu = time.thread_time() if thread_cpu else None
     outcome = "completed"
-    attributes = {_PHASE_ATTR: phase}
+    attributes = {RL_CHECKPOINT_PHASE_ATTR: phase}
     if operation is not None:
         attributes[OPERATION_ATTR] = operation
     span_attributes: dict[str, Any] = dict(attributes)
     if instance_id is not None:
         span_attributes[INSTANCE_ATTR] = instance_id
+    if checkpoint_id is not None:
+        span_attributes[CHECKPOINT_ID_ATTR] = checkpoint_id
     completion: StopIteration | None = None
     with umbrella_span(
         RLSpanGroup.U_CHECKPOINT_DETAIL,
@@ -129,14 +147,12 @@ def checkpoint_phase(
             outcome = "failed"
             raise
         finally:
-            values = {"checkpoint_detail_wall_seconds": time.perf_counter() - started}
+            values = {_DURATION_KEY: time.perf_counter() - started}
             if cpu is not None:
-                values["checkpoint_detail_thread_cpu_seconds"] = (
-                    time.thread_time() - cpu
-                )
+                values[_THREAD_CPU_KEY] = time.thread_time() - cpu
             # Record with the phase still current, so exemplars link to this
             # operation rather than to its parent or an unrelated root.
-            _record(values, {**attributes, _OUTCOME_ATTR: outcome})
+            _record(values, {**attributes, RL_CHECKPOINT_OUTCOME_ATTR: outcome})
     if completion is not None:
         raise completion
 
@@ -168,49 +184,54 @@ def record_checkpoint_queue_wait(queued_at: float) -> None:
     """Observe admission-to-first-prepare latency, not a pure scheduler/GIL wait."""
     if checkpoint_details_enabled():
         _record(
-            {"checkpoint_detail_wall_seconds": time.perf_counter() - queued_at},
-            {_PHASE_ATTR: "prefix.queue", _OUTCOME_ATTR: "completed"},
+            {_DURATION_KEY: time.perf_counter() - queued_at},
+            {
+                RL_CHECKPOINT_PHASE_ATTR: "prefix.queue",
+                RL_CHECKPOINT_OUTCOME_ATTR: "completed",
+            },
         )
 
 
 def record_prefix_batch(
-    records: Sequence[Any],
-    attachments: Sequence[Mapping[str, Any] | None],
-    *,
-    payload_bytes: int,
+    *, rows: int, delta_positions: int, payload_bytes: int, route_bytes: int
 ) -> None:
-    """Record prepared delta positions, including first-chunk prompt positions.
+    """Record one prepared write's size, counted by the pipeline that built it.
 
-    Payload bytes are the pipeline's existing reservation estimate, not measured
-    wire traffic. Route bytes use tensor metadata only, never read tensor data.
     These are prepared/attempted rows, not durable acknowledgements.
+
+    Args:
+        rows: Rows in the write.
+        delta_positions: New token positions in those rows, including
+            first-chunk prompt positions.
+        payload_bytes: The pipeline's payload reservation estimate, not
+            measured wire traffic.
+        route_bytes: Route attachment bytes, from tensor metadata only.
     """
     if not checkpoint_details_enabled():
         return
-    route_bytes = 0
-    for attachment in attachments:
-        if (
-            attachment is not None
-            and (routes := attachment.get("routed_experts")) is not None
-        ):
-            route_bytes += routes.numel() * routes.element_size()
     _record(
         {
-            "checkpoint_detail_rows": len(records),
-            "checkpoint_detail_delta_positions": sum(
-                len(row.token_ids_delta) for row in records
-            ),
-            "checkpoint_detail_payload_bytes": payload_bytes,
-            "checkpoint_detail_route_bytes": route_bytes,
+            _PREPARED_ROWS_KEY: rows,
+            _DELTA_POSITIONS_KEY: delta_positions,
+            _ESTIMATED_PAYLOAD_KEY: payload_bytes,
+            _ROUTE_BYTES_KEY: route_bytes,
         },
-        {_PHASE_ATTR: "prefix.prepared"},
+        {RL_CHECKPOINT_PHASE_ATTR: "prefix.prepared"},
     )
 
 
 def record_prefix_inventory(
-    acknowledgements: Sequence[Any], failures: Mapping[str, int]
+    acknowledgements: Sequence[Any], failures: Mapping[PrefixCutFailureReason, int]
 ) -> None:
-    """Count final call dispositions and failure reasons once per uncached receipt."""
+    """Count final call dispositions and failure reasons once per uncached receipt.
+
+    Args:
+        acknowledgements: The receipt's per-call acknowledgements; a
+            ``durable_prefix`` one adds its ``prefix_token_count`` to
+            ``cumulative_tokens``.
+        failures: Uncut calls by reason. A reason outside
+            ``PrefixCutFailureReason`` is counted as ``other``.
+    """
     if not checkpoint_details_enabled():
         return
     categories = Counter(
@@ -219,24 +240,24 @@ def record_prefix_inventory(
     )
     for category, count in categories.items():
         _record(
-            {"checkpoint_detail_calls": count},
+            {_CALLS_KEY: count},
             {
-                _PHASE_ATTR: "prefix.receipt",
-                _OUTCOME_ATTR: category,
+                RL_CHECKPOINT_PHASE_ATTR: "prefix.receipt",
+                RL_CHECKPOINT_OUTCOME_ATTR: category,
             },
         )
     _record(
         {
-            "checkpoint_detail_cumulative_tokens": sum(
+            _CUMULATIVE_TOKENS_KEY: sum(
                 ack.prefix_token_count
                 for ack in acknowledgements
                 if ack.disposition == "durable_prefix"
             )
         },
-        {_PHASE_ATTR: "prefix.receipt"},
+        {RL_CHECKPOINT_PHASE_ATTR: "prefix.receipt"},
     )
     reasons: Counter[str] = Counter()
     for reason, count in failures.items():
         reasons[reason if reason in _FAILURE_REASONS else "other"] += count
     for reason, count in reasons.items():
-        _record({"checkpoint_detail_failed_calls": count}, {_REASON_ATTR: reason})
+        _record({_FAILED_CALLS_KEY: count}, {RL_CHECKPOINT_REASON_ATTR: reason})

@@ -50,6 +50,10 @@ from nemo_rl.telemetry.setup import init_telemetry_worker, shutdown_telemetry
 G_LOGGER = logging.getLogger(__name__)
 # A writer hard-pinned to a node with no free CPU would otherwise wait forever.
 _WRITER_STARTUP_TIMEOUT_S = 180
+# How long close() waits for the writer's telemetry flush, Ray round trip included.
+_TELEMETRY_FLUSH_WAIT_S = 5.0
+# The writer's own export budget: below that wait, so the flush ends first.
+_TELEMETRY_FLUSH_BUDGET_MS = 3000
 
 
 def to_bytes(
@@ -132,12 +136,15 @@ class PrefixWriterService:
 class PrefixWriterActor(PrefixWriterService):
     """Own the process-local TQ client, with no engine or GPU allocation."""
 
-    def __init__(self, config: DataPlaneConfig) -> None:
+    def __init__(self, config: DataPlaneConfig, *, telemetry: bool) -> None:
         # TQ is optional outside a live data-plane deployment.
         from nemo_rl.data_plane import build_data_plane_client
 
         torch.set_num_threads(1)
-        init_telemetry_worker(worker_group="prefix_writer")
+        # Only the opt-in detail group needs this process's own exporters;
+        # otherwise the writer stays as silent as it was before that group.
+        if telemetry:
+            init_telemetry_worker(worker_group="prefix_writer")
         # Own no segment (mooncake_cpu only; ignored elsewhere): a save would
         # otherwise wait on this actor, as on the worker's capture client.
         super().__init__(
@@ -149,7 +156,7 @@ class PrefixWriterActor(PrefixWriterService):
 
     def shutdown(self) -> None:
         """Flush this process's diagnostics before the owner kills the actor."""
-        shutdown_telemetry()
+        shutdown_telemetry(timeout_ms=_TELEMETRY_FLUSH_BUDGET_MS)
 
 
 class PrefixWriterDiedError(RuntimeError):
@@ -175,10 +182,13 @@ class RayPrefixWriterClient:
 
     def _require_open(self) -> None:
         with self._state_lock:
-            if self._closed:
-                raise RuntimeError("Prefix writer is closed")
-            if self._dead:
-                raise self._died_error()
+            self._require_open_locked()
+
+    def _require_open_locked(self) -> None:
+        if self._closed:
+            raise RuntimeError("Prefix writer is closed")
+        if self._dead:
+            raise self._died_error()
 
     def _died_error(self) -> PrefixWriterDiedError:
         return PrefixWriterDiedError(
@@ -200,6 +210,10 @@ class RayPrefixWriterClient:
     def _call(self, dispatch: Callable[[], Any]) -> Any:
         """Dispatch and resolve one actor call, counted until it returns."""
         with self._state_lock:
+            # Checked with the count, under the lock close() reads it with: a
+            # call close() did not count must not reach the actor ahead of its
+            # flush.
+            self._require_open_locked()
             self._pending_calls += 1
         try:
             return self._get(dispatch())
@@ -262,17 +276,21 @@ class RayPrefixWriterClient:
                 return
             self._closed = True
             idle = self._pending_calls == 0
-        # The actor runs one call at a time, so a flush would queue behind a
-        # pending PUT and hold this teardown for the whole timeout.
-        if idle and checkpoint_details_enabled():
-            try:
-                ray.get(self._actor.shutdown.remote(), timeout=5)
-            except ray.exceptions.RayError:
-                # Teardown must still reap a dead or nonresponsive writer.
-                G_LOGGER.warning(
-                    "Could not flush prefix writer telemetry", exc_info=True
-                )
-        ray.kill(self._actor, no_restart=True)
+        try:
+            # The actor runs one call at a time, so a flush would queue behind a
+            # pending PUT and hold this teardown for the whole timeout.
+            if idle and checkpoint_details_enabled():
+                try:
+                    ray.get(
+                        self._actor.shutdown.remote(), timeout=_TELEMETRY_FLUSH_WAIT_S
+                    )
+                except ray.exceptions.RayError:
+                    G_LOGGER.warning(
+                        "Could not flush prefix writer telemetry", exc_info=True
+                    )
+        finally:
+            # Teardown must still reap a dead or nonresponsive writer.
+            ray.kill(self._actor, no_restart=True)
         G_LOGGER.info("prefix_writer event=closed writer_pid=%d", self._writer_pid)
 
 
@@ -290,7 +308,9 @@ async def create_prefix_writer(config: DataPlaneConfig) -> RayPrefixWriterClient
             runtime_env={"py_executable": sys.executable},
             scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False),
         )
-        .remote(config)
+        # Decided here, in the worker: the writer starts with no telemetry
+        # handle of its own to ask.
+        .remote(config, telemetry=checkpoint_details_enabled())
     )
     try:
         ready = await asyncio.wait_for(

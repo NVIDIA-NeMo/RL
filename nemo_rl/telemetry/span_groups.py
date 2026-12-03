@@ -65,9 +65,6 @@ class RLSpanGroup:
     CHECKPOINT = "checkpoint"
     """Checkpoint save spans."""
 
-    CHECKPOINT_DETAIL = "checkpoint_detail"
-    """Opt-in per-replica/control and prefix preparation diagnostics."""
-
     EVALUATE = "evaluate"
     """Validation / evaluation spans."""
 
@@ -80,6 +77,9 @@ class RLSpanGroup:
     # ------------------------------------------------------------------ #
     # RL-specific groups
     # ------------------------------------------------------------------ #
+
+    CHECKPOINT_DETAIL = "checkpoint_detail"
+    """Opt-in per-replica/control and prefix preparation diagnostics."""
 
     SETUP = "setup"
     """Driver-side startup phases: Ray init, worker builds, collective init.

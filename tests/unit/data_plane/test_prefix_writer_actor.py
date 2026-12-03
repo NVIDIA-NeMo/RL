@@ -28,6 +28,8 @@ from tensordict import TensorDict
 
 from nemo_rl.data_plane.observability import MetricsDataPlaneClient
 from nemo_rl.data_plane.prefix_writer_actor import (
+    _TELEMETRY_FLUSH_BUDGET_MS,
+    _TELEMETRY_FLUSH_WAIT_S,
     PrefixWriterActor,
     PrefixWriterDiedError,
     PrefixWriterService,
@@ -313,6 +315,10 @@ def test_factory_pins_writer_and_cleans_failed_startup(
     descriptor.options.return_value.remote.return_value = actor
     monkeypatch.setattr("ray.remote", lambda cls: descriptor)
     monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.checkpoint_details_enabled",
+        lambda: True,
+    )
+    monkeypatch.setattr(
         "ray.get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: node_id)
     )
     kill = MagicMock()
@@ -331,6 +337,10 @@ def test_factory_pins_writer_and_cleans_failed_startup(
         kill.assert_not_called()
     options = descriptor.options.call_args.kwargs
     assert options["scheduling_strategy"].node_id == node_id
+    # The worker's detail opt-in reaches the writer.
+    assert descriptor.options.return_value.remote.call_args.kwargs == {
+        "telemetry": True
+    }
     assert options["max_concurrency"] == 1
     assert options["max_restarts"] == options["max_task_retries"] == 0
 
@@ -444,9 +454,9 @@ def test_worker_setup_stops_the_pipeline_when_the_writer_fails_to_start(
         asyncio.run(worker._prefix_recovery.aclose())
 
 
-@pytest.mark.parametrize("flush_fails", [False, True])
+@pytest.mark.parametrize("flush_error", [None, ray.exceptions.GetTimeoutError])
 def test_telemetry_flush_is_bounded_and_still_reaps_writer(
-    monkeypatch: pytest.MonkeyPatch, flush_fails: bool
+    monkeypatch: pytest.MonkeyPatch, flush_error: type[BaseException] | None
 ) -> None:
     events: list[str] = []
     actor = SimpleNamespace(
@@ -461,8 +471,8 @@ def test_telemetry_flush_is_bounded_and_still_reaps_writer(
         assert reference == "flush"
         assert timeout == 5
         events.append("flush")
-        if flush_fails:
-            raise ray.exceptions.GetTimeoutError("writer busy")
+        if flush_error is not None:
+            raise flush_error("writer busy")
 
     def kill(target: object, *, no_restart: bool) -> None:
         assert target is actor
@@ -476,6 +486,88 @@ def test_telemetry_flush_is_bounded_and_still_reaps_writer(
     client.close()
     assert events == ["flush", "kill"]
     actor.shutdown.remote.assert_called_once()
+
+
+def _closable_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[RayPrefixWriterClient, list[str]]:
+    """A client whose actor calls and kill are recorded, with detail telemetry on."""
+    events: list[str] = []
+    actor = SimpleNamespace(
+        clear_samples=SimpleNamespace(remote=MagicMock(return_value="clear")),
+        shutdown=SimpleNamespace(remote=MagicMock(return_value="flush")),
+    )
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.checkpoint_details_enabled",
+        lambda: True,
+    )
+
+    def get(reference: str, **kwargs: object) -> None:
+        events.append(reference)
+
+    def kill(target: object, *, no_restart: bool) -> None:
+        assert target is actor and no_restart
+        events.append("kill")
+
+    monkeypatch.setattr(ray, "get", get)
+    monkeypatch.setattr(ray, "kill", kill)
+    return RayPrefixWriterClient(actor, writer_pid=99), events
+
+
+def test_a_finished_call_does_not_leave_the_writer_looking_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, events = _closable_client(monkeypatch)
+    client.clear_samples(sample_ids=["a"], partition_id="p")
+    client.close()
+    assert events == ["clear", "flush", "kill"]
+
+
+def test_a_call_close_did_not_count_never_reaches_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that passed the open check before close() ran is refused, not sent."""
+    client, events = _closable_client(monkeypatch)
+    dispatch = MagicMock()
+    client.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        client._call(dispatch)
+    dispatch.assert_not_called()
+    assert events == ["flush", "kill"]
+
+
+def test_close_reaps_writer_when_the_flush_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actor = SimpleNamespace(shutdown=SimpleNamespace(remote=MagicMock()))
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.checkpoint_details_enabled",
+        lambda: True,
+    )
+
+    def get(reference: object, *, timeout: float) -> None:
+        raise KeyboardInterrupt
+
+    kill = MagicMock()
+    monkeypatch.setattr(ray, "get", get)
+    monkeypatch.setattr(ray, "kill", kill)
+    with pytest.raises(KeyboardInterrupt):
+        RayPrefixWriterClient(actor, writer_pid=99).close()
+    kill.assert_called_once_with(actor, no_restart=True)
+
+
+def test_writer_flush_ends_before_close_stops_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budgets: list[int] = []
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.shutdown_telemetry",
+        lambda *, timeout_ms: budgets.append(timeout_ms),
+    )
+    # Skips __init__, which builds a data-plane client; shutdown needs none.
+    PrefixWriterActor.__new__(PrefixWriterActor).shutdown()
+    assert budgets == [_TELEMETRY_FLUSH_BUDGET_MS]
+    assert _TELEMETRY_FLUSH_BUDGET_MS < _TELEMETRY_FLUSH_WAIT_S * 1000
 
 
 def test_close_unblocks_pending_call_without_ack(
@@ -534,8 +626,30 @@ def test_writer_actor_client_owns_no_segment(monkeypatch: pytest.MonkeyPatch) ->
         lambda *args, **kwargs: calls.append(kwargs) or MagicMock(),
     )
     monkeypatch.setattr("torch.set_num_threads", lambda threads: None)
-    PrefixWriterActor({"impl": "transfer_queue", "backend": "mooncake_cpu"})
+    PrefixWriterActor(
+        {"impl": "transfer_queue", "backend": "mooncake_cpu"}, telemetry=False
+    )
     assert calls == [{"bootstrap": False, "segment_size": 0}]
+
+
+@pytest.mark.parametrize("telemetry", [False, True])
+def test_writer_starts_telemetry_only_for_the_detail_group(
+    monkeypatch: pytest.MonkeyPatch, telemetry: bool
+) -> None:
+    """Otherwise every data_plane span preset would export the writer's PUTs."""
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.build_data_plane_client",
+        lambda *args, **kwargs: MagicMock(),
+    )
+    monkeypatch.setattr("torch.set_num_threads", lambda threads: None)
+    init = MagicMock()
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.init_telemetry_worker", init
+    )
+    PrefixWriterActor(
+        {"impl": "transfer_queue", "backend": "simple"}, telemetry=telemetry
+    )
+    assert init.called is telemetry
 
 
 def test_writer_reports_only_a_metrics_client_snapshot() -> None:

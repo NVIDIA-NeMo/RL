@@ -98,7 +98,7 @@ Each prefix is one dictionary built in `nemo_rl/algorithms/single_controller.py`
 
 - `rollout/throughput`, from `_collect_and_log_rollout_throughput_metrics`: raw backend decoding throughput compared with output committed for training, plus how many live data-plane mutations an exclusive checkpoint delayed and for how long. The raw throughput is absent when the backend does not expose compatible cumulative counters. With token capture, committed tokens are counted exactly from valid staged rows; without it, they are estimated by multiplying the reported per-sample mean by the number of completions, so compare like-for-like runs. `admission_gate_wait_seconds_total` is the cumulative time the rollout pump waited for the sampler to admit the next batch (generation held back so it does not run too far ahead of the trainer); it restarts from 0 after a resume. `buffer_ready_groups` is how many buffered groups are committed and ready for training, where `buffer_occupancy_groups` also counts reserved slots that are not committed yet (groups still generating or being finalized).
 - `timing/rollout_checkpoint`, from `RolloutSnapshotter.save_snapshot`: end-to-end save latency and its storage, fencing, controller-sidecar and atomic-publication components, and the logical volume the snapshot captured. `controller_sidecar_bytes` excludes the native TQ payload, because the current TQ checkpoint API does not report bytes written; NeMo-RL deliberately does not scan the shared checkpoint directory, because that scan would perturb the benchmark.
-  With a Gym environment, the same dictionary carries Gym's part of the save, from `GymEnvironmentSnapshot.metrics`. `gym_parked_seconds` runs from the moment the snapshot asks Gym's admission gate to close until it reopens, so it is every second new rollouts could not start. `gym_retire_seconds`, `gym_prepare_seconds`, `gym_renew_seconds` (every lease renewal, summed), `gym_commit_seconds`, `gym_reply_drain_seconds` and `gym_resume_seconds` break that window down; the outer save runs between commit and resume. `gym_{prepare,commit}_slowest_reply_seconds` against `gym_{prepare,commit}_median_reply_seconds` tells one late or slow Gym instance from a slow Gym overall; the trace's `control.reply` spans (`checkpoint_detail` group) name the instance. `obsolete_cut_rows_delete_seconds` is the deletion of ended calls' generation chunk rows before Gym parks; Gym still accepts rollouts then, so it is not part of `gym_parked_seconds`, and it is `0` without prefix recovery.
+  With a Gym environment, the same dictionary carries Gym's part of the save, from `GymEnvironmentSnapshot.metrics`. `gym_parked_seconds` runs from the moment the snapshot asks Gym's admission gate to close until it reopens, so it is every second new rollouts could not start. `gym_retire_seconds` (retiring dropped episodes and forgetting finished ones), `gym_prepare_seconds`, `gym_commit_seconds`, `gym_reply_drain_seconds` and `gym_resume_seconds` run one after another inside that window. Between the reply drain and resume the snapshot takes the data-plane barrier and captures (`exclusive_hold_seconds`); persist and publication run after Gym resumes. `gym_renew_seconds` sums every lease renewal, including keepalives that overlap commit, reply drain and the capture, so the steps do not add up to `gym_parked_seconds`. `gym_{prepare,commit}_slowest_reply_seconds` against `gym_{prepare,commit}_median_reply_seconds`, taken over NeMo-Gym actors (one per shard replica), tells one late or slow actor from a slow Gym overall; with one actor they are equal. The trace's `control.reply` spans (`checkpoint_detail` group) name the actor. `obsolete_cut_rows_delete_seconds` is the deletion of ended calls' generation chunk rows before Gym parks; Gym still accepts rollouts then, so it is not part of `gym_parked_seconds`, and it is `0` without prefix recovery.
 - `rollout/checkpoint_outcome`, from `RolloutSnapshotter._log_outcome`: the result, reason and effective cadence of every scheduled snapshot attempt.
 - `timing/rollout_recovery`, from `RolloutRestorer._log_restore_metrics` and `RolloutRestorer.redispatch_restored` (the load timings start in `single_controller_utils/setup.py`): restore latency, where `total_load_seconds` is the sum of the disjoint restore phases, then the training-ready groups restored without generation, the unfinished groups found for redispatch, and the sibling work preserved or rerun.
 
@@ -130,32 +130,33 @@ Skipping is expected: a snapshot is only valid while the trainer is at a durable
 
 ### Checkpoint detail (`rl.checkpoint.detail.*`)
 
-The opt-in `checkpoint_detail` group adds the following Lens-registered series
-without changing the existing rollout checkpoint/recovery metrics:
+These series come from the opt-in `checkpoint_detail` span group; enable it with `telemetry.span_groups: "default,checkpoint_detail"` ([span groups](span-groups.md#checkpoint-detail-opt-in)). The rollout checkpoint and recovery metrics above are unchanged.
 
 | Metric (`rl.checkpoint.detail.` prefix) | Type | Meaning |
 |---|---|---|
 | `duration` | Histogram, seconds | One phase's wall time; `prefix.queue` is admission-to-first-prepare latency. |
-| `thread_cpu` | Histogram, seconds | Collecting thread CPU for synchronous phases only. |
+| `thread_cpu` | Histogram, seconds | CPU time of the thread that ran the phase, for synchronous phases only. |
 | `prepared_rows` | Counter | Rows prepared before durable acknowledgement. |
 | `delta_positions` | Counter | Newly prepared token positions, including prompt positions on a first chunk. |
 | `cumulative_tokens` | Counter | Generated positions referenced by uncached durable receipts, including reused history and terminal-completion cuts. Not newly generated/staged tokens. |
 | `estimated_payload` | Counter, bytes | Existing pipeline reservation estimate, not wire traffic. |
 | `route_bytes` | Counter, bytes | Prepared route attachment sizes, obtained from tensor metadata. |
 | `calls` | Counter | Durable-prefix / durable-failure dispositions in uncached receipts. |
-| `failed_calls` | Counter | Failed cuts by `rl.checkpoint.reason`, whose values are `PrefixCutFailureReason` in `nemo_rl/telemetry/checkpoint.py`; any other reason maps to `other`. |
+| `failed_calls` | Counter | Failed cuts by reason. |
 
-Metric attributes are limited to phase, outcome, control operation and failure
-reason. Actor identity comes from process resources; replica IDs appear only on
-spans, never on metric points. Prepared workload can exceed durable output if a
-write fails. Cached receipt retries do not count calls or cumulative tokens
-again. A call may be attempted in different inventories, so attempt counts are
-not a unique-call cardinality.
+| Attribute | Values | Series |
+|---|---|---|
+| `rl.checkpoint.phase` | the span phases in [span groups](span-groups.md#checkpoint-detail-opt-in), plus the metric-only `prefix.queue`, `prefix.prepared` and `prefix.receipt` | all but `failed_calls` |
+| `rl.checkpoint.control_operation` | `prepare`, `renew`, `status`, `commit`, `retire`, `forget`, `restore`, `resume` | `duration` of `control.collect` and `control.reply` |
+| `rl.checkpoint.outcome` | `completed` / `failed`; on `calls`, `durable_prefix` / `durable_failure` | `duration`, `thread_cpu`, `calls` |
+| `rl.checkpoint.reason` | `PrefixCutFailureReason` in `nemo_rl/algorithms/metric_utils.py`; anything else as `other` | `failed_calls` |
 
-Synchronous thread CPU is measured on the executing thread. Wall minus thread
-CPU can include scheduling, locks, I/O and GIL contention; it cannot identify
-which one occurred. Async Gym/control phases intentionally omit thread CPU,
-because their event-loop thread also executes unrelated coroutines.
+For a slow `gym_parked_seconds`, compare `duration` for `control.collect` against the `gym.*` phases. For a slow cut, compare `prefix.queue`, `prefix.prepare` and `prefix.put`.
+
+- Replica and checkpoint IDs are on spans only, never metric labels; the producing process comes from resource attributes.
+- Prepared rows and bytes count attempts, so they can exceed what became durable; a cached receipt retry is not counted again.
+- Wall time minus thread CPU can be scheduling, locks, I/O or GIL waiting, and cannot say which; async phases report wall time only.
+- `duration` and `thread_cpu` use the same default bucket bounds as the duration histograms above, so every phase under 5 s lands in one bucket; the exponential-histogram setting described there gives them useful percentiles too.
 
 ## Async efficiency metrics (`rl.efficiency.*`)
 

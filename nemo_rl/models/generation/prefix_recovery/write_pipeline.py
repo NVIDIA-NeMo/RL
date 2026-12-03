@@ -25,6 +25,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+from nemo_rl.data_plane.schema import ROUTED_EXPERTS_FIELD
 from nemo_rl.telemetry.checkpoint import (
     checkpoint_details_enabled,
     checkpoint_phase,
@@ -107,6 +108,16 @@ class PrefixWrite:
     @property
     def tokens(self) -> int:
         return sum(record.delta_len for record in self.records)
+
+
+def _route_bytes(attachments: tuple[Any, ...]) -> int:
+    """Bytes of the rows' routed-expert attachments, from tensor metadata only."""
+    return sum(
+        routes.numel() * routes.element_size()
+        for attachment in attachments
+        if attachment is not None
+        and (routes := attachment.get(ROUTED_EXPERTS_FIELD)) is not None
+    )
 
 
 @dataclass(frozen=True)
@@ -292,11 +303,13 @@ class PrefixWritePipeline:
             # it). Its reservation may exceed the buffer; preparation then waits
             # until it is written.
             self._reserve(job, request.payload_bytes, allow_overflow=oversized)
-            record_prefix_batch(
-                request.records,
-                request.attachments,
-                payload_bytes=request.payload_bytes,
-            )
+            if checkpoint_details_enabled():
+                record_prefix_batch(
+                    rows=len(request.records),
+                    delta_positions=request.tokens,
+                    payload_bytes=request.payload_bytes,
+                    route_bytes=_route_bytes(request.attachments),
+                )
             self._prepared.append(job)
         except StopIteration as completed:
             self._finish(job, result=completed.value)

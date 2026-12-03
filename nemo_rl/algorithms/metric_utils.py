@@ -57,6 +57,27 @@ ROLLOUT_CHECKPOINT_ATTEMPT_REASONS: tuple[RolloutCheckpointAttemptReason, ...] =
     get_args(RolloutCheckpointAttemptReason)
 )
 
+#: Why prefix recovery left a model call uncut, shared with the OTel side; not in
+#: ``prefix_recovery/recovery.py``, which imports torch.
+PrefixCutFailureReason = Literal[
+    "uncuttable_request",
+    "observation_error",
+    "missing_output_limit",
+    "zero_generated_tokens",
+    "incomplete_utf8_boundary",
+    "routed_experts_unavailable",
+    "sampler_topk_unavailable",
+    "cut_error",
+    "control_deadline",
+    "no_capture_or_completed_state",
+    "completed_not_staged",
+    "completed_missing_output_limit",
+    "completed_missing_finish_reason",
+]
+PREFIX_CUT_FAILURE_REASONS: tuple[PrefixCutFailureReason, ...] = get_args(
+    PrefixCutFailureReason
+)
+
 
 def rollout_checkpoint_reason_key(reason: RolloutCheckpointAttemptReason) -> str:
     """The one-hot flag key an attempt logs its *reason* under."""

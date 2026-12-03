@@ -15,6 +15,7 @@
 """Checkpoint detail export, gating, workload semantics and failure behavior."""
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -63,7 +64,9 @@ def test_disabled_group_does_not_read_clocks_or_workload(monkeypatch):
     monkeypatch.setattr(checkpoint.time, "thread_time", clock)
     with checkpoint.checkpoint_phase("prefix.prepare", thread_cpu=True):
         pass
-    checkpoint.record_prefix_batch(None, None, payload_bytes=0)
+    checkpoint.record_prefix_batch(
+        rows=1, delta_positions=1, payload_bytes=0, route_bytes=0
+    )
     checkpoint.record_prefix_inventory(None, None)
     assert not clock.mock_calls
 
@@ -163,15 +166,10 @@ def test_sync_decorator_preserves_result_and_metadata(export):
     assert read()["rl.checkpoint.detail.thread_cpu"].data.data_points[0].count == 1
 
 
-def test_prefix_batch_counts_delta_positions_not_cumulative_history(export):
+def test_prefix_batch_records_the_pipeline_counts(export):
     read, _ = export
-    routes = SimpleNamespace(numel=lambda: 40, element_size=lambda: 2)
-    rows = [
-        SimpleNamespace(token_ids_delta=[1, 2, 3]),
-        SimpleNamespace(token_ids_delta=[4]),
-    ]
     checkpoint.record_prefix_batch(
-        rows, [{"routed_experts": routes}, None], payload_bytes=1024
+        rows=2, delta_positions=4, payload_bytes=1024, route_bytes=80
     )
     metrics = read()
     expected = {
@@ -251,8 +249,144 @@ def test_metrics_are_recorded_under_the_phase_context(export, monkeypatch):
     assert recorded == [spans.get_finished_spans()[0].context.span_id]
 
 
+def test_prefix_writer_shutdown_flushes_after_a_detail_metric(export, monkeypatch):
+    """The writer never imports host_memory; shutdown must not import it late."""
+    from nemo_rl.data_plane.prefix_writer_actor import PrefixWriterActor
+
+    with checkpoint.checkpoint_phase("writer.backend_put", thread_cpu=True):
+        pass
+    monkeypatch.delitem(sys.modules, "nemo_rl.telemetry.host_memory", raising=False)
+
+    # Skips __init__, which builds a data-plane client; shutdown needs none.
+    PrefixWriterActor.__new__(PrefixWriterActor).shutdown()
+
+    assert setup_mod.get_telemetry_handle() is None
+    assert "nemo_rl.telemetry.host_memory" not in sys.modules
+
+
+@pytest.mark.nemo_gym
+def test_a_cut_is_one_trace_and_counts_its_workload(export):
+    from opentelemetry import trace
+
+    # Deferred: a Gym-lane helper; the default lane never runs this test.
+    from tests.unit.models.generation.test_vllm_token_capture_hosting import (
+        _batch_worker_fixture,
+    )
+
+    read, spans = export
+    recovery, _, _, inventory = _batch_worker_fixture([2, 3])
+    try:
+        receipt = asyncio.run(recovery.run_cut(inventory))
+        assert all(ack.disposition == "durable_prefix" for ack in receipt.prefixes)
+    finally:
+        recovery.shutdown()
+
+    trace.get_tracer_provider().force_flush()
+    detail = [
+        span
+        for span in spans.get_finished_spans()
+        if span.name.startswith("rl.checkpoint.detail.prefix.")
+    ]
+    (cut,) = [s for s in detail if s.name == "rl.checkpoint.detail.prefix.cut"]
+    assert cut.attributes[checkpoint.CHECKPOINT_ID_ATTR] == inventory.checkpoint_id
+    names = {span.name.removeprefix("rl.checkpoint.detail.") for span in detail}
+    assert {"prefix.prepare", "prefix.write", "prefix.settle"} <= names
+    # Pipeline threads start with an empty context; each phase must reattach
+    # the cut's.
+    assert {span.context.trace_id for span in detail} == {cut.context.trace_id}
+    assert all(span.status.status_code.name != "ERROR" for span in detail)
+
+    metrics = read()
+    durations = metrics["rl.checkpoint.detail.duration"].data.data_points
+    assert not [
+        point
+        for point in durations
+        if point.attributes.get("rl.checkpoint.outcome") == "failed"
+    ]
+    assert checkpoint.CHECKPOINT_ID_ATTR not in {
+        key for point in durations for key in point.attributes
+    }
+    assert any(
+        point.attributes["rl.checkpoint.phase"] == "prefix.queue" for point in durations
+    )
+
+    def total(name):
+        points = metrics[f"rl.checkpoint.detail.{name}"].data.data_points
+        return sum(point.value for point in points)
+
+    assert total("prepared_rows") == 2
+    calls = {
+        point.attributes["rl.checkpoint.outcome"]: point.value
+        for point in metrics["rl.checkpoint.detail.calls"].data.data_points
+    }
+    assert calls == {"durable_prefix": 2}
+    assert total("cumulative_tokens") == 5
+
+
+def test_exporting_run_without_the_group_emits_no_detail(monkeypatch):
+    """The common production case: Lens exports the default groups only."""
+    from nemo.lens import NemoLensConfig, setup_telemetry
+    from opentelemetry import trace
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    register_span_groups()
+    reader, spans = InMemoryMetricReader(), InMemorySpanExporter()
+    handle = setup_telemetry(
+        NemoLensConfig(enabled=True, span_groups="default", exporter="console"),
+        metric_reader=reader,
+        span_exporter=spans,
+    )
+    monkeypatch.setattr(setup_mod, "_TELEMETRY_HANDLE", handle)
+    assert handle.is_exporting
+
+    assert not checkpoint.checkpoint_details_enabled()
+
+    @checkpoint.checkpoint_timed("gym.prepare")
+    async def prepare():
+        return 1
+
+    @checkpoint.checkpoint_timed("prefix.encode")
+    def encode():
+        return 2
+
+    with checkpoint.checkpoint_phase(
+        "control.reply", operation="prepare", instance_id="tools/0"
+    ):
+        assert asyncio.run(prepare()) == 1
+        assert encode() == 2
+    checkpoint.record_checkpoint_queue_wait(0.0)
+    checkpoint.record_prefix_batch(
+        rows=1, delta_positions=1, payload_bytes=8, route_bytes=0
+    )
+    checkpoint.record_prefix_inventory(
+        [SimpleNamespace(disposition="durable_prefix", prefix_token_count=1)],
+        {"cut_error": 1},
+    )
+
+    trace.get_tracer_provider().force_flush()
+    assert not [
+        span.name
+        for span in spans.get_finished_spans()
+        if span.name.startswith("rl.checkpoint.detail.")
+    ]
+    data = reader.get_metrics_data()
+    names = {
+        metric.name
+        for resource in (data.resource_metrics if data else [])
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+    assert not {name for name in names if name.startswith("rl.checkpoint.detail.")}
+
+
 def test_opt_in_detail_group_is_not_added_to_default():
+    """span-groups.md: absent from default and per_step, included in all."""
     assert RLSpanGroup.CHECKPOINT_DETAIL not in RLSpanGroup.resolve("default")
+    assert RLSpanGroup.CHECKPOINT_DETAIL not in RLSpanGroup.resolve("per_step")
+    assert RLSpanGroup.CHECKPOINT_DETAIL in RLSpanGroup.resolve("all")
     assert RLSpanGroup.CHECKPOINT_DETAIL in RLSpanGroup.resolve(
         "default,checkpoint_detail"
     )
