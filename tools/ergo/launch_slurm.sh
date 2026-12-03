@@ -81,8 +81,8 @@ case $MODE in
     ;;
   full80-vllm-async)
     RECIPE=$RECIPES/grpo-ergo-80n4g-gb200-automodel-vllm-async.yaml
-    # Torch dispatcher: no rack-segment placement needed.
-    NODES=80; QOS=normal; TIME=04:00:00
+    # HybridEP: each EP64 group inside one 16-node rack segment.
+    NODES=80; QOS=normal; TIME=04:00:00; SEGMENT=16
     EXTRA="logger.wandb_enabled=true"
     ;;
   full64)

@@ -8,14 +8,14 @@
 #
 # - Training: 64 nodes is the smallest valid size. 32 nodes OOMs in its first step; 48
 #   cannot shard (EP must divide 256 experts, so the FSDP replica count over EP64 must be
-#   a power of two). EP256: one expert per GPU, so experts are not FSDP-sharded. With
-#   EP64 they would be sharded 4-way, and Automodel wraps each experts module whole,
-#   mixing BF16 projections with Ergo's FP32 expert output scales: FSDP rejects that
-#   unit when params are BF16, as they are with optimizer-held FP32 masters. Torch
-#   dispatcher, as in Inkling 2 Small's vLLM recipe, so no rack-segment placement is
-#   needed. TE FusedAdam keeps FP32 master weights as BF16 params + int16 remainders
-#   with BF16 moments (~10 B/param instead of ~16 for torch AdamW with FP32 params):
-#   ~43 GB/GPU of training state instead of ~70.
+#   a power of two). EP64 + HybridEP inside a 16-node rack segment (an EP group never
+#   crosses an NVL72 rack), the 4 segments sharing experts through FSDP over ep_shard=4,
+#   as in the 64-node SGLang recipe. The torch dispatcher all-gathers every EP rank's
+#   tokens and all-reduces the expert output, ~54 GiB per MoE layer at EP64 with
+#   4096-token sequences: it ran out of memory in the first backward. Torch AdamW over
+#   FP32 params (~70 GB/GPU of training state): TE FusedAdam's BF16 params put BF16
+#   expert projections next to Ergo's FP32 expert output scales in the ep_shard FSDP
+#   unit, which FSDP rejects.
 # - Generation: 2 vLLM engines of TP32/EP32 over 8 nodes each (Ergo shards routed experts
 #   by EP when TP > 1), ~69 GB/GPU of BF16 weights; BF16 experts run on Triton
 #   (vllm_kwargs.moe_backend). CUDA graphs stay on: NeMo RL patches Ergo's residual
@@ -76,18 +76,14 @@ policy:
   sequence_packing:
     enabled: false
   optimizer:
-    name: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+    name: torch.optim.AdamW
     kwargs:
       lr: 1.0e-06
       weight_decay: 0.1
       betas: [0.9, 0.95]
-      adam_w_mode: true
-      bias_correction: true
-      master_weights: true
-      master_weight_dtype: torch.float32
-      store_param_remainders: true
-      exp_avg_dtype: torch.bfloat16
-      exp_avg_sq_dtype: torch.bfloat16
+      eps: 1.0e-08
+      foreach: false
+      fused: false
   scheduler:
   - name: torch.optim.lr_scheduler.LinearLR
     kwargs:
@@ -101,8 +97,8 @@ policy:
   - milestones:
     - 5
   automodel_cfg:
-    # 256 experts / 256 ranks = 1 expert per GPU (no expert FSDP sharding).
-    expert_parallel_size: 256
+    # 256 experts / 64 ranks = 4 experts per GPU, FSDP-sharded 4-way across segments.
+    expert_parallel_size: 64
     activation_checkpointing: true
     moe_parallelizer:
       # Free each block's all-gathered weights after its forward. Automodel's MoE default
@@ -125,7 +121,9 @@ policy:
         linear: torch
         rms_norm: torch
         experts: torch_mm
-        dispatcher: torch
+        dispatcher: hybridep
+        # Presize HybridEP buffers so they never regrow mid-run ("Failed to create QP").
+        dispatcher_hybridep_max_tokens_per_rank: 4096
         rope_fusion: false
   generation:
     max_new_tokens: 3072
@@ -175,3 +173,6 @@ logger:
 cluster:
   gpus_per_node: 4
   num_nodes: 80
+  # Place training workers by 16-node NVLink segment so each EP64 group stays in one
+  # rack; the 16 vLLM nodes take the remaining segment.
+  segment_size: 16
