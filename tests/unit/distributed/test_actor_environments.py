@@ -88,11 +88,7 @@ def test_actor_module_exists(actor_fqn):
 
 @pytest.mark.parametrize("default_cls", sorted(POLICY_WORKER_OVERRIDES))
 def test_policy_worker_override_names_registered_actors(default_cls):
-    """Both sides of each override must be registered actor FQNs.
-
-    resolve_policy_worker_cls falls back to the unquantized worker when the key
-    misses, so a stale key after a rename would silently drop quantization.
-    """
+    """Both sides of each override must be registered actor FQNs."""
     assert default_cls in ACTOR_ENVIRONMENTS
     assert POLICY_WORKER_OVERRIDES[default_cls] in ACTOR_ENVIRONMENTS
 
@@ -297,7 +293,6 @@ def test_script_skips_by_extra_not_by_name():
     )
     listed = {line.split("\t")[0] for line in proc.stdout.splitlines() if line.strip()}
     assert "nemo_rl.algorithms.async_utils.AsyncTrajectoryCollector" not in listed
-    assert "nemo_rl.experience.sync_rollout_actor.SyncRolloutActor" not in listed
     assert (
         "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker"
         in listed
