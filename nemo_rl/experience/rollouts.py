@@ -23,7 +23,7 @@ import statistics
 import uuid
 import warnings
 from collections import defaultdict
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -79,8 +79,9 @@ from nemo_rl.environments.nemotron_utils import (
     verify_static_video_media_alignment,
 )
 from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
-from nemo_rl.experience.failures import GymRowFailure
+from nemo_rl.experience.failures import GymRowFailure, UnsupportedOutputCap
 from nemo_rl.experience.interfaces import (
+    FAILURE_KIND,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
@@ -412,6 +413,38 @@ def _add_r3_fallback_metrics(
     )
 
 
+def _output_caps(
+    extra_env_info: list[Any] | None, policy_generation: GenerationInterface
+) -> list[int | None] | None:
+    """Return per-sample ``max_new_tokens_for_sample`` caps, or None when no row sets one."""
+    if extra_env_info is None:
+        return None
+    caps = [
+        info.get("max_new_tokens_for_sample") if isinstance(info, dict) else None
+        for info in extra_env_info
+    ]
+    if all(cap is None for cap in caps):
+        return None
+    generation_config = getattr(policy_generation, "cfg", None) or {}
+    if generation_config.get("backend") != "vllm":
+        raise UnsupportedOutputCap(
+            "Per-sample max_new_tokens_for_sample caps are only supported by the "
+            "vLLM generation backend."
+        )
+    return caps
+
+
+def _attach_output_caps(
+    generation_input_data: BatchedDataDict[GenerationDatumSpec],
+    batch: BatchedDataDict[DatumSpec],
+    policy_generation: GenerationInterface,
+) -> None:
+    """Forward per-sample ``extra_env_info["max_new_tokens_for_sample"]`` caps to generation."""
+    caps = _output_caps(batch.get("extra_env_info"), policy_generation)
+    if caps is not None:
+        generation_input_data["max_new_tokens_for_sample"] = caps
+
+
 def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
     """Return True for samples the environment asks GRPO to mask from loss.
 
@@ -424,6 +457,24 @@ def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
     """
     return torch.tensor(
         [mask_sample_flagged(extra) for extra in extras], dtype=torch.bool
+    )
+
+
+def infra_failure_flags(
+    extras: Iterable[dict[str, Any] | None], policy_failure_kinds: Collection[str]
+) -> torch.Tensor:
+    """True for each ``mask_sample`` sample whose ``failure_kind`` is missing or not in ``policy_failure_kinds``.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    extras = [extra or {} for extra in extras]
+    masked = _mask_sample_flags(extras).tolist()
+    return torch.tensor(
+        [
+            is_masked and extra.get(FAILURE_KIND) not in policy_failure_kinds
+            for is_masked, extra in zip(masked, extras)
+        ],
+        dtype=torch.bool,
     )
 
 
@@ -681,6 +732,7 @@ def generate_responses(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Always use synchronous generation
     generation_outputs = policy_generation.generate(
@@ -766,6 +818,7 @@ async def generate_responses_async(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Check if this is a supported inference engine with async generation enabled.
     # SGLang exposes ``sglang_cfg`` and gates on ``use_async_rollouts``;
@@ -1293,6 +1346,7 @@ async def async_generate_response_for_sample_turn(
     *,
     sample_multimodal_data: dict[str, Any] | None = None,
     deduplicate_multimodal_data: bool = False,
+    sample_extra_env_info: dict[str, Any] | None = None,
 ) -> tuple[list[dict], torch.Tensor, torch.Tensor, dict[str, float]]:
     """Generate a response for a single sample's turn using async generation.
 
@@ -1306,6 +1360,8 @@ async def async_generate_response_for_sample_turn(
         sample_multimodal_data: vLLM-ready media fields for this sample.
         deduplicate_multimodal_data: Avoid sending both vLLM-ready and policy-ready
             media through the async generation boundary.
+        sample_extra_env_info: Environment metadata for this sample; carries the
+            optional ``max_new_tokens_for_sample`` cap.
 
     Returns:
         Tuple of (updated_message_log, generated_tokens, input_lengths, generation_metrics)
@@ -1335,6 +1391,7 @@ async def async_generate_response_for_sample_turn(
         {
             "message_log": batch_message_logs,
             "stop_strings": [sample_stop_strings],
+            "extra_env_info": [sample_extra_env_info],
         }
     )
     for key, value in (sample_multimodal_data or {}).items():
@@ -1453,6 +1510,7 @@ async def run_sample_multi_turn_rollout(
                 greedy=greedy,
                 sample_multimodal_data=turn_multimodal_data,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
+                sample_extra_env_info=current_extra_env_info,
             )
             current_message_log = updated_message_log
 
@@ -1475,6 +1533,8 @@ async def run_sample_multi_turn_rollout(
                     per_worker_token_counts.get(worker_idx, 0) + gen_token_count
                 )
 
+        except UnsupportedOutputCap:
+            raise
         except Exception as e:
             print(f"Error generating response for sample {sample_idx}: {e}")
             break
@@ -1693,6 +1753,8 @@ async def _run_multi_turn_rollout_async(
 ) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
     """Run one native rollout batch and retain metrics at sample granularity."""
     batch_size = len(input_batch["message_log"])
+    # Reject unsupported caps before any generation starts.
+    _output_caps(input_batch["extra_env_info"], policy_generation)
 
     sample_initial_states = []
     for i in range(batch_size):
@@ -2737,6 +2799,7 @@ async def run_async_nemo_gym_rollout(
     length_penalty_config: LengthPenaltyConfig | dict[str, Any] | None = None,
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     mask_env_flagged_samples: bool = True,
+    policy_failure_kinds: Collection[str] | None = None,
     returns_entire_batch: bool = False,
     routing_group_size: Optional[int] = None,
     sampling_params: Optional[GenerationSamplingParams] = None,
@@ -2774,6 +2837,10 @@ async def run_async_nemo_gym_rollout(
         thinking_tags: Optional opening and closing tags used by thinking penalties.
         mask_env_flagged_samples: Whether to carry env-driven ``mask_sample``
             flags in the rollout batch for loss masking.
+        policy_failure_kinds: Under ``grpo.masked_reward_policy: exclude_infra``,
+            the ``grpo.policy_failure_kinds``: every other env-masked sample
+            gets a dataset weight of 0 (see ``infra_failure_flags``). ``None``
+            leaves the weights alone.
         returns_entire_batch: Whether to treat the input as one potentially
             heterogeneous group. This requires ``num_generations`` to equal the
             batch size and is used by synchronous callers.
@@ -2967,6 +3034,7 @@ async def run_async_nemo_gym_rollout(
                         length_penalty_config=length_penalty_config,
                         thinking_tags=thinking_tags,
                         mask_env_flagged_samples=mask_env_flagged_samples,
+                        policy_failure_kinds=policy_failure_kinds,
                         group_size=identity_num_generations,
                         multi_harness=shard_set.multi_harness,
                     )
@@ -3012,6 +3080,7 @@ def run_nemo_gym_rollout_sync(
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     sampling_params: Optional[GenerationSamplingParams] = None,
     mask_env_flagged_samples: bool = True,
+    policy_failure_kinds: Collection[str] | None = None,
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
     skip_token_capture: bool = False,
@@ -3050,6 +3119,7 @@ def run_nemo_gym_rollout_sync(
             validation passes its own profile explicitly.
         mask_env_flagged_samples: Whether to carry env-driven ``mask_sample``
             flags in the rollout batch for loss masking.
+        policy_failure_kinds: See :func:`run_async_nemo_gym_rollout`.
         deduplicate_multimodal_data: Omit initial policy-ready media from the
             remote Gym return and restore it from the input batch.
         debug_payload_metrics: Emit exact Gym Ray-boundary media payload metrics.
@@ -3089,6 +3159,7 @@ def run_nemo_gym_rollout_sync(
             length_penalty_config=length_penalty_config,
             thinking_tags=thinking_tags,
             mask_env_flagged_samples=mask_env_flagged_samples,
+            policy_failure_kinds=policy_failure_kinds,
             returns_entire_batch=True,
             sampling_params=sampling_params,
             deduplicate_multimodal_data=deduplicate_multimodal_data,
@@ -3322,6 +3393,7 @@ def _postprocess_single_nemo_gym_group(
     length_penalty_config: LengthPenaltyConfig | dict[str, Any] | None = None,
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     mask_env_flagged_samples: bool = True,
+    policy_failure_kinds: Collection[str] | None = None,
     group_size: Optional[int] = None,
     multi_harness: MultiHarnessRoutes | None = None,
 ) -> NemoGymRolloutResult:
@@ -3581,6 +3653,17 @@ def _postprocess_single_nemo_gym_group(
         final_batch[MASK_SAMPLE] = _mask_sample_flags(
             result["full_result"] for result in results
         )
+        if policy_failure_kinds is not None:
+            # exclude_infra: dataset weight 0 (see infra_failure_flags).
+            infra_failure = infra_failure_flags(
+                (result["full_result"] for result in results), policy_failure_kinds
+            )
+            loss_multiplier = torch.as_tensor(final_batch["loss_multiplier"]).clone()
+            loss_multiplier[infra_failure] = 0
+            final_batch["loss_multiplier"] = loss_multiplier
+            rollout_metrics["infra_failure_sample_rate"] = (
+                infra_failure.float().mean().item()
+            )
     if env_rewards is not None:
         final_batch["env_reward"] = env_rewards
 

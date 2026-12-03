@@ -23,7 +23,7 @@ import threading as _threading
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from numbers import Integral, Real
@@ -43,12 +43,16 @@ from typing import (
 import ray
 
 from nemo_rl.algorithms.async_utils.interfaces import ReplayBufferProtocol
+from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    validate_logical_owner_metadata,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.schema import (
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_FIELD,
+    has_logical_owners,
 )
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_TASK_INDEX_KEY,
@@ -159,13 +163,12 @@ def validate_forest_checkpoint_metadata(
     metadata: DataPlaneCheckpointMetadata,
     *,
     forest_training: bool,
-    execution_row_multiple: int | None,
 ) -> None:
-    """Reject changes to the interpretation or padding of restored rollout rows."""
+    """Reject changes to the interpretation or padding of restored rows."""
     schema = metadata.get("rollout_recovery_schema_version")
     if forest_training and type(schema) is int and schema < 5:
         raise ValueError(
-            "forest_training needs rollout recovery schema >= 5; "
+            "token_capture.forest.enabled needs rollout recovery schema >= 5; "
             f"checkpoint has schema {schema}. Start a fresh run."
         )
     if "forest_training" not in metadata:
@@ -173,7 +176,7 @@ def validate_forest_checkpoint_metadata(
         if forest_training or (type(schema) is int and schema >= 5):
             raise ValueError(
                 "Checkpoint is missing forest_training compatibility metadata; "
-                f"schema={schema!r}, current forest_training={forest_training}. "
+                f"schema={schema!r}, current token_capture.forest.enabled={forest_training}. "
                 "Start a fresh run."
             )
         return
@@ -184,14 +187,22 @@ def validate_forest_checkpoint_metadata(
             f"saved={saved_mode!r}, current={forest_training}"
         )
     saved_multiple = metadata.get("forest_execution_row_multiple")
+    if forest_training and type(saved_multiple) is int and saved_multiple > 1:
+        raise ValueError(
+            "Checkpoint was saved with per-group Forest padding (row multiple "
+            f"{saved_multiple}); Forest now pads once per training batch and "
+            "cannot resume it. Start a fresh run."
+        )
+    # Forest groups publish unpadded (multiple 1); non-Forest records none.
+    current_multiple = 1 if forest_training else None
     if (
         "forest_execution_row_multiple" not in metadata
         or (forest_training and (type(saved_multiple) is not int or saved_multiple < 1))
-        or saved_multiple != execution_row_multiple
+        or saved_multiple != current_multiple
     ):
         raise ValueError(
             "Checkpoint forest execution padding mismatch: "
-            f"saved={saved_multiple!r}, current={execution_row_multiple!r}"
+            f"saved={saved_multiple!r}, current={current_multiple!r}"
         )
 
 
@@ -1173,6 +1184,7 @@ class TQReplayBuffer:
         pad_value_dict: Mapping[str, int],
         include_message_violation_fields: bool,
         per_token_multimodal_fields: tuple[str, ...] = (),
+        policy_failure_kinds: Collection[str] | None = None,
         staging_partition_id: Optional[str] = None,
         require_routed_experts: bool = False,
     ):
@@ -1181,6 +1193,8 @@ class TQReplayBuffer:
         self._pad_value_dict = dict(pad_value_dict)
         self._include_message_violation_fields = include_message_violation_fields
         self._per_token_multimodal_fields = per_token_multimodal_fields
+        # grpo.masked_reward_policy=exclude_infra only; see record_to_train_batch.
+        self._policy_failure_kinds = policy_failure_kinds
         # Token-capture mode only: the staging partition whose per-call delta
         # rows `remove` must clear alongside the canonical rows. None on the
         # legacy path.
@@ -1197,9 +1211,9 @@ class TQReplayBuffer:
         self._rollout_ids_list: list[Optional[list[str]]] = []
         self._staging_keys_list: list[Optional[list[str]]] = []
         self._data_plane_checkpoint_barrier: Optional[DataPlaneCheckpointBarrier] = None
-        self._post_write_enricher: Optional[
+        self._post_write_enrichers: list[
             Callable[[KVBatchMeta, Optional[dict[str, Any]]], Awaitable[KVBatchMeta]]
-        ] = None
+        ] = []
         # Sampler selection removes ready slots from the live replay index but
         # deliberately leaves their rows in TQ until optimizer completion.
         # Retain their metadata here so a periodic checkpoint can make an open
@@ -1226,14 +1240,14 @@ class TQReplayBuffer:
             raise RuntimeError("data-plane checkpoint barrier is not configured")
         return self._data_plane_checkpoint_barrier
 
-    def set_post_write_enricher(
+    def add_post_write_enricher(
         self,
         enricher: Callable[
             [KVBatchMeta, Optional[dict[str, Any]]], Awaitable[KVBatchMeta]
         ],
     ) -> None:
-        """Install the required enrichment stage run before slots become ready."""
-        self._post_write_enricher = enricher
+        """Append a required enrichment stage run, in order, before slots become ready."""
+        self._post_write_enrichers.append(enricher)
 
     @property
     def group_ids(self) -> tuple[str, ...]:
@@ -1319,7 +1333,23 @@ class TQReplayBuffer:
             pad_value_dict=self._pad_value_dict,
             include_message_violation_fields=self._include_message_violation_fields,
             per_token_multimodal_fields=self._per_token_multimodal_fields,
+            policy_failure_kinds=self._policy_failure_kinds,
         )
+        rollout_metrics = dict(record.rollout_metrics)
+        if self._policy_failure_kinds is not None:
+            from nemo_rl.experience.rollouts import infra_failure_flags
+
+            # grpo.masked_reward_policy=exclude_infra: the same rows
+            # record_to_train_batch just gave a sample_mask of 0.
+            rollout_metrics["infra_failure_sample_rate"] = (
+                infra_failure_flags(
+                    (c.env_extras for c in record.completions),
+                    self._policy_failure_kinds,
+                )
+                .float()
+                .mean()
+                .item()
+            )
         sample_ids, fields, tags = pack_payload(
             train_batch,
             weight_version=start_weight_version,
@@ -1353,19 +1383,17 @@ class TQReplayBuffer:
                     sample_ids=list(sample_ids),
                     fields=list(fields.keys()),
                     sequence_lengths=[int(s) for s in lengths.tolist()],
-                    extra_info={ROLLOUT_METRICS: [dict(record.rollout_metrics)]},
+                    extra_info={ROLLOUT_METRICS: [rollout_metrics]},
                     tags=[dict(t) for t in tags],
                 )
 
-                if self._post_write_enricher is not None:
-                    try:
-                        meta = await self._post_write_enricher(
-                            meta, record.extra_env_info
-                        )
-                    except Exception as error:
-                        raise PostWriteEnrichmentError(
-                            f"post-write enrichment failed for group_id={group_id!r}"
-                        ) from error
+                try:
+                    for enricher in self._post_write_enrichers:
+                        meta = await enricher(meta, record.extra_env_info)
+                except Exception as error:
+                    raise PostWriteEnrichmentError(
+                        f"post-write enrichment failed for group_id={group_id!r}"
+                    ) from error
 
                 try:
                     idx = self._group_ids.index(group_id)
@@ -1515,9 +1543,10 @@ class TQReplayBuffer:
                     f"provided={sorted(provided_staging_keys)!r}, "
                     f"planned={sorted(plan_cleanup_keys)!r}"
                 )
-        if self._post_write_enricher is not None:
+        if self._post_write_enrichers:
             try:
-                meta = await self._post_write_enricher(meta, extra_env_info)
+                for enricher in self._post_write_enrichers:
+                    meta = await enricher(meta, extra_env_info)
             except Exception as error:
                 raise PostWriteEnrichmentError(
                     f"post-write enrichment failed for group_id={group_id!r}"
@@ -1892,12 +1921,6 @@ class TQReplayBuffer:
                 sample_ids), disagrees with the native TQ snapshot, or exceeds
                 ``max_groups``.
         """
-        # Defer to avoid the SC setup -> replay buffer import cycle.
-        from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
-            has_logical_owners,
-            validate_logical_owner_metadata,
-        )
-
         if self.meta_list or self._group_ids or self._training_claims:
             raise RuntimeError(
                 "Replay-buffer checkpoint loading requires an empty local buffer"

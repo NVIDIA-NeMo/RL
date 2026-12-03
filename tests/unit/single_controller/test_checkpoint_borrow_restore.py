@@ -39,7 +39,10 @@ from nemo_rl.algorithms.single_controller import (
     RolloutRuntimeState,
     SingleControllerActor,
 )
-from nemo_rl.algorithms.single_controller_utils.config import RolloutRecoveryConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    RolloutRecoveryConfig,
+    TokenCaptureConfig,
+)
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.failures import RolloutDataFailure
@@ -177,6 +180,7 @@ def _manager(
     manager._stats = RolloutStats()
     manager._filter_zero_variance_groups = False
     manager._masked_reward_policy = None
+    manager._policy_failure_kinds = None
     manager._overlong_filtering = False
     manager._step_rewards = {}
     manager._canonical_groups_finalized = 0
@@ -246,7 +250,7 @@ def _controller(
             save=CheckpointSaveConfig.model_construct(),
             load=CheckpointLoadConfig.model_construct(load_replay_buffer=True),
         ),
-        token_capture=SimpleNamespace(enabled=False, forest_training=False),
+        token_capture=TokenCaptureConfig(),
         loss_fn=SimpleNamespace(resolved_normalization="global_token_mean"),
     )
     controller._dataloader = loader
