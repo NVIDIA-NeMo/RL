@@ -43,11 +43,15 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
     create_advantage_estimator,
 )
+from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    build_logical_owner_batch,
+)
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     _apply_async_sample_masks,
     _binary_participation,
     _clip_grpo_advantages,
+    _votes_by_dataset_weight,
     compute_and_apply_seq_logprob_error_masking,
     scale_rewards,
 )
@@ -70,10 +74,6 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     TrainChunk,
     make_debug_writer,
 )
-from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
-    build_logical_owner_batch,
-    has_logical_owners,
-)
 from nemo_rl.algorithms.single_controller_utils.utils import (
     AdvantagePartial,
     RewardPartial,
@@ -91,6 +91,7 @@ from nemo_rl.data_plane.schema import (
     INPUT_IDS,
     INPUT_LENGTHS,
     SAMPLER_TOPK_FIELDS,
+    has_logical_owners,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
@@ -660,19 +661,13 @@ class AdvantageComputer:
                 ),
             )
         mask = token_mask * final_sample_mask.unsqueeze(-1)
-        # Statistics participation is binary and independent of the loss
-        # weights (grpo._binary_participation). ``include`` lets every row with
-        # a nonzero data-plane sample_mask vote, so token-capture placeholders
-        # and datums with a dataset-level loss_multiplier of 0 never do; the
-        # legacy and TransferQueue loops read the same dataset weight
-        # (grpo._include_valid_mask), so every trainer normalizes over the same
-        # rows. ``exclude`` lets the rows with a nonzero final loss weight vote.
+        # Binary participation (grpo._binary_participation): include and
+        # exclude_infra vote by dataset weight, as the other trainers do
+        # (grpo._include_valid_mask); exclude by the final loss weight. See
+        # "Masked rewards in advantage statistics" in docs/guides/grpo.md.
         # PPO's GAE ignores valid_mask.
         participation = final_sample_mask
-        if (
-            not cfg.is_ppo
-            and cast(GRPOConfig, cfg.algo).masked_reward_policy == "include"
-        ):
+        if not cfg.is_ppo and _votes_by_dataset_weight(cast(GRPOConfig, cfg.algo)):
             participation = sample_mask
         advantage_valid_mask = _binary_participation(participation)
 

@@ -104,7 +104,7 @@ async_rl:
     max_skipped_prompts: 0
     # CONSECUTIVE prompts allowed to exhaust their infra budget and be dropped; any
     # committed rollout resets the count. Must stay 0 on a PPO run without
-    # token_capture.forest_training: a drop shortens the step, and the critic shards it
+    # token_capture.forest.enabled: a drop shortens the step, and the critic shards it
     # against the configured value.train_global_batch_size rather than its actual size,
     # so _validate_algo_settings rejects a non-zero budget. A Forest PPO critic trains on
     # the step's actual row count.
@@ -318,9 +318,13 @@ data_plane:
 token_capture:
   enabled: false
   # Optional multi-path reconstruction; one reward per rollout, GAE per row.
-  forest_training: false
-  # returned_history (default) or all_captured, including discarded attempts.
-  selection_policy: returned_history
+  # The other forest keys apply only with enabled: true.
+  forest:
+    enabled: false
+    # returned_history (default) or all_captured, including discarded attempts.
+    selection_policy: returned_history
+    # Segments the token penalties check: scored_segment or all_segments.
+    penalty_scope: scored_segment
   staging_partition: rollout_staging
 
 # Target recovery boundary for unfinished token-capture groups. "prefix" also

@@ -765,6 +765,8 @@ class PolicyConfig(TypedDict):
     logprob_batch_size: NotRequired[int]
     # If set, log probability computation is chunked along the sequence dimension to avoid GPU OOM (especially during backward pass).
     # Within each chunk loop, logits casting (from float16/bfloat16 to float32) is done to prevent holding the entire float32 logits tensor in memory.
+    # Exception: Megatron training with top-k/top-p filtering that the trainer recomputes (no sampler replay) still takes one full-size float32 copy of the logits.
+    # Chunking then bounds only the all-to-all, filter and softmax temporaries.
     # If None, chunking is disabled and the full sequence is processed at once.
     logprob_chunk_size: NotRequired[int | None]
     generation: NotRequired[GenerationConfig]
@@ -812,8 +814,8 @@ class PolicyConfig(TypedDict):
 
     is_vlm: NotRequired[bool]
 
-    # FQN of a worker extension class to use instead of the resolved default
-    # policy worker. Must be a subclass of the resolved worker and cannot be
-    # combined with quant_cfg. Its runtime environment must already be in
-    # ACTOR_ENVIRONMENT_REGISTRY.
+    # FQN of a worker extension class to use instead of the backend default.
+    # Must subclass the backend worker and be in ACTOR_ENVIRONMENT_REGISTRY.
+    # With quant_cfg, this must name the backend's ModelOpt worker; when unset,
+    # it is filled automatically with a warning.
     worker_extension_cls_fqn: NotRequired[str | None]
