@@ -1322,7 +1322,8 @@ class AsyncNemoGymRolloutImpl:
         group_id = template_row.get(NEMO_GYM_GROUP_ID_KEY) or uuid.uuid4().hex
         if prompt_group_affinity_enabled(self._generation_config):
             # Gym's model server sends the calls that share this key to one frontend.
-            template_row[NEMO_GYM_MODEL_SAMPLING_KEY]["endpoint_key"] = group_id
+            sampling: dict[str, Any] = template_row[NEMO_GYM_MODEL_SAMPLING_KEY]
+            sampling["endpoint_key"] = group_id
         group_attempt = template_row.get(NEMO_GYM_GROUP_ATTEMPT_KEY, 0)
         if (
             not isinstance(group_attempt, int)
