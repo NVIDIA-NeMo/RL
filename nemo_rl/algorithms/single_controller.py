@@ -1520,34 +1520,6 @@ class SingleControllerActor:
                 else:
                     actor_reusable = True
 
-                zero_variance = (
-                    not finalized.dropped
-                    and self._rollout_manager._is_zero_variance_finalized(finalized)
-                )
-                # The committed FinalizedGroup carries the verdict back to the
-                # dispatch loop so it is classified once, not recomputed there.
-                finalized.zero_variance = zero_variance
-                has_verified_rows = not finalized.dropped and finalized.meta is not None
-                counts = (
-                    self._valid_fraction_counts(finalized)
-                    if has_verified_rows
-                    else None
-                )
-                pass_rate_rejected = False
-                if (
-                    has_verified_rows
-                    and counts is None
-                    and self._dynamic_sampling_enabled
-                ):
-                    try:
-                        pass_rate_rejected = self._rollout_manager.pass_rate_rejects(
-                            finalized
-                        )
-                    except NonBinaryPassRateReward:
-                        await self._cleanup_known_finalization_request_unlocked(
-                            cut, request
-                        )
-                        raise
                 if finalized.dropped:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
@@ -1563,8 +1535,8 @@ class SingleControllerActor:
                         f"({finalized.drop_reason or 'unspecified reason'})",
                         flush=True,
                     )
-                    committed = False
-                elif finalized.meta is None:
+                    return None
+                if finalized.meta is None:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
                             cut, request
@@ -1578,7 +1550,12 @@ class SingleControllerActor:
                         "finalizer returned no metadata for non-dropped group "
                         f"{request.group_id}"
                     )
-                elif counts is not None:
+                # The pump reports zero variance even for a group below the valid-fraction bar.
+                zero_variance = self._rollout_manager._is_zero_variance_finalized(
+                    finalized
+                )
+                finalized.zero_variance = zero_variance
+                if (counts := self._valid_fraction_counts(finalized)) is not None:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
                             cut, request
@@ -1593,7 +1570,7 @@ class SingleControllerActor:
                     lineage_group_id, replacement_step = self._substitute_dropped_group(
                         cut, replacement, target_step
                     )
-                    rejected = BelowValidFractionGroup(
+                    return BelowValidFractionGroup(
                         replacement=replacement,
                         lineage_group_id=lineage_group_id,
                         target_step=replacement_step,
@@ -1602,8 +1579,18 @@ class SingleControllerActor:
                         valid_count=counts[0],
                         total_count=counts[1],
                     )
-                    committed = False
-                elif self._dynamic_sampling_enabled and (
+
+                try:
+                    pass_rate_rejected = (
+                        self._dynamic_sampling_enabled
+                        and self._rollout_manager.pass_rate_rejects(finalized)
+                    )
+                except NonBinaryPassRateReward:
+                    await self._cleanup_known_finalization_request_unlocked(
+                        cut, request
+                    )
+                    raise
+                if self._dynamic_sampling_enabled and (
                     zero_variance or pass_rate_rejected
                 ):
                     try:
@@ -1642,7 +1629,6 @@ class SingleControllerActor:
                         zero_variance=zero_variance,
                         pass_rate_rejected=pass_rate_rejected,
                     )
-                    committed = False
                 else:
                     extra_env_info: dict[str, Any] = {}
                     if request.attribution_key is not None:
@@ -1722,13 +1708,12 @@ class SingleControllerActor:
                     self._rollout_runtime.finalizer_rewards_by_group[
                         request.group_id
                     ] = list(finalized.reward_observations)
-                    committed = True
         finally:
             self._active_finalizers -= 1
             if actor_reusable or not rpc_submitted:
                 self._available_finalizers.put_nowait(actor)
         finalize_total_ms = (time.perf_counter() - finalize_start) * 1000.0
-        if not committed:
+        if rejected is not None:
             return rejected
         finalized.metrics.update(
             {
