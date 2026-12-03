@@ -326,6 +326,7 @@ class TestIPCWeightSynchronizer:
         gen = _mock_generation()
         gen.prepare_for_generation.side_effect = [True, generation_ready]
         sync = IPCWeightSynchronizer(policy, gen)
+        sync._stale = False  # A failed transfer must invalidate a prior refit.
 
         with pytest.raises(RuntimeError, match="IPC transfer exploded"):
             sync.sync_weights()

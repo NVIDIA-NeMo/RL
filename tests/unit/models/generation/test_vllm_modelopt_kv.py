@@ -352,7 +352,11 @@ def _distributed_refit_worker(
                 True
             ]  # Both ranks recapture, even when only rank 0 changed.
         else:
-            with pytest.raises((RuntimeError, ValueError)):
+            # Rank 1 must receive the remote failure, not a Gloo timeout.
+            with pytest.raises(
+                (RuntimeError, ValueError),
+                match=None if rank == 0 else "another rollout rank",
+            ):
                 refit()
             assert not callbacks
             assert entered is (case != "pre")
