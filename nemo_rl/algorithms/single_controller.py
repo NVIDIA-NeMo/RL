@@ -70,10 +70,7 @@ from ray.exceptions import RayActorError
 from wandb import Table
 
 from nemo_rl.algorithms import opd as opd_module
-from nemo_rl.algorithms.adaptive_inflight import (
-    AdaptiveInflight,
-    AdaptiveReplayCapacity,
-)
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflight
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     CHECKPOINT_MUTATION_KINDS,
     CheckpointMutationKind,
@@ -366,7 +363,6 @@ class SingleControllerActor:
     # rather than raising out of the training loop.
     _tracer: Any = None
 
-    _adaptive_inflight: AdaptiveInflight | None = None
     # Same again: the train pump asks whether the run is simulated on every
     # step, and ``None`` is the training-run answer, so a controller built
     # without __init__ (the test stubs) trains rather than raises.
@@ -805,19 +801,17 @@ class SingleControllerActor:
         self._buffer_capacity: asyncio.Semaphore
         adaptive_cfg = self._async_cfg.adaptive_inflight
         if adaptive_cfg is not None and adaptive_cfg.enabled:
-            adaptive = AdaptiveInflight(
-                adaptive_cfg, restarting=actor_args.last_checkpoint_path is not None
-            )
             metadata = data_plane_checkpoint_metadata or {}
-            adaptive.restore_generation_limit(metadata.get("adaptive_generation_limit"))
-            replay = adaptive.startup_replay_capacity(
+            adaptive = AdaptiveInflight(
+                adaptive_cfg,
+                restarting=actor_args.last_checkpoint_path is not None,
                 batch_groups=self._algo_cfg.num_prompts_per_step,
-                maximum=self._async_cfg.max_buffered_rollouts,
+                max_replay_groups=self._async_cfg.max_buffered_rollouts,
+                saved_generation_limit=metadata.get("adaptive_generation_limit"),
                 saved_replay_capacity=metadata.get("adaptive_replay_capacity"),
             )
-            self._adaptive_inflight = adaptive
-            self._buffer_capacity = replay
-            self._rollout_runtime.adaptive_limits = adaptive.limit, replay.limit
+            self._rollout_runtime.adaptive_inflight = adaptive
+            self._buffer_capacity = adaptive.replay_capacity
         else:
             self._buffer_capacity = asyncio.Semaphore(
                 self._async_cfg.max_buffered_rollouts
@@ -1877,8 +1871,9 @@ class SingleControllerActor:
 
     # ── the three pumps + the inline advantage stage ───────────────────────
     def _rollout_capacity(self) -> int:
-        if self._adaptive_inflight is not None:
-            return self._adaptive_inflight.effective_limit
+        adaptive = self._rollout_runtime.adaptive_inflight
+        if adaptive is not None:
+            return adaptive.effective_limit
         return self._async_cfg.max_inflight_prompts
 
     async def _rollout_pump(self) -> None:
@@ -1910,7 +1905,7 @@ class SingleControllerActor:
         Once every epoch is done, whatever is left in the spare pool is dispatched as
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
-        sem = self._adaptive_inflight or asyncio.Semaphore(
+        sem = self._rollout_runtime.adaptive_inflight or asyncio.Semaphore(
             self._async_cfg.max_inflight_prompts
         )
         self._rollout_exhausted.clear()
@@ -2908,7 +2903,7 @@ class SingleControllerActor:
             else {}
         )
 
-        adaptive = self._adaptive_inflight
+        adaptive = self._rollout_runtime.adaptive_inflight
         cold_fill = True
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
@@ -3893,10 +3888,6 @@ class SingleControllerActor:
                     and not cold_fill
                     and not skipped_step
                 ):
-                    if not isinstance(self._buffer_capacity, AdaptiveReplayCapacity):
-                        raise RuntimeError(
-                            "Adaptive generation requires a replay capacity budget"
-                        )
                     step_metrics.update(
                         adaptive.observe_step(
                             wait_seconds=wait_seconds,
@@ -3906,12 +3897,7 @@ class SingleControllerActor:
                             committed_total=self._rollout_manager.stats.committed,
                             zero_variance_total=self._rollout_manager.stats.zero_variance_groups,
                             trained_groups=groups_dispatched,
-                            replay_capacity=self._buffer_capacity,
                         )
-                    )
-                    self._rollout_runtime.adaptive_limits = (
-                        adaptive.limit,
-                        self._buffer_capacity.limit,
                     )
                 self._rollout_snapshots.end_optimizer_commit()
                 dropped_prompt_groups = self._rollout_runtime.batch_shortfall.get(
@@ -4905,7 +4891,7 @@ class SingleControllerActor:
             metrics["vllm_requests_waiting"] = sum(waiting.values())
         if kv_usage:
             metrics["vllm_kv_cache_usage_mean"] = statistics.mean(kv_usage.values())
-        adaptive = self._adaptive_inflight
+        adaptive = self._rollout_runtime.adaptive_inflight
         if adaptive is not None and adaptive.config.max_mean_kv_cache_usage is not None:
             # A missing or invalid replica can make a partial fleet look artificially idle.
             complete = len(kv_usage) == cast(VllmGeneration, self._gen).dp_size and all(

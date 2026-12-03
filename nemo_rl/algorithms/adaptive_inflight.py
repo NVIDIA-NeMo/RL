@@ -170,12 +170,46 @@ class _RestartGenerationRamp:
 class AdaptiveInflight:
     """One event-loop-local admission gate shared by rollout and trainer pumps."""
 
-    def __init__(self, config: AdaptiveInflightConfig, *, restarting: bool) -> None:
+    def __init__(
+        self,
+        config: AdaptiveInflightConfig,
+        *,
+        restarting: bool,
+        batch_groups: int,
+        max_replay_groups: int,
+        saved_generation_limit: int | None = None,
+        saved_replay_capacity: int | None = None,
+    ) -> None:
         self.config = config
         self.limit = config.initial_groups
-        if restarting and config.restart_initial_groups is not None:
+        if saved_generation_limit is not None:
+            if type(saved_generation_limit) is not int or saved_generation_limit < 1:
+                raise ValueError(
+                    f"Invalid checkpoint generation limit: {saved_generation_limit!r}"
+                )
+            self.limit = max(
+                config.min_groups, min(saved_generation_limit, config.max_groups)
+            )
+        elif restarting and config.restart_initial_groups is not None:
             self.limit = config.restart_initial_groups
+
         self.warmup_remaining = config.restart_warmup_steps if restarting else 0
+        if max_replay_groups < batch_groups:
+            raise ValueError("max_buffered_rollouts must fit one optimizer batch")
+        floor = batch_groups
+        initial = self.limit + batch_groups
+        if self.warmup_remaining:
+            floor += config.restart_replay_headroom_groups
+            initial = self.limit
+        if saved_replay_capacity is not None:
+            if type(saved_replay_capacity) is not int or saved_replay_capacity < 1:
+                raise ValueError(
+                    f"Invalid checkpoint replay capacity: {saved_replay_capacity!r}"
+                )
+            initial = saved_replay_capacity
+        self.replay_capacity = AdaptiveReplayCapacity(
+            initial=max(initial, floor), maximum=max_replay_groups
+        )
         self._kv_cache_usage: float | None = None
         self._ramp = (
             _RestartGenerationRamp(
@@ -216,51 +250,6 @@ class AdaptiveInflight:
                 now, lag_blocked=ramp.lag_blocked, kv_cache_blocked=kv_cache_blocked
             )
             self._capacity_changed.set()
-
-    def restore_generation_limit(self, saved_limit: int | None) -> None:
-        """Apply the checkpointed generation capacity before admitting any groups."""
-        if saved_limit is None:
-            return
-        if type(saved_limit) is not int or saved_limit < 1:
-            raise ValueError(f"Invalid checkpoint generation limit: {saved_limit!r}")
-        self.limit = max(
-            self.config.min_groups, min(saved_limit, self.config.max_groups)
-        )
-
-        if self._ramp is not None:
-            self._ramp.target = self.limit
-
-    def startup_replay_capacity(
-        self,
-        *,
-        batch_groups: int,
-        maximum: int,
-        saved_replay_capacity: int | None = None,
-    ) -> AdaptiveReplayCapacity:
-        """Resume replay capacity independently of the generation limit."""
-        if maximum < batch_groups:
-            raise ValueError("max_buffered_rollouts must fit one optimizer batch")
-        if saved_replay_capacity is None:
-            initial = (
-                max(
-                    self.limit,
-                    batch_groups + self.config.restart_replay_headroom_groups,
-                )
-                if self.warmup_remaining
-                else self.limit + batch_groups
-            )
-        else:
-            if type(saved_replay_capacity) is not int or saved_replay_capacity < 1:
-                raise ValueError(
-                    f"Invalid checkpoint replay capacity: {saved_replay_capacity!r}"
-                )
-            floor = batch_groups + (
-                self.config.restart_replay_headroom_groups
-                if self.warmup_remaining
-                else 0
-            )
-            initial = max(saved_replay_capacity, floor)
-        return AdaptiveReplayCapacity(initial=initial, maximum=maximum)
 
     def _record_occupancy(self) -> float:
         now = time.monotonic()
@@ -374,7 +363,6 @@ class AdaptiveInflight:
         committed_total: int,
         zero_variance_total: int,
         trained_groups: int,
-        replay_capacity: AdaptiveReplayCapacity,
     ) -> dict[str, float]:
         """Pool seconds and tagged rows across updates before resizing the gate."""
         now = self._record_occupancy()
@@ -517,6 +505,7 @@ class AdaptiveInflight:
             metrics["adaptive_inflight/slot_seconds_per_commit"] = (
                 window.slot_seconds / committed
             )
+        replay_capacity = self.replay_capacity
         # At zero wait, spare replay slots already cover new admissions.
         if growth_allowed and (wait_fraction > 0 or replay_capacity.locked()):
             missing = chunk_groups - ready_groups

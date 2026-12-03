@@ -46,6 +46,7 @@ from nemo_rl.experience.reward_penalties import (
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflight
     from nemo_rl.algorithms.async_utils.replay_buffer import TQReplayBuffer
     from nemo_rl.algorithms.async_utils.staleness_sampler import PromptGroupSampler
     from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
@@ -73,8 +74,6 @@ class RolloutRuntimeState:
     # ones. Filled only by the rollout pump, which owns the dataloader iterator;
     # see the config docstring for why a dispatch task cannot pull from it.
     replacement_reserve: deque[DatumSpec] = field(default_factory=deque)
-    # Generation and replay budgets at the most recent admission decision.
-    adaptive_limits: tuple[int, int] | None = None
     # Independent raw supply for dynamic-sampling replacements.
     filtered_reserve: deque[DatumSpec] = field(default_factory=deque)
     # Exhausted steps use the final train-or-skip floor instead of failing early.
@@ -92,6 +91,8 @@ class RolloutRuntimeState:
     finalizer_rewards_by_group: dict[str, list[FinalizedReward]] = field(
         default_factory=dict
     )
+    # Generation and replay budgets shared by the pumps and checkpoint reader.
+    adaptive_inflight: AdaptiveInflight | None = None
 
 
 # Trainer checkpoints save model state and refuse rows a streamed step still

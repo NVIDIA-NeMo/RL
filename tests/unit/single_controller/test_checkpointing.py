@@ -1576,7 +1576,7 @@ class TestCounterRestore:
         )
         try:
             assert resumed._rollout_capacity() == opening_limit
-            assert resumed._rollout_runtime.adaptive_limits == (2, 4)
+            assert resumed._rollout_runtime.adaptive_inflight.limit == 2
             assert resumed._buffer_capacity.limit == 4
         finally:
             resumed._checkpointer.shutdown()
@@ -3270,7 +3270,7 @@ class TestPeriodicRolloutCheckpoint:
         self, tmp_path: Path
     ) -> None:
         actor = self._actor(tmp_path)
-        actor._adaptive_inflight = MagicMock(
+        actor._rollout_runtime.adaptive_inflight = MagicMock(
             config=AdaptiveInflightConfig(max_mean_kv_cache_usage=0.80)
         )
         samples = iter(
@@ -3291,7 +3291,7 @@ class TestPeriodicRolloutCheckpoint:
         try:
             for expected in [0.7, 0.8, None, None, None, None, 0.0]:
                 asyncio.run(actor._log_rollout_throughput_metrics(emit=False))
-                actor._adaptive_inflight.observe_kv_cache_usage.assert_called_with(
+                actor._rollout_runtime.adaptive_inflight.observe_kv_cache_usage.assert_called_with(
                     expected
                 )
         finally:
