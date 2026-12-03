@@ -51,7 +51,7 @@ from __future__ import annotations
 import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal, get_args, get_origin, get_type_hints
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -883,6 +883,60 @@ class TestFinish:
         expected = torch.full_like(indexer_param.main_grad, 1.0 / sample_weight)
         torch.testing.assert_close(indexer_param.main_grad, expected)
 
+    def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
+        self, mock_module_symbols
+    ) -> None:
+        from megatron.core.pipeline_parallel.schedules import (
+            _get_experimental_attention_variant_loss_scale_func,
+        )
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            DSAIndexerLossAutoScaler,
+        )
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        annotation = get_type_hints(TransformerConfig)["experimental_attention_variant"]
+        variants = {
+            variant
+            for option in (annotation, *get_args(annotation))
+            if get_origin(option) is Literal
+            for variant in get_args(option)
+        }
+        assert variants
+        dsa_variants = {
+            variant
+            for variant in variants
+            if _get_experimental_attention_variant_loss_scale_func(
+                SimpleNamespace(experimental_attention_variant=variant)
+            )
+            is DSAIndexerLossAutoScaler.set_loss_scale
+        }
+        assert dsa_variants
+
+        for variant in sorted(variants):
+            worker = _make_worker(LossType.SEQUENCE_LEVEL)
+            worker.model.config.experimental_attention_variant = variant
+            indexer_param = torch.nn.Parameter(torch.ones(4))
+            indexer_param.main_grad = torch.ones_like(indexer_param)
+            worker.model.named_parameters.return_value = [
+                ("decoder.attention.indexer.weight", indexer_param),
+            ]
+            worker.model.scale_gradients.side_effect = lambda factor: (
+                indexer_param.main_grad.mul_(factor.item())
+            )
+            worker.begin_train_step(loss_fn=_normalization_loss_fn("sequence_mean"))
+            worker.train_microbatch(_fake_batch())
+            worker.finish_train_step()
+
+            # Eight responses contribute 2048 tokens, so routing errors change the scale.
+            divisor = 2048 if variant in dsa_variants else 8
+            torch.testing.assert_close(
+                indexer_param.main_grad,
+                torch.full_like(indexer_param.main_grad, 1 / divisor),
+                msg=f"Unexpected indexer gradient scale for {variant}",
+            )
+
     def test_group_token_mean_preserves_auxiliary_token_normalization_across_dp(
         self, mock_module_symbols
     ) -> None:
@@ -895,7 +949,7 @@ class TestFinish:
         worker.model.config.experimental_attention_variant = "dsa"
         worker.mtp_enabled = True
         mtp_param, policy_param = self._mtp_params()
-        indexer_param = torch.nn.Parameter(torch.ones_like(policy_param))
+        indexer_param = torch.nn.Parameter(torch.ones_like(policy_param.main_grad))
         indexer_param.main_grad = torch.ones_like(indexer_param)
         params = (mtp_param, policy_param, indexer_param)
         worker.model.parameters.return_value = params
