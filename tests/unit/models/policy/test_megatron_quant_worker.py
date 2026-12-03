@@ -14,10 +14,13 @@
 
 import os
 import tempfile
+import time
 from collections.abc import Iterator
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import ray
@@ -81,44 +84,19 @@ _NVFP4_A16_RECIPE = (
 
 class _FakeModelOptBridge:
     def __init__(self):
-        self.transformer_config = SimpleNamespace(num_layers=0)
         self.calls = []
-        self.plan_calls = []
-        self.quant_algo = "W4A16_NVFP4"
-        self.ignore = []
-        self.conversion_tasks = []
-
-    def build_hf_modelopt_export_plan(self, model, conversion_tasks=None):
-        tasks = self.conversion_tasks if conversion_tasks is None else conversion_tasks
-        plan = SimpleNamespace(
-            conversion_tasks=tasks,
-            quantization_config={"quant_algo": self.quant_algo, "ignore": self.ignore},
-            quantized_params=frozenset(task.global_param_name for task in tasks),
+        self.plan = SimpleNamespace(
+            conversion_tasks=["export-task"],
+            quantization_config={"quant_method": "modelopt", "quant_algo": "FP8"},
         )
-        self.plan_calls.append((model, conversion_tasks, plan))
-        return plan
 
-    def export_hf_weights_modelopt(
-        self,
-        model,
-        *,
-        cpu=False,
-        show_progress=True,
-        export_plan=None,
-        merge_adapter_weights=True,
-    ):
-        self.calls.append(
-            (
-                (model,),
-                {
-                    "cpu": cpu,
-                    "show_progress": show_progress,
-                    "export_plan": export_plan,
-                    "merge_adapter_weights": merge_adapter_weights,
-                },
-            )
-        )
-        yield "model.layers.0.mlp.down_proj.weight", torch.ones(2, 2)
+    def build_hf_modelopt_export_plan(self, *args, **kwargs):
+        self.calls.append(("plan", args, kwargs))
+        return self.plan
+
+    def export_hf_weight_groups_modelopt(self, *args, **kwargs):
+        self.calls.append(("export_groups", args, kwargs))
+        yield (("model.layers.0.mlp.down_proj.weight", torch.ones(2, 2)),)
 
 
 def _make_real_quant_worker():
@@ -128,14 +106,12 @@ def _make_real_quant_worker():
         "quant_cfg": _NVFP4_A16_RECIPE,
         "generation": {
             "backend": "vllm",
-            "quant_cfg": _NVFP4_A16_RECIPE,
             "real_quant": True,
             "real_quant_export_cpu_offload": True,
-            "real_quant_ignore": ["lm_head"],
             "vllm_cfg": {"kv_cache_dtype": "auto"},
         },
     }
-    worker.model = object()
+    worker.model = torch.nn.Module()
     worker.draft_model = None
     worker.refit_conversion_tasks = [
         SimpleNamespace(
@@ -144,8 +120,8 @@ def _make_real_quant_worker():
         )
     ]
     worker.megatron_bridge = _FakeModelOptBridge()
-    worker.megatron_bridge.conversion_tasks = worker.refit_conversion_tasks
     worker.rank = 0
+    worker._real_quant_refit_sync_group = None
     return worker
 
 
@@ -176,7 +152,7 @@ def test_modelopt_policy_worker_uses_real_quant_refit_timeout(monkeypatch):
 
     worker.maybe_init_zmq()
 
-    timeout = megatron_quant_policy_worker.MODELOPT_REAL_QUANT_ZMQ_TIMEOUT_MS
+    timeout = megatron_quant_policy_worker.MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
     assert events == [
         ("socket", megatron_quant_policy_worker.zmq.REQ),
         ("setsockopt", megatron_quant_policy_worker.zmq.SNDTIMEO, 120_000),
@@ -288,7 +264,7 @@ def test_warns_when_other_quantized_startup_caches_exist(tmp_path, monkeypatch):
 
 
 @requires_weight_folding
-def test_real_quant_refit_detection_requires_vllm_quant_cfg_and_flag():
+def test_real_quant_refit_detection_requires_vllm_and_flag():
     worker = _make_real_quant_worker()
 
     assert worker._use_real_quant_refit()
@@ -297,35 +273,97 @@ def test_real_quant_refit_detection_requires_vllm_quant_cfg_and_flag():
     assert not worker._use_real_quant_refit()
 
     worker.cfg["generation"]["real_quant"] = True
-    worker.cfg["generation"]["quant_cfg"] = None
-    assert not worker._use_real_quant_refit()
-
-    worker.cfg["generation"]["quant_cfg"] = "NVFP4_DEFAULT_CFG"
     worker.cfg["generation"]["backend"] = "megatron"
     assert not worker._use_real_quant_refit()
 
 
 @requires_weight_folding
-def test_iter_real_quant_refit_params_uses_megatron_bridge_export():
-    worker = _make_real_quant_worker()
+@pytest.mark.parametrize("generation", [{}, {"generation": None}])
+def test_training_only_quant_worker_does_not_initialize_refit(
+    monkeypatch: pytest.MonkeyPatch, generation: dict
+) -> None:
+    from nemo_rl.modelopt.models.policy.workers import megatron_quant_policy_worker
 
+    worker_cls = MegatronQuantPolicyWorker.__ray_metadata__.modified_class
+    config = {
+        "quant_cfg": _NVFP4_A16_RECIPE,
+        "megatron_cfg": {"gradient_accumulation_fusion": False},
+        **generation,
+    }
+    monkeypatch.setenv("ENABLE_BRIDGE_QUANT_MAPPING", "1")
+    monkeypatch.setattr(worker_cls, "_patch_validate_model_paths", lambda _self: None)
+    monkeypatch.setattr(
+        worker_cls, "_patch_setup_model_and_optimizer", lambda _self: None
+    )
+    monkeypatch.setattr(
+        megatron_quant_policy_worker.MegatronPolicyWorkerImpl,
+        "__init__",
+        lambda self, config: setattr(self, "cfg", config),
+    )
+    monkeypatch.setattr(
+        megatron_quant_policy_worker, "get_quantization_layer_spec", lambda _: None
+    )
+    monkeypatch.setattr(
+        megatron_quant_policy_worker,
+        "get_quantization_mamba_stack_spec",
+        lambda _: None,
+    )
+    new_group = MagicMock()
+    get_world_size = MagicMock()
+    monkeypatch.setattr(torch.distributed, "new_group", new_group)
+    monkeypatch.setattr(torch.distributed, "get_world_size", get_world_size)
+
+    worker = worker_cls(config)
+
+    assert not worker._use_real_quant_refit()
+    assert worker._real_quant_refit_sync_group is None
+    new_group.assert_not_called()
+    get_world_size.assert_not_called()
+
+
+def test_policy_requires_real_quant_config_agreement():
+    policy = object.__new__(Policy)
+    policy.run_all_workers_single_data = lambda _method: [
+        {"quant_method": "modelopt", "quant_algo": "FP8"},
+        {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+    ]
+
+    with pytest.raises(RuntimeError, match="different real-quant configs"):
+        policy.get_real_quantization_config()
+
+
+@requires_weight_folding
+def test_real_quant_config_and_stream_reuse_one_megatron_bridge_plan():
+    worker = _make_real_quant_worker()
+    assert (
+        worker._build_refit_conversion_tasks()
+        is worker.megatron_bridge.plan.conversion_tasks
+    )
+
+    config = worker.get_real_quantization_config()
+    config["quant_algo"] = "modified"
     output = list(worker._iter_real_quant_refit_params())
 
+    assert worker.get_real_quantization_config()["quant_algo"] == "FP8"
     assert output[0][0] == "model.layers.0.mlp.down_proj.weight"
-    args, kwargs = worker.megatron_bridge.calls[0]
+    assert worker.megatron_bridge.calls[0] == (
+        "plan",
+        ([worker.model],),
+        {},
+    )
+    _, args, kwargs = worker.megatron_bridge.calls[1]
     assert args == ([worker.model],)
     assert kwargs["cpu"] is True
     assert kwargs["show_progress"] is False
-    model, tasks, plan = worker.megatron_bridge.plan_calls[0]
-    assert model == [worker.model]
-    assert tasks is None
-    assert plan.conversion_tasks is worker.refit_conversion_tasks
-    assert kwargs["export_plan"] is plan
+    assert kwargs["export_plan"] is worker.megatron_bridge.plan
+    assert (
+        len([call for call in worker.megatron_bridge.calls if call[0] == "plan"]) == 1
+    )
 
 
 @requires_weight_folding
 @pytest.mark.parametrize("planning_error", [False, True])
-def test_real_quant_refit_reuses_plan_and_restores_draft(monkeypatch, planning_error):
+def test_real_quant_plan_detaches_and_restores_draft(monkeypatch, planning_error):
     worker = _make_real_quant_worker()
     worker.model = nn.Linear(4, 4)
     draft = nn.Linear(4, 4)
@@ -346,14 +384,9 @@ def test_real_quant_refit_reuses_plan_and_restores_draft(monkeypatch, planning_e
             worker._build_refit_conversion_tasks()
         assert getattr(worker, "_modelopt_export_plan", None) is None
     else:
-        worker.refit_conversion_tasks = worker._build_refit_conversion_tasks()
-        # EP expert mappings have already been adapted; never re-plan them.
-        list(worker._iter_real_quant_refit_params())
-        list(worker._iter_real_quant_refit_params())
-        assert len(worker.megatron_bridge.plan_calls) == 1
-        plan = worker.megatron_bridge.plan_calls[0][2]
-        assert all(
-            call[1]["export_plan"] is plan for call in worker.megatron_bridge.calls
+        assert (
+            worker._build_refit_conversion_tasks()
+            is worker.megatron_bridge.plan.conversion_tasks
         )
     assert worker.model.draft_model is draft
 
@@ -372,7 +405,7 @@ def test_fake_quant_refit_excludes_weight_quantizers_before_mapping_validation()
     worker.megatron_bridge.get_conversion_tasks.assert_called_once_with(
         [worker.model], exclude_param_patterns=("*weight_quantizer*",)
     )
-    assert not worker.megatron_bridge.plan_calls
+    assert not worker.megatron_bridge.calls
 
 
 @requires_weight_folding
@@ -382,7 +415,7 @@ def test_iter_real_quant_refit_params_can_keep_export_on_gpu() -> None:
 
     list(worker._iter_real_quant_refit_params())
 
-    _, kwargs = worker.megatron_bridge.calls[0]
+    _, _, kwargs = worker.megatron_bridge.calls[-1]
     assert kwargs["cpu"] is False
 
 
@@ -452,100 +485,32 @@ def test_modelopt_real_quant_cpu_and_gpu_exports_are_byte_identical(
 
 
 @requires_weight_folding
-def test_iter_real_quant_refit_params_exports_w4a4_mode():
+def test_real_quant_config_rejects_non_auto_kv_cache():
     worker = _make_real_quant_worker()
-    quant_cfg = "NVFP4_EXPERTS_ONLY_CFG"
-    worker.cfg["quant_cfg"] = quant_cfg
-    worker.cfg["generation"]["quant_cfg"] = quant_cfg
-    worker.megatron_bridge.quant_algo = "NVFP4"
+    worker.cfg["generation"]["vllm_cfg"]["kv_cache_dtype"] = "fp8"
 
-    list(worker._iter_real_quant_refit_params())
-
-    _, kwargs = worker.megatron_bridge.calls[0]
-    assert kwargs["export_plan"].quantization_config["quant_algo"] == "NVFP4"
+    with pytest.raises(ValueError, match="kv_cache_dtype=auto"):
+        worker.get_real_quantization_config()
 
 
 @requires_weight_folding
-def test_iter_real_quant_refit_params_rejects_calibrated_format_mismatch() -> None:
+def test_real_quant_config_rejects_quantizers_the_export_drops():
+    from modelopt.torch.quantization.nn import TensorQuantizer
+
     worker = _make_real_quant_worker()
-    worker.megatron_bridge.quant_algo = "NVFP4"
+    worker.model.k_bmm_quantizer = TensorQuantizer()
 
-    with pytest.raises(
-        ValueError,
-        match=(
-            "Calibrated ModelOpt export must use W4A16_NVFP4 to match rollout "
-            "mode 'w4a16', but calibration produced NVFP4"
-        ),
-    ):
-        list(worker._iter_real_quant_refit_params())
-
-    assert not worker.megatron_bridge.calls
-
-
-@pytest.mark.parametrize("fused_mapping", [False, True])
-@requires_weight_folding
-def test_iter_real_quant_refit_params_rejects_ignored_packed_weight(
-    fused_mapping: bool,
-) -> None:
-    worker = _make_real_quant_worker()
-    worker.cfg["generation"]["real_quant_ignore"] = ["*.down_proj"]
-    if fused_mapping:
-        worker.refit_conversion_tasks[0].mapping.hf_param = {
-            "up": "model.layers.0.mlp.up_proj.weight",
-            "down": "model.layers.0.mlp.down_proj.weight",
-        }
-
-    with pytest.raises(ValueError, match="conflict with generation.real_quant_ignore"):
-        list(worker._iter_real_quant_refit_params())
-
-    assert not worker.megatron_bridge.calls
+    with pytest.raises(RuntimeError, match="k_bmm_quantizer"):
+        worker.get_real_quantization_config()
+    assert worker.megatron_bridge.calls == []
 
 
 @requires_weight_folding
-@pytest.mark.parametrize("ignored_output", ["qkv", "z", "b", "a"])
-def test_real_quant_refit_respects_canonical_fused_output_exclusions(
-    ignored_output: str,
-) -> None:
+def test_real_quant_refit_rejects_kv_scales():
     worker = _make_real_quant_worker()
-    prefix = "model.layers.0.linear_attn.in_proj_"
-    worker.refit_conversion_tasks[0].mapping.hf_param = {
-        name: f"{prefix}{name}.weight" for name in ("qkv", "z", "b", "a")
-    }
-    worker.megatron_bridge.ignore = [f"{prefix}b", f"{prefix}a"]
-    worker.cfg["generation"]["real_quant_ignore"] = [f"*.in_proj_{ignored_output}"]
 
-    if ignored_output in ("qkv", "z"):
-        with pytest.raises(
-            ValueError, match="conflict with generation.real_quant_ignore"
-        ):
-            list(worker._iter_real_quant_refit_params())
-        assert not worker.megatron_bridge.calls
-    else:
-        list(worker._iter_real_quant_refit_params())
-        assert len(worker.megatron_bridge.calls) == 1
-
-
-@requires_weight_folding
-def test_iter_real_quant_refit_params_rejects_remote_ignored_weight(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from nemo_rl.modelopt.models.policy.workers import megatron_quant_policy_worker
-
-    worker = _make_real_quant_worker()
-    remote_name = "model.layers.0.mlp.experts.0.down_proj.weight"
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-
-    def gather(local_names: list[str]) -> list[str]:
-        assert local_names == []
-        return [remote_name]
-
-    monkeypatch.setattr(
-        megatron_quant_policy_worker, "gather_jagged_object_lists", gather
-    )
-    with pytest.raises(ValueError, match=remote_name):
-        list(worker._iter_real_quant_refit_params())
-
-    assert not worker.megatron_bridge.calls
+    with pytest.raises(ValueError, match="does not support KV-cache scale sync"):
+        list(worker._iter_real_quant_refit_params({"scale": 1.0}))
 
 
 @requires_weight_folding
@@ -571,15 +536,6 @@ def test_ddp_hook_iteration_hides_grouped_quantizer_containers() -> None:
 
 
 @requires_weight_folding
-def test_iter_real_quant_refit_params_rejects_policy_generation_mode_mismatch():
-    worker = _make_real_quant_worker()
-    worker.cfg["generation"]["quant_cfg"] = "NVFP4_EXPERTS_ONLY_CFG"
-
-    with pytest.raises(ValueError, match="matching policy and generation"):
-        list(worker._iter_real_quant_refit_params())
-
-
-@requires_weight_folding
 def test_iter_params_with_optional_kv_scales_uses_real_quant_export(monkeypatch):
     worker = _make_real_quant_worker()
     monkeypatch.setattr(
@@ -588,7 +544,10 @@ def test_iter_params_with_optional_kv_scales_uses_real_quant_export(monkeypatch)
         lambda kv_scales=None: iter([("real.weight", torch.ones(1))]),
     )
 
-    output = list(worker._iter_params_with_optional_kv_scales({"scale": 1.0}))
+    with pytest.raises(NotImplementedError, match="filtered conversion tasks"):
+        list(worker._iter_params_with_optional_kv_scales(conversion_tasks=[]))
+
+    output = list(worker._iter_params_with_optional_kv_scales(include_draft=False))
 
     assert output[0][0] == "real.weight"
     torch.testing.assert_close(output[0][1], torch.ones(1))
@@ -631,15 +590,36 @@ def test_iter_params_with_optional_kv_scales_exports_input_amax(monkeypatch):
         "TensorQuantizer",
         FakeTensorQuantizer,
     )
+    selected_tasks = worker.refit_conversion_tasks.copy()
+    worker.refit_conversion_tasks.append(
+        SimpleNamespace(
+            param_name="unselected.weight",
+            global_param_name="unselected.weight",
+            param_weight=torch.ones(2, 2),
+            megatron_module=FakeQuantModule(),
+            mapping=SimpleNamespace(hf_param="unselected.weight"),
+        )
+    )
+
+    def export_selected(
+        self, kv_scales=None, conversion_tasks=None, include_draft=True
+    ):
+        assert conversion_tasks == selected_tasks
+        assert not include_draft
+        assert len(self.refit_conversion_tasks) == 2
+        return iter([("model.layers.0.mlp.down_proj.weight", torch.ones(2, 2))])
+
     monkeypatch.setattr(
         MegatronPolicyWorkerImpl,
         "_iter_params_with_optional_kv_scales",
-        lambda self, kv_scales=None: iter(
-            [("model.layers.0.mlp.down_proj.weight", torch.ones(2, 2))]
-        ),
+        export_selected,
     )
 
-    output = list(worker._iter_params_with_optional_kv_scales())
+    output = list(
+        worker._iter_params_with_optional_kv_scales(
+            conversion_tasks=selected_tasks, include_draft=False
+        )
+    )
 
     assert [name for name, _ in output] == [
         "model.layers.0.mlp.down_proj.weight",
@@ -683,8 +663,10 @@ def test_folded_quantizer_error_includes_parameter_name(monkeypatch):
         lambda *_args: FailingQuantizer(),
     )
 
-    def access_refit_task_weights(self, kv_scales=None):
-        for refit_task in self.refit_conversion_tasks:
+    def access_refit_task_weights(
+        self, kv_scales=None, conversion_tasks=None, include_draft=True
+    ):
+        for refit_task in conversion_tasks:
             yield refit_task.param_name, refit_task.param_weight
 
     monkeypatch.setattr(
@@ -706,40 +688,122 @@ def test_folded_quantizer_error_includes_parameter_name(monkeypatch):
 
 
 @requires_weight_folding
-def test_stream_weights_via_ipc_zmq_uses_real_quant_generator_without_move(
-    monkeypatch,
-):
-    from nemo_rl.models.policy import utils as policy_utils
+def test_real_quant_refit_rendezvouses_between_materialized_groups(monkeypatch):
+    from nemo_rl.modelopt.models.policy.workers import megatron_quant_policy_worker
 
     worker = _make_real_quant_worker()
-    worker.zmq_socket = object()
-    calls = []
-
-    monkeypatch.setattr(worker, "maybe_init_zmq", lambda: calls.append("init_zmq"))
-
-    def fail_move_model(*args, **kwargs):
-        raise AssertionError("stream_weights_via_ipc_zmq should not move the model")
-
-    monkeypatch.setattr(worker, "move_model", fail_move_model)
-
-    def fake_stream_weights_via_ipc_zmq_impl(**kwargs):
-        calls.append(kwargs)
-        assert list(kwargs["params_generator"])[0][0] == (
-            "model.layers.0.mlp.down_proj.weight"
-        )
+    worker._real_quant_refit_sync_group = object()
+    events = []
 
     monkeypatch.setattr(
-        policy_utils,
-        "stream_weights_via_ipc_zmq_impl",
-        fake_stream_weights_via_ipc_zmq_impl,
+        megatron_quant_policy_worker.torch.distributed,
+        "monitored_barrier",
+        lambda **kwargs: events.append(("barrier", kwargs)),
     )
 
-    worker.stream_weights_via_ipc_zmq(buffer_size_bytes=123, kv_scales={"scale": 1.0})
+    def export_groups(*args, **kwargs):
+        events.append(("export", "group_0"))
+        yield (
+            ("model.layers.0.mlp.down_proj.weight", torch.ones(2, 2)),
+            ("model.layers.0.mlp.down_proj.weight_scale", torch.ones(1)),
+        )
+        events.append(("export", "empty_group"))
+        yield ()
+        events.append(("export", "group_2"))
+        yield (("model.layers.1.mlp.down_proj.weight", torch.ones(2, 2)),)
 
-    assert calls[0] == "init_zmq"
-    assert calls[1]["buffer_size_bytes"] == 123
-    assert calls[1]["zmq_socket"] is worker.zmq_socket
-    assert calls[1]["rank"] == 0
+    worker.megatron_bridge.export_hf_weight_groups_modelopt = export_groups
+    params = iter(worker._iter_real_quant_refit_params())
+
+    assert next(params)[0] == "model.layers.0.mlp.down_proj.weight"
+    events.append(("consumer_pause", None))
+    assert next(params)[0] == "model.layers.0.mlp.down_proj.weight_scale"
+    assert next(params)[0] == "model.layers.1.mlp.down_proj.weight"
+    assert list(params) == []
+
+    assert [event[0] for event in events] == [
+        "barrier",
+        "export",
+        "consumer_pause",
+        "barrier",
+        "export",
+        "barrier",
+        "export",
+        "barrier",
+    ]
+    barrier_kwargs = [event[1] for event in events if event[0] == "barrier"]
+    assert (
+        barrier_kwargs
+        == [
+            {
+                "group": worker._real_quant_refit_sync_group,
+                "timeout": megatron_quant_policy_worker.timedelta(
+                    milliseconds=megatron_quant_policy_worker.MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
+                ),
+                "wait_all_ranks": True,
+            }
+        ]
+        * 4
+    )
+
+
+def _distributed_refit_group_rendezvous_worker(rank, world_size, init_file):
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        tp_groups = (
+            torch.distributed.new_group(ranks=[0, 1], backend="gloo"),
+            torch.distributed.new_group(ranks=[2, 3], backend="gloo"),
+        )
+        tp_group = tp_groups[rank // 2]
+        timestamps = {}
+
+        class DistributedFakeBridge(_FakeModelOptBridge):
+            def export_hf_weight_groups_modelopt(self, *args, **kwargs):
+                if rank == 2:
+                    time.sleep(0.2)
+                torch.distributed.barrier(group=tp_group)
+                yield ((f"rank_{rank}.epoch_0", torch.ones(1)),)
+                timestamps["epoch_1_enter"] = time.monotonic()
+                torch.distributed.barrier(group=tp_group)
+                yield ((f"rank_{rank}.epoch_1", torch.ones(1)),)
+
+        worker = _make_real_quant_worker()
+        worker.megatron_bridge = DistributedFakeBridge()
+        worker._real_quant_refit_sync_group = torch.distributed.group.WORLD
+        params = iter(worker._iter_real_quant_refit_params())
+
+        assert next(params)[0] == f"rank_{rank}.epoch_0"
+        if rank == 0:
+            time.sleep(0.4)
+        timestamps["epoch_0_drained"] = time.monotonic()
+        assert next(params)[0] == f"rank_{rank}.epoch_1"
+        assert list(params) == []
+
+        gathered = [None] * world_size
+        torch.distributed.all_gather_object(gathered, timestamps)
+        if rank == 0:
+            assert min(item["epoch_1_enter"] for item in gathered) >= max(
+                item["epoch_0_drained"] for item in gathered
+            )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@requires_weight_folding
+@pytest.mark.timeout(60)
+def test_four_rank_refit_group_rendezvous_blocks_cross_tp_skew(tmp_path):
+    torch.multiprocessing.spawn(
+        _distributed_refit_group_rendezvous_worker,
+        args=(4, str(tmp_path / "refit-group-rendezvous")),
+        nprocs=4,
+        join=True,
+    )
 
 
 @requires_weight_folding
@@ -778,6 +842,46 @@ def test_stream_weights_via_ipc_zmq_does_not_move_without_real_quant(monkeypatch
     worker.stream_weights_via_ipc_zmq(buffer_size_bytes=123, kv_scales={"scale": 1.0})
 
     assert calls[0] == "init_zmq"
+    assert calls[1]["buffer_size_bytes"] == 123
+    assert calls[1]["zmq_socket"] is worker.zmq_socket
+    assert calls[1]["rank"] == 0
+
+
+@requires_weight_folding
+def test_real_quant_ipc_stream_preserves_and_drains_export_groups(monkeypatch):
+    from nemo_rl.models.policy import utils as policy_utils
+
+    worker = _make_real_quant_worker()
+    worker.zmq_socket = object()
+    calls = []
+    groups = (("model.weight", torch.ones(1)),)
+
+    monkeypatch.setattr(worker, "maybe_init_zmq", lambda: calls.append("init_zmq"))
+
+    def fail_move_model(*args, **kwargs):
+        raise AssertionError("real-quant IPC refit should not move the model")
+
+    monkeypatch.setattr(worker, "move_model", fail_move_model)
+    monkeypatch.setattr(
+        worker,
+        "_iter_real_quant_refit_groups",
+        lambda kv_scales=None: iter([groups]),
+    )
+
+    def fake_stream_weights_via_ipc_zmq_impl(**kwargs):
+        calls.append(kwargs)
+        assert list(kwargs["params_generator"]) == [groups]
+
+    monkeypatch.setattr(
+        policy_utils,
+        "stream_weights_via_ipc_zmq_impl",
+        fake_stream_weights_via_ipc_zmq_impl,
+    )
+
+    worker.stream_weights_via_ipc_zmq(buffer_size_bytes=123)
+
+    assert calls[0] == "init_zmq"
+    assert calls[1]["drain_between_groups"] is True
     assert calls[1]["buffer_size_bytes"] == 123
     assert calls[1]["zmq_socket"] is worker.zmq_socket
     assert calls[1]["rank"] == 0
@@ -1163,6 +1267,49 @@ class TestFindWeightQuantizer:
                 f"weight{i} should match the quantizer"
             )
 
+    def test_multi_weight_folded_refit(self, monkeypatch):
+        from nemo_rl.models.policy.workers.megatron_policy_worker import (
+            MegatronPolicyWorkerImpl,
+        )
+
+        module = _MultiWeightQuantModule(num_weights=3)
+        for index, (weight, _quantizer) in enumerate(
+            module.iter_weights_for_calibration()
+        ):
+            weight.data.fill_(0.5 + index)
+        module.weight_quantizer.amax = torch.tensor(4.0)
+        worker = _make_real_quant_worker()
+        worker.cfg["generation"]["real_quant"] = False
+        tasks = [
+            SimpleNamespace(
+                param_name=f"weight{index}",
+                global_param_name=f"experts.weight{index}",
+                param_weight=getattr(module, f"weight{index}"),
+                megatron_module=module,
+            )
+            for index in range(3)
+        ]
+        worker.refit_conversion_tasks = tasks
+
+        def export_weights(
+            self, kv_scales=None, conversion_tasks=None, include_draft=True
+        ):
+            for task in conversion_tasks:
+                yield task.param_name, task.param_weight
+
+        monkeypatch.setattr(
+            MegatronPolicyWorkerImpl,
+            "_iter_params_with_optional_kv_scales",
+            export_weights,
+        )
+        exported = dict(worker._iter_params_with_optional_kv_scales())
+        for index in range(3):
+            weight = getattr(module, f"weight{index}")
+            torch.testing.assert_close(
+                exported[f"weight{index}"], module.weight_quantizer(weight)
+            )
+        assert worker.refit_conversion_tasks is tasks
+
     def test_multi_weight_rejects_unknown(self):
         """A tensor not in the multi-weight module should not match."""
         module = _MultiWeightQuantModule(num_weights=3)
@@ -1201,8 +1348,8 @@ def test_folded_refit_preserves_unquantized_output_rows(monkeypatch, dtype):
         )
     ]
 
-    def export_weights(self, kv_scales=None):
-        for task in self.refit_conversion_tasks:
+    def export_weights(self, kv_scales=None, conversion_tasks=None, include_draft=True):
+        for task in conversion_tasks:
             yield task.param_name, task.param_weight
 
     monkeypatch.setattr(

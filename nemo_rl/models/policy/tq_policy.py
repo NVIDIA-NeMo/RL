@@ -13,12 +13,11 @@
 # limitations under the License.
 """TQ-mediated Policy: meta-driven 1-hop counterpart to ``Policy``.
 
-Exposes ``train_from_meta`` / ``get_logprobs_from_meta`` /
-``get_reference_policy_logprobs_from_meta`` — same return shapes as
-``Policy.{train, get_logprobs, get_reference_policy_logprobs}`` but
+Exposes ``train_microbatches_from_meta`` / ``get_logprobs_from_meta`` /
+``get_reference_policy_logprobs_from_meta`` — counterparts of
+``Policy.{train, get_logprobs, get_reference_policy_logprobs}``
 accepting a ``KVBatchMeta`` instead of a ``BatchedDataDict``. The meta
-names per-sample TQ keys minted once at rollout
-(:class:`nemo_rl.experience.sync_rollout_actor.SyncRolloutActor`); each
+names per-sample TQ keys minted once at rollout; each
 dispatch slices the key list per DP rank via
 :func:`nemo_rl.data_plane.preshard.shard_meta_for_dp` (no re-fan-out,
 no key minting). Workers fetch their slice from TQ via
@@ -46,13 +45,12 @@ from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.data_plane import (
     KVBatchMeta,
     build_data_plane_client,
-    cluster_step_metrics,
     is_metrics_client,
-    merge_snapshots,
 )
 from nemo_rl.data_plane.column_io import round_up
 from nemo_rl.data_plane.driver_mixin import TQDriverMixin
 from nemo_rl.data_plane.interfaces import DataPlaneRuntimeConfig
+from nemo_rl.data_plane.observability import reduce_step_snapshots
 from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
@@ -69,7 +67,6 @@ from nemo_rl.data_plane.schema import (
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
-from nemo_rl.utils.flops_tracker import get_theoretical_tflops
 from nemo_rl.utils.timer import Timer
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -132,7 +129,7 @@ class TQPolicy(TQDriverMixin, Policy):
 
     The partition lifecycle (``register_partition`` / ``clear_samples``) is
     the trainer's responsibility — this class assumes the partition
-    named by ``tq_partition_id`` (default ``"train"``) is open with a
+    named by each meta is open with a
     schema covering ``DP_TRAIN_FIELDS`` (the bulk schema written by the
     rollout actor at first put + driver-/worker-written deltas).
     """
@@ -143,7 +140,6 @@ class TQPolicy(TQDriverMixin, Policy):
         dp_cfg: DataPlaneRuntimeConfig,
         checkpointing: bool = False,
         storage_unit_node_ids: Optional[list[str]] = None,
-        tq_partition_id: str = "train",
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -158,14 +154,12 @@ class TQPolicy(TQDriverMixin, Policy):
                 f"Check cluster config (gpus_per_node * num_nodes) vs. "
                 f"TP/PP/CP/EP sizes."
             )
-        self.dp_cfg = dp_cfg
         self.dp_client = build_data_plane_client(
             dp_cfg,
             bootstrap=True,
             checkpointing=checkpointing,
             storage_unit_node_ids=storage_unit_node_ids,
         )
-        self.tq_partition_id = tq_partition_id
         self._router_replay_enabled = bool(
             (self.cfg.get("router_replay") or {}).get("enabled", False)
         )
@@ -213,71 +207,6 @@ class TQPolicy(TQDriverMixin, Policy):
         except Exception as e:
             warnings.warn(f"Error closing data-plane client: {e}")
         return super().shutdown()
-
-    def prepare_step(
-        self,
-        num_samples: int,
-        group_size: Optional[int] = None,
-    ) -> None:
-        """Register the per-step TQ partition.
-
-        Sync trainers call this at the start of each step. The static
-        partition id ``"train"`` is cleared and reused across steps. The
-        schema is the union of all consumer fields — producers write
-        only the subset they have, consumers fetch via ``select_fields``.
-
-        Args:
-            num_samples: Expected total samples this step.
-            group_size: GRPO group size for balanced sampling; ``None`` disables grouping.
-        """
-        self.dp_client.register_partition(
-            partition_id=self.tq_partition_id,
-            fields=fields_with_optional_opd_full(
-                fields_with_optional_routed_experts(
-                    DP_TRAIN_FIELDS, enabled=self._router_replay_enabled
-                ),
-                field=self._opd_full_field,
-                teacher_index_field=self._opd_full_teacher_index_field,
-            ),
-            num_samples=num_samples,
-            consumer_tasks=["prev_lp", "ref_lp", "train"],
-            grpo_group_size=group_size,
-        )
-
-    def prepare_val_partition(
-        self, num_samples: int, *, partition_id: str = "val"
-    ) -> None:
-        """Register a per-batch val partition (single consumer, no GRPO grouping).
-
-        Sync val trainers call this at the start of each val batch.
-        Distinct from :meth:`prepare_step` because val has its own
-        partition id and a single consumer task.
-        """
-        self.dp_client.register_partition(
-            partition_id=partition_id,
-            fields=fields_with_optional_opd_full(
-                fields_with_optional_routed_experts(
-                    DP_TRAIN_FIELDS, enabled=self._router_replay_enabled
-                ),
-                field=self._opd_full_field,
-                teacher_index_field=self._opd_full_teacher_index_field,
-            ),
-            num_samples=num_samples,
-            consumer_tasks=[partition_id],
-            grpo_group_size=None,
-        )
-
-    def discard_samples(self, sample_ids: list[str], partition_id: str) -> None:
-        """Drop a set of uids from TQ.
-
-        Used both for step-end teardown (via :meth:`finish_step`) and
-        mid-step filtering (e.g. dynamic sampling).
-        """
-        self.dp_client.clear_samples(sample_ids=sample_ids, partition_id=partition_id)
-
-    def finish_step(self, meta: KVBatchMeta) -> None:
-        """Drop this step's bulk from TQ. Mirror of :meth:`prepare_step`."""
-        self.discard_samples(meta.sample_ids, meta.partition_id)
 
     def collect_data_plane_snapshots(
         self, driver_client: Any = None
@@ -375,16 +304,14 @@ class TQPolicy(TQDriverMixin, Policy):
         # and closing the step window is what reading it means, so the client
         # is handed that snapshot rather than taking a second one -- a second
         # reset would zero every ``step/by_op/*/max_ms``.
-        driver = driver_client.get_step_metrics(step_time_s, snapshots[0], collect_ms)
-        if len(snapshots) == 1:
-            # The fan-out could not reach the workers, or there are none.
-            return driver, "driver"
-        merged = merge_snapshots(snapshots)
-        metrics = cluster_step_metrics(
-            merged, self._prev_cluster_snapshot, step_time_s, collect_ms
+        metrics, scope, self._prev_cluster_snapshot = reduce_step_snapshots(
+            driver_client,
+            snapshots,
+            self._prev_cluster_snapshot,
+            step_time_s,
+            collect_ms,
         )
-        self._prev_cluster_snapshot = merged
-        return metrics, "cluster"
+        return metrics, scope
 
     # ── 1-hop entrypoints (KVBatchMeta in, no re-fan-out) ──────────────────
 
@@ -429,8 +356,6 @@ class TQPolicy(TQDriverMixin, Policy):
         *,
         task_name: str,
         worker_method: str,
-        timer_prefix: str,
-        timer: Optional[Timer],
         common_kwargs: dict[str, Any],
         include_router_replay: bool = False,
         extra_fields: tuple[str, ...] = (),
@@ -444,8 +369,8 @@ class TQPolicy(TQDriverMixin, Policy):
         columns ``_isolated_meta`` unions in, so prev/ref logprobs see the
         same model inputs as the training forward, which is narrowed through
         the same helper. Narrowing the
-        meta's field list still keeps rollout-only payload (message-log
-        bulk, ``content``) in TQ. The same shape is used for both prev_lp
+        meta's field list still keeps rollout-only payload (``content``)
+        in TQ. The same shape is used for both prev_lp
         and ref_lp. Workers compute the per-token tensor and commit it to
         TQ via the leader-rank ``_write_back_result_field``; the Ray
         return is always None, so this dispatcher just waits for
@@ -462,31 +387,29 @@ class TQPolicy(TQDriverMixin, Policy):
             task_name=task_name,
             want_routes=include_router_replay,
         )
-        with timer.time(f"{timer_prefix}/shard_meta") if timer else nullcontext():
-            metas, _ = shard_meta_for_dp(
-                lp_meta,
-                dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
-                batch_size=None,
-                sequence_packing_args=spa,
-                dynamic_batching_args=dba,
-            )
-        with timer.time(f"{timer_prefix}/submit_futures") if timer else nullcontext():
-            futures = self.worker_group.run_all_workers_sharded_data(
-                worker_method,
-                meta=metas,
-                in_sharded_axes=["data_parallel"],
-                replicate_on_axes=[
-                    "context_parallel",
-                    "tensor_parallel",
-                    "pipeline_parallel",
-                ],
-                output_is_replicated=[
-                    "context_parallel",
-                    "tensor_parallel",
-                    "pipeline_parallel",
-                ],
-                common_kwargs={**common_kwargs, **trace_context_kwargs()},
-            )
+        metas, _ = shard_meta_for_dp(
+            lp_meta,
+            dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
+            batch_size=None,
+            sequence_packing_args=spa,
+            dynamic_batching_args=dba,
+        )
+        futures = self.worker_group.run_all_workers_sharded_data(
+            worker_method,
+            meta=metas,
+            in_sharded_axes=["data_parallel"],
+            replicate_on_axes=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            common_kwargs={**common_kwargs, **trace_context_kwargs()},
+        )
         # Wait for completion; per-rank returns are None.
         self.worker_group.get_all_worker_results(futures)
 
@@ -494,7 +417,6 @@ class TQPolicy(TQDriverMixin, Policy):
         self,
         meta: KVBatchMeta,
         micro_batch_size: Optional[int] = None,
-        timer: Optional[Timer] = None,
     ) -> None:
         generation_cfg = self.cfg.get("generation")
         replay = generation_cfg is not None and sampler_replay_enabled(generation_cfg)
@@ -502,8 +424,6 @@ class TQPolicy(TQDriverMixin, Policy):
             meta,
             task_name="prev_lp",
             worker_method="get_logprobs_presharded",
-            timer_prefix="get_logprobs",
-            timer=timer,
             common_kwargs={"micro_batch_size": micro_batch_size},
             include_router_replay=True,
             # Replay renormalizes prev logprobs over the captured sampler support.
@@ -514,137 +434,18 @@ class TQPolicy(TQDriverMixin, Policy):
         self,
         meta: KVBatchMeta,
         micro_batch_size: Optional[int] = None,
-        timer: Optional[Timer] = None,
     ) -> None:
         self._logprob_dispatch(
             meta,
             task_name="ref_lp",
             worker_method="get_reference_policy_logprobs_presharded",
-            timer_prefix="get_reference_policy_logprobs",
-            timer=timer,
             common_kwargs={"micro_batch_size": micro_batch_size},
         )
 
-    def train_from_meta(
-        self,
-        meta: KVBatchMeta,
-        loss_fn: LossFunction,
-        eval_mode: bool = False,
-        gbs: Optional[int] = None,
-        mbs: Optional[int] = None,
-        timer: Optional[Timer] = None,
-        train_fields: tuple[str, ...] = DP_TRAIN_FIELDS,
-    ) -> dict[str, Any]:
-        """1-hop counterpart to :meth:`train`.
-
-        ``meta`` names per-sample keys; columns written by the rollout
-        actor + worker logprob deltas + driver-side advantage delta have
-        all landed under the same keys at this point. Workers fetch the
-        union via ``train_presharded`` → ``self._fetch(meta)``. No
-        partition drain here — sync 1-hop's trainer calls ``clear_samples``
-        once at end of step.
-
-        Args:
-            meta: Full-step ``KVBatchMeta`` (consumed by all DP ranks).
-            gbs: Global batch size; defaults to ``cfg["train_global_batch_size"]``.
-            mbs: Micro batch size; defaults to ``cfg["train_micro_batch_size"]``.
-            timer: Optional timer for nested ``policy_training/*`` measurements.
-            train_fields: TQ columns workers fetch this step; defaults to the
-                full ``DP_TRAIN_FIELDS`` schema. Caller may narrow it to drop
-                columns it skipped writing (e.g. ``prev_logprobs`` when
-                ``force_on_policy_ratio=True``).
-
-        Returns:
-            Aggregated training-step output dict.
-        """
-        batch_size = gbs or self.cfg["train_global_batch_size"]
-        micro_batch_size = mbs or self.cfg["train_micro_batch_size"]
-
-        spa, dba = self._packing_args("train_mb_tokens")
-        # ``train_fields`` (rollout + logprob deltas + advantages + sample_mask;
-        # default ``DP_TRAIN_FIELDS``) must be in TQ before this call — written
-        # by workers + driver delta-writes. Caller may narrow to drop columns
-        # skipped this step (e.g. ``prev_logprobs`` under force_on_policy_ratio).
-        # The multimodal columns are per-batch, not part of the static schema,
-        # so ``_isolated_meta`` unions them in — without them a VLM training
-        # forward would run image-blind while the logprob forwards saw images.
-        train_meta = self._with_route_fields(
-            meta,
-            tuple(
-                fields_with_optional_opd_full(
-                    train_fields,
-                    field=self._opd_full_field,
-                    teacher_index_field=self._opd_full_teacher_index_field,
-                )
-            ),
-            task_name="train",
-            want_routes=True,
-        )
-        with timer.time("policy_training/shard_meta") if timer else nullcontext():
-            dp_metas, _ = shard_meta_for_dp(
-                train_meta,
-                dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
-                batch_size=batch_size,
-                sequence_packing_args=spa,
-                dynamic_batching_args=dba,
-            )
-
-        if self.flops_tracker is not None:
-            self.flops_tracker.reset()
-            for m in dp_metas:
-                self.flops_tracker.track_batch(list(m.sequence_lengths or []))
-
-        with (
-            timer.time("policy_training/submit_training_futures")
-            if timer
-            else nullcontext()
-        ):
-            futures = self.worker_group.run_all_workers_sharded_data(
-                "train_presharded",
-                meta=dp_metas,
-                in_sharded_axes=["data_parallel"],
-                replicate_on_axes=[
-                    "context_parallel",
-                    "tensor_parallel",
-                    "pipeline_parallel",
-                ],
-                output_is_replicated=[
-                    "context_parallel",
-                    "tensor_parallel",
-                    "pipeline_parallel",
-                ],
-                common_kwargs={
-                    "loss_fn": loss_fn,
-                    "eval_mode": eval_mode,
-                    "gbs": batch_size,
-                    "mbs": micro_batch_size,
-                    **trace_context_kwargs(),
-                },
-            )
-        results = self.worker_group.get_all_worker_results(futures)
-        aggregated_results = _aggregate_train_results(results)
-
-        if self.flops_tracker is not None:
-            aggregated_results[TOTAL_FLOPS_KEY] = self.flops_tracker.total_flops
-            aggregated_results["num_ranks"] = self.worker_group.cluster.world_size()
-            gpus_per_worker = self.worker_group.cluster.world_size() / max(
-                len(results), 1
-            )
-            try:
-                aggregated_results["theoretical_tflops"] = gpus_per_worker * sum(
-                    get_theoretical_tflops(r["gpu_name"], r["model_dtype"])
-                    for r in results
-                )
-            except Exception as e:
-                warnings.warn(f"Error getting theoretical flops: {e}")
-
-        return aggregated_results
-
     # ── split-API fanout (SC async path) ───────────────────────────────────
     #
-    # Counterpart to :meth:`train_from_meta`, consumed directly by
-    # :class:`SingleControllerActor` so it can stream microbatches without
-    # forcing a full-step optimizer.step on every dispatch.
+    # Consumed directly by :class:`SingleControllerActor` so it can stream
+    # microbatches without forcing a full-step optimizer.step on every dispatch.
     #
     # Lifecycle (one step open at a time — workers raise on a second
     # ``begin``, so no step identifier is threaded through the API):
@@ -654,8 +455,6 @@ class TQPolicy(TQDriverMixin, Policy):
     #   prepare_for_training              — restore an offloaded step
     #   finish_train_step                   — all_reduce + opt.step + sched.step
     #   abort_train_step                    — drop accumulators, no opt.step
-    #
-    # ``train_from_meta`` is unchanged and remains the sync entrypoint.
 
     def begin_train_step(
         self,
@@ -704,9 +503,8 @@ class TQPolicy(TQDriverMixin, Policy):
         microbatches — with a 2x packing ratio a group of G generations is
         G/2 backend microbatches inside this single call, not G/2 calls.
 
-        Mirrors the sharding logic of :meth:`train_from_meta` but without
-        a logical-batch sizing constraint: this routes ``meta`` to DP
-        ranks and runs forward+backward; gradients accumulate in
+        Routes ``meta`` to DP ranks without a logical-batch sizing
+        constraint and runs forward+backward; gradients accumulate in
         ``.grad``. Returns nothing — per-microbatch metrics accumulate in
         the workers' open-step state and surface once via
         :meth:`finish_train_step`.
@@ -852,9 +650,7 @@ class TQPolicy(TQDriverMixin, Policy):
     def finish_train_step(self) -> dict[str, Any]:
         """Close an open train step: all_reduce, rescale, optimizer.step.
 
-        Aggregates per-rank step results into the same shape as
-        :meth:`train_from_meta` so callers don't have to special-case
-        the split path.
+        Aggregates per-rank step results into one training-step output dict.
         """
         futures = self.worker_group.run_all_workers_single_data(
             "finish_train_step_presharded",
@@ -865,9 +661,9 @@ class TQPolicy(TQDriverMixin, Policy):
         # returns one result per GPU (TP×CP×PP×DP), but TP/CP/non-last-PP
         # twins hold identical copies of their DP shard's metric list.
         # Aggregating without dedup inflates every per-token metric by
-        # TP*CP*(1 if PP==1 else PP_last_stage_count). ``train_from_meta``
-        # gets this for free via ``output_is_replicated`` on its sharded
-        # dispatch; finish has no data to shard, so we dedupe here.
+        # TP*CP*(1 if PP==1 else PP_last_stage_count). A sharded dispatch
+        # gets this for free via ``output_is_replicated``; finish has no
+        # data to shard, so we dedupe here.
         leader_results = [r for r in results if r.get("is_replica_leader", True)]
         aggregated_results = _aggregate_train_results(leader_results)
 
