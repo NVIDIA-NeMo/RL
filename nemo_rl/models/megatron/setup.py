@@ -356,6 +356,7 @@ from nemo_rl.models.policy import (
 from nemo_rl.models.policy.utils import (
     configure_dynamo_cache,
     get_megatron_checkpoint_dir,
+    is_shared_frozen_lora_param,
 )
 from nemo_rl.models.value.config import ValueConfig
 
@@ -2116,7 +2117,8 @@ def _validate_chunking_config(config: PolicyConfig) -> None:
                 "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
                 "a positive policy.logprob_chunk_size"
             )
-        # Training top-k/top-p turns chunking off, which would silently drop the reuse.
+        # The training top-k/top-p kernels do not reuse the logits' storage, so the
+        # setting would be silently ignored.
         generation = config.get("generation")
         if generation is not None and need_top_k_or_top_p_filtering(
             TrainingSamplingParams(top_k=generation["top_k"], top_p=generation["top_p"])
@@ -3118,7 +3120,9 @@ def setup_reference_model_state(
             reference_model = reference_model[0]
             reference_model.eval()
             # Store reference state dict on CPU
-            for name, item in reference_model.state_dict().items():
+            for name, item in reference_model.state_dict(keep_vars=True).items():
+                if is_shared_frozen_lora_param(item, use_peft):
+                    continue
                 if isinstance(item, torch.Tensor):
                     cpu_item = item.detach().to(
                         device="cpu", non_blocking=True, copy=True
