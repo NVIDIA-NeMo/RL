@@ -36,7 +36,7 @@ class ResponseDatasetConfig(TypedDict):
     processor: NotRequired[str]  # remove once processor is refactored
     # Task name for the rows; only datasets whose constructor takes `task_name`
     # (NemoGymDataset) read it.
-    task_name: NotRequired[str]
+    task_name: NotRequired[str | None]
     download_dir: NotRequired[str]
     # Size of the validation data
     split_validation_size: NotRequired[float]
