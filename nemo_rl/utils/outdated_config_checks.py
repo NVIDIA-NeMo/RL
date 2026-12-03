@@ -91,6 +91,32 @@ def reject_outdated_teacher_projection_matrix_path(config: dict[str, Any]) -> No
             )
 
 
+def reject_outdated_loss_fn_gold_loss(config: dict[str, Any]) -> None:
+    """Fail when an x-token loss_fn sets gold_loss / xtoken_loss, or a teacher sets either to null.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    loss_fn = config.get("loss_fn")
+    if isinstance(config.get("teachers"), (list, tuple)) and isinstance(loss_fn, dict):
+        for key in ("gold_loss", "xtoken_loss"):
+            if key in loss_fn:
+                raise ValueError(
+                    f"loss_fn.{key} is no longer supported; set {key} on each "
+                    f"cross-tokenizer teacher instead (teachers.<i>.{key}, "
+                    f"default false)."
+                )
+    for path, teacher_config in _train_backend_configs(config):
+        if not path.startswith("teachers."):
+            continue
+        for key in ("gold_loss", "xtoken_loss"):
+            if key in teacher_config and teacher_config[key] is None:
+                raise ValueError(
+                    f"{path}.{key} must be true or false (omit it for false); "
+                    f"null no longer falls back to loss_fn.{key}."
+                )
+
+
 def reject_outdated_dataset_config(config: dict[str, Any]) -> None:
     """Fail when data still uses the flat pre-train/validation layout.
 
@@ -345,6 +371,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     """
     reject_outdated_automodel_block(config)
     reject_outdated_teacher_projection_matrix_path(config)
+    reject_outdated_loss_fn_gold_loss(config)
     reject_outdated_dataset_config(config)
     reject_outdated_metric_name_format(config)
     reject_outdated_mcore_generation_keys(config)

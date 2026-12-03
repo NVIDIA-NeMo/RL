@@ -198,8 +198,6 @@ def _make_master_config(
                 )
             ],
             "loss_fn": {
-                "gold_loss": False,
-                "xtoken_loss": False,
                 "temperature": 1.0,
                 "vocab_topk": 8,
                 "uncommon_topk": 4,
@@ -1271,14 +1269,7 @@ def test_sum_weights_metric_rejected_outside_sum_mode(mode):
     # reference). Combining sum_weights_metric with another mode used to be
     # silently dropped; it must now fail loudly at construction.
     with pytest.raises(ValueError, match="sum_weights_metric"):
-        XTokenLossFn(
-            {
-                "xtoken_loss": False,
-                "gold_loss": False,
-                "kd_loss_mode": mode,
-                "sum_weights_metric": "ce",
-            }
-        )
+        XTokenLossFn({"kd_loss_mode": mode, "sum_weights_metric": "ce"})
 
 
 @pytest.mark.parametrize("weights", [[0.0, 0.0], [1.0, -1.0]])
@@ -1288,14 +1279,7 @@ def test_averaged_logits_rejects_zero_weight_sum(weights):
     # rejected at construction with a clear message instead of failing with a
     # deep ZeroDivisionError mid-step.
     with pytest.raises(ValueError, match="must not sum to zero"):
-        XTokenLossFn(
-            {
-                "xtoken_loss": False,
-                "gold_loss": False,
-                "kd_loss_mode": "averaged_logits",
-                "teacher_weights": weights,
-            }
-        )
+        XTokenLossFn({"kd_loss_mode": "averaged_logits", "teacher_weights": weights})
 
 
 # ---------------------------------------------------------------------------
@@ -1737,31 +1721,20 @@ def test_teacher_scoring_on_cp2_matches_cp1(tmp_path, metric):
 
 
 # ---------------------------------------------------------------------------
-# per-teacher gold/xtoken overrides + the xtoken-requires-gold guard
+# per-teacher gold/xtoken settings + the xtoken-requires-gold guard
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_gold_xtoken_per_teacher_overrides():
-    fn = XTokenLossFn.__new__(XTokenLossFn)
-    fn.gold_loss = False  # global defaults
-    fn.xtoken_loss = False
-    fn.teacher_gold_loss = [True, None]  # t0 overrides gold; t1 falls back
-    fn.teacher_xtoken_loss = [None, True]  # t0 falls back; t1 overrides xtoken
-
-    # use_per_teacher=True honors per-teacher overrides; None falls back to global.
-    assert fn._resolve_gold_xtoken(0, True) == (True, False)
-    assert fn._resolve_gold_xtoken(1, True) == (False, True)
-    # use_per_teacher=False ignores the per-teacher lists -> globals for all.
-    assert fn._resolve_gold_xtoken(0, False) == (False, False)
-    assert fn._resolve_gold_xtoken(1, False) == (False, False)
+def test_teacher_gold_and_xtoken_loss_default_to_false():
+    teacher = TeacherConfig()
+    assert teacher.gold_loss is False
+    assert teacher.xtoken_loss is False
 
 
 def test_compute_teacher_kd_rejects_xtoken_without_gold():
-    # A cross-tokenizer teacher resolved to xtoken_loss=True but gold_loss=False
+    # A cross-tokenizer teacher set to xtoken_loss=True but gold_loss=False
     # must fail loud per teacher (xtoken is a modifier inside the gold path).
     fn = XTokenLossFn.__new__(XTokenLossFn)
-    fn.gold_loss = False
-    fn.xtoken_loss = False
     fn.projection_matrix_paths = ["t0_proj.pt"]  # non-null => cross-tokenizer
     fn.teacher_vocab_sizes = [24]
     fn.teacher_gold_loss = [False]
@@ -1777,7 +1750,6 @@ def test_compute_teacher_kd_rejects_xtoken_without_gold():
             {0: torch.zeros(1, 4, 24)},
             {0: MagicMock()},
             torch.tensor(10.0),
-            use_per_teacher_flags=True,
             tp_group=None,
             cp_group=None,
         )

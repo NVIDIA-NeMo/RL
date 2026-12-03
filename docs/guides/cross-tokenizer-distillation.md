@@ -230,7 +230,7 @@ DP alignment, native student-only SFT, sequence packing, and backend/loss change
 
 #### Loss-mode knobs
 
-`loss_fn` has two flags that pick between three behaviors:
+Each teacher has two settings, `teachers[i].gold_loss` and `teachers[i].xtoken_loss`, that pick between three behaviors for that teacher in every `kd_loss_mode`. Both default to `false`, and same-tokenizer teachers ignore them (direct KL):
 
 | `gold_loss` | `xtoken_loss` | Behavior |
 |---|---|---|

@@ -77,15 +77,10 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         aligns_by_idx: dict[int, LocalizedAlignment],
         global_valid_toks: torch.Tensor,
         *,
-        use_per_teacher_flags: bool,
         tp_group: Optional[torch.distributed.ProcessGroup],
         cp_group: Optional[torch.distributed.ProcessGroup],
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """KD term for teacher ``i`` plus its (unsuffixed) metrics.
-
-        ``use_per_teacher_flags`` is True in ``sum`` mode only: per-teacher loss
-        overrides apply there, and the other modes use the global settings.
-        """
+        """KD term for teacher ``i`` plus its (unsuffixed) metrics."""
 
     @staticmethod
     def _student_kd_mask(align: LocalizedAlignment) -> torch.Tensor:
@@ -183,7 +178,6 @@ class CrossTokenizerDistillationLossFn(LossFunction):
                 teacher_full_logits_by_idx,
                 aligns_by_idx,
                 global_valid_toks,
-                use_per_teacher_flags=True,
                 tp_group=tp_group,
                 cp_group=cp_group,
             )
@@ -244,7 +238,6 @@ class CrossTokenizerDistillationLossFn(LossFunction):
                     teacher_full_logits_by_idx,
                     aligns_by_idx,
                     global_valid_toks,
-                    use_per_teacher_flags=False,
                     tp_group=tp_group,
                     cp_group=cp_group,
                 )
@@ -345,7 +338,6 @@ class CrossTokenizerDistillationLossFn(LossFunction):
             teacher_full_logits_by_idx,
             aligns_by_idx,
             global_valid_toks,
-            use_per_teacher_flags=False,
             tp_group=tp_group,
             cp_group=cp_group,
         )

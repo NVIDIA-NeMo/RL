@@ -230,17 +230,19 @@ class TeacherConfig(BaseModel, extra="allow"):
         weight: Static loss weight for this teacher when several teachers are
             aggregated (``kd_loss_mode="sum"`` / the convex ``"averaged_logits"``
             mix). Single-teacher runs leave it at ``1.0``.
-        gold_loss: Optional per-teacher override of ``loss_fn.gold_loss``.
-            ``None`` falls back to the global value. Honored only in
-            ``kd_loss_mode="sum"`` (other modes use the global).
-        xtoken_loss: Optional per-teacher override of ``loss_fn.xtoken_loss``,
-            same semantics as ``gold_loss``.
+        gold_loss: Whether this cross-tokenizer teacher uses the gold loss (KL
+            on the exact-token-mapped common vocab plus a sorted-L1 term on the
+            uncommon tail) instead of P-KL. Same-tokenizer teachers ignore it
+            (direct KL).
+        xtoken_loss: Whether this teacher's gold loss is relaxed: an exact-map
+            threshold of ``>= 0.6`` plus collision replacement. Requires
+            ``gold_loss=True``.
     """
 
     aligner: TeacherAlignerConfig = Field(default_factory=TeacherAlignerConfig)
     weight: float = 1.0
-    gold_loss: Optional[bool] = None
-    xtoken_loss: Optional[bool] = None
+    gold_loss: bool = False
+    xtoken_loss: bool = False
 
     def policy_config(self) -> PolicyConfig:
         """Recover the plain ``PolicyConfig`` dict (cross-tokenizer knobs stripped)."""
