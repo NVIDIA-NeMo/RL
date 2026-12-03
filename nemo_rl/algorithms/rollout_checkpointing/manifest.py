@@ -390,8 +390,9 @@ def bootstrap_compatibility_identity(
     dumped = master_config.model_dump(mode="json")
     _normalize_capture_reward_config(dumped)
     # Discard starts only after a trained checkpoint and cannot affect bootstrap rollouts.
-    dumped["async_rl"].pop("restart_discard_batches", None)
-    dumped["async_rl"].pop("restart_batch_guard", None)
+    if "async_rl" in dumped:
+        dumped["async_rl"].pop("restart_discard_batches", None)
+        dumped["async_rl"].pop("restart_batch_guard", None)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
         raise TypeError("rollout_checkpointing config must be a mapping")
