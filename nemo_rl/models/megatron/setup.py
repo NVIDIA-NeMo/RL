@@ -3312,6 +3312,7 @@ def finalize_megatron_setup(
 
     tokenizer_config = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer",
+        use_gigatoken=bool((config.get("tokenizer") or {}).get("use_gigatoken")),
         tokenizer_model=hf_model_name,
         hf_tokenizer_kwargs={
             "trust_remote_code": True,

@@ -13,11 +13,17 @@
 # limitations under the License.
 
 import math
+import sys
 from datetime import datetime
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from ray import cloudpickle
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
+from transformers import PreTrainedTokenizerFast
 
 from nemo_rl.algorithms.grpo import AsyncGRPOConfig, GRPOConfig, MasterConfig
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
@@ -247,6 +253,114 @@ def test_get_processor_forwards_tokenizer_kwargs():
         "model_max_length": 123,
         "use_fast": False,
     }
+
+
+@pytest.fixture
+def hf_bpe_tokenizer(monkeypatch):
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(BPE({"<eos>": 0, "x": 1}, [])), eos_token="<eos>"
+    )
+    monkeypatch.setattr(
+        "nemo_rl.algorithms.utils.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: tokenizer,
+    )
+    monkeypatch.setenv("NRL_USE_FASTOKENS", "0")
+    return tokenizer
+
+
+@pytest.mark.parametrize(
+    "chat_template",
+    ["{{ messages[0].content }}{{ suffix }}", "deepseek_v4"],
+)
+def test_get_gigatoken_tokenizer_transfers_hf_state(
+    monkeypatch, hf_bpe_tokenizer, chat_template
+):
+    module_name = "megatron.core.tokenizers.text.libraries.huggingface_tokenizer"
+    megatron = ModuleType(module_name)
+
+    class FakeGigatokenTokenizer(PreTrainedTokenizerFast):
+        def __init__(self, hf_tokenizer):
+            self.__dict__.update(hf_tokenizer.__dict__)
+            self._hf_tokenizer = hf_tokenizer
+
+        def __reduce__(self):
+            return type(self), (self._hf_tokenizer,), self.__dict__.copy()
+
+    FakeGigatokenTokenizer.__module__ = module_name
+    FakeGigatokenTokenizer.__qualname__ = "_GigatokenTokenizer"
+    megatron._GigatokenTokenizer = FakeGigatokenTokenizer
+    monkeypatch.setitem(sys.modules, module_name, megatron)
+
+    tokenizer = get_tokenizer(
+        {
+            "name": "test",
+            "use_gigatoken": True,
+            "use_fastokens": True,
+            "chat_template": chat_template,
+            "chat_template_kwargs": {"suffix": "!", "enable_thinking": True},
+        }
+    )
+    assert isinstance(tokenizer, FakeGigatokenTokenizer)
+    messages = [{"role": "user", "content": "x"}]
+    rendered = tokenizer.apply_chat_template(messages, tokenize=False)
+    assert tokenizer.pad_token_id == hf_bpe_tokenizer.eos_token_id
+    if chat_template != "deepseek_v4":
+        assert rendered == "x!"
+
+    direct = cloudpickle.dumps(tokenizer)
+    nested = cloudpickle.dumps(SimpleNamespace(tokenizer=tokenizer))
+    monkeypatch.setitem(sys.modules, module_name, None)
+    monkeypatch.setitem(sys.modules, "megatron", None)
+
+    for restored in (cloudpickle.loads(direct), cloudpickle.loads(nested).tokenizer):
+        assert isinstance(restored, PreTrainedTokenizerFast)
+        assert not isinstance(restored, FakeGigatokenTokenizer)
+        assert restored.pad_token_id == tokenizer.pad_token_id
+        assert restored.apply_chat_template(messages, tokenize=False) == rendered
+        assert restored.encode("x", add_special_tokens=False) == [1]
+
+
+@pytest.mark.parametrize("option", [{}, {"use_gigatoken": False}])
+def test_get_tokenizer_without_gigatoken(monkeypatch, hf_bpe_tokenizer, option):
+    monkeypatch.setitem(sys.modules, "megatron", None)
+    assert get_tokenizer({"name": "test", **option}) is hf_bpe_tokenizer
+
+
+def test_get_gigatoken_tokenizer_requires_text():
+    with pytest.raises(ValueError, match="only for text tokenizers"):
+        get_tokenizer({"name": "test", "use_gigatoken": True}, get_processor=True)
+
+
+def test_get_gigatoken_tokenizer_rejects_active_fastokens(
+    monkeypatch, hf_bpe_tokenizer
+):
+    monkeypatch.setattr(
+        "nemo_rl.algorithms.utils.check_fastokens_applied",
+        lambda tokenizer: "fastokens.Tokenizer",
+    )
+    with pytest.raises(ValueError, match="Disable fastokens"):
+        get_tokenizer({"name": "test", "use_gigatoken": True})
+
+
+def test_get_gigatoken_tokenizer_rejects_slow_tokenizer(monkeypatch, hf_bpe_tokenizer):
+    monkeypatch.setattr(PreTrainedTokenizerFast, "is_fast", False)
+    with pytest.raises(ValueError, match="fast Hugging Face BPE tokenizer"):
+        get_tokenizer({"name": "test", "use_gigatoken": True})
+
+
+@pytest.mark.parametrize("missing", ["megatron", "gigatoken"])
+def test_get_gigatoken_tokenizer_import_errors(monkeypatch, hf_bpe_tokenizer, missing):
+    original_import = __import__
+
+    def import_tokenizer(name, *args, **kwargs):
+        if name == "megatron.core.tokenizers.text.libraries.huggingface_tokenizer":
+            raise ModuleNotFoundError(f"Missing {missing}", name=missing)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", import_tokenizer)
+    message = "mcore extra" if missing == "megatron" else "Missing gigatoken"
+    with pytest.raises(ModuleNotFoundError, match=message):
+        get_tokenizer({"name": "test", "use_gigatoken": True})
 
 
 @patch("nemo_rl.algorithms.utils.AutoTokenizer")
