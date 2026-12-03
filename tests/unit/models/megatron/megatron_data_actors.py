@@ -72,6 +72,11 @@ class PackSequencesTestActor:
             )
             if not results["context_parallel"]["success"]:
                 return results["context_parallel"]
+            results["direct_packed_context_parallel"] = (
+                self._test_direct_packed_context_parallel(rank)
+            )
+            if not results["direct_packed_context_parallel"]["success"]:
+                return results["direct_packed_context_parallel"]
         else:
             results["context_parallel"] = {
                 "success": True,
@@ -80,6 +85,90 @@ class PackSequencesTestActor:
             }
 
         return {"success": True, "error": None, "detailed_results": results}
+
+    def _test_direct_packed_context_parallel(self, rank):
+        from megatron.core.parallel_state import (
+            destroy_model_parallel,
+            initialize_model_parallel,
+        )
+
+        from nemo_rl.models.megatron.data import process_microbatch
+
+        initialize_model_parallel(context_parallel_size=self.cp_size)
+        try:
+            data = {
+                "input_ids": torch.tensor(
+                    [[10, 11, 12, 13, 20, 21, 22, 23]], device="cuda"
+                ),
+                "target_ids": torch.tensor(
+                    [[11, 12, 13, 14, 21, 22, 23, 24]], device="cuda"
+                ),
+                "token_mask": torch.tensor(
+                    [[1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]], device="cuda"
+                ),
+                "position_ids": torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]], device="cuda"),
+                "sample_mask": torch.tensor([0.5], device="cuda"),
+                "packed_cu_seqlens": torch.tensor(
+                    [[0, 4, 8]], dtype=torch.int32, device="cuda"
+                ),
+                "packed_cu_seqlens_lengths": torch.tensor([3], device="cuda"),
+                "packed_max_seqlen": torch.tensor([4], device="cuda"),
+            }
+            data["mtp_loss_mask"] = data["token_mask"] * data["sample_mask"].unsqueeze(
+                -1
+            )
+
+            processed = process_microbatch(data, pack_sequences=True)
+
+            expected = {
+                0: {
+                    "tokens": [10, 13, 20, 23],
+                    "labels": [11, 14, 21, 24],
+                    "loss_mask": [0.5, 0.5, 0.5, 0.5],
+                    "position_ids": [0, 3, 0, 3],
+                },
+                1: {
+                    "tokens": [11, 12, 21, 22],
+                    "labels": [12, 13, 22, 23],
+                    "loss_mask": [0.5, 0.0, 0.0, 0.5],
+                    "position_ids": [1, 2, 1, 2],
+                },
+            }[rank]
+            actual = {
+                "tokens": processed.input_ids_cp_sharded[0].tolist(),
+                "labels": processed.labels_cp_sharded[0].tolist(),
+                "loss_mask": processed.loss_mask_cp_sharded[0].tolist(),
+                "position_ids": processed.position_ids[0].tolist(),
+            }
+            if actual != expected:
+                return {
+                    "success": False,
+                    "error": (
+                        "Direct packed CP partition mismatch: "
+                        f"expected {expected}, got {actual}"
+                    ),
+                }
+            if not torch.equal(processed.mtp_loss_mask, processed.loss_mask_cp_sharded):
+                return {
+                    "success": False,
+                    "error": "Direct packed MTP mask does not follow CP partition",
+                }
+            if processed.packed_seq_params.total_tokens != 4:
+                return {
+                    "success": False,
+                    "error": (
+                        "Direct packed total_tokens mismatch: "
+                        f"expected 4, got {processed.packed_seq_params.total_tokens}"
+                    ),
+                }
+            return {"success": True, "error": None}
+        except Exception as error:
+            return {
+                "success": False,
+                "error": f"Direct packed CP test failed: {error}",
+            }
+        finally:
+            destroy_model_parallel()
 
     def _test_basic_packing(self, _pack_sequences_for_megatron):
         """Test basic sequence packing without context parallelism."""
@@ -497,6 +586,25 @@ class PackSequencesTestActor:
                 "error": f"CP wrong qkv_format: expected 'thd', got {packed_seq_params.qkv_format}",
             }
 
+        # Mamba SSM state reset relies on packed_seq_params.seq_idx, which
+        # __post_init__ only builds when total_tokens is set.
+        if packed_seq_params.total_tokens != expected_total_tokens:
+            return {
+                "success": False,
+                "error": f"CP packed_seq_params.total_tokens mismatch: expected {expected_total_tokens}, got {packed_seq_params.total_tokens}",
+            }
+        if packed_seq_params.seq_idx is None:
+            return {
+                "success": False,
+                "error": "CP packed_seq_params.seq_idx is None",
+            }
+        expected_seq_idx_len = int(cu_seqlens_padded[-1].item())
+        if packed_seq_params.seq_idx.shape != (1, expected_seq_idx_len):
+            return {
+                "success": False,
+                "error": f"CP packed_seq_params.seq_idx shape mismatch: expected (1, {expected_seq_idx_len}), got {tuple(packed_seq_params.seq_idx.shape)}",
+            }
+
         # Test 2: CP packing with full sequence padding
         pad_full_seq_to = (batch_size * seq_len) + 8  # Add some padding
         (
@@ -530,6 +638,22 @@ class PackSequencesTestActor:
             return {
                 "success": False,
                 "error": f"CP full padding cu_seqlens_padded mismatch: expected {expected_cu_seqlens_padded_full}, got {cu_seqlens_padded_full}",
+            }
+
+        if packed_seq_params_full.total_tokens != expected_tokens_per_rank_full:
+            return {
+                "success": False,
+                "error": f"CP (full pad) packed_seq_params.total_tokens mismatch: expected {expected_tokens_per_rank_full}, got {packed_seq_params_full.total_tokens}",
+            }
+        if packed_seq_params_full.seq_idx is None:
+            return {
+                "success": False,
+                "error": "CP (full pad) packed_seq_params.seq_idx is None",
+            }
+        if packed_seq_params_full.seq_idx.shape != (1, pad_full_seq_to):
+            return {
+                "success": False,
+                "error": f"CP (full pad) packed_seq_params.seq_idx shape mismatch: expected (1, {pad_full_seq_to}), got {tuple(packed_seq_params_full.seq_idx.shape)}",
             }
 
         correct_ids_0 = torch.tensor(
@@ -922,6 +1046,250 @@ class GetPackSequenceParametersTestActor:
             return {
                 "success": False,
                 "error": f"Expected pad_individual={expected_individual}, pad_packed={expected_packed}, pad_to={max_seq_len}, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
+            }
+
+        return {"success": True, "error": None}
+
+    def run_all_get_pack_sequence_parameters_for_megatron_fp4_tests(self):
+        """Test FP4 alignment and FP8/FP4 mutual exclusion."""
+        from nemo_rl.models.megatron.data import (
+            _get_pack_sequence_parameters_for_megatron,
+        )
+        from nemo_rl.models.policy import Fp4Config
+
+        base = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+        }
+        for fp4_cfg in ({"enabled": True}, Fp4Config(enabled=True)):
+            pad_individual, pad_packed, pad_to = (
+                _get_pack_sequence_parameters_for_megatron(
+                    {**base, "fp4_cfg": fp4_cfg}, 1, 100
+                )
+            )
+            if (pad_individual, pad_packed, pad_to) != (1, 128, None):
+                return {
+                    "success": False,
+                    "error": (
+                        "FP4 requires (pad_individual, pad_packed, pad_to) "
+                        f"== (1, 128, None), got "
+                        f"{(pad_individual, pad_packed, pad_to)}"
+                    ),
+                }
+
+        try:
+            _get_pack_sequence_parameters_for_megatron(
+                {
+                    **base,
+                    "fp8_cfg": {"enabled": True, "fp8_recipe": "blockwise"},
+                    "fp4_cfg": {"enabled": True},
+                },
+                1,
+                100,
+            )
+        except ValueError:
+            pass
+        else:
+            return {
+                "success": False,
+                "error": "FP8 and FP4 were accepted together",
+            }
+
+        return {"success": True, "error": None}
+
+    def run_all_get_pack_sequence_parameters_for_megatron_hybridep_tests(self):
+        """Test _get_pack_sequence_parameters_for_megatron with HybridEP flex dispatcher.
+
+        HybridEP+flex requires pack divisor of 128 (NUM_OF_TOKENS_PER_CHUNK in
+        DeepEP JIT kernels). Cases below cover:
+          - HybridEP without FP8: divisor must come from HybridEP path (128)
+          - HybridEP + each FP8 recipe: divisor=max(fp8_divisor, 128)=128
+          - flex dispatcher without hybridep backend: HybridEP path skipped
+          - HybridEP + parallelism (CP, TP+SP, PP)
+        """
+        from nemo_rl.models.megatron.data import (
+            _get_pack_sequence_parameters_for_megatron,
+        )
+
+        max_seq_len = 1023
+
+        def _round_up_to_multiple_of(x, y):
+            return (x + y - 1) // y * y
+
+        # Test 11: HybridEP without FP8 → divisor 128
+        megatron_cfg = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "moe_token_dispatcher_type": "flex",
+            "moe_flex_dispatcher_backend": "hybridep",
+        }
+
+        pad_individual, pad_packed, pad_to = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, 1, max_seq_len
+        )
+
+        if pad_individual != 1 or pad_packed != 128 or pad_to is not None:
+            return {
+                "success": False,
+                "error": f"Test 11 (hybridep no-fp8): expected pad_individual=1, pad_packed=128, pad_to=None, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
+            }
+
+        # Test 12: HybridEP + blockwise FP8 → divisor max(128, 128) = 128
+        megatron_cfg = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "moe_token_dispatcher_type": "flex",
+            "moe_flex_dispatcher_backend": "hybridep",
+            "fp8_cfg": {
+                "enabled": True,
+                "fp8": "e4m3",
+                "fp8_recipe": "blockwise",
+                "fp8_param": False,
+            },
+        }
+
+        pad_individual, pad_packed, pad_to = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, 1, max_seq_len
+        )
+
+        if pad_individual != 1 or pad_packed != 128 or pad_to is not None:
+            return {
+                "success": False,
+                "error": f"Test 12 (hybridep+blockwise): expected pad_individual=1, pad_packed=128, pad_to=None, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
+            }
+
+        # Test 13: HybridEP + mxfp8 FP8 → divisor max(128, 32) = 128
+        megatron_cfg = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "moe_token_dispatcher_type": "flex",
+            "moe_flex_dispatcher_backend": "hybridep",
+            "fp8_cfg": {
+                "enabled": True,
+                "fp8": "e4m3",
+                "fp8_recipe": "mxfp8",
+                "fp8_param": False,
+            },
+        }
+
+        pad_individual, pad_packed, pad_to = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, 1, max_seq_len
+        )
+
+        if pad_individual != 1 or pad_packed != 128 or pad_to is not None:
+            return {
+                "success": False,
+                "error": f"Test 13 (hybridep+mxfp8): expected pad_individual=1, pad_packed=128, pad_to=None, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
+            }
+
+        # Test 14: HybridEP + tensorwise FP8 → divisor max(128, 16) = 128
+        megatron_cfg = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "moe_token_dispatcher_type": "flex",
+            "moe_flex_dispatcher_backend": "hybridep",
+            "fp8_cfg": {
+                "enabled": True,
+                "fp8": "hybrid",
+                "fp8_recipe": "tensorwise",
+                "fp8_param": False,
+            },
+        }
+
+        pad_individual, pad_packed, pad_to = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, 1, max_seq_len
+        )
+
+        if pad_individual != 1 or pad_packed != 128 or pad_to is not None:
+            return {
+                "success": False,
+                "error": f"Test 14 (hybridep+tensorwise): expected pad_individual=1, pad_packed=128, pad_to=None, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
+            }
+
+        # Test 15: flex dispatcher with NON-hybridep backend → HybridEP path skipped,
+        # divisor falls back to 1 (no FP8) or FP8 divisor.
+        megatron_cfg = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "moe_token_dispatcher_type": "flex",
+            "moe_flex_dispatcher_backend": "deepep",
+        }
+
+        pad_individual, pad_packed, pad_to = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, 1, max_seq_len
+        )
+
+        if pad_individual != 1 or pad_packed != 1 or pad_to is not None:
+            return {
+                "success": False,
+                "error": f"Test 15 (flex+non-hybridep): expected pad_individual=1, pad_packed=1, pad_to=None, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
+            }
+
+        # Test 16: HybridEP with CP and TP+SP (no FP8) → divisor 128, scaled by cp*2*tp.
+        megatron_cfg = {
+            "tensor_model_parallel_size": 2,
+            "sequence_parallel": True,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 4,
+            "moe_token_dispatcher_type": "flex",
+            "moe_flex_dispatcher_backend": "hybridep",
+        }
+
+        expected_individual = 4 * 2 * 2  # cp_size * 2 * tp_size
+        expected_packed = 128 * 4 * 2 * 2  # divisor * cp_size * 2 * tp_size
+
+        pad_individual, pad_packed, pad_to = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, expected_individual, max_seq_len
+        )
+
+        if (
+            pad_individual != expected_individual
+            or pad_packed != expected_packed
+            or pad_to is not None
+        ):
+            return {
+                "success": False,
+                "error": f"Test 16 (hybridep+cp+tpsp): expected pad_individual={expected_individual}, pad_packed={expected_packed}, pad_to=None, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
+            }
+
+        # Test 17: HybridEP with PP → pad_to is set (max_seq_len rounded up to packed).
+        megatron_cfg = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "pipeline_model_parallel_size": 4,
+            "context_parallel_size": 1,
+            "moe_token_dispatcher_type": "flex",
+            "moe_flex_dispatcher_backend": "hybridep",
+        }
+
+        expected_individual = 1
+        expected_packed = 128
+        expected_pad_to = _round_up_to_multiple_of(max_seq_len, expected_packed)
+
+        pad_individual, pad_packed, pad_to = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, expected_individual, max_seq_len
+        )
+
+        if (
+            pad_individual != expected_individual
+            or pad_packed != expected_packed
+            or pad_to != expected_pad_to
+        ):
+            return {
+                "success": False,
+                "error": f"Test 17 (hybridep+pp): expected pad_individual={expected_individual}, pad_packed={expected_packed}, pad_to={expected_pad_to}, got pad_individual={pad_individual}, pad_packed={pad_packed}, pad_to={pad_to}",
             }
 
         return {"success": True, "error": None}

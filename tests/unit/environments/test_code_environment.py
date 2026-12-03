@@ -31,10 +31,7 @@ from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B"
 
-cfg: CodeEnvConfig = {
-    "num_workers": 2,
-    "terminate_on_evaluation": True,
-}
+cfg = CodeEnvConfig(num_workers=2, terminate_on_evaluation=True)
 
 # Define basic vLLM test config
 basic_vllm_test_config: VllmConfig = {
@@ -46,6 +43,9 @@ basic_vllm_test_config: VllmConfig = {
     "temperature": 1.0,
     "top_p": 1.0,
     "top_k": None,
+    "val_temperature": 1.0,
+    "val_top_p": 1.0,
+    "val_top_k": None,
     "stop_token_ids": None,
     "stop_strings": None,
     "vllm_cfg": {

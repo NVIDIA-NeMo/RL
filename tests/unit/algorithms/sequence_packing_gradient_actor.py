@@ -23,9 +23,14 @@ from unittest.mock import MagicMock
 import ray
 import torch
 
-from nemo_rl.algorithms.loss import ClippedPGLossFn, SequencePackingLossWrapper
-from nemo_rl.algorithms.loss.utils import prepare_loss_input
+from nemo_rl.algorithms.loss import (
+    ClippedPGLossConfig,
+    ClippedPGLossFn,
+    SequencePackingLossWrapper,
+    prepare_loss_input,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
 
 @ray.remote(num_gpus=1)
@@ -125,21 +130,10 @@ class SequencePackingGradientTestActor:
             batch_size, max_seq_len, vocab_size, requires_grad=True, device="cuda"
         )
 
-        loss_config = {
-            "reference_policy_kl_penalty": 0.1,
-            "reference_policy_kl_type": "k3",
-            "kl_input_clamp_value": 20.0,
-            "kl_output_clamp_value": 10.0,
-            "ratio_clip_min": 0.2,
-            "ratio_clip_max": 0.2,
-            "ratio_clip_c": 3.0,
-            "use_on_policy_kl_approximation": False,
-            "use_importance_sampling_correction": False,
-            "truncated_importance_sampling_ratio": None,
-            "sequence_level_importance_ratios": False,
-            "token_level_loss": True,
-            "force_on_policy_ratio": False,
-        }
+        loss_config = ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.1,
+            ratio_clip_c=3.0,
+        )
 
         base_loss_fn = ClippedPGLossFn(loss_config)
         data_dict = BatchedDataDict(original_data)
@@ -187,7 +181,7 @@ class SequencePackingGradientTestActor:
             cu_seqlens_padded,
         ) = _pack_sequences_for_megatron(
             input_ids,
-            seq_lengths,
+            to_cpu_int_tuple(seq_lengths),
             pad_individual_seqs_to_multiple_of=pad_to_multiple,
             pad_packed_seq_to=max_seq_len * batch_size if cp_size > 1 else None,
             cp_rank=rank,
@@ -223,8 +217,8 @@ class SequencePackingGradientTestActor:
         wrapper = SequencePackingLossWrapper(
             loss_fn=base_loss_fn,
             prepare_fn=prepare_loss_input,
-            cu_seqlens_q=cu_seqlens,
-            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_q=to_cpu_int_tuple(cu_seqlens),
+            cu_seqlens_q_padded=to_cpu_int_tuple(cu_seqlens_padded),
             vocab_parallel_rank=0,
             vocab_parallel_group=tp_group,
             context_parallel_group=cp_group,

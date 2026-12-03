@@ -6,14 +6,17 @@ grpo:
     in_flight_weight_updates: true
 loss_fn:
   use_importance_sampling_correction: true
+  force_on_policy_ratio: true
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-32b-8n8g-async-1off
 policy:
+  train_global_batch_size: 2048
   megatron_cfg:
     tensor_model_parallel_size: 4
     pipeline_model_parallel_size: 4
     sequence_parallel: true
   generation:
+    refit_transport: nccl_reshard
     colocated:
       enabled: false
       resources:
