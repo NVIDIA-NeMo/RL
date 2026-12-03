@@ -6179,7 +6179,6 @@ class TestSimulatorRolloutOnlySetup:
         assert actor_args.inference_cluster is inference_cluster
         assert actor_args.simulator is settings
         assert isinstance(actor_args.trainer_handle, NoOpTrainer)
-        assert actor_args.trainer_handle.cfg is mc.policy
         assert isinstance(actor_args.weight_synchronizer, NoOpWeightSynchronizer)
         assert actor_args.weight_synchronizer._refit_time_s == 1.5
         # The engine is handed the no-op transport, as it is handed the real one.

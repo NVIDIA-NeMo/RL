@@ -504,7 +504,7 @@ def test_train_pump_consumes_batches_with_the_no_op_trainer(tmp_path):
     total_groups = train_steps * num_prompts
     train_time_s = 0.2
 
-    trainer = NoOpTrainer(dp_cfg=_simple_tq_cfg(), policy_config={})
+    trainer = NoOpTrainer(dp_cfg=_simple_tq_cfg())
     try:
         dp_client = trainer.dp_client
         dp_client.register_partition(

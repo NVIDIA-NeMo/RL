@@ -2199,7 +2199,6 @@ def setup_single_controller(
         t0 = time.perf_counter()
         trainer = NoOpTrainer(
             dp_cfg=dp_config,
-            policy_config=policy_config,
             storage_unit_node_ids=storage_unit_node_ids,
         )
         return trainer, None, {"trainer_time": time.perf_counter() - t0}
