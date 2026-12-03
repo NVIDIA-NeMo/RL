@@ -19,7 +19,8 @@ Paper: https://arxiv.org/abs/2605.21699.
 Guide: ``docs/guides/cross-tokenizer-distillation.md``.
 """
 
-from typing import Any, NotRequired, Optional, TypedDict
+import re
+from typing import Any, ClassVar, Literal, NotRequired, Optional, TypedDict
 
 import torch
 
@@ -229,6 +230,34 @@ class CrossTokenizerDistillationLossFn(LossFunction):
 
     loss_type = LossType.TOKEN_LEVEL
     input_type = LossInputType.DISTILLATION_CROSS_TOKENIZER
+
+    # How the trainer reduces each returned metric over its flat
+    # per-(microbatch, DP rank) list; a per-teacher copy ``<name>_t{i}`` reduces
+    # like ``<name>``. *Intensive* metrics (rates, ratios, per-chunk averages)
+    # take the mean; *extensive* per-microbatch contributions (loss shares
+    # normalized by a global denominator, counts) take the sum.
+    METRIC_REDUCTIONS: ClassVar[dict[str, Literal["mean", "sum"]]] = {
+        "loss": "sum",
+        "kl_loss": "sum",
+        "ce_loss": "sum",
+        "num_valid_samples": "sum",
+        "num_valid_chunks": "sum",
+        "num_valid_pairs": "sum",
+        "kl_loss_scale": "mean",
+        "accuracy": "mean",
+        "proj_accuracy": "mean",
+        # Gold-loss path: per-mb local chunk average.
+        "kl_common": "mean",
+        "l1_uncommon": "mean",
+        # Per-microbatch teacher weights and selected-teacher index.
+        "weight": "mean",
+        "selected_teacher": "mean",
+    }
+
+    @classmethod
+    def metric_reduction(cls, key: str) -> Literal["mean", "sum"]:
+        """Reduction of returned metric ``key``; ``KeyError`` if it is undeclared."""
+        return cls.METRIC_REDUCTIONS[re.sub(r"_t\d+$", "", key)]
 
     def __init__(self, cfg: CrossTokenizerDistillationLossConfig):
         if cfg["xtoken_loss"] and not cfg["gold_loss"]:
