@@ -708,6 +708,75 @@ def _validate_val_sampling(master_config: MasterConfig) -> None:
     )
 
 
+def uses_fused_linear_logprobs(policy_config: PolicyConfig) -> bool:
+    """Whether the Megatron policy returns fused per-token logprobs instead of logits.
+
+    Shared by the GRPO and SingleController trainers. The worker reads
+    ``policy.megatron_cfg.use_fused_linear_logprobs`` directly, so the loss
+    function must be told the same thing, or it treats the per-token logprobs as
+    vocabulary logits.
+
+    Args:
+        policy_config: The ``policy`` block of the run.
+
+    Returns:
+        True when the Megatron backend is on with fused linear logprobs.
+    """
+    # Both megatron_cfg and use_fused_linear_logprobs are NotRequired.
+    megatron_cfg = policy_config.get("megatron_cfg")
+    return bool(
+        megatron_cfg is not None
+        and megatron_cfg["enabled"]
+        and megatron_cfg.get("use_fused_linear_logprobs")
+    )
+
+
+def _validate_fused_linear_logprobs_config(policy_config: PolicyConfig) -> None:
+    """Reject settings the fused linear-logprob forward cannot honor.
+
+    Shared by the GRPO and SingleController trainers.
+
+    Args:
+        policy_config: The ``policy`` block of the run.
+
+    Raises:
+        ValueError: If fused linear logprobs is combined with sequence packing,
+            with top-k/top-p training-time filtering, or with a sampling
+            temperature other than 1.0.
+    """
+    if not uses_fused_linear_logprobs(policy_config):
+        return
+    sequence_packing_config = policy_config.get("sequence_packing")
+    if sequence_packing_config is not None and sequence_packing_config["enabled"]:
+        raise ValueError(
+            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
+            "policy.sequence_packing.enabled=true: the fused forward rolls labels "
+            "over the whole packed row and would score each sequence's last token "
+            "against the next sequence's first. Disable one of them."
+        )
+    generation_config = policy_config["generation"]
+    if need_top_k_or_top_p_filtering(
+        TrainingSamplingParams(
+            top_k=generation_config["top_k"], top_p=generation_config["top_p"]
+        )
+    ):
+        raise ValueError(
+            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
+            "top-k/top-p training-time filtering: the fused forward gathers "
+            "logprobs from the unfiltered logits. Set "
+            "policy.megatron_cfg.use_fused_linear_logprobs=false, or "
+            "policy.generation.top_k=null and policy.generation.top_p=1.0."
+        )
+    if generation_config["temperature"] != 1.0:
+        raise ValueError(
+            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
+            "policy.generation.temperature != 1.0: temperature scaling divides the "
+            "fused logprobs instead of the logits. Set "
+            "policy.megatron_cfg.use_fused_linear_logprobs=false or "
+            "policy.generation.temperature=1.0."
+        )
+
+
 def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
     """Validate the single-forward threshold path before allocating workers.
 
@@ -1089,39 +1158,8 @@ def setup(
     # (chunked over the sequence) and never materialize the full
     # [batch, seq_len, vocab_size] logit tensor, which significantly reduces peak
     # memory. It is only available on the Megatron backend.
-    # Both megatron_cfg and use_fused_linear_logprobs are NotRequired, and many
-    # configs (e.g. nemo_gym, modelopt, non-megatron) omit them -- use .get() with
-    # a {} fallback to avoid a KeyError.
-    megatron_cfg = policy_config.get("megatron_cfg", {})
-    use_fused_linear_logprobs = bool(
-        megatron_cfg.get("enabled") and megatron_cfg.get("use_fused_linear_logprobs")
-    )
-    if use_fused_linear_logprobs:
-        # Sequence packing is not yet validated with the fused path: the fused
-        # forward rolls labels over the whole (packed) sequence and would mix
-        # tokens across packed-sequence boundaries.
-        assert not policy_config["sequence_packing"]["enabled"], (
-            "Linear CE fusion loss is not supported with sequence packing for GRPO. "
-            "The fused path has not been validated with cu_seqlens-based logprob "
-            "aggregation. Set policy.megatron_cfg.use_fused_linear_logprobs=false "
-            "or policy.sequence_packing.enabled=false."
-        )
-        # The fused forward gathers the logprob of the realized token from the raw
-        # (unfiltered) logits, so top-k/top-p training-time filtering cannot be
-        # applied. This also keeps prev/reference logprobs (computed via the fused
-        # get_logprobs path) consistent with the actor logprobs.
-        assert not need_top_k_or_top_p_filtering(
-            TrainingSamplingParams(
-                top_k=generation_config["top_k"],
-                top_p=generation_config["top_p"],
-            )
-        ), (
-            "Linear CE fusion loss is not supported with top-k/top-p training-time "
-            "filtering for GRPO. The fused path computes logprobs from unfiltered "
-            "logits. Set policy.megatron_cfg.use_fused_linear_logprobs=false, or "
-            "disable filtering (policy.generation.top_k=null, "
-            "policy.generation.top_p=1.0)."
-        )
+    use_fused_linear_logprobs = uses_fused_linear_logprobs(policy_config)
+    _validate_fused_linear_logprobs_config(policy_config)
 
     loss_fn = ClippedPGLossFn(
         loss_config,
