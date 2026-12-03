@@ -1364,6 +1364,7 @@ def ensure_vllm_source_compat() -> None:
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_lilicorr_split_refit(patch_logger)
     _patch_vllm_dflash_inplace_kv_buffers(patch_logger)
+    _patch_vllm_dflash2_nonfinite_draft_fallback(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
 
 
@@ -1571,6 +1572,54 @@ def _patch_vllm_dflash_inplace_kv_buffers(logger) -> None:
     logger.info("Patched DFlash to refill its fused context-K/V buffers in place.")
 
 
+_DFLASH2_SCORES_OLD = """        scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+"""
+_DFLASH2_SCORES_NEW = """        scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+        # NeMo RL: a non-finite draft step proposes candidate 0 with q = 1.
+        # The drafter's sliding-window attention can turn NaN when a KV tile
+        # straddling the window start loads an evicted block (masked, but
+        # 0 * NaN = NaN). Probabilistic rejection then resamples from a NaN
+        # residual and emits token 0. A one-hot proposal keeps the step
+        # lossless: it is accepted with p(token), else resampled from p.
+        nonfinite = ~torch.isfinite(scores).flatten(2).all(-1)
+        fallback = torch.full_like(scores, float("-inf"))
+        fallback[..., 0] = 0.0
+        scores = torch.where(nonfinite[..., None, None], fallback, scores)
+"""
+
+
+def _patch_vllm_dflash2_nonfinite_draft_fallback(logger) -> None:
+    """Keep DFlash2/LiLiCorr probabilistic drafting lossless on NaN drafts.
+
+    On long contexts vLLM 0.33's sliding-window drafter (LiLiCorr: 8192) emits
+    all-NaN hidden states for ~40 positions each time the window start crosses
+    a KV block boundary: the attention tile straddling the window start loads
+    the evicted block's masked V rows, and 0 * NaN = NaN. With
+    ``draft_sample_method: greedy`` the NaN drafts are only rejected. With
+    ``probabilistic``, the cached draft distribution is NaN, the rejection
+    sampler's residual max(p - q, 0) is NaN, and the recovered token is id 0:
+    every request past ~10k tokens gets bursts of token 0 followed by
+    degenerate text (the AA-LCR drop with the drafter enabled). Replace a non-finite step's scores
+    with a one-hot on candidate 0 so the step degrades to a lossless greedy
+    proposal.
+    """
+    try:
+        file_to_patch = _get_vllm_file("v1/worker/gpu/spec_decode/dflash2/speculator.py")
+    except RuntimeError:
+        logger.info("vLLM has no DFlash2 speculator; skipping NaN-draft patch.")
+        return
+    with _locked_file_patch(file_to_patch) as (content, write_back):
+        if _DFLASH2_SCORES_NEW in content:
+            return
+        if content.count(_DFLASH2_SCORES_OLD) != 1:
+            raise RuntimeError(
+                "DFlash2 NaN-draft patch requires the vLLM 0.33 dflash2 "
+                f"speculator or its patched form: {file_to_patch}"
+            )
+        write_back(content.replace(_DFLASH2_SCORES_OLD, _DFLASH2_SCORES_NEW, 1))
+    logger.info("Patched DFlash2/LiLiCorr to propose one-hot drafts on NaN scores.")
+
+
 def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
@@ -1591,6 +1640,7 @@ def _apply_vllm_patches(
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_lilicorr_split_refit(patch_logger)
     _patch_vllm_dflash_inplace_kv_buffers(patch_logger)
+    _patch_vllm_dflash2_nonfinite_draft_fallback(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
     _patch_vllm_moe_routed_experts_capture(
         patch_logger, required=require_moe_routed_experts_capture
