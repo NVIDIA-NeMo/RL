@@ -720,29 +720,6 @@ name = "nv-grouped-gemm"
 version = "v1.1.4.post7"
 requires-dist = ["setuptools", "wheel", "torch", "numpy"]
 
-# Override logsage metadata to:
-# 1. Remove numpy<=2.0.2 and pandas<=2.3.3 upper bounds
-#    (numpy cap conflicts with onnx>=1.21.0rc4 CVE fix via nvidia-resiliency-ext)
-# 2. Bump langchain ecosystem to 1.x to address CVE GHSA-qh6h-p6c9-ff54
-#    (langchain-core path traversal in legacy load_prompt, fix requires >=1.2.22)
-# Tracking: https://github.com/NVIDIA/nvidia-resiliency-ext/issues/301
-[[tool.uv.dependency-metadata]]
-name = "logsage"
-version = "0.1.7"
-requires-dist = [
-  "drain3>=0.9.11,<0.10.0",
-  "langchain>=1.2.0,<2.0.0",
-  "langchain-core>=1.2.22,<2.0.0",
-  "langchain-nvidia-ai-endpoints>=1.0.0,<2.0.0",
-  "nh3>=0.3.1,<0.4.0",
-  "numpy",
-  "pandas",
-  "pydantic-settings>=2.11.0,<3.0.0",
-  "requests>=2.32.5,<3.0.0",
-]
-
-# Override drain3 to relax cachetools==4.2.1 pin (conflicts with mlflow's cachetools>=5.0.0)
-# Tracking: https://github.com/logpai/Drain3/issues/119
 [[tool.uv.dependency-metadata]]
 # Its build backend (poetry-dynamic-versioning) is not installed for --no-build-isolation runs, so uv must not need
 # to call it for metadata. Keep the version and requires-dist equal to the tag in [tool.uv.sources].
@@ -771,11 +748,6 @@ requires-dist = [
   "uvicorn[standard]>=0.20",
 ]
 provides-extras = ["attribution"]
-
-[[tool.uv.dependency-metadata]]
-name = "drain3"
-version = "0.9.11"
-requires-dist = ["jsonpickle", "cachetools>=4.2.1"]
 
 [tool.black]
 line-length = 120
