@@ -19,17 +19,9 @@ import pytest
 from nemo_rl.algorithms.grpo import (
     _raise_if_async_grpo_discard_weights_on_sleep_enabled,
 )
-from nemo_rl.algorithms.grpo_sync import _raise_if_discard_weights_on_sleep_enabled
 
 
-@pytest.mark.parametrize(
-    "validation",
-    [
-        _raise_if_discard_weights_on_sleep_enabled,
-        _raise_if_async_grpo_discard_weights_on_sleep_enabled,
-    ],
-)
-def test_unsupported_trainers_reject_discard_weights_on_sleep(validation) -> None:
+def test_async_grpo_rejects_discard_weights_on_sleep() -> None:
     master_config = MagicMock()
     master_config.policy = {
         "generation": {
@@ -39,4 +31,4 @@ def test_unsupported_trainers_reject_discard_weights_on_sleep(validation) -> Non
     }
 
     with pytest.raises(NotImplementedError, match="#4659"):
-        validation(master_config)
+        _raise_if_async_grpo_discard_weights_on_sleep_enabled(master_config)
