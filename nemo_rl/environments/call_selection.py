@@ -115,7 +115,14 @@ def select_captured_calls(
     by_call: dict[str, CallRecord] = {r.model_call_id: r for r in records}
     if len(by_response) != len(records) or len(by_call) != len(records):
         raise ValueError("Capture contains reused call or response identities")
-    terminal = by_response.get((result.get("response") or {}).get("id") or "")
+    declared = result.get("terminal_response_id")
+    if declared is not None and (not isinstance(declared, str) or not declared):
+        raise ValueError("Declared terminal must be a nonempty captured response ID")
+    terminal = by_response.get(
+        declared
+        if declared is not None
+        else (result.get("response") or {}).get("id") or ""
+    )
     selected = []
     referenced: list[CallRecord] | None = None
     require_content_match = False
@@ -166,6 +173,10 @@ def select_captured_calls(
                         )
                 referenced.append(record)
     responses = result.get("responses") or [result.get("response") or {}]
+    if declared is not None and not result.get("responses"):
+        # The explicit scored identity supersedes the scoring wrapper's identity.
+        responses = [dict(responses[0])]
+        responses[0].pop("id", None)
     sessions = {(r.get("metadata") or {}).get("session_id") for r in responses}
     if len(sessions) > 1:
         raise ValueError("Multiple sessions require qualified training membership")
@@ -294,14 +305,12 @@ def select_captured_calls(
         raise ValueError("No accepted captured generations")
     if len({record.model_call_id for record in selected}) != len(selected):
         raise ValueError("Accepted generations are duplicated")
+    if declared is not None and declared not in {
+        record.response_id for record in selected
+    }:
+        raise ValueError("Declared terminal is absent from accepted history")
     if terminal is not None and terminal not in selected:
         raise ValueError("Scored response is absent from accepted history")
-    declared = result.get("terminal_response_id")
-    if declared:
-        if declared not in {record.response_id for record in selected}:
-            raise ValueError("Declared terminal is absent from accepted history")
-        if terminal is not None and declared != terminal.response_id:
-            raise ValueError("Declared terminal differs from the scored response")
     terminal_response_id = declared or (terminal.response_id if terminal else None)
     if terminal_response_id is None:
         # Returned history is ordered; preserve the existing last accepted call

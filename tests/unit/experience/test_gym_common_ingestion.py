@@ -728,7 +728,6 @@ def test_invalid_references_remain_rejected(
             {"responses": [{"id": "response-2"}, {"id": "response-3"}]},
             "Scored response is absent",
         ),
-        ({"terminal_response_id": "response-1"}, "Declared terminal differs"),
         ({"terminal_response_id": "response-2"}, "Declared terminal is absent"),
         (
             {"responses": [{"id": "response-3"}, {"id": "response-1"}]},
@@ -764,10 +763,48 @@ def test_references_preserve_envelope_identity_checks(
             ]
         },
         "response": {"id": "response-3", "output": []},
-        "terminal_response_id": "response-3",
     } | overrides
     with pytest.raises(ValueError, match=error):
         select_captured_calls([call(i, [message(str(i))]) for i in range(1, 4)], result)
+
+
+@pytest.mark.parametrize("with_references", [False, True])
+@pytest.mark.parametrize("nested_id", ["response-1", "response-2"])
+def test_declared_terminal_overrides_a_conflicting_nested_captured_id(
+    with_references: bool, nested_id: str
+) -> None:
+    records = [call(i, [message(str(i))]) for i in range(1, 4)]
+    result = {
+        "terminal_response_id": "response-3",
+        "response": {"id": nested_id, "output": [message("1"), message("3")]},
+    }
+    if with_references:
+        result["ng_trajectory"] = {
+            "turns": [
+                {
+                    "model_calls": [
+                        {"response_id": "response-1"},
+                        {"response_id": "response-3"},
+                    ]
+                }
+            ]
+        }
+        result["response"]["output"] = [message("verifier extraction")]
+    selected, terminal = select_captured_calls(records, result)
+    assert selected == [records[0], records[2]]
+    assert terminal == "response-3"
+
+
+@pytest.mark.parametrize("declared", ["unknown", "response-2", "", 17])
+def test_declared_terminal_must_identify_a_selected_call(declared: object) -> None:
+    records = [call(i, [message(str(i))]) for i in range(1, 4)]
+    result = {
+        "terminal_response_id": declared,
+        "response": {"id": "response-1", "output": []},
+        "ng_trajectory": {"turns": [{"model_calls": [{"response_id": "response-1"}]}]},
+    }
+    with pytest.raises(ValueError, match="Declared terminal"):
+        select_captured_calls(records, result)
 
 
 def test_rewritten_result_references_real_captures_across_disconnected_contexts(
