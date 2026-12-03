@@ -13,6 +13,7 @@
 # limitations under the License.
 """Worker-owned image capture through the real sink and ordinary finalizer."""
 
+import asyncio
 import inspect
 import json
 from dataclasses import dataclass, replace
@@ -35,6 +36,8 @@ from nemo_gym.token_id_capture.staging.records import (
     RolloutReceipt,
 )
 
+from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.data.captured_media import (
     MEDIA_TENSOR_DIGESTS_FIELD,
     CapturedMedia,
@@ -1913,6 +1916,19 @@ def test_rl_owned_multimodal_rows_reuse_foundation_media_and_cleanup(dp, routes)
     assert media_mask[0].nonzero().flatten().tolist() == [1, 2, 7, 8]
     assert media_mask[1].nonzero().flatten().tolist() == [1, 2, 3]
     assert not media_mask[1, 4]  # generated token id 18 stays ordinary text
+    # The train pump now pads the assembled step, borrowing its last real row.
+    padded, pads = asyncio.run(
+        pad_forest_step_rows(dp, DataPlaneCheckpointBarrier(), result.meta, 4)
+    )
+    assert padded.size == 4 and pads is not None
+    for pad_id in pads.sample_ids:
+        copied = dp.get_samples(
+            [pad_id], "train", ["sample_mask", "media_token_validity_mask"]
+        )
+        assert copied["sample_mask"].item() == 0
+        torch.testing.assert_close(
+            copied["media_token_validity_mask"][0], media_mask[1]
+        )
     assert (
         fields["token_mask"][0].tolist()
         == [0.0] * 4 + [1.0] * 2 + [0.0] * 3 + [1.0] * 2

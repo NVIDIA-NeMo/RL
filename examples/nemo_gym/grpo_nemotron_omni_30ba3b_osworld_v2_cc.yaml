@@ -178,7 +178,8 @@ env:
 
 token_capture:
   enabled: true
-  forest_training: true
+  forest:
+    enabled: true
   defer_routed_experts_to_policy: false
   num_reassembler_workers: 1
 

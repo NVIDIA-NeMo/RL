@@ -126,7 +126,8 @@ env:
 # The inference-only legacy runner does not use SC token receipts or TQ.
 token_capture:
   enabled: false
-  forest_training: false
+  forest:
+    enabled: false
 
 data_plane:
   enabled: false

@@ -89,8 +89,8 @@ def test_osworld_v2_recipe_composes_to_initial_cc_envelope(monkeypatch):
     assert config.data_plane["impl"] == "transfer_queue"
     assert config.data_plane["backend"] == "simple"
     assert config.token_capture.enabled is True
-    assert config.token_capture.forest_training is True
-    assert config.token_capture.selection_policy == "returned_history"
+    assert config.token_capture.forest.enabled is True
+    assert config.token_capture.forest.selection_policy == "returned_history"
     assert config.token_capture.defer_routed_experts_to_policy is False
 
     assert config.async_rl.sampler.name == "in_order"
@@ -269,9 +269,7 @@ def test_osworld_v2_molt_b8k8_recipe_composes_and_validates(monkeypatch):
     assert config.policy["logprob_max_physical_rows_per_dispatch"] == 32
     for dp_size in (1, 2):
         assert (
-            forest_execution_row_multiple(
-                config.policy, dp_size=dp_size, logprobs_required=True
-            )
+            forest_execution_row_multiple(config, config.grpo, policy_dp=dp_size)
             == dp_size
         )
     megatron = config.policy["megatron_cfg"]
