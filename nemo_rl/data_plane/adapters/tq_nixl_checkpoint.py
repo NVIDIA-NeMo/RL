@@ -14,8 +14,10 @@
 """Checkpoint save / restore for the NixlStore backend (``NixlStorageManager``).
 
 TransferQueue saves the controller first and storage second, and restores
-storage first. Storage state is each unit's live blobs plus, per blob, the
-``gidx@field`` keys its row index points at it with. Rows are index-addressed
+storage first. Storage state is each unit's live blobs plus an index of them:
+per blob, its offset, size and the ``gidx@field`` keys its row index points at
+it with. Each unit writes its index to its own disk, so saving never sends it through
+Ray or the driver (it grows with the number of blobs). Rows are index-addressed
 (row ``gidx`` lives on unit ``unit_ids[gidx % N]``), so:
 
 - same unit count: unit ``k`` reloads ``unit-k.shard`` into itself;
@@ -24,14 +26,18 @@ storage first. Storage state is each unit's live blobs plus, per blob, the
 
 Layout under ``<checkpoint_dir>/nixl_store/``::
 
-    manifest.json        {"version": 2, "unit_ids": [...], "shards": [...]}
-    unit-<id>.shard      live blobs of one unit, back to back
-    unit-<id>.shard.rows msgpack {blob_id: [live gidx@field keys]}
+    manifest.json         {"version": 3, "unit_ids": [...], "shards": [...]}; a shard
+                          entry holds only unit_id, file, nbytes, nblobs
+    unit-<id>.shard       live blobs of one unit, back to back
+    unit-<id>.shard.index msgpack {blob_id: [off, nbytes, [live gidx@field keys]]}
 
-Version 1 checkpoints (locations kept in the TQ controller) are rejected.
+Versions 1 (locations kept in the TQ controller) and 2 (blob index inside
+manifest.json) are rejected.
 
-Callers must be quiescent: TQ's checkpoint runs under NeMo-RL's lifecycle
-guard, so no put/get/clear is in flight while a shard is written.
+The synchronous save (``save_storage_checkpoint``) runs under NeMo-RL's lifecycle
+guard, so no put/get/clear is in flight while a shard is written. The two-phase
+``capture_nixl_checkpoint`` lets traffic resume after the capture; its docstring
+says what the caller may change before ``release``.
 """
 
 from __future__ import annotations
@@ -40,12 +46,24 @@ import json
 import logging
 import os
 import time
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import msgspec
 import ray
 
+from nemo_rl.data_plane.adapters.tq_checkpoint_base import (
+    RayCheckpointCapture,
+    checked_metadata,
+    release_on_failure,
+    remaining,
+    wait_all,
+    write_json,
+)
+from nemo_rl.data_plane.adapters.tq_controller_checkpoint import controller_actor
 from nemo_rl.data_plane.nixl import blob_format
 from nemo_rl.data_plane.nixl.blobstore import UnitSlabStore
 from nemo_rl.data_plane.nixl.directory import ACTIVE
@@ -60,21 +78,14 @@ MANIFEST = "manifest.json"
 # Checkpoint layout version: written to manifest.json, and load rejects any other
 # value. Bump it when an older build could not read a new checkpoint correctly:
 # a manifest key added, renamed or given a new meaning; a change to how
-# unit-<id>.shard or its .rows file is laid out; or a change to where rows live
+# unit-<id>.shard or its .index file is laid out; or a change to where rows live
 # (row gidx on unit_ids[gidx % N]). Changes inside one blob are covered by
 # blob_format.VERSION instead.
-VERSION = 2
+VERSION = 3
 
 
 def _root(checkpoint_dir: str | os.PathLike) -> Path:
     return Path(checkpoint_dir) / SUBDIR
-
-
-def _write_json(path: Path, obj: Any) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump(obj, f)
-    os.replace(tmp, path)
 
 
 # ============================================================================ save
@@ -86,7 +97,7 @@ def save_storage_checkpoint(
     root.mkdir(parents=True, exist_ok=True)
     manifest = _save_units(client.store, root)
     manifest["unit_ids"] = list(client.unit_ids)
-    _write_json(root / MANIFEST, manifest)
+    write_json(root / MANIFEST, manifest)
     return manifest
 
 
@@ -95,8 +106,9 @@ def _unit_actor(store: UnitSlabStore, unit_id: int):
     return ray.get_actor(f"NixlStorageUnit#{unit_id}", namespace=store.namespace)
 
 
-def _active_units(store: UnitSlabStore) -> list[int]:
-    store._refresh_units()
+def _active_units(store: UnitSlabStore, *, timeout_s: float | None = None) -> list[int]:
+    """Active unit ids; ``timeout_s`` bounds the directory query (GetTimeoutError)."""
+    store._refresh_units(timeout_s=timeout_s)
     return sorted(
         int(u["unit_id"])
         for u in store._units.values()
@@ -104,25 +116,106 @@ def _active_units(store: UnitSlabStore) -> list[int]:
     )
 
 
+def _shard_file(unit_id: int) -> str:
+    return f"unit-{unit_id}.shard"
+
+
+def _shard_entry(unit_id: int, result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "unit_id": unit_id,
+        "file": _shard_file(unit_id),
+        "nbytes": result["nbytes"],
+        "nblobs": int(result["nblobs"]),
+    }
+
+
 def _save_units(store: UnitSlabStore, root: Path) -> dict[str, Any]:
     units = _active_units(store)
     futs = {
-        u: _unit_actor(store, u).save_shard.remote(str(root / f"unit-{u}.shard"))
+        u: _unit_actor(store, u).save_shard.remote(str(root / _shard_file(u)))
         for u in units
     }
-    shards = []
-    for u, f in futs.items():
-        r = ray.get(f)
-        shards.append(
-            {
-                "unit_id": u,
-                "file": f"unit-{u}.shard",
-                "nbytes": r["nbytes"],
-                "blobs": r["blobs"],
-                "clears_during_save": int(r.get("clears_during_save", 0)),
-            }
-        )
+    shards = [_shard_entry(u, ray.get(f)) for u, f in futs.items()]
     return {"version": VERSION, "shards": shards}
+
+
+# ============================================================================ two-phase save
+@dataclass
+class NixlCheckpointCapture(RayCheckpointCapture):
+    """One held cut per unit; ``persist`` writes the files of a synchronous save."""
+
+    unit_ids: list[int]  # the client's routing table, saved in the manifest
+    units: dict[int, Any]  # unit id -> actor
+
+    def _submit_unit_persists(self) -> Iterator[Any]:
+        root = _root(self.checkpoint_dir)
+        for u, actor in self.units.items():
+            yield actor.persist_shard.remote(self.token, str(root / _shard_file(u)))
+
+    def _publish(self, controller_result: Any, unit_results: list[Any]) -> None:
+        shards = [
+            _shard_entry(u, r) for u, r in zip(self.units, unit_results, strict=True)
+        ]
+        write_json(
+            _root(self.checkpoint_dir) / MANIFEST,
+            {"version": VERSION, "shards": shards, "unit_ids": self.unit_ids},
+        )
+
+    def _release_methods(self) -> list[Any]:
+        return [actor.release_shard for actor in self.units.values()]
+
+
+def capture_nixl_checkpoint(
+    client: Any,
+    checkpoint_dir: str | os.PathLike,
+    *,
+    metadata: dict[str, Any] | None,
+    timeout_s: float,
+) -> NixlCheckpointCapture:
+    """Capture the controller and hold every unit's blobs; ``persist`` writes them later.
+
+    The controller side is the SimpleStorage one (``tq_controller_checkpoint``), so
+    ``configure_controller_checkpoint`` must have run before ``tq.init``. The caller
+    must keep puts and clears out until this returns. After that it may put, update
+    and clear keys, call ``persist``, and always call ``release``. A cleared or
+    replaced blob of the cut keeps its bytes until ``release``.
+    """
+    meta = checked_metadata(metadata)
+    storage = client.storage_manager.storage_client
+    directory = Path(checkpoint_dir).resolve()
+    directory.mkdir(parents=True, exist_ok=False)  # never overwrite a saved cut
+    _root(directory).mkdir()
+    # The caller holds its mutation barrier, so a frozen actor must not stall it:
+    # one budget covers the unit lookup and every capture RPC.
+    deadline = time.monotonic() + timeout_s
+    try:
+        active = _active_units(storage.store, timeout_s=timeout_s)
+    except ray.exceptions.GetTimeoutError as error:
+        raise TimeoutError(
+            "nixl unit lookup timed out before any hold was taken"
+        ) from error
+    units = {u: _unit_actor(storage.store, u) for u in active}
+    capture = NixlCheckpointCapture(
+        checkpoint_dir=directory,
+        token=uuid.uuid4().hex,
+        controller=controller_actor(),
+        metadata=meta,
+        timeout_s=timeout_s,
+        unit_ids=list(storage.unit_ids),
+        units=units,
+    )
+    # Release every unit (one that did not capture ignores the token). A unit runs
+    # one call at a time, in order, so a release follows a timed-out capture_shard.
+    with release_on_failure(capture, "nixl"):
+        wait_all(
+            [capture.controller.nrl_capture_snapshot.remote(capture.token)],
+            timeout_s=remaining(deadline),
+        )
+        wait_all(
+            [a.capture_shard.remote(capture.token) for a in units.values()],
+            timeout_s=remaining(deadline),
+        )
+        return capture
 
 
 # ============================================================================ load
@@ -158,18 +251,20 @@ def load_storage_checkpoint(
 def _load_in_place(store: UnitSlabStore, root: Path, manifest: dict[str, Any]) -> None:
     """Same unit table: unit ``k`` reloads its own shard (RAM first, then its SSD tier)."""
     shards = {int(s["unit_id"]): s for s in manifest["shards"]}
-    pending = {u: dict(s["blobs"]) for u, s in shards.items()}
+    # Blob ids still to load per unit: None means every blob of its shard.
+    pending: dict[int, list[str] | None] = {
+        u: (None if s["nblobs"] else []) for u, s in shards.items()
+    }
     for spill in (False, True):
         futs = {
             u: _unit_actor(store, u).load_shard.remote(
                 str(root / shards[u]["file"]), pending[u], spill
             )
             for u in shards
-            if pending[u]
+            if pending[u] is None or pending[u]
         }
         for u, f in futs.items():
-            r = ray.get(f)
-            pending[u] = {b: pending[u][b] for b in r["failed"]}
+            pending[u] = ray.get(f)["failed"]
     for u, left in pending.items():
         if left:
             raise UnitFull(
@@ -181,11 +276,11 @@ def _load_rerouted(client: Any, root: Path, manifest: dict[str, Any]) -> None:
     """A different unit table: re-put each shard's live keys through the client."""
     for s in manifest["shards"]:
         path = str(root / s["file"])
-        with open(path + ".rows", "rb") as rf:
-            live = {b: set(ks) for b, ks in msgspec.msgpack.decode(rf.read()).items()}
+        with open(path + ".index", "rb") as rf:
+            index = msgspec.msgpack.decode(rf.read())
         with open(path, "rb") as f:
-            for b, (off, nbytes, _refs) in s["blobs"].items():
-                keep = live.get(b, set())
+            for b, (off, nbytes, keys) in index.items():
+                keep = set(keys)
                 if not keep:
                     continue
                 f.seek(int(off))

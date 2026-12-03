@@ -18,14 +18,18 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from nemo_rl.algorithms.grpo import GRPOConfig, RewardScalingConfig, scale_rewards
+from nemo_rl.algorithms.grpo import (
+    GRPOConfig,
+    RewardScalingConfig,
+    add_grpo_token_loss_masks_and_generation_logprobs,
+    scale_rewards,
+)
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
 )
 from nemo_rl.data.interfaces import DatumSpec
-from nemo_rl.data.llm_message_utils import decompose_message_log
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from tests.unit.algorithms.utils import create_mock_batch_with_responses
 
@@ -484,6 +488,13 @@ def test_reward_shaping_missing_assistant_response():
         apply_reward_shaping(batch, config)
 
 
+def _response_token_lengths(message_logs: list) -> torch.Tensor:
+    add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
+    return torch.stack(
+        [torch.cat([m["token_loss_mask"] for m in log]).sum() for log in message_logs]
+    )
+
+
 @pytest.mark.parametrize("decomposed", [False, True])
 def test_reward_shaping_counts_all_assistant_turns(decomposed: bool) -> None:
     """Both input paths count every generated assistant turn."""
@@ -515,9 +526,7 @@ def test_reward_shaping_counts_all_assistant_turns(decomposed: bool) -> None:
     if decomposed:
         batch = BatchedDataDict(
             {
-                "response_token_lengths": decompose_message_log(message_logs)[
-                    "response_token_lengths"
-                ],
+                "response_token_lengths": _response_token_lengths(message_logs),
                 "total_reward": torch.tensor([1.0, 1.0]),
             }
         )
@@ -555,9 +564,7 @@ def test_reward_shaping_excludes_prompt_history(
     if decomposed:
         batch = BatchedDataDict(
             {
-                "response_token_lengths": decompose_message_log(batch["message_log"])[
-                    "response_token_lengths"
-                ],
+                "response_token_lengths": _response_token_lengths(batch["message_log"]),
                 "total_reward": batch["total_reward"],
             }
         )
