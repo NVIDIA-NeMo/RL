@@ -148,6 +148,9 @@ logger:
   num_train_samples_to_print: 2
   wandb:
     name: grpo-ergo-64n4g-gb200-automodel-sglang
+    # Set by tools/ergo/launch_slurm.sh (full*) so resumed jobs log to one W&B run.
+    id: null
+    resume: null
 cluster:
   gpus_per_node: 4
   num_nodes: 64
