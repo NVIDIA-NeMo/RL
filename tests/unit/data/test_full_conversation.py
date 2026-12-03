@@ -22,9 +22,8 @@ Run them separately from the stock tokenizer tests::
 
 Use ``-k stock`` instead to run the integration cases, which use pinned Hugging
 Face revisions. They need downloaded tokenizer files or network access, so a
-failure caused by a missing cache says nothing about the formatter. The Mistral
-case is marked ``hf_gated`` and needs a Hugging Face token with access to the
-model. Neither selector starts Ray or runs end-to-end training.
+failure caused by a missing cache says nothing about the formatter. Neither
+selector starts Ray or runs end-to-end training.
 """
 
 import copy
@@ -518,11 +517,28 @@ def test_prompt_and_bos(tokenizer: PreTrainedTokenizerFast) -> None:
 
 
 @pytest.mark.parametrize(
+    "source",
+    [
+        [{"role": "assistant", "content": "x"}],
+        [{"role": "system", "content": "s"}, {"role": "assistant", "content": "x"}],
+    ],
+)
+def test_rows_without_user_message(
+    tokenizer: PreTrainedTokenizerFast, source: list[dict[str, Any]]
+) -> None:
+    # Like sft_processor, a user message is needed only to apply the prompt.
+    log = format_messages(tokenizer, source)
+    assert log[-1]["role"] == "assistant"
+    assert "x" in log[-1]["content"]
+    with pytest.raises(ValueError, match="first user message"):
+        format_messages(tokenizer, source, prompt="TASK: {}")
+
+
+@pytest.mark.parametrize(
     "source,match",
     [
         ([], "end with"),
         ([{"role": "user", "content": "x"}], "end with"),
-        ([{"role": "assistant", "content": "x"}], "user"),
         (
             [{"role": "user", "content": []}, {"role": "assistant", "content": "x"}],
             "string message content",
@@ -1019,11 +1035,10 @@ def test_ambiguous_automatic_ownership_is_rejected(
             "5a8abab4a5d6f164389b1079fb721cfab8d7126c",
             1,
         ),
-        pytest.param(
+        (
             "mistralai/Mistral-7B-Instruct-v0.3",
             "c170c708c41dac9275d15a8fff4eca08d52bab71",
             2,
-            marks=pytest.mark.hf_gated,
         ),
     ],
 )

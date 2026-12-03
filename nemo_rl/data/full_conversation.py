@@ -193,15 +193,18 @@ def _prepare_messages(
                 f"{index} ({message.get('role')}) has "
                 f"{type(message.get('content')).__name__} content."
             )
-    first_user = next(
-        (index for index, message in enumerate(messages) if message["role"] == "user"),
-        None,
-    )
-    if first_user is None:
-        raise ValueError("Full-conversation SFT requires a user message.")
     # Templates cannot mutate their inputs, so a shallow copy is enough.
     prepared = list(messages)
     if prompt:
+        first_user = next(
+            (i for i, message in enumerate(messages) if message["role"] == "user"),
+            None,
+        )
+        if first_user is None:
+            raise ValueError(
+                "Full-conversation SFT applies the prompt to the first user "
+                "message, but the conversation has none."
+            )
         prepared[first_user] = {
             **prepared[first_user],
             "content": prompt.format(prepared[first_user]["content"]),
