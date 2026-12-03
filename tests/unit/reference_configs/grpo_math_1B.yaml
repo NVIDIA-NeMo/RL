@@ -657,10 +657,9 @@ cluster:
   master_port_range_high: 1999
   segment_size: null
 
-# TransferQueue-mediated data plane for sync GRPO.
-# Off by default — the legacy grpo_train trainer never engages this.
-# Flip enabled=true and run grpo_train_sync to use TQ-mediated bulk
-# transfer between rollout and train. See nemo_rl/data_plane/README.md.
+# TransferQueue-mediated data plane, used by the SingleController path only.
+# Off by default — the legacy grpo_train trainer rejects enabled=true.
+# See nemo_rl/data_plane/README.md.
 data_plane:
   enabled: false
   impl: transfer_queue
@@ -726,6 +725,8 @@ data_plane:
     op_timeout_s: null               # deadline of one put / get (all its waits); null: 2 x transfer_timeout_s
     graveyard_max_bytes: 4294967296  # memory unfinished transfers may retain before fatal
     debug_check_finite: false        # debug: report non-finite floats / all-False masks on put and get
+    async_checkpoint: false          # optional stable-view capture API; a clear or update of a captured key keeps the cut
+    checkpoint_io_timeout_s: 600.0   # RPC budget per held-cut capture/persist/release
     ssd:                             # SSD tier, on: a put the put area cannot take goes to disk;
       enabled: true                  # the first spill logs a warning (reads of spilled blobs wait
       path: null                     # for the SSD). null: node NVMe (/raid, else /tmp); or an absolute dir

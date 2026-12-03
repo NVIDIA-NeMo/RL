@@ -117,7 +117,6 @@ def test_finalize_forwards_loss_multiplier_to_reassembler() -> None:
         infra_failure=[True],
         canonical_sample_ids=["group_g0"],
         logical_selections=None,
-        execution_row_multiple=1,
         reward_checks=None,
         reward_log_contexts=None,
     )
@@ -161,11 +160,13 @@ def test_actor_forwards_capture_media_to_the_reassembler(
             if capture_media
             else None
         ),
+        forest_penalty_scope="all_segments",
     )
     actor = object.__new__(actor_cls)
     actor.__init__({"enabled": True, "impl": "transfer_queue"}, config)
     finalizer = actor._finalizer
     assert finalizer._capture_media is capture_media
+    assert finalizer._forest_penalty_scope == "all_segments"
     assert finalizer._media_columns is config.media_columns
     assert finalizer._source._capture_media is capture_media
     assert finalizer._staging._capture_media is capture_media
@@ -190,6 +191,7 @@ def test_actor_forwards_stamp_agent_names_to_the_reassembler(
         top_logprobs=0,
         capture_media=False,
         media_columns=None,
+        forest_penalty_scope="scored_segment",
         stamp_agent_names=stamp_agent_names,
     )
     actor = object.__new__(actor_cls)
@@ -229,7 +231,6 @@ def test_rpc_dataclass_fields_are_classified() -> None:
         "mask_sample",
         "loss_multiplier",
         "logical_selections",
-        "execution_row_multiple",
         "resolved_agent_name",
         "infra_failure",
         "attribution_key",
@@ -335,6 +336,7 @@ def test_factory_selects_compatible_environment_and_waits_for_dependencies(
         capture_media=False,
         media_columns=None,
         top_logprobs=0,
+        forest_penalty_scope="scored_segment",
     )
     dp_config = {"enabled": True, "impl": "transfer_queue", "backend": "simple"}
     actors = [MagicMock(), MagicMock()]
