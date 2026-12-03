@@ -20,14 +20,18 @@ from omegaconf import OmegaConf
 # Importing nemo_gym moves the repository root behind site-packages on sys.path,
 # so the repository's examples package must be bound first.
 from examples.nemo_gym.launch_osworld_v2_cc import (
+    CONFIG_PATH,
     MOLT_CHECKPOINT_CONFIG_PATH,
     MOLT_CONFIG_PATH,
     compose_and_validate_config,
     parse_args,
 )
+from nemo_rl.algorithms.grpo import MasterConfig as LegacyGRPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     forest_execution_row_multiple,
 )
+from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
+from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -129,6 +133,24 @@ def test_osworld_v2_recipe_composes_to_initial_cc_envelope(monkeypatch):
     assert config.data["validation"] is None
     assert config.data["use_multiple_dataloader"] is False
     assert config.data["default"]["repeat"] == 1
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_osworld_eval_recipe_uses_current_grpo_config(monkeypatch, checkpoint):
+    monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/omni")
+    monkeypatch.setenv("NANO_OMNI_CHAT_TEMPLATE", "/models/omni/template")
+    monkeypatch.setenv("OSWORLD_GRPO_VAL_DATA", "/data/eval.jsonl")
+    monkeypatch.setenv("OSWORLD_EVAL_CHECKPOINT_DIR", "/checkpoints/eval")
+    suffix = "checkpoint_inference_v1_parity" if checkpoint else "inference_v1_parity"
+    path = CONFIG_PATH.with_name(f"grpo_nemotron_omni_30ba3b_osworld_v2_{suffix}.yaml")
+    register_omegaconf_resolvers()
+    raw = OmegaConf.to_container(load_config(path), resolve=True)
+    check_outdated_config(raw)
+    config = LegacyGRPOConfig.model_validate(raw)
+    assert config.grpo.val_at_start
+    assert config.grpo.val_at_resume is checkpoint
+    assert not raw["token_capture"]["forest"]["enabled"]
+    assert config.loss_fn.resolved_normalization == "global_token_mean"
 
 
 def test_osworld_v2_recipe_uses_expected_gym_context_management(monkeypatch):
