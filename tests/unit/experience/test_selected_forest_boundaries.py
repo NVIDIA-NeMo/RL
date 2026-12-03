@@ -584,7 +584,6 @@ def test_rollout_without_accepted_generations_masks_only_its_owner(forest):
         prompt_idx=99,
         canonical_sample_ids=["group_g0"],
         logical_selections=[processed["logical_selection"]],
-        execution_row_multiple=4,
     )
     assert result.valid_row_count == 0
     assert_loss_once(forest, [], records)
