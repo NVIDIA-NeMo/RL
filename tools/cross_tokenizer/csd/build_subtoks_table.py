@@ -278,13 +278,36 @@ def load_tokenizer(name: str, *, revision: str | None) -> PreTrainedTokenizerFas
 def main() -> None:
     """Build and save a directional table with tokenizer identity metadata."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-tokenizer", required=True)
-    parser.add_argument("--destination-tokenizer", required=True)
-    parser.add_argument("--source-revision", default=None)
-    parser.add_argument("--destination-revision", default=None)
-    parser.add_argument("--max-subtokens", type=int, default=8)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--source-tokenizer",
+        required=True,
+        help="Hugging Face name or local path of the tokenizer that indexes rows.",
+    )
+    parser.add_argument(
+        "--destination-tokenizer",
+        required=True,
+        help="Hugging Face name or local path of the tokenizer that fills chains.",
+    )
+    parser.add_argument(
+        "--source-revision", default=None, help="Revision of the source tokenizer."
+    )
+    parser.add_argument(
+        "--destination-revision",
+        default=None,
+        help="Revision of the destination tokenizer.",
+    )
+    parser.add_argument(
+        "--max-subtokens",
+        type=int,
+        default=8,
+        help="Maximum chain length (default: 8); longer chains leave the row unmapped.",
+    )
+    parser.add_argument(
+        "--output", type=Path, required=True, help="Path of the .pt table to write."
+    )
+    parser.add_argument(
+        "--overwrite", action="store_true", help="Replace an existing output file."
+    )
     args = parser.parse_args()
     if args.output.exists() and not args.overwrite:
         parser.error(f"{args.output} already exists; use --overwrite to replace it")
