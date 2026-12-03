@@ -73,7 +73,6 @@ class ArrowTextDataset(RawDataset):
     ):
         self.text_key = text_key
         self.task_name = "x_token"
-        self.source_namespace = (data_files, subset, split)
 
         raw = load_dataset_from_path(data_files, subset, split)
         # Identity must be attached before filtering, mapping, or splitting so
