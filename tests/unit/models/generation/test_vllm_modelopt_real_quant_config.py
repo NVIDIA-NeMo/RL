@@ -714,15 +714,29 @@ def test_configure_quant_engine_kwargs_for_real_quant(monkeypatch):
     )
 
 
-def test_configure_real_quant_requires_policy_config():
+@pytest.mark.parametrize(
+    ("quantization_config", "error"),
+    [
+        (None, "policy-produced"),
+        (
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "FP8",
+                "kv_cache_scheme": "FP8_K_NVFP4_V",
+            },
+            "symmetric per-tensor",
+        ),
+    ],
+)
+def test_configure_real_quant_requires_valid_policy_config(quantization_config, error):
     worker_mod = pytest.importorskip(
         "nemo_rl.modelopt.models.generation.vllm_quant_worker"
     )
 
-    with pytest.raises(ValueError, match="policy-produced"):
+    with pytest.raises(ValueError, match=error):
         worker_mod._configure_quant_engine_kwargs(
             {"quant_cfg": None, "real_quant": True},
-            {},
+            {"hf_overrides": {"quantization_config": quantization_config}},
         )
 
 

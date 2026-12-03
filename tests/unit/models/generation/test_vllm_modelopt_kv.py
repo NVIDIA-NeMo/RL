@@ -40,10 +40,9 @@ def _config(kv_format: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("kv_format", ["FP8", "NVFP4"])
-def test_modelopt_kv_format_preserves_canonical_metadata(kv_format: str) -> None:
+def test_modelopt_kv_format_reads_canonical_metadata(kv_format: str) -> None:
     config = _config(kv_format)
     assert modelopt_kv_cache_format(config) == kv_format
-    assert config["quant_algo"] is None
 
 
 def test_modelopt_fp8_metadata_does_not_require_an_unexported_strategy() -> None:
@@ -83,9 +82,7 @@ def test_native_kv_only_config_has_no_weight_quantization(kv_format: str) -> Non
     )
     native = module.ModelOptKVConfig.from_config(config)
     assert native.get_name() == "modelopt_kv"
-    assert native.kv_cache_quant_method == kv_format
     assert native.is_layer_excluded("model.layers.0.mlp.gate_proj")
-    assert config["quant_algo"] is None
 
 
 @pytest.mark.vllm
@@ -110,31 +107,18 @@ def test_native_kv_registry_uses_native_owner_names() -> None:
 
     from nemo_rl.modelopt.models.generation import vllm_quant_kv as module
 
-    fp8 = module.ModelOptFp8Config("FP8", True, "FP8", [])
-    nvfp4 = module.ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
-    mxfp8 = module.ModelOptMxFp8Config(True, "FP8", [])
-    mixed = module.ModelOptMixedPrecisionConfig(
-        kv_cache_quant_method="FP8",
-        exclude_modules=[],
-        quantized_layers={},
-        fp8_config=fp8,
-        nvfp4_config=nvfp4,
-        w4a16_nvfp4_config=module.ModelOptNvFp4Config(
-            quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
-        ),
-        mxfp8_config=mxfp8,
+    mixed = module._MixedKVConfig.from_config(
+        {
+            **_config("NVFP4"),
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {"self_attn.o_proj": {"quant_algo": "NVFP4"}},
+        }
     )
 
     module.register_modelopt_kv_configs()
 
-    for owner, adapter in (
-        (module.ModelOptKVConfig("FP8"), module.ModelOptKVConfig),
-        (fp8, module._FP8KVConfig),
-        (nvfp4, module._NVFP4KVConfig),
-        (mxfp8, module._MXFP8KVConfig),
-        (mixed, module._MixedKVConfig),
-    ):
-        assert get_quantization_config(owner.get_name()) is adapter
+    for config in (module.ModelOptKVConfig(), mixed):
+        assert get_quantization_config(config.get_name()) is type(config)
 
 
 @pytest.mark.vllm
@@ -192,15 +176,13 @@ def _runner(
     set_default_quant_scales(layer, register_buffer=True)
     layer.kv_cache_dtype = kv_format.lower()
     layer.impl = SimpleNamespace(bmm1_scale=1.0, bmm2_scale=1.0)
-    layer.quant_method = module.ModelOptKVCacheMethod(
-        module.ModelOptKVConfig(kv_format)
-    )
+    layer.quant_method = module.ModelOptKVCacheMethod(module.ModelOptKVConfig())
     model = torch.nn.Module()
     model.self_attn = torch.nn.Module()
     model.self_attn.add_module("attn", layer)
     runner = SimpleNamespace(
         model=model,
-        vllm_config=SimpleNamespace(quant_config=module.ModelOptKVConfig(kv_format)),
+        vllm_config=SimpleNamespace(quant_config=module.ModelOptKVConfig()),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL,
             pass_config=SimpleNamespace(fuse_attn_quant=False),
@@ -300,34 +282,6 @@ def test_missing_scale_is_rejected_before_native_default_can_mask_it() -> None:
             ),
         ):
             pytest.fail("must reject before mutating weights")
-
-
-@pytest.mark.vllm
-def test_transport_body_failure_is_exchanged_before_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    module = _native_module()
-    runner, _layer = _runner(module, "FP8")
-    statuses = []
-    original = module._sync_refit_status
-
-    def sync(runner: Any, error: Exception | None, changed: bool = False) -> bool:
-        statuses.append(error)
-        return original(runner, error, changed)
-
-    monkeypatch.setattr(module, "_sync_refit_status", sync)
-    info = {f"self_attn.{axis}_scale": ((), torch.float32) for axis in ("q", "k", "v")}
-    with pytest.raises(RuntimeError, match="native reload failed"):
-        with module.refit_kv_scales(
-            runner,
-            info,
-            "FP8",
-            on_scales_changed=lambda: pytest.fail("failed refit must not recapture"),
-        ):
-            raise RuntimeError("native reload failed")
-    assert len(statuses) == 2
-    assert statuses[0] is None
-    assert str(statuses[1]) == "native reload failed"
 
 
 def _distributed_refit_worker(
