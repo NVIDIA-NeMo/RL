@@ -45,7 +45,7 @@ from nemo_rl.telemetry.vocabulary import (
     EFFICIENCY_PCT_PER_STEP_KEY,
     RUN_WINDOW_WALL_CLOCK_CATEGORIES,
 )
-from nemo_rl.utils.fastokens import maybe_patch_fastokens
+from nemo_rl.utils.fastokens import check_fastokens_applied, maybe_patch_fastokens
 from nemo_rl.utils.logger import Logger
 
 if TYPE_CHECKING:
@@ -359,6 +359,7 @@ def get_tokenizer(
                   loading, e.g. {"fix_mistral_regex": False}. When
                   get_processor=True, these are passed through
                   AutoProcessor.from_pretrained().
+                - use_gigatoken: Enable Gigatoken for text tokenization with the mcore extra.
         get_processor: Whether to return a processor (via AutoProcessor) instead of a tokenizer.
 
     Returns:
@@ -415,6 +416,11 @@ def get_tokenizer(
         >>>
         ```
     """
+    use_gigatoken = tokenizer_config.get("use_gigatoken")
+    if use_gigatoken and get_processor:
+        raise ValueError("use_gigatoken is supported only for text tokenizers.")
+    if use_gigatoken and tokenizer_config.get("use_fastokens"):
+        raise ValueError("use_gigatoken and use_fastokens are mutually exclusive.")
     maybe_patch_fastokens(bool(tokenizer_config.get("use_fastokens")))
 
     processor = None
@@ -437,6 +443,26 @@ def get_tokenizer(
 
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+
+    if use_gigatoken:
+        if check_fastokens_applied(tokenizer).startswith("fastokens."):
+            raise ValueError("Disable fastokens before enabling use_gigatoken.")
+        if not tokenizer.is_fast:
+            raise ValueError(
+                "use_gigatoken requires a fast Hugging Face BPE tokenizer."
+            )
+        try:
+            from megatron.core.tokenizers.text.libraries.huggingface_tokenizer import (
+                _GigatokenTokenizer,
+            )
+        except ModuleNotFoundError as error:
+            if error.name not in ("megatron", "megatron.core"):
+                raise
+            raise ModuleNotFoundError(
+                "use_gigatoken requires the NeMo RL mcore extra in the driver environment."
+            ) from error
+
+        tokenizer = _GigatokenTokenizer(tokenizer)
 
     def set_chat_template(chat_template: str) -> None:
         """Keep placeholder-style processors synchronized with their tokenizer."""

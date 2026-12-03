@@ -41,6 +41,7 @@ checkpointing:
 policy:
   model_name: "meta-llama/Llama-3.2-1B-Instruct"
   tokenizer:
+    use_gigatoken: false # Use Gigatoken for text preprocessing and native Megatron rollout (requires mcore).
     name: "meta-llama/Llama-3.2-1B-Instruct"
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
 
