@@ -1289,14 +1289,8 @@ class NemoGym(EnvironmentInterface):
         initial_global_config_dict.pop(MULTI_HARNESS_CONFIG_KEY, None)
         # Policy information
         initial_global_config_dict["policy_model_name"] = self.cfg["model_name"]
-        # The Gym model server sends this as the bearer token of every request to
-        # the generation server. A server that checks no key accepts any value, and
-        # Gym's client requires a non-empty string, hence the placeholder. A real
-        # key is not written into the config: the head server serves the merged
-        # global config unredacted (GET /global_config_dict_yaml) and server
-        # commands inline the YAML, so the config carries only the variable name
-        # and each Gym server resolves the value from its own environment (a copy
-        # of this actor's).
+        # Gym requires a nonempty bearer token; env references keep real keys out of
+        # private config. The head's public config masks the reference by default.
         if self.cfg.get("policy_api_key"):
             os.environ[_POLICY_API_KEY_ENV] = self.cfg["policy_api_key"]
             initial_global_config_dict["policy_api_key"] = (
