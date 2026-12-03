@@ -106,7 +106,7 @@ def _make_vlm_rollout_output(
 
 
 def _sync_rollout_write_loop(fb: BatchedDataDict, bulk_batch: BatchedDataDict) -> None:
-    """Replay the write loop in ``sync_rollout_actor.rollout_to_tq``.
+    """Write one rollout batch's fields the way a producer does.
 
     Copies non-multimodal fields verbatim, then hands every multimodal
     field to the *production* encoder ``encode_multimodal_for_wire`` —
@@ -350,7 +350,7 @@ def test_train_dispatch_ships_the_same_multimodal_fields_as_logprob(monkeypatch)
     pol = _stub_tq_policy(monkeypatch, captured)
 
     pol.get_logprobs_from_meta(meta)
-    pol.train_from_meta(meta, loss_fn=None, gbs=2, mbs=1)
+    pol.train_microbatches_from_meta(meta)
 
     lp_fields = set(captured["prev_lp"].fields)
     train_fields = set(captured["train"].fields)
@@ -378,7 +378,7 @@ def test_text_only_dispatch_requests_no_multimodal_fields(monkeypatch):
     pol = _stub_tq_policy(monkeypatch, captured)
 
     pol.get_logprobs_from_meta(meta)
-    pol.train_from_meta(meta, loss_fn=None, gbs=2, mbs=1)
+    pol.train_microbatches_from_meta(meta)
 
     all_mm = PACKED_MULTIMODAL_FIELDS | PER_TOKEN_MULTIMODAL_FIELDS
     assert not (set(captured["prev_lp"].fields) & all_mm)
@@ -435,10 +435,7 @@ def test_prev_logprob_dispatch_ships_the_sampler_head_under_replay(monkeypatch, 
 
 
 def test_sc_microbatch_dispatch_ships_multimodal_fields(monkeypatch):
-    """The single-controller split-API path (``train_microbatches_from_meta``)
-    carries its own copy of the multimodal add-on, separate from
-    ``train_from_meta``. Without a test here the SC path could regress to an
-    image-blind forward while the sync path stays green."""
+    """The split-API train dispatch requests the multimodal columns."""
     mm_fields = [
         "pixel_values",
         "image_grid_thw",
@@ -452,21 +449,13 @@ def test_sc_microbatch_dispatch_ships_multimodal_fields(monkeypatch):
         sequence_lengths=[8, 8],
     )
 
-    # One policy, one patch: ``_stub_tq_policy`` patches the module-level
-    # ``shard_meta_for_dp``, so two stubs would share the last patch and the
-    # first capture dict would stay empty.
     captured: dict[str, KVBatchMeta] = {}
     pol = _stub_tq_policy(monkeypatch, captured)
 
-    pol.train_from_meta(meta, loss_fn=None, gbs=2, mbs=1)
-    sync_fields = set(captured["train"].fields)
     pol.train_microbatches_from_meta(meta)
     sc_fields = set(captured["train"].fields)
 
     assert set(mm_fields) <= sc_fields
-    # Both train entrypoints must request the identical multimodal set.
-    all_mm = PACKED_MULTIMODAL_FIELDS | PER_TOKEN_MULTIMODAL_FIELDS
-    assert sc_fields & all_mm == sync_fields & all_mm
 
 
 def test_materialized_multimodal_batch_survives_microbatch_slicing():
