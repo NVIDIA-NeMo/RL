@@ -149,8 +149,8 @@ _REJECTED: dict[str, tuple[MasterConfig, str]] = {
         ),
         "moe_router_load_balancing_type without global_aux_loss.",
     ),
-    # use_fused_linear_logprobs above and the rows from here to pipeline_model_parallel_size
-    # have not run on a model with the option.
+    # The rows from here to pipeline_model_parallel_size have not run on a model with
+    # the option.
     "peft": (
         _master_config({"megatron_cfg.peft": {"enabled": True}}),
         "requires policy.megatron_cfg.peft.enabled=false.",

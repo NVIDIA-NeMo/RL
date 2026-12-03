@@ -214,6 +214,7 @@ The launcher:
 | `policy.router_replay.enabled: false` | The shift drops the recorded routes of a dependent row for its head. Nothing compares them with the routes of the holder row. |
 | `on_policy_distillation.full.enabled: false` | The teacher payload columns are not shifted with the tokens of a row. |
 | `policy.megatron_cfg.zero_train_gen_mismatch: false` | That option needs every row to start on a Mamba chunk boundary of its request. A dependent row starts inside its prompt. |
+| `policy.megatron_cfg.use_fused_linear_logprobs: false` | The fused forward rolls labels over the whole packed row. `validate_single_controller_config` rejects the setting with sequence packing, before this check runs. |
 | `policy.megatron_cfg.batch_invariant_mode: false` | A microbatch with a dependent row matches an ordinary pack to rounding, not bit for bit. Megatron-LM refuses the setting in the first forward that has a dependent row. |
 | `policy.megatron_cfg.moe_router_load_balancing_type` without `global_aux_loss` | This loss reduces over the data-parallel ranks. A microbatch without a dependent row takes its rows times the ranks as the token count. A microbatch with a dependent row takes the tokens of the ranks. |
 | `value.sequence_packing.share_prefixes` not `true` | The value model never reads the key. This rule also applies when the policy's option is off. |
@@ -222,7 +223,6 @@ The second table lists settings that are rejected because they have not run on a
 
 | Required setting | State |
 |---|---|
-| `policy.megatron_cfg.use_fused_linear_logprobs: false` | Not run with the option. |
 | `policy.megatron_cfg.peft.enabled: false` | Not run with the option. |
 | `policy.draft.enabled: false` | Not run with the option. |
 | `policy.quant_cfg: null` | Not run with the option. |

@@ -90,8 +90,8 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
         raise ValueError(
             f"{_OPTION} requires on_policy_distillation.full.enabled=false."
         )
-    # zero_train_gen_mismatch needs every row to start on a Mamba chunk boundary of
-    # its request, and a dependent row starts inside its prompt.
+    # zero_train_gen_mismatch needs rows that start on a Mamba chunk boundary, and a
+    # dependent row does not. The fused forward rolls labels over the whole packed row.
     for key in ("zero_train_gen_mismatch", "use_fused_linear_logprobs"):
         if megatron_config.get(key):
             raise ValueError(f"{_OPTION} requires policy.megatron_cfg.{key}=false.")
@@ -109,8 +109,8 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
             "without global_aux_loss."
         )
 
-    # No model has run with the option and use_fused_linear_logprobs above or a setting from here
-    # to the pipeline parallel size. A test or a run on a model that covers a rule lifts it.
+    # No model has run with the option and a setting from here to the pipeline parallel
+    # size. A test or a run on a model that covers a rule lifts it.
     peft_config = megatron_config.get("peft")
     if peft_config is not None and peft_config["enabled"]:
         raise ValueError(f"{_OPTION} requires policy.megatron_cfg.peft.enabled=false.")
