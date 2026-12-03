@@ -1807,9 +1807,12 @@ def test_run_sliding_puzzle_vllm(sliding_puzzle_setup_vllm):
     print("\nSliding Puzzle VLLM Test assertions passed.")
 
 
-def test_run_async_nemo_gym_rollout_warns_when_max_seq_len_exceeds_engine():
+@pytest.mark.parametrize(
+    "backend_key", ["vllm_cfg", "trtllm_cfg", "mcore_generation_config"]
+)
+def test_run_async_nemo_gym_rollout_warns_when_max_seq_len_exceeds_engine(backend_key):
     class _FakePolicyGeneration:
-        cfg = {"vllm_cfg": {"max_model_len": 100}}
+        cfg = {backend_key: {"max_model_len": 100}}
 
     # stop_strings is truthy so the function hits the next assert and exits
     # right after emitting the warning — keeps this test free of any rollout work.

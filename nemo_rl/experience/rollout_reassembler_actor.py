@@ -155,12 +155,12 @@ class RolloutReassemblerActorConfig:
     stamp_agent_names: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None
     length_penalty_config: LengthPenaltyConfig | None = None
-    overlong_filtering: bool = False
     effort_config: EffortLevelsConfig | None = None
     # Policy tokenizer and resolved think tags, set only when
     # penalize_malformed_think_tag needs to decode generations.
     tokenizer_config: TokenizerConfig | None = None
     thinking_tags: tuple[str, ...] | None = None
+    overlong_filtering: bool = False
 
 
 @ray.remote(

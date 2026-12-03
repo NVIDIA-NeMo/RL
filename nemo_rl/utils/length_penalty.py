@@ -37,7 +37,13 @@ import statistics
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
@@ -67,12 +73,6 @@ class BoundedCorrectLength(BaseModel, extra="forbid"):
     beta: float = Field(default=2.0, ge=0, allow_inf_nan=False)
     q: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     gamma: float = Field(default=2.0, gt=0, allow_inf_nan=False)
-
-    @model_validator(mode="after")
-    def positive_floor(self) -> "BoundedCorrectLength":
-        if self.max_deduction >= self.base:
-            raise ValueError("max_deduction must be smaller than base")
-        return self
 
 
 class LengthPenaltyParams(BaseModel, extra="forbid"):
@@ -166,6 +166,33 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
     agent_overrides: Optional[dict[str, Optional[LengthPenaltyParams]]] = None
     profile_band: Optional[ProfileBandConfig] = None
 
+    @model_serializer(mode="wrap")
+    def serialize_rules(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Keep legacy checkpoint identities and preserve inherited bounded rules on reload."""
+        rules = handler(self)
+        default = self.default.bounded_correct_length
+        if default is None and "default" in rules:
+            rules["default"].pop("bounded_correct_length", None)
+        for name, profile in (rules.get("agent_overrides") or {}).items():
+            if profile is None:
+                continue
+            override = (self.agent_overrides or {})[name]
+            assert override is not None
+            if default is None and override.bounded_correct_length is None:
+                profile.pop("bounded_correct_length", None)
+                continue
+            # The agent inherits both outer settings (enabled, length_type) and
+            # nested bounded parameters. Only explicit overrides survive a reload.
+            for field in profile.keys() - override.model_fields_set:
+                del profile[field]
+            if (bounded := profile.get("bounded_correct_length")) is not None:
+                assert override.bounded_correct_length is not None
+                for field in (
+                    bounded.keys() - override.bounded_correct_length.model_fields_set
+                ):
+                    del bounded[field]
+        return rules
+
     def resolved_defaults(self) -> dict[str, Any]:
         """Return ``default`` as a dict, with global profile-band channels on.
 
@@ -191,6 +218,12 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
             for agent in self.agent_overrides or {}
         ]
         for name, params in resolved:
+            if params["bounded_correct_length"] is not None:
+                bounded = BoundedCorrectLength.model_validate(
+                    params["bounded_correct_length"]
+                )
+                if bounded.max_deduction >= bounded.base:
+                    raise ValueError(f"{name}: max_deduction must be smaller than base")
             if params["enabled"]:
                 _validate_resolved_params(name, params)
         return self
@@ -346,7 +379,6 @@ def _validate_resolved_params(name: str, params: dict[str, Any]) -> None:
         ValueError: One of the combinations above.
     """
     if params["bounded_correct_length"] is not None:
-        BoundedCorrectLength.model_validate(params["bounded_correct_length"])
         defaults = LengthPenaltyParams().model_dump()
         conflicts = [
             key
@@ -678,9 +710,6 @@ def apply_group_length_penalties(
                 "grpo.length_penalty.agent_overrides."
             )
         # Adjustments assume binary single-reward rows; see docs/guides/length-penalty.md for the zero_over_max exception.
-        is_binary = not has_reward_components and all(
-            _is_binary_reward(original_rewards[g + k]) for k in range(group_size)
-        )
         bounded = params.pop("bounded_correct_length")
         if bounded is not None:
             verdicts = (
@@ -688,6 +717,10 @@ def apply_group_length_penalties(
             )[g : g + group_size]
             is_binary = not has_reward_components and all(
                 v is None or v in (0, 1) for v in verdicts
+            )
+        else:
+            is_binary = not has_reward_components and all(
+                _is_binary_reward(original_rewards[g + k]) for k in range(group_size)
             )
         cap_only = (
             not is_binary

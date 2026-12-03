@@ -1800,6 +1800,68 @@ def test_bounded_correct_ramps_with_pass_rate(passes):
     )
 
 
+@pytest.mark.parametrize(
+    "default,override",
+    [
+        ({"base": 0.5}, None),
+        ({"base": 0.9, "max_deduction": 0.3}, {"max_deduction": 0.95}),
+    ],
+)
+def test_bounded_correct_rejects_nonpositive_resolved_floor(default, override):
+    rules = {"default": {"bounded_correct_length": default}}
+    if override is not None:
+        rules["agent_overrides"] = {AGENT: {"bounded_correct_length": override}}
+    with pytest.raises(ValueError, match="max_deduction must be smaller than base"):
+        LengthPenaltyConfig.model_validate(rules)
+
+
+@pytest.mark.parametrize(
+    "mode,exclude_unset",
+    [("python", False), ("json", False), ("json", True)],
+    ids=["config", "bootstrap", "capture-sidecar"],
+)
+def test_checkpoint_length_rules_preserve_legacy_and_partial_overrides(
+    mode, exclude_unset
+):
+    # Bootstrap dumps the whole config; the capture sidecar keeps explicit rules.
+    rules = LengthPenaltyConfig(
+        default=LengthPenaltyParams(length_type="chars"),
+        agent_overrides={AGENT: LengthPenaltyParams()},
+    )
+    saved = rules.model_dump(mode=mode, exclude_unset=exclude_unset)
+    assert "bounded_correct_length" not in saved["default"]
+    assert "bounded_correct_length" not in saved["agent_overrides"][AGENT]
+
+    partial = {"bounded_correct_length": {"base": 0.5}}
+    overrides = {
+        AGENT: partial,
+        "active": {**partial, "enabled": True},
+        "inherit": {},
+        "disable": {"bounded_correct_length": None},
+    }
+    rules = LengthPenaltyConfig.model_validate(
+        {
+            "default": {
+                "enabled": False,
+                "length_type": "all_generated_tokens",
+                "bounded_correct_length": {"base": 0.9, "max_deduction": 0.3},
+            },
+            "agent_overrides": overrides,
+        }
+    )
+    saved = rules.model_dump(mode=mode, exclude_unset=exclude_unset)
+    assert saved["agent_overrides"] == overrides
+    for agent, expected in [(AGENT, [1, 1, 0]), ("active", [0.35, 0.35, 0])]:
+        rows = [
+            make_result("", "a" * i, reward) for i, reward in enumerate((1, 1, 0), 1)
+        ]
+        for row in rows:
+            row["agent_ref"] = {"name": agent}
+            row["message_log"] = [{"role": "assistant", "token_ids": [1]}]
+        apply_group_length_penalties(rows, saved, 3)
+        assert rewards_of(rows) == pytest.approx(expected)
+
+
 def test_bounded_correct_rejects_combined_length_adjustments():
     with pytest.raises(ValueError, match="replaces other length adjustments"):
         LengthPenaltyConfig.model_validate(
