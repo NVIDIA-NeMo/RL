@@ -132,9 +132,7 @@ class ResponseDataset(RawDataset):
         # load from local or huggingface
         self.dataset = load_dataset_from_path(data_path, subset, split)
 
-        # Attach identity to untouched source rows. Formatting removes source
-        # columns and validation splitting reorders/selects rows, so neither
-        # operation may be allowed to invent identity afterward.
+        # Attach IDs first: formatting drops columns and the split reorders rows.
         self.dataset = self.dataset.map(
             attach_source_sample_id,
             with_indices=True,
