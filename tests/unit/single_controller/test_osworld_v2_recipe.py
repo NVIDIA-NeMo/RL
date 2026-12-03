@@ -29,13 +29,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     forest_execution_row_multiple,
 )
 
-pytest.importorskip("nemo_gym.config.global_config")
-
-from nemo_gym.config.global_config import (  # noqa: E402
-    GlobalConfigDictParser,
-    GlobalConfigDictParserConfig,
-)
-
 pytestmark = pytest.mark.nemo_gym
 
 
@@ -47,8 +40,11 @@ def _osworld_gym_environment(monkeypatch):
 
 
 def _resolve_gym_config(config):
-    return GlobalConfigDictParser().parse(
-        GlobalConfigDictParserConfig(
+    # Only cross-repo profile checks need Gym; RL schema tests must still run
+    # when the optional Gym package isn't installed.
+    gym_config = pytest.importorskip("nemo_gym.config.global_config")
+    return gym_config.GlobalConfigDictParser().parse(
+        gym_config.GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.create(
                 config.env["nemo_gym"]
                 | {
