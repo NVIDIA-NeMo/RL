@@ -1675,6 +1675,73 @@ def test_terminal_fallback_and_row_cap_share_a_rollout(
     )
 
 
+@pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
+def test_owner_reward_penalty_reaches_reinforce_pp_after_step_padding(
+    forest: ForestCapture, scope: str
+) -> None:
+    from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+    from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
+    from tests.unit.single_controller.test_logical_advantage import (
+        _controller,
+        _forest_reinforce_pp_settings,
+    )
+
+    # The first owner's second (unscored) root emits token 1002. Only
+    # all_segments should change its reward from 3 to 0, below its sibling's 1.
+    owners = ["attempt", "filtered", "healthy"]
+    records = [
+        forest.capture(parents, owner=owner)[0]
+        for owner, parents in zip(owners, ([None, None], [None], [None]), strict=True)
+    ]
+    forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [1002]}
+    )
+    forest.finalizer._forest_penalty_scope = scope
+    result = forest.finalizer.finalize_group(
+        "group",
+        owners,
+        [
+            {**receipt(calls, terminal=calls[0]), "capture_key": owner}
+            for owner, calls in zip(owners, records, strict=True)
+        ],
+        [3.0, 2.0, 1.0],
+        mask_sample=[False, True, False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=[f"group_g{i}" for i in range(len(owners))],
+        logical_selections=[selection(calls) for calls in records],
+    )
+    penalized = scope == "all_segments"
+    assert result.metrics["finalize/penalty_count/unwanted_token"] == int(penalized)
+    assert result.meta is not None and result.meta.size == 4
+    padded, pads = asyncio.run(
+        pad_forest_step_rows(forest.plane, DataPlaneCheckpointBarrier(), result.meta, 6)
+    )
+    assert pads is not None and pads.size == 2
+    data = forest.plane.get_samples(
+        sample_ids=padded.sample_ids,
+        partition_id=padded.partition_id,
+        select_fields=padded.fields,
+    )
+    grpo, loss = _forest_reinforce_pp_settings()
+    ctrl = _controller(padded, data, grpo=grpo, loss=loss)
+    _, valid = asyncio.run(ctrl._advantage_stage(padded))
+    assert valid
+
+    # Two eligible tokens from the first owner, one from the last. The two
+    # copies of that last live token and the filtered owner's token have no
+    # whitening weight. Switching penalty scope must reverse both advantages.
+    sign = -1 if penalized else 1
+    expected = {0: sign * 2**-0.5, 1: 0.0, 2: -sign * 2**0.5, None: 0.0}
+    for row, tag in enumerate(padded.tags):
+        slot = tag["logical_slot"]
+        assert data["sample_mask"][row].item() == (slot in (0, 2))
+        adv = data["advantages"][row]
+        torch.testing.assert_close(adv, torch.full_like(adv, expected[slot]))
+    partial = ctrl._step_log_dict["reward_partials"][0]
+    assert partial.weight == 2 and partial.weighted_total == (1 if penalized else 4)
+
+
 def test_publication_identity_drift_preserves_staging(forest, monkeypatch):
     records, _ = forest.capture([None, 0, None])
     original = forest.finalizer._finalize_logical_rows
