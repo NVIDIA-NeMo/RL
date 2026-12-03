@@ -94,7 +94,8 @@ from nemo_rl.experience.route_assembly import RouteFragment, boundary_route_rows
 # and three tensor columns. Tensors keep their native shape and dtype on the
 # wire (TQ adds its row dimension): ``media_imgs`` is ``[total_patches, 3*P*P]``
 # per row in the engine's float dtype, ``media_imgs_sizes`` ``[N, 2]`` int32,
-# ``media_num_frames`` ``[N_videos]`` int32. Rows without media (text calls,
+# ``media_num_frames`` ``[N_occurrences]`` int32 for calls containing videos.
+# Images in those calls have a frame count of one. Rows without media (text calls,
 # continuations with no new media) and stills without frame counts write a
 # one-element sentinel in that column's own dtype (see ``_media_sentinels``);
 # ``media_present`` /
@@ -211,8 +212,9 @@ class StagedMediaTensors:
     """One staged call's validated media bundle, in the engine's native shapes.
 
     ``imgs`` is ``[1, total_patches, 3*P*P]`` packed patches, ``imgs_sizes``
-    ``[N, 2]`` per-frame ``[height, width]``, ``num_frames`` ``[N_videos]``
-    frame counts partitioning ``imgs_sizes`` (``None`` for still images).
+    ``[N, 2]`` per-frame ``[height, width]``, ``num_frames`` frame counts
+    partitioning ``imgs_sizes`` in occurrence order. Images have one frame;
+    image-only calls may omit ``num_frames``.
     """
 
     imgs: torch.Tensor
@@ -227,6 +229,15 @@ class StagedMediaTensors:
     def item_sizes(self) -> MediaItemSizes:
         """The ``(height, width)`` rows of each media item, see ``media_item_sizes``."""
         return media_item_sizes(self.imgs_sizes, self.num_frames)
+
+    @property
+    def frame_counts(self) -> torch.Tensor:
+        """Return one int32 frame count per occurrence, including still images."""
+        if self.num_frames is not None:
+            return self.num_frames.reshape(-1).to(torch.int32)
+        return torch.ones(
+            self.imgs_sizes.shape[0], dtype=torch.int32, device=self.imgs_sizes.device
+        )
 
 
 # One entry per media item; each item is its ``(height, width)`` rows (one for
@@ -1100,12 +1111,12 @@ class TQTokenSource:
         )
 
     def fetch_media(self, items: list[FetchedStagedCall]) -> list[StagedMediaTensors]:
-        """One batched read of the media tensor columns for rows known to carry media.
+        """Read the media tensor columns for rows known to carry media.
 
         ``items`` come from ``fetch_for_finalization`` (their flags were read
-        with the base columns) and must all have ``media_present=True`` and
-        the same ``media_has_frames``: a sentinel ``num_frames`` row is all
-        zeros and would fail validation beside real frame counts.
+        with the base columns) and must all have ``media_present=True``.
+        Calls with and without frame counts are fetched separately so sentinel
+        rows never enter validation as real video frame counts.
         Results are returned in request order. A transport miss raises
         ``KeyError``; malformed columns raise ``TypeError`` / ``ValueError``.
         """
@@ -1115,12 +1126,22 @@ class TQTokenSource:
             return []
         if any(not item.media_present for item in items):
             raise ValueError("fetch_media only accepts rows with media_present=True")
-        if len({item.media_has_frames for item in items}) != 1:
-            raise ValueError("fetch_media requires uniform media_has_frames")
-        has_frames = items[0].media_has_frames
         keys = [item.staging_key for item in items]
         if len(set(keys)) != len(keys):
             raise KeyError("media fetch: staging keys contain duplicates")
+        if len({item.media_has_frames for item in items}) > 1:
+            fetched = {}
+            for has_frames in (False, True):
+                group = [item for item in items if item.media_has_frames == has_frames]
+                fetched.update(
+                    zip(
+                        (item.staging_key for item in group),
+                        self.fetch_media(group),
+                        strict=True,
+                    )
+                )
+            return [fetched[item.staging_key] for item in items]
+        has_frames = items[0].media_has_frames
         columns = list(MEDIA_TENSOR_COLUMNS.values())
         try:
             rows = self._store.get(keys, select_fields=columns)
