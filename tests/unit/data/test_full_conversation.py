@@ -12,6 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Tests for full-conversation SFT formatting.
+
+The deterministic tests use a synthetic tokenizer and need no model downloads.
+Run them separately from the stock tokenizer tests::
+
+    uv run --group test python -m pytest --noconftest -q -o addopts= \
+      tests/unit/data/test_full_conversation.py -k 'not stock'
+
+Use ``-k stock`` instead to run the integration cases, which use pinned Hugging
+Face revisions. They need downloaded tokenizer files or network access, so a
+failure caused by a missing cache says nothing about the formatter. The Mistral
+case is marked ``hf_gated`` and needs a Hugging Face token with access to the
+model. Neither selector starts Ray or runs end-to-end training.
+"""
+
 import copy
 from functools import partial
 from typing import Any
@@ -268,7 +283,7 @@ def test_invalid_render_inputs_are_rejected(
 def test_nontext_content_is_not_silently_accepted(
     tokenizer: PreTrainedTokenizerFast, assistant: dict[str, Any]
 ) -> None:
-    with pytest.raises(ValueError, match="text-only"):
+    with pytest.raises(ValueError, match="string message content"):
         format_messages(tokenizer, [{"role": "user", "content": "q"}, assistant])
 
 
@@ -510,7 +525,7 @@ def test_prompt_and_bos(tokenizer: PreTrainedTokenizerFast) -> None:
         ([{"role": "assistant", "content": "x"}], "user"),
         (
             [{"role": "user", "content": []}, {"role": "assistant", "content": "x"}],
-            "text-only",
+            "string message content",
         ),
     ],
 )
@@ -1463,3 +1478,98 @@ def test_history_reasoning_truncation_regression(
         "<start>assistant\nANSWER1<stop>\n",
         "<start>assistant\n<think>THINK2</think>ANSWER2<stop>\n",
     ]
+
+
+@pytest.mark.parametrize("mask_generation_prompt", [False, True])
+def test_stock_deepseek_tool_outputs_end_is_context(
+    mask_generation_prompt: bool,
+) -> None:
+    """DeepSeek emits the tool-outputs end token in the next assistant iteration."""
+    tokenizer = AutoTokenizer.from_pretrained(
+        "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+        revision="ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562",
+    )
+    tool_call = {"type": "function", "function": {"name": "get_w", "arguments": "{}"}}
+    source = [
+        {"role": "user", "content": "Weather?"},
+        {"role": "assistant", "content": "checking", "tool_calls": [tool_call]},
+        {"role": "tool", "content": "sunny"},
+        {"role": "assistant", "content": "It is sunny."},
+    ]
+    log = format_messages(
+        tokenizer,
+        source,
+        add_eos_token=False,
+        mask_generation_prompt=mask_generation_prompt,
+    )
+    incremental = get_formatted_message_log(
+        source,
+        tokenizer,
+        TaskDataSpec(),
+        add_bos_token=False,
+        add_eos_token=False,
+        add_generation_prompt=mask_generation_prompt,
+    )
+    trained = [m["content"] for m in log if m["role"] == "assistant"]
+    assert trained == [m["content"] for m in incremental if m["role"] == "assistant"]
+    assert "tool▁outputs▁end" not in trained[-1]
+
+
+def test_python_chat_renderer_is_rejected(
+    tokenizer: PreTrainedTokenizerFast,
+) -> None:
+    class PythonRenderer(type(tokenizer)):
+        def apply_chat_template(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the formatter must not call the Python renderer")
+
+    renderer = copy.copy(tokenizer)
+    renderer.__class__ = PythonRenderer
+    with pytest.raises(ValueError, match="renders chats in Python"):
+        format_messages(renderer)
+
+
+def test_generation_prompt_that_rewrites_history_is_rejected(
+    tokenizer: PreTrainedTokenizerFast,
+) -> None:
+    # The prompt to mask is the text the generation prompt appends; a template
+    # whose add_generation_prompt also changes earlier text has no such prefix.
+    tokenizer.chat_template = "{% if add_generation_prompt %}GEN:{% endif %}" + TEMPLATE
+    with pytest.raises(ValueError, match="changes earlier output") as error:
+        format_messages(tokenizer, mask_generation_prompt=True)
+    assert UNSUPPORTED in str(error.value)
+
+
+def test_bound_continue_final_message_is_rejected(
+    tokenizer: PreTrainedTokenizerFast,
+) -> None:
+    tokenizer.apply_chat_template = partial(
+        tokenizer.apply_chat_template, continue_final_message=True
+    )
+    with pytest.raises(ValueError, match="cannot continue the final message"):
+        format_messages(tokenizer)
+
+
+def test_assistant_turn_covered_by_generation_prompt_is_rejected(
+    tokenizer: PreTrainedTokenizerFast,
+) -> None:
+    # The template renders only the assistant header, which the generation
+    # prompt masks, so the turn would have no trained tokens.
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ '<start>' + m.role + '\\n' }}"
+        "{% if m.role != 'assistant' %}{{ m.content + '<stop>' }}{% endif %}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<start>assistant\\n' }}{% endif %}"
+    )
+    with pytest.raises(ValueError, match="no tokens of its own"):
+        format_messages(
+            tokenizer,
+            [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}],
+            add_eos_token=False,
+            mask_generation_prompt=True,
+        )
+
+
+def test_slow_tokenizer_is_rejected(tokenizer: PreTrainedTokenizerFast) -> None:
+    with patch.object(type(tokenizer), "is_fast", False):
+        with pytest.raises(ValueError, match="fast tokenizer"):
+            format_messages(tokenizer)

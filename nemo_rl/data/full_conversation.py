@@ -168,30 +168,6 @@ def _render_with_message_spans(
     return "".join(blocks), spans
 
 
-def _generation_prompt(
-    template: str,
-    messages: list[dict[str, Any]],
-    template_options: dict[str, Any],
-) -> str:
-    """Return the text the template appends when asked for a generation prompt."""
-    compiled = _compile_jinja_template(template)
-
-    def render(add_generation_prompt: bool) -> str:
-        return compiled.render(
-            {**template_options, "add_generation_prompt": add_generation_prompt},
-            messages=messages,
-        )
-
-    without_prompt = render(False)
-    with_prompt = render(True)
-    if not with_prompt.startswith(without_prompt):
-        raise ValueError(
-            "The chat template's generation prompt changes earlier output. "
-            + _UNSUPPORTED_TEMPLATE
-        )
-    return with_prompt[len(without_prompt) :]
-
-
 def _is_text_message(message: dict[str, Any]) -> bool:
     content = message.get("content")
     if isinstance(content, str):
@@ -213,8 +189,9 @@ def _prepare_messages(
     for index, message in enumerate(messages):
         if not _is_text_message(message):
             raise ValueError(
-                "Full-conversation SFT supports text-only messages; message "
-                f"{index} ({message.get('role')}) has non-text content."
+                "Full-conversation SFT needs string message content; message "
+                f"{index} ({message.get('role')}) has "
+                f"{type(message.get('content')).__name__} content."
             )
     first_user = next(
         (index for index, message in enumerate(messages) if message["role"] == "user"),
@@ -275,15 +252,25 @@ def _resolve_template(
     return template, template_options
 
 
-def _mask_generation_prompts(
+def _mask_context_prefixes(
     tokenizer: PreTrainedTokenizerBase,
     template: str,
     messages: list[dict[str, Any]],
     template_options: dict[str, Any],
     text: str,
     spans: list[tuple[int, int]],
+    *,
+    mask_generation_prompt: bool,
 ) -> list[tuple[int, int]]:
-    """Move the generation-prompt prefix of eligible assistant turns into context."""
+    """Move the part of each assistant turn that the prompt supplies into context."""
+    compiled = _compile_jinja_template(template)
+
+    def render(history: int, add_generation_prompt: bool) -> str:
+        return compiled.render(
+            {**template_options, "add_generation_prompt": add_generation_prompt},
+            messages=messages[:history],
+        )
+
     assistant_indices = [
         index
         for index, message in enumerate(messages)
@@ -295,10 +282,25 @@ def _mask_generation_prompts(
             message_index > 0
             and messages[message_index - 1]["role"] in _GENERATION_PROMPT_ROLES
         ):
-            # Like incremental SFT, mask only the prompt prefix the turn shares.
-            prompt = _generation_prompt(
-                template, messages[:message_index], template_options
+            without_prompt = render(message_index, False)
+            with_prompt = (
+                render(message_index, True)
+                if mask_generation_prompt
+                else without_prompt
             )
+            if not with_prompt.startswith(without_prompt):
+                raise ValueError(
+                    "The chat template's generation prompt changes earlier output. "
+                    + _UNSUPPORTED_TEMPLATE
+                )
+            if without_prompt.startswith(text[:start]):
+                # The prompt also holds what the template appends after the
+                # last message, such as DeepSeek's tool-outputs end token.
+                prompt = with_prompt[start:]
+            else:
+                # The template rewrites history; mask only the generation prompt.
+                prompt = with_prompt[len(without_prompt) :]
+            # Like incremental SFT, mask only the prompt prefix the turn shares.
             shared = len(commonprefix([prompt, text[start : start + len(prompt)]]))
             if shared < len(prompt):
                 # Never cut through a prompt token, such as a special token
@@ -422,10 +424,12 @@ def get_full_conversation_message_log(
     The target for each assistant message is its streamed loop iteration, which
     covers the whole turn with its header and terminator. This matches
     incremental SFT without generation prompts. The chat template needs no
-    annotations. With ``mask_generation_prompt``, the part of an assistant turn
-    that the template's own generation prompt supplies after a user or tool
-    message, typically the assistant header, becomes context instead. This
-    matches incremental SFT with generation prompts.
+    annotations. Text that the template renders after the last message, such as
+    DeepSeek's tool-outputs end token, is already in the prompt at inference, so
+    when an assistant turn after a user or tool message starts with it, it becomes
+    context. With ``mask_generation_prompt``, the part of such a turn that the
+    template's own generation prompt supplies, typically the assistant header,
+    also becomes context. This matches incremental SFT with generation prompts.
 
     The returned segments are not source conversation turns. Their roles let the
     existing SFT mask helper select assistant targets without changing,
@@ -441,8 +445,8 @@ def get_full_conversation_message_log(
             defaults; an empty list explicitly disables tools.
         add_bos_token: Prepend the configured BOS if not already present.
         add_eos_token: Append the configured EOS if not already present.
-        mask_generation_prompt: Mask the generation-prompt prefix of assistant
-            turns that follow a user or tool message.
+        mask_generation_prompt: Also mask the generation-prompt prefix of
+            assistant turns that follow a user or tool message.
 
     Returns:
         Context/assistant segments containing contiguous slices of the full tokens.
@@ -453,13 +457,29 @@ def get_full_conversation_message_log(
     """
     if not tokenizer.is_fast:
         raise ValueError("Full-conversation SFT requires a fast tokenizer.")
+    # The formatter renders the Jinja template itself, so a tokenizer class that
+    # renders chats in Python would train on different text than it generates.
+    if (
+        type(tokenizer).apply_chat_template
+        is not PreTrainedTokenizerBase.apply_chat_template
+    ):
+        raise ValueError(
+            "Full-conversation SFT renders the tokenizer's Jinja chat template, but "
+            f"{type(tokenizer).__name__} renders chats in Python (for example "
+            "tokenizer.chat_template: deepseek_v4); use processor: sft_processor."
+        )
     prepared = _prepare_messages(messages, prompt)
     template, template_options = _resolve_template(tokenizer, tools)
     text, spans = _render_with_message_spans(template, prepared, template_options)
-    if mask_generation_prompt:
-        spans = _mask_generation_prompts(
-            tokenizer, template, prepared, template_options, text, spans
-        )
+    spans = _mask_context_prefixes(
+        tokenizer,
+        template,
+        prepared,
+        template_options,
+        text,
+        spans,
+        mask_generation_prompt=mask_generation_prompt,
+    )
     text, spans = _add_bos_eos(
         tokenizer,
         text,
