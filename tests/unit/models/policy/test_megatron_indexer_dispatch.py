@@ -20,8 +20,14 @@ import pytest
 
 
 @pytest.mark.mcore
+@pytest.mark.parametrize(
+    "normalization, policy_divisor",
+    [("group_token_mean", 1), ("sequence_mean", 2), ("global_token_mean", 8)],
+)
 def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
     monkeypatch: pytest.MonkeyPatch,
+    normalization: Literal["group_token_mean", "sequence_mean", "global_token_mean"],
+    policy_divisor: int,
 ) -> None:
     import torch
     from megatron.core import parallel_state
@@ -61,7 +67,7 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
     dp_group = object()
     monkeypatch.setattr(parallel_state, "get_data_parallel_group", lambda: dp_group)
     monkeypatch.setattr(torch.distributed, "all_reduce", Mock())
-    loss_fn = ClippedPGLossFn(ClippedPGLossConfig(normalization="sequence_mean"))
+    loss_fn = ClippedPGLossFn(ClippedPGLossConfig(normalization=normalization))
 
     class ReachedGradientFinalization(Exception):
         pass
@@ -89,7 +95,7 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
             "objective_reduction": get_objective_reduction(loss_fn),
             "local_valid_seqs": torch.tensor(2.0),
             "local_valid_toks": torch.tensor(8.0),
-            "local_objective_denominator": torch.tensor(2.0),
+            "local_objective_denominator": torch.tensor(1.0),
             "draft_step_state": DraftStepState(),
             "mtp_enabled": False,
             "saved_finalize_model_grads_func": finalize_model_grads,
@@ -98,7 +104,11 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
         with pytest.raises(ReachedGradientFinalization):
             worker._finish_train_step_body(state)
 
-        divisor = 8 if variant in dsa_variants else 2
+        divisor = (
+            8
+            if normalization == "group_token_mean" and variant in dsa_variants
+            else policy_divisor
+        )
         torch.testing.assert_close(
             indexer.main_grad,
             torch.full_like(indexer.main_grad, 1 / divisor),

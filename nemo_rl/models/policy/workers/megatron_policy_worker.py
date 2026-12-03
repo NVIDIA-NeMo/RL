@@ -66,6 +66,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss.interfaces import (
     SEQ_LOGPROB_KEEP_MASK_KEY,
+    GroupTokenMeanReduction,
     LossFunction,
     get_objective_reduction,
 )
@@ -2429,11 +2430,6 @@ class MegatronPolicyWorkerImpl(
         draft_step_state: DraftStepState = state["draft_step_state"]
         loss_fn = state["loss_fn"]
         in_loss_filter = _uses_in_loss_seq_filter(loss_fn)
-        # Match Megatron's _get_experimental_attention_variant_loss_scale_func
-        # in megatron/core/pipeline_parallel/schedules.py.
-        has_dsa_indexer = getattr(
-            self._get_model_config(), "experimental_attention_variant", None
-        ) in ("dsa", "dsv4_hybrid")
         if in_loss_filter:
             # Chunks backpropagated unnormalized survivor sums, so divide by the
             # survivor counts. Metrics are already on every PP stage; reduce DP only.
@@ -2444,11 +2440,9 @@ class MegatronPolicyWorkerImpl(
             seq_and_tok_counts = torch.stack(
                 [state["local_valid_seqs"], state["local_valid_toks"]]
             ).to(torch.float64)
-        counts = [seq_and_tok_counts, state["local_objective_denominator"].reshape(1)]
-        if has_dsa_indexer and in_loss_filter:
-            # The indexer auxiliary loss sees tokens rejected by the policy loss.
-            counts.append(state["local_valid_toks"].reshape(1))
-        policy_counts = torch.cat(counts)
+        policy_counts = torch.cat(
+            [seq_and_tok_counts, state["local_objective_denominator"].reshape(1)]
+        )
         to_reduce = torch.cat(
             [
                 policy_counts,
@@ -2465,7 +2459,8 @@ class MegatronPolicyWorkerImpl(
             _raise_if_no_survivors(global_valid_toks)
 
         # Under in-loss filtering the token and sequence counts are survivors.
-        n_true = state["objective_reduction"].loss_divisor(
+        objective_reduction = state["objective_reduction"]
+        n_true = objective_reduction.loss_divisor(
             global_valid_toks=global_valid_toks,
             global_valid_seqs=global_valid_seqs,
             global_objective_denominator=to_reduce[2],
@@ -2492,9 +2487,14 @@ class MegatronPolicyWorkerImpl(
             self._scale_mtp_param_grads(
                 float((n_safe / global_valid_toks.clamp(min=1)).item())
             )
-        if has_dsa_indexer:
-            indexer_tokens = to_reduce[3] if in_loss_filter else global_valid_toks
-            indexer_denominator = torch.where(indexer_tokens > 0, indexer_tokens, 1.0)
+        # Match Megatron's _get_experimental_attention_variant_loss_scale_func
+        # in megatron/core/pipeline_parallel/schedules.py.
+        if isinstance(objective_reduction, GroupTokenMeanReduction) and getattr(
+            self._get_model_config(), "experimental_attention_variant", None
+        ) in ("dsa", "dsv4_hybrid"):
+            indexer_denominator = torch.where(
+                global_valid_toks > 0, global_valid_toks, 1.0
+            )
             self._scale_dsa_indexer_param_grads(
                 float((n_safe / indexer_denominator).item())
             )
