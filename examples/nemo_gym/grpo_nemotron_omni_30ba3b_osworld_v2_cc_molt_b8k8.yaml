@@ -31,7 +31,7 @@ loss_fn:
   truncated_importance_sampling_ratio_min: 0.99
   truncated_importance_sampling_ratio: 1.01
   sequence_level_importance_ratios: false
-  token_level_loss: true
+  normalization: global_token_mean
   force_on_policy_ratio: true
   disable_ppo_ratio: false
   use_kl_in_reward: false
