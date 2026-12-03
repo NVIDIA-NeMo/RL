@@ -21,6 +21,7 @@ import copy
 import dataclasses
 import json
 import math
+import os
 import threading
 import warnings
 from pathlib import Path
@@ -1447,6 +1448,7 @@ class TestSetup:
             )
 
         assert mock_spinup.call_args.kwargs["turn_checkpointing_enabled"] is False
+        assert mock_spinup.call_args.kwargs["checkpoint_state_root"] is None
 
     @pytest.mark.parametrize(
         ("target_level", "generation_prefix_cuts"),
@@ -1475,8 +1477,34 @@ class TestSetup:
         kwargs = mock_spinup.call_args.kwargs
         assert kwargs["turn_checkpointing_enabled"] is True
         assert kwargs["generation_prefix_cuts_enabled"] is generation_prefix_cuts
+        # One per run, kept across restarts: inside the run's checkpoint_dir.
+        assert kwargs["checkpoint_state_root"] == os.path.join(
+            os.path.abspath(mc.checkpointing.checkpoint_dir), "gym_checkpoint_state"
+        )
         # The flag is a typed keyword, not an undeclared key in the capture config.
         assert "generation_prefix_cuts_enabled" not in kwargs["token_capture"]
+
+    def test_gym_gets_no_checkpoint_state_dir_under_an_msc_checkpoint_dir(self):
+        """Gym records sandbox snapshots under an absolute local path only."""
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.policy["generation"]["model_name"] = "test-model"
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = RecoveryTargetLevel.TURN
+        mc.checkpointing.checkpoint_dir = "msc://bucket/run/checkpoints"
+
+        with patch.object(
+            sc_setup_mod,
+            "build_nemo_gym_actors",
+            return_value=MagicMock(),
+        ) as mock_spinup:
+            sc_setup_mod._spinup_gym(
+                mc,
+                ["http://generation"],
+                MagicMock(name="tokenizer"),
+                policy_api_key=None,
+            )
+
+        assert mock_spinup.call_args.kwargs["checkpoint_state_root"] is None
 
     @pytest.mark.parametrize(
         "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]

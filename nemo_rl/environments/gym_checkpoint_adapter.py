@@ -63,6 +63,16 @@ class GymCheckpointInstance:
     def checkpoint_dir(self, checkpoint_root: str | Path) -> Path:
         return Path(checkpoint_root) / "gym-instances" / self.instance_id
 
+    def state_dir(self, state_root: str | Path) -> Path:
+        """Gym's ``checkpoint.state_dir`` for this instance, under the run's ``state_root``.
+
+        Gym's servers record there the external state their checkpoints keep,
+        such as sandbox snapshots, and a release deletes what that record says
+        no kept checkpoint uses. Each instance is its own Gym deployment, so it
+        gets its own record.
+        """
+        return Path(state_root) / "gym-instances" / self.instance_id
+
 
 @dataclass(frozen=True)
 class GymCheckpointCommitSummary:
