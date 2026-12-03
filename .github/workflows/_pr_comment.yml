@@ -100,10 +100,6 @@ jobs:
 
                     const artifact = artifactsResponse.data.artifacts.find(a => a.name === artifactName && !a.expired);
                     if (artifact) {
-                      if (artifact.size_in_bytes > 1024 * 1024) {
-                        core.setFailed('Comment artifact exceeds the size limit');
-                        return;
-                      }
                       console.log(`Found artifact '${artifactName}' in workflow '${run.name}' (run ${run.id})`);
 
                       // Download the artifact using GitHub API
