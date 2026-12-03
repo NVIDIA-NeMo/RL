@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 import string
 import threading
@@ -88,6 +89,9 @@ class ForwardedMedia(TypedDict):
     body: dict[str, Any]
     # The frontend's template ids, which the engine's render must match.
     template_token_ids: list[int]
+    # The key vLLM gets for each media item in place of the engine's own hash
+    # of it, by modality (router_media_key).
+    mm_hashes: dict[str, list[str]]
 
 
 class ForwardedCall(TypedDict):
@@ -175,12 +179,12 @@ _CLIENT_JSON_KEYS = frozenset(
 def media_router_id(mm_hash: str) -> Optional[int]:
     """The ID Dynamo's router knows a media item by; None for an item without one.
 
-    The first 16 hex digits of the hash vLLM's processor gave the item. A
-    caller's own ID for an item need not be hex, and such an item has none.
+    The first 16 hex digits of the hash vLLM's processor gave the item, a whole
+    hex digest of 64 or 128 digits. Any other string is a caller's own ID for
+    the item and has none: cut to 16 digits, two could become one key in vLLM.
     """
-    digits = mm_hash[:16]
-    if len(digits) == 16 and all(digit in string.hexdigits for digit in digits):
-        return int(digits, 16)
+    if len(mm_hash) in (64, 128) and all(d in string.hexdigits for d in mm_hash):
+        return int(mm_hash[:16], 16)
     return None
 
 
@@ -189,7 +193,9 @@ def router_media_key(mm_hash: str) -> str:
 
     The ID's 16 hex digits and 48 zeros (Dynamo's ``mark_mm_hash_for_extra_key``).
     vLLM puts an item's hash on the events of the blocks the item is in, so the
-    engine gives vLLM this instead. An item without an ID keeps its hash.
+    engine gives vLLM this, made from the frontend's hash, in place of its own:
+    a hash covers the model's path, which the two need not spell alike. An item
+    without an ID keeps its hash.
     """
     media_id = media_router_id(mm_hash)
     return mm_hash if media_id is None else f"{media_id:016x}" + "0" * 48
@@ -226,8 +232,8 @@ def _media_routing_info(
         media_id = media_router_id(feature.mm_hash)
         if media_id is None:
             continue
-        # As vLLM keys a block: by every item whose placeholder range reaches
-        # into it, an item that is there twice named twice.
+        # As vLLM keys a block, for items on separate ranges: by every item
+        # whose placeholder range reaches into it, a repeated item named twice.
         first = feature.offset // kv_block_size
         last = (feature.offset + feature.length - 1) // kv_block_size
         for index in range(first, min(last + 1, len(blocks))):
@@ -365,13 +371,14 @@ class NemoRLChatEngine:
         pool: RenderPool,
         routed_engine: Any,
         spec: dict[str, Any],
+        kv_block_size: int,
         capture: _CaptureSource,
     ):
         self._pool = pool
         self._routed_engine = routed_engine
         self._generation = spec["generation"]
-        # The size of the blocks the engines' KV events are hashed in.
-        self._kv_block_size = spec["kv_block_size"]
+        # The size of the blocks the router hashes a request in.
+        self._kv_block_size = kv_block_size
         self._capture = capture
         # The first call, and the first one served, each log once: what the
         # frontend's start-up cost NeMo-Gym's first step.
@@ -484,7 +491,12 @@ class NemoRLChatEngine:
         media: Optional[ForwardedMedia] = None
         if rendered.has_media:
             media = ForwardedMedia(
-                body=body, template_token_ids=rendered.template_token_ids
+                body=body,
+                template_token_ids=rendered.template_token_ids,
+                mm_hashes={
+                    modality: [router_media_key(item.mm_hash) for item in items]
+                    for modality, items in rendered.media_features.items()
+                },
             )
         wire: ForwardedCall = {
             "prepared_prompt": plan.to_json(),
@@ -740,7 +752,12 @@ class ChatEngineFactory:
             )
             pool.build(spec, mdc.local_dir())
         engine = NemoRLChatEngine(
-            pool=pool, routed_engine=routed_engine, spec=spec, capture=self._capture
+            pool=pool,
+            routed_engine=routed_engine,
+            spec=spec,
+            # The block size the engines registered for their KV events.
+            kv_block_size=json.loads(mdc.to_json_str())["kv_cache_block_size"],
+            capture=self._capture,
         )
         return PythonAsyncEngine(engine.generate, asyncio.get_running_loop())
 
