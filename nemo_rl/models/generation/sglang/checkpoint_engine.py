@@ -317,7 +317,7 @@ class SGLangCheckpointEngineMixin:
         serialized_by_dtype: list[list[str]] = []
         keepalive_buckets = []
         for dtype in grouped[0]:
-            rank_payloads = []
+            rank_payloads: list[str] = []
             for device, rank_groups in zip(
                 self._checkpoint_engine_target_devices, grouped, strict=True
             ):
@@ -331,9 +331,11 @@ class SGLangCheckpointEngineMixin:
                     "flattened_tensor": bucket.get_flattened_tensor(),
                     "metadata": bucket.get_metadata(),
                 }
-                rank_payloads.append(
-                    MultiprocessingSerializer.serialize(payload, output_str=True)
+                serialized = MultiprocessingSerializer.serialize(
+                    payload, output_str=True
                 )
+                assert isinstance(serialized, str)
+                rank_payloads.append(serialized)
             serialized_by_dtype.append(rank_payloads)
         return serialized_by_dtype, keepalive_buckets
 
