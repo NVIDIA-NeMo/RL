@@ -117,11 +117,12 @@ policy:
         dispatcher_hybridep_max_tokens_per_rank: 4096
         rope_fusion: false
     # Policy workers only; see grpo-inkling2-32n4g-gb200-automodel-sglang.yaml.
-    # garbage_collection_threshold: training runs within a few GB of the 184 GB limit;
-    # reclaim cached blocks before the device is full so NCCL's own allocations still
-    # succeed (a run died on "Failed to CUDA calloc async 608 bytes").
+    # Cap PyTorch's cache at 0.88 x 184 GB (~162 GiB) and start returning cached blocks
+    # above 80% of that (~130 GiB), leaving ~22 GiB for SGLang's resident memory, the
+    # CUDA context, NCCL and HybridEP. Uncapped, the first training step reserved 169 GiB
+    # with only 27.5 GiB allocated, and NCCL could not allocate.
     env_vars:
-      PYTORCH_CUDA_ALLOC_CONF: max_split_size_mb:512,garbage_collection_threshold:0.9
+      PYTORCH_CUDA_ALLOC_CONF: max_split_size_mb:512,garbage_collection_threshold:0.8,per_process_memory_fraction:0.88
   generation:
     max_new_tokens: 3072
     sglang_cfg:
