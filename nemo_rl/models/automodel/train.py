@@ -73,6 +73,7 @@ from nemo_rl.models.automodel.router_replay import (
     microbatch_replay_context,
 )
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.utils.memory_debug import log_cuda_memory
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
 # Union type for any post-processing function
@@ -593,7 +594,9 @@ def automodel_forward_backward(
                             * cp_size
                             / post_processing_fn.cp_gradient_fanout
                         )
+                        log_cuda_memory("forward", torch.distributed.get_rank())
                         loss.backward()
+                        log_cuda_memory("backward", torch.distributed.get_rank())
 
             results.append((result, metrics))
 

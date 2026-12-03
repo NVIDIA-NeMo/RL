@@ -96,6 +96,7 @@ from nemo_rl.telemetry.setup import (
     traced_worker_init,
 )
 from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
+from nemo_rl.utils.memory_debug import MemorySnapshotRecorder, log_cuda_memory
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.packed_tensor import packed_broadcast_producer
 from nemo_rl.utils.tensor_ops import pad_and_concat
@@ -894,6 +895,34 @@ class AutomodelPolicyWorkerImpl(
     ) -> dict[str, Any]:
         """Train the policy on a batch of data with a given loss function."""
         self.timer.start("train")
+        if not eval_mode:
+            if not hasattr(self, "_memory_snapshot_recorder"):
+                self._memory_snapshot_recorder = MemorySnapshotRecorder(self.rank)
+            self._memory_snapshot_recorder.start_step()
+            log_cuda_memory("train_start (peak = since last train)", self.rank)
+        try:
+            return self._train_impl(
+                data,
+                loss_fn,
+                eval_mode=eval_mode,
+                gbs=gbs,
+                mbs=mbs,
+                check_dim_skip_keys=check_dim_skip_keys,
+            )
+        except (torch.OutOfMemoryError, torch.distributed.DistBackendError):
+            if not eval_mode:
+                self._memory_snapshot_recorder.on_failure()
+            raise
+
+    def _train_impl(
+        self,
+        data: BatchedDataDict[Any],
+        loss_fn: LossFunction,
+        eval_mode: bool = False,
+        gbs: Optional[int] = None,
+        mbs: Optional[int] = None,
+        check_dim_skip_keys: Optional[Iterable[str]] = None,
+    ) -> dict[str, Any]:
         if gbs is None:
             gbs = self.cfg["train_global_batch_size"]
         if mbs is None:
@@ -1055,6 +1084,7 @@ class AutomodelPolicyWorkerImpl(
                         grad_norm, device="cpu", dtype=torch.float32
                     )
                     warn_if_inf_grad_norm(grad_norm)
+                    log_cuda_memory("clip_grad_norm", self.rank)
 
                     # Independent draft clip with the same max norm; the
                     # returned pre-clip norm doubles as the reported metric.
@@ -1078,6 +1108,7 @@ class AutomodelPolicyWorkerImpl(
                     # Update parameters and the non-gradient MoE routing bias.
                     self.optimizer.step()
                     self._update_moe_gate_bias_if_supported()
+                    log_cuda_memory("optimizer_step", self.rank)
 
                 losses.append(torch.tensor(mb_losses).sum().item())
 
@@ -1107,6 +1138,8 @@ class AutomodelPolicyWorkerImpl(
                 )
 
             self.timer.stop("train")
+            if not eval_mode:
+                self._memory_snapshot_recorder.end_step()
             return metrics
 
     @wrap_with_nvtx_name("automodel_policy_worker/get_logprobs")
