@@ -163,7 +163,10 @@ jobs:
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo, pull_number: Number(process.env.PR_NUMBER)
             });
-            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD_SHA) return;
+            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD_SHA) {
+              console.log(`Skipping comment: PR state=${pr.state}, head=${pr.head.sha}, expected=${process.env.HEAD_SHA}`);
+              return;
+            }
             const prNumber = process.env.PR_NUMBER;
 
             console.log(`Creating comment on PR #${prNumber}`);
