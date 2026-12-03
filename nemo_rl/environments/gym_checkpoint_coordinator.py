@@ -333,6 +333,11 @@ class GymCheckpointCoordinator:
         """Maximum wall-clock budget for one coordinated control call but prepare."""
         return self._control_timeout_s
 
+    @property
+    def latest_checkpoint_id(self) -> str | None:
+        """The latest checkpoint or restore RL started, which a release must name."""
+        return self._latest_checkpoint_id
+
     def _deadline(self) -> float:
         return time.time() + self._control_timeout_s
 
@@ -565,20 +570,21 @@ class GymCheckpointCoordinator:
             deadline_ts=deadline_ts,
         )
 
-    async def release(self, kept: Iterable[str]) -> dict[str, dict[str, str]]:
+    async def release(
+        self, checkpoint_id: str, kept: Iterable[str]
+    ) -> dict[str, dict[str, str]]:
         """Tell every deployment which Gym checkpoints RL may still restore.
 
         Each deployment deletes external state, such as sandbox snapshots, that
-        only other checkpoints use. Does nothing before RL's first checkpoint
-        or restore, which the release must name.
+        only other checkpoints use. ``checkpoint_id`` is the
+        ``latest_checkpoint_id`` read when ``kept`` was decided: a deployment
+        refuses the release as stale once it committed a later checkpoint,
+        which ``kept`` cannot name.
 
         Returns:
             Gym's failure message by participant, for each deployment where a
             participant's release failed.
         """
-        checkpoint_id = self._latest_checkpoint_id
-        if checkpoint_id is None:
-            return {}
         kept_ids = tuple(sorted(set(kept)))
         deadline_ts = self._deadline()
         results = await self._collect(

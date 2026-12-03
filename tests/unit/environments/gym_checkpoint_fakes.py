@@ -83,6 +83,8 @@ class FakeGymActor:
         generation_cut_counts: Gym's ``cut``/``cut_failed``/``cut_skipped``
             counts a prepare reports.
         release_failures: The per-participant failures every release reports.
+        block_release: Hold each release until ``finish_release`` is set;
+            ``release_started`` is set when one arrives.
     """
 
     def __init__(
@@ -105,6 +107,7 @@ class FakeGymActor:
         participants: tuple[str, ...] = ("tools-agent", "tools-model"),
         generation_cut_counts: Optional[dict[str, int]] = None,
         release_failures: Optional[dict[str, str]] = None,
+        block_release: bool = False,
     ) -> None:
         self.prepared = prepared
         self.resume_errors = list(resume_errors)
@@ -123,6 +126,8 @@ class FakeGymActor:
         self.restart_only_servers = list(restart_only_servers)
         self.participants = participants
         self.release_failures = release_failures or {}
+        self.release_started = asyncio.Event() if block_release else None
+        self.finish_release = asyncio.Event() if block_release else None
         # Between a prepare that parked Gym and the resume that reopens it.
         self.checkpoint_open = False
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
@@ -212,6 +217,10 @@ class FakeGymActor:
 
     async def _release(self, *args, **kwargs) -> dict[str, str]:
         await self._record("release", args, kwargs)
+        if self.release_started is not None and self.finish_release is not None:
+            self.release_started.set()
+            await self.finish_release.wait()
+            self.mark("release finished")
         return dict(self.release_failures)
 
     async def _restore(self, *args, **kwargs) -> None:
