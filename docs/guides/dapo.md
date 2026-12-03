@@ -43,11 +43,56 @@ Standard GRPO trains on all generated responses, even when they have identical r
  * `dynamic_sampling_num_discarded_valid_samples`: The number of samples with a nonzero standard deviation that are discarded because the total exceeds `num_prompts_per_step * num_generations_per_prompt`. If this value is frequently high (e.g., above `0.5 * num_prompts_per_step * num_generations_per_prompt`) and `dynamic_sampling_num_gen_batches` is consistently 1, it suggests that a large fraction of the dataset is being discarded unnecessarily. To improve data efficiency, consider decreasing the `batch_multiplier`.
 
 ## Reward Shaping
+
 DAPO introduces an overlong reward shaping mechanism to reduce reward noise and stabilize training. This approach penalizes responses that exceed a specified length threshold, helping to prevent the model from generating excessively long outputs while maintaining solution quality.
 
 The response length is the total number of tokens over all generated assistant turns in a sample. For multi-turn rollouts (tool use, NeMo Gym agents, `max_rollout_turns > 1`), every generated assistant turn counts toward `max_response_length`. Assistant turns in the original prompt history, including empty placeholders, and user, environment, and tool turns do not count. Generated turns are identified by their `generation_logprobs` before missing logprobs are filled for training. For a single-turn rollout this is the length of the one generated assistant response.
 
 For a detailed explanation of the overlong reward shaping mechanism, please refer to Section 3.4 of the [DAPO paper](https://arxiv.org/pdf/2503.14476). For implementation details, see the [`apply_reward_shaping`](../../nemo_rl/algorithms/reward_functions.py) function.
+
+### Severe text looping diagnostics
+
+NeMo Gym can check assistant and reasoning text for severe repetition. For loop-only reward shaping, enable assessment and the shaping stage, and leave the existing length settings unset:
+
+```yaml
+env:
+  should_use_nemo_gym: true
+  nemo_gym:
+    assess_looping: true
+    looping_workers: 4
+grpo:
+  reward_shaping:
+    enabled: true
+    zero_looping_rewards: true
+    stop_properly_penalty_coef: null
+    overlong_buffer_length: null
+    overlong_buffer_penalty: null
+    max_response_length: null
+```
+
+| Setting | Type and default | Behavior |
+| --- | --- | --- |
+| `env.nemo_gym.assess_looping` | Boolean, `false` | Assess returned assistant/reasoning text. Disabled runs create no diagnostic worker and do not scan text. |
+| `env.nemo_gym.looping_workers` | Positive integer, Gym default `4` | CPU processes per Gym actor for assessment. Startup checks the nominal in-flight responses per worker and the CPU budget on sharded actors. The 30-second deadline includes waiting for a worker. |
+| `grpo.reward_shaping.enabled` | Boolean, `false` | Master switch for the configured length penalties and loop zeroing. |
+| `grpo.reward_shaping.zero_looping_rewards` | Boolean, `false` | Zero learning rewards for detected loops after other configured reward adjustments. Requires the master switch and assessment on every Gym shard. |
+
+PPO uses the same settings under `ppo.reward_shaping`. For metrics only, enable assessment and leave both reward-shaping switches off. Loop zeroing with either the master switch or assessment off is rejected at startup. When inheriting a recipe, explicitly clear any existing length settings as shown above to select loop-only shaping. Configure either the truncation coefficient or all three DAPO parameters to add a length penalty.
+
+Rows retain `is_looping` through normal results, recovery contexts and metadata tags: `true` means severe looping was detected, `false` means the text was checked without finding a loop, and `null` means it could not be checked. Incomplete or length-limited responses remain assessable when their text is readable.
+
+Classic GRPO training JSONL includes `is_looping` under `metadata` and records the original grades in `verifier_rewards` alongside the training objective's `rewards`. Synchronous PPO uses the same shaping settings but does not provide this JSONL writer; asynchronous PPO does not support Gym. Restored replay batches with missing assessments retain `null` labels, and unavailable original verifier grades are written as JSON `null`. Those completed outputs remain in the assessment-coverage denominator.
+
+Each optimizer step reports the shared Gym assessment counters, including assessments of responses later filtered by dynamic sampling.
+First-attempt timeouts above 1% mark assessment as degraded in the step log and W&B. Detected loops can zero the reward, and an unavailable label leaves the existing reward adjustments in place.
+
+Training reports `looping/rate = flagged / assessed` when any output was assessed and `looping/coverage = assessed / completed`. The population includes completed outputs before dynamic sampling, including retained masked outputs, independently of verifier grade. The accompanying `looping/*_total` counts pool groups with unequal denominators. Execution padding and failed requests contribute no completed output.
+
+SingleController omits looping ratios for restored steps whose complete pre-filter counts were not checkpointed and logs the affected step range. Reporting resumes on the next fully observed step; saved row labels still control objective zeroing throughout recovery.
+
+When the shaping stage is enabled, loop zeroing applies only to rows with `is_looping: true`. Rows marked `false` or `null` retain their existing reward adjustments. Raw verifier observations, published validation scores and sample/token masks retain their existing behavior.
+
+Dynamic sampling keeps its existing raw/unshaped reward signal, so enabling loop zeroing does not change which groups it retains. Learning baselines and advantage normalization use the adjusted rewards of the retained rows. For example, verifier grades `[1, 0, 1, 0]` with a detected loop in the first row produce learning rewards `[0, 0, 1, 0]`, while the verifier grades and DS input remain `[1, 0, 1, 0]`. A raw-uniform group such as `[1, 1, 1, 1]` is still filtered out when dynamic sampling is enabled, even if one row loops.
 
 ## Configuration
 

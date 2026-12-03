@@ -12,8 +12,8 @@ ppo:
   # Both are applied by the advantage stage, scaling first: the overlong
   # penalty is subtracted from the reward, so its magnitude is only meaningful
   # against the scaled range. reward_scaling needs source_min < source_max;
-  # reward_shaping needs either the three DAPO overlong fields or
-  # stop_properly_penalty_coef.
+  # Length reward shaping needs either the three DAPO overlong fields or
+  # stop_properly_penalty_coef; loop-only zeroing leaves all four unset.
   reward_shaping:
     enabled: false
   reward_scaling:

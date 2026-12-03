@@ -5159,6 +5159,10 @@ def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
         enable_router_replay=False,
         use_fastokens=False,
         turn_checkpointing_enabled=False,
+        looping_workload=grpo_mod.GymLoopingWorkload(
+            inflight_prompt_groups=master_config.grpo.num_prompts_per_step,
+            generations_per_prompt=master_config.grpo.num_generations_per_prompt,
+        ),
         # A TensorRT-LLM server checks no bearer token on its OpenAI routes.
         policy_api_key=None,
     )
@@ -9141,3 +9145,39 @@ def test_grpo_train_forwards_policy_failure_kinds_to_gym_rollout(
     assert gym_rollout.call_args.kwargs["policy_failure_kinds"] == (
         frozenset(cfg.grpo.policy_failure_kinds) if policy == "exclude_infra" else None
     )
+
+
+def test_async_looping_labels_reach_estimator_and_logger(
+    mock_grpo_components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grpo_mod, "MemoryTracker", MagicMock)
+    components = mock_grpo_components
+    cfg = components["master_config"]
+    cfg.grpo.reward_shaping = RewardShapingConfig(
+        enabled=True, zero_looping_rewards=True
+    )
+    cfg.loss_fn.use_kl_in_reward = False
+    batch = _two_row_rollout_batch(
+        components, total_reward=[2.0, 4.0], loss_multiplier=[1.0, 1.0]
+    )
+    batch["is_looping"] = [True, False]
+    batch["verifier_reward"] = batch["total_reward"].clone().double()
+    estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
+    monkeypatch.setattr(grpo_mod, "_create_advantage_estimator", lambda _cfg: estimator)
+    policy = components["policy"]
+    policy.get_logprobs.side_effect = lambda data, **kw: {
+        "logprobs": torch.zeros_like(data["token_mask"])
+    }
+    policy.get_reference_policy_logprobs.side_effect = lambda data, **kw: {
+        "reference_logprobs": torch.zeros_like(data["token_mask"])
+    }
+    trained = _run_grpo_train_step_on_batch(components, async_grpo_train, batch)
+    torch.testing.assert_close(
+        estimator.compute_advantage.call_args.kwargs["rewards"],
+        torch.tensor([0.0, 4.0]),
+    )
+    saved = components["logger"].log_batched_dict_as_jsonl.call_args.args[0]
+    assert saved["rewards"] == [0.0, 4.0]
+    assert saved["verifier_rewards"] == [2.0, 4.0]
+    assert saved["metadata"] == [{"is_looping": True}, {"is_looping": False}]
+    torch.testing.assert_close(trained["sample_mask"], torch.ones(2))

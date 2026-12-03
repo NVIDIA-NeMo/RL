@@ -36,6 +36,7 @@ from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.ppo import PPOConfig
+from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
@@ -1132,6 +1133,35 @@ def test_forest_objective_accepts_ppo_gae_only() -> None:
         )
 
 
+@pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
+def test_forest_loop_zeroing_rejects_inherited_length_settings(
+    algorithm_type: type[GRPOConfig] | type[PPOConfig],
+) -> None:
+    config = algorithm_type(
+        reward_shaping=RewardShapingConfig(enabled=True, zero_looping_rewards=True)
+    )
+    validate_forest_objective(config, ClippedPGLossConfig())
+
+    config.reward_shaping = RewardShapingConfig(
+        enabled=True,
+        zero_looping_rewards=True,
+        stop_properly_penalty_coef=0.5,
+        overlong_buffer_length=4,
+        overlong_buffer_penalty=1.0,
+        max_response_length=8,
+    )
+    with pytest.raises(ValueError, match="reward_shaping length penalties") as error:
+        validate_forest_objective(config, ClippedPGLossConfig())
+    assert "keep enabled=true and zero_looping_rewards=true" in str(error.value)
+    for field in (
+        "stop_properly_penalty_coef",
+        "overlong_buffer_length",
+        "overlong_buffer_penalty",
+        "max_response_length",
+    ):
+        assert field in str(error.value)
+
+
 @pytest.mark.parametrize("forest", [False, True])
 def test_critic_takes_every_forest_row_as_one_step(forest: bool) -> None:
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
@@ -1225,3 +1255,42 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
     assert valid
     # Two prompt groups and two actors, yet one call over every row.
     assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
+
+
+@pytest.mark.parametrize("is_ppo", [False, True])
+@pytest.mark.parametrize("flag", [True, False, None])
+def test_looping_labels_adjust_learning_rewards(
+    is_ppo: bool, flag: bool | None
+) -> None:
+    meta, data = _batch([("a", [(2.0, 2), (4.0, 1)])], padding=True)
+    for tag in meta.tags:
+        tag["is_looping"] = flag if tag["logical_slot"] == 0 else False
+    if is_ppo:
+        data = _with_values(data)
+        ctrl = _ppo_controller(meta, data, normalize_advantages=False)
+    else:
+        ctrl = _controller(meta, data)
+    cfg = RewardShapingConfig(enabled=True, zero_looping_rewards=True)
+    ctrl._algo_cfg.reward_shaping = cfg
+    raw = data["total_reward"].clone()
+    token_mask = data["token_mask"].clone()
+    _, valid = asyncio.run(ctrl._advantage_stage(meta))
+    assert valid
+    adjusted = raw.clone()
+    if flag is True:
+        adjusted[:2] = 0
+    if is_ppo:
+        expected, returns = ctrl._advantage_estimator.compute_advantage(
+            prompt_ids=None, rewards=adjusted, mask=token_mask, values=data["values"]
+        )
+        torch.testing.assert_close(data["advantages"], expected)
+        torch.testing.assert_close(data["returns"], returns)
+    else:
+        first = 0.0 if flag is True else 2.0
+        expected = torch.tensor(
+            [first - (first + 4) / 2] * 2 + [4 - (first + 4) / 2, 0]
+        )
+        torch.testing.assert_close(data["advantages"], expected[:, None].expand(-1, 3))
+    torch.testing.assert_close(data["total_reward"], raw)
+    torch.testing.assert_close(data["token_mask"], token_mask)
+    torch.testing.assert_close(data["sample_mask"], torch.tensor([1.0, 1.0, 1.0, 0.0]))

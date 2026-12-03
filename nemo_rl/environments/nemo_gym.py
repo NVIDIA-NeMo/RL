@@ -15,6 +15,7 @@ import asyncio
 import copy
 import errno
 import json
+import logging
 import math
 import os
 import secrets
@@ -26,11 +27,21 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Collection, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any, Dict, List, NotRequired, Optional, Protocol, Self, TypedDict
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NotRequired,
+    Optional,
+    Protocol,
+    Self,
+    TypedDict,
+)
 
 import ray
 import torch
@@ -39,7 +50,7 @@ from nemo.lens.resources.attributes import (
     extend_otel_resource_attributes,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from ray.exceptions import RayTaskError
+from ray.exceptions import RayError, RayTaskError
 from ray.util.placement_group import (
     PlacementGroup,
     placement_group,
@@ -171,6 +182,11 @@ from nemo_rl.utils.routed_experts_codec import (
 )
 from nemo_rl.utils.timer import Timer
 from nemo_rl.utils.venvs import make_actor_runtime_env
+
+if TYPE_CHECKING:
+    from nemo_gym.rollouts import LoopingAssessmentStats, LoopingAssessor
+
+logger = logging.getLogger(__name__)
 
 NEMO_GYM_GRACEFUL_SHUTDOWN_TIMEOUT_S = 120
 # How long the Gym servers get to exit, from the SIGINT NemoGym.shutdown() sends
@@ -311,6 +327,32 @@ class NemoGymPostprocessConfig(BaseModel):
     invalid_tool_call_patterns: list[str] | None = None
     thinking_tags: list[str] | None = None
     truncate_noncontiguous_episodes: bool = False
+    assess_looping: bool = False
+    looping_workers: int | None = Field(default=None, ge=1)
+
+
+def validate_looping_reward_safeguard(env: dict[str, Any], *, enabled: bool) -> None:
+    """Require diagnostic labels on every Gym shard before objective zeroing."""
+    if not enabled:
+        return
+    if not env.get("should_use_nemo_gym"):
+        raise ValueError(
+            "zero_looping_rewards requires NeMo Gym with assess_looping=true"
+        )
+    gym_config = env["nemo_gym"]
+    plan = parse_shard_plan(gym_config)
+    configs = (
+        [apply_shard_overlay(gym_config, plan, shard) for shard in plan.shards]
+        if plan is not None
+        else [gym_config]
+    )
+    if not all(
+        NemoGymPostprocessConfig.model_validate(config).assess_looping
+        for config in configs
+    ):
+        raise ValueError(
+            "zero_looping_rewards requires env.nemo_gym.assess_looping=true on every shard"
+        )
 
 
 def _prepare_materialized_nemo_gym_rows(
@@ -711,9 +753,22 @@ def get_nemo_gym_venv_dir() -> str | None:
     return os.environ.get("NEMO_GYM_VENV_DIR")
 
 
+@dataclass(frozen=True, kw_only=True)
+class GymLoopingWorkload:
+    """Inputs for Gym's sizing check, resolved to each shard at actor creation."""
+
+    inflight_prompt_groups: int
+    generations_per_prompt: int
+    replicas: int = 1
+    assessment_cpus: int | None = None
+
+
 class NemoGymConfig(TypedDict):
     model_name: str
     base_urls: List[str]
+    assess_looping: NotRequired[bool]
+    looping_workers: NotRequired[int | None]
+    looping_workload: NotRequired[GymLoopingWorkload]
     # The bearer token the generation server requires on its OpenAI routes, handed
     # to the Gym model server as policy_api_key. None when the server checks none.
     policy_api_key: NotRequired[Optional[str]]
@@ -1204,6 +1259,8 @@ class NemoGym(EnvironmentInterface):
         # here rather than in _spinup so a second spinup cannot wipe an installed
         # tokenizer and then report that set_tokenizer was never called.
         self._tokenizer: Optional[PreTrainedTokenizerBase] = None
+        # Gym is optional on the driver; its text worker belongs to this actor.
+        self._looping_assessor: "LoopingAssessor | None" = None
         # _spinup replaces this from cfg. Keep restarted/unspun actors internally
         # complete so diagnostics and focused tests do not fail with AttributeError.
         self._token_capture_enabled = False
@@ -1251,6 +1308,47 @@ class NemoGym(EnvironmentInterface):
         self._require_spinup()
         await asyncio.to_thread(self.rh.poll)
 
+    def _get_looping_assessor(self) -> "LoopingAssessor":
+        """Resolve the shared Gym options and keep a single assessor per replica."""
+        if self._looping_assessor is None:
+            # Gym is installed in the rollout actor's environment.
+            from nemo_gym.rollouts import LoopingAssessmentConfig, LoopingAssessor
+
+            options: dict[str, object] = {"assess_looping": True}
+            if (workers := self.cfg.get("looping_workers")) is not None:
+                options["looping_workers"] = workers
+            if (workload := self.cfg.get("looping_workload")) is not None:
+                options["looping_capacity"] = asdict(workload)
+            config = LoopingAssessmentConfig.model_validate(options)
+            self._looping_assessor = LoopingAssessor(max_workers=config.looping_workers)
+        return self._looping_assessor
+
+    def drain_looping_assessment_stats(self) -> "LoopingAssessmentStats | None":
+        """Take the assessments completed since the last step report."""
+        if self._looping_assessor is None:
+            return None
+        # Keep the optional Gym dependency inside the rollout actor.
+        from nemo_gym.rollouts import LoopingAssessmentStats
+
+        stats = self._looping_assessor.stats
+        self._looping_assessor.stats = LoopingAssessmentStats()
+        return stats
+
+    def merge_looping_assessment_stats(
+        self, *snapshots: "LoopingAssessmentStats | None"
+    ) -> tuple[dict[str, int | float], str] | None:
+        """Merge replica snapshots before returning metrics to the trainer."""
+        # Gym is available in the rollout actor that merges the Ray results.
+        from nemo_gym.rollouts import LoopingAssessmentStats
+
+        merged = LoopingAssessmentStats()
+        for stats in snapshots:
+            if stats is not None:
+                merged.merge(stats)
+        if not merged.outcomes:
+            return None
+        return merged.metrics(), merged.summary()
+
     def _spinup(self) -> None:
         """Start the NeMo-Gym head server and rollout collection helper.
 
@@ -1258,6 +1356,8 @@ class NemoGym(EnvironmentInterface):
         scheduled onto reserved nodes) and spun up explicitly once the vLLM
         server URLs are available, overlapping with vLLM model loading.
         """
+        if self.cfg.get("assess_looping"):
+            self._get_looping_assessor()
         self._environment_server_routes = None
         self.node_ip = _get_node_ip_local()
         _gym_port_low = self.cfg.get("port_range_low", DEFAULT_GYM_PORT_RANGE_LOW)
@@ -1940,6 +2040,7 @@ Depending on your data shape, you may want to change these values."""
             head_server_config=self.head_server_config,
             **({"retry_requests": False} if self._forest_training else {}),
             route_failures_to_sidecar=True,
+            enrich_results=False,
         )
         # Gym resolves task_source to agent_ref synchronously in run_examples().
         # Build the counter afterward so completion rows use the resolved identity.
@@ -2010,6 +2111,10 @@ Depending on your data shape, you may want to change these values."""
                     )
                 except (GymTransportError, RolloutDataFailure) as error:
                     return nemo_gym_row, error
+                if self.cfg.get("assess_looping"):
+                    result["is_looping"] = await self._get_looping_assessor().assess(
+                        result.get("response")
+                    )
                 # Label the result for metrics; the row sent to Gym names only the server.
                 if is_nemo_gym_task(nemo_gym_row):
                     harness = self._selected_harness(nemo_gym_row)
@@ -2371,7 +2476,7 @@ Depending on your data shape, you may want to change these values."""
             key: value
             for key, value in result.items()
             if isinstance(value, (str, int, float, bool))
-            or key in ("_ng_episode_id", "_ng_task_id")
+            or key in ("_ng_episode_id", "_ng_task_id", "is_looping")
         }
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]
@@ -2962,6 +3067,9 @@ output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(s
         whatever it leaves running is stopped too; see _shut_down_gym_servers.
         """
         try:
+            if self._looping_assessor is not None:
+                self._looping_assessor.close()
+                self._looping_assessor = None
             rh, self.rh = self.rh, None
             if rh is not None:
                 _shut_down_gym_servers(rh)
@@ -3280,11 +3388,7 @@ def _build_gym_actor_config(
     # Same treatment for the multimodal knobs: NemoGymConfig declares them as
     # top-level fields, so populate them here instead of leaving the actor to
     # read them back out of Gym's global config dict.
-    multimodal_flags: dict[str, bool] = {}
-    for _flag in ("pad_dynamic_image_shapes",):
-        _value = nemo_gym_dict.pop(_flag, None)
-        if _value is not None:
-            multimodal_flags[_flag] = bool(_value)
+    pad_dynamic_image_shapes = nemo_gym_dict.pop("pad_dynamic_image_shapes", None)
 
     # Pass prebuilt cache + venv dirs through the global config so the gym reuses
     # image-baked venvs instead of rebuilding them.
@@ -3344,12 +3448,14 @@ def _build_gym_actor_config(
         if generation_prefix_cuts_enabled:
             policy_overrides["checkpoint"]["generation_cuts"] = True
 
-    return NemoGymConfig(
+    actor_config = NemoGymConfig(
         model_name=model_name,
         base_urls=base_urls,
         policy_api_key=policy_api_key,
         invalid_tool_call_patterns=postprocess_cfg.invalid_tool_call_patterns,
         thinking_tags=postprocess_cfg.thinking_tags,
+        assess_looping=postprocess_cfg.assess_looping,
+        looping_workers=postprocess_cfg.looping_workers,
         tokenizer_config=tokenizer_config,
         require_routed_experts=enable_router_replay,
         routed_experts_dtype=routed_experts_dtype,
@@ -3361,8 +3467,10 @@ def _build_gym_actor_config(
         checkpoint_instance=checkpoint_instance,
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         **port_range,
-        **multimodal_flags,
     )
+    if pad_dynamic_image_shapes is not None:
+        actor_config["pad_dynamic_image_shapes"] = bool(pad_dynamic_image_shapes)
+    return actor_config
 
 
 def _get_materialized_taskset(row: Mapping[str, Any]) -> str:
@@ -3443,6 +3551,7 @@ class NemoGymShardSet:
     environment_server_routes: Dict[str, str] = field(default_factory=dict)
     multi_harness: Optional[MultiHarnessRoutes] = None
     placement_group: Optional[PlacementGroup] = None
+    looping_shards: set[str] = field(default_factory=set)
     _next_replica: Dict[str, int] = field(default_factory=dict, repr=False)
     _replica_lock: threading.Lock = field(
         default_factory=threading.Lock,
@@ -3698,6 +3807,44 @@ def as_nemo_gym_shard_set(environment: Any) -> NemoGymShardSet:
     return NemoGymShardSet(handles={DEFAULT_SHARD_NAME: [environment]})
 
 
+def collect_looping_assessment_metrics(
+    task_to_env: Mapping[str, EnvironmentInterface],
+) -> dict[str, float]:
+    """Collect and report the replicas' assessment outcomes for the train step."""
+    environment = task_to_env.get("nemo_gym")
+    if isinstance(environment, NemoGymShardSet):
+        actors = [
+            actor
+            for shard_name, replicas in environment.handles.items()
+            if shard_name in environment.looping_shards
+            for actor in replicas
+        ]
+    elif isinstance(environment, ray.actor.ActorHandle):
+        actors = [environment]
+    else:
+        return {}
+    if not actors:
+        return {}
+
+    try:
+        snapshots = [actor.drain_looping_assessment_stats.remote() for actor in actors]
+        # Ray resolves the snapshot refs on a Gym actor, which owns the optional dependency.
+        report = ray.get(
+            actors[0].merge_looping_assessment_stats.remote(*snapshots), timeout=5.0
+        )
+    except RayError:
+        logger.warning(
+            "Could not collect Gym looping assessment metrics for this step.",
+            exc_info=True,
+        )
+        return {}
+    if report is None:
+        return {}
+    metrics, summary = report
+    print(summary, flush=True)
+    return {key: float(value) for key, value in metrics.items()}
+
+
 def build_nemo_gym_actors(
     env_configs: dict[str, Any],
     *,
@@ -3710,6 +3857,7 @@ def build_nemo_gym_actors(
     generation_prefix_cuts_enabled: bool = False,
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
+    looping_workload: GymLoopingWorkload | None = None,
     pg_ready_timeout: float = DEFAULT_SHARD_PG_READY_TIMEOUT_SECONDS,
     spinup_timeout: float = DEFAULT_SHARD_SPINUP_TIMEOUT_SECONDS,
 ) -> NemoGymShardSet:
@@ -3755,6 +3903,7 @@ def build_nemo_gym_actors(
             generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
             token_capture=token_capture,
             policy_api_key=policy_api_key,
+            looping_workload=looping_workload,
             multi_harness=multi_harness,
         )
 
@@ -3770,6 +3919,7 @@ def build_nemo_gym_actors(
         generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
+        looping_workload=looping_workload,
         pg_ready_timeout=pg_ready_timeout,
         spinup_timeout=spinup_timeout,
         multi_harness=multi_harness,
@@ -3788,6 +3938,7 @@ def _build_single_gym_actor(
     generation_prefix_cuts_enabled: bool,
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
+    looping_workload: GymLoopingWorkload | None = None,
     multi_harness: MultiHarnessConfig | None = None,
 ) -> NemoGymShardSet:
     """Start one actor and read its resolved taskset routes."""
@@ -3816,8 +3967,15 @@ def _build_single_gym_actor(
             soft=True,
         )
 
+    if looping_workload is not None:
+        actor_config["looping_workload"] = looping_workload
     actor = NemoGym.options(**actor_options).remote(actor_config)
-    shard_set = NemoGymShardSet(handles={DEFAULT_SHARD_NAME: [actor]})
+    shard_set = NemoGymShardSet(
+        handles={DEFAULT_SHARD_NAME: [actor]},
+        looping_shards={DEFAULT_SHARD_NAME}
+        if actor_config.get("assess_looping")
+        else set(),
+    )
     try:
         ray.get(actor._spinup.remote())
         _, routes = ray.get(
@@ -3862,6 +4020,7 @@ def _build_sharded_gym_actors(
     generation_prefix_cuts_enabled: bool,
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
+    looping_workload: GymLoopingWorkload | None = None,
     pg_ready_timeout: float,
     spinup_timeout: float,
     multi_harness: MultiHarnessConfig | None = None,
@@ -3940,29 +4099,40 @@ def _build_sharded_gym_actors(
                 shard.name,
                 replica_index=replica if shard.replicas > 1 else None,
             )
+            actor_config = _build_gym_actor_config(
+                instance_gym_dict,
+                base_urls=base_urls,
+                model_name=model_name,
+                enable_router_replay=enable_router_replay,
+                use_fastokens=use_fastokens,
+                checkpoint_instance=GymCheckpointInstance(
+                    shard_name=shard.name,
+                    replica_index=replica,
+                ),
+                turn_checkpointing_enabled=turn_checkpointing_enabled,
+                generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+                token_capture=token_capture,
+                policy_api_key=policy_api_key,
+            )
+            if looping_workload is not None:
+                actor_config["looping_workload"] = replace(
+                    looping_workload,
+                    replicas=shard.replicas,
+                    assessment_cpus=(
+                        int(shard.actor_cpus)
+                        if shard.actor_cpus is not None
+                        else DEFAULT_SHARD_CPUS
+                    ),
+                )
             actor = NemoGym.options(
                 runtime_env=actor_runtime_env,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
                     placement_group_bundle_index=bundle_index,
                 ),
-            ).remote(
-                _build_gym_actor_config(
-                    instance_gym_dict,
-                    base_urls=base_urls,
-                    model_name=model_name,
-                    enable_router_replay=enable_router_replay,
-                    use_fastokens=use_fastokens,
-                    checkpoint_instance=GymCheckpointInstance(
-                        shard_name=shard.name,
-                        replica_index=replica,
-                    ),
-                    turn_checkpointing_enabled=turn_checkpointing_enabled,
-                    generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
-                    token_capture=token_capture,
-                    policy_api_key=policy_api_key,
-                )
-            )
+            ).remote(actor_config)
+            if actor_config.get("assess_looping"):
+                shard_set.looping_shards.add(shard.name)
             shard_set.handles.setdefault(shard.name, []).append(actor)
 
         _spinup_shards_concurrently(

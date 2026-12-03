@@ -190,8 +190,13 @@ from nemo_rl.environments.checkpointing import build_environment_checkpoint
 from nemo_rl.environments.checkpointing.interfaces import (
     EnvironmentCheckpoint,
 )
-from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    as_nemo_gym_shard_set,
+    collect_looping_assessment_metrics,
+    should_use_nemo_gym,
+)
 from nemo_rl.experience.failures import RolloutStall
+from nemo_rl.experience.metric_utils import LOOPING_METRIC_KEYS
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
@@ -1966,6 +1971,15 @@ class SingleControllerActor:
                                     target_step=target_step,
                                     replacements_used=replacements,
                                 )
+                            self._rollout_manager.record_looping_flags(
+                                target_step,
+                                [
+                                    context.is_looping if context is not None else None
+                                    for context in request.reward_log_contexts
+                                ]
+                                if request.reward_log_contexts is not None
+                                else [None] * len(request.rollout_ids),
+                            )
                             if finalized is None:
                                 # Finalizer dropped the group as a structural
                                 # outcome (e.g. router replay with no routed
@@ -3949,6 +3963,8 @@ class SingleControllerActor:
                 reward_metrics = self._rollout_manager.drain_step_reward_metrics(
                     version_during_step
                 )
+                for key in LOOPING_METRIC_KEYS:
+                    step_metrics.pop(key, None)
                 step_metrics.update(reward_metrics)
 
                 # Checkpointing (mirrors async_grpo_train's save block).
@@ -4023,6 +4039,12 @@ class SingleControllerActor:
             # TODO: vllm metrics logger,
             #   histogram log, pretty-print "Training Results" block,
             #   print_performance_metrics.
+            if "nemo_gym" in self._env_handles:
+                step_metrics.update(
+                    await asyncio.to_thread(
+                        collect_looping_assessment_metrics, self._env_handles
+                    )
+                )
             printable_step_metrics = {
                 name: value
                 for name, value in step_metrics.items()
