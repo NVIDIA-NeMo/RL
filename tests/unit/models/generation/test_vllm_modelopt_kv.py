@@ -89,12 +89,19 @@ def test_native_kv_only_config_has_no_weight_quantization(kv_format: str) -> Non
 
 
 @pytest.mark.vllm
-def test_flat_nvfp4_weight_and_kv_metadata_reaches_native_parser() -> None:
+def test_mixed_nvfp4_config_selects_native_kv_cache_method() -> None:
     module = _native_module()
-    config = {**_config("NVFP4"), "quant_algo": "NVFP4"}
-    native = module._NVFP4KVConfig.from_config(config)
-    assert native.kv_cache_quant_algo == "NVFP4"
-    assert native.quant_method == "NVFP4"
+    config = {
+        **_config("NVFP4"),
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {"self_attn.o_proj": {"quant_algo": "NVFP4"}},
+    }
+    native = module._MixedKVConfig.from_config(config)
+    _, layer = _runner(module, "NVFP4")
+
+    assert isinstance(
+        native.get_quant_method(layer, "self_attn.attn"), module.ModelOptKVCacheMethod
+    )
 
 
 @pytest.mark.vllm
@@ -248,7 +255,12 @@ def test_scale_change_refreshes_coefficients_and_explicitly_recaptures(
     runner.capture_model = lambda: calls.append("capture")
     info = {f"self_attn.{axis}_scale": ((), torch.float32) for axis in ("q", "k", "v")}
     pointers = [getattr(layer, f"_{axis}_scale").data_ptr() for axis in ("q", "k", "v")]
-    with module.refit_kv_scales(runner, info, kv_format):
+    with module.refit_kv_scales(
+        runner,
+        info,
+        kv_format,
+        on_scales_changed=lambda: module.recapture_kv_graphs(runner),
+    ):
         layer.quant_method.create_weights(layer)
         for axis, scale in zip(
             ("q", "k", "v"), (0.5, 0.25, 0.125) if changed else (1.0, 1.0, 1.0)
@@ -279,7 +291,14 @@ def test_missing_scale_is_rejected_before_native_default_can_mask_it() -> None:
         "self_attn.v_scale": ((), torch.float32),
     }
     with pytest.raises(ValueError, match="attn.q_scale"):
-        with module.refit_kv_scales(runner, info, "FP8"):
+        with module.refit_kv_scales(
+            runner,
+            info,
+            "FP8",
+            on_scales_changed=lambda: pytest.fail(
+                "incomplete refit must not recapture"
+            ),
+        ):
             pytest.fail("must reject before mutating weights")
 
 
@@ -299,7 +318,12 @@ def test_transport_body_failure_is_exchanged_before_capture(
     monkeypatch.setattr(module, "_sync_refit_status", sync)
     info = {f"self_attn.{axis}_scale": ((), torch.float32) for axis in ("q", "k", "v")}
     with pytest.raises(RuntimeError, match="native reload failed"):
-        with module.refit_kv_scales(runner, info, "FP8"):
+        with module.refit_kv_scales(
+            runner,
+            info,
+            "FP8",
+            on_scales_changed=lambda: pytest.fail("failed refit must not recapture"),
+        ):
             raise RuntimeError("native reload failed")
     assert len(statuses) == 2
     assert statuses[0] is None
