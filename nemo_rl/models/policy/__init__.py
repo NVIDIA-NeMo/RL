@@ -690,6 +690,8 @@ class TokenizerConfig(TypedDict):
     # Opt-in fastokens Rust-backed BPE tokenizer for NeMo-RL tokenization.
     # Defaults to off when absent; NRL_USE_FASTOKENS overrides this and also sets VLLM_USE_FASTOKENS.
     use_fastokens: NotRequired[bool]
+    # Use Gigatoken for text preprocessing and native Megatron rollout.
+    use_gigatoken: NotRequired[bool]
 
 
 class PytorchOptimizerConfig(TypedDict):
