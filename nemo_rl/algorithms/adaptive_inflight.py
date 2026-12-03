@@ -16,13 +16,19 @@
 
 import asyncio
 import math
-import time
 from collections import Counter, deque
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Annotated, Self
+from time import monotonic
+from typing import TYPE_CHECKING, Annotated, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
+
+if TYPE_CHECKING:
+    from nemo_rl.experience.rollout_manager import RolloutStats
+
+UnitInterval = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
 class AdaptiveInflightConfig(BaseModel, extra="forbid"):
@@ -30,13 +36,11 @@ class AdaptiveInflightConfig(BaseModel, extra="forbid"):
 
     enabled: bool = True
     # Tolerated data-wait fraction. Exceeding it allows a quicker correction.
-    max_wait_fraction: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] = 0.10
+    max_wait_fraction: UnitInterval = 0.10
     # Median age of consumed rows in policy versions at which growth stops.
     target_median_lag: NonNegativeInt = 4
     # Fraction of rollout-engine KV cache occupied at which generation growth stops.
-    max_mean_kv_cache_usage: (
-        Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] | None
-    ) = None
+    max_mean_kv_cache_usage: UnitInterval | None = None
     initial_groups: PositiveInt = 32
     # Fallback for checkpoints without a saved generation limit.
     restart_initial_groups: PositiveInt | None = None
@@ -91,6 +95,12 @@ class AdaptiveReplayCapacity(asyncio.Semaphore):
             self.release()
 
 
+def _saved_budget(name: str, value: int | None) -> int | None:
+    if value is not None and (type(value) is not int or value < 1):
+        raise ValueError(f"Invalid checkpoint {name}: {value!r}")
+    return value
+
+
 def _median_lag(counts: Counter[int]) -> int | None:
     """Nearest-rank p50 of the consumed rows in a step or observation window."""
     rank = (counts.total() + 1) // 2
@@ -135,12 +145,7 @@ class _RestartGenerationRamp:
     target: int
     last_observation: float | None = None
     elapsed_at_observation: float = 0.0
-    lag_blocked: bool = False
-    kv_cache_blocked: bool = False
-
-    @property
-    def paused(self) -> bool:
-        return self.lag_blocked or self.kv_cache_blocked
+    paused: bool = False
 
     def elapsed(self, now: float) -> float:
         if self.last_observation is None:
@@ -153,12 +158,11 @@ class _RestartGenerationRamp:
             )
         return elapsed
 
-    def observe(self, now: float, *, lag_blocked: bool, kv_cache_blocked: bool) -> None:
+    def observe(self, now: float, *, paused: bool) -> None:
         if self.last_observation is not None:
             self.elapsed_at_observation = self.elapsed(now)
             self.last_observation = now
-        self.lag_blocked = lag_blocked
-        self.kv_cache_blocked = kv_cache_blocked
+        self.paused = paused
 
     def ceiling(self, now: float) -> int:
         elapsed = self.elapsed(now)
@@ -181,18 +185,11 @@ class AdaptiveInflight:
         saved_replay_capacity: int | None = None,
     ) -> None:
         self.config = config
-        self.limit = config.initial_groups
-        if saved_generation_limit is not None:
-            if type(saved_generation_limit) is not int or saved_generation_limit < 1:
-                raise ValueError(
-                    f"Invalid checkpoint generation limit: {saved_generation_limit!r}"
-                )
-            self.limit = max(
-                config.min_groups, min(saved_generation_limit, config.max_groups)
-            )
-        elif restarting and config.restart_initial_groups is not None:
-            self.limit = config.restart_initial_groups
-
+        restart_limit = config.restart_initial_groups if restarting else None
+        saved = _saved_budget("generation limit", saved_generation_limit)
+        self.limit = restart_limit or config.initial_groups
+        if saved is not None:
+            self.limit = max(config.min_groups, min(saved, config.max_groups))
         self.warmup_remaining = config.restart_warmup_steps if restarting else 0
         if max_replay_groups < batch_groups:
             raise ValueError("max_buffered_rollouts must fit one optimizer batch")
@@ -201,32 +198,26 @@ class AdaptiveInflight:
         if self.warmup_remaining:
             floor += config.restart_replay_headroom_groups
             initial = self.limit
-        if saved_replay_capacity is not None:
-            if type(saved_replay_capacity) is not int or saved_replay_capacity < 1:
-                raise ValueError(
-                    f"Invalid checkpoint replay capacity: {saved_replay_capacity!r}"
-                )
-            initial = saved_replay_capacity
+        initial = _saved_budget("replay capacity", saved_replay_capacity) or initial
         self.replay_capacity = AdaptiveReplayCapacity(
-            initial=max(initial, floor), maximum=max_replay_groups
+            initial=max(initial, floor),
+            maximum=max_replay_groups,
         )
+        self._lag_blocked = False
         self._kv_cache_usage: float | None = None
-        self._ramp = (
-            _RestartGenerationRamp(
+        self._ramp = None
+        if restarting and config.restart_ramp_seconds > 0:
+            self._ramp = _RestartGenerationRamp(
                 config.restart_ramp_seconds,
                 self.limit,
-                kv_cache_blocked=config.max_mean_kv_cache_usage is not None,
+                paused=not self._kv_cache_allows_growth,
             )
-            if restarting and config.restart_ramp_seconds > 0
-            else None
-        )
         self._in_use = 0
         self._admission_lock = asyncio.Lock()
         self._capacity_changed = asyncio.Event()
-        self._blocked = False
         self._saw_pressure = False
         self._slot_seconds = 0.0
-        self._observation_started = self._occupancy_updated = time.monotonic()
+        self._observation_started = self._occupancy_updated = monotonic()
         self._initial_ready: int | None = None
         self._committed_at_start = 0
         self._filtered_at_start = 0
@@ -241,18 +232,22 @@ class AdaptiveInflight:
 
     def observe_kv_cache_usage(self, mean_usage: float | None) -> None:
         """Update from a rollout telemetry poll, including polls without a complete sample."""
+        allowed = self._kv_cache_allows_growth
         self._kv_cache_usage = mean_usage
-        now = time.monotonic()
+        if allowed != self._kv_cache_allows_growth:
+            self._observe_ramp(monotonic())
+
+    def _observe_ramp(self, now: float) -> _RestartGenerationRamp | None:
         ramp = self._active_ramp(now)
-        kv_cache_blocked = not self._kv_cache_allows_growth
-        if ramp is not None and ramp.kv_cache_blocked != kv_cache_blocked:
+        if ramp is not None:
             ramp.observe(
-                now, lag_blocked=ramp.lag_blocked, kv_cache_blocked=kv_cache_blocked
+                now, paused=self._lag_blocked or not self._kv_cache_allows_growth
             )
             self._capacity_changed.set()
+        return ramp
 
     def _record_occupancy(self) -> float:
-        now = time.monotonic()
+        now = monotonic()
         self._slot_seconds += self._in_use * (now - self._occupancy_updated)
         self._occupancy_updated = now
         return now
@@ -264,7 +259,7 @@ class AdaptiveInflight:
 
     @property
     def effective_limit(self) -> int:
-        now = time.monotonic()
+        now = monotonic()
         ramp = self._active_ramp(now)
         if ramp is not None:
             return min(self.limit, ramp.ceiling(now))
@@ -275,30 +270,22 @@ class AdaptiveInflight:
         # a live group's permit, including one transferred to a dispatch task.
         async with self._admission_lock:
             if self._ramp is not None and self._ramp.last_observation is None:
-                self._ramp.last_observation = time.monotonic()
+                self._ramp.last_observation = monotonic()
             while self._in_use >= self.effective_limit:
-                self._blocked = self._saw_pressure = True
+                self._saw_pressure = True
                 self._capacity_changed.clear()
-                try:
-                    ramp = self._ramp
-                    if (
-                        ramp is not None
-                        and (not ramp.paused or self._in_use == 0)
-                        and self._in_use < min(self.limit, ramp.target)
-                    ):
-                        # A clock deadline opens a slot even before any completion or optimizer update.
-                        next_slot = (self._in_use + 1) * (ramp.duration / ramp.target)
-                        try:
-                            await asyncio.wait_for(
-                                self._capacity_changed.wait(),
-                                max(0.0, next_slot - ramp.elapsed(time.monotonic())),
-                            )
-                        except asyncio.TimeoutError:
-                            pass
-                    else:
-                        await self._capacity_changed.wait()
-                finally:
-                    self._blocked = False
+                ramp = self._ramp
+                timeout = None
+                if (
+                    ramp is not None
+                    and (not ramp.paused or self._in_use == 0)
+                    and self._in_use < min(self.limit, ramp.target)
+                ):
+                    # The next clock deadline opens a slot without a release or optimizer update.
+                    next_slot = (self._in_use + 1) * (ramp.duration / ramp.target)
+                    timeout = max(0.0, next_slot - ramp.elapsed(monotonic()))
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._capacity_changed.wait(), timeout)
             self._record_occupancy()
             self._in_use += 1
             return True
@@ -309,49 +296,14 @@ class AdaptiveInflight:
         if self._in_use < self.limit:
             self._capacity_changed.set()
 
-    def start_window(
-        self, ready_groups: int, *, committed_total: int, zero_variance_total: int
-    ) -> None:
+    def start_window(self, ready_groups: int, stats: "RolloutStats") -> None:
         self._initial_ready = ready_groups
-        self._saw_pressure = self._blocked
-        # Match work and fresh commits to the same wall-clock interval.
-        # Cold fill, restored ready groups and inter-window checkpoint work
-        # must not appear on just one side of the cost estimate.
-        self._observation_started = self._occupancy_updated = time.monotonic()
+        self._saw_pressure = self._admission_lock.locked()
+        # Start work and commit counters together to exclude cold fill, restores and inter-step checkpoints.
+        self._observation_started = self._occupancy_updated = monotonic()
         self._slot_seconds = 0.0
-        self._committed_at_start = committed_total
-        self._filtered_at_start = zero_variance_total
-
-    def _target_limit(
-        self,
-        *,
-        window: _Observation,
-        chunk_groups: int,
-        ready_groups: int,
-        step_seconds: float,
-        over_wait_budget: bool,
-    ) -> int:
-        committed = window.committed
-        decided = window.committed + window.filtered
-        busy_seconds = window.wall - window.wait
-        if committed < chunk_groups or busy_seconds <= 0 or window.slot_seconds <= 0:
-            return self.limit
-        # Supply the trainer at its no-wait consumption rate and replenish one
-        # selectable chunk over a window. Slot-seconds per commit includes time
-        # spent on rejected groups, so acceptance is already priced in.
-        demand = window.trained / busy_seconds
-        rolling = self.config.rolling_window_steps
-        deficit = chunk_groups - ready_groups
-        demand += deficit / window.wall
-        target = min(
-            float(self.config.max_groups), demand * window.slot_seconds / committed
-        )
-        target = max(float(self.config.min_groups), target)
-        # One observation adjusts at most one generation turnover.
-        turnover_fraction = min(1.0, step_seconds * decided / window.slot_seconds)
-        if not over_wait_budget or len(self._history) < rolling:
-            turnover_fraction = min(turnover_fraction, 1 / rolling)
-        return round(self.limit + turnover_fraction * (target - self.limit))
+        self._committed_at_start = stats.committed
+        self._filtered_at_start = stats.zero_variance_groups
 
     def observe_step(
         self,
@@ -360,71 +312,65 @@ class AdaptiveInflight:
         sample_lags: Sequence[int],
         ready_groups: int,
         chunk_groups: int,
-        committed_total: int,
-        zero_variance_total: int,
+        stats: "RolloutStats",
         trained_groups: int,
     ) -> dict[str, float]:
         """Pool seconds and tagged rows across updates before resizing the gate."""
         now = self._record_occupancy()
-        step_lags = Counter(lag for lag in sample_lags if lag >= 0)
         step = _Observation(
             wall=now - self._observation_started,
             wait=wait_seconds,
             slot_seconds=self._slot_seconds,
-            committed=committed_total - self._committed_at_start,
-            filtered=zero_variance_total - self._filtered_at_start,
+            committed=stats.committed - self._committed_at_start,
+            filtered=stats.zero_variance_groups - self._filtered_at_start,
             trained=trained_groups,
-            lags=step_lags,
+            lags=Counter(lag for lag in sample_lags if lag >= 0),
         )
         self._history.append(step)
         window = _Observation.pool(self._history)
         step_lag = _median_lag(step.lags)
         window_lag = _median_lag(window.lags)
-        if self.warmup_remaining:
-            self.warmup_remaining -= 1
+        self.warmup_remaining = max(0, self.warmup_remaining - 1)
         wait_fraction = window.wait / window.wall if window.wall > 0 else 0.0
         committed = window.committed
         decided = committed + window.filtered
         previous_limit = self.limit
-        # For nearest-rank p50, at least half the tagged rows must be strictly
-        # below the cap. A fast change in the latest step can veto a pooled
-        # window that still looks fresh. A step without lag evidence also holds.
+        # A stale or untagged latest step vetoes a fresh pooled median.
+        lag_cap = self.config.target_median_lag
         lag_allows_growth = (
             step_lag is not None
-            and step_lag < self.config.target_median_lag
             and window_lag is not None
-            and window_lag < self.config.target_median_lag
+            and max(step_lag, window_lag) < lag_cap
         )
         over_wait_budget = wait_fraction > self.config.max_wait_fraction
-        ramp = self._active_ramp(now)
-        if ramp is not None:
-            ramp.observe(
-                now,
-                lag_blocked=not lag_allows_growth,
-                kv_cache_blocked=not self._kv_cache_allows_growth,
-            )
-            self._capacity_changed.set()
-        growth_opportunity = (
-            not self.warmup_remaining
-            and window.wall > 0
-            and ready_groups < chunk_groups
-        )
-        # A supply deficit can justify growth even inside the wait budget.
-        growth_allowed = growth_opportunity and lag_allows_growth
-        evaluate_growth = ramp is None and growth_opportunity and self._saw_pressure
-        can_drain = not self.warmup_remaining and ready_groups > chunk_groups
+        self._lag_blocked = not lag_allows_growth
+        ramp = self._observe_ramp(now)
+        kv_allows_growth = self._kv_cache_allows_growth
+        deficit = chunk_groups - ready_groups
+        shortage = not self.warmup_remaining and deficit > 0 and window.wall > 0
+        evaluate_growth = shortage and self._saw_pressure and ramp is None
+        can_drain = not self.warmup_remaining and deficit < 0
+        busy_seconds = window.wall - window.wait
         proposed_limit = previous_limit
-        if evaluate_growth or can_drain:
-            target = self._target_limit(
-                window=window,
-                chunk_groups=chunk_groups,
-                ready_groups=ready_groups,
-                step_seconds=step.wall,
-                over_wait_budget=over_wait_budget,
-            )
+        if (
+            (evaluate_growth or can_drain)
+            and committed >= chunk_groups
+            and busy_seconds > 0
+            and window.slot_seconds > 0
+        ):
+            # Supply no-wait trainer demand and replenish one chunk. Slot cost includes rejects.
+            demand = window.trained / busy_seconds + deficit / window.wall
+            required = demand * window.slot_seconds / committed
+            bounded = max(self.config.min_groups, min(required, self.config.max_groups))
+            # One observation adjusts at most one generation turnover.
+            fraction = min(1.0, step.wall * decided / window.slot_seconds)
+            rolling = self.config.rolling_window_steps
+            if not over_wait_budget or len(self._history) < rolling:
+                fraction = min(fraction, 1 / rolling)
+            target = round(self.limit + fraction * (bounded - self.limit))
             if evaluate_growth:
-                proposed_limit = max(self.limit, min(self.config.max_groups, target))
-                if lag_allows_growth and self._kv_cache_allows_growth:
+                proposed_limit = max(self.limit, target)
+                if lag_allows_growth and kv_allows_growth:
                     self.limit = proposed_limit
             else:
                 proposed_limit = self.limit = min(self.limit, target)
@@ -434,7 +380,7 @@ class AdaptiveInflight:
         if (
             not self.warmup_remaining
             and window_lag is not None
-            and window_lag > self.config.target_median_lag
+            and window_lag > lag_cap
             and ready_groups > 0
             and self._initial_ready is not None
             and ready_groups >= self._initial_ready
@@ -442,82 +388,70 @@ class AdaptiveInflight:
             # Proportionally reduce the cap when stale work is accumulating.
             self.limit = max(
                 self.config.min_groups,
-                min(
-                    self.limit,
-                    previous_limit * self.config.target_median_lag // window_lag,
-                ),
+                min(self.limit, previous_limit * lag_cap // window_lag),
             )
-        metrics: dict[str, float] = {
-            "adaptive_inflight/limit": self.limit,
-            "adaptive_inflight/effective_generation_limit": self.effective_limit,
-            "adaptive_inflight/restart_ramp_fraction": ramp.elapsed(now) / ramp.duration
-            if ramp
-            else 1.0,
-            "adaptive_inflight/restart_ramp_lag_paused": float(
-                ramp is not None and ramp.lag_blocked
-            ),
-            "adaptive_inflight/limit_delta": self.limit - previous_limit,
+        replay = self.replay_capacity
+        # At zero wait, spare replay slots already cover new admissions.
+        if (
+            shortage
+            and lag_allows_growth
+            and committed >= chunk_groups
+            and (wait_fraction > 0 or replay.locked())
+        ):
+            needed = math.ceil(deficit * decided / committed)
+            headroom = self.limit + trained_groups - replay.limit
+            replay.grow(min(trained_groups, max(needed, headroom)))
+
+        proposed_growth = proposed_limit > previous_limit
+        metrics: dict[str, float | None] = {
+            "limit": self.limit,
+            "effective_generation_limit": self.effective_limit,
+            "restart_ramp_fraction": ramp.elapsed(now) / ramp.duration if ramp else 1.0,
+            "restart_ramp_lag_paused": float(ramp is not None and self._lag_blocked),
+            "limit_delta": self.limit - previous_limit,
             # Supply proposal before growth guards and proportional lag backoff.
-            "adaptive_inflight/proposed_limit": proposed_limit,
-            "adaptive_inflight/growth_vetoed_by_lag_gate": float(
-                proposed_limit > previous_limit and not lag_allows_growth
-            ),
-            "adaptive_inflight/lag_backoff_groups": before_lag_backoff - self.limit,
-            "adaptive_inflight/generation_groups_in_use": self._in_use,
-            "adaptive_inflight/admission_was_blocked": float(self._saw_pressure),
-            "adaptive_inflight/step_wait_fraction": (
-                step.wait / step.wall if step.wall > 0 else 0.0
-            ),
-            "adaptive_inflight/lag_cap": self.config.target_median_lag,
-            "adaptive_inflight/wait_budget_fraction": self.config.max_wait_fraction,
-            "adaptive_inflight/window_committed_groups": committed,
-            "adaptive_inflight/window_zero_variance_groups": window.filtered,
-            "adaptive_inflight/restart_warmup_steps_remaining": self.warmup_remaining,
-            "adaptive_inflight/window_wait_fraction": wait_fraction,
-            "adaptive_inflight/window_trained_groups": window.trained,
-            "adaptive_inflight/window_busy_seconds": window.wall - window.wait,
-            "adaptive_inflight/window_wall_seconds": window.wall,
-            "adaptive_inflight/over_wait_budget": float(over_wait_budget),
-            "adaptive_inflight/lag_allows_growth": float(lag_allows_growth),
-            "adaptive_inflight/ready_groups": ready_groups,
+            "proposed_limit": proposed_limit,
+            "growth_vetoed_by_lag_gate": float(proposed_growth and self._lag_blocked),
+            "lag_backoff_groups": before_lag_backoff - self.limit,
+            "generation_groups_in_use": self._in_use,
+            "admission_was_blocked": float(self._saw_pressure),
+            "step_wait_fraction": step.wait / step.wall if step.wall > 0 else 0.0,
+            "lag_cap": lag_cap,
+            "wait_budget_fraction": self.config.max_wait_fraction,
+            "window_committed_groups": committed,
+            "window_zero_variance_groups": window.filtered,
+            "restart_warmup_steps_remaining": self.warmup_remaining,
+            "window_wait_fraction": wait_fraction,
+            "window_trained_groups": window.trained,
+            "window_busy_seconds": busy_seconds,
+            "window_wall_seconds": window.wall,
+            "over_wait_budget": float(over_wait_budget),
+            "lag_allows_growth": float(lag_allows_growth),
+            "ready_groups": ready_groups,
+            "step_median_lag": step_lag,
+            "window_median_lag": window_lag,
+            "replay_capacity": replay.limit,
+            "window_group_acceptance": committed / decided if decided else None,
+            "slot_seconds_per_commit": window.slot_seconds / committed
+            if committed > 0
+            else None,
+            "turnover_seconds": window.slot_seconds / decided
+            if decided and window.slot_seconds > 0
+            else None,
         }
         if self.config.max_mean_kv_cache_usage is not None:
-            metrics["adaptive_inflight/kv_cache_allows_growth"] = float(
-                self._kv_cache_allows_growth
+            metrics.update(
+                kv_cache_allows_growth=float(kv_allows_growth),
+                growth_vetoed_by_kv_cache=float(
+                    proposed_growth and not kv_allows_growth
+                ),
+                restart_ramp_kv_cache_paused=float(
+                    ramp is not None and not kv_allows_growth
+                ),
+                kv_cache_usage_mean=self._kv_cache_usage,
             )
-            metrics["adaptive_inflight/growth_vetoed_by_kv_cache"] = float(
-                proposed_limit > previous_limit and not self._kv_cache_allows_growth
-            )
-            metrics["adaptive_inflight/restart_ramp_kv_cache_paused"] = float(
-                ramp is not None and ramp.kv_cache_blocked
-            )
-            if self._kv_cache_usage is not None:
-                metrics["adaptive_inflight/kv_cache_usage_mean"] = self._kv_cache_usage
-        if step_lag is not None:
-            metrics["adaptive_inflight/step_median_lag"] = step_lag
-        if decided and window.slot_seconds > 0:
-            metrics["adaptive_inflight/turnover_seconds"] = (
-                window.slot_seconds / decided
-            )
-        if window_lag is not None:
-            metrics["adaptive_inflight/window_median_lag"] = window_lag
-        if committed > 0:
-            metrics["adaptive_inflight/slot_seconds_per_commit"] = (
-                window.slot_seconds / committed
-            )
-        replay_capacity = self.replay_capacity
-        # At zero wait, spare replay slots already cover new admissions.
-        if growth_allowed and (wait_fraction > 0 or replay_capacity.locked()):
-            missing = chunk_groups - ready_groups
-            attempts = 0
-            if committed >= chunk_groups:
-                attempts = max(
-                    math.ceil(missing * decided / committed),
-                    self.limit + trained_groups - replay_capacity.limit,
-                )
-            increment = min(trained_groups, attempts)
-            replay_capacity.grow(increment)
-        metrics["adaptive_inflight/replay_capacity"] = replay_capacity.limit
-        if decided:
-            metrics["adaptive_inflight/window_group_acceptance"] = committed / decided
-        return metrics
+        return {
+            f"adaptive_inflight/{key}": value
+            for key, value in metrics.items()
+            if value is not None
+        }

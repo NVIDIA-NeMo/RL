@@ -15,7 +15,8 @@
 """Rolling admission, lag precedence, and replay restore tests."""
 
 import asyncio
-from types import SimpleNamespace
+from functools import partial
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,6 +26,26 @@ from nemo_rl.algorithms.adaptive_inflight import (
     AdaptiveInflightConfig,
     AdaptiveReplayCapacity,
 )
+from nemo_rl.experience.rollout_manager import RolloutStats
+
+
+_make_gate = partial(
+    AdaptiveInflight, restarting=False, batch_groups=4, max_replay_groups=256
+)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    monotonic = Mock(return_value=0.0)
+    monkeypatch.setattr(adaptive_inflight, "monotonic", monotonic)
+    return monotonic
+
+
+async def _blocked_acquire(gate: AdaptiveInflight) -> asyncio.Task[bool]:
+    pending = asyncio.create_task(gate.acquire())
+    await asyncio.sleep(0)
+    assert not pending.done()
+    return pending
 
 
 @pytest.mark.asyncio
@@ -47,7 +68,7 @@ from nemo_rl.algorithms.adaptive_inflight import (
     ],
 )
 async def test_admission_after_optimizer_step(
-    monkeypatch, lag, ready, wait, direction, kv_guard, usage
+    clock, lag, ready, wait, direction, kv_guard, usage
 ):
     cfg = AdaptiveInflightConfig(
         min_groups=2,
@@ -56,25 +77,13 @@ async def test_admission_after_optimizer_step(
         rolling_window_steps=1 if kv_guard else 3,
         max_mean_kv_cache_usage=0.80 if kv_guard else None,
     )
-    clock = 0.0
-    monkeypatch.setattr(
-        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: clock)
-    )
-    gate = AdaptiveInflight(
-        cfg,
-        restarting=False,
-        batch_groups=8,
-        max_replay_groups=64,
-        saved_replay_capacity=18 if kv_guard else None,
-    )
+    gate = _make_gate(cfg, batch_groups=8, max_replay_groups=64)
     for _ in range(10):
         await gate.acquire()
 
-    gate.start_window(1, committed_total=40, zero_variance_total=30)
-    pending = asyncio.create_task(gate.acquire())
-    await asyncio.sleep(0)
-    assert not pending.done()
-    clock = 10.0
+    gate.start_window(1, RolloutStats(committed=40, zero_variance_groups=30))
+    pending = await _blocked_acquire(gate)
+    clock.return_value = 10.0
     if kv_guard:
         gate.observe_kv_cache_usage(usage)
     metrics = gate.observe_step(
@@ -82,8 +91,7 @@ async def test_admission_after_optimizer_step(
         sample_lags=[lag] * 8,
         ready_groups=ready,
         chunk_groups=2,
-        committed_total=42,
-        zero_variance_total=36,
+        stats=RolloutStats(committed=42, zero_variance_groups=36),
         trained_groups=8,
     )
     delta = gate.limit - 10
@@ -102,46 +110,34 @@ async def test_admission_after_optimizer_step(
         if lag == 1 and not allows:
             assert gate.replay_capacity.limit > 18
 
-    if direction == 1:
-        assert await asyncio.wait_for(pending, 1)
-        gate.release()
-    else:
+    if direction <= 0:
         for _ in range(10 - gate.limit):
             gate.release()
             await asyncio.sleep(0)
             assert not pending.done()
         gate.release()
-        assert await asyncio.wait_for(pending, 1)
+    assert await asyncio.wait_for(pending, 1)
+    gate.release()
 
 
 @pytest.mark.asyncio
-async def test_pooled_median_vetoes_growth_until_stale_rows_age_out(monkeypatch):
-    clock = 0.0
-    monkeypatch.setattr(
-        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: clock)
+async def test_pooled_median_vetoes_growth_until_stale_rows_age_out(clock):
+    cfg = AdaptiveInflightConfig(
+        initial_groups=1, max_groups=10, rolling_window_steps=2
     )
-    gate = AdaptiveInflight(
-        AdaptiveInflightConfig(
-            min_groups=1, initial_groups=1, max_groups=10, rolling_window_steps=2
-        ),
-        restarting=False,
-        batch_groups=4,
-        max_replay_groups=32,
-    )
+    gate = _make_gate(cfg, max_replay_groups=32)
     await gate.acquire()
-    pending = asyncio.create_task(gate.acquire())
-    await asyncio.sleep(0)
+    pending = await _blocked_acquire(gate)
     for index, (lags, expected_p50) in enumerate([([7] * 5, 7), ([0], 7), ([0], 0)]):
-        clock += 90  # Checkpoint work between the observation intervals.
-        gate.start_window(0, committed_total=100 * index, zero_variance_total=0)
-        clock += 10
+        clock.return_value += 90  # Checkpoint work between the observation intervals.
+        gate.start_window(0, RolloutStats(committed=100 * index))
+        clock.return_value += 10
         metrics = gate.observe_step(
             wait_seconds=3,
             sample_lags=lags,
             ready_groups=0,
             chunk_groups=1,
-            committed_total=100 * index + 1,
-            zero_variance_total=2,
+            stats=RolloutStats(committed=100 * index + 1, zero_variance_groups=2),
             trained_groups=4,
         )
         assert metrics["adaptive_inflight/window_median_lag"] == expected_p50
@@ -152,36 +148,59 @@ async def test_pooled_median_vetoes_growth_until_stale_rows_age_out(monkeypatch)
     assert gate.limit > 1 and await asyncio.wait_for(pending, 1)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("saved", "expected"), [(None, 8), (0, 0), (2, 4), (15, 15), (64, 32)]
-)
-async def test_independent_generation_and_replay_restore(saved, expected):
+@pytest.fixture
+def restore():
     config = AdaptiveInflightConfig(
-        min_groups=4, initial_groups=16, max_groups=32, restart_initial_groups=8
+        min_groups=4,
+        initial_groups=16,
+        max_groups=32,
+        restart_initial_groups=8,
+        restart_replay_headroom_groups=2,
+    )
+    return partial(
+        _make_gate, config, restarting=True, batch_groups=8, max_replay_groups=36
     )
 
-    def restore():
-        return AdaptiveInflight(
-            config,
-            restarting=True,
-            batch_groups=12,
-            max_replay_groups=36,
-            saved_generation_limit=saved,
-            saved_replay_capacity=35,
-        )
 
-    if saved == 0:
-        with pytest.raises(ValueError, match="checkpoint generation limit"):
-            restore()
-        return
-    gate = restore()
-    replay = gate.replay_capacity
-    await replay.reserve_restored(31)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("generation", "replay", "expected"),
+    [
+        (None, 35, (8, 35)),  # Legacy checkpoint uses the restart generation fallback.
+        (
+            2,
+            4,
+            (4, 10),
+        ),  # Replay always fits a batch plus the configured warmup headroom.
+        (15, 13, (15, 13)),
+        (64, 40, (32, 36)),
+        (None, None, (8, 10)),
+    ],
+)
+async def test_independent_generation_and_replay_restore(
+    restore, generation, replay, expected
+):
+    gate = restore(saved_generation_limit=generation, saved_replay_capacity=replay)
+    budget = gate.replay_capacity
+    assert (gate.limit, budget.limit) == expected
+    await budget.reserve_restored(budget.limit - 4)
     for _ in range(4):
-        assert not replay.locked()
-        await replay.acquire()
-    assert replay.locked() and replay.limit == 35 and gate.limit == expected
+        assert not budget.locked()
+        await budget.acquire()
+    assert budget.locked()
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"max_replay_groups": 7}, "one optimizer batch"),
+        ({"saved_replay_capacity": 0}, "checkpoint replay capacity"),
+        ({"saved_generation_limit": 0}, "checkpoint generation limit"),
+    ],
+)
+def test_invalid_checkpoint_budgets(restore, override, error):
+    with pytest.raises(ValueError, match=error):
+        restore(**override)
 
 
 @pytest.mark.asyncio
@@ -196,56 +215,25 @@ async def test_restored_backlog_above_replay_budget_is_charged_before_new_genera
     assert replay.locked()
 
 
-def test_replay_capacity_never_falls_below_one_batch_or_exceeds_storage():
-    config = AdaptiveInflightConfig(
-        initial_groups=6, max_groups=10, restart_replay_headroom_groups=2
-    )
-
-    def capacity(maximum, saved=None):
-        return AdaptiveInflight(
-            config,
-            restarting=True,
-            batch_groups=8,
-            max_replay_groups=maximum,
-            saved_replay_capacity=saved,
-        ).replay_capacity.limit
-
-    with pytest.raises(ValueError, match="one optimizer batch"):
-        capacity(7)
-    with pytest.raises(ValueError, match="checkpoint replay capacity"):
-        capacity(16, 0)
-    capacities = [capacity(16, saved) for saved in (None, 4, 13, 30)]
-    assert capacities == [10, 10, 13, 16]
-
-
 @pytest.mark.asyncio
-async def test_ten_minute_restart_ramp(monkeypatch):
-    now = 0.0
-    monkeypatch.setattr(
-        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: now)
-    )
+async def test_ten_minute_restart_ramp(clock):
     config = AdaptiveInflightConfig(
         initial_groups=20, max_groups=160, restart_ramp_seconds=600
     )
-    fresh = AdaptiveInflight(
-        config, restarting=False, batch_groups=32, max_replay_groups=256
-    )
-    assert fresh.effective_limit == 20
-    gate = AdaptiveInflight(
+    assert _make_gate(config, batch_groups=32).effective_limit == 20
+    gate = _make_gate(
         config,
         restarting=True,
         batch_groups=32,
-        max_replay_groups=256,
         saved_generation_limit=120,
         saved_replay_capacity=200,
     )
 
-    now = 1200.0
-    pending = asyncio.create_task(gate.acquire())
-    await asyncio.sleep(0)
-    assert gate.effective_limit == 0 and not pending.done()
+    clock.return_value = 1200.0
+    pending = await _blocked_acquire(gate)
+    assert gate.effective_limit == 0
     for elapsed, expected in [(150, 30), (300, 60), (599, 119), (600, 120)]:
-        now = 1200.0 + elapsed
+        clock.return_value = 1200.0 + elapsed
         assert gate.effective_limit == expected
         assert (gate.limit, gate.replay_capacity.limit) == (120, 200)
     pending.cancel()
@@ -257,19 +245,13 @@ async def test_ten_minute_restart_ramp(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_restart_ramp_opens_slots_without_a_completion_or_update():
-    gate = AdaptiveInflight(
-        AdaptiveInflightConfig(initial_groups=3, restart_ramp_seconds=0.06),
-        restarting=True,
-        batch_groups=4,
-        max_replay_groups=256,
-    )
+    cfg = AdaptiveInflightConfig(initial_groups=3, restart_ramp_seconds=0.06)
+    gate = _make_gate(cfg, restarting=True)
     await asyncio.wait_for(
         asyncio.gather(*(gate.acquire() for _ in range(3))), timeout=2
     )
     assert gate.effective_limit == 3
-    extra = asyncio.create_task(gate.acquire())
-    await asyncio.sleep(0)
-    assert not extra.done()
+    extra = await _blocked_acquire(gate)
     gate.release()
     await asyncio.wait_for(extra, timeout=1)
     for _ in range(3):
@@ -277,80 +259,51 @@ async def test_restart_ramp_opens_slots_without_a_completion_or_update():
 
 
 @pytest.mark.asyncio
-async def test_restart_ramp_pauses_for_lag_without_catching_up(monkeypatch):
-    now = 0.0
-    monkeypatch.setattr(
-        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: now)
+@pytest.mark.parametrize("guard", ["lag", "kv_cache"])
+async def test_guard_pauses_and_resumes_the_restart_ramp(clock, guard):
+    cfg = AdaptiveInflightConfig(
+        initial_groups=100,
+        restart_ramp_seconds=100,
+        rolling_window_steps=1,
+        max_mean_kv_cache_usage=0.80 if guard == "kv_cache" else None,
     )
-    gate = AdaptiveInflight(
-        AdaptiveInflightConfig(
-            initial_groups=100, restart_ramp_seconds=100, rolling_window_steps=1
-        ),
-        restarting=True,
-        batch_groups=4,
-        max_replay_groups=256,
-    )
+    gate = _make_gate(cfg, restarting=True)
 
-    def observe(lag: int) -> dict[str, float]:
-        return gate.observe_step(
-            wait_seconds=0,
-            sample_lags=[lag],
-            ready_groups=0,
-            chunk_groups=4,
-            committed_total=0,
-            zero_variance_total=0,
-            trained_groups=4,
-        )
+    def update_guard(blocked: bool) -> None:
+        if guard == "kv_cache":
+            gate.observe_kv_cache_usage(0.80 if blocked else 0.79)
+        else:
+            metrics = gate.observe_step(
+                wait_seconds=0,
+                sample_lags=[4 if blocked else 1],
+                ready_groups=0,
+                chunk_groups=4,
+                stats=RolloutStats(),
+                trained_groups=4,
+            )
+            assert metrics["adaptive_inflight/restart_ramp_lag_paused"] == blocked
+            assert (
+                metrics["adaptive_inflight/effective_generation_limit"]
+                == gate.effective_limit
+            )
 
-    # Even a stale batch restored before dispatch must let one producer run.
-    assert observe(4)["adaptive_inflight/effective_generation_limit"] == 0
-    first = asyncio.create_task(gate.acquire())
-    await asyncio.sleep(0)
-    now = 20
+    # A stale restored batch or missing KV poll must still let one producer run.
+    if guard == "lag":
+        update_guard(True)
+    assert gate.effective_limit == 0
+    first = await _blocked_acquire(gate)
+    clock.return_value = 20
     assert gate.effective_limit == 1
-    assert observe(1)["adaptive_inflight/restart_ramp_lag_paused"] == 0
-    await asyncio.wait_for(first, timeout=1)
-    now = 40
-    assert observe(4)["adaptive_inflight/effective_generation_limit"] == 21
-    now = 140
-    assert gate.effective_limit == 21
-    observe(1)
-    now = 150
-    assert gate.effective_limit == 31
-    gate.release()
-
-
-@pytest.mark.asyncio
-async def test_kv_polls_pause_and_resume_the_restart_ramp_between_steps(monkeypatch):
-    now = 0.0
-    monkeypatch.setattr(
-        adaptive_inflight, "time", SimpleNamespace(monotonic=lambda: now)
-    )
-    gate = AdaptiveInflight(
-        AdaptiveInflightConfig(
-            min_groups=1,
-            initial_groups=100,
-            max_groups=100,
-            restart_ramp_seconds=100,
-            max_mean_kv_cache_usage=0.80,
-        ),
-        restarting=True,
-        batch_groups=4,
-        max_replay_groups=256,
-    )
-    first = asyncio.create_task(gate.acquire())
-    await asyncio.sleep(0)
-    now = 20
-    assert gate.effective_limit == 1
-    gate.observe_kv_cache_usage(0.50)
+    update_guard(False)
     await asyncio.wait_for(first, 1)
-    now = 30
-    gate.observe_kv_cache_usage(0.80)
-    assert gate.effective_limit == 11
-    now = 100
-    gate.observe_kv_cache_usage(None)
-    assert gate.effective_limit == 11
-    gate.observe_kv_cache_usage(0.79)
-    now = 110
+    clock.return_value = 40
+    update_guard(True)
     assert gate.effective_limit == 21
+    clock.return_value = 140
+    if guard == "kv_cache":
+        gate.observe_kv_cache_usage(None)
+    assert gate.effective_limit == 21
+    update_guard(False)
+    clock.return_value = 150
+    assert gate.effective_limit == 31
     gate.release()

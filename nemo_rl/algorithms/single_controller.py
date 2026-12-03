@@ -2253,8 +2253,11 @@ class SingleControllerActor:
                     )
                     self._rollout_runtime.filtered_reserve.append(prompt)
 
-        async def wait_with_maybe_refill(lock: asyncio.Semaphore) -> None:
-            if self._dynamic_sampling_enabled:
+        async def wait_with_maybe_refill(
+            lock: asyncio.Semaphore | AdaptiveInflight,
+        ) -> None:
+            # The adaptive generation gate waits for its own limit changes and deadlines.
+            if self._dynamic_sampling_enabled and isinstance(lock, asyncio.Semaphore):
                 while lock.locked():
                     await maybe_refill()
                     await asyncio.sleep(0.1)
@@ -2294,11 +2297,7 @@ class SingleControllerActor:
             # check if inflight rollouts is full
             self._rollout_slot_waiters += 1
             try:
-                if isinstance(sem, AdaptiveInflight):
-                    # Windowed admission has no reserve of stamped replacement prompts.
-                    await sem.acquire()
-                else:
-                    await wait_with_maybe_refill(sem)
+                await wait_with_maybe_refill(sem)
             except BaseException:
                 self._buffer_capacity.release()
                 raise
@@ -2903,7 +2902,6 @@ class SingleControllerActor:
             else {}
         )
 
-        adaptive = self._rollout_runtime.adaptive_inflight
         cold_fill = True
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
@@ -2934,6 +2932,11 @@ class SingleControllerActor:
             simulated_idle_skipped_s = 0.0
             # Always True off the PPO path: the start step is pinned to 0 there.
             is_policy_training_step = self._train_steps >= policy_training_start_step
+            adaptive = (
+                self._rollout_runtime.adaptive_inflight
+                if is_policy_training_step
+                else None
+            )
             policy_logprobs_required = self._policy_logprobs_required or (
                 self._warmup_policy_logprobs_required and not is_policy_training_step
             )
@@ -2973,11 +2976,10 @@ class SingleControllerActor:
                 starvation_polls = 0
                 wait_started: float | None = None
                 wait_seconds = 0.0
-                if adaptive is not None and is_policy_training_step and not cold_fill:
+                if adaptive is not None and not cold_fill:
                     adaptive.start_window(
                         sum(self._buffer.ready_list),
-                        committed_total=self._rollout_manager.stats.committed,
-                        zero_variance_total=self._rollout_manager.stats.zero_variance_groups,
+                        stats=self._rollout_manager.stats,
                     )
                 # Re-read on every iteration rather than once: a prompt stamped for this
                 # step can be dropped while the pump is already waiting for it, which is
@@ -3148,7 +3150,7 @@ class SingleControllerActor:
                             # counted twice.
                             if (
                                 adaptive is not None
-                                and is_policy_training_step
+                                and not cold_fill
                                 and wait_started is None
                             ):
                                 wait_started = time.monotonic()
@@ -3165,17 +3167,15 @@ class SingleControllerActor:
                         # here rather than after the loop keeps the span on the
                         # stall itself; the loop can go around again for the next
                         # chunk, which opens a fresh episode.
-                        if adaptive is not None and is_policy_training_step:
-                            if cold_fill:
-                                # The first available chunk ends the initial fill after startup or restore.
-                                adaptive.start_window(
-                                    sum(self._buffer.ready_list),
-                                    committed_total=self._rollout_manager.stats.committed,
-                                    zero_variance_total=self._rollout_manager.stats.zero_variance_groups,
-                                )
-                                cold_fill = False
-                            elif wait_started is not None:
-                                wait_seconds += time.monotonic() - wait_started
+                        if adaptive is not None and cold_fill:
+                            # The first available chunk ends the initial fill after startup or restore.
+                            adaptive.start_window(
+                                sum(self._buffer.ready_list),
+                                self._rollout_manager.stats,
+                            )
+                            cold_fill = False
+                        if wait_started is not None:
+                            wait_seconds += time.monotonic() - wait_started
                             wait_started = None
                         if starvation_span is not None:
                             safe_set_span_attributes(
@@ -3553,7 +3553,7 @@ class SingleControllerActor:
                 # the run, where an unended span would stay open over the
                 # training that follows and never be exported. The other
                 # exits all end the run, so they are not covered.
-                if wait_started is not None and not cold_fill:
+                if wait_started is not None:
                     wait_seconds += time.monotonic() - wait_started
                 if starvation_span is not None:
                     safe_set_span_attributes(
@@ -3882,20 +3882,14 @@ class SingleControllerActor:
                     trained_version=version_during_step,
                     group_ids=sorted(step_finalizer_group_ids),
                 )
-                if (
-                    adaptive is not None
-                    and is_policy_training_step
-                    and not cold_fill
-                    and not skipped_step
-                ):
+                if adaptive is not None and not cold_fill and not skipped_step:
                     step_metrics.update(
                         adaptive.observe_step(
                             wait_seconds=wait_seconds,
                             sample_lags=sample_lags,
                             ready_groups=sum(self._buffer.ready_list),
                             chunk_groups=self._async_cfg.min_groups_for_streaming_train,
-                            committed_total=self._rollout_manager.stats.committed,
-                            zero_variance_total=self._rollout_manager.stats.zero_variance_groups,
+                            stats=self._rollout_manager.stats,
                             trained_groups=groups_dispatched,
                         )
                     )
