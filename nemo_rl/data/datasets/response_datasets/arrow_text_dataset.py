@@ -75,9 +75,7 @@ class ArrowTextDataset(RawDataset):
         self.task_name = "x_token"
 
         raw = load_dataset_from_path(data_files, subset, split)
-        # Identity must be attached before filtering, mapping, or splitting so
-        # the surviving row keeps its source provenance.  Respect an upstream
-        # ID when present; otherwise namespace the stable raw-row ordinal.
+        # Attach IDs before filtering so each kept row keeps its source ID.
         raw = raw.map(
             attach_source_sample_id,
             with_indices=True,
