@@ -45,6 +45,7 @@ from nemo_rl.distributed.ray_actor_environment_registry import (
 from nemo_rl.environments.gym_checkpoint_adapter import GymCheckpointInstance
 from nemo_rl.environments.nemo_gym import (
     ExternalServiceReadinessConfig,
+    GymLoopingWorkload,
     NemoGym,
     NemoGymConfig,
     _count_structured_response_tokens,
@@ -140,6 +141,56 @@ def test_loop_zeroing_requires_assessment_on_every_effective_shard(
         with pytest.raises(ValueError, match="assess_looping=true on every shard"):
             validate_looping_reward_safeguard(env, enabled=True)
     validate_looping_reward_safeguard(env, enabled=False)
+
+
+@pytest.mark.nemo_gym
+def test_looping_actor_rejects_an_undersized_pool_before_startup() -> None:
+    actor = object.__new__(NemoGym.__ray_metadata__.modified_class)
+    actor._looping_assessor = None
+    actor.cfg = {
+        "assess_looping": True,
+        "looping_workers": 2,
+        "looping_workload": GymLoopingWorkload(
+            inflight_prompt_groups=576,
+            generations_per_prompt=16,
+            replicas=16,
+            assessment_cpus=8,
+        ),
+    }
+    with pytest.raises(ValueError, match="576 nominal in-flight responses"):
+        actor._spinup()
+    assert actor._looping_assessor is None
+
+
+@pytest.mark.nemo_gym
+def test_looping_replica_report_merges_counts_before_checking_timeout_budget() -> None:
+    actor_class = NemoGym.__ray_metadata__.modified_class
+    actors = [object.__new__(actor_class) for _ in range(2)]
+    for actor in actors:
+        actor._looping_assessor = None
+        actor.cfg = {"assess_looping": True}
+    for _ in range(99):
+        actors[0]._get_looping_assessor().stats.record("labeled", queue_wait_ms=2)
+    actors[1]._get_looping_assessor().stats.record(
+        "queue_timeout", queue_wait_ms=30_000
+    )
+
+    report = actors[0].merge_looping_assessment_stats(
+        *(actor.drain_looping_assessment_stats() for actor in actors)
+    )
+    assert report is not None
+    metrics, summary = report
+    assert metrics["looping/attempted_total"] == 100
+    assert metrics["looping/queue_timeout_total"] == 1
+    assert metrics["looping/timeout_rate"] == pytest.approx(0.01)
+    assert metrics["looping/timeout_budget_exceeded"] == 0
+    assert "ok" in summary
+    assert (
+        actors[0].merge_looping_assessment_stats(
+            *(actor.drain_looping_assessment_stats() for actor in actors)
+        )
+        is None
+    )
 
 
 def test_loop_zeroing_requires_gym() -> None:
