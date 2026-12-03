@@ -190,7 +190,11 @@ from nemo_rl.environments.checkpointing import build_environment_checkpoint
 from nemo_rl.environments.checkpointing.interfaces import (
     EnvironmentCheckpoint,
 )
-from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    as_nemo_gym_shard_set,
+    collect_looping_assessment_metrics,
+    should_use_nemo_gym,
+)
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.metric_utils import LOOPING_METRIC_KEYS
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
@@ -4035,6 +4039,12 @@ class SingleControllerActor:
             # TODO: vllm metrics logger,
             #   histogram log, pretty-print "Training Results" block,
             #   print_performance_metrics.
+            if "nemo_gym" in self._env_handles:
+                step_metrics.update(
+                    await asyncio.to_thread(
+                        collect_looping_assessment_metrics, self._env_handles
+                    )
+                )
             printable_step_metrics = {
                 name: value
                 for name, value in step_metrics.items()

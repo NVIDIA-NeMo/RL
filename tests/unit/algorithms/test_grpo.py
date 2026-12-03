@@ -111,7 +111,6 @@ from nemo_rl.experience.interfaces import (
     RETAINED_TASK_INDICES_KEY,
     TRAINED_TASK_INDICES_KEY,
 )
-from nemo_rl.experience.metric_utils import looping_metrics_from_flags
 from nemo_rl.experience.rollouts import calculate_rewards
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
@@ -5160,6 +5159,10 @@ def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
         enable_router_replay=False,
         use_fastokens=False,
         turn_checkpointing_enabled=False,
+        looping_workload=grpo_mod.GymLoopingWorkload(
+            inflight_prompt_groups=master_config.grpo.num_prompts_per_step,
+            generations_per_prompt=master_config.grpo.num_generations_per_prompt,
+        ),
         # A TensorRT-LLM server checks no bearer token on its OpenAI routes.
         policy_api_key=None,
     )

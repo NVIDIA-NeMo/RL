@@ -73,7 +73,7 @@ grpo:
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
 | `env.nemo_gym.assess_looping` | Boolean, `false` | Assess returned assistant/reasoning text. Disabled runs create no diagnostic worker and do not scan text. |
-| `env.nemo_gym.looping_workers` | Positive integer, `1` | CPU processes per Gym actor for assessment. Size this within each actor's CPU allocation. The 30-second deadline includes waiting for a worker. |
+| `env.nemo_gym.looping_workers` | Positive integer, Gym default `4` | CPU processes per Gym actor for assessment. Startup checks the nominal in-flight responses per worker and the CPU budget on sharded actors. The 30-second deadline includes waiting for a worker. |
 | `grpo.reward_shaping.enabled` | Boolean, `false` | Master switch for the configured length penalties and loop zeroing. |
 | `grpo.reward_shaping.zero_looping_rewards` | Boolean, `false` | Zero learning rewards for detected loops after other configured reward adjustments. Requires the master switch and assessment on every Gym shard. |
 
@@ -82,6 +82,9 @@ PPO uses the same settings under `ppo.reward_shaping`. For metrics only, enable 
 Rows retain `is_looping` through normal results, recovery contexts and metadata tags: `true` means severe looping was detected, `false` means the text was checked without finding a loop, and `null` means it could not be checked. Incomplete or length-limited responses remain assessable when their text is readable.
 
 Classic GRPO training JSONL includes `is_looping` under `metadata` and records the original grades in `verifier_rewards` alongside the training objective's `rewards`. Synchronous PPO uses the same shaping settings but does not provide this JSONL writer; asynchronous PPO does not support Gym. Restored replay batches with missing assessments retain `null` labels, and unavailable original verifier grades are written as JSON `null`. Those completed outputs remain in the assessment-coverage denominator.
+
+Each optimizer step reports the shared Gym assessment counters, including assessments of responses later filtered by dynamic sampling.
+First-attempt timeouts above 1% mark assessment as degraded in the step log and W&B. Detected loops can zero the reward, and an unavailable label leaves the existing reward adjustments in place.
 
 Training reports `looping/rate = flagged / assessed` when any output was assessed and `looping/coverage = assessed / completed`. The population includes completed outputs before dynamic sampling, including retained masked outputs, independently of verifier grade. The accompanying `looping/*_total` counts pool groups with unequal denominators. Execution padding and failed requests contribute no completed output.
 

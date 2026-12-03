@@ -100,8 +100,10 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
+    GymLoopingWorkload,
     NemoGymShardSet,
     build_nemo_gym_actors,
+    collect_looping_assessment_metrics,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -1231,6 +1233,12 @@ def setup(
         the generation server requires on its OpenAI routes (the vLLM backend's
         ``http_server_api_key``), or None when the server checks none.
         """
+        inflight_prompt_groups = num_prompts_per_step
+        async_config = grpo_config.async_grpo
+        if async_config is not None and async_config.enabled:
+            # At startup the async collector can generate for the current
+            # version and every target version in its lookahead window.
+            inflight_prompt_groups *= 1 + async_config.max_trajectory_age_steps
         t0 = time.perf_counter()
         shard_set = build_nemo_gym_actors(
             env_configs,
@@ -1241,6 +1249,10 @@ def setup(
             use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
             policy_api_key=policy_api_key,
             turn_checkpointing_enabled=False,
+            looping_workload=GymLoopingWorkload(
+                inflight_prompt_groups=inflight_prompt_groups,
+                generations_per_prompt=grpo_config.num_generations_per_prompt,
+            ),
         )
         train_splits = (
             {f"train[{name}]": split for name, split in dataset.items()}
@@ -4999,6 +5011,7 @@ def _grpo_train_impl(
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, total_steps + 1, prefix="refit")
+            metrics.update(collect_looping_assessment_metrics(task_to_env))
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
                 performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
@@ -6999,6 +7012,7 @@ def async_grpo_train(
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
             logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
+            metrics.update(collect_looping_assessment_metrics(task_to_env))
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             # step_finished=True here since this is the final log of our current step.

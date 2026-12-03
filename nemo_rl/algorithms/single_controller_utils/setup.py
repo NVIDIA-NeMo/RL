@@ -128,6 +128,7 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
+    GymLoopingWorkload,
     NemoGymShardSet,
     build_nemo_gym_actors,
     collect_dataset_agent_names,
@@ -1013,6 +1014,12 @@ def _spinup_gym(
         enable_router_replay=enable_router_replay,
         use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
         policy_api_key=policy_api_key,
+        looping_workload=GymLoopingWorkload(
+            inflight_prompt_groups=master_config.async_rl.max_inflight_prompts,
+            generations_per_prompt=algo_config(
+                master_config
+            ).num_generations_per_prompt,
+        ),
         turn_checkpointing_enabled=(
             master_config.rollout_recovery.turn_checkpointing_enabled
         ),
