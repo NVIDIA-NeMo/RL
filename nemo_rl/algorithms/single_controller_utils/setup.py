@@ -60,6 +60,7 @@ from nemo_rl.algorithms.grpo import (
     _get_grpo_save_state,
     _restore_adaptive_loss_state,
     exclude_infra_policy_kinds,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossFn
@@ -2394,6 +2395,7 @@ def setup_single_controller(
     dataset_agent_names = None
     loss_fn = ClippedPGLossFn(
         master_config.loss_fn,
+        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
         opd_full=opd_module.get_opd_full_config(master_config),
         seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
     )

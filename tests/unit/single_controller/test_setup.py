@@ -4381,6 +4381,26 @@ class TestAdaptiveLossRestore:
         assert actor_args.loss_fn.cur_adaptive_ppo_clip_k == 0.5
 
 
+@pytest.mark.parametrize(
+    ("megatron_enabled", "use_fused", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_loss_fn_receives_fused_linear_logprobs_flag(
+    patched_factories, megatron_enabled, use_fused, expected
+):
+    """The worker emits per-token logprobs under the flag; the loss must expect them."""
+    patched_factories["ClippedPGLossFn"].side_effect = lambda cfg, **kwargs: (
+        ClippedPGLossFn(cfg, **kwargs)
+    )
+    mc = _make_master_config(megatron_enabled=megatron_enabled)
+    mc.policy["megatron_cfg"]["use_fused_linear_logprobs"] = use_fused
+    mc.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
+
+    actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    assert actor_args.loss_fn.use_fused_linear_logprobs is expected
+
+
 def _gym_vllm_config(**kwargs: Any) -> MasterConfig:
     # One epoch of the patched 4-batch dataloader; more steps get clamped by the
     # dataset, which rebuilds the trainer.
@@ -5955,6 +5975,50 @@ def test_score_centering_rejects_unsupported_trainer_logits(backend_cfg):
         mc.policy[name] = {**(mc.policy.get(name) or {}), **cfg}
     with pytest.raises(ValueError, match="loss_fn.score_centering"):
         validate_single_controller_config(mc)
+
+
+def _fused_linear_logprobs_config() -> MasterConfig:
+    mc = _make_master_config(megatron_enabled=True)
+    mc.policy["megatron_cfg"]["use_fused_linear_logprobs"] = True
+    mc.policy["sequence_packing"] = {"enabled": False}
+    mc.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
+    return mc
+
+
+def test_fused_linear_logprobs_accepts_unpacked_unfiltered_run():
+    validate_single_controller_config(_fused_linear_logprobs_config())
+
+
+def test_fused_linear_logprobs_rejects_sequence_packing():
+    mc = _fused_linear_logprobs_config()
+    mc.policy["sequence_packing"]["enabled"] = True
+    with pytest.raises(ValueError, match="policy.sequence_packing.enabled"):
+        validate_single_controller_config(mc)
+
+
+@pytest.mark.parametrize(("top_k", "top_p"), [(20, 1.0), (None, 0.9)])
+def test_fused_linear_logprobs_rejects_training_time_filtering(top_k, top_p):
+    mc = _fused_linear_logprobs_config()
+    mc.policy["generation"].update(top_k=top_k, top_p=top_p)
+    with pytest.raises(ValueError, match="top-k/top-p training-time filtering"):
+        validate_single_controller_config(mc)
+
+
+def test_fused_linear_logprobs_rejects_temperature_scaling():
+    """Temperature scaling would divide the fused logprobs, not the logits."""
+    mc = _fused_linear_logprobs_config()
+    mc.policy["generation"].update(temperature=0.7)
+    with pytest.raises(ValueError, match="policy.generation.temperature != 1.0"):
+        validate_single_controller_config(mc)
+
+
+def test_fused_linear_logprobs_guards_skip_non_megatron_policy():
+    """The flag only takes effect on the Megatron backend, like legacy GRPO."""
+    mc = _fused_linear_logprobs_config()
+    mc.policy["megatron_cfg"]["enabled"] = False
+    mc.policy["sequence_packing"]["enabled"] = True
+    mc.policy["generation"].update(top_k=20, temperature=0.7)
+    validate_single_controller_config(mc)
 
 
 @pytest.mark.parametrize("cap", [None, 2, 8, -1])
