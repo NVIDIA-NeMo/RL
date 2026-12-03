@@ -150,24 +150,6 @@ def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
             ),
             "needs router_mode kv",
         ),
-        # Samples on one engine share nothing without prefix caching.
-        (
-            _vllm_config(
-                dynamo=True,
-                dynamo_cfg={"frontend_args": {"prompt_group_affinity_ttl_secs": 30}},
-                vllm_cfg={"enable_prefix_caching": False},
-            ),
-            "needs vLLM engines with prefix caching",
-        ),
-        # The setting is for vLLM engines.
-        (
-            _vllm_config(
-                backend="megatron",
-                dynamo=True,
-                dynamo_cfg={"frontend_args": {"prompt_group_affinity_ttl_secs": 30}},
-            ),
-            "needs vLLM engines with prefix caching",
-        ),
     ],
 )
 def test_configs_dynamo_would_not_serve_as_written_fail_at_startup(

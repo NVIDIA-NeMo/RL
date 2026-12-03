@@ -22,11 +22,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     check_top_p_has_top_k,
     need_top_k_or_top_p_filtering,
 )
-from nemo_rl.models.generation.dynamo.config import (
-    dynamo_cfg,
-    dynamo_enabled,
-    prompt_group_affinity_enabled,
-)
+from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
@@ -174,16 +170,6 @@ def configure_generation_config(
             "policy.generation.dynamo_cfg is set but policy.generation.dynamo is not "
             "true, so it would be ignored. Set policy.generation.dynamo=true to "
             "serve generation through Dynamo, or remove dynamo_cfg."
-        )
-    if prompt_group_affinity_enabled(config) and (
-        config["backend"] != "vllm"
-        or config["vllm_cfg"].get("enable_prefix_caching") is False
-    ):
-        raise ValueError(
-            "policy.generation.dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs "
-            "needs vLLM engines with prefix caching: the samples of a prompt share "
-            "its KV blocks only on such an engine. Set policy.generation.backend=vllm "
-            "and do not set policy.generation.vllm_cfg.enable_prefix_caching=false."
         )
     if not is_eval and sampler_replay_enabled(config):
         # Only vLLM returns the processed top-K log-probs replay reads; say so
