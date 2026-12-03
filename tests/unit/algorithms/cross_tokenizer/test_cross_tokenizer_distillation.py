@@ -682,6 +682,7 @@ def test_resumed_run_first_teacher_forward_finds_optimizer_offloaded(
     [
         ("weight_t0", 0.5),
         ("selected_teacher", 0.5),
+        ("selected_t1", 0.5),
         ("kl_common_t0", 0.5),
         ("proj_accuracy_t1", 0.5),
         ("draft_lr", 0.5),
@@ -1524,6 +1525,8 @@ def test_select_teacher_picks_lowest_ce_teacher(better):
     )
 
     assert metrics["selected_teacher"] == better
+    assert metrics[f"selected_t{better}"] == 1.0
+    assert metrics[f"selected_t{1 - better}"] == 0.0
     assert selected == [better]  # KD computed only for the selected teacher
 
 
