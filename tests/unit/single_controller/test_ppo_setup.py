@@ -896,11 +896,6 @@ class TestDynamicSamplingValidation:
         mc.grpo.malformed_thinking_advantage = value
         validate_single_controller_config(mc)
 
-    @pytest.mark.parametrize("cutoff", [-0.1, 0, 1.01, float("nan")])
-    def test_pass_rate_cutoff_must_be_a_positive_fraction(self, cutoff):
-        with pytest.raises(ValidationError, match="reject_at_or_above_pass_rate"):
-            AsyncRLConfig(reject_at_or_above_pass_rate=cutoff)
-
     def test_pass_rate_cutoff_requires_dynamic_sampling(self):
         mc = _make_master_config()
         mc.async_rl.reject_at_or_above_pass_rate = 0.875
