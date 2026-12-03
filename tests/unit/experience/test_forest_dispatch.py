@@ -231,8 +231,10 @@ def test_actor_creation_preserves_foundation_no_replay_defaults(
         token_capture={
             "enabled": True,
             "capture_dir": "/capture",
-            "forest_training": forest_training,
-            "selection_policy": "returned_history",
+            "forest": {
+                "enabled": forest_training,
+                "selection_policy": "returned_history",
+            },
         },
     )
     assert created is actor

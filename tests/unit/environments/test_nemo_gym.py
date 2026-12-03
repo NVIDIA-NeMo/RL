@@ -2861,6 +2861,7 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
             "top_logprobs": 4,
             "capture_dir": str(tmp_path),
             "control_auth_token": "test-token",
+            "forest": {"enabled": False},
         },
     }
     NemoGym.__ray_metadata__.modified_class(cfg)._spinup()

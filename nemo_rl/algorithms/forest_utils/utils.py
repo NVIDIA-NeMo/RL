@@ -11,24 +11,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Forest training-batch helpers."""
-
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 import torch
 
+from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.schema import forest_step_padding_id
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 
-if TYPE_CHECKING:
-    from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
-
 
 async def pad_forest_step_rows(
     dp_client: Any,
-    barrier: "DataPlaneCheckpointBarrier",
+    barrier: DataPlaneCheckpointBarrier,
     meta: KVBatchMeta,
     row_multiple: int,
 ) -> tuple[KVBatchMeta, Optional[KVBatchMeta]]:

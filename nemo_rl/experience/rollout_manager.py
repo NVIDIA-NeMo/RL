@@ -1545,9 +1545,9 @@ class AsyncNemoGymRolloutImpl:
                 result["attribution_key"] = attribution_key
                 if "receipt" in result:
                     result["reward_checks"] = compute_reward_checks(
-                        result["full_result"],
                         inputs_by_rowidx[rowidx],
                         self._effort_config,
+                        text_checks=result["scored_text_checks"],
                     )
                     if self._length_penalty_config is not None:
                         result["reward_checks"] = replace(
