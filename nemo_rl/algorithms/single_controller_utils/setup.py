@@ -158,6 +158,7 @@ from nemo_rl.models.generation.generation_router import (
     GenerationRouterImpl,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
@@ -424,7 +425,7 @@ def _register_single_controller_partitions(
     else:
         partition_fields = fields_with_optional_routed_experts(
             SC_ROLLOUT_SCHEMA_FIELDS
-            if token_capture_cfg.forest_training
+            if token_capture_cfg.forest.enabled
             else DP_TRAIN_FIELDS,
             enabled=r3_enabled and not token_capture_cfg.defer_routed_experts_to_policy,
         )
@@ -854,7 +855,9 @@ def _build_generation(
         # at the dispatch and never reaches here.
         # The inference and trainer policies build in parallel;
         # the inference engine only becomes live at the initial refit, which delivers weights.
-        gen = MegatronGeneration(
+        # With policy.generation.dynamo=true this is MegatronDynamoGeneration, which
+        # builds one engine per prefill/decode role instead of one inference policy.
+        gen = megatron_generation_cls(generation_config)(
             config=master_config.policy,
             tokenizer=tokenizer,
             cluster=inference_cluster,
@@ -2197,7 +2200,6 @@ def setup_single_controller(
         t0 = time.perf_counter()
         trainer = NoOpTrainer(
             dp_cfg=dp_config,
-            policy_config=policy_config,
             storage_unit_node_ids=storage_unit_node_ids,
         )
         return trainer, None, {"trainer_time": time.perf_counter() - t0}
@@ -2802,6 +2804,11 @@ def setup_single_controller(
                     max_seq_len=_generation_max_seq_len(generation_config),
                     capture_media=capture_media,
                     media_columns=media_columns,
+                    forest_penalty_scope=(
+                        token_capture_cfg.forest.penalty_scope
+                        if token_capture_cfg.forest.enabled
+                        else None
+                    ),
                     effort_config=_get_effort_config(
                         cast(GRPOMasterConfig, master_config)
                     ),
@@ -2879,7 +2886,7 @@ def setup_single_controller(
             + f" (concurrent; the tail waited {time.perf_counter() - tail_started:.1f}s)",
             flush=True,
         )
-    if token_capture_cfg.forest_training:
+    if token_capture_cfg.forest.enabled:
         # Padding or borrowed inputs may appear in any step. Validate the loaded
         # models before admitting rollouts, even if the first batch needs neither.
         ray.get(
@@ -2904,7 +2911,7 @@ def setup_single_controller(
                 else value.sharding_annotations.get_axis_size("data_parallel")
             ),
         )
-        if token_capture_cfg.forest_training
+        if token_capture_cfg.forest.enabled
         else 1
     )
     rollout_manager = RolloutManager(
@@ -2936,7 +2943,7 @@ def setup_single_controller(
             env_s=master_config.async_rl.rollout_failure.native.env_timeout_s,
         ),
         retry_policy=_build_retry_policy(master_config),
-        forest_training=token_capture_cfg.forest_training,
+        forest_training=token_capture_cfg.forest.enabled,
         effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
         filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,
         # The advantage stage's participation knobs; None on PPO, which has no group baseline.

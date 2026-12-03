@@ -25,9 +25,12 @@ import pytest
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import GRPOConfig
+from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.single_controller_utils import simulator as simulator_module
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
+    ForestConfig,
+    ForestConfigDisabled,
     MasterConfig,
     RefitActorConfig,
     TokenCaptureConfig,
@@ -226,7 +229,11 @@ def _master_config(
         loss_fn=SimpleNamespace(truncated_importance_sampling_type=tis_type),
         token_capture=TokenCaptureConfig(
             defer_routed_experts_to_policy=defer_routes,
-            forest_training=forest_training,
+            forest=(
+                ForestConfig(enabled=True)
+                if forest_training
+                else ForestConfigDisabled()
+            ),
         ),
         on_policy_distillation=None,
     )
@@ -356,7 +363,7 @@ def test_validate_rejects_the_trainer_warmup() -> None:
 
 def test_validate_rejects_on_policy_distillation() -> None:
     config = _master_config()
-    config.on_policy_distillation = {"enabled": True}
+    config.on_policy_distillation = OnPolicyDistillationConfig(enabled=True)
     with pytest.raises(NotImplementedError, match="on-policy distillation"):
         validate_simulator_config(config, SimulatorConfig())
 
@@ -374,7 +381,7 @@ def test_validate_rejects_deferred_routed_experts() -> None:
 
 
 def test_validate_rejects_forest_training() -> None:
-    with pytest.raises(NotImplementedError, match="forest_training"):
+    with pytest.raises(NotImplementedError, match=r"forest\.enabled"):
         validate_simulator_config(
             _master_config(forest_training=True), SimulatorConfig()
         )
@@ -547,7 +554,7 @@ def _no_op_trainer(monkeypatch: pytest.MonkeyPatch, client: Any) -> NoOpTrainer:
     monkeypatch.setattr(
         simulator_module, "build_data_plane_client", lambda *a, **k: client
     )
-    return NoOpTrainer(dp_cfg=_DP_CFG, policy_config={})
+    return NoOpTrainer(dp_cfg=_DP_CFG)
 
 
 def test_no_op_trainer_holds_the_bootstrapped_client(
@@ -556,7 +563,6 @@ def test_no_op_trainer_holds_the_bootstrapped_client(
     client = NoOpDataPlaneClient()
     trainer = _no_op_trainer(monkeypatch, client)
     assert trainer.dp_client is client
-    assert trainer.cfg == {}
     assert trainer.sync_params_before_refit() is None
     assert trainer.shutdown() is True
 

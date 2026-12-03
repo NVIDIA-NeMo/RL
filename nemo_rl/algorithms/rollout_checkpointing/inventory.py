@@ -60,6 +60,11 @@ def capture_reward_settings(
         get_effort_config(master_config.env),
         get_nemo_gym_thinking_tags(master_config.env),
         master_config.grpo.length_penalty if master_config.grpo is not None else None,
+        forest_penalty_scope=(
+            master_config.token_capture.forest.penalty_scope
+            if master_config.token_capture.forest.enabled
+            else None
+        ),
     )
 
 

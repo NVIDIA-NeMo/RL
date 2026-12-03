@@ -28,6 +28,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
+    field_validator,
     model_validator,
 )
 
@@ -715,6 +716,36 @@ class AsyncRLConfig(BaseModel, extra="allow"):
         return self
 
 
+class ForestConfigDisabled(BaseModel):
+    enabled: Literal[False] = False
+
+
+class ForestConfig(BaseModel, extra="allow"):
+    """Reconstruct selected capture paths as rows of one logical rollout.
+
+    Recovery persists selections across retries and trainer/rollout checkpoints.
+    Requires unit dataset loss weights.
+    """
+
+    enabled: Literal[True]
+    # returned_history preserves the harness-selected trajectory (default).
+    # all_captured includes every captured call, including abandoned attempts.
+    # Custom policies use an importable package.module:function path.
+    selection_policy: str = "returned_history"
+    # Which segments the token-level reward penalties (unwanted tokens,
+    # malformed think tags) check.
+    # scored_segment: the scored segment up to the scored call, inclusive (default).
+    # all_segments: also every other segment in full; any hit zeroes the owner's reward.
+    # Text penalties run once per rollout, on the scored response.
+    penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+
+    @field_validator("selection_policy")
+    @classmethod
+    def validate_selection_policy(cls, value: str) -> str:
+        resolve_selection_policy(value)
+        return value
+
+
 class TokenCaptureConfig(BaseModel, extra="allow"):
     """Ledger-authoritative token capture (token-in/token-out via NeMo-Gym).
 
@@ -752,24 +783,10 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     defer_routed_experts_to_policy: bool = False
     # Fixed CPU finalizer pool size; actors are never automatically replaced.
     num_reassembler_workers: PositiveInt = 2
-
-    # Reconstruct selected capture paths as rows of one logical rollout.
-    # Recovery persists selections across retries and trainer/rollout checkpoints.
-    # Requires unit dataset loss weights.
-    forest_training: bool = False
-    # returned_history preserves the harness-selected trajectory (default).
-    # all_captured includes every captured call, including abandoned attempts.
-    # Custom policies use an importable package.module:function path.
-    selection_policy: str = "returned_history"
-
-    @model_validator(mode="after")
-    def validate_selection_policy(self) -> "TokenCaptureConfig":
-        resolve_selection_policy(self.selection_policy)
-        if self.selection_policy != "returned_history" and not self.forest_training:
-            raise ValueError(
-                f"selection_policy={self.selection_policy} requires forest_training=true"
-            )
-        return self
+    # Forest training; its keys are inactive while it is disabled.
+    forest: ForestConfig | ForestConfigDisabled = Field(
+        default_factory=ForestConfigDisabled
+    )
 
 
 @dataclass(frozen=True)
@@ -1093,7 +1110,7 @@ def validate_forest_objective(
     bad = [name for name, enabled in unsupported.items() if enabled]
     if bad:
         raise ValueError(
-            "Forest training (token_capture.forest_training) requires token-level "
+            "Forest training (token_capture.forest.enabled) requires token-level "
             f"GRPO or PPO with GAE; unsupported settings: {', '.join(bad)}"
         )
 
@@ -1435,9 +1452,9 @@ def _validate_privileged_value(master_config: MasterConfig) -> None:
         return
     ppo_config = master_config.ppo
     assert ppo_config is not None  # a value block implies the PPO path
-    if master_config.token_capture.forest_training:
+    if master_config.token_capture.forest.enabled:
         raise ValueError(
-            "value.privileged_value does not support token_capture.forest_training yet."
+            "value.privileged_value does not support token_capture.forest.enabled yet."
         )
     if ppo_config.value_training_mode != "whole_batch":
         raise ValueError(
@@ -1861,7 +1878,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     )
     # Forest critics train on the step's actual rows (gbs = its row count), so a
     # short step is fine there.
-    if drop_budget > 0 and not master_config.token_capture.forest_training:
+    if drop_budget > 0 and not master_config.token_capture.forest.enabled:
         raise ValueError(
             "PPO on the SingleController path without Forest training requires "
             "async_rl.rollout_failure.max_skipped_prompts=0 and "
@@ -1978,7 +1995,7 @@ def resolve_ppo_chunk_alignment(
     min_remaining_groups = (
         (min_groups + 1) // 2 if min_groups < ppo_config.num_prompts_per_step else 0
     )
-    if master_config.token_capture.forest_training:
+    if master_config.token_capture.forest.enabled:
         # Forest groups vary in row count, and execution padding already aligns
         # every chunk to both models, so any group count works.
         return 1, min_remaining_groups
@@ -2049,7 +2066,7 @@ def validate_grpo_chunk_cap_alignment(
     chunk_cap = master_config.async_rl.max_groups_for_streaming_train
     algo_cfg = algo_config(master_config)
     if (
-        master_config.token_capture.forest_training
+        master_config.token_capture.forest.enabled
         or chunk_cap is None
         or chunk_cap >= algo_cfg.num_prompts_per_step
     ):
@@ -2394,11 +2411,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "token_capture.enabled=true; without token capture, unfinished Gym "
             "siblings have no durable receipts to recover"
         )
-    if token_capture_config.forest_training:
+    if token_capture_config.forest.enabled:
         forest_algo_cfg = algo_config(master_config)
         if not token_capture_config.enabled:
             raise ValueError(
-                "token_capture.forest_training requires token_capture.enabled=true"
+                "token_capture.forest.enabled requires token_capture.enabled=true"
             )
         if (
             forest_algo_cfg.invalid_tool_call_advantage is not None
@@ -2416,10 +2433,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if token_capture_config.defer_routed_experts_to_policy:
             raise ValueError("forest training requires direct routed-expert assembly")
         validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
-        if reward_penalties_enabled or opd_module.is_opd_enabled(master_config):
-            raise ValueError(
-                "Forest does not support reward penalties or on-policy distillation"
-            )
+        if opd_module.is_opd_enabled(master_config):
+            raise ValueError("Forest does not support on-policy distillation")
         # Validate the fixed-batch policy and critic shapes before
         # workers/generation start. Setup recomputes Q from the actual DP meshes.
         forest_execution_row_multiple(

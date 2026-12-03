@@ -365,10 +365,10 @@ class RolloutSnapshotter(_UsesRolloutParts):
             "sampler_name": self._async_cfg.sampler.name,
             "loss_normalization": self._master_config.loss_fn.resolved_normalization,
             "mode": "authoritative" if replay_metadata is not None else "shadow",
-            "forest_training": self._master_config.token_capture.forest_training,
+            "forest_training": self._master_config.token_capture.forest.enabled,
             # Forest groups publish unpadded; restore rejects a saved multiple > 1.
             "forest_execution_row_multiple": (
-                1 if self._master_config.token_capture.forest_training else None
+                1 if self._master_config.token_capture.forest.enabled else None
             ),
         }
         if replay_metadata is not None:
@@ -635,8 +635,7 @@ class RolloutSnapshotter(_UsesRolloutParts):
                     partition_id=self._partition_id,
                     step_padding=(
                         "allow"
-                        if snapshot
-                        and self._master_config.token_capture.forest_training
+                        if snapshot and self._master_config.token_capture.forest.enabled
                         else "reject"
                     ),
                 )

@@ -43,6 +43,7 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
+    ForestConfig,
     TokenCaptureConfig,
     validate_forest_objective,
 )
@@ -126,11 +127,9 @@ def _batch(
 
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
 def test_forest_selection_config(policy):
-    TokenCaptureConfig(forest_training=True, selection_policy=policy)
-    with pytest.raises(ValueError, match="requires forest_training"):
-        TokenCaptureConfig(selection_policy="all_captured")
+    ForestConfig(enabled=True, selection_policy=policy)
     with pytest.raises(ValueError, match="selection_policy"):
-        TokenCaptureConfig(forest_training=True, selection_policy="guess")
+        ForestConfig(enabled=True, selection_policy="guess")
 
 
 def _controller(
@@ -1211,7 +1210,7 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
-        token_capture=TokenCaptureConfig(forest_training=True),
+        token_capture=TokenCaptureConfig(forest=ForestConfig(enabled=True)),
     )
     stage_config = AdvantageStageConfig.from_master_config(master_config)
     assert stage_config.is_ppo and not stage_config.shardable

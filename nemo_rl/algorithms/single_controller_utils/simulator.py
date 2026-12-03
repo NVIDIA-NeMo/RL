@@ -58,7 +58,6 @@ from nemo_rl.models.generation.vllm.config import (
 from nemo_rl.models.generation.vllm.worker_utils import (
     find_dummy_weights_only_checkpoint,
 )
-from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
@@ -247,8 +246,6 @@ def validate_simulator_config(
     (non-colocated vLLM, one optimizer step per RL step, no validation) are
     already enforced and only the trainer-less gaps are named here.
     """
-    if not settings.uses_no_op_trainer:
-        return
     if is_ppo_run(master_config):
         raise NotImplementedError(
             "rollout_only does not support PPO: the critic is a second trainer, "
@@ -338,9 +335,9 @@ def validate_simulator_config(
             "token_capture.defer_routed_experts_to_policy assembles routes on "
             "the Megatron policy workers, which rollout_only does not build."
         )
-    if master_config.token_capture.forest_training:
+    if master_config.token_capture.forest.enabled:
         raise NotImplementedError(
-            "token_capture.forest_training validates forest padding on the "
+            "token_capture.forest.enabled validates forest padding on the "
             "trainer's workers at setup, which rollout_only does not build."
         )
     if master_config.loss_fn.truncated_importance_sampling_type == "adaptive-ppo-clip":
@@ -527,19 +524,15 @@ class NoOpTrainer:
         self,
         *,
         dp_cfg: DataPlaneRuntimeConfig,
-        policy_config: PolicyConfig,
         storage_unit_node_ids: Optional[list[str]] = None,
     ) -> None:
-        """Bootstrap the data plane and hold the config.
+        """Bootstrap the data plane.
 
         Args:
             dp_cfg: ``master_config.data_plane``; bootstraps the TQ controller
                 exactly as ``TQPolicy`` does.
-            policy_config: ``master_config.policy``; read by the callers that
-                expect ``trainer.cfg``.
             storage_unit_node_ids: Storage-unit plan forwarded to the bootstrap.
         """
-        self.cfg = policy_config
         self.dp_client = build_data_plane_client(
             dp_cfg,
             bootstrap=True,
