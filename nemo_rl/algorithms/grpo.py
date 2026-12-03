@@ -19,7 +19,7 @@ import time
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Literal, Optional, TypeVar, cast
 
 import numpy as np
@@ -572,6 +572,8 @@ class GRPOSaveState:
     # SingleController NeMo-Gym only: next per-attempt task ID. Zero keeps
     # checkpoints written before the counter was introduced loadable.
     next_nemo_gym_task_index: int = 0
+    # Recent committed batch medians for the optional single-controller restart guard.
+    restart_batch_length_history: list[int | None] = field(default_factory=list)
 
 
 def _initial_grpo_save_state() -> GRPOSaveState:

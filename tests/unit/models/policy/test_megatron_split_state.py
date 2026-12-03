@@ -1505,6 +1505,38 @@ class TestAbort:
         w.model.zero_grad_buffer.assert_called_once()
         w.optimizer.zero_grad.assert_called_once()
 
+    def test_discards_router_counts_before_the_next_expert_bias_update(
+        self, mock_module_symbols
+    ):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        worker = _make_worker(LossType.TOKEN_LEVEL)
+        worker.begin_train_step(loss_fn=worker._test_loss_fn)
+        worker.model.config.moe_router_enable_expert_bias = True
+        worker.model.config.moe_router_load_balancing_type = "global_aux_loss"
+        routers = [
+            SimpleNamespace(
+                expert_bias=torch.tensor([0.25, -0.25]),
+                local_tokens_per_expert=torch.tensor(counts),
+                reset_global_aux_loss_tracker=MagicMock(),
+            )
+            for counts in ([5, 0], [1, 4])
+        ]
+        worker.model.modules.return_value = routers
+        with (
+            patch(f"{WORKER_MOD}.clear_aux_losses_tracker") as clear_moe,
+            patch(f"{WORKER_MOD}.MTPLossLoggingHelper") as mtp_tracker,
+        ):
+            worker.abort_train_step()
+            worker.abort_train_step()
+        for router in routers:
+            assert router.local_tokens_per_expert.tolist() == [0, 0]
+            assert router.expert_bias.tolist() == [0.25, -0.25]
+            router.reset_global_aux_loss_tracker.assert_called_once_with()
+        clear_moe.assert_called_once_with()
+        mtp_tracker.clean_metrics_in_tracker.assert_called_once_with()
+        worker.optimizer.step.assert_not_called()
+
     def test_does_not_call_optimizer_step(self, mock_module_symbols):
         from nemo_rl.algorithms.loss.interfaces import LossType
 
