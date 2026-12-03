@@ -462,8 +462,10 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
             "initial_global_config_dict": {},
             "token_capture": {
                 "enabled": True,
-                "forest_training": forest_training,
-                "selection_policy": "returned_history",
+                "forest": {
+                    "enabled": forest_training,
+                    "selection_policy": "returned_history",
+                },
                 "generation_backend": "vllm",
                 "capture_dir": str(tmp_path),
                 "control_auth_token": "test-control",
