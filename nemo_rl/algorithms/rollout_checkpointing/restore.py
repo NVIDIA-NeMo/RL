@@ -269,12 +269,7 @@ class RolloutRestorer(_UsesRolloutParts):
         if self._resume.data_plane_metadata is not None:
             validate_forest_checkpoint_metadata(
                 self._resume.data_plane_metadata,
-                forest_training=self._master_config.token_capture.forest_training,
-                execution_row_multiple=(
-                    self._rollout_manager.execution_row_multiple
-                    if self._master_config.token_capture.forest_training
-                    else None
-                ),
+                forest_training=self._master_config.token_capture.forest.enabled,
             )
 
     async def _restore_privilege_prefixes(self, restored_groups: int) -> None:
@@ -346,8 +341,17 @@ class RolloutRestorer(_UsesRolloutParts):
             expected_group_size=self._algo_cfg.num_generations_per_prompt,
             expected_manifest_digest=expected_manifest_digest_value,
         )
+        # Only a rollout snapshot taken mid-step may hold that step's padding copies.
         await validate_replay_inventory(
-            buffer_state, dp_client=self._dp_client, partition_id=self._partition_id
+            buffer_state,
+            dp_client=self._dp_client,
+            partition_id=self._partition_id,
+            step_padding=(
+                "clear"
+                if self._resume.from_rollout_snapshot
+                and self._master_config.token_capture.forest.enabled
+                else "reject"
+            ),
         )
 
         if not self._master_config.checkpointing.load_replay_buffer:
