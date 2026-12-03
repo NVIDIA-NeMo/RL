@@ -3388,11 +3388,7 @@ def _build_gym_actor_config(
     # Same treatment for the multimodal knobs: NemoGymConfig declares them as
     # top-level fields, so populate them here instead of leaving the actor to
     # read them back out of Gym's global config dict.
-    multimodal_flags: dict[str, bool] = {}
-    for _flag in ("pad_dynamic_image_shapes",):
-        _value = nemo_gym_dict.pop(_flag, None)
-        if _value is not None:
-            multimodal_flags[_flag] = bool(_value)
+    pad_dynamic_image_shapes = nemo_gym_dict.pop("pad_dynamic_image_shapes", None)
 
     # Pass prebuilt cache + venv dirs through the global config so the gym reuses
     # image-baked venvs instead of rebuilding them.
@@ -3452,7 +3448,7 @@ def _build_gym_actor_config(
         if generation_prefix_cuts_enabled:
             policy_overrides["checkpoint"]["generation_cuts"] = True
 
-    return NemoGymConfig(
+    actor_config = NemoGymConfig(
         model_name=model_name,
         base_urls=base_urls,
         policy_api_key=policy_api_key,
@@ -3471,8 +3467,10 @@ def _build_gym_actor_config(
         checkpoint_instance=checkpoint_instance,
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         **port_range,
-        **multimodal_flags,
     )
+    if pad_dynamic_image_shapes is not None:
+        actor_config["pad_dynamic_image_shapes"] = bool(pad_dynamic_image_shapes)
+    return actor_config
 
 
 def _get_materialized_taskset(row: Mapping[str, Any]) -> str:
@@ -4121,7 +4119,7 @@ def _build_sharded_gym_actors(
                     looping_workload,
                     replicas=shard.replicas,
                     assessment_cpus=(
-                        shard.actor_cpus
+                        int(shard.actor_cpus)
                         if shard.actor_cpus is not None
                         else DEFAULT_SHARD_CPUS
                     ),

@@ -293,11 +293,13 @@ def detected_uv_dirs(monkeypatch):
     [None, False, True],
     ids=["absent", "disabled", "enabled"],
 )
+@pytest.mark.parametrize("pad_dynamic_image_shapes", [None, False, True])
 def test_build_nemo_gym_config_splits_nemo_rl_keys(
-    detected_uv_dirs, truncate_noncontiguous_episodes
+    detected_uv_dirs, truncate_noncontiguous_episodes, pad_dynamic_image_shapes
 ):
     """NeMo-RL-only knobs become top-level fields; the rest is Gym's global config."""
     env_configs = _env_configs()
+    env_configs["nemo_gym"]["pad_dynamic_image_shapes"] = pad_dynamic_image_shapes
     env_configs["nemo_gym"]["looping_workers"] = 2
     if truncate_noncontiguous_episodes is not None:
         env_configs["nemo_gym"]["truncate_noncontiguous_episodes"] = (
@@ -323,7 +325,10 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
         truncate_noncontiguous_episodes is True
     )
     assert cfg["tokenizer_config"] == {"name": "test-tokenizer"}
-    assert cfg["pad_dynamic_image_shapes"] is True
+    if pad_dynamic_image_shapes is None:
+        assert "pad_dynamic_image_shapes" not in cfg
+    else:
+        assert cfg["pad_dynamic_image_shapes"] is pad_dynamic_image_shapes
     assert cfg["initial_global_config_dict"] == {
         "num_gpu_nodes": 1,
         "config_paths": ["gym.yaml"],
@@ -1918,11 +1923,16 @@ def test_every_replica_gets_the_tokenizer_installed(detected_uv_dirs):
         actor.set_tokenizer.remote.assert_called_once_with(_TOKENIZER)
 
 
-def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs):
+@pytest.mark.parametrize("actor_cpus", [64, 8.5])
+def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs, actor_cpus):
     cluster = _FakeGymCluster()
     env_configs = _shard_env_configs(
         shards=[
-            {"name": "code_gen", "config_paths": ["code.yaml"], "actor_cpus": 64},
+            {
+                "name": "code_gen",
+                "config_paths": ["code.yaml"],
+                "actor_cpus": actor_cpus,
+            },
             {"name": "tools", "config_paths": ["tools.yaml"]},
         ]
     )
@@ -1936,13 +1946,19 @@ def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs):
             enable_router_replay=False,
             use_fastokens=False,
             turn_checkpointing_enabled=False,
+            looping_workload=nemo_gym_mod.GymLoopingWorkload(
+                inflight_prompt_groups=1, generations_per_prompt=1
+            ),
         )
 
     (pg_kwargs,) = cluster.placement_group_calls
     assert pg_kwargs["bundles"] == [
-        {"CPU": 64.0},
+        {"CPU": float(actor_cpus)},
         {"CPU": float(nemo_gym_mod.DEFAULT_SHARD_CPUS)},
     ]
+    workload = cluster.actor_configs[0]["looping_workload"]
+    assert workload.assessment_cpus == int(actor_cpus)
+    assert type(workload.assessment_cpus) is int
 
 
 def test_shard_spinup_timeout_is_one_global_deadline():
