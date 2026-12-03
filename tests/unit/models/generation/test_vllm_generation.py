@@ -2801,6 +2801,8 @@ def test_load_model_preserves_native_quant_loader(
         enable_expert_parallel=False,
         gpu_memory_utilization=0.7,
         precision="bfloat16",
+        engine_cfg=dict(cfg["vllm_cfg"]),
+        _disagg_role=None,
         _create_engine=engines.append,
     )
 
