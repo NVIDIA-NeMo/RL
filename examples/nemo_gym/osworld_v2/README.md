@@ -84,10 +84,14 @@ cd nemo-rl
 git submodule update --init --recursive
 ```
 
-RL pins the matching Gym commit through the submodule, so no second manual
-checkout is required. Record the exact source state with:
+The checked-out Gym submodule must contain the OpenSandbox profile below.
+RL's `9e2e5d0ad` Gym pin does not include it; the upstream
+[Gym update](https://github.com/NVIDIA-NeMo/RL/pull/5432) at `91666f9`
+does. If the file is missing, this checkout cannot launch the recipe as-is.
+Check the prerequisite and record the exact source state with:
 
 ```bash
+test -f 3rdparty/Gym-workspace/Gym/benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml
 git rev-parse HEAD
 git submodule status
 ```
