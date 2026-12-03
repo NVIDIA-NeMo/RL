@@ -238,8 +238,14 @@ def test_rollout_progress_counter_is_built_after_gym_resolves_task_source(
 
         class _RolloutCollectionHelper:
             def run_examples(
-                self, examples, head_server_config, route_failures_to_sidecar=False
+                self,
+                examples,
+                head_server_config,
+                route_failures_to_sidecar=False,
+                *,
+                enrich_results: bool = False,
             ):
+                assert enrich_results is False
                 del head_server_config, route_failures_to_sidecar
                 for row in examples:
                     row["agent_ref"] = {"name": "resolved_agent"}
@@ -2286,8 +2292,14 @@ def test_nemo_gym_run_rollouts_normalizes_mixed_media_before_dispatch(tmp_path):
 
         class _RolloutCollectionHelper:
             def run_examples(
-                self, examples, head_server_config, route_failures_to_sidecar=False
+                self,
+                examples,
+                head_server_config,
+                route_failures_to_sidecar=False,
+                *,
+                enrich_results: bool = False,
             ):
+                assert enrich_results is False
                 del head_server_config, route_failures_to_sidecar
                 content = examples[0]["responses_create_params"]["input"][0]["content"]
                 assert content[0]["video_url"].startswith("data:video/mp4;base64,")
@@ -2396,8 +2408,14 @@ def test_nemo_gym_megatron_multimodal_response_round_trip(tmp_path, modality):
 
         class _RolloutCollectionHelper:
             def run_examples(
-                self, examples, head_server_config, route_failures_to_sidecar=False
+                self,
+                examples,
+                head_server_config,
+                route_failures_to_sidecar=False,
+                *,
+                enrich_results: bool = False,
             ):
+                assert enrich_results is False
                 del route_failures_to_sidecar
                 assert head_server_config.backend == "megatron"
                 dispatched_row = examples[0]
