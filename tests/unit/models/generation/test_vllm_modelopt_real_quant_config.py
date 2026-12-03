@@ -17,6 +17,7 @@ import os
 import sys
 import types
 import weakref
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import pytest
@@ -1273,6 +1274,51 @@ def test_non_real_quant_reload_delegates(monkeypatch, method):
     )
 
     assert getattr(extension, method)() == "delegated"
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [("update_weights_via_ipc_zmq", ()), ("_update_weights_from_collective", (False,))],
+)
+def test_real_quant_kv_refit_wraps_transport_and_marks_failure(
+    monkeypatch: pytest.MonkeyPatch, method: str, args: tuple[bool, ...]
+) -> None:
+    backend = _import_vllm_quant_backend(monkeypatch)
+    failure = RuntimeError("kv scale validation failed")
+    formats: list[str] = []
+
+    @contextmanager
+    def refit_kv_scales(
+        model_runner: object,
+        state_dict_info: dict[str, object],
+        kv_format: str,
+        *,
+        on_scales_changed: Callable[[], None],
+    ) -> Iterator[None]:
+        formats.append(kv_format)
+        yield
+        raise failure
+
+    kv_module = types.ModuleType("nemo_rl.modelopt.models.generation.vllm_quant_kv")
+    kv_module.refit_kv_scales = refit_kv_scales
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    monkeypatch.setattr(
+        backend.VllmInternalWorkerExtension, method, lambda self, *a: True
+    )
+    monkeypatch.setattr(
+        backend.VllmQuantInternalWorkerExtension,
+        "_modelopt_kv_cache_format",
+        lambda self: "FP8",
+    )
+    extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
+    extension.model_runner = object()
+    extension.state_dict_info = {}
+    extension._on_kv_scales_changed = lambda: None
+
+    with pytest.raises(RuntimeError, match="kv scale validation failed"):
+        getattr(extension, method)(*args)
+    assert formats == ["FP8"]
+    assert extension._nrl_layerwise_reload_failure is failure
 
 
 @pytest.mark.parametrize(
