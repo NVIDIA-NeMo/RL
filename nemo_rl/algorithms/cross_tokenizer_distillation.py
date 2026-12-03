@@ -746,7 +746,10 @@ def _restore_student_between_teacher_state(
     student_policy: Policy,
     master_config: MasterConfig,
 ) -> None:
-    """Restore the configured student residency between teacher forwards."""
+    """Move the student optimizer state to CPU if the config asks for it.
+
+    Does nothing unless ``policy.offload_optimizer_for_logprob`` is true.
+    """
     if master_config.policy["offload_optimizer_for_logprob"]:
         student_policy.offload_before_refit()
 
@@ -1130,7 +1133,7 @@ def validate(
             train_data = export_teacher_logits_and_pack(
                 teacher_policies, loss_fn, batch, teacher_mbs, timer=timer
             )
-            student_policy.prepare_for_training()
+            student_policy.prepare_for_lp_inference()
             try:
                 results = student_policy.train(
                     train_data,
@@ -1138,7 +1141,6 @@ def validate(
                     eval_mode=True,
                     check_dim_skip_keys=skip_keys,
                 )
-                _restore_student_between_teacher_state(student_policy, master_config)
             except Exception:
                 for teacher_policy in teacher_policies:
                     teacher_policy.release_ipc_buffer()
