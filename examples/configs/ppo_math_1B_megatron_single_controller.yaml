@@ -323,6 +323,8 @@ token_capture:
     enabled: false
     # returned_history (default) or all_captured, including discarded attempts.
     selection_policy: returned_history
+    # Cap physical rows, retaining a scored-call row; null keeps all.
+    max_rows_per_rollout: null
     # Segments the token penalties check: scored_segment or all_segments.
     penalty_scope: scored_segment
   staging_partition: rollout_staging
