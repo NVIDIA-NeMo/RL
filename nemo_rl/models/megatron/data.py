@@ -40,6 +40,7 @@ from nemo_rl.data_plane.codec import pad_field
 from nemo_rl.data_plane.schema import (
     MICROBATCH_PADDED_FIELDS,
     OPD_FULL_FIELDS,
+    ROUTER_EXCLUDED_ROWS,
     SHARED_PREFIX,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1165,7 +1166,7 @@ def process_microbatch(
                             cp_size=get_context_parallel_world_size(),
                         )
                     full_padding_mask = get_packed_seq_padding_mask(
-                        cu_seqlens=cu_seqlens,
+                        cu_seqlens=_router_cu_seqlens(cu_seqlens, data_dict),
                         cu_seqlens_padded=cu_seqlens_padded,
                         total_tokens=input_ids.shape[1],
                     )
@@ -1372,7 +1373,9 @@ def process_microbatch(
                         "Nonpacked router padding masks require input lengths "
                         f"in {lengths_key!r}."
                     )
-                lengths = data_dict[lengths_key].to(device=input_ids.device)
+                lengths = _router_valid_lengths(
+                    data_dict[lengths_key].to(device=input_ids.device), data_dict
+                )
                 padding_mask = torch.arange(
                     input_ids.shape[1], device=input_ids.device
                 ).unsqueeze(0) >= lengths.unsqueeze(1)
@@ -1775,6 +1778,29 @@ def _prepare_vlm_batch_for_megatron(
         None,
         cu_seqlens_padded,
     )
+
+
+def _router_valid_lengths(
+    lengths: torch.Tensor, data_dict: BatchedDataDict[Any]
+) -> torch.Tensor:
+    """Give rows excluded from expert-bias statistics no router-visible tokens."""
+    if ROUTER_EXCLUDED_ROWS not in data_dict:
+        return lengths
+    excluded = data_dict[ROUTER_EXCLUDED_ROWS].to(device=lengths.device).bool()
+    if excluded.shape != lengths.shape:
+        raise ValueError(f"{ROUTER_EXCLUDED_ROWS} must hold one flag per row")
+    return lengths.masked_fill(excluded, 0)
+
+
+def _router_cu_seqlens(
+    cu_seqlens: torch.Tensor | None, data_dict: BatchedDataDict[Any]
+) -> torch.Tensor | None:
+    """Packed counterpart of ``_router_valid_lengths``; padded offsets are unchanged."""
+    if cu_seqlens is None or ROUTER_EXCLUDED_ROWS not in data_dict:
+        return cu_seqlens
+    lengths = _router_valid_lengths(cu_seqlens[1:] - cu_seqlens[:-1], data_dict)
+    offsets = cu_seqlens[:1] + lengths.cumsum(0).to(cu_seqlens.dtype)
+    return torch.cat((cu_seqlens[:1], offsets))
 
 
 def _pack_sequences_for_megatron(
