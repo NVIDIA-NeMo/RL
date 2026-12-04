@@ -47,6 +47,15 @@ PROMPT_IDX_TAG = "prompt_idx"
 PRIVILEGE_KEY_TAG = "privilege_key"
 PRIVILEGE_PREFIX_LEN_TAG = "privilege_prefix_len"
 
+# Per-row keys in `KVBatchMeta.tags`: how many leading tokens of the row are a
+# prompt that carries no loss, and a digest of those tokens. Rows with the same
+# pair may store the prompt once per microbatch (sequence_packing.share_prefixes).
+PROMPT_LENGTH_TAG = "prompt_length"
+PROMPT_DIGEST_TAG = "prompt_digest"
+# Per-row count of leading tokens that the row leaves to the nearest earlier row
+# of its microbatch that leaves none.
+SHARED_PREFIX = "shared_prefix"
+
 # Per-response inverse valid-token mass for equal prompt-group loss reduction.
 GROUP_TOKEN_MEAN_WEIGHT = "group_token_mean_inverse_tokens"
 

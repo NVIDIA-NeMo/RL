@@ -377,9 +377,12 @@ class SequencePackingArgs(TypedDict):
     algorithm: str                     # Packing algorithm name
     microbatch_order: NotRequired[Literal["packer", "largest_first"]]
     sequence_length_pad_multiple: int  # CP/TP alignment factor
+    shared_prefix_halo: NotRequired[int]  # Store each prompt once per microbatch
 ```
 
 `microbatch_order` controls only the execution order of bins already assigned to each data-parallel rank. `packer` (and an omitted value for backward compatibility) preserves the packer's order. `largest_first` executes each rank's bins by nonincreasing padded-token count, allowing smaller microbatches to reuse allocator segments established by the largest shape. It does not change bin contents, rank assignment, or total padded tokens.
+
+With `shared_prefix_halo` and the two prompt columns in the batch, the packer stores a prompt once per microbatch for the rows that start with it, and a row that leaves its prompt to an earlier row keeps the last `shared_prefix_halo` prompt tokens. `Policy` adds the key when `policy.sequence_packing.share_prefixes` is true, and [Shared-prefix execution for GRPO](shared-prefix-execution.md) describes the mode and lists its requirements.
 
 ## Integration with Training Pipeline
 

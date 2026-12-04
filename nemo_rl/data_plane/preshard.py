@@ -36,7 +36,10 @@ from nemo_rl.data_plane.schema import (
     META_IDX,
     MICRO_BATCH_INDICES,
     MICRO_BATCH_LENGTHS,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
     SAMPLE_MASK,
+    SHARED_PREFIX,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -48,7 +51,7 @@ def shard_meta_for_dp(
     batch_size: Optional[int] = None,
     sequence_packing_args: Optional[dict[str, Any]] = None,
     dynamic_batching_args: Optional[dict[str, Any]] = None,
-) -> tuple[list[KVBatchMeta], Optional[list[int]]]:
+) -> list[KVBatchMeta]:
     """Pure key-list split: assign ``meta.sample_ids`` to ``dp_world`` ranks.
 
     Seq-len-aware on top of ``shard_by_batch_size``. No I/O, no key
@@ -68,11 +71,7 @@ def shard_meta_for_dp(
         dynamic_batching_args: Dynamic-batching config dict; mutually exclusive with the above.
 
     Returns:
-        ``(per_rank_metas, unsorted_indices)``. ``unsorted_indices`` is
-        the inverse permutation that maps DP-rank-order outputs back to
-        original ``meta.sample_ids`` order (feed to
-        ``BatchedDataDict.reorder_data`` post-aggregation); ``None`` if
-        no reorder occurred.
+        One ``KVBatchMeta`` per DP rank, in rank order.
     """
     n = len(meta.sample_ids)
     if n == 0:
@@ -115,6 +114,9 @@ def shard_meta_for_dp(
             META_IDX: torch.arange(n, dtype=torch.int64),
         }
     )
+    if meta.tags and all(PROMPT_DIGEST_TAG in tag for tag in meta.tags):
+        for key in (PROMPT_LENGTH_TAG, PROMPT_DIGEST_TAG):
+            skeleton[key] = torch.tensor([tag[key] for tag in meta.tags])
 
     if dynamic_batching_args is not None:
         sharded, _ = skeleton.shard_by_batch_size(
@@ -135,11 +137,9 @@ def shard_meta_for_dp(
 
     base_extra: dict[str, Any] = dict(meta.extra_info or {})
     out: list[KVBatchMeta] = []
-    flat_idx: list[int] = []
     for shard in sharded:
         # pyrefly: ignore  # no-matching-overload
         idx_list: list[int] = shard[META_IDX].tolist()
-        flat_idx.extend(idx_list)
         rank_extra = dict(base_extra)
         # Per-shard packing metadata — set by ``shard_by_batch_size`` when
         # sequence_packing or dynamic_batching is enabled. Workers'
@@ -156,20 +156,12 @@ def shard_meta_for_dp(
             val = getattr(shard, attr, None)
             if val is not None:
                 rank_extra[attr] = val
+        if SHARED_PREFIX in shard:
+            # pyrefly: ignore  # missing-attribute
+            rank_extra[SHARED_PREFIX] = shard[SHARED_PREFIX].tolist()
         # ``subset`` owns per-sample projection: it slices ``sample_ids``,
         # ``sequence_lengths`` and ``tags`` together, so a sidecar added to
         # ``KVBatchMeta`` later cannot go missing on the presharded path.
         # Only ``extra_info`` is per-shard rather than per-sample.
         out.append(replace(meta.subset(idx_list), extra_info=rank_extra))
-
-    # Build inverse permutation: unsorted[orig_idx] = position_in_aggregated.
-    # When workers' results are concatenated in DP-rank order, row `j` of
-    # the aggregate corresponds to original index `flat_idx[j]`. To restore
-    # original meta.sample_ids order, the caller does aggregated.reorder_data(
-    # unsorted_indices) — same contract as `_shard_for_logprob`.
-    unsorted: Optional[list[int]] = None
-    if flat_idx != list(range(n)):
-        unsorted = [0] * n
-        for new_pos, old_idx in enumerate(flat_idx):
-            unsorted[old_idx] = new_pos
-    return out, unsorted
+    return out
