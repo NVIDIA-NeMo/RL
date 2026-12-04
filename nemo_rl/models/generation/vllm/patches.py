@@ -1463,11 +1463,16 @@ def ensure_vllm_source_compat() -> None:
     from vllm.logger import init_logger
 
     patch_logger = init_logger("vllm_patch")
-    _patch_vllm_radio_layerscale_loader(patch_logger)
-    _patch_vllm_radio_native_loader(patch_logger)
-    _patch_vllm_radio_final_layernorm(patch_logger)
-    _patch_vllm_nano_vl_projector_loader(patch_logger)
+    _patch_vllm_vision_refit(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+
+
+def _patch_vllm_vision_refit(logger) -> None:
+    """Apply the Nemotron VL vision patches that refit and the train/generation match need."""
+    _patch_vllm_radio_layerscale_loader(logger)
+    _patch_vllm_radio_native_loader(logger)
+    _patch_vllm_radio_final_layernorm(logger)
+    _patch_vllm_nano_vl_projector_loader(logger)
 
 
 def _apply_vllm_patches(
@@ -1483,8 +1488,8 @@ def _apply_vllm_patches(
         require_moe_routed_experts_capture: Raise instead of warning when the
             routed-experts capture patches do not match the installed vLLM.
         vision_refit_patches: Apply the Nemotron VL vision loader patches. Refit
-            and the train/generation match need them, and they raise on a vLLM
-            source they do not know. tools/external_gym_vllm/serve_vllm_on_ray.py
+            and the train/generation match need them, and some of them raise on
+            a vLLM source they do not know. tools/external_gym_vllm/serve_vllm_on_ray.py
             turns them off: its servers load a checkpoint, are never refit, and
             can run in images that pin another vLLM version.
     """
@@ -1498,10 +1503,7 @@ def _apply_vllm_patches(
     _patch_vllm_ray_executor_v2_tcpstore_port(patch_logger)
     _patch_vllm_shm_broadcast_bind_retry(patch_logger)
     if vision_refit_patches:
-        _patch_vllm_radio_layerscale_loader(patch_logger)
-        _patch_vllm_radio_native_loader(patch_logger)
-        _patch_vllm_radio_final_layernorm(patch_logger)
-        _patch_vllm_nano_vl_projector_loader(patch_logger)
+        _patch_vllm_vision_refit(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
     _patch_vllm_moe_routed_experts_capture(
         patch_logger, required=require_moe_routed_experts_capture

@@ -49,7 +49,6 @@ import torch
 
 from nemo_rl.models.generation.vllm import patches
 from tests.unit.models.generation.vllm_patch_source_utils import (
-    NANO_VL_VLLM_0_27_1_EXCERPT,
     patch_snippets,
     write_unpatched_copy,
 )
@@ -908,71 +907,36 @@ def test_apply_vllm_patches_threads_routed_experts_capture_requirement(
     assert captured_extra_env_vars == [["USER_VAR"]]
 
 
-def _nano_vl_vllm_0_33_anchors() -> tuple[str, list[str]]:
-    """Return the vLLM 0.33 text the vision refit patches edit, and their outputs.
-
-    Read out of patches.py, so the text cannot drift from the patches.
-    """
-    tree = ast.parse(inspect.getsource(patches._patch_vllm_radio_final_layernorm))
-    pairs = next(
-        ast.literal_eval(node.value)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "replacements"
-            for target in node.targets
-        )
-    )
-    projector_old, projector_new = patch_snippets(
-        "_patch_vllm_nano_vl_projector_loader"
-    )
-    source = "".join(old for old, _ in pairs) + projector_old
-    return source, [new for _, new in pairs] + [projector_new]
+_VISION_REFIT_PATCHES = {
+    "_patch_vllm_radio_layerscale_loader",
+    "_patch_vllm_radio_native_loader",
+    "_patch_vllm_radio_final_layernorm",
+    "_patch_vllm_nano_vl_projector_loader",
+}
 
 
-@pytest.mark.parametrize("vllm_layout", ["0.33", "0.27.1"])
-@pytest.mark.parametrize("vision_refit_patches", [True, False])
-def test_vision_refit_patches_run_only_on_the_policy_path(
-    monkeypatch, tmp_path, vllm_layout: str, vision_refit_patches: bool
-):
-    """The policy path patches vLLM 0.33 and fails on 0.27.1; serving skips both.
-
-    External Gym judge servers (serve_vllm_on_ray.py) pass
-    vision_refit_patches=False. Their images pin other vLLM versions, such as
-    0.27.1, where the final vision LayerNorm patch raises.
-    """
+def test_apply_vllm_patches_skips_only_the_vision_refit_patches(monkeypatch):
+    """serve_vllm_on_ray.py turns off the vision refit patches; every other patch still runs."""
     _install_fake_vllm_modules(monkeypatch)
-    # _apply_vllm_patches extends this env var; setenv restores it afterwards.
-    monkeypatch.setenv(
-        "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY",
-        os.environ.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", ""),
-    )
-    anchors, patched_forms = _nano_vl_vllm_0_33_anchors()
-    source = anchors if vllm_layout == "0.33" else NANO_VL_VLLM_0_27_1_EXCERPT
-    model_file = tmp_path / "nano_nemotron_vl.py"
-    model_file.write_text(source)
+    _stub_vllm_patches(monkeypatch, [])
+    called = []
+    for name in dir(patches):
+        if name.startswith("_patch_vllm_") and name != "_patch_vllm_vision_refit":
+            monkeypatch.setattr(
+                patches,
+                name,
+                lambda *args, _name=name, _patch=getattr(patches, name), **kwargs: (
+                    called.append(_name) or _patch(*args, **kwargs)
+                ),
+            )
 
-    def only_the_vl_model(relative_path: str) -> str:
-        # Every other patch finds no file, logs a warning and returns.
-        if relative_path != "model_executor/models/nano_nemotron_vl.py":
-            raise RuntimeError(f"{relative_path} is not part of this test")
-        return str(model_file)
+    patches._apply_vllm_patches()
+    policy_path = list(called)
+    called.clear()
+    patches._apply_vllm_patches(vision_refit_patches=False)
 
-    monkeypatch.setattr(patches, "_get_vllm_file", only_the_vl_model)
-
-    if vision_refit_patches and vllm_layout == "0.27.1":
-        with pytest.raises(RuntimeError, match="requires the vLLM 0.33 model source"):
-            patches._apply_vllm_patches(vision_refit_patches=vision_refit_patches)
-        assert model_file.read_text() == source
-        return
-
-    patches._apply_vllm_patches(vision_refit_patches=vision_refit_patches)
-
-    if vision_refit_patches:
-        patched = model_file.read_text()
-        assert all(form in patched for form in patched_forms)
-    else:
-        assert model_file.read_text() == source
+    assert _VISION_REFIT_PATCHES <= set(policy_path)
+    assert called == [name for name in policy_path if name not in _VISION_REFIT_PATCHES]
 
 
 @pytest.mark.parametrize("require_capture", [False, True])

@@ -27,8 +27,8 @@ from pathlib import Path
 
 from nemo_rl.models.generation.vllm import patches
 
-# The nano_nemotron_vl.py lines of vLLM 0.27.1 (the external judge image) that
-# the vision refit patches look for. This vLLM has no final vision LayerNorm.
+# Lines of vLLM 0.27.1's nano_nemotron_vl.py (the external judge image) around the
+# vision refit patches' anchors. This vLLM has no final vision LayerNorm.
 NANO_VL_VLLM_0_27_1_EXCERPT = """\
             self.mlp1 = mlp1.to(llm_dtype)
             self.sound_encoder: ProjectedParakeet | None = None
