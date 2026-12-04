@@ -147,12 +147,16 @@ class _BatchGeneration:
         self._remaining = num_samples
         self._lock = _threading.Lock()
         self.finished = _threading.Event()
+        # time.perf_counter() of the batch's last generation reply; None while
+        # one is outstanding and for a batch that ended without them all.
+        self.finished_at: Optional[float] = None
 
     def sample_done(self) -> None:
         with self._lock:
             self._remaining -= 1
             last = self._remaining == 0
         if last:
+            self.finished_at = time.perf_counter()
             self.finished.set()
 
     def finish(self) -> None:
@@ -1781,6 +1785,7 @@ class AsyncTrajectoryCollector:
         expected_prompt_groups: int,
         buffered_group_indices: set[int],
         collection_started_at: float,
+        reward_tail_s: Optional[float] = None,
         input_task_index: Optional[int] = None,
     ) -> None:
         """Push one prompt group to the replay buffer with bounded backoff."""
@@ -1826,6 +1831,8 @@ class AsyncTrajectoryCollector:
         rollout_metrics["trajectory_duration_s"] = (
             time.perf_counter() - collection_started_at
         )
+        if reward_tail_s is not None:
+            rollout_metrics["max_reward_tail_s"] = reward_tail_s
         trajectory_group = {
             "batch": final_batch_cpu,
             "rollout_metrics": rollout_metrics,
@@ -1979,6 +1986,20 @@ class AsyncTrajectoryCollector:
                             f"Rollout stream yielded prompt group {group_index} twice"
                         )
                     scheduled_group_indices.add(group_index)
+                    # A group that completes after its batch's last generation
+                    # reply waited this long on rewards alone; the maximum over a
+                    # step's groups is the reward tail of its batch. Read here,
+                    # before the push's teacher inference.
+                    generation_finished_at = (
+                        batch_generation.finished_at
+                        if batch_generation is not None
+                        else None
+                    )
+                    reward_tail_s = (
+                        time.perf_counter() - generation_finished_at
+                        if generation_finished_at is not None
+                        else None
+                    )
                     push_tasks.append(
                         asyncio.create_task(
                             self._enqueue_rollout_group(
@@ -1988,6 +2009,7 @@ class AsyncTrajectoryCollector:
                                 expected_prompt_groups=expected_prompt_groups,
                                 buffered_group_indices=buffered_group_indices,
                                 collection_started_at=collection_started_at,
+                                reward_tail_s=reward_tail_s,
                                 input_task_index=group_input_task_indices[group_index],
                             )
                         )

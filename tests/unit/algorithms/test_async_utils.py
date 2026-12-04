@@ -2148,6 +2148,7 @@ class TestAsyncTrajectoryCollector:
                 "turn_input_tokens": [1],
                 "turn_total_tokens": [1],
                 "max_gen_tokens_per_turn": 1,
+                "env_step_seconds": 0.0,
                 "per_worker_token_counts": {},
             }
 
@@ -3022,6 +3023,7 @@ class TestAsyncTrajectoryCollector:
         assert refit.is_alive(), "the refit started while a generation was pending"
 
         generation_release.set()
+        generation_released_at = time.perf_counter()
         refit.join(timeout=0.5 if refit_waits_for_rewards else 15.0)
         assert refit.is_alive() == refit_waits_for_rewards
         if not refit_waits_for_rewards:
@@ -3031,11 +3033,18 @@ class TestAsyncTrajectoryCollector:
             collector.set_weight_version(1)
             collector.resume_after_refit()
 
+        rewards_released_at = time.perf_counter()
         rewards_release.set()
         worker.join(timeout=15.0)
         refit.join(timeout=15.0)
         assert not worker.is_alive() and not refit.is_alive()
         assert [call[1:] for call in add_calls] == [(0, 0), (0, 0)]
+        # Both groups finished after the batch's last generation reply, so each
+        # reports how long it then waited on rewards alone.
+        for trajectory_group, _, _ in add_calls:
+            assert trajectory_group["rollout_metrics"]["max_reward_tail_s"] >= (
+                rewards_released_at - generation_released_at - 0.1
+            )
         assert collector._outstanding_task_indices == set()
         assert collector._batch_generations == {}
 

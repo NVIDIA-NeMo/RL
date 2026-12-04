@@ -1266,6 +1266,65 @@ def test_sample_rollout_reports_generation_done_only_after_its_last_generation(
     assert events == expected_events
 
 
+def test_sample_rollout_times_its_environment_steps_but_not_its_generation(
+    monkeypatch,
+):
+    """``env_step_seconds`` covers the waits on the environment and nothing else."""
+
+    async def slow_generate(policy_generation, sample_message_log, *args, **kwargs):
+        await asyncio.sleep(0.3)
+        updated = deepcopy(sample_message_log)
+        updated.append(
+            {
+                "role": "assistant",
+                "content": "ok",
+                "token_ids": torch.tensor([9]),
+                "generation_logprobs": torch.tensor([0.0]),
+            }
+        )
+        input_length = sum(len(message["token_ids"]) for message in sample_message_log)
+        return updated, torch.tensor([9]), torch.tensor(input_length), {}
+
+    async def slow_rewards(batch, task_to_env):
+        await asyncio.sleep(0.05)
+        return EnvironmentReturn(
+            observations=[{"role": "user", "content": "next"}],
+            metadata=[None],
+            next_stop_strings=[None],
+            rewards=torch.tensor([1.0]),
+            terminateds=torch.tensor([False]),
+            answers=[None],
+        )
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.async_generate_response_for_sample_turn",
+        slow_generate,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards_async", slow_rewards
+    )
+
+    _, metrics = asyncio.run(
+        run_sample_multi_turn_rollout(
+            sample_idx=0,
+            initial_sample_state={
+                "message_log": [
+                    {"role": "user", "content": "", "token_ids": torch.tensor([1])}
+                ],
+                "extra_env_info": None,
+                "task_name": "test",
+            },
+            policy_generation=object(),
+            tokenizer=_DummyTokenizer(),
+            task_to_env={},
+            max_seq_len=64,
+            max_rollout_turns=2,
+        )
+    )
+
+    assert 0.1 <= metrics["env_step_seconds"] < 0.3
+
+
 def test_generate_responses_async_requires_sglang_opt_in():
     generation_input_data = BatchedDataDict(
         {
@@ -2041,6 +2100,7 @@ def test_native_rollout_groups_stream_without_waiting_for_the_batch(monkeypatch)
             "turn_input_tokens": [1],
             "turn_total_tokens": [1],
             "max_gen_tokens_per_turn": 1,
+            "env_step_seconds": 0.0,
             "per_worker_token_counts": {},
         }
 
@@ -2119,6 +2179,7 @@ def test_native_rollout_groups_match_whole_batch(monkeypatch):
             "turn_input_tokens": [sample_idx + 10],
             "turn_total_tokens": [sample_idx + 12],
             "max_gen_tokens_per_turn": sample_idx + 2,
+            "env_step_seconds": float(sample_idx),
             "per_worker_token_counts": {f"worker-{sample_idx % 2}": sample_idx + 1},
         }
         return final_state, sample_metrics
@@ -2196,6 +2257,7 @@ def test_native_rollout_groups_match_whole_batch(monkeypatch):
         "mean_total_tokens_per_sample",
         "mean_gen_tokens_per_sample",
         "mean_env_tokens_per_sample",
+        "mean_env_step_seconds_per_sample",
         "mean_total_reward",
     ):
         assert (
@@ -2232,6 +2294,10 @@ def test_native_rollout_groups_match_whole_batch(monkeypatch):
     assert (
         max(metrics["max_gen_tokens_per_sample"] for metrics in group_metrics)
         == (whole_metrics["max_gen_tokens_per_sample"])
+    )
+    assert (
+        max(metrics["max_env_step_seconds_per_sample"] for metrics in group_metrics)
+        == (whole_metrics["max_env_step_seconds_per_sample"])
     )
 
 
