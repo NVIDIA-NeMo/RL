@@ -5444,6 +5444,32 @@ def _raise_if_collector_stopped(
     )
 
 
+def _environment_service_metrics(env: Any) -> dict[str, float]:
+    if isinstance(env, ray.actor.ActorHandle):
+        return ray.get(env.service_metrics.remote())
+    return env.service_metrics()
+
+
+def _environments_reporting_service_metrics(
+    environments: dict[str, EnvironmentInterface],
+) -> list[Any]:
+    """The environments whose :meth:`EnvironmentInterface.service_metrics` reports anything.
+
+    Asked before collection starts, while no step is queued on any environment, so
+    a single-threaded environment actor answers at once. Only the environments that
+    report are asked again every step; this first answer starts their window.
+    """
+    reporting: list[Any] = []
+    asked: set[int] = set()
+    for env in environments.values():
+        if id(env) in asked or not hasattr(env, "service_metrics"):
+            continue
+        asked.add(id(env))
+        if _environment_service_metrics(env):
+            reporting.append(env)
+    return reporting
+
+
 @umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.grpo.job")
 def async_grpo_train(
     policy: ColocatablePolicyInterface,
@@ -5781,6 +5807,7 @@ def async_grpo_train(
     # collecting. In particular, vLLM starts with dummy weights when
     # the first refit supplies model parameters.
     ray.get(trajectory_collector.set_weight_version.remote(weight_version))
+    service_metrics_environments = _environments_reporting_service_metrics(task_to_env)
     ray.get(trajectory_collector.start_collection.remote(CyclingDataLoader(dataloader)))
     print("📦 Started continuous background trajectory collection")
 
@@ -6955,6 +6982,12 @@ def async_grpo_train(
                 )
             if payload_metrics:
                 logger.log_metrics(payload_metrics, step + 1, prefix="")
+
+            service_metrics: dict[str, float] = {}
+            for env in service_metrics_environments:
+                service_metrics.update(_environment_service_metrics(env))
+            if service_metrics:
+                logger.log_metrics(service_metrics, step + 1, prefix="environment")
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
