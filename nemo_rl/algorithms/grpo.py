@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import gc
 import json
 import math
@@ -5444,6 +5445,102 @@ def _raise_if_collector_stopped(
     )
 
 
+# Entry of a train_data_step*.jsonl row -> field of the training batch it holds.
+_ASYNC_TRAIN_DATA_LOG_FIELDS = {
+    "token_ids": "input_ids",
+    "token_loss_mask": "token_mask",
+    "sample_loss_mask": "sample_mask",
+    "advantages": "advantages",
+    "generation_logprobs": "generation_logprobs",
+    "prev_logprobs": "prev_logprobs",
+}
+
+
+class _TrainDataLog:
+    """Writes each step's ``train_data_step*.jsonl`` on a thread of its own.
+
+    Converting a step's training batch to JSON can take minutes for long
+    sequences; done inline, the next step's training waited for it, and with it
+    the refit that generation waits for. One file is written at a time: a step
+    that is ready to log before the previous file is written waits for it, and a
+    failed write raises in the loop.
+    """
+
+    def __init__(self, logger: Logger) -> None:
+        self._logger = logger
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="train-data-log"
+        )
+        self._pending: Optional[Future] = None
+
+    def submit(self, build: Callable[[], dict[str, Any]], filename: str) -> None:
+        """Write ``build()`` to ``filename`` once the previous file is written."""
+        self.wait()
+        self._pending = self._executor.submit(self._write, build, filename)
+
+    def _write(self, build: Callable[[], dict[str, Any]], filename: str) -> None:
+        self._logger.log_batched_dict_as_jsonl(build(), filename)
+
+    def wait(self) -> None:
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            pending.result()
+
+    def close(self) -> None:
+        try:
+            self.wait()
+        finally:
+            self._executor.shutdown(wait=True)
+
+
+def _async_train_data_log_rows(
+    *,
+    repeated_batch: BatchedDataDict[DatumSpec],
+    train_data: BatchedDataDict[ClippedPGLossDataDict],
+    content: list[Any],
+    rewards: torch.Tensor,
+    input_lengths: torch.Tensor,
+) -> Callable[[], dict[str, Any]]:
+    """Capture what an async step's ``train_data_step*.jsonl`` holds; calling the result builds its rows.
+
+    Only the logged values are captured, so a write still pending on the log's
+    thread keeps neither ``train_data`` nor ``repeated_batch`` alive.
+    """
+    return functools.partial(
+        _build_async_train_data_log_rows,
+        agent_ref=repeated_batch.get("agent_ref"),
+        attribution_key=repeated_batch.get("attribution_key"),
+        content=content,
+        rewards=rewards,
+        input_lengths=input_lengths,
+        train_fields={
+            field: train_data[field] for field in _ASYNC_TRAIN_DATA_LOG_FIELDS.values()
+        },
+    )
+
+
+def _build_async_train_data_log_rows(
+    *,
+    agent_ref: Optional[list[Any]],
+    attribution_key: Optional[list[Any]],
+    content: list[Any],
+    rewards: torch.Tensor,
+    input_lengths: torch.Tensor,
+    train_fields: dict[str, torch.Tensor],
+) -> dict[str, Any]:
+    log_data: dict[str, Any] = {}
+    if agent_ref is not None:
+        log_data["agent_ref"] = agent_ref
+    if attribution_key is not None:
+        log_data["attribution_key"] = attribution_key
+    log_data["content"] = content
+    log_data["rewards"] = rewards.tolist()
+    log_data["input_lengths"] = input_lengths.tolist()
+    for entry, field in _ASYNC_TRAIN_DATA_LOG_FIELDS.items():
+        log_data[entry] = train_fields[field].tolist()
+    return log_data
+
+
 @umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.grpo.job")
 def async_grpo_train(
     policy: ColocatablePolicyInterface,
@@ -5938,6 +6035,9 @@ def async_grpo_train(
     print(f"✅ Buffer ready for step {step}! Starting training loop...")
 
     ft_save_period = master_config.checkpointing.ft_save_period
+    train_data_log = _TrainDataLog(logger)
+    # The error that ends the run, if any; a failed train data write gives way to it.
+    run_failure: Optional[BaseException] = None
 
     # Main training loop
     try:
@@ -6828,26 +6928,18 @@ def async_grpo_train(
             # env.should_log_nemo_gym_responses is true, skip this jsonl (see
             # _should_log_nemo_gym_responses).
             if not _should_log_nemo_gym_responses(master_config):
-                log_data = {}
-                if "agent_ref" in repeated_batch:
-                    log_data["agent_ref"] = repeated_batch["agent_ref"]
-                if "attribution_key" in repeated_batch:
-                    log_data["attribution_key"] = repeated_batch["attribution_key"]
-                log_data["content"] = flat_messages_content
-                log_data["rewards"] = rewards.tolist()
-                log_data["input_lengths"] = input_lengths.tolist()
-                log_data["token_ids"] = train_data["input_ids"].tolist()
-                log_data["token_loss_mask"] = train_data["token_mask"].tolist()
-                log_data["sample_loss_mask"] = train_data["sample_mask"].tolist()
-                log_data["advantages"] = train_data["advantages"].tolist()
-                log_data["generation_logprobs"] = train_data[
-                    "generation_logprobs"
-                ].tolist()
-                log_data["prev_logprobs"] = train_data["prev_logprobs"].tolist()
-                logger.log_batched_dict_as_jsonl(
-                    log_data, f"train_data_step{step + 1}.jsonl"
+                # Written on train_data_log's thread, so the next step does not
+                # wait for the JSON conversion.
+                train_data_log.submit(
+                    _async_train_data_log_rows(
+                        repeated_batch=repeated_batch,
+                        train_data=train_data,
+                        content=flat_messages_content,
+                        rewards=rewards,
+                        input_lengths=input_lengths,
+                    ),
+                    f"train_data_step{step + 1}.jsonl",
                 )
-                del log_data
             del train_data
             del flat_messages_content
 
@@ -6987,13 +7079,25 @@ def async_grpo_train(
                 return
 
     except Exception as e:
+        run_failure = e
         print(f"❌ Error in async loop: {e}")
         import traceback
 
         traceback.print_exc()
         raise
+    except BaseException as interrupt:
+        run_failure = interrupt
+        raise
 
     finally:
+        # The last step's train data file is complete before the run returns. A
+        # write that failed is raised once everything is torn down.
+        train_data_error: Optional[Exception] = None
+        try:
+            train_data_log.close()
+        except Exception as error:
+            print(f"❌ Error writing the train data log: {error}")
+            train_data_error = error
         # Finalize any pending async checkpoint before tearing down workers.
         try:
             checkpointer.shutdown()
@@ -7029,3 +7133,9 @@ def async_grpo_train(
                 print(f"Error shutting down policy workers: {e}")
 
         print("Async GRPO training complete!")
+        if train_data_error is not None:
+            if run_failure is None:
+                raise train_data_error
+            run_failure.add_note(
+                f"Writing the train data log failed too: {train_data_error!r}"
+            )
