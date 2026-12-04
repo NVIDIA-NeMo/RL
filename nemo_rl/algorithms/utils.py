@@ -59,6 +59,23 @@ def get_gdpo_reward_component_keys(batch) -> list[str]:
     )
 
 
+def fill_missing_reward_components(batches: list["BatchedDataDict"]) -> None:
+    """Add each named reward component of ``batches`` to the batches without it, as zeros.
+
+    A prompt group carries only the components its own samples report, and
+    ``BatchedDataDict.from_batches`` rejects batches whose keys differ. Zero is what a
+    sample without a component gets when its rows are built as one batch.
+    """
+    templates: dict[str, torch.Tensor] = {}
+    for batch in batches:
+        for key in get_gdpo_reward_component_keys(batch):
+            templates.setdefault(key, batch[key])
+    for batch in batches:
+        for key, template in templates.items():
+            if key not in batch:
+                batch[key] = torch.zeros(batch.size, dtype=template.dtype)
+
+
 def calculate_kl(
     logprobs: torch.Tensor,
     logprobs_reference: torch.Tensor,
@@ -1004,6 +1021,34 @@ def log_generation_metrics(
             name=generation_metric,
             timeline_interval=timeline_interval,
         )
+    engine_idle = engine_idle_metrics(
+        generation_logger_metrics.get("inflight_batch_sizes"), timeline_interval
+    )
+    if engine_idle:
+        logger.log_metrics(engine_idle, step, prefix="generation_metrics")
+
+
+def engine_idle_metrics(
+    inflight_batch_sizes: Optional[dict[int, list[int]]],
+    timeline_interval: float,
+) -> dict[str, float]:
+    """Seconds each generation engine had no request running, averaged over engines.
+
+    ``inflight_batch_sizes`` holds each engine's running-request count, sampled
+    every ``timeline_interval`` seconds since the generation logger metrics were
+    last cleared (each refit). ``engine_window_s`` is the time those samples cover.
+    """
+    if not inflight_batch_sizes:
+        return {}
+    samples = list(inflight_batch_sizes.values())
+    idle = [
+        sum(count == 0 for count in counts) * timeline_interval for counts in samples
+    ]
+    window = [len(counts) * timeline_interval for counts in samples]
+    return {
+        "engine_idle_s": sum(idle) / len(idle),
+        "engine_window_s": sum(window) / len(window),
+    }
 
 
 WALL_CLOCK_EFFICIENCY_CATEGORIES = [
@@ -1014,14 +1059,20 @@ WALL_CLOCK_EFFICIENCY_CATEGORIES = [
     "idle/buffer_starvation",
     "idle/refit_bubble",
     "idle/validation",
+    "idle/train_data_log_wait",
 ]
 
 THREAD_ACCUMULATED_EFFICIENCY_CATEGORIES = [
     "idle/buffer_full_backoff",
     "idle/generation_limit_pause",
     "idle/refit_event_wait",
+    "idle/no_generation_in_flight",
     "wasted/failed_trajectory",
 ]
+
+# One clock across the collector's batches rather than time on any thread. It
+# contains the collector's loop waits, so the thread-seconds total leaves it out.
+GENERATION_IDLE_CATEGORY = "idle/no_generation_in_flight"
 
 EFFICIENCY_CATEGORIES = (
     WALL_CLOCK_EFFICIENCY_CATEGORIES + THREAD_ACCUMULATED_EFFICIENCY_CATEGORIES
@@ -1090,9 +1141,12 @@ def print_efficiency_summary(
     thread_seconds_total = 0.0
     for category in THREAD_ACCUMULATED_EFFICIENCY_CATEGORIES:
         duration = efficiency_metrics.get(category, 0.0)
+        loggable[f"efficiency/{category}_s"] = duration
+        if category == GENERATION_IDLE_CATEGORY:
+            print(f"  {category + ' (collector)':<35} {duration:>10.2f} {'n/a':>10}")
+            continue
         thread_seconds_total += duration
         print(f"  {category + ' (thread-s)':<35} {duration:>10.2f} {'n/a':>10}")
-        loggable[f"efficiency/{category}_s"] = duration
 
     wall_waste = sum(
         efficiency_metrics.get(cat, 0.0) for cat in STEP_WINDOW_WALL_CLOCK_CATEGORIES
