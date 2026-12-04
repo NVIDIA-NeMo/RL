@@ -15,13 +15,12 @@
 
 import asyncio
 import dataclasses
-import logging
 import os
 import uuid
-from concurrent.futures import CancelledError
+from collections.abc import Mapping
 from concurrent.futures import Future as ConcurrentFuture
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -31,7 +30,9 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_free_port_local,
     _get_node_ip_local,
 )
+from nemo_rl.models.generation.disagg_layout import ROLES, Role
 from nemo_rl.models.generation.megatron.dynamo_config import DYNAMO_COMPONENT_BY_ROLE
+from nemo_rl.models.generation.megatron.megatron_worker import MegatronGenerationMixin
 
 if TYPE_CHECKING:
     from megatron.core.inference.contexts.dynamic_context import (
@@ -48,16 +49,46 @@ if TYPE_CHECKING:
     from nemo_rl.models.generation.megatron.token_capture import (
         TQMegatronTokenStager,
     )
+    from nemo_rl.models.policy import PolicyConfig
 
-LOGGER = logging.getLogger(__name__)
+
+def _role_from_generation_config(generation: Mapping[str, Any] | None) -> Role | None:
+    """The engine role ``MegatronDynamoGeneration`` wrote into ``generation``, if any.
+
+    ``generation`` may be absent or null: training-only workers (SFT, DPO)
+    carry no generation config and have no role.
+
+    Raises:
+        ValueError: For a role that is neither ``prefill`` nor ``decode``.
+    """
+    if not generation:
+        return None
+    role = generation.get("_disaggregation_role")
+    if role is None:
+        return None
+    if role not in ROLES:
+        raise ValueError(
+            "policy.generation._disaggregation_role must be 'prefill' or 'decode' when "
+            f"set, got {role!r}; MegatronDynamoGeneration sets it per engine"
+        )
+    return role
 
 
 def require_megatron_dynamo_integration() -> None:
     """Fail before model setup if this Megatron-LM cannot serve an engine behind Dynamo.
 
     The engine is only built at the first refit, after the model has loaded, so
-    a missing integration would otherwise surface late.
+    a missing integration would otherwise surface late. Two things are
+    checked: the Dynamo integration package, and an ``InferenceConfig`` with
+    ``disaggregation_role``, which every prefill/decode engine passes (a
+    decode engine uses it to drop the Mamba prefix-cache budget its KV
+    handoff refuses).
+
+    Raises:
+        RuntimeError: When either is missing.
     """
+    # Deferred: Megatron-LM is only importable on the workers, and the Dynamo
+    # integration only exists in recent Megatron-LM.
     try:
         import megatron.inference.integrations.dynamo.dynamic_engine  # noqa: F401
     except ImportError as e:
@@ -65,29 +96,31 @@ def require_megatron_dynamo_integration() -> None:
             "A Megatron engine behind Dynamo needs a Megatron-LM with the Dynamo "
             "integration (megatron.inference.integrations.dynamo)"
         ) from e
+    from megatron.core.inference.config import InferenceConfig
+
+    if "disaggregation_role" not in {
+        field.name for field in dataclasses.fields(InferenceConfig)
+    }:
+        raise RuntimeError(
+            "Megatron prefill/decode engines behind Dynamo need a Megatron-LM whose "
+            "InferenceConfig has disaggregation_role; this one is older. Use a "
+            "newer Megatron-LM or remove policy.generation.dynamo."
+        )
 
 
-class MegatronDynamoGenerationMixin:
+class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
     """Prefill/decode engine hooks for a Megatron worker served through Dynamo.
 
-    Hosted by ``MegatronDynamoPolicyWorker``, the worker class the policy picks
-    when ``generation._dynamo_role`` is set, so every override here applies
-    unconditionally; a worker without a role is a plain ``MegatronPolicyWorker``
-    and never sees this class. Compose it before ``MegatronGenerationMixin`` so
-    the overrides win. ``MegatronDynamoGeneration`` sets the role per engine;
-    it picks the state-handoff engine variant and its KV transfer agents.
+    Composed into ``MegatronPolicyWorkerImpl`` ahead of
+    ``MegatronGenerationMixin``, so every Megatron worker carries it. A worker
+    whose config has no ``generation._disaggregation_role`` (training, plain
+    inference) gets the plain behaviour: every override here falls back to
+    ``super()`` when the role is unset. ``MegatronDynamoGeneration`` sets the
+    role per engine; it picks the state-handoff engine variant and its KV
+    transfer agents.
 
-    Borrowed from ``MegatronGenerationMixin``:
-
-     - cfg: policy config (TypedDict).
-     - rank: global rank (used for logging).
-     - dynamic_inference_engine: the engine, once the first refit built it.
-     - coordinator_addr: the engine's coordinator address once it listens.
-     - _inference_loop: the engine's asyncio loop.
-     - _inference_engine_initialized: whether the engine is built.
-     - _start_inference_loop_thread(): starts the loop when it is not up yet.
-     - _token_capture_enabled: set once token capture is set up, which
-       set_rollout_weight_version checks.
+    Any further override of a ``MegatronGenerationMixin`` method must fall back
+    the same way; ``test_megatron_dynamo_worker_mixin`` lists the guarded ones.
 
     Token capture behind Dynamo installs none of the engine-side Megatron-LM
     hooks the base class does (``engine.prompt_preparer`` and
@@ -106,46 +139,51 @@ class MegatronDynamoGenerationMixin:
     _token_capture_enabled: bool
 
     @property
-    def _dynamo_role(self) -> str:
-        """``"prefill"`` or ``"decode"``: which half of the handoff this engine is."""
-        role = self.cfg["generation"].get("_dynamo_role")
-        if role is None:
-            raise RuntimeError(
-                "MegatronDynamoPolicyWorker needs policy.generation._dynamo_role; "
-                "MegatronDynamoGeneration sets it per engine"
-            )
-        return role
+    def _disaggregation_role(self) -> Role | None:
+        """``"prefill"`` or ``"decode"`` for an engine behind Dynamo; ``None`` otherwise."""
+        return _role_from_generation_config(self.cfg.get("generation"))
+
+    def _check_generation_requirements(self, config: "PolicyConfig") -> None:
+        # Before the model loads, not at the first refit that builds the engine.
+        if _role_from_generation_config(config.get("generation")) is not None:
+            require_megatron_dynamo_integration()
+        super()._check_generation_requirements(config)
 
     def _init_inference_engine_state(self) -> None:
         super()._init_inference_engine_state()
+        if self._disaggregation_role is None:
+            return
         # Set by attach_dynamo_events once the engine serves through a Megatron
         # Dynamo adapter.
         self._dynamo_event_reporter: Optional["EngineEventReporter"] = None
         # Rank zero only: the task serving this engine's Dynamo endpoint, once
         # start_dynamo_endpoint scheduled it on the inference loop.
         self._dynamo_endpoint_future: Optional[ConcurrentFuture] = None
-        # What start_dynamo_endpoint returned; kept so a repeat call and the
-        # owner's teardown read the same ports and handoff owner.
+        # What start_dynamo_endpoint returned; kept so a repeat call reads the
+        # same ports and handoff owner.
         self._dynamo_endpoint_metadata: Optional[dict[str, Any]] = None
         # Decode rank zero only: the stager setup_token_capture builds for
         # stage_dynamo_gym_call. Never attached to the engine.
         self._dynamo_gym_stager: Optional["TQMegatronTokenStager"] = None
 
     def _inference_config_overrides(self) -> dict[str, Any]:
+        role = self._disaggregation_role
+        if role is None:
+            return super()._inference_config_overrides()
         # Prefill and decode engines are separate process groups, so the
         # handoff must cross them; NIXL is the only transport that does. The
         # role sizes role-specific buffers: a decode context drops the Mamba
         # prefix cache that prefix_caching_mamba_gb gives prefill.
-        return {
-            "kv_transport_backend": "nixl",
-            "disaggregation_role": self._dynamo_role,
-        }
+        return {"kv_transport_backend": "nixl", "disaggregation_role": role}
 
     def _build_dynamic_inference_engine(
         self,
         controller: "TextGenerationController",
         context: "DynamicInferenceContext",
     ) -> "DynamicInferenceEngine":
+        role = self._disaggregation_role
+        if role is None:
+            return super()._build_dynamic_inference_engine(controller, context)
         # Prefill/decode behind Dynamo: the state-handoff engine pins prefill
         # blocks until decode releases them and imports them on decode.
         # Deferred: the Dynamo integration is optional (absent from older
@@ -158,10 +196,12 @@ class MegatronDynamoGenerationMixin:
         # Collective over the engine's model-parallel ranks. The Dynamo adapter
         # claims every handoff before decode reads it, so unclaimed prefill
         # offers may expire instead of staying pinned forever.
-        engine.setup_kv_transfer(role=self._dynamo_role, require_handoff_claim=True)
+        engine.setup_kv_transfer(role=role, require_handoff_claim=True)
         return engine
 
     def _coordinator_kwargs(self) -> dict[str, Any]:
+        if self._disaggregation_role is None:
+            return super()._coordinator_kwargs()
         # The peer role's engines connect to this coordinator from other
         # processes and nodes.
         return {"hostname": _get_node_ip_local()}
@@ -213,27 +253,9 @@ class MegatronDynamoGenerationMixin:
                 raise
             self._dynamo_event_reporter = reporter
 
-        asyncio.run_coroutine_threadsafe(_attach(), self._inference_loop).result()
-
-    def pinned_handoff_block_count(self) -> int:
-        """Prefill KV blocks still pinned for decode handoffs (0 without an engine).
-
-        Read on the inference loop: the engine pops entries from the pinned
-        block map there as decode releases them, so summing it from this thread
-        could see the map change size mid-iteration.
-        """
-        engine = self.dynamic_inference_engine
-        if engine is None or self._inference_loop is None:
-            return 0
-
-        async def _read() -> int:
-            return int(engine.pinned_handoff_block_count)
-
-        return asyncio.run_coroutine_threadsafe(_read(), self._inference_loop).result()
-
-    def dynamo_coordinator_address(self) -> Optional[str]:
-        """This engine's coordinator address once it is listening, else None."""
-        return self.coordinator_addr
+        loop = self._inference_loop
+        assert loop is not None, "the inference loop starts with the engine"
+        asyncio.run_coroutine_threadsafe(_attach(), loop).result()
 
     def start_dynamo_endpoint(
         self,
@@ -279,7 +301,12 @@ class MegatronDynamoGenerationMixin:
             RuntimeError: The engine is not built yet, or its endpoint already
                 stopped serving in this process.
         """
-        role = self._dynamo_role
+        role = self._disaggregation_role
+        if role is None:
+            raise RuntimeError(
+                "start_dynamo_endpoint needs policy.generation._disaggregation_role; "
+                "MegatronDynamoGeneration sets it per engine"
+            )
         endpoint_error = self.dynamo_endpoint_error()
         if endpoint_error is not None:
             raise RuntimeError(
@@ -319,8 +346,7 @@ class MegatronDynamoGenerationMixin:
             max_retries=None,
             excluded_ports=used,
         )
-        # A fresh owner per launch: prefill pins KV blocks per decode owner and
-        # releases them when that owner is attested gone.
+        # A fresh owner per launch: prefill pins KV blocks per decode owner.
         handoff_owner = uuid.uuid4().hex if role == "decode" else None
         # The Rust runtime reads these when the first Worker is constructed.
         os.environ.update({**manager_env, "DYN_SYSTEM_PORT": str(system_port)})
@@ -374,9 +400,9 @@ class MegatronDynamoGenerationMixin:
             # (it force-exits the process if that overruns its deadline).
             await Worker(engine, worker_config).run()
 
-        self._dynamo_endpoint_future = asyncio.run_coroutine_threadsafe(
-            _serve(), self._inference_loop
-        )
+        loop = self._inference_loop
+        assert loop is not None, "the inference loop starts with the engine"
+        self._dynamo_endpoint_future = asyncio.run_coroutine_threadsafe(_serve(), loop)
         print(
             f"[Rank {self.rank}] Dynamo {role} endpoint started: events on "
             f"tcp://{node_ip}:{event_port}, system port {system_port}",
@@ -396,7 +422,7 @@ class MegatronDynamoGenerationMixin:
 
         Returns:
             None before ``start_dynamo_endpoint`` or while the endpoint task
-            runs; ``"cancelled"`` after ``stop_dynamo_endpoint``; ``"exited"``
+            runs; ``"cancelled"`` when the task was cancelled; ``"exited"``
             when ``Worker.run`` returned; otherwise the ``repr`` of the
             exception the task raised.
         """
@@ -408,12 +434,6 @@ class MegatronDynamoGenerationMixin:
         error = future.exception()
         return "exited" if error is None else repr(error)
 
-    def dynamo_endpoint_metadata(self) -> Optional[dict[str, Any]]:
-        """What ``start_dynamo_endpoint`` returned on this rank, or None before it."""
-        if self._dynamo_endpoint_metadata is None:
-            return None
-        return dict(self._dynamo_endpoint_metadata)
-
     def _setup_openai_api_server(self) -> Optional[str]:
         """Start no server: NeMo-Gym calls the Dynamo frontend, never an engine.
 
@@ -421,8 +441,10 @@ class MegatronDynamoGenerationMixin:
         engines through Dynamo (``dynamo/megatron/adapter.py``), so the base
         class's per-engine Megatron-LM server, which would call this engine's
         coordinator directly and bypass the prefill/decode split, is not
-        started.
+        started. A worker without a role starts the base class's server.
         """
+        if self._disaggregation_role is None:
+            return super()._setup_openai_api_server()
         return None
 
     def dynamo_chat_spec(self) -> dict[str, Any]:
@@ -455,6 +477,10 @@ class MegatronDynamoGenerationMixin:
             NotImplementedError: For media capture, which these engines do not serve.
             RuntimeError: The engine is not built yet.
         """
+        if self._disaggregation_role is None:
+            return super().setup_token_capture(
+                dp_cfg, staging_partition, capture_media=capture_media
+            )
         if capture_media:
             raise NotImplementedError(
                 "Megatron engines behind Dynamo serve text prompts only"
@@ -465,7 +491,7 @@ class MegatronDynamoGenerationMixin:
                 "Megatron token capture requires an initialized inference engine"
             )
         self._token_capture_enabled = True
-        if self._dynamo_role != "decode" or not engine.is_mp_coordinator:
+        if self._disaggregation_role != "decode" or not engine.is_mp_coordinator:
             return None
         if self._dynamo_gym_stager is not None:
             return None
@@ -519,98 +545,6 @@ class MegatronDynamoGenerationMixin:
             # dataclass fields do.
             policy_epoch=final_record.get("policy_epoch"),
         )
-
-    def stop_dynamo_endpoint(self) -> None:
-        """Cancel the Dynamo endpoint task and stop the engine's event reporter.
-
-        Cancelling drops Dynamo's ``Worker.run`` without its graceful path: no
-        request drain and no adapter cleanup. The engine's discovery entry
-        lapses when this process exits, so callers stop the engine next. The
-        stopped task stays recorded, so a later start is refused.
-        """
-        future = self._dynamo_endpoint_future
-        if future is not None:
-            future.cancel()
-        # Only rank zero's reporter runs a thread; stopping it closes the
-        # socket to the adapter.
-        reporter = self._dynamo_event_reporter
-        self._dynamo_event_reporter = None
-        if reporter is not None:
-            reporter.stop()
-
-    def confirm_decode_terminated(
-        self, coordinator_addresses: list[str], owner: str, timeout_s: float
-    ) -> bool:
-        """Tell every prefill coordinator that a decode owner is gone for good.
-
-        Runs Megatron-LM's handoff-recovery hook on the inference loop (started
-        here if it is not up yet) so the prefill engines release the KV blocks
-        pinned for ``owner``. Megatron-LM requires that every rank of that
-        decode engine has exited and cannot restart. ``MegatronDynamoGeneration``
-        calls this at shutdown once the decode engine's endpoint task is
-        cancelled and its workers' kill has been issued, not awaited, which is
-        safe only because the prefill engines stop right after; a live
-        replacement of a decode engine must wait for its actors to exit first.
-        The hook does not retry an unreachable coordinator; callers that need
-        the release to land retry this call.
-
-        Every coordinator is attested concurrently, so one unreachable
-        coordinator does not keep the others from releasing their pins.
-
-        Args:
-            coordinator_addresses: The prefill engines' coordinator addresses.
-            owner: The decode engine's handoff owner, from its endpoint metadata.
-            timeout_s: Bound on each coordinator's attestation; the whole call
-                gives up and returns False shortly after it.
-
-        Returns:
-            True when every coordinator accepted the attestation, or there was
-            none to attest to; False (after logging each failure) when any
-            call failed or the wait ran out.
-        """
-        if not coordinator_addresses:
-            return True
-        if self._inference_loop is None:
-            self._start_inference_loop_thread()
-        # Deferred: ships only with the Megatron-LM versions that carry the
-        # Dynamo integration.
-        from megatron.inference.integrations.dynamo.handoff_recovery import (
-            confirm_terminated,
-        )
-
-        async def _attest() -> list[Any]:
-            return await asyncio.gather(
-                *(
-                    confirm_terminated(address, owner, timeout=timeout_s)
-                    for address in coordinator_addresses
-                ),
-                return_exceptions=True,
-            )
-
-        future = asyncio.run_coroutine_threadsafe(_attest(), self._inference_loop)
-        try:
-            results = future.result(timeout=timeout_s + 5.0)
-        except (TimeoutError, CancelledError):
-            # Per-coordinator failures come back in results; only the wait
-            # running out or the loop cancelling the task lands here.
-            LOGGER.exception(
-                "handoff recovery for decode owner %s did not finish on %s",
-                owner,
-                coordinator_addresses,
-            )
-            future.cancel()
-            return False
-        failed = False
-        for address, result in zip(coordinator_addresses, results, strict=True):
-            if isinstance(result, BaseException):
-                failed = True
-                LOGGER.error(
-                    "handoff recovery for decode owner %s failed on %s",
-                    owner,
-                    address,
-                    exc_info=result,
-                )
-        return not failed
 
     def _start_dynamo_event_reporter(
         self, parent_event_address: str

@@ -60,7 +60,7 @@ GENERATION = {
     "val_top_p": 1.0,
     "val_top_k": None,
     "stop_token_ids": None,
-    "_dynamo_role": "decode",
+    "_disaggregation_role": "decode",
     "mcore_generation_config": {
         "expose_http_server": True,
         "parsers": [],

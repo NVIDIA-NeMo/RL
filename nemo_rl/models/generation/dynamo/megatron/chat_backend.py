@@ -252,7 +252,7 @@ class MegatronRenderer:
             admission=admission,
             serving_admission=serving_admission,
             verify_retained_media=verify_retained_media,
-            multimodal=None,
+            has_media=False,
             request={key: value for key, value in body.items() if key != "messages"},
             request_max_tokens=request_max_tokens,
             reasoning_ended=None,

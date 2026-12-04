@@ -47,6 +47,7 @@ from vllm.exceptions import GracefulHTTPError, VLLMClientError, VLLMValidationEr
 
 from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.models.generation import gym_prompt
+from nemo_rl.models.generation.capture_context import SystemMessageReordered
 from nemo_rl.models.generation.gym_prompt import PreparedPrompt, RenderedPrompt
 from nemo_rl.models.generation.prefix_recovery.restore import (
     _classify_restored_prefix_terminal,
@@ -436,9 +437,9 @@ def error_reply(error: Exception) -> Optional[ErrorReply]:
     message = str(error)
     # Gym detects a context overflow by this text.
     overflow = "maximum context length" in message
-    if isinstance(error, MediaCaptureRejected):
+    if isinstance(error, (MediaCaptureRejected, SystemMessageReordered)):
         # First, since it is a ValueError too. A stable code lets Gym and the
-        # worker log tell a retained-media re-tile from an engine error.
+        # worker log distinguish a capture refusal from an engine error.
         return ErrorReply(
             status=400,
             message=message,

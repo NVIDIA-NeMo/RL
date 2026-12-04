@@ -17,27 +17,26 @@
 from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
 
 from nemo_rl.models.generation import (
     configure_generation_config,
     resolve_generation_class,
 )
+from nemo_rl.models.generation.disagg_layout import plan_engines, resolve_disagg_layout
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationInterface
 from nemo_rl.models.generation.megatron import MegatronGeneration
-from nemo_rl.models.generation.megatron.dynamo_generation import (
-    MegatronDynamoGeneration,
-)
+from nemo_rl.models.generation.megatron.config import merged_inference_megatron_cfg
 from nemo_rl.models.generation.megatron.dynamo_config import (
-    MegatronDynamoCfg,
-    disaggregation_cfg,
-    dynamo_enabled,
-    engine_roles,
     engine_width,
     engine_widths,
-    megatron_dynamo_cfg,
-    replica_width,
+    plan_megatron_engines,
+    reject_megatron_dynamo_outside_single_controller,
+    role_overrides,
     validate_megatron_dynamo_generation,
+)
+from nemo_rl.models.generation.megatron.dynamo_generation import (
+    MegatronDynamoGeneration,
 )
 
 pytestmark = pytest.mark.mcore
@@ -56,8 +55,11 @@ MEGATRON_POLICY = {
 }
 
 
-def _megatron_config(**overrides) -> dict:
-    """A ``backend: megatron`` generation config serving P/D engines behind Dynamo."""
+def _megatron_config(prefill_engine=None, decode_engine=None, **overrides) -> dict:
+    """A ``backend: megatron`` generation config serving P/D engines behind Dynamo.
+
+    ``prefill_engine`` / ``decode_engine`` go into ``mcore_generation_config``.
+    """
     config = {
         "backend": "megatron",
         "dynamo": True,
@@ -76,6 +78,12 @@ def _megatron_config(**overrides) -> dict:
         },
         "colocated": {"enabled": False},
     }
+    for key, value in (
+        ("prefill_engine", prefill_engine),
+        ("decode_engine", decode_engine),
+    ):
+        if value is not None:
+            config["mcore_generation_config"][key] = value
     config.update(overrides)
     return config
 
@@ -113,46 +121,29 @@ def test_dynamo_enabled_reads_the_flag(generation_cfg, expected) -> None:
     assert dynamo_enabled(generation_cfg) is expected
 
 
-def test_dynamo_cfg_defaults_and_rejects_unknown_keys() -> None:
-    cfg = megatron_dynamo_cfg({})
-    assert cfg == MegatronDynamoCfg()
-    assert cfg.frontend_args.router_mode == "kv" and cfg.request_timeout_s is None
-    # The managed runtime reads these for every backend's frontend.
-    assert cfg.frontend_args.render_workers == 8
-    assert cfg.frontend_args.session_affinity_ttl_secs is None
-    assert cfg.frontend_args.num_frontends == 1 and cfg.frontend_args.extra_env == {}
-    assert cfg.role_overrides("prefill") == {} and cfg.role_overrides("decode") == {}
-    with pytest.raises(ValidationError, match="extra_forbidden"):
-        megatron_dynamo_cfg({"dynamo_cfg": {"engine": "megatron"}})
-    with pytest.raises(ValidationError, match="extra_forbidden"):
-        megatron_dynamo_cfg(
-            {"dynamo_cfg": {"decode_engine": {"context_parallel_size": 2}}}
+def test_role_overrides_are_empty_by_default() -> None:
+    config = _megatron_config()
+    assert role_overrides(config, "prefill") == {}
+    assert role_overrides(config, "decode") == {}
+
+
+def test_role_layouts_never_reach_megatron_cfg() -> None:
+    policy = _policy(
+        _megatron_config(
+            prefill_engine={"tensor_model_parallel_size": 4},
+            decode_engine={"tensor_model_parallel_size": 1},
         )
-
-
-def test_frontend_args_reject_power_of_two_and_zero_frontends() -> None:
-    # Dynamo 1.8 dropped the power-of-two router.
-    with pytest.raises(ValidationError, match="literal_error"):
-        megatron_dynamo_cfg(
-            {"dynamo_cfg": {"frontend_args": {"router_mode": "power-of-two"}}}
-        )
-    with pytest.raises(ValidationError, match="greater_than"):
-        megatron_dynamo_cfg({"dynamo_cfg": {"frontend_args": {"num_frontends": 0}}})
-
-
-@pytest.mark.parametrize("size", [0, -2])
-@pytest.mark.parametrize(
-    "key", ["tensor_model_parallel_size", "pipeline_model_parallel_size"]
-)
-def test_engine_layout_overrides_must_be_positive(key, size) -> None:
-    with pytest.raises(ValidationError, match="greater_than"):
-        megatron_dynamo_cfg({"dynamo_cfg": {"prefill_engine": {key: size}}})
+    )
+    merged = merged_inference_megatron_cfg(policy)  # type: ignore[arg-type]
+    assert "prefill_engine" not in merged and "decode_engine" not in merged
+    assert merged["tensor_model_parallel_size"] == 2
 
 
 @pytest.mark.parametrize("backend", ["sglang", "trtllm", "dynamo"])
 def test_dynamo_switch_is_refused_for_backends_without_a_dynamo_path(backend) -> None:
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
     with pytest.raises(ValueError, match=f"does not apply to backend='{backend}'"):
-        resolve_generation_class({"backend": backend, "dynamo": True})
+        configure_generation_config({"backend": backend, "dynamo": True}, tokenizer)
 
 
 def test_dynamo_switch_resolves_to_the_sibling_class() -> None:
@@ -180,13 +171,26 @@ def test_engines_take_their_width_from_the_policy_layout() -> None:
     policy["generation"]["mcore_generation_config"]["tensor_model_parallel_size"] = 4
     widths = engine_widths(policy)
     assert widths == {"prefill": 4, "decode": 4}
-    disaggregation = disaggregation_cfg(policy["generation"])
-    assert replica_width(disaggregation, widths) == 12
-    assert (
-        engine_roles(disaggregation, 24, widths) == ["prefill", "decode", "decode"] * 2
+    layout = resolve_disagg_layout(policy["generation"])
+    roles, engine_gpus, replicas = plan_engines(
+        24,
+        layout=layout,
+        aggregated_width=4,
+        prefill_width=4,
+        decode_width=4,
+        backend_cfg_key="mcore_generation_config",
     )
-    with pytest.raises(ValueError, match="not a multiple of one replica's 12 GPUs"):
-        engine_roles(disaggregation, 16, widths)
+    assert roles == ["prefill", "decode", "decode"] * 2
+    assert engine_gpus == [4] * 6 and replicas == 2
+    with pytest.raises(ValueError, match="replica width 12 GPUs"):
+        plan_engines(
+            16,
+            layout=layout,
+            aggregated_width=4,
+            prefill_width=4,
+            decode_width=4,
+            backend_cfg_key="mcore_generation_config",
+        )
 
 
 @pytest.mark.parametrize(
@@ -210,23 +214,34 @@ def test_prefill_and_decode_may_differ_in_layout(
     prefill, decode, expected_widths, roles_for_gpus
 ) -> None:
     """Each role's width is the shared layout with its own overrides applied."""
-    generation = _megatron_config(
-        dynamo_cfg={"prefill_engine": prefill, "decode_engine": decode}
-    )
-    cfg = megatron_dynamo_cfg(generation)
-    assert cfg.role_overrides("prefill") == prefill
-    assert cfg.role_overrides("decode") == decode
+    generation = _megatron_config(prefill_engine=prefill, decode_engine=decode)
+    assert role_overrides(generation, "prefill") == prefill
+    assert role_overrides(generation, "decode") == decode
     policy = _policy(generation)
     widths = engine_widths(policy)
     assert widths == expected_widths
-    disaggregation = disaggregation_cfg(generation)
     replica = expected_widths["prefill"] + 2 * expected_widths["decode"]
-    assert replica_width(disaggregation, widths) == replica
-    assert engine_roles(disaggregation, roles_for_gpus, widths) == [
-        "prefill",
-        "decode",
-        "decode",
-    ] * (roles_for_gpus // replica)
+    roles, _, _ = plan_engines(
+        roles_for_gpus,
+        layout=resolve_disagg_layout(generation),
+        aggregated_width=1,
+        prefill_width=widths["prefill"],
+        decode_width=widths["decode"],
+        backend_cfg_key="mcore_generation_config",
+    )
+    assert roles == ["prefill", "decode", "decode"] * (roles_for_gpus // replica)
+
+
+def test_plan_megatron_engines_lists_each_engine_in_replica_order() -> None:
+    """One (role, width) per engine: each replica's prefill engines, then its decode."""
+    generation = _megatron_config(prefill_engine={"tensor_model_parallel_size": 4})
+    policy = _policy(generation)
+    # Replica: 1 prefill x 4 + 2 decode x 2 = 8 GPUs; 16 GPUs hold two.
+    roles, widths = plan_megatron_engines(policy, 16)
+    assert roles == ["prefill", "decode", "decode"] * 2
+    assert widths == [4, 2, 2] * 2
+    with pytest.raises(ValueError, match=r"replica width 8 GPUs .* 12 inference GPUs"):
+        plan_megatron_engines(policy, 12)
 
 
 @pytest.mark.parametrize(
@@ -249,7 +264,7 @@ def test_prefill_and_decode_may_differ_in_layout(
         pytest.param(
             {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 2},
             {"tensor_model_parallel_size": 1},
-            r"decode engines .*dynamo_cfg\.decode_engine",
+            r"decode engines .*mcore_generation_config\.decode_engine",
             id="decode_override_too_narrow",
         ),
         # Expert TP counts toward the expert grid too, and PP multiplies both grids.
@@ -268,7 +283,7 @@ def test_prefill_and_decode_may_differ_in_layout(
 )
 def test_engine_width_must_hold_the_expert_parallel_grid(layout, decode, match) -> None:
     """MCore needs the engine's ranks divisible by ETP x EP x PP; refuse otherwise."""
-    generation = _megatron_config(dynamo_cfg={"decode_engine": decode})
+    generation = _megatron_config(decode_engine=decode)
     generation["mcore_generation_config"].update(layout)
     policy = _policy(generation)
 
@@ -325,6 +340,21 @@ def test_engine_width_must_hold_the_expert_parallel_grid(layout, decode, match) 
             ),
             "persist",
             id="kv_cache_mode",
+        ),
+        pytest.param(
+            _set("disaggregation", "num_prefill_engines", value=0),
+            "at least one prefill and one decode",
+            id="zero_prefill",
+        ),
+        pytest.param(
+            _set("disaggregation", "frontend_tokenize", value=True),
+            "frontend_tokenize false",
+            id="frontend_tokenize",
+        ),
+        pytest.param(
+            _set("real_quant", value=True),
+            "real_quant is not supported",
+            id="real_quant",
         ),
     ],
 )
@@ -384,6 +414,7 @@ def _master_config(generation: dict) -> SimpleNamespace:
         policy=_policy(generation),
         env={"should_use_nemo_gym": False},
         token_capture=SimpleNamespace(enabled=False),
+        data_plane={"backend": "simple"},
         async_rl=SimpleNamespace(
             recompute_kv_cache_after_weight_updates=False,
             generation_fleet_health=SimpleNamespace(enabled=False),
@@ -408,7 +439,11 @@ def test_a_user_supplied_engine_role_is_refused_by_both_classes(dynamo) -> None:
     run, so the role is caught with Dynamo on and off; the derived per-engine
     configs that carry a role never pass through validate_settings.
     """
-    generation = {**_megatron_config(), "dynamo": dynamo, "_dynamo_role": "prefill"}
+    generation = {
+        **_megatron_config(),
+        "dynamo": dynamo,
+        "_disaggregation_role": "prefill",
+    }
     with pytest.raises(ValueError, match="set per engine by MegatronDynamoGeneration"):
         resolve_generation_class(generation).validate_settings(
             _master_config(generation)
@@ -425,3 +460,82 @@ def test_megatron_generation_refuses_router_replay_behind_dynamo() -> None:
         match="router_replay.enabled must be false when policy.generation.dynamo=true",
     ):
         resolve_generation_class(generation).validate_settings(master_config)
+
+
+def test_megatron_generation_refuses_quantization_behind_dynamo() -> None:
+    generation = _megatron_config()
+    master_config = _master_config(generation)
+    master_config.policy["quant_cfg"] = {"algorithm": "fp8"}
+    with pytest.raises(
+        ValueError,
+        match="policy.quant_cfg must be unset when policy.generation.dynamo=true",
+    ):
+        resolve_generation_class(generation).validate_settings(master_config)
+
+
+def test_megatron_generation_refuses_disaggregation_without_dynamo() -> None:
+    """Only the Dynamo fleet reads the block; without it the run would serve
+    plain aggregated engines."""
+    generation = _megatron_config(dynamo=False)
+    with pytest.raises(ValueError, match="requires policy.generation.dynamo=true"):
+        MegatronGeneration.validate_settings(_master_config(generation))
+
+
+@pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
+def test_megatron_generation_refuses_role_layouts_without_dynamo(role_key) -> None:
+    """Only engines behind Dynamo read the per-role layouts; without it they
+    would be dropped and the run would use the shared layout."""
+    generation = _megatron_config(
+        dynamo=False, **{role_key: {"tensor_model_parallel_size": 8}}
+    )
+    generation["disaggregation"]["enabled"] = False
+    with pytest.raises(ValueError, match="ignored without it"):
+        MegatronGeneration.validate_settings(_master_config(generation))
+
+
+@pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
+def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(role_key) -> None:
+    """Legacy entrypoints never run ``validate_settings``; without this check the
+    per-role layouts would be dropped and the run would use the shared layout."""
+    generation = _megatron_config(
+        dynamo=False, **{role_key: {"tensor_model_parallel_size": 8}}
+    )
+    with pytest.raises(ValueError, match="ignored without it"):
+        reject_megatron_dynamo_outside_single_controller(generation)
+
+
+def test_dynamo_cfg_is_the_shared_dynamo_schema() -> None:
+    """Megatron reads the same ``dynamo_cfg`` block as vLLM, Gym fields included."""
+    validate_megatron_dynamo_generation(
+        _megatron_config(
+            dynamo_cfg={
+                "request_timeout_s": 30.0,
+                "frontend_args": {
+                    "session_affinity_ttl_secs": 600,
+                    "render_workers": 2,
+                },
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="extra_forbidden|Extra inputs"):
+        validate_megatron_dynamo_generation(_megatron_config(dynamo_cfg={"bogus": 1}))
+
+
+def test_nvlink_domain_span_is_the_widest_engine() -> None:
+    """The router pairs prefill and decode engines across the whole fleet, so
+    only one engine needs NVLink, not a whole replica."""
+    policy = _policy(
+        _megatron_config(
+            prefill_engine={"tensor_model_parallel_size": 4},
+            decode_engine={"tensor_model_parallel_size": 1},
+        )
+    )
+    assert MegatronGeneration.nvlink_domain_span(policy) == 4  # type: ignore[arg-type]
+    # Decode wider than prefill: the span must follow the wider role.
+    wide_decode = _policy(
+        _megatron_config(
+            prefill_engine={"tensor_model_parallel_size": 1},
+            decode_engine={"tensor_model_parallel_size": 4},
+        )
+    )
+    assert MegatronGeneration.nvlink_domain_span(wide_decode) == 4  # type: ignore[arg-type]

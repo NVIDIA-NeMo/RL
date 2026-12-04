@@ -162,7 +162,12 @@ def modules(monkeypatch):
     )
     module("dynamo.common.backend.publisher", KvEventSource=object)
     module("dynamo.llm", PythonAsyncEngine=object)
-    module("dynamo.llm.exceptions", HttpError=_HttpError, InvalidArgument=ValueError)
+    module(
+        "dynamo.llm.exceptions",
+        HttpError=_HttpError,
+        InvalidArgument=ValueError,
+        RoutedEngineError=RuntimeError,
+    )
     for name in (
         "megatron.inference",
         "megatron.inference.integrations",

@@ -88,8 +88,8 @@ class RenderedCall:
     admission: Any
     serving_admission: Any
     verify_retained_media: bool
-    # The rendered engine input's multimodal part (pickled), or None for text.
-    multimodal: Optional[bytes]
+    # Whether the call has media, which the engine then processes itself.
+    has_media: bool
     # The chat request as rendered (parsers may adjust it), without messages:
     # the engine builds its SamplingParams from it, as the native server does.
     request: dict[str, Any]
