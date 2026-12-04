@@ -3652,8 +3652,14 @@ def compute_and_apply_seq_logprob_error_masking(
                 raise ValueError("row_owner must be an int64 index per sample")
             # Only generated tokens owned by this rollout contribute. Use the
             # narrowed diagnostic mask above so unsupported tokens cannot dilute
-            # the pooled error when top-k/top-p filtering is enabled.
-            counts = (token_mask * sample_mask.unsqueeze(-1)).sum(dim=-1)
+            # the pooled error when top-k/top-p filtering is enabled. Tokens
+            # count once, as in compute_seq_logprob_errors, whatever a row's
+            # sample weight.
+            counts = (
+                ((token_mask > 0) & (sample_mask.unsqueeze(-1) > 0))
+                .sum(dim=-1)
+                .to(seq_mult_prob_error.dtype)
+            )
             counts = torch.where(row_owner >= 0, counts, 0.0)
             owners, inverse = torch.unique(row_owner, return_inverse=True)
             error_sums = counts.new_zeros(owners.numel()).scatter_add_(

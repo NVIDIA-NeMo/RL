@@ -300,12 +300,16 @@ def compute_seq_logprob_errors(
     Inputs must already be aligned to predicted tokens (without the first
     input token). Padding and previously masked samples do not participate.
     Nonfinite errors on valid tokens fail any finite threshold.
+
+    Every participating token counts once: a sample weight (a dataset
+    ``loss_multiplier`` other than 1) scales a row's loss, not its mismatch, so
+    it must not enter the exponent and turn exp(|delta|) into exp(w * |delta|).
     """
-    mask = token_mask * sample_mask.unsqueeze(-1)
+    mask = (token_mask > 0) & (sample_mask.unsqueeze(-1) > 0)
     counts = mask.sum(dim=-1)
     valid = counts > 0
-    error = torch.where(mask.bool(), (generation_logprobs - policy_logprobs).abs(), 0.0)
-    errors = (torch.exp(error * mask) * mask).sum(dim=-1) / counts.clamp(min=1)
+    error = torch.where(mask, (generation_logprobs - policy_logprobs).abs(), 0.0)
+    errors = torch.where(mask, torch.exp(error), 0.0).sum(dim=-1) / counts.clamp(min=1)
     return errors, valid
 
 

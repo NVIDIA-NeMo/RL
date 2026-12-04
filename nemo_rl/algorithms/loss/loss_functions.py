@@ -1196,8 +1196,11 @@ class ClippedPGLossFn(LossFunction):
             metric_tensors["token_abs_logprob_error"] = masked_mean(
                 lp_error, mask, global_normalization_factor=global_valid_toks
             )
+            # The mask weights the mean; it must not scale the exponent, or a
+            # sample weight w would report exp(w * |delta|). Zero masked-out
+            # errors first: an overflowing exp there would make inf * 0 = NaN.
             metric_tensors["token_mult_prob_error"] = masked_mean(
-                torch.exp(lp_error * mask),
+                torch.exp(torch.where(mask.bool(), lp_error, 0.0)),
                 mask,
                 global_normalization_factor=global_valid_toks,
             )
