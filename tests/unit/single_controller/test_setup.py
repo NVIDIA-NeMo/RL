@@ -4343,7 +4343,7 @@ def test_forest_router_is_validated_before_rollout_manager(
             ]
     if forest_training:
         trainer.worker_group.run_all_workers_single_data.assert_called_once_with(
-            "validate_forest_execution_padding"
+            "configure_forest_router_padding"
         )
     else:
         trainer.worker_group.run_all_workers_single_data.assert_not_called()
@@ -4426,7 +4426,7 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     assert actor_args.forest_step_row_multiple == 3
     for consumer in (trainer, value):
         consumer.worker_group.run_all_workers_single_data.assert_called_once_with(
-            "validate_forest_execution_padding"
+            "configure_forest_router_padding"
         )
 
 

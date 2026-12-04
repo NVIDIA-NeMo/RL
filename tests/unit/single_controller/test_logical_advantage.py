@@ -49,7 +49,11 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import GROUP_ID_TAG
+from nemo_rl.data_plane.schema import (
+    DP_VALUE_TRAIN_FIELDS,
+    GROUP_ID_TAG,
+    ROUTER_EXCLUDED_ROWS,
+)
 from tests.unit.single_controller.test_advantage_stage import _InlineActor, _RowStore
 
 
@@ -112,6 +116,9 @@ def _batch(
             "total_reward": torch.tensor(rewards),
             "token_mask": torch.tensor([[0.0, 1.0, 1.0]] * n),
             "sample_mask": torch.ones(n),
+            ROUTER_EXCLUDED_ROWS: torch.tensor(
+                [tag["is_execution_padding"] for tag in tags], dtype=torch.bool
+            ),
             "mask_sample": torch.zeros(n, dtype=torch.bool),
             "truncated": torch.zeros(n, dtype=torch.bool),
         },
@@ -1101,6 +1108,13 @@ def test_forest_step_padding_copies_rows_once_per_batch() -> None:
     assert none is None and unpadded.size == 5
 
 
+def test_forest_step_padding_copies_are_router_excluded() -> None:
+    meta, _, pad_meta, store = _step_padded()
+    for pad_id in pad_meta.sample_ids:
+        assert store.rows[pad_id][ROUTER_EXCLUDED_ROWS].all()
+    assert not store.rows[meta.sample_ids[-1]][ROUTER_EXCLUDED_ROWS].any()
+
+
 def test_forest_step_padding_whitening_excludes_padding_copies() -> None:
     _, padded, _, store = _step_padded()
     data = store.get_samples(sample_ids=padded.sample_ids, select_fields=padded.fields)
@@ -1146,10 +1160,17 @@ def test_critic_takes_every_forest_row_as_one_step(forest: bool) -> None:
     ctrl._value.train_from_meta.return_value = {}
     ctrl._value_loss_fn = object()
     ctrl._algo_cfg = SimpleNamespace(value_training_mode="whole_batch")
+    ctrl._forest_train_fields = (ROUTER_EXCLUDED_ROWS,) if forest else ()
     asyncio.run(ctrl._value_train_epochs([meta], num_epochs=2))
     calls = ctrl._value.train_from_meta.call_args_list
     assert len(calls) == 2
     assert {call.kwargs["gbs"] for call in calls} == {meta.size if forest else None}
+    # Forest critics fetch the rows their routers must not count.
+    assert {call.kwargs["train_fields"] for call in calls} == {
+        (*DP_VALUE_TRAIN_FIELDS, ROUTER_EXCLUDED_ROWS)
+        if forest
+        else DP_VALUE_TRAIN_FIELDS
+    }
 
 
 @pytest.mark.parametrize("filtering", [False, True])
