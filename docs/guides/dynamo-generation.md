@@ -49,6 +49,32 @@ With `telemetry.vllm_native_tracing` on, NeMo RL also turns on Dynamo's trace ex
 
 The etcd and nats-server binaries are found in `NEMO_RL_DYNAMO_BIN_DIR` when it is set (the image sets it to `/opt/dynamo/bin`), and on `PATH` otherwise.
 
+### Size frontend workers and history caches
+
+These settings address different sources of frontend work:
+
+| Setting under `frontend_args` | When to tune it | How it interacts with the history cache |
+|---|---|---|
+| `render_workers` | Increase when profiling shows rendering or reply parsing waiting for available CPU workers, and CPU cores and memory are available | Render workers use the frontend's shared history cache; adding workers does not increase its capacity or remove history-cache misses |
+| `num_frontends` | Increase when a frontend is a bottleneck and generation nodes have resources for additional frontends | Each frontend has its own history cache. Distributing sessions can reduce the active histories per cache, but session affinity does not guarantee equal load |
+| `prefix_cache_max_entries` | Increase when profiling or temporary instrumentation shows history eviction followed by repeated TQ prefix reads and reconstruction | Size for interleaved history entries per frontend, not just engine or rollout counts: later turns can leave multiple entries per rollout. A lower capacity, including 256, may suffice with fewer active histories per frontend |
+
+For a deployment serving many concurrent multi-turn sessions across several engines, the following is a starting point for measurement, not a universal recommendation or a change to the worker/frontend defaults:
+
+```yaml
+policy:
+  generation:
+    dynamo_cfg:
+      frontend_args:
+        num_frontends: 2
+        render_workers: 16
+        prefix_cache_max_entries: 4096
+```
+
+This starts 32 render processes in total, with 4096 history entries per frontend, not per render process. Budget CPU cores and memory for the render processes as well as the cached histories; history memory grows with token length, so an entry limit is not a byte limit. This CPU token-history cache is separate from vLLM's GPU KV cache and does not set the model's context length.
+
+Compare one setting at a time against a fixed workload and measure rollout wait, CPU usage, host memory, TQ prefix-read time, and history-cache misses/evictions using profiling or temporary instrumentation. The frontend queued/inflight metrics above do not by themselves identify a rendering or cache bottleneck. More render workers do not establish that a larger history cache is unnecessary; more frontends may reduce the capacity needed in each cache. Select the capacity from those measurements; the example does not establish a standalone throughput gain from increasing it.
+
 ## Which requests go through the frontend
 
 | Request | Path |
