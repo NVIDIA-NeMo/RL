@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import math
 import os
+import weakref
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -140,6 +142,112 @@ def _mock_policy_generation() -> MagicMock:
     policy_generation.weight_synchronizer.is_stale = True
     policy_generation.weight_synchronizer.sync_weights.return_value = {}
     return policy_generation
+
+
+def test_train_data_log_writes_off_the_loop_and_completes_before_close():
+    """The jsonl of a step is written on the log's thread; close() waits for the last file."""
+    write_started, release_write = Event(), Event()
+    written = []
+
+    class SlowLogger:
+        def log_batched_dict_as_jsonl(self, to_log, filename):
+            write_started.set()
+            assert release_write.wait(timeout=10.0)
+            written.append((filename, to_log))
+
+    log = grpo_mod._TrainDataLog(SlowLogger())
+    log.submit(lambda: {"rewards": [1.0]}, "train_data_step1.jsonl")
+    assert write_started.wait(timeout=10.0) and written == []
+    release_write.set()
+    log.close()
+    assert written == [("train_data_step1.jsonl", {"rewards": [1.0]})]
+
+    def failing_build():
+        raise ValueError("bad row")
+
+    log = grpo_mod._TrainDataLog(SlowLogger())
+    log.submit(failing_build, "train_data_step2.jsonl")
+    with pytest.raises(ValueError, match="bad row"):
+        log.close()
+
+
+def _train_data_log_inputs():
+    train_data = BatchedDataDict(
+        {
+            "input_ids": torch.tensor([[1, 2]]),
+            "token_mask": torch.tensor([[0, 1]]),
+            "sample_mask": torch.tensor([1.0]),
+            "advantages": torch.tensor([[0.0, 0.5]]),
+            "generation_logprobs": torch.tensor([[0.0, -0.25]]),
+            "prev_logprobs": torch.tensor([[0.0, -0.75]]),
+            "reference_policy_logprobs": torch.zeros(1, 2),
+        }
+    )
+    repeated_batch = BatchedDataDict(
+        {
+            "attribution_key": ["a"],
+            "total_reward": torch.tensor([0.5]),
+            "message_log": [[{"role": "user", "content": "text"}]],
+        }
+    )
+    return train_data, repeated_batch
+
+
+def test_async_train_data_log_matches_the_inline_payload():
+    """The rows written off the loop hold what the loop wrote inline, in its order."""
+    train_data, repeated_batch = _train_data_log_inputs()
+    rows = grpo_mod._async_train_data_log_rows(
+        repeated_batch=repeated_batch,
+        train_data=train_data,
+        content=["text"],
+        rewards=torch.tensor([0.5]),
+        input_lengths=torch.tensor([2]),
+    )()
+    assert rows == {
+        "attribution_key": ["a"],
+        "content": ["text"],
+        "rewards": [0.5],
+        "input_lengths": [2],
+        "token_ids": [[1, 2]],
+        "token_loss_mask": [[0, 1]],
+        "sample_loss_mask": [1.0],
+        "advantages": [[0.0, 0.5]],
+        "generation_logprobs": [[0.0, -0.25]],
+        "prev_logprobs": [[0.0, -0.75]],
+    }
+    assert list(rows) == [
+        "attribution_key",
+        "content",
+        "rewards",
+        "input_lengths",
+        "token_ids",
+        "token_loss_mask",
+        "sample_loss_mask",
+        "advantages",
+        "generation_logprobs",
+        "prev_logprobs",
+    ]
+
+
+def test_pending_train_data_log_keeps_only_the_logged_tensors_alive():
+    """A write still pending holds the logged fields, not the step's batches."""
+    train_data, repeated_batch = _train_data_log_inputs()
+    batches = [weakref.ref(train_data), weakref.ref(repeated_batch)]
+    unlogged = weakref.ref(train_data["reference_policy_logprobs"])
+    logged = weakref.ref(train_data["prev_logprobs"])
+    build = grpo_mod._async_train_data_log_rows(
+        repeated_batch=repeated_batch,
+        train_data=train_data,
+        content=["text"],
+        rewards=repeated_batch["total_reward"],
+        input_lengths=torch.tensor([2]),
+    )
+    del train_data, repeated_batch
+    gc.collect()
+    assert [batch() for batch in batches] == [None, None]
+    assert unlogged() is None
+    assert logged() is not None
+    assert build()["prev_logprobs"] == [[0.0, -0.75]]
 
 
 def test_save_async_replay_buffer_checkpoint(tmp_path):
@@ -2066,6 +2174,59 @@ def test_async_grpo_propagates_generation_setup_failure(
 
     assert "start_collection" not in collector_events
     mock_grpo_components["policy"].train.assert_not_called()
+
+
+@pytest.mark.parametrize("collector_fails", [False, True])
+def test_async_grpo_tears_down_before_a_failed_train_data_write(
+    mock_grpo_components, collector_fails
+):
+    """A failed last train data write raises after teardown and gives way to the run's own error."""
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 1
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    master_config.grpo.use_dynamic_sampling = False
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    expected = (
+        pytest.raises(RuntimeError, match="collector health failed")
+        if collector_fails
+        else pytest.raises(OSError, match="disk full")
+    )
+    with (
+        mock_async_grpo_infrastructure(
+            mock_batch,
+            {"mean_gen_tokens_per_sample": 2.0},
+            collector_health_side_effect=(
+                [None, RuntimeError("collector health failed")]
+                if collector_fails
+                else None
+            ),
+        ),
+        patch.object(grpo_mod._TrainDataLog, "close", side_effect=OSError("disk full")),
+        expected as raised,
+    ):
+        async_grpo_train(
+            mock_grpo_components["policy"],
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+        )
+
+    if collector_fails:
+        assert "disk full" in "".join(raised.value.__notes__)
+    mock_grpo_components["checkpointer"].shutdown.assert_called()
+    mock_grpo_components["policy"].shutdown.assert_called_once()
 
 
 def test_async_grpo_propagates_main_loop_collector_failure(mock_grpo_components):
