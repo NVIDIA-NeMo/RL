@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 results=$(mktemp -d "${TMPDIR:-/tmp}/sglang-gb200-mxfp8.XXXXXX")
-echo "Saving paired metrics under $results"
+echo "Saving MXFP8 metrics under $results"
 recipe=examples/configs/grpo_math_1B_sglang.yaml
 shared=(
     --config "$recipe"
@@ -45,17 +45,18 @@ shared=(
     logger.wandb_enabled=false
     checkpointing.enabled=false
 )
-for precision in bf16 mxfp8; do
-    quant=("policy.generation.sglang_cfg.quantization.scheme=$precision")
-    if [[ "$precision" == mxfp8 ]]; then
-        quant+=("+policy.generation.sglang_cfg.quantization.converted_model_path=$results/checkpoint")
-        uv run --extra sglang python examples/converters/convert_hf_to_mxfp8.py "${shared[@]}" "${quant[@]}"
-    fi
-    uv run python examples/run_grpo.py "${shared[@]}" "${quant[@]}" "logger.log_dir=$results/$precision"
-    uv run tests/json_dump_tb_logs.py "$results/$precision" --output_path "$results/$precision.json"
-    uv run tests/check_metrics.py "$results/$precision.json" \
-        'len(data["train/token_mult_prob_error"]) == 3' \
-        'all_finite(data["train/token_mult_prob_error"])' \
-        'max(data["train/token_mult_prob_error"]) < 2.0'
-    jq -c --arg precision "$precision" '{($precision): .["train/token_mult_prob_error"]}' "$results/$precision.json"
-done
+quant=(
+    "policy.generation.sglang_cfg.quantization.scheme=mxfp8"
+    "+policy.generation.sglang_cfg.quantization.converted_model_path=$results/checkpoint"
+)
+uv run --extra sglang python examples/converters/convert_hf_to_mxfp8.py "${shared[@]}" "${quant[@]}"
+uv run python examples/run_grpo.py "${shared[@]}" "${quant[@]}" "logger.log_dir=$results/mxfp8"
+uv run tests/json_dump_tb_logs.py "$results/mxfp8" --output_path "$results/mxfp8.json"
+uv run tests/check_metrics.py "$results/mxfp8.json" \
+    'len(data["train/token_mult_prob_error"]) == 3' \
+    'all_finite(data["train/token_mult_prob_error"])' \
+    'max(data["train/token_mult_prob_error"]) < 2.0' \
+    'len(data["train/gen_kl_error"]) == 3' \
+    'all_finite(data["train/gen_kl_error"])' \
+    'max(data["train/gen_kl_error"]) < 0.05'
+jq -c '{token_mult_prob_error: .["train/token_mult_prob_error"], gen_kl_error: .["train/gen_kl_error"]}' "$results/mxfp8.json"
