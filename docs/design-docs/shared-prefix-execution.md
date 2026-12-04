@@ -85,6 +85,7 @@ The rollout reassembler tags every row. The driver packs the rows of every data-
 |---|---|
 | `nemo_rl/data_plane/schema.py` | The names of the two row tags (`PROMPT_LENGTH_TAG`, `PROMPT_DIGEST_TAG`) and of the batch column of held counts (`SHARED_PREFIX`). |
 | `nemo_rl/experience/rollout_reassembler.py` | Writes the two tags on every row. |
+| `nemo_rl/algorithms/forest_utils/utils.py` | `pad_forest_step_rows` gives an execution-padding row prompt length 0. |
 | `nemo_rl/models/policy/lm_policy.py` | `Policy.__init__` puts the halo into the sequence-packing arguments. |
 | `nemo_rl/data_plane/preshard.py` | `shard_meta_for_dp` copies the tags into the batch it packs, and ships the held counts to each rank. |
 | `nemo_rl/distributed/batched_data_dict.py` | `shard_by_batch_size` calls the packer mode. `SequencePackingArgs` has the key `shared_prefix_halo`. |
@@ -131,7 +132,7 @@ The worker fetches its rows through the same path as in ordinary packing. `TQWor
 
 1. If no row of the microbatch has a positive held count, the iterator drops the column. The microbatch is then an ordinary pack: the iterator does not check or shift its rows, and it sets no field.
 2. If the model packs its own sequences, the iterator raises `NotImplementedError`.
-3. `_check_shared_prefix_rows` checks each dependent row against its holder row, which is the nearest earlier row with held count 0. A dependent row must have such a row before it. The first `held` tokens of the dependent row must equal those of the holder row. The `token_mask` of the dependent row must be 0 on its first `held + halo` tokens, which are its whole prompt. A row that breaks one of these rules raises `ValueError`.
+3. `_check_shared_prefix_rows` checks each dependent row against its holder row, which is the nearest earlier row with held count 0. A dependent row must have such a row before it. The first `held` tokens of the dependent row must equal those of the holder row. The `token_mask` of the dependent row must be 0 on its first `held + halo` tokens, which are its whole prompt. When the microbatch carries `router_excluded_rows`, neither a dependent row nor its holder row may have the flag. A row that breaks one of these rules raises `ValueError`.
 4. Every tensor of the microbatch with the first two dimensions of `input_ids` is shifted left by the held count of its row, and the row lengths shrink by it. `shift_rows` fills the vacated columns with zeros.
 5. `process_microbatch` packs the shifted rows as it packs any rows. Each stored row is padded to the padding multiple.
 6. The iterator sets the fields below on the `PackedSeqParams` of the microbatch with `dataclasses.replace`.
@@ -244,7 +245,7 @@ The last rule of `validate_shared_prefix_config` rejects the flex dispatcher wit
 Two more rules run in the microbatch iterator, on every microbatch that has a dependent row (see [step 4](#how-it-works)):
 
 - A model that packs its own sequences raises `NotImplementedError`.
-- A dependent row that has no holder row before it, whose head differs from its holder row, or whose `token_mask` is nonzero on its prompt, raises `ValueError`.
+- A dependent row that has no holder row before it, whose head differs from its holder row, or whose `token_mask` is nonzero on its prompt, raises `ValueError`. So does a dependent row when `router_excluded_rows` is set on it or on its holder row (see [Forest training](#forest-training)).
 
 NeMo-RL repeats one of Megatron-LM's checks at setup, the one for `policy.megatron_cfg.batch_invariant_mode`. It does not repeat Megatron-LM's other checks of its own layers and settings. Megatron-LM refuses a layer or a setting that it cannot run with the fields in the first forward that carries them: a layer that does not handle the fields raises through `require_flat` in [`megatron/core/packed_seq_params.py`](https://github.com/NVIDIA/Megatron-LM/blob/5e53ddd366e3f45b133af85762ae952fb71ccd8d/megatron/core/packed_seq_params.py), and a layer that handles them checks its own settings. Such a run fails at the first microbatch that has a dependent row, after the first rollouts, not at setup.
 
@@ -258,7 +259,8 @@ Forest training (`token_capture.forest.enabled: true`) is supported. In forest t
 - Rows share when that prompt has the same length and the same tokens. These are the first rows of the rollouts of a prompt group and the rows that branch under the same first call.
 - A row that starts after a context rewrite, such as a compaction, has a different prompt. It stores its prompt whole unless another row of its microbatch starts with the same rewritten prompt.
 - The rows of an invalid rollout have prompt length 0. They store all their tokens and carry no loss.
-- An execution-padding row is a copy of the last row of its training batch, written by the controller. When a step trains in chunks, the batch is the chunk. The copy carries that row's prompt length and digest and no loss. The packer treats it like any other row with that prompt.
+- An execution-padding row is a copy of the last row of its training batch, written by the controller. When a step trains in chunks, the batch is the chunk. The copy carries no loss, and the controller gives it prompt length 0, so it stores all its tokens. It keeps the digest of the row it copies.
+- The MoE expert-bias statistics skip the tokens that an execution-padding row or a row of an invalid rollout stores (`router_excluded_rows`). They would still count a prompt that such a row left to another row, and would not count a prompt that another row left to it, so the worker raises on a microbatch in which such a row shares a prompt.
 - Advantages are computed on the driver before packing. GRPO gives each rollout one advantage, and PPO runs GAE on each row. Packing does not change them.
 - Rows that branch below the prompt share only the prompt. The tokens of the calls they have in common are stored once per row.
 

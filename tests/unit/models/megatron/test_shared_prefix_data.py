@@ -24,6 +24,7 @@ set, it fails instead.
 """
 
 import os
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import patch
 
@@ -41,6 +42,7 @@ from nemo_rl.data_plane.preshard import shard_meta_for_dp  # noqa: E402
 from nemo_rl.data_plane.schema import (  # noqa: E402
     PROMPT_DIGEST_TAG,
     PROMPT_LENGTH_TAG,
+    ROUTER_EXCLUDED_ROWS,
     SHARED_PREFIX,
 )
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin  # noqa: E402
@@ -106,13 +108,19 @@ def _packed_rows(
     cfg: dict[str, Any],
     *,
     max_tokens: int = 64,
+    skipped: Sequence[int] = (),
 ) -> BatchedDataDict[Any]:
     """Return one rank's rows as the worker holds them after the driver packed them.
 
-    ``token_mask`` is 1 on every completion token.
+    ``token_mask`` is 1 on every completion token. The rows of ``skipped`` are rows
+    that the expert-bias statistics skip, such as execution-padding copies: they carry
+    the flag and prompt length 0 in their tag.
     """
     rows = [prompt + completion for prompt, group in groups for completion in group]
     prompt_lengths = [len(prompt) for prompt, group in groups for _ in group]
+    tag_lengths = [
+        0 if row in skipped else length for row, length in enumerate(prompt_lengths)
+    ]
     digests = [digest for digest, (_, group) in enumerate(groups) for _ in group]
     (shard,) = shard_meta_for_dp(
         KVBatchMeta(
@@ -122,7 +130,7 @@ def _packed_rows(
             sequence_lengths=[len(row) for row in rows],
             tags=[
                 {PROMPT_LENGTH_TAG: length, PROMPT_DIGEST_TAG: digest}
-                for length, digest in zip(prompt_lengths, digests)
+                for length, digest in zip(tag_lengths, digests)
             ],
         ),
         dp_world=1,
@@ -142,14 +150,15 @@ def _packed_rows(
     for position, row in enumerate(order):
         input_ids[position, : len(rows[row])] = torch.tensor(rows[row])
         token_mask[position, prompt_lengths[row] : len(rows[row])] = 1.0
-    data = BatchedDataDict(
-        {
-            "input_ids": input_ids,
-            "input_lengths": torch.tensor([len(rows[row]) for row in order]),
-            "token_mask": token_mask,
-            "sample_mask": torch.ones(len(order)),
-        }
-    )
+    fields = {
+        "input_ids": input_ids,
+        "input_lengths": torch.tensor([len(rows[row]) for row in order]),
+        "token_mask": token_mask,
+        "sample_mask": torch.ones(len(order)),
+    }
+    if skipped:
+        fields[ROUTER_EXCLUDED_ROWS] = torch.tensor([row in skipped for row in order])
+    data = BatchedDataDict(fields)
     return TQWorkerMixin()._attach_or_repack_pack_metadata(data, shard)
 
 
@@ -230,6 +239,10 @@ def _checked_microbatches(
             if microbatch.padding_mask is not None and cp_size == 1:
                 # The router weighs a row by the segments that read it, padding by 0.
                 reads = torch.bincount(plan.kv_index, minlength=whole_pack)
+                if ROUTER_EXCLUDED_ROWS in data:
+                    # A row that the expert-bias statistics skip counts no token.
+                    skipped = data[ROUTER_EXCLUDED_ROWS][start:end].tolist()
+                    lengths = [n for n, skip in zip(lengths, skipped) if not skip]
                 assert int(reads[~microbatch.padding_mask[0]].sum()) == sum(lengths)
     return per_rank[0]
 
@@ -436,6 +449,39 @@ def test_router_padding_mask_follows_the_shift() -> None:
     assert microbatch.padding_mask is not None
     assert microbatch.padding_mask.any()
     assert torch.equal(microbatch.padding_mask, microbatch.input_ids == 0)
+
+
+@pytest.mark.usefixtures("needs_cuda")
+def test_router_padding_mask_covers_a_skipped_row() -> None:
+    # Row 2 has the shape of an execution-padding copy of a row that shares its prompt.
+    cfg = _policy_cfg(divisible_by=4)
+    data = _packed_rows(_GROUPS, cfg, skipped=[2])
+    # It comes first and stores all its tokens. The other rows share as without it.
+    assert data[ROUTER_EXCLUDED_ROWS].tolist() == [True] + [False] * 5
+    assert data[SHARED_PREFIX].tolist() == [0, 0, 3, 0, 0, 5]
+
+    # The check counts what the router reads: the tokens of the five other rows.
+    (microbatch,) = _checked_microbatches(data, cfg, create_router_padding_mask=True)
+
+    assert microbatch.padding_mask is not None
+    slot = int(microbatch.packed_seq_params.cu_seqlens_q_padded[1])
+    assert microbatch.padding_mask[0, :slot].all()
+    assert torch.equal(
+        microbatch.padding_mask[0, slot:], microbatch.input_ids[0, slot:] == 0
+    )
+
+
+@pytest.mark.usefixtures("needs_cuda")
+@pytest.mark.parametrize("position", [0, 1], ids=["holder", "dependent"])
+def test_skipped_row_that_shares_a_prompt_raises(position: int) -> None:
+    cfg = _policy_cfg()
+    data = _packed_rows(_GROUPS, cfg)
+    # The row at position 0 holds the prompt of the row at position 1.
+    assert data[SHARED_PREFIX].tolist()[:2] == [0, 3]
+    data[ROUTER_EXCLUDED_ROWS] = torch.arange(6) == position
+
+    with pytest.raises(ValueError, match="must store all its tokens"):
+        _microbatches(data, cfg)
 
 
 @pytest.mark.usefixtures("needs_cuda")

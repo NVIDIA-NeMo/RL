@@ -227,8 +227,8 @@ def _forest_training_rows(tokens: Callable[[int], list[int]]) -> list[_Row]:
     Row 2 starts from a rewritten prompt, as after a compaction. Row 3 is the second
     rollout. Rows 4 and 5 have the shape of the rows of an invalid rollout: they copy
     the tokens of row 0, carry no loss and have prompt length 0. Rows 6 and 7 have the
-    shape of execution-padding rows: they copy row 3 with its prompt length and its
-    token mask, and their sample mask is 0.
+    shape of execution-padding rows: they copy row 3 with its token mask, and their
+    prompt length and their sample mask are 0.
     """
     prompt, calls = tokens(5), tokens(7)
     rewritten_prompt = [token % (_VOCAB - 1) + 1 for token in prompt]
@@ -241,8 +241,8 @@ def _forest_training_rows(tokens: Callable[[int], list[int]]) -> list[_Row]:
         (0, first, [], 0.0),
         (0, first, [], 0.0),
     ]
-    prompt_length, last, loss_spans, _ = rows[3]
-    return rows + [(prompt_length, last, loss_spans, 0.0)] * 2
+    _, last, loss_spans, _ = rows[3]
+    return rows + [(0, last, loss_spans, 0.0)] * 2
 
 
 def _build_rows(case: _Case) -> tuple[BatchedDataDict[Any], list[dict[str, int]]]:

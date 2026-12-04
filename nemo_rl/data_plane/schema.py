@@ -50,6 +50,7 @@ PRIVILEGE_PREFIX_LEN_TAG = "privilege_prefix_len"
 # Per-row keys in `KVBatchMeta.tags`: how many leading tokens of the row are a
 # prompt that carries no loss, and a digest of those tokens. Rows with the same
 # pair may store the prompt once per microbatch (sequence_packing.share_prefixes).
+# An execution-padding copy has length 0 and keeps the digest of the row it copies.
 PROMPT_LENGTH_TAG = "prompt_length"
 PROMPT_DIGEST_TAG = "prompt_digest"
 # Per-row count of leading tokens that the row leaves to the nearest earlier row

@@ -35,6 +35,7 @@ from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.data_plane.schema import (
     PROMPT_DIGEST_TAG,
     PROMPT_LENGTH_TAG,
+    ROUTER_EXCLUDED_ROWS,
     SHARED_PREFIX,
 )
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
@@ -198,10 +199,8 @@ def test_the_rows_of_a_rejected_rollout_do_not_share(captured: tuple) -> None:
     assert _held_counts(meta) == [0, 1, 1, 0]
 
 
-def test_execution_padding_rows_share_the_prompt_of_the_row_they_copy(
-    captured: tuple,
-) -> None:
-    """The controller's padding rows carry the prompt tags of the last row."""
+def test_execution_padding_rows_store_their_prompt(captured: tuple) -> None:
+    """The controller gives its padding rows prompt length 0, so no row holds their prompt."""
     harness, plane, finalizer, _ = captured
     owners = [[capture_segment(harness, scope)] for scope in ("group_g0", "group_g1")]
     meta = finalize(finalizer, owners).meta
@@ -214,10 +213,18 @@ def test_execution_padding_rows_share_the_prompt_of_the_row_they_copy(
     assert padded.sample_ids == meta.sample_ids + padding.sample_ids
     is_padding = [tag["is_execution_padding"] for tag in padded.tags]
     assert is_padding == [False, False, True, True]
-    assert [tag[PROMPT_LENGTH_TAG] for tag in padded.tags] == [2] * 4
-    assert len({tag[PROMPT_DIGEST_TAG] for tag in padded.tags}) == 1
-    # In one microbatch the two copies leave the prompt to the first row, like the
-    # row they copy.
-    assert _held_counts(padded) == [0, 1, 1, 1]
-    sample_mask = plane.get_samples(padded.sample_ids, "train", ["sample_mask"])
-    assert tensor_field(sample_mask, "sample_mask").flatten().tolist() == [1, 1, 0, 0]
+    assert [tag[PROMPT_LENGTH_TAG] for tag in padded.tags] == [2, 2, 0, 0]
+    # A dispatch with a row that lacks the digest tag packs without sharing.
+    assert all(PROMPT_DIGEST_TAG in tag for tag in padded.tags)
+    # The expert-bias statistics skip the tokens a copy stores, so it stores them all.
+    assert _held_counts(padded) == [0, 1, 0, 0]
+    data = plane.get_samples(
+        padded.sample_ids, "train", ["sample_mask", ROUTER_EXCLUDED_ROWS]
+    )
+    assert tensor_field(data, ROUTER_EXCLUDED_ROWS).flatten().tolist() == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    assert tensor_field(data, "sample_mask").flatten().tolist() == [1, 1, 0, 0]

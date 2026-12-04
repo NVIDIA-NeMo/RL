@@ -395,7 +395,8 @@ def _check_shared_prefix_rows(
     Raises:
         ValueError: If a row leaves tokens and no earlier row leaves none, if the
             tokens a row leaves differ from the first tokens of the row that holds
-            them, or if ``token_mask`` is nonzero on its prompt.
+            them, if that row or the row that holds them is excluded from the
+            expert-bias statistics, or if ``token_mask`` is nonzero on its prompt.
     """
     input_ids = data_dict["input_ids"]
     rows = torch.arange(len(shared_prefix), device=shared_prefix.device)
@@ -418,6 +419,17 @@ def _check_shared_prefix_rows(
             "tokens to an earlier row that starts with other tokens. The driver pairs "
             "rows by prompt length and digest and the worker pairs them by position."
         )
+    if ROUTER_EXCLUDED_ROWS in data_dict:
+        excluded = data_dict[ROUTER_EXCLUDED_ROWS].bool().flatten()
+        # The router padding mask covers the tokens a row stores, not a prompt it leaves.
+        skipped = (shared_prefix > 0) & (excluded | excluded[holds])
+        if skipped.any():
+            raise ValueError(
+                f"Rows {skipped.nonzero().flatten().tolist()} of a microbatch leave "
+                f"prompt tokens to an earlier row, and {ROUTER_EXCLUDED_ROWS} is set on "
+                "one of the two rows. A row that the expert-bias statistics skip must "
+                "store all its tokens, and no other row may leave its prompt to it."
+            )
     if "token_mask" not in data_dict:
         return
     # Each halo token of such a row lacks a prediction at some depth: no loss there.
