@@ -1129,6 +1129,15 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
 
     def post_init(self):
         if self.llm is not None:
+            model_config = self.llm.llm_engine.model_config
+            if bool(getattr(model_config.hf_text_config, "ple_layer_ids", ())):
+                installed = self.llm.collective_rpc(
+                    "install_ple_ngram_context_fix", args=tuple()
+                )
+                print(
+                    f"  • PLE n-gram rolling-context fix installed: {installed}",
+                    flush=True,
+                )
             self.llm.collective_rpc("bind_numa", args=tuple())
             if parse_nvfp4_pertoken_rollout(self.cfg) is not None:
                 target_counts = self.llm.collective_rpc(
