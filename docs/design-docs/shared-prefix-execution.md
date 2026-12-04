@@ -39,7 +39,7 @@ Example: two rows with the same prompt of 10 tokens, completions `A` and `B`, an
 
 Row 1 reads prompt tokens 0 to 8 from row 0. With one MTP layer the halo is 2: row 1 then stores prompt tokens 8 and 9, and its held count is 8.
 
-Sharing a prompt is unrelated to forest training (`token_capture.forest.enabled`), in which one rollout owns several rows. [Forest training](#forest-training) says how the two combine.
+Sharing a prompt is unrelated to forest training (`token_capture.forest.enabled`), in which one rollout can own several rows. [Forest training](#forest-training) says how the two combine.
 
 ## Configuration
 
@@ -253,7 +253,7 @@ The shared path of Megatron-LM's attention needs Transformer Engine 2.15 or newe
 
 ## Forest training
 
-Forest training (`token_capture.forest.enabled: true`) is supported. In forest training the reassembler writes one row per selected path of a rollout, so the prompt groups of a step have different row counts. The packer accepts any row count per prompt.
+Forest training (`token_capture.forest.enabled: true`) is supported. In forest training the reassembler writes one row per selected path of a rollout, or at most `token_capture.forest.max_rows_per_rollout` rows when that key is set, so the prompt groups of a step can have different row counts. The packer accepts any row count per prompt.
 
 - The prompt of a row is the prompt of the first model call on its path.
 - Rows share when that prompt has the same length and the same tokens. These are the first rows of the rollouts of a prompt group and the rows that branch under the same first call.
