@@ -65,6 +65,7 @@ from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     calculate_trivial_reward_distributions,
     compute_seq_logprob_errors,
+    fill_missing_reward_components,
     finalize_draft_ratio_metrics,
     get_gdpo_reward_component_keys,
     log_generation_metrics,
@@ -6087,6 +6088,7 @@ def async_grpo_train(
 
                     # Concatenate per-prompt groups into a single training batch
                     per_prompt_batches = [t["batch"] for t in trajectories]
+                    fill_missing_reward_components(per_prompt_batches)
                     repeated_batch = BatchedDataDict.from_batches(
                         per_prompt_batches,
                         allow_missing_packed_tensors=(
