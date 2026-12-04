@@ -4075,6 +4075,85 @@ class TestSetup:
         mock_create_finalizer_actors.assert_called_once()
         assert actor_args.env_handles["nemo_gym"] is fake_gym_actor
 
+    def _run_token_capture_setup(self, mc: MasterConfig) -> dict:
+        """Run setup with Gym and Megatron stubbed; return the Gym token_capture."""
+        with (
+            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
+            patch.object(sc_setup_mod, "build_nemo_gym_actors") as mock_spinup,
+            patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
+            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch.object(sc_setup_mod, "ray"),
+            patch(
+                "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
+                return_value=[MagicMock(name="finalizer_0")],
+            ),
+        ):
+            mock_megatron.reserve_http_server_addresses.return_value = (
+                ["http://10.0.0.1:5555/v1"],
+                {0: 5555},
+                [MagicMock(name="port_holder_rank_0")],
+            )
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        return mock_spinup.call_args.kwargs["token_capture"]
+
+    def test_token_capture_defaults_to_a_fresh_node_local_dir(
+        self, patched_factories, monkeypatch
+    ):
+        """Ledgers stay off the run's log dir, which is on shared storage."""
+        monkeypatch.setenv("SLURM_JOB_ID", "4242")
+        monkeypatch.setattr("getpass.getuser", lambda: "alice")
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        capture_dirs = []
+        for _ in range(2):
+            mc = self._make_megatron_token_capture_config()
+            mc.logger.log_dir = "/lustre/run"
+            token_capture = self._run_token_capture_setup(mc)
+            capture_dirs.append(Path(token_capture["capture_dir"]))
+
+        for capture_dir in capture_dirs:
+            # Per user: the parent outlives the run, and another user's run could not create a directory in it.
+            assert capture_dir.parent == Path("/tmp/nemo_rl-alice/token_capture")
+            assert capture_dir.name.startswith("4242-")
+        # Two runs in one Slurm job may share a node and repeat rollout IDs.
+        assert capture_dirs[0] != capture_dirs[1]
+
+    def test_token_capture_default_outside_slurm(self, patched_factories, monkeypatch):
+        monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+        monkeypatch.setattr("getpass.getuser", lambda: "bob")
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        mc = self._make_megatron_token_capture_config()
+
+        token_capture = self._run_token_capture_setup(mc)
+
+        capture_dir = Path(token_capture["capture_dir"])
+        assert capture_dir.parent == Path("/tmp/nemo_rl-bob/token_capture")
+        assert capture_dir.name.startswith("local-")
+
+    def test_token_capture_default_without_a_user_name(
+        self, patched_factories, monkeypatch
+    ):
+        def no_user_name():
+            raise OSError("No username set in the environment")
+
+        monkeypatch.setattr("getpass.getuser", no_user_name)
+        monkeypatch.setattr("os.getuid", lambda: 12345)
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        mc = self._make_megatron_token_capture_config()
+
+        token_capture = self._run_token_capture_setup(mc)
+
+        capture_dir = Path(token_capture["capture_dir"])
+        assert capture_dir.parent == Path("/tmp/nemo_rl-12345/token_capture")
+
+    def test_token_capture_keeps_a_configured_capture_dir(self, patched_factories):
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        mc = self._make_megatron_token_capture_config()
+        mc.token_capture.capture_dir = "/scratch/my_capture"
+
+        token_capture = self._run_token_capture_setup(mc)
+
+        assert token_capture["capture_dir"] == "/scratch/my_capture"
+
     def test_megatron_token_capture_requires_exposed_http_server(
         self, patched_factories
     ):
@@ -4430,6 +4509,26 @@ class TestAdaptiveLossRestore:
             actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert actor_args.loss_fn.cur_adaptive_ppo_clip_k == 0.5
+
+
+@pytest.mark.parametrize(
+    ("megatron_enabled", "use_fused", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_loss_fn_receives_fused_linear_logprobs_flag(
+    patched_factories, megatron_enabled, use_fused, expected
+):
+    """The worker emits per-token logprobs under the flag; the loss must expect them."""
+    patched_factories["ClippedPGLossFn"].side_effect = lambda cfg, **kwargs: (
+        ClippedPGLossFn(cfg, **kwargs)
+    )
+    mc = _make_master_config(megatron_enabled=megatron_enabled)
+    mc.policy["megatron_cfg"]["use_fused_linear_logprobs"] = use_fused
+    mc.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
+
+    actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    assert actor_args.loss_fn.use_fused_linear_logprobs is expected
 
 
 def _gym_vllm_config(**kwargs: Any) -> MasterConfig:
@@ -6006,6 +6105,50 @@ def test_score_centering_rejects_unsupported_trainer_logits(backend_cfg):
         mc.policy[name] = {**(mc.policy.get(name) or {}), **cfg}
     with pytest.raises(ValueError, match="loss_fn.score_centering"):
         validate_single_controller_config(mc)
+
+
+def _fused_linear_logprobs_config() -> MasterConfig:
+    mc = _make_master_config(megatron_enabled=True)
+    mc.policy["megatron_cfg"]["use_fused_linear_logprobs"] = True
+    mc.policy["sequence_packing"] = {"enabled": False}
+    mc.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
+    return mc
+
+
+def test_fused_linear_logprobs_accepts_unpacked_unfiltered_run():
+    validate_single_controller_config(_fused_linear_logprobs_config())
+
+
+def test_fused_linear_logprobs_rejects_sequence_packing():
+    mc = _fused_linear_logprobs_config()
+    mc.policy["sequence_packing"]["enabled"] = True
+    with pytest.raises(ValueError, match="policy.sequence_packing.enabled"):
+        validate_single_controller_config(mc)
+
+
+@pytest.mark.parametrize(("top_k", "top_p"), [(20, 1.0), (None, 0.9)])
+def test_fused_linear_logprobs_rejects_training_time_filtering(top_k, top_p):
+    mc = _fused_linear_logprobs_config()
+    mc.policy["generation"].update(top_k=top_k, top_p=top_p)
+    with pytest.raises(ValueError, match="top-k/top-p training-time filtering"):
+        validate_single_controller_config(mc)
+
+
+def test_fused_linear_logprobs_rejects_temperature_scaling():
+    """Temperature scaling would divide the fused logprobs, not the logits."""
+    mc = _fused_linear_logprobs_config()
+    mc.policy["generation"].update(temperature=0.7)
+    with pytest.raises(ValueError, match="policy.generation.temperature != 1.0"):
+        validate_single_controller_config(mc)
+
+
+def test_fused_linear_logprobs_guards_skip_non_megatron_policy():
+    """The flag only takes effect on the Megatron backend, like legacy GRPO."""
+    mc = _fused_linear_logprobs_config()
+    mc.policy["megatron_cfg"]["enabled"] = False
+    mc.policy["sequence_packing"]["enabled"] = True
+    mc.policy["generation"].update(top_k=20, temperature=0.7)
+    validate_single_controller_config(mc)
 
 
 @pytest.mark.parametrize("cap", [None, 2, 8, -1])
