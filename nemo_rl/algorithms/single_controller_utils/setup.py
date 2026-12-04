@@ -2735,6 +2735,11 @@ def setup_single_controller(
                 master_config.rollout_recovery.prefix_write_max_tokens
             ),
             prefix_read_max_rows=master_config.rollout_recovery.prefix_read_max_rows,
+            invalidate_rewritten_history=(
+                token_capture_cfg.forest.invalidate_rewritten_history
+                if token_capture_cfg.forest.enabled
+                else False
+            ),
         )
         if capture_media and media_columns is None:
             raise RuntimeError(

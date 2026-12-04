@@ -14,7 +14,10 @@ from nemo_gym.token_id_capture.staging.records import (
 )
 from pydantic import ValidationError
 
-from nemo_rl.models.generation.capture_context import decide_capture_input
+from nemo_rl.models.generation.capture_context import (
+    decide_capture_input,
+    rewrites_history,
+)
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -44,6 +47,46 @@ def candidate(items=None, **overrides):
     )
     values.update(overrides)
     return CaptureAdmission(**values)
+
+
+SUBAGENT_TASK = [
+    {"role": "system", "content": "subagent instructions"},
+    {"role": "user", "content": "delegated task"},
+]
+
+
+@pytest.mark.parametrize(
+    "items,root_reason,expected",
+    [
+        # Rewritten history: assistant output that matches no captured call.
+        (HISTORY + [OBSERVATION], "no_prefix_match", True),
+        (HISTORY + [OBSERVATION], "non_user_suffix", True),
+        (HISTORY + [OBSERVATION], "ambiguous_candidate", True),
+        # A subagent's first call and the rollout's first call are kept.
+        (SUBAGENT_TASK, "no_prefix_match", False),
+        (HISTORY + [OBSERVATION], "first_call", False),
+        (HISTORY + [OBSERVATION], None, False),
+    ],
+)
+def test_rewritten_history_is_a_later_root_with_assistant_output(
+    items, root_reason, expected
+):
+    admission = CaptureAdmission(
+        capture_key="a",
+        model_call_id="b",
+        mode="text",
+        request_replay=replay_context(items, render_digest="b" * 64),
+        root_reason=root_reason,
+    )
+    assert rewrites_history(admission) is expected
+
+
+def test_candidates_and_plain_admissions_do_not_rewrite_history():
+    assert not rewrites_history(None)
+    assert not rewrites_history(candidate())
+    assert not rewrites_history(
+        CaptureAdmission(capture_key="a", model_call_id="c", mode="text")
+    )
 
 
 def test_compatible_request_preserves_prefix_and_links_delta_capture():

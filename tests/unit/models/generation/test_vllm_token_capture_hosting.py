@@ -424,6 +424,7 @@ def test_owner_sends_child_frontends_every_capture_setting(monkeypatch):
         "prefix_write_max_rows": 11,
         "prefix_write_max_tokens": 13,
         "prefix_read_max_rows": 17,
+        "invalidate_rewritten_history": True,
     }
 
     asyncio.run(
@@ -483,6 +484,7 @@ def test_generation_setup_token_capture_fans_out(monkeypatch):
         generation_cut_control_token=None,
         generation_cut_control_timeout_s=60.0,
         **_PREFIX_BATCH_LIMITS,
+        invalidate_rewritten_history=False,
         run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
     )
 
@@ -1321,6 +1323,7 @@ def test_generation_setup_token_capture_keeps_its_arguments_for_restarts(
         "top_logprobs": top_logprobs,
         **cut_arguments,
         **_PREFIX_BATCH_LIMITS,
+        "invalidate_rewritten_history": False,
     }
     assert gen._token_capture_media is None
     gen.worker_group.run_all_workers_single_data.assert_called_once_with(
@@ -1620,6 +1623,45 @@ def test_request_capture_round_trip_stages_and_rides_coords(
     assert content["choices"] == [
         {"index": 0, "message": {"role": "assistant", "content": "x"}}
     ]
+    assert len(worker._capture_registry) == 0
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_rewritten_history_call_is_served_but_fails_its_capture(enabled: bool) -> None:
+    from nemo_gym.token_id_capture.replay import replay_context
+
+    sink = _MemorySink()
+    worker = _worker_with_capture(sink)
+    worker._invalidate_rewritten_history = enabled
+    # A later root whose history holds assistant output no captured call made.
+    history = [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": "next"},
+    ]
+    request = _FakeRequest(
+        ng_capture={
+            "rollout_id": "r0",
+            "model_call_id": "c2",
+            "mode": "text",
+            "root_reason": "no_prefix_match",
+            "request_replay": replay_context(
+                history, render_digest="b" * 64
+            ).model_dump(mode="json"),
+        },
+        stream=False,
+    )
+    VllmAsyncGenerationWorkerImpl._begin_request_capture(worker, request, [10, 11])
+    content = VllmAsyncGenerationWorkerImpl._finish_request_capture(
+        worker, request, _served_content([12], [-0.1])
+    )
+    # The harness still gets the completion; with the option on the ledger
+    # records a failure, which masks the rollout.
+    assert content["choices"][0]["message"]["content"] == "x"
+    assert content["ng_commit_coords"]["disposition"] == (
+        "capture_failed" if enabled else "staged"
+    )
+    assert len(sink.records) == (0 if enabled else 1)
     assert len(worker._capture_registry) == 0
 
 

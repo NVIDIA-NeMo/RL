@@ -264,6 +264,8 @@ token_capture:
     selection_policy: returned_history
     # Segments the token penalties check: scored_segment or all_segments.
     penalty_scope: scored_segment
+    # vLLM only. Mask a rollout whose later call rewrites assistant history.
+    invalidate_rewritten_history: false
   staging_partition: rollout_staging
 
 

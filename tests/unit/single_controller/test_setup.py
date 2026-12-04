@@ -3486,6 +3486,7 @@ class TestSetup:
         assert setup_kwargs["prefix_write_max_rows"] == 17
         assert setup_kwargs["prefix_write_max_tokens"] == 4096
         assert setup_kwargs["prefix_read_max_rows"] == 5
+        assert setup_kwargs["invalidate_rewritten_history"] is False
 
     @pytest.mark.parametrize("with_overrides", [False, True])
     def test_finalizers_stamp_agent_names_only_with_agent_overrides(
@@ -5585,6 +5586,17 @@ def test_setup_and_advantage_share_logprob_requirements(
 def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
     forest_config.async_rl.rollout_failure.min_step_batch_fraction = fraction
     validate_single_controller_config(forest_config)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "megatron"])
+def test_forest_rewritten_history_invalidation_requires_vllm(forest_config, backend):
+    forest_config.token_capture.forest.invalidate_rewritten_history = True
+    forest_config.policy["generation"]["backend"] = backend
+    if backend == "vllm":
+        validate_single_controller_config(forest_config)
+        return
+    with pytest.raises(ValueError, match="requires the vllm generation backend"):
+        validate_single_controller_config(forest_config)
 
 
 @pytest.mark.parametrize(

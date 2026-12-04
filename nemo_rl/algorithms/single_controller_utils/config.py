@@ -740,6 +740,11 @@ class ForestConfig(BaseModel, extra="allow"):
     # all_segments: also every other segment in full; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+    # vLLM generation only. Mask the whole rollout when a later call carries
+    # assistant history that matches no captured call (rewritten history),
+    # instead of rooting it as a new segment, so earlier generations never
+    # train as prompt. A subagent's first call carries no assistant history.
+    invalidate_rewritten_history: bool = False
 
     @field_validator("selection_policy")
     @classmethod
@@ -2170,6 +2175,16 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "setup requires policy-first initialization. Use the non-streaming "
             "GRPO or distillation entrypoint. Tracked in "
             "https://github.com/NVIDIA-NeMo/RL/issues/5415."
+        )
+    forest = master_config.token_capture.forest
+    if (
+        forest.enabled
+        and forest.invalidate_rewritten_history
+        and master_config.policy["generation"]["backend"] != "vllm"
+    ):
+        raise ValueError(
+            "token_capture.forest.invalidate_rewritten_history requires the vllm "
+            "generation backend"
         )
     if master_config.loss_fn.seq_logprob_error_in_loss:
         _validate_seq_logprob_error_in_loss(master_config)

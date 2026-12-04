@@ -63,6 +63,7 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.experience.route_assembly import boundary_route_rows
+from nemo_rl.models.generation.capture_context import rewrites_history
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -367,6 +368,9 @@ class VllmAsyncGenerationWorkerImpl(
     BaseVllmGenerationWorker,
 ):
     _prefix_writer: RayPrefixWriterClient | None
+    # token_capture.forest.invalidate_rewritten_history, set by
+    # setup_token_capture: a rewritten-history call is served but fails capture.
+    _invalidate_rewritten_history: bool = False
 
     def __init__(
         self,
@@ -896,6 +900,7 @@ class VllmAsyncGenerationWorkerImpl(
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> MediaColumnSpec | None:
         """Host ledger-authoritative token capture in this worker.
 
@@ -998,6 +1003,7 @@ class VllmAsyncGenerationWorkerImpl(
             else:
                 raise ValueError(f"Unsupported media capture family {media_family!r}")
         self._capture_media = capture_media
+        self._invalidate_rewritten_history = invalidate_rewritten_history
         self._hash_captured_media = capture_media and generation_prefix_cuts_enabled
         self._capture_sink = sink
         if generation_prefix_cuts_enabled and self._http_engine_client is None:
@@ -1079,6 +1085,7 @@ class VllmAsyncGenerationWorkerImpl(
                     "prefix_write_max_rows": prefix_write_max_rows,
                     "prefix_write_max_tokens": prefix_write_max_tokens,
                     "prefix_read_max_rows": prefix_read_max_rows,
+                    "invalidate_rewritten_history": invalidate_rewritten_history,
                 },
             )
         if not capture_media:
@@ -1247,6 +1254,9 @@ class VllmAsyncGenerationWorkerImpl(
             routed_experts_dtype=self._cut_routes_dtype,
             restored_routed_experts=generation_cut_routed_experts,
             restored_sampler_topk=generation_cut_sampler_topk,
+            rewritten_history=(
+                self._invalidate_rewritten_history and rewrites_history(admission)
+            ),
         )
         self._capture_registry.add(request, state)
         # Counted once Gym's begin_call has accepted a restored cut.
@@ -1629,7 +1639,9 @@ class VllmAsyncGenerationWorkerImpl(
                 sampler_topk_token_ids=sampler_topk[0],
                 sampler_topk_logprobs=sampler_topk[1],
             )
-        if self._capture_top_logprobs > 0 and sampler_topk is None:
+        if state.rewritten_history:
+            coords = self.token_capture.fail_call(call, reason="rewritten_history")
+        elif self._capture_top_logprobs > 0 and sampler_topk is None:
             coords = self.token_capture.fail_call(
                 call, reason="missing sampler top-k tensors"
             )

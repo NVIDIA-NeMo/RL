@@ -717,6 +717,7 @@ class GenerationInterface(ABC):
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install token capture in the serving workers (``token_capture.enabled``).
 
@@ -747,6 +748,9 @@ class GenerationInterface(ABC):
                 cut; a single larger row is written alone.
             prefix_read_max_rows: Maximum rows per TQ read at restore; 1 reads
                 each restore on its own.
+            invalidate_rewritten_history: Whether workers fail the capture of a
+                call whose assistant history matches no captured call, masking
+                its rollout (``token_capture.forest.invalidate_rewritten_history``).
 
         Returns:
             With ``capture_media``, the pixel dtype and patch size the workers
