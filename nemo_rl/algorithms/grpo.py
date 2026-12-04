@@ -5500,6 +5500,10 @@ class _TrainDataLog:
     def _write(self, build: Callable[[], dict[str, Any]], filename: str) -> None:
         self._logger.log_batched_dict_as_jsonl(build(), filename)
 
+    def writing(self) -> bool:
+        """Whether the previous file is still being written."""
+        return self._pending is not None and not self._pending.done()
+
     def wait(self) -> None:
         pending, self._pending = self._pending, None
         if pending is not None:
@@ -6941,6 +6945,16 @@ def async_grpo_train(
                         policy.offload_after_refit()
                         policy_generation.prepare_for_generation()
                         ray.get(trajectory_collector.resume_after_refit.remote())
+
+                # The previous step's train data file must be written before
+                # this step's is handed over. Waiting inside the step keeps the
+                # wait in total_step_time, the denominator of its idle share.
+                if train_data_log.writing():
+                    with (
+                        timer.time("idle/train_data_log_wait"),
+                        efficiency_span("idle/train_data_log_wait", tracer=_tracer),
+                    ):
+                        train_data_log.wait()
 
             # Logging
             # Log training data (match sync GRPO logging payload for parity).

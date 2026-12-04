@@ -137,6 +137,29 @@ def test_collector_loop_waits_are_not_labelled_thread_seconds():
     assert measurements["wasted/failed_trajectory"] == THREAD_SECONDS_MEASUREMENT
 
 
+def test_generation_idle_and_train_data_log_wait_are_durations():
+    """Generation idle time is one clock in the collector, not a sum over threads,
+    and the train data log wait is a per-step wait of the driver."""
+    pytest.importorskip("nemo_rl.algorithms.utils")
+    from nemo_rl.telemetry.metrics import (
+        COLLECTOR_WALL_CLOCK_MEASUREMENT,
+        STEP_WINDOW,
+        WALL_CLOCK_MEASUREMENT,
+        efficiency_measurements,
+        efficiency_window,
+    )
+
+    measurements = efficiency_measurements()
+    assert (
+        measurements["idle/no_generation_in_flight"] == COLLECTOR_WALL_CLOCK_MEASUREMENT
+    )
+    assert measurements["idle/train_data_log_wait"] == WALL_CLOCK_MEASUREMENT
+    assert (
+        efficiency_window("idle/train_data_log_wait", WALL_CLOCK_MEASUREMENT)
+        == STEP_WINDOW
+    )
+
+
 def _gauge_points(data, name):
     """Data points for gauge *name* in one already-collected metrics batch.
 

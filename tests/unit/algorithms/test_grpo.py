@@ -15,6 +15,7 @@
 import gc
 import math
 import os
+import time
 import weakref
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
@@ -2174,6 +2175,59 @@ def test_async_grpo_propagates_generation_setup_failure(
 
     assert "start_collection" not in collector_events
     mock_grpo_components["policy"].train.assert_not_called()
+
+
+def test_async_grpo_times_the_wait_for_the_previous_train_data_file(
+    mock_grpo_components,
+):
+    """A step whose previous train data file is still being written records the wait."""
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 2
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    master_config.grpo.use_dynamic_sampling = False
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+
+    def slow_first_file(to_log, filename):
+        if filename == "train_data_step1.jsonl":
+            time.sleep(1.0)
+
+    logger = mock_grpo_components["logger"]
+    logger.log_batched_dict_as_jsonl.side_effect = slow_first_file
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    with mock_async_grpo_infrastructure(
+        mock_batch, {"mean_gen_tokens_per_sample": 2.0}
+    ):
+        async_grpo_train(
+            mock_grpo_components["policy"],
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            logger,
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+        )
+
+    waits = [
+        call.args[0]["efficiency/idle/train_data_log_wait_s"]
+        for call in logger.log_metrics.call_args_list
+        if "efficiency/idle/train_data_log_wait_s" in call.args[0]
+    ]
+    step_times = [
+        call.args[0]["total_step_time"]
+        for call in logger.log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "timing/train"
+    ]
+    assert len(waits) == 2 and len(step_times) == 2
+    assert waits[0] == 0.0 and waits[1] > 0.0
+    # The wait is part of the step it is charged to as idle time.
+    assert step_times[1] >= waits[1]
 
 
 @pytest.mark.parametrize("collector_fails", [False, True])
