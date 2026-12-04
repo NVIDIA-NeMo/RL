@@ -229,7 +229,7 @@ def main() -> None:
         0.055,
         0.018,
         "Raw logged values, no smoothing; the experiment is a chain of 2 h jobs resumed from checkpoints.\n"
-        "AIME: 256 of the 960 rows, one response each, every 10 steps (no step-0 evaluation).",
+        "AIME: 256 of the 960 rows, one response each, every 10 steps; step 0 from a separate evaluation-only job.",
         color="#475569",
         fontsize=10,
         linespacing=1.6,

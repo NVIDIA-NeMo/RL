@@ -26,8 +26,8 @@ Recipes for both setups are in this branch.
 | Stage | SGLang BF16, sync | vLLM BF16, async |
 | --- | --- | --- |
 | Functionally ready | 4-layer view and full 64-layer training, chunked expert refit, timed checkpoint save, and optimizer resume across 2 h allocation windows | 4-layer view: async rollouts, in-flight NCCL refit, CUDA graphs kept valid across refits |
-| Reference training | In progress: 38 GRPO steps and 3 AIME evaluations so far (results below) | Not yet: the full-model layout has failed before its first optimizer step (see [Known Issues](#known-issues-and-scope)) |
-| Broader convergence validation | Not established: one seed, under 40 steps, training–serving mismatch not yet reduced | Not started |
+| Reference training | In progress: 56 GRPO steps and 6 AIME evaluations including a step-0 baseline (results below) | Not yet: the full-model layout has failed before its first optimizer step (see [Known Issues](#known-issues-and-scope)) |
+| Broader convergence validation | Not established: one seed, under 60 steps, training–serving mismatch not yet reduced | Not started |
 
 ## What's Supported
 
@@ -102,7 +102,7 @@ its rewards are 0; it checks plumbing and train/serve log-probability agreement.
 | Loss | Reference KL 0; clip 0.2 / 0.28; truncated importance sampling ratio 2; sequence-level loss | Reference KL 0; clip 0.2 / 0.28; truncated importance sampling ratio 2; token-level loss |
 | Log-probabilities | Computed in 1,024-token chunks (`policy.logprob_chunk_size`) to bound the FP32 logits of the 262k vocabulary | Same |
 | Sampling | Temperature 1, top-p 1 | Same |
-| Validation | Every 10 steps; no step-0 evaluation | Same |
+| Validation | Every 10 steps; the step-0 baseline comes from a separate evaluation-only job with the same settings | Same |
 | Training memory | `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512,garbage_collection_threshold:0.8,per_process_memory_fraction:0.88` on the policy workers | `max_split_size_mb:512,per_process_memory_fraction:0.97` |
 | Checkpointing | Saved before each job's time limit and resumed by the next job | Same |
 
@@ -136,28 +136,30 @@ The SGLang BF16 sync experiment logs to the W&B run
 [`ergo-full64-20261202-105903`](https://wandb.ai/nvidia/GRPO-Ergo/runs/ergo-full64-20261202-105903)
 in project `nvidia/GRPO-Ergo`. That run also holds a few steps from earlier
 attempts that failed before the current recipe; the plots below use only the
-reference chain (two 2 h jobs so far: steps 1–19, then 20–38 resumed from the
-step-19 checkpoint).
+reference chain (three 2 h jobs so far: steps 1–19, 20–39 and 40–56, each
+resumed from the previous job's checkpoint). The step-0 AIME point comes from a
+separate evaluation-only job (`grpo.val_at_start=true`, `grpo.max_num_steps=0`)
+on the untrained checkpoint, logged to its own W&B run.
 
 ![Nine panels for the SGLang BF16 sync experiment: AIME evaluation and length, generation KL, policy KL, approximate entropy, training response length, loss, reward, and truncation.](results/ergo-nine-panels.png)
 
 | Measurement | SGLang BF16, sync |
 | --- | --- |
-| AIME 2024 accuracy, step 10 | 30.47% |
-| AIME 2024 accuracy, step 20 | 33.20% |
-| AIME 2024 accuracy, step 30 (latest evaluation) | **34.38%** |
-| AIME mean response length, step 10 → 30 | 2,680 → 2,552 tokens |
-| Training reward, mean of steps 1–10 → last 10 steps | 0.455 → 0.544 |
-| Training truncation, step 1 → mean of last 10 steps | 50.8% → 41.9% |
-| Generation KL, median (range) | 0.0315 (0.027–0.035) |
+| AIME 2024 accuracy, step 0 (untrained) | 28.12% |
+| AIME 2024 accuracy, steps 10 / 20 / 30 / 40 | 30.47% / 33.20% / 34.38% / 34.77% |
+| AIME 2024 accuracy, step 50 (latest evaluation) | **42.58%** |
+| AIME mean response length, step 0 → 50 | 2,701 → 2,403 tokens |
+| Training reward, mean of steps 1–10 → last 10 steps | 0.455 → 0.577 |
+| Training truncation, step 1 → mean of last 10 steps | 50.8% → 38.4% |
+| Generation KL, median (range) | 0.0307 (0.026–0.035) |
 | Step time, median | 257 s on 256 GPUs |
 
-AIME accuracy rises at each evaluation (30.5%, 33.2%, 34.4%) and training reward
-trends up (0.455 mean over the first 10 steps, 0.544 over the last 10), while
-responses get shorter and fewer are truncated. With a 0/1 math-verify reward,
+AIME accuracy rises at every evaluation, from 28.1% before training to 42.6% at
+step 50, and training reward trends up (0.455 mean over the first 10 steps,
+0.577 over the last 10), while responses get shorter and fewer are truncated. With a 0/1 math-verify reward,
 training reward equals training accuracy on the sampled prompts. These are
-early results: there is no step-0 baseline, and 38 steps of one seed do not
-establish convergence.
+early results: 56 steps of one seed do not establish convergence, and each AIME
+point is one response for each of 256 rows, so single evaluations are noisy.
 
 How to read the panels:
 
@@ -170,7 +172,7 @@ How to read the panels:
 - **Policy KL** is the same train/serve comparison computed in the other
   direction, with an exponential that is not clamped: a single token whose
   SGLang log-probability is 15 nats above the trainer's contributes about
-  e¹⁵ ≈ 3 × 10⁶. Its median is 66 and it spikes above 10³ on 9 of 38 steps,
+  e¹⁵ ≈ 3 × 10⁶. Its median is 51 and it exceeds 10³ on 15 of 56 steps,
   so the mismatch has a heavy tail of individual tokens. It uses a logarithmic
   axis. Truncated importance sampling (ratio 2) bounds the weight of such tokens
   in the loss.
@@ -184,14 +186,15 @@ How to read the panels:
 | Median step time | SGLang BF16, sync |
 | --- | --- |
 | Steps without validation | 257 s |
-| Steps with AIME validation (every 10th) | 466 s (571 s for step 20, the first step after resuming) |
-| AIME validation alone | 127 s (126–138 s) |
+| Steps with AIME validation (every 10th) | 465 s (571 s and 525 s for steps 20 and 40, the first steps after resuming; 629 s for step 50, which also saves the periodic checkpoint) |
+| AIME validation alone | 126 s (124–143 s) |
 | Checkpoint save (weights + optimizer, 13 TB) | 154 s |
 | Job start to first step after resume | about 17 min |
 
-Each 2 h job runs about 19 steps: about 17 minutes go to starting Ray, loading
-the model and capturing SGLang CUDA graphs, and the save and shutdown take about
-3 minutes.
+Each 2 h job runs about 17–20 steps: about 17 minutes go to starting Ray,
+loading the model and capturing SGLang CUDA graphs, and the save and shutdown
+take about 3 minutes. Steps 51–56 ran slower (300–380 s) than earlier steps
+without validation; the cause has not been investigated.
 
 All values are raw and unsmoothed, indexed by `nemo_rl/step`. Download the
 [SVG](results/ergo-nine-panels.svg), the
