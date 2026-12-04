@@ -93,9 +93,11 @@ from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    DP_VALUE_TRAIN_FIELDS,
     GROUP_ID_TAG,
     GROUP_TOKEN_MEAN_WEIGHT,
     ROLLOUT_METRICS,
+    ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS, STAGING_FIELDS
@@ -970,6 +972,40 @@ def test_train_fields_carry_the_reducer_columns(
     assert (GROUP_TOKEN_MEAN_WEIGHT in controller._train_fields) is (
         normalization == "group_token_mean"
     )
+
+
+@pytest.mark.parametrize("forest", [False, True])
+def test_forest_policy_fetches_router_excluded_rows(monkeypatch, tmp_path, forest):
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    master_config = MasterConfig.model_construct(
+        data_plane=_data_plane_config(),
+        policy={
+            "train_global_batch_size": 8,
+            "generation": {
+                "top_k": None,
+                "top_p": 1.0,
+                "colocated": {"enabled": False},
+            },
+        },
+        grpo=GRPOConfig.model_construct(
+            num_prompts_per_step=2,
+            num_generations_per_prompt=4,
+            skip_reference_policy_logprobs_calculation=False,
+        ),
+        loss_fn=ClippedPGLossConfig(),
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=1,
+            max_buffered_rollouts=4,
+        ),
+        logger=LoggerConfig.model_construct(),
+        env={},
+        checkpointing=_checkpointing_config(tmp_path),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
+    )
+    controller = _init_controller(master_config, _actor_args_for_init())
+    assert (ROUTER_EXCLUDED_ROWS in controller._train_fields) is forest
 
 
 @pytest.mark.parametrize("with_critic", [True, False], ids=["ppo", "grpo"])
@@ -2700,6 +2736,7 @@ def _train_pump_controller(*, sampler) -> object:
         reference_logprobs_required=False,
         sampler_head_required=False,
     )
+    ctrl._forest_train_fields = ()
     ctrl._advantage_estimator = None
     ctrl._partition_id = "rollout_data"
     ctrl._sampler = sampler
@@ -4232,6 +4269,7 @@ def test_privileged_value_calls_carry_the_batch_prefixes() -> None:
             "train",
             {
                 "gbs": None,
+                "train_fields": DP_VALUE_TRAIN_FIELDS,
                 "privilege_prefixes": {"instance": ("sample-0", "sample-1")},
             },
         ),
