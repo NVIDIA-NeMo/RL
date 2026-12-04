@@ -40,6 +40,8 @@ data_plane:
   enabled: true
 
 async_rl:
+  # Inclusive ceiling on raw binary pass rate for dynamic sampling; null disables it.
+  reject_at_or_above_pass_rate: null
   sampler:
     name: in_order
     max_lookahead_versions: 0

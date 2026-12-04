@@ -56,7 +56,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import SingleControllerActorArgs
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
-    ZeroVarianceGroup,
+    DynamicSamplingFilteredGroup,
 )
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1882,18 +1882,20 @@ def test_below_valid_fraction_outcome_substitutes_or_closes_short(
 
 
 @pytest.mark.parametrize("has_spare", [False, True])
-def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_short(
-    has_spare: bool, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("pass_rate_rejected", [False, True])
+def test_filtered_outcome_substitutes_from_the_filtered_pool_or_closes_short(
+    has_spare: bool, pass_rate_rejected: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A filtered group draws only the dynamic-sampling budget, never a failure retry."""
     spare = {"message_log": [[{"role": "user", "content": "spare"}]], "idx": 1}
     # Step 1 lent the finished group that filled step 0, so the spare repays step 1.
-    rejected = ZeroVarianceGroup(
+    rejected = DynamicSamplingFilteredGroup(
         replacement=spare if has_spare else None,
         lineage_group_id="spare-group" if has_spare else None,
         target_step=1,
         reward_observations=[],
-        zero_variance=True,
+        zero_variance=not pass_rate_rejected,
+        pass_rate_rejected=pass_rate_rejected,
     )
     committed = FinalizedGroup(
         meta=None, group_min_wv=0, group_max_wv=0, staging_keys=[]
@@ -1916,7 +1918,9 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
             generate_for_finalization=AsyncMock(return_value=(request, {})),
             record_finalizer_dropped_prompt=MagicMock(),
             record_group_rewards=MagicMock(),
-            stats=SimpleNamespace(committed=0, zero_variance_groups=0),
+            stats=SimpleNamespace(
+                committed=0, zero_variance_groups=0, pass_rate_rejections=0
+            ),
         )
         _init_pump_ledgers(ctrl)
         ctrl._finalizer_actors = [object()]
@@ -1943,7 +1947,18 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
         assert [call.kwargs for call in ctrl._finalize_with_actor.await_args_list] == [
             {"target_step": 0, "replacements_used": 0}
         ] + ([{"target_step": 1, "replacements_used": 0}] if has_spare else [])
-        assert ctrl._rollout_manager.stats.zero_variance_groups == 1
+        assert ctrl._rollout_manager.stats.zero_variance_groups == int(
+            not pass_rate_rejected
+        )
+        assert ctrl._rollout_manager.stats.pass_rate_rejections == int(
+            pass_rate_rejected
+        )
+        assert (
+            ctrl._rollout_manager.record_group_rewards.call_args_list[0].kwargs[
+                "pass_rate_rejected"
+            ]
+            is pass_rate_rejected
+        )
         assert ctrl._rollout_manager.stats.committed == int(has_spare)
         assert ctrl._buffer_capacity._value == int(not has_spare)
         assert ctrl._inflight_rollouts == 0
@@ -1962,7 +1977,12 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
             assert generate.await_count == 1
 
     asyncio.run(run())
-    assert "its voting rewards carry no signal" in capsys.readouterr().out
+    reason = (
+        "raw pass-rate cutoff reached"
+        if pass_rate_rejected
+        else "its voting rewards carry no signal"
+    )
+    assert reason in capsys.readouterr().out
 
 
 def test_a_group_rejected_for_both_reasons_tallies_each_attempt_once(
@@ -1978,7 +1998,7 @@ def test_a_group_rejected_for_both_reasons_tallies_each_attempt_once(
         valid_count=3,
         total_count=4,
     )
-    zero_variance = ZeroVarianceGroup(
+    zero_variance = DynamicSamplingFilteredGroup(
         replacement={"message_log": [[{"role": "user", "content": "b"}]], "idx": 2},
         lineage_group_id=None,
         target_step=0,
@@ -2141,6 +2161,9 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
             self.record_finalizer_dropped_prompt = MagicMock()
             self.record_canonical_publication = MagicMock()
             self.generated: list[Any] = []
+
+        def pass_rate_rejects(self, finalized: FinalizedGroup) -> bool:
+            return False
 
         def _is_zero_variance_finalized(self, finalized: FinalizedGroup) -> bool:
             return RolloutManager._is_zero_variance_finalized(self, finalized)

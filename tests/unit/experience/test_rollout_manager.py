@@ -399,6 +399,7 @@ def _make_manager(
     mgr._skipped_prompts = 0
     mgr._consecutive_infra_drops = 0
     mgr._filter_zero_variance_groups = False
+    mgr._reject_at_or_above_pass_rate = None
     # Participation rules for the zero-variance predicate. None means no
     # group-relative baseline, so every row votes -- the shape these tests assert on.
     mgr._masked_reward_policy = None
@@ -2901,6 +2902,7 @@ def _make_capture_manager(
     mgr._skipped_prompts = 0
     mgr._consecutive_infra_drops = 0
     mgr._filter_zero_variance_groups = False
+    mgr._reject_at_or_above_pass_rate = None
     mgr._step_rewards = {}
     mgr._recovery_ledger = RolloutRecoveryLedger()
     mgr._data_plane_checkpoint_barrier = buf.data_plane_checkpoint_barrier
@@ -3729,6 +3731,53 @@ class TestStepRewardMetrics:
         assert metrics["zero_variance_prompt_groups"] == 1.0
         assert metrics["zero_variance_fraction"] == 1.0
         assert metrics["unfiltered_reward"] == 0.0
+
+    @pytest.mark.parametrize(
+        ("passes", "filtered"),
+        [(0, True), (13, False), (14, True), (15, True), (16, True)],
+    )
+    def test_inclusive_raw_pass_rate_cutoff_uses_the_filter_budget(
+        self, passes, filtered
+    ):
+        record = _scored_record(*([1.0] * passes + [0.0] * (16 - passes)))
+        for row in record.completions:
+            row.reward_original = row.reward
+            row.reward = 0.25
+        mgr = _make_manager(_FakeBuffer(), _FakeImpl(record=record))
+        mgr._filter_zero_variance_groups = True
+        mgr._reject_at_or_above_pass_rate = 0.875
+        outcome = _run(mgr.generate_and_push({"idx": 0}, target_step=3))
+        assert outcome is (
+            RolloutOutcome.FILTERED if filtered else RolloutOutcome.COMMITTED
+        )
+        assert mgr.stats.pass_rate_rejections == int(passes >= 14)
+        assert mgr.stats.zero_variance_groups == int(passes == 0)
+        metrics = mgr.drain_step_reward_metrics(3)
+        assert metrics["pass_rate_rejection_fraction"] == float(passes >= 14)
+        assert metrics["zero_variance_prompt_groups"] == float(passes in (0, 16))
+
+    def test_group_with_no_eligible_rows_has_no_pass_rate(self):
+        record = _scored_record(0.3, 1.0)
+        record.loss_multiplier = 0.0
+        mgr = _make_manager(_FakeBuffer(), _FakeImpl(record=record))
+        mgr._filter_zero_variance_groups = True
+        mgr._reject_at_or_above_pass_rate = 0.875
+
+        assert (
+            _run(mgr.generate_and_push({"idx": 0}, target_step=3))
+            is RolloutOutcome.FILTERED
+        )
+        assert mgr.stats.pass_rate_rejections == 0
+        assert mgr.stats.zero_variance_groups == 1
+
+    def test_fractional_verdict_fails_without_a_rollout_retry(self):
+        impl = _FakeImpl(record=_scored_record(0.3, 1.0))
+        mgr = _make_manager(_FakeBuffer(), impl)
+        mgr._filter_zero_variance_groups = True
+        mgr._reject_at_or_above_pass_rate = 0.875
+        with pytest.raises(ValueError, match="requires binary environment rewards"):
+            _run(mgr.generate_and_push({"idx": 0}, target_step=0))
+        assert mgr.stats.skipped == 0 and not mgr.stats.redispatches_by_reason
 
     def test_zero_variance_drop_clears_the_consecutive_drop_run(self):
         # Healthy filtered rollouts must reset consecutive infrastructure failures.

@@ -155,9 +155,9 @@ from nemo_rl.algorithms.single_controller_utils.step_assembly import (
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
+    DynamicSamplingFilteredGroup,
     FinalizeOutcome,
     RejectedGroup,
-    ZeroVarianceGroup,
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
@@ -201,6 +201,7 @@ from nemo_rl.experience.reward_penalties import (
     capture_reward_result_tables,
 )
 from nemo_rl.experience.rollout_manager import (
+    NonBinaryPassRateReward,
     RolloutOutcome,
 )
 from nemo_rl.experience.route_plan import decode_route_plan
@@ -1528,17 +1529,17 @@ class SingleControllerActor:
         structural outcome (ownership already cleaned up; the caller credits
         the step short).
 
-        A group below ``token_capture.min_valid_fraction_per_group``, or with
-        dynamic sampling on one whose voting rewards carry no signal, is
+        A group below ``token_capture.min_valid_fraction_per_group``, or one
+        rejected by either dynamic-sampling criterion, is
         rejected before ``commit_finalized`` marks its slot ready, so the
         sampler can never select it. Its cleanup, the spare prompt that
         replaces it (or the step's shortfall credit), and that spare's ledger
         reservation share the commit's mutation cut, so no snapshot sees the
         group gone without its replacement. Returns a ``BelowValidFractionGroup``
-        or ``ZeroVarianceGroup`` in that case. A zero-variance group takes its
-        spare from the filtered pool, which cannot be waited on inside the cut:
-        the caller holds ``_claim_filtered_spare`` across this call so the pool
-        is not empty when the group is rejected.
+        or ``DynamicSamplingFilteredGroup`` in that case. A dynamically filtered
+        group takes its spare from the filtered pool, which cannot be waited on
+        inside the cut. The caller holds ``_claim_filtered_spare`` across this
+        call so the pool is not empty when the group is rejected.
         """
         self._finalizer_waiters += 1
         queue_depth = max(
@@ -1589,13 +1590,6 @@ class SingleControllerActor:
                 else:
                     actor_reusable = True
 
-                zero_variance = (
-                    not finalized.dropped
-                    and self._rollout_manager._is_zero_variance_finalized(finalized)
-                )
-                # The committed FinalizedGroup carries the verdict back to the
-                # dispatch loop so it is classified once, not recomputed there.
-                finalized.zero_variance = zero_variance
                 if finalized.dropped:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
@@ -1611,8 +1605,8 @@ class SingleControllerActor:
                         f"({finalized.drop_reason or 'unspecified reason'})",
                         flush=True,
                     )
-                    committed = False
-                elif finalized.meta is None:
+                    return None
+                if finalized.meta is None:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
                             cut, request
@@ -1626,7 +1620,12 @@ class SingleControllerActor:
                         "finalizer returned no metadata for non-dropped group "
                         f"{request.group_id}"
                     )
-                elif (counts := self._valid_fraction_counts(finalized)) is not None:
+                # The pump reports zero variance even for a group below the valid-fraction bar.
+                zero_variance = self._rollout_manager._is_zero_variance_finalized(
+                    finalized
+                )
+                finalized.zero_variance = zero_variance
+                if (counts := self._valid_fraction_counts(finalized)) is not None:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
                             cut, request
@@ -1641,7 +1640,7 @@ class SingleControllerActor:
                     lineage_group_id, replacement_step = self._substitute_dropped_group(
                         cut, replacement, target_step
                     )
-                    rejected = BelowValidFractionGroup(
+                    return BelowValidFractionGroup(
                         replacement=replacement,
                         lineage_group_id=lineage_group_id,
                         target_step=replacement_step,
@@ -1650,20 +1649,32 @@ class SingleControllerActor:
                         valid_count=counts[0],
                         total_count=counts[1],
                     )
-                    committed = False
-                elif self._dynamic_sampling_enabled and zero_variance:
+
+                try:
+                    pass_rate_rejected = (
+                        self._dynamic_sampling_enabled
+                        and self._rollout_manager.pass_rate_rejects(finalized)
+                    )
+                except NonBinaryPassRateReward:
+                    await self._cleanup_known_finalization_request_unlocked(
+                        cut, request
+                    )
+                    raise
+                if self._dynamic_sampling_enabled and (
+                    zero_variance or pass_rate_rejected
+                ):
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
                             cut, request
                         )
                     except BaseException as cleanup_error:
                         raise RuntimeError(
-                            "finalizer group carried no reward signal and known-key "
+                            "dynamic sampling filtered the finalized group and known-key "
                             f"cleanup failed for group {request.group_id}"
                         ) from cleanup_error
                     if self._sampler.uses_pooled_replacements:
                         replacement = self._pop_filtered_replacement(target_step)
-                        # filtered=True: a zero-variance EOF short close is allowed
+                        # filtered=True: a dynamic-sampling EOF short close is allowed
                         # below the floor, like the non-capture filtered path.
                         lineage_group_id, replacement_step = (
                             self._substitute_dropped_group(
@@ -1680,14 +1691,14 @@ class SingleControllerActor:
                         replacement = None
                         lineage_group_id = None
                         replacement_step = target_step
-                    rejected = ZeroVarianceGroup(
+                    rejected = DynamicSamplingFilteredGroup(
                         replacement=replacement,
                         lineage_group_id=lineage_group_id,
                         target_step=replacement_step,
                         reward_observations=list(finalized.reward_observations),
-                        zero_variance=True,
+                        zero_variance=zero_variance,
+                        pass_rate_rejected=pass_rate_rejected,
                     )
-                    committed = False
                 else:
                     try:
                         meta = finalized.meta
@@ -1760,13 +1771,12 @@ class SingleControllerActor:
                     self._rollout_runtime.finalizer_rewards_by_group[
                         request.group_id
                     ] = list(finalized.reward_observations)
-                    committed = True
         finally:
             self._active_finalizers -= 1
             if actor_reusable or not rpc_submitted:
                 self._available_finalizers.put_nowait(actor)
         finalize_total_ms = (time.perf_counter() - finalize_start) * 1000.0
-        if not committed:
+        if rejected is not None:
             return rejected
         finalized.metrics.update(
             {
@@ -1990,6 +2000,10 @@ class SingleControllerActor:
                                 [row.reward for row in finalized.reward_observations],
                                 replacement_index=replacements + filtered_replacements,
                                 zero_variance=finalized.zero_variance,
+                                pass_rate_rejected=isinstance(
+                                    finalized, DynamicSamplingFilteredGroup
+                                )
+                                and finalized.pass_rate_rejected,
                             )
                             if not isinstance(finalized, RejectedGroup):
                                 self._rollout_manager.stats.committed += 1
@@ -1997,12 +2011,17 @@ class SingleControllerActor:
                                 break
                             # The finalize cut already cleaned the group up and
                             # took its replacement (or credited the step short).
-                            if isinstance(finalized, ZeroVarianceGroup):
-                                self._rollout_manager.stats.zero_variance_groups += 1
+                            if isinstance(finalized, DynamicSamplingFilteredGroup):
+                                if finalized.pass_rate_rejected:
+                                    self._rollout_manager.stats.pass_rate_rejections += 1
+                                    reason = "raw pass-rate cutoff reached"
+                                else:
+                                    self._rollout_manager.stats.zero_variance_groups += 1
+                                    reason = "its voting rewards carry no signal"
                                 print(
                                     f"  dynamic sampling: dropped group "
                                     f"{request.group_id} (target_step={target_step}), "
-                                    "its voting rewards carry no signal; "
+                                    f"{reason}; "
                                     + (
                                         "substituting a spare prompt"
                                         if finalized.replacement is not None

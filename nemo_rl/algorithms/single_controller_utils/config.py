@@ -549,6 +549,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # sharded to the DP ranks and what the advantage stage fetches, so it is
     # what decides host-memory high-water mark on a generation-bound run.
     max_groups_for_streaming_train: Optional[int] = None
+    # Inclusive upper limit on the fraction of eligible raw binary rewards that pass.
+    reject_at_or_above_pass_rate: float | None = Field(default=None, gt=0, le=1)
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: int = 32
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
@@ -1731,6 +1733,13 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "Remove it, or add a `ppo` block with policy_training_start_step > 0."
         )
 
+    if (
+        async_config.reject_at_or_above_pass_rate is not None
+        and not algo_cfg.use_dynamic_sampling
+    ):
+        raise ValueError(
+            "async_rl.reject_at_or_above_pass_rate requires grpo.use_dynamic_sampling=true"
+        )
     # Dynamic sampling uses a replacement budget separate from rollout failures.
     if algo_cfg.use_dynamic_sampling:
         # Zero within-group reward variance does not imply zero PPO advantage.

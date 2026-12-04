@@ -389,6 +389,12 @@ def bootstrap_compatibility_identity(
 ) -> BootstrapCompatibilityIdentity:
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
+    # The disabled cutoff has the same admission policy as checkpoints predating it.
+    if (
+        "async_rl" in dumped
+        and dumped["async_rl"].get("reject_at_or_above_pass_rate") is None
+    ):
+        dumped["async_rl"].pop("reject_at_or_above_pass_rate", None)
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):

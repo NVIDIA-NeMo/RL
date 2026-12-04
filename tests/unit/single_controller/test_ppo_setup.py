@@ -991,6 +991,15 @@ class TestDynamicSamplingValidation:
         mc.grpo.malformed_thinking_advantage = value
         validate_single_controller_config(mc)
 
+    def test_pass_rate_cutoff_requires_dynamic_sampling(self):
+        mc = _make_master_config()
+        mc.async_rl.reject_at_or_above_pass_rate = 0.875
+        with pytest.raises(ValueError, match="requires grpo.use_dynamic_sampling"):
+            validate_single_controller_config(mc)
+        mc = _dynamic_sampling_config()
+        mc.async_rl.reject_at_or_above_pass_rate = 1.0
+        validate_single_controller_config(mc)
+
     def test_accepts_replace_with_a_stamping_sampler(self):
         validate_single_controller_config(_dynamic_sampling_config())
 
