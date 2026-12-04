@@ -115,6 +115,7 @@ from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
+from nemo_rl.models.generation.vllm.config import resolve_vllm_role_overrides
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import (
     load_config,
@@ -1154,6 +1155,19 @@ class TestSetup:
         ] == {"rank": 16, "alpha": 64}
         patched_factories["_build_generation"].assert_called_once()
         patched_factories["_build_trainer"].assert_called_once()
+
+    def test_disaggregation_on_a_backend_that_ignores_it_fails_before_setup_factories(
+        self, patched_factories
+    ):
+        mc = _make_master_config(backend="megatron")
+        mc.policy["generation"]["disaggregation"] = {"enabled": True}
+
+        with pytest.raises(
+            ValueError, match="disaggregation.enabled is only supported"
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        patched_factories["_build_clusters"].assert_not_called()
 
     def test_reward_penalties_are_typed(self):
         assert isinstance(_make_master_config().reward_penalties, RewardPenaltyConfig)
@@ -2962,6 +2976,8 @@ class TestSetup:
             enable_router_replay=False,
             use_fastokens=False,
             turn_checkpointing_enabled=False,
+            # No PD disaggregation frontends in this config.
+            forward_session_id_as_conversation_id=False,
             generation_prefix_cuts_enabled=False,
             # The vLLM server's bearer token, handed to the Gym model server.
             policy_api_key=patched_factories["fake_gen"].http_server_api_key,
@@ -6175,6 +6191,27 @@ def test_build_inference_only_cluster_pins_multi_node_instances_to_a_domain(
     assert seen == {"segment_size": 2, "num_nodes": 4, "role": "inference"}
     assert inference_cluster.kwargs["segment_size"] == 2
     assert inference_cluster.kwargs["node_resource_constraints"] is constraints
+
+
+def test_build_inference_only_cluster_pins_the_whole_vllm_pd_replica(
+    fake_cluster_cls, monkeypatch
+):
+    """One TP4 prefill and two TP2 decode engines span two four-GPU nodes."""
+    master_config = _inference_only_master_config(
+        num_nodes=4, gpus_per_node=4, segment_size=2
+    )
+    generation = master_config.policy["generation"]
+    generation["disaggregation"] = {"enabled": True, "num_decode_engines": 2}
+    generation["vllm_cfg"]["prefill_engine"] = {"tensor_parallel_size": 4}
+    generation["vllm_cfg"]["decode_engine"] = {"tensor_parallel_size": 2}
+    master_config.policy["generation"] = resolve_vllm_role_overrides(generation)
+    prepare = MagicMock(return_value=([{}] * 4, [], {}))
+    monkeypatch.setattr(sc_setup_mod, "prepare_segment_topology", prepare)
+
+    cluster = sc_setup_mod._build_inference_only_cluster(master_config)
+
+    prepare.assert_called_once_with(2, 4, role="inference")
+    assert cluster.kwargs["segment_size"] == 2
 
 
 def test_build_inference_only_cluster_skips_topology_when_nodes_do_not_divide(
