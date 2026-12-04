@@ -56,7 +56,10 @@ def main():
     run = api.run(f"{args.org}/{args.project}/{args.uid}")
     min_step = args.at_step - args.average_steps // 2
     max_step = args.at_step + args.average_steps // 2 - 1 + (args.average_steps % 2)
-    raw_history = run.history()
+    # Use unsampled scan_history() without a keys filter so exact trainer steps
+    # are not dropped by W&B's default 500-row sampling and sparsely logged
+    # optional metrics (e.g. timing/train/checkpointing) are preserved.
+    raw_history = run.scan_history()
 
     # Newer wandb versions (or environments without pandas at import time) may
     # return a list of per-step dicts instead of a DataFrame.
