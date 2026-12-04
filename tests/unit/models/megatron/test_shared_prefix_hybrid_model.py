@@ -66,15 +66,15 @@ from nemo_rl.data_plane.schema import (  # noqa: E402
     PROMPT_LENGTH_TAG,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict  # noqa: E402
-from nemo_rl.models.megatron.common import get_mtp_metrics  # noqa: E402
+from nemo_rl.models.megatron.common import (  # noqa: E402
+    get_mtp_metrics,
+    model_needs_router_padding_mask,
+)
 from nemo_rl.models.megatron.data import get_microbatch_iterator  # noqa: E402
 from nemo_rl.models.megatron.train import (  # noqa: E402
     LogprobsPostProcessor,
     LossPostProcessor,
     megatron_forward_backward,
-)
-from nemo_rl.models.policy.workers.megatron_policy_worker import (  # noqa: E402
-    _model_needs_router_padding_mask,
 )
 from tests.unit.models.megatron.test_shared_prefix_data import (  # noqa: E402
     _policy_cfg,
@@ -247,7 +247,7 @@ def _run(
         None,
         mtp_enabled=True,
         # As the worker sets it: False for a model that updates no expert bias.
-        create_router_padding_mask=_model_needs_router_padding_mask(
+        create_router_padding_mask=model_needs_router_padding_mask(
             model, pack_sequences=True
         ),
     )
