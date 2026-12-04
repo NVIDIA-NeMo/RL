@@ -47,7 +47,9 @@ from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
+    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -61,6 +63,7 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -477,29 +480,6 @@ class GenerationRouterConfig(BaseModel, extra="allow"):
         return self
 
 
-class WatchdogConfig(BaseModel, extra="allow"):
-    """Last-resort detection for stalls that no other layer catches."""
-
-    # How often the watchdog task runs its checks.
-    interval_s: PositiveFloat = 30.0
-    # Rollouts in flight but none committed for this long counts as a stall.
-    stall_timeout_s: PositiveFloat = 600.0
-    # Whether a detected stall only reports, or ends the run.
-    stall_action: Literal["warn", "abort"] = "warn"
-    # Poll NeMo-Gym's own RunHelper for dead subprocess servers each tick.
-    gym_subprocess_check: bool = True
-
-    @model_validator(mode="after")
-    def _check_consistent(self) -> "WatchdogConfig":
-        if self.stall_timeout_s <= self.interval_s:
-            raise ValueError(
-                f"async_rl.stall_watchdog.stall_timeout_s ({self.stall_timeout_s}) must be "
-                f"> interval_s ({self.interval_s}); otherwise the watchdog reports a "
-                "stall before it has had a chance to observe one."
-            )
-        return self
-
-
 class RefitActorConfig(BaseModel, extra="allow"):
     """Run the weight synchronizer in a separate CPU Ray actor (weight_sync/refit_actor.py)."""
 
@@ -754,10 +734,13 @@ class ForestConfig(BaseModel, extra="allow"):
     # all_captured includes every captured call, including abandoned attempts.
     # Custom policies use an importable package.module:function path.
     selection_policy: str = "returned_history"
+    # Cap physical rows, retaining a scored-call row in plan order; None keeps all.
+    max_rows_per_rollout: Optional[PositiveInt] = None
     # Which segments the token-level reward penalties (unwanted tokens,
     # malformed think tags) check.
     # scored_segment: the scored segment up to the scored call, inclusive (default).
-    # all_segments: also every other segment in full; any hit zeroes the owner's reward.
+    # all_segments: also every other segment in full, including rows
+    # max_rows_per_rollout drops; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
 
@@ -790,10 +773,18 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # Hard deadline per control-plane call (S5 finding: control-plane death must
     # surface as a failed dispatch, not a silent retry stall).
     control_timeout_s: float = 60.0
-    # Root for Gym's per-rollout capture ledgers and base capture layer. None =
-    # derived at setup
-    # under the run's log dir.
+    # Root for Gym's per-rollout capture ledgers and base capture layer.
+    # None = derived at setup as a fresh directory under /tmp/nemo_rl-<user>/token_capture on each Gym node's local disk.
+    # Ledger traffic is many small-file metadata operations, which must stay off shared filesystems.
+    # Each Gym actor runs all of its servers on its own node,
+    # and a checkpoint copies the ledger rows it needs into the checkpoint directory,
+    # so nothing reads the ledgers from another node or after the run.
     capture_dir: Optional[str] = None
+    # Delete this run's ledgers when each Gym actor shuts down.
+    # Set False to keep them for debugging,
+    # or to skip the delete when the Slurm or Kubernetes epilogue already wipes node-local disk,
+    # which saves shutdown time on long runs.
+    capture_dir_cleanup: bool = True
     # How NeMo-Gym reaches the capture host; derived during setup, users should not
     # set it. "dynamo" = vLLM served through the Dynamo frontend
     # (policy.generation.dynamo): same workers and capture code, but Gym's
@@ -854,9 +845,9 @@ class RolloutRecoveryConfig(BaseModel, extra="allow"):
     # Seconds Gym gets to park its in-flight steps; see the exemplar YAML.
     gym_prepare_timeout_s: Annotated[float, Field(gt=0)] = 300.0
     # With target_level='turn' or 'prefix', a Gym server whose checkpoint mode
-    # is restart_only (the default for agents and resources servers) starts
-    # every in-flight rollout over after a crash. False fails setup and names such
-    # servers; true accepts them with a warning.
+    # is restart_only (the default for agents, resources servers and environment
+    # servers) starts every in-flight rollout over after a crash. False fails
+    # setup and names such servers; true accepts them with a warning.
     allow_restart_only_gym_servers: bool = False
     # Per-generation-owner TQ I/O limits for saved partial responses
     # (target_level: prefix). Rows per TQ write at a checkpoint cut.
@@ -2211,6 +2202,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     )
     _validate_algo_settings(master_config)
     _validate_automodel_single_controller_config(master_config)
+    _validate_fused_linear_logprobs_config(master_config.policy)
 
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
@@ -2346,15 +2338,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
             )
 
-        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
-        if megatron_cfg.get("enabled") and megatron_cfg.get(
-            "use_fused_linear_logprobs"
-        ):
+        if uses_fused_linear_logprobs(master_config.policy):
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
                 "need vocabulary logits; disable "
                 "policy.megatron_cfg.use_fused_linear_logprobs"
             )
+        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
         if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
             raise ValueError(
                 "loss_fn.score_centering reads the packed logits again; disable "
