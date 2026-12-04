@@ -734,10 +734,13 @@ class ForestConfig(BaseModel, extra="allow"):
     # all_captured includes every captured call, including abandoned attempts.
     # Custom policies use an importable package.module:function path.
     selection_policy: str = "returned_history"
+    # Cap physical rows, retaining a scored-call row in plan order; None keeps all.
+    max_rows_per_rollout: Optional[PositiveInt] = None
     # Which segments the token-level reward penalties (unwanted tokens,
     # malformed think tags) check.
     # scored_segment: the scored segment up to the scored call, inclusive (default).
-    # all_segments: also every other segment in full; any hit zeroes the owner's reward.
+    # all_segments: also every other segment in full, including rows
+    # max_rows_per_rollout drops; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
 
