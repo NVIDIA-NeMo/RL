@@ -23,7 +23,14 @@ import statistics
 import uuid
 import warnings
 from collections import defaultdict
-from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -1467,6 +1474,7 @@ async def run_sample_multi_turn_rollout(
     max_rollout_turns: int = 999999,
     greedy: bool = False,
     deduplicate_multimodal_data: bool = False,
+    on_generation_done: Optional[Callable[[], None]] = None,
 ) -> tuple[dict, dict[str, Any]]:
     """Run a multi-turn rollout for a single sample.
 
@@ -1484,10 +1492,53 @@ async def run_sample_multi_turn_rollout(
         greedy: Whether to use greedy decoding
         deduplicate_multimodal_data: Avoid redundant media at generation
             boundaries while preserving compact policy media in the trajectory.
+        on_generation_done: Called once, as soon as the sample will send no
+            further generation request: after the generation of its last
+            allowed turn or of a truncated response, before that turn's
+            environment step; otherwise when the rollout ends or fails.
 
     Returns:
         Tuple of (final_sample_state, sample_metrics)
     """
+    generation_done = False
+
+    def mark_generation_done() -> None:
+        nonlocal generation_done
+        if not generation_done:
+            generation_done = True
+            if on_generation_done is not None:
+                on_generation_done()
+
+    try:
+        return await _run_sample_multi_turn_rollout(
+            sample_idx=sample_idx,
+            initial_sample_state=initial_sample_state,
+            policy_generation=policy_generation,
+            tokenizer=tokenizer,
+            task_to_env=task_to_env,
+            max_seq_len=max_seq_len,
+            max_rollout_turns=max_rollout_turns,
+            greedy=greedy,
+            deduplicate_multimodal_data=deduplicate_multimodal_data,
+            mark_generation_done=mark_generation_done,
+        )
+    finally:
+        mark_generation_done()
+
+
+async def _run_sample_multi_turn_rollout(
+    sample_idx: int,
+    initial_sample_state: dict,
+    policy_generation: GenerationInterface,
+    tokenizer: TokenizerType,
+    task_to_env: dict[str, EnvironmentInterface],
+    max_seq_len: int,
+    max_rollout_turns: int,
+    greedy: bool,
+    deduplicate_multimodal_data: bool,
+    mark_generation_done: Callable[[], None],
+) -> tuple[dict, dict[str, Any]]:
+    """Body of :func:`run_sample_multi_turn_rollout`."""
     # Initialize sample state
     current_message_log = copy.deepcopy(initial_sample_state["message_log"])
     current_extra_env_info = copy.deepcopy(initial_sample_state["extra_env_info"])
@@ -1573,6 +1624,8 @@ async def run_sample_multi_turn_rollout(
         except Exception as e:
             print(f"Error generating response for sample {sample_idx}: {e}")
             break
+        if truncated or turn + 1 == max_rollout_turns:
+            mark_generation_done()
 
         # Create single-sample batch for environment interaction
         sample_batch = BatchedDataDict[DatumSpec](
@@ -1960,6 +2013,7 @@ async def run_async_multi_turn_rollout_groups(
     max_rollout_turns: int = 999999,
     greedy: bool = False,
     deduplicate_multimodal_data: bool = False,
+    on_sample_generation_done: Optional[Callable[[], None]] = None,
 ) -> AsyncGenerator[RolloutGroupResult, None]:
     """Run one native batch and yield each prompt group as soon as its samples finish.
 
@@ -1976,6 +2030,9 @@ async def run_async_multi_turn_rollout_groups(
         num_generations: Number of contiguous rollout samples in each prompt group.
         max_rollout_turns: Maximum number of agent-environment interaction turns.
         greedy: Whether policy generation should use greedy decoding.
+        on_sample_generation_done: Called once per sample, as soon as it will
+            send no further generation request (see
+            :func:`run_sample_multi_turn_rollout`).
 
     Yields:
         Complete prompt groups in completion order. Each ``RolloutGroupResult``
@@ -2010,6 +2067,7 @@ async def run_async_multi_turn_rollout_groups(
                 max_rollout_turns=max_rollout_turns,
                 greedy=greedy,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
+                on_generation_done=on_sample_generation_done,
             )
         )
         for i, sample_state in enumerate(_initial_sample_states(input_batch))
