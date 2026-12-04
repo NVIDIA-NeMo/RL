@@ -224,6 +224,10 @@ class AutomodelConfig(TypedDict):
     cpu_offload: bool
     custom_parallel_plan: NotRequired[str | None]
     defer_fsdp_grad_sync: NotRequired[bool]
+    # Send refit tensors in the dtype the model's state-dict adapter emits instead
+    # of casting every floating tensor to the policy dtype. Needed by models that
+    # keep FP32 parameters (e.g. GatedDeltaNet A_log/dt_bias) next to BF16 weights.
+    refit_preserve_param_dtype: NotRequired[bool]
     # AutoModel FSDP2 output precision (default float32). Master weights/reductions
     # remain FP32. BF16 can reduce residual-stream memory; peak savings depend on
     # the recipe. Unchunked logprobs still materialize full FP32 logits.
