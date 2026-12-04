@@ -17,7 +17,7 @@ import asyncio
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,6 +30,7 @@ from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
     GeneralizedAdvantageEstimator,
+    GRPOAdvantageEstimator,
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
@@ -43,7 +44,10 @@ from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
 from nemo_rl.algorithms.metric_utils import REWARD_KEY
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+from nemo_rl.algorithms.reward_functions import (
+    RewardShapingConfig,
+    apply_reward_shaping,
+)
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
@@ -65,9 +69,9 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     reduce_advantage_pump_metrics,
 )
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
-from nemo_rl.data.llm_message_utils import decompose_message_log
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import GROUP_ID_TAG, GROUP_TOKEN_MEAN_WEIGHT
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.rpc_guard import assert_metadata_only
 from nemo_rl.utils.timer import Timer
@@ -527,7 +531,7 @@ class _RowStore:
     def put_samples(self, *, sample_ids, fields, **kwargs) -> None:
         for row, sid in enumerate(sample_ids):
             for name in fields.keys():
-                self.rows[sid][name] = fields[name][row].clone()
+                self.rows.setdefault(sid, {})[name] = fields[name][row].clone()
 
 
 def _rows() -> dict[str, dict[str, torch.Tensor]]:
@@ -1042,46 +1046,36 @@ def _run_with_shaping(
     return store, advantages, metrics
 
 
-def test_token_mask_sum_is_the_response_token_length() -> None:
-    """The invariant the SC path's reward shaping rests on.
+def test_reward_shaping_length_agrees_on_v1_and_v2() -> None:
+    """v1 counts generated assistant tokens; v2 passes token_mask.sum(-1). Must agree."""
 
-    v1 reads ``response_token_lengths`` off a column that only the TQ-sync
-    producer writes; the SC stage derives the same number from ``token_mask``,
-    which it already fetches. Both mark the same predicate -- an assistant turn
-    carrying generation_logprobs -- so this pins the two definitions together.
-    A change to either function that breaks it would otherwise surface as
-    silently wrong penalties, with no column and no error to point at.
-    """
-    # One prompt-history assistant turn (no generation_logprobs, must NOT
-    # count), one user turn, and two generated turns of 3 and 2 tokens.
-    message_log = [
-        {"role": "user", "content": "q", "token_ids": torch.arange(4)},
-        {"role": "assistant", "content": "history", "token_ids": torch.arange(5)},
-        {
-            "role": "assistant",
-            "content": "gen",
-            "token_ids": torch.arange(3),
-            "generation_logprobs": torch.zeros(3),
-        },
-        {"role": "user", "content": "follow up", "token_ids": torch.arange(2)},
-        {
-            "role": "assistant",
-            "content": "gen2",
-            "token_ids": torch.arange(2),
-            "generation_logprobs": torch.zeros(2),
-        },
-    ]
-    batch = [message_log]
-    decomposed = decompose_message_log(batch)
-    # Mutates in place, and must run after decompose: its generation_logprobs
-    # backfill is what the decompose docstring warns about.
-    add_grpo_token_loss_masks_and_generation_logprobs(batch)
+    def turn(role: str, n: int, generated: bool = False) -> dict:
+        extra = {"generation_logprobs": torch.zeros(n)} if generated else {}
+        return {"role": role, "content": "", "token_ids": torch.arange(n), **extra}
 
-    token_loss_mask_total = sum(
-        int(message["token_loss_mask"].sum()) for message in message_log
+    # The history assistant turn has no generation_logprobs: only 3 + 2 tokens count.
+    log = [turn("user", 4), turn("assistant", 5), turn("assistant", 3, True)]
+    log += [turn("user", 2), turn("assistant", 2, True)]
+    cfg = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=2,
+        overlong_buffer_penalty=1,
+        max_response_length=4,
     )
-    assert int(decomposed["response_token_lengths"][0]) == 5
-    assert token_loss_mask_total == 5
+    # v1 reads the log before the loss-mask helper backfills generation_logprobs.
+    v1 = apply_reward_shaping(
+        BatchedDataDict({"total_reward": torch.ones(1), "message_log": [log]}), cfg
+    )["total_reward"]
+    add_grpo_token_loss_masks_and_generation_logprobs([log])
+    lengths = torch.cat([m["token_loss_mask"] for m in log]).sum(dim=-1, keepdim=True)
+    v2 = apply_reward_shaping(
+        BatchedDataDict(
+            {"total_reward": torch.ones(1), "response_token_lengths": lengths}
+        ),
+        cfg,
+    )["total_reward"]
+    torch.testing.assert_close(v1, torch.tensor([-0.5]))  # 1 - (5 - 2) / 2
+    torch.testing.assert_close(v2, v1)
 
 
 def _run_ppo_stage(store: _RowStore, algo: PPOConfig) -> dict[str, torch.Tensor]:
@@ -1436,3 +1430,166 @@ def test_request_override_applies_the_threshold_like_the_separate_pass(override)
     if override:
         expected[1] = 0.0
     assert masks == expected
+
+
+class TestAgentOverrides:
+    """grpo.agent_overrides: per-environment overlong filtering and normalization.
+
+    Groups 0-2 belong to a graded agent that overrides both settings; groups
+    3-5 to an agent that keeps the run-wide ones. Each half must come out
+    exactly as a run with that half's settings run-wide.
+    """
+
+    GRADED = "rubric_judge_agent"
+    OTHER = "other_agent"
+
+    def _rows(self) -> dict[str, dict[str, torch.Tensor]]:
+        rows = _rows()
+        for index, row in enumerate(rows.values()):
+            group, member = divmod(index, GROUP_SIZE)
+            # Graded rewards with a small spread in every group.
+            row["total_reward"] = torch.tensor(0.6 + 0.05 * member + 0.01 * group)
+            # One truncated row in a graded group and one in a pass/fail group.
+            row["truncated"] = torch.tensor(index in (1, 3 * GROUP_SIZE + 2))
+        return rows
+
+    def _meta(self, tagged: bool = True) -> KVBatchMeta:
+        meta = _pool_meta()
+        if tagged:
+            tags = [
+                {
+                    **tag,
+                    "agent_name": self.GRADED
+                    if index // GROUP_SIZE < NUM_GROUPS // 2
+                    else self.OTHER,
+                }
+                for index, tag in enumerate(meta.tags)
+            ]
+            meta = replace(meta, tags=tags)
+        return meta
+
+    def _run(self, algo: GRPOConfig, meta: KVBatchMeta):
+        store = _RowStore(self._rows())
+        computer = AdvantageComputer(
+            store,
+            config=_config(algo=algo),
+            advantage_estimator=GRPOAdvantageEstimator(algo.adv_estimator, None),
+        )
+        outcome = asyncio.run(computer.run(AdvantageRequest(meta=meta)))
+        ids = meta.sample_ids
+        advantages = torch.stack([store.rows[sid]["advantages"] for sid in ids])
+        sample_mask = torch.stack([store.rows[sid]["sample_mask"] for sid in ids])
+        return outcome, advantages, sample_mask
+
+    def _algo(self, *, overlong: bool, normalize: bool, overrides=None) -> GRPOConfig:
+        return GRPOConfig(
+            num_generations_per_prompt=GROUP_SIZE,
+            overlong_filtering=overlong,
+            adv_estimator=AdvEstimatorConfig(name="grpo", normalize_rewards=normalize),
+            agent_overrides=overrides,
+        )
+
+    def test_each_agent_gets_its_own_settings(self) -> None:
+        half = NUM_GROUPS // 2 * GROUP_SIZE
+        mixed_outcome, mixed_adv, mixed_mask = self._run(
+            self._algo(
+                overlong=False,
+                normalize=True,
+                overrides={
+                    self.GRADED: {
+                        "overlong_filtering": True,
+                        "normalize_rewards": False,
+                    }
+                },
+            ),
+            self._meta(),
+        )
+        _, graded_adv, graded_mask = self._run(
+            self._algo(overlong=True, normalize=False), self._meta()
+        )
+        _, other_adv, other_mask = self._run(
+            self._algo(overlong=False, normalize=True), self._meta()
+        )
+        torch.testing.assert_close(mixed_adv[:half], graded_adv[:half])
+        torch.testing.assert_close(mixed_mask[:half], graded_mask[:half])
+        torch.testing.assert_close(mixed_adv[half:], other_adv[half:])
+        torch.testing.assert_close(mixed_mask[half:], other_mask[half:])
+        # The graded agent's truncated row left the loss; the other one did not.
+        assert mixed_mask[1].item() == 0.0
+        assert mixed_mask[3 * GROUP_SIZE + 2].item() == 1.0
+        metrics = mixed_outcome.sample_mask_metrics
+        assert metrics[f"num_masked_seqs_by_overlong_filtering/{self.GRADED}"] == 1
+        assert f"num_masked_seqs_by_overlong_filtering/{self.OTHER}" not in metrics
+        assert metrics["num_masked_seqs_by_overlong_filtering"] == 1
+        assert metrics["num_rows_without_agent_tag"] == 0
+
+    def test_overrides_with_the_opposite_run_wide_settings(self) -> None:
+        """The reverse direction: the run filters and does not normalize; one agent
+        turns both the other way, and the unlisted agent keeps the run's values."""
+        half = NUM_GROUPS // 2 * GROUP_SIZE
+        _, mixed_adv, mixed_mask = self._run(
+            self._algo(
+                overlong=True,
+                normalize=False,
+                overrides={
+                    self.OTHER: {"overlong_filtering": False, "normalize_rewards": True}
+                },
+            ),
+            self._meta(),
+        )
+        _, graded_adv, graded_mask = self._run(
+            self._algo(overlong=True, normalize=False), self._meta()
+        )
+        _, other_adv, other_mask = self._run(
+            self._algo(overlong=False, normalize=True), self._meta()
+        )
+        torch.testing.assert_close(mixed_adv[:half], graded_adv[:half])
+        torch.testing.assert_close(mixed_mask[:half], graded_mask[:half])
+        torch.testing.assert_close(mixed_adv[half:], other_adv[half:])
+        torch.testing.assert_close(mixed_mask[half:], other_mask[half:])
+        assert mixed_mask[1].item() == 0.0
+        assert mixed_mask[3 * GROUP_SIZE + 2].item() == 1.0
+
+    def test_per_agent_counts_cover_only_rows_overlong_filtering_masked(self) -> None:
+        """Each agent's count holds only its own rows, and a row the rollout already
+        masked stays in num_masked_seqs_by_loss_multiplier."""
+        algo = self._algo(
+            overlong=False,
+            normalize=True,
+            overrides={
+                self.GRADED: {"overlong_filtering": True},
+                self.OTHER: {"overlong_filtering": True},
+            },
+        )
+        rows = self._rows()
+        rows["s2"]["truncated"] = torch.tensor(True)
+        rows["s2"]["sample_mask"] = torch.tensor(0.0)
+        computer = AdvantageComputer(
+            _RowStore(rows),
+            config=_config(algo=algo),
+            advantage_estimator=GRPOAdvantageEstimator(algo.adv_estimator, None),
+        )
+        outcome = asyncio.run(computer.run(AdvantageRequest(meta=self._meta())))
+        metrics = outcome.sample_mask_metrics
+        assert metrics[f"num_masked_seqs_by_overlong_filtering/{self.GRADED}"] == 1
+        assert metrics[f"num_masked_seqs_by_overlong_filtering/{self.OTHER}"] == 1
+        assert metrics["num_masked_seqs_by_overlong_filtering"] == 2
+        assert metrics["num_masked_seqs_by_loss_multiplier"] == 1
+
+    def test_untagged_rows_keep_the_run_wide_settings(self) -> None:
+        algo = self._algo(
+            overlong=False,
+            normalize=True,
+            overrides={
+                self.GRADED: {"overlong_filtering": True, "normalize_rewards": False}
+            },
+        )
+        outcome, advantages, sample_mask = self._run(algo, self._meta(tagged=False))
+        _, run_wide_adv, run_wide_mask = self._run(
+            self._algo(overlong=False, normalize=True), self._meta(tagged=False)
+        )
+        torch.testing.assert_close(advantages, run_wide_adv)
+        torch.testing.assert_close(sample_mask, run_wide_mask)
+        metrics = outcome.sample_mask_metrics
+        assert metrics["num_rows_without_agent_tag"] == NUM_GROUPS * GROUP_SIZE
+        assert metrics[f"num_masked_seqs_by_overlong_filtering/{self.GRADED}"] == 0

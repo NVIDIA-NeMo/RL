@@ -21,6 +21,9 @@ jobs:
 
   submodule-check-comment:
     name: Post submodule check comment
+    permissions:
+      actions: read
+      pull-requests: write
     uses: ./.github/workflows/_pr_comment.yml
     with:
       pr_number: "${{ github.event.number }}"
