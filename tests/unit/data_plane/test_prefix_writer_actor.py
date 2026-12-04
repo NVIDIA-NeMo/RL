@@ -31,6 +31,7 @@ from nemo_rl.data_plane.observability import MetricsDataPlaneClient
 from nemo_rl.data_plane.prefix_writer_actor import (
     PrefixWriterActor,
     PrefixWriterDiedError,
+    PrefixWriterLostError,
     PrefixWriterPool,
     PrefixWriterService,
     RayPrefixWriterClient,
@@ -100,6 +101,13 @@ def _rows() -> list[GenerationCutRow]:
 
 def _in_process_writer(data: Any, monkeypatch: pytest.MonkeyPatch) -> PrefixWriterPool:
     """A one-writer pool whose actor is a ``PrefixWriterService`` over ``data`` here."""
+    return PrefixWriterPool([_in_process_client(data, monkeypatch)])
+
+
+def _in_process_client(
+    data: Any, monkeypatch: pytest.MonkeyPatch
+) -> RayPrefixWriterClient:
+    """A writer client whose actor is a ``PrefixWriterService`` over ``data`` here."""
     service = PrefixWriterService(data)
     actor = SimpleNamespace(
         configure_generation_cut_sink=SimpleNamespace(
@@ -110,7 +118,7 @@ def _in_process_writer(data: Any, monkeypatch: pytest.MonkeyPatch) -> PrefixWrit
         ),
     )
     monkeypatch.setattr("ray.get", lambda reference: reference)
-    return PrefixWriterPool([RayPrefixWriterClient(actor, writer_pid=99)])
+    return RayPrefixWriterClient(actor, writer_pid=99)
 
 
 def test_byte_columns_round_trip_exactly() -> None:
@@ -429,7 +437,7 @@ def test_worker_setup_installs_only_prefix_transport(
                 generation_cut_control_token="secret",
                 prefix_write_max_rows=256,
                 prefix_write_max_tokens=4096,
-                prefix_writers=1,
+                prefix_writers=3,
                 prefix_read_max_rows=1,
             )
         )
@@ -442,7 +450,7 @@ def test_worker_setup_installs_only_prefix_transport(
                 ]
                 == "staging"
             )
-            create.assert_awaited_once()
+            create.assert_awaited_once_with(dp_cfg, count=3)
         else:
             assert worker._prefix_writer is None
             assert worker._capture_sink._prefix_writer is None
@@ -656,6 +664,7 @@ def test_pool_starts_every_share_before_waiting_and_returns_rows_in_order() -> N
 
 @pytest.mark.parametrize("dead", [False, True], ids=["failed", "dead"])
 def test_pool_waits_for_every_share_before_raising(dead: bool) -> None:
+    """A share fails or its writer dies; the batch raises after both shares end."""
     events: list[str] = []
     pool = PrefixWriterPool(
         [
@@ -665,10 +674,119 @@ def test_pool_waits_for_every_share_before_raising(dead: bool) -> None:
             ),
         ]
     )
-    with pytest.raises(PrefixWriterDiedError if dead else ValueError):
+    # A writer died but "a" lives, so the rows can be written again on it.
+    with pytest.raises(PrefixWriterLostError if dead else ValueError):
         pool.stage_generation_cut_rows(_sized_rows([10, 20]), checkpoint_id="cut")
     # Neither share is still writing when the caller discards the batch.
     assert events == ["submit a", "submit b", "result a", "result b"]
+
+
+def _dead_writer(name: str, events: list[str]) -> SimpleNamespace:
+    """A writer that died on an earlier cut: it refuses at submit."""
+
+    def refuse(rows: list[GenerationCutRow], *, checkpoint_id: str) -> Any:
+        events.append(f"submit {name}")
+        raise PrefixWriterDiedError("gone")
+
+    return SimpleNamespace(submit_generation_cut_rows=refuse)
+
+
+def test_pool_waits_for_started_shares_when_a_writer_is_already_dead() -> None:
+    """A dead writer fails at submit; the shares already started must finish first."""
+    events: list[str] = []
+    pool = PrefixWriterPool([_recording_writer("a", events), _dead_writer("b", events)])
+    with pytest.raises(PrefixWriterLostError):
+        pool.stage_generation_cut_rows(_sized_rows([10, 20]), checkpoint_id="cut")
+    assert events == ["submit a", "submit b", "result a"]
+    # The dead writer gets no later share; the live one takes every row.
+    events.clear()
+    staged = pool.stage_generation_cut_rows(_sized_rows([10, 20]), checkpoint_id="cut")
+    assert events == ["submit a", "result a"]
+    assert staged == ["a/0", "a/1"]
+
+
+def test_pool_fails_every_cut_once_every_writer_is_dead() -> None:
+    events: list[str] = []
+    pool = PrefixWriterPool(
+        [
+            _recording_writer("a", events, fails=PrefixWriterDiedError("gone")),
+            _dead_writer("b", events),
+        ]
+    )
+    with pytest.raises(PrefixWriterDiedError, match="gone"):
+        pool.stage_generation_cut_rows(_sized_rows([10, 20]), checkpoint_id="cut")
+    events.clear()
+    with pytest.raises(PrefixWriterDiedError, match="Every prefix writer"):
+        pool.stage_generation_cut_rows(_sized_rows([10]), checkpoint_id="cut")
+    assert events == []
+
+
+def test_cut_survives_a_dead_writer_on_the_remaining_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With one writer of two dead, the batch is cleared and written again on the other."""
+    recovery, _, states, inventory = _batch_worker_fixture([2, 3], batch_size=2)
+
+    def client() -> SimpleNamespace:
+        return SimpleNamespace(
+            put_samples=MagicMock(spec=lambda **kwargs: None),
+            clear_samples=MagicMock(spec=lambda **kwargs: None),
+        )
+
+    local, written = client(), client()
+    dead = SimpleNamespace(
+        configure_generation_cut_sink=MagicMock(),
+        submit_generation_cut_rows=MagicMock(side_effect=PrefixWriterDiedError("gone")),
+    )
+    sink = TQTokenSink(local, staging_partition="staging")
+    sink.set_prefix_writer(
+        PrefixWriterPool([_in_process_client(written, monkeypatch), dead])
+    )
+    recovery = PrefixRecovery(replace(recovery._parts, sink=sink))
+    try:
+        receipt = recovery.checkpoint_cut(inventory)
+        assert all(ack.disposition == "durable_prefix" for ack in receipt.prefixes)
+        # The failed batch was cleared through the worker's own client, and
+        # the dead writer was asked once, for the first batch only.
+        local.clear_samples.assert_called()
+        dead.submit_generation_cut_rows.assert_called_once()
+        assert not any(state.snapshot().cut_in_progress for state in states)
+    finally:
+        asyncio.run(recovery.aclose())
+        recovery.shutdown()
+
+
+def test_pool_configures_every_writer() -> None:
+    writers = [
+        SimpleNamespace(configure_generation_cut_sink=MagicMock()) for _ in range(3)
+    ]
+    PrefixWriterPool(writers).configure_generation_cut_sink(
+        staging_partition="staging",
+        capture_media=True,
+        media_pixel_dtype=torch.bfloat16,
+    )
+    for writer in writers:
+        writer.configure_generation_cut_sink.assert_called_once_with(
+            staging_partition="staging",
+            capture_media=True,
+            media_pixel_dtype=torch.bfloat16,
+        )
+
+
+def test_pool_reports_every_writer_snapshot() -> None:
+    """A writer with observability off, or dead, reports None and is left out."""
+
+    def writer(snapshot: dict[str, int] | None) -> SimpleNamespace:
+        async def get_data_plane_snapshot() -> dict[str, int] | None:
+            return snapshot
+
+        return SimpleNamespace(get_data_plane_snapshot=get_data_plane_snapshot)
+
+    pool = PrefixWriterPool([writer({"n_ops": 1}), writer(None), writer({"n_ops": 3})])
+    assert asyncio.run(pool.get_data_plane_snapshots()) == [
+        {"n_ops": 1},
+        {"n_ops": 3},
+    ]
 
 
 def test_failed_pool_batch_is_discarded_through_the_local_client() -> None:
@@ -705,7 +823,23 @@ def test_pool_factory_closes_the_writers_it_made_when_one_fails(
     monkeypatch.setattr(
         "nemo_rl.data_plane.prefix_writer_actor.create_prefix_writer", create
     )
-    with pytest.raises(RuntimeError, match="no CPU"):
+    with pytest.raises(
+        RuntimeError,
+        match="no CPU; rollout_recovery.prefix_writers=3 needs 3 free CPUs",
+    ):
         asyncio.run(create_prefix_writer_pool({"impl": "transfer_queue"}, count=3))
     for writer in made:
         writer.close.assert_called_once_with()
+
+
+def test_one_writer_pool_reraises_its_startup_failure_as_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def create(config: Any) -> Any:
+        raise RuntimeError("it needs 1 free CPU there")
+
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.create_prefix_writer", create
+    )
+    with pytest.raises(RuntimeError, match="^it needs 1 free CPU there$"):
+        asyncio.run(create_prefix_writer_pool({"impl": "transfer_queue"}, count=1))

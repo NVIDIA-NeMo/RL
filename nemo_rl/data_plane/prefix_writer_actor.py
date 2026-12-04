@@ -162,6 +162,10 @@ class PrefixWriterDiedError(RuntimeError):
     """The writer actor is gone; it is never restarted."""
 
 
+class PrefixWriterLostError(RuntimeError):
+    """A writer died during this batch; the pool's other writers take later writes."""
+
+
 class RayPrefixWriterClient:
     """The sink's prefix client, forwarding each call to the writer actor.
 
@@ -294,13 +298,27 @@ class PrefixWriterPool:
     Every writer builds and writes its share at the same time. A batch returns
     only after every share is acknowledged. If any share fails, every started
     share is still awaited and the batch raises, so the caller can discard all
-    of its keys with nothing left writing.
+    of its keys with nothing left writing. A writer that dies gets no later
+    shares; the batch fails only for good once every writer is gone.
     """
 
     def __init__(self, writers: Sequence[RayPrefixWriterClient]) -> None:
         if not writers:
             raise ValueError("A prefix writer pool needs at least one writer")
         self._writers = list(writers)
+        # The writers later batches are split across: those not seen dead.
+        self._live = list(writers)
+
+    def _drop(self, writer: RayPrefixWriterClient) -> None:
+        """Give a dead writer no more shares."""
+        if writer in self._live:
+            self._live.remove(writer)
+            G_LOGGER.warning(
+                "prefix_writer event=dropped live=%d of %d; later cuts use the "
+                "remaining writers",
+                len(self._live),
+                len(self._writers),
+            )
 
     def configure_generation_cut_sink(
         self,
@@ -320,19 +338,26 @@ class PrefixWriterPool:
     def stage_generation_cut_rows(
         self, rows: Sequence[GenerationCutRow], *, checkpoint_id: str
     ) -> list[StagedGenerationCut]:
-        """Build and write one batch across the writers; return its rows in order.
+        """Build and write one batch across the live writers; return its rows in order.
 
         Raises:
-            PrefixWriterDiedError: a writer is gone; reported before any other
-                share's failure, since it fails every later cut too.
-            Exception: another share failed.
+            PrefixWriterDiedError: every writer is gone, so every later cut
+                fails too.
+            PrefixWriterLostError: a writer died during this batch while others
+                live; the rows can be written again on those.
+            Exception: a share failed otherwise.
         """
+        live = list(self._live)
+        if not live:
+            raise PrefixWriterDiedError(
+                "Every prefix writer actor died; generation-prefix cuts on this "
+                "engine fail until the run restarts"
+            )
         started = []
+        died: list[PrefixWriterDiedError] = []
         errors: list[Exception] = []
         for writer, share in zip(
-            self._writers,
-            split_generation_cut_rows(rows, len(self._writers)),
-            strict=True,
+            live, split_generation_cut_rows(rows, len(live)), strict=True
         ):
             if not share:
                 continue
@@ -340,6 +365,9 @@ class PrefixWriterPool:
                 reference = writer.submit_generation_cut_rows(
                     [rows[index] for index in share], checkpoint_id=checkpoint_id
                 )
+            except PrefixWriterDiedError as error:
+                died.append(error)
+                self._drop(writer)
             except Exception as error:
                 errors.append(error)
             else:
@@ -349,13 +377,20 @@ class PrefixWriterPool:
             try:
                 for index, row in zip(share, writer.result(reference), strict=True):
                     staged[index] = row
+            except PrefixWriterDiedError as error:
+                died.append(error)
+                self._drop(writer)
             except Exception as error:
                 errors.append(error)
+        if died and not self._live:
+            raise died[0]
+        if died:
+            raise PrefixWriterLostError(
+                f"{len(died)} prefix writer actor(s) died during this batch; "
+                f"{len(self._live)} of {len(self._writers)} remain"
+            ) from died[0]
         if errors:
-            raise next(
-                (error for error in errors if isinstance(error, PrefixWriterDiedError)),
-                errors[0],
-            )
+            raise errors[0]
         return staged
 
     async def get_data_plane_snapshots(self) -> list[dict[str, Any]]:
@@ -386,6 +421,12 @@ async def create_prefix_writer_pool(
     if failure is not None:
         for writer in writers:
             writer.close()
+        if isinstance(failure, RuntimeError) and count > 1:
+            raise RuntimeError(
+                f"{failure}; rollout_recovery.prefix_writers={count} needs {count} "
+                "free CPUs on this node, for each HTTP frontend when "
+                "vllm_cfg.http_api_server_count > 1"
+            ) from failure
         raise failure
     return PrefixWriterPool(writers)
 

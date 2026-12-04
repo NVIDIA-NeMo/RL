@@ -746,8 +746,9 @@ class GenerationInterface(ABC):
             prefix_write_max_rows: Maximum rows per TQ write at a checkpoint cut.
             prefix_write_max_tokens: Maximum tokens per TQ write at a checkpoint
                 cut; a single larger row is written alone.
-            prefix_writers: Writer actors per serving worker that build and
-                write a cut's rows in parallel, on a TransferQueue data plane.
+            prefix_writers: Writer actors per engine, or per HTTP frontend on
+                native vLLM, that build and write a cut's rows in parallel, on
+                a TransferQueue data plane.
             prefix_read_max_rows: Maximum rows per TQ read at restore; 1 reads
                 each restore on its own.
 

@@ -91,9 +91,16 @@ generation node, which builds, encodes and writes the rows; it needs one free
 Ray CPU there, and on `mooncake_cpu` its client owns no memory segment, like the
 worker's capture client. A local data plane lives inside each process, so there
 the worker builds and writes the rows itself. `rollout_recovery.prefix_writers`
-(default 1) starts that many writer actors per generation owner, each needing
-one free CPU; every write is split across them by row size and they build their
-shares at the same time. The step metrics
+(default 1) starts that many writer actors per engine under Dynamo, or per HTTP
+frontend on native vLLM (N frontends start N × `prefix_writers` writers), each
+needing one free CPU on the generation node. Every write is split across them by
+row size and they build their shares at the same time. Raise it when cuts carry
+many long calls and `generation_prefix/pipeline_write_us` dominates the cut
+time; at 1, a cut takes somewhat longer than when the engine built the rows,
+though the engine itself does far less of the work. A writer that dies gets no
+later shares: the batch it was writing is cleared and its rows are written again
+on the other writers. Cuts on that engine or frontend fail only once all of its
+writers are gone. The step metrics
 `generation_prefix/pipeline_prepare_us`, `pipeline_prepare_cpu_us`,
 `pipeline_write_us` and `pipeline_write_cpu_us` give each pipeline thread's wall
 and CPU time on cuts.

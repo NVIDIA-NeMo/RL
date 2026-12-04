@@ -42,7 +42,10 @@ from nemo_rl.data_plane.generation_cut_rows import (
     StagedGenerationCut,
     generation_cut_prefix_record,
 )
-from nemo_rl.data_plane.prefix_writer_actor import PrefixWriterDiedError
+from nemo_rl.data_plane.prefix_writer_actor import (
+    PrefixWriterDiedError,
+    PrefixWriterLostError,
+)
 from nemo_rl.data_plane.schema import (
     ROUTED_EXPERTS_FIELD,
     SAMPLER_TOPK_LOGPROBS_FIELD,
@@ -946,11 +949,13 @@ class PrefixRecovery:
         ) -> list[StagedGenerationCut | None]:
             """After a failed batch write, write each row alone once."""
             if isinstance(error, PrefixWriterDiedError):
-                # Every later write fails too: fail the whole cut loudly
-                # instead of acknowledging each call as a failure.
+                # Every writer is gone, so every later write fails too: fail
+                # the whole cut loudly instead of acknowledging each call as a
+                # failure.
                 raise error
-            # The sink has already discarded the batch's keys.
-            if len(batch) == 1:
+            # The sink has already discarded the batch's keys. A lone row
+            # would fail the same way again, unless a lost writer was the cause.
+            if len(batch) == 1 and not isinstance(error, PrefixWriterLostError):
                 if past_deadline():
                     late.append(batch[0][2])
                 else:

@@ -1711,7 +1711,10 @@ def setup_single_controller(
         raise ValueError(
             "rollout_recovery.prefix_writers > 1 applies only to "
             "rollout_recovery.target_level='prefix' with "
-            "data_plane.impl='transfer_queue'; elsewhere no writer actor runs"
+            "data_plane.impl='transfer_queue'; elsewhere no writer actor runs. Got "
+            f"prefix_writers={master_config.rollout_recovery.prefix_writers}, "
+            f"target_level={master_config.rollout_recovery.target_level.value!r}, "
+            f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
         )
     if snapshots_enabled:
         if not master_config.checkpointing.enabled:
