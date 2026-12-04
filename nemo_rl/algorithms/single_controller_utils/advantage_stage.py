@@ -544,10 +544,8 @@ class AdvantageComputer:
             owner_sample_mask = torch.where(
                 owner_rows & ~has_response_tokens, 1.0, sample_mask
             )
-        # Token-capture rejection placeholders arrive with sample_mask 0 and no
-        # other marker, so on this path num_masked_seqs_by_loss_multiplier also
-        # counts them (they are reported separately as
-        # finalize/capture_failure_reason_*_count).
+        # Rejection placeholders have zero sample weight, so
+        # num_masked_seqs_by_loss_multiplier includes them.
         mask_batch = BatchedDataDict(
             {
                 "loss_multiplier": owner_sample_mask,

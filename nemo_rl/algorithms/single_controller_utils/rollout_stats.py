@@ -54,7 +54,7 @@ selects: under ``include`` masked rows with a nonzero dataset
 weight vote too.
 
 Statistics are per physical row, so these metrics are not emitted under Forest
-training (``token_capture.forest_training``), where a row is one segment of a
+training (``token_capture.forest.enabled``), where a row is one segment of a
 rollout or execution padding.
 """
 

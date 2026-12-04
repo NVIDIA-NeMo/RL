@@ -45,7 +45,7 @@ placeholder rows are reported but do not dilute the fractions.
   ``include`` a lone trained row can still be scored against masked siblings.
 
 Counts are per physical row, so these metrics are not emitted under Forest
-training (``token_capture.forest_training``), where a row is one segment of a
+training (``token_capture.forest.enabled``), where a row is one segment of a
 rollout or execution padding.
 """
 
