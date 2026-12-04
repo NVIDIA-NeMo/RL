@@ -131,8 +131,9 @@ env:
           uses_reasoning_parser: true
 token_capture:
   enabled: true
-  forest_training: true
-  selection_policy: all_captured
+  forest:
+    enabled: true
+    selection_policy: all_captured
   defer_routed_experts_to_policy: false
   num_reassembler_workers: 1
 data_plane:
