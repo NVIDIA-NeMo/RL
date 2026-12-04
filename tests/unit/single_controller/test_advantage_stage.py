@@ -70,7 +70,11 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
 )
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import GROUP_ID_TAG, GROUP_TOKEN_MEAN_WEIGHT
+from nemo_rl.data_plane.schema import (
+    GROUP_ID_TAG,
+    GROUP_TOKEN_MEAN_WEIGHT,
+    LOSS_REWARDS_FIELD,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.rpc_guard import assert_metadata_only
@@ -613,6 +617,7 @@ def _controller(
     reward_shaping: RewardShapingConfig | None = None,
     stage_config: AdvantageStageConfig | None = None,
     group_token_mean: bool = False,
+    positive_example_nll: bool = False,
 ):
     """Build the controller stub _advantage_stage needs, and nothing more.
 
@@ -649,6 +654,7 @@ def _controller(
             "group_token_mean" if group_token_mean else "global_token_mean"
         ),
         train_data_dump_dir=dump_dir,
+        positive_example_nll_enabled=positive_example_nll,
         # The controller below merges JSONL parts, so the computers write JSONL.
         debug_writer=DebugWriterConfig(target="json"),
     )
@@ -1392,6 +1398,76 @@ def _raw_rewards() -> list[torch.Tensor]:
     """The fixture's unscaled rewards, in sample-id order."""
     rows = _rows()
     return [rows[f"s{i}"]["total_reward"] for i in range(NUM_GROUPS * GROUP_SIZE)]
+
+
+class TestPositiveExampleNllRewards:
+    """The positive-example NLL term needs per-sample rewards in the train step.
+
+    The loss adds the term only when ``rewards`` is in its data, so without
+    the column the term is silently zero.
+    """
+
+    @staticmethod
+    def _master_config(weight: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            grpo=GRPOConfig(num_generations_per_prompt=2),
+            ppo=None,
+            loss_fn=ClippedPGLossConfig(positive_example_nll_weight=weight),
+            on_policy_distillation=None,
+            policy={"generation": {"top_k": None, "top_p": 1.0}},
+            logger=LoggerConfig(log_dir="unused"),
+            async_rl=SimpleNamespace(
+                log_full_train_data=False,
+                debug_writer=DebugWriterConfig(target="json"),
+            ),
+        )
+
+    @pytest.mark.parametrize("weight", [0.0, 0.3])
+    def test_train_fields_include_rewards_only_with_the_weight(
+        self, weight: float
+    ) -> None:
+        master_config = self._master_config(weight)
+        fields = AdvantageStageConfig.from_master_config(master_config).train_fields(
+            master_config
+        )
+        assert (LOSS_REWARDS_FIELD in fields) == (weight > 0)
+
+    @pytest.mark.parametrize("num_actors", [0, 3])
+    def test_stage_writes_the_scaled_and_shaped_reward(self, num_actors: int) -> None:
+        # Same as legacy PPO: the loss sees total_reward after scaling, then shaping.
+        recipe = RewardScalingConfig(
+            enabled=True,
+            source_min=0.0,
+            source_max=1.0,
+            target_min=-1.0,
+            target_max=1.0,
+        )
+        lengths = TestRewardShaping.LENGTHS
+        store = _RowStore(_rows_with_response_lengths(lengths))
+        ctrl = _controller(
+            "grpo",
+            num_actors,
+            store,
+            reward_scaling=recipe,
+            reward_shaping=TestRewardShaping.DAPO,
+            positive_example_nll=True,
+        )
+        asyncio.run(ctrl._advantage_stage(_pool_meta()))
+        ids = [f"s{i}" for i in range(NUM_GROUPS * GROUP_SIZE)]
+        raw = torch.stack(_raw_rewards())
+        # DAPO penalty for length L: min(-(L - 2) / 2, 0).
+        penalty = torch.tensor([min(-(n - 2) / 2, 0.0) for n in lengths])
+        written = torch.stack([store.rows[sid][LOSS_REWARDS_FIELD] for sid in ids])
+        torch.testing.assert_close(written, 2 * raw - 1 + penalty)
+        # The raw column stays as the environment wrote it.
+        torch.testing.assert_close(
+            torch.stack([store.rows[sid]["total_reward"] for sid in ids]), raw
+        )
+
+    def test_no_rewards_column_without_the_weight(self) -> None:
+        store = _RowStore(_rows())
+        asyncio.run(_controller("grpo", 0, store)._advantage_stage(_pool_meta()))
+        assert all(LOSS_REWARDS_FIELD not in row for row in store.rows.values())
 
 
 def test_failed_actor_rpc_raises_and_retires_the_actor(capsys) -> None:

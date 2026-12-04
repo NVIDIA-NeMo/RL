@@ -972,6 +972,76 @@ def test_train_fields_carry_the_reducer_columns(
     )
 
 
+def test_positive_example_nll_reaches_the_loss(monkeypatch, tmp_path) -> None:
+    """The loss sees rewards in the fields the train step fetches.
+
+    Uses the vapo_mixed_rewards inputs from the ClippedPG loss goldens: only the
+    first sample is correct, and the term must equal that golden.
+    """
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    loss_cfg = ClippedPGLossConfig(
+        reference_policy_kl_penalty=0.0, positive_example_nll_weight=0.3
+    )
+    master_config = MasterConfig.model_construct(
+        data_plane=_data_plane_config(),
+        policy={
+            "train_global_batch_size": 8,
+            "generation": {
+                "top_k": None,
+                "top_p": 1.0,
+                "colocated": {"enabled": False},
+            },
+        },
+        grpo=GRPOConfig.model_construct(
+            num_prompts_per_step=2,
+            num_generations_per_prompt=4,
+            skip_reference_policy_logprobs_calculation=False,
+        ),
+        loss_fn=loss_cfg,
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=1,
+            max_buffered_rollouts=4,
+        ),
+        logger=LoggerConfig.model_construct(),
+        env={},
+        checkpointing=_checkpointing_config(tmp_path),
+    )
+    controller = _init_controller(master_config, _actor_args_for_init())
+
+    goldens = json.loads(
+        (
+            Path(__file__).parents[1]
+            / "algorithms"
+            / "data"
+            / "clipped_pg_loss_goldens.json"
+        ).read_text(encoding="utf-8")
+    )
+    inputs = goldens["base_inputs"]
+    data = {
+        name: torch.tensor(
+            value, dtype=torch.int64 if name == "input_ids" else torch.float64
+        )
+        for name, value in inputs.items()
+        if name in controller._train_fields
+    }
+    global_valid_toks = (
+        data["token_mask"][:, 1:] * data["sample_mask"].unsqueeze(-1)
+    ).sum()
+    _, metrics = ClippedPGLossFn(loss_cfg)(
+        next_token_logprobs=torch.tensor(
+            inputs["next_token_logprobs"], dtype=torch.float64
+        ),
+        data=data,
+        global_valid_seqs=data["sample_mask"].sum(),
+        global_valid_toks=global_valid_toks,
+    )
+
+    golden = next(c for c in goldens["cases"] if c["name"] == "vapo_mixed_rewards")
+    assert metrics["positive_nll_loss"] == pytest.approx(
+        golden["expected"]["metrics"]["positive_nll_loss"]
+    )
+
+
 @pytest.mark.parametrize("with_critic", [True, False], ids=["ppo", "grpo"])
 def test_init_picks_up_the_critic_handles(monkeypatch, tmp_path, with_critic) -> None:
     """The PPO path hands the critic and its loss in through actor_args.
