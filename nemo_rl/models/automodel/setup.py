@@ -90,7 +90,10 @@ from nemo_rl.models.policy import (
     PolicyConfig,
     TokenizerConfig,
 )
-from nemo_rl.models.policy.utils import configure_dynamo_cache
+from nemo_rl.models.policy.utils import (
+    configure_dynamo_cache,
+    is_shared_frozen_lora_param,
+)
 from nemo_rl.models.value.config import ValueConfig
 
 STRING_TO_DTYPE = {
@@ -495,7 +498,7 @@ def _reference_model_state_items(
     return (
         (name, value.detach())
         for name, value in model.state_dict(keep_vars=True).items()
-        if not (isinstance(value, torch.nn.Parameter) and not value.requires_grad)
+        if not is_shared_frozen_lora_param(value, lora_enabled)
     )
 
 
