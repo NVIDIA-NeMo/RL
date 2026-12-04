@@ -134,8 +134,9 @@ policy:
       enforce_eager: false
       enable_prefix_caching: true
     vllm_kwargs:
+      # vLLM with Qwen4 support caches GatedDeltaNet state for prefix caching
+      # natively; it has no mamba_cache_mode option (EngineArgs rejects it).
       language_model_only: true
-      mamba_cache_mode: align
 data:
   max_input_seq_length: 1024
   train:
