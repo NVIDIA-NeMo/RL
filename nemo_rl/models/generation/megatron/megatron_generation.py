@@ -41,7 +41,6 @@ from nemo_rl.models.generation.megatron.config import (
 from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_widths,
     reject_role_layouts_without_dynamo,
-    validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
@@ -236,6 +235,16 @@ class MegatronGeneration(GenerationInterface):
                 "colocated generation shares the training policy's worker group."
             )
 
+        # The role is written into each prefill/decode engine's own config by
+        # MegatronDynamoGeneration; those derived configs never come back
+        # through here, so a role in the user's config is always a stray one
+        # that would make the trainer's own workers build a handoff engine.
+        if "_disaggregation_role" in policy_config["generation"]:
+            raise ValueError(
+                "policy.generation._disaggregation_role is set per engine by "
+                "MegatronDynamoGeneration; remove it from the config"
+            )
+
         mcore_cfg = cast(MCoreGenerationConfig, policy_config["generation"])[
             "mcore_generation_config"
         ]
@@ -259,36 +268,18 @@ class MegatronGeneration(GenerationInterface):
                 "async_rl.generation_fleet_health.enabled=true is not supported "
                 f"for the {cls.__name__} generation backend"
             )
-        if dynamo_enabled(policy_config["generation"]):
-            cls._validate_dynamo_settings(master_config)
-        elif resolve_disagg_layout(policy_config["generation"]).enabled:
-            # Only the Dynamo engine fleet reads the disaggregation block; without
-            # it the run would train plain aggregated engines.
-            raise ValueError(
-                "policy.generation.disaggregation.enabled=true with "
-                "policy.generation.backend='megatron' requires "
-                "policy.generation.dynamo=true: Megatron prefill/decode engines are "
-                "served only behind Dynamo. Set dynamo to true, or set "
-                "disaggregation.enabled to false."
-            )
-        else:
+        if not dynamo_enabled(policy_config["generation"]):
+            if resolve_disagg_layout(policy_config["generation"]).enabled:
+                # Only MegatronDynamoGeneration reads the disaggregation block;
+                # without Dynamo the run would train plain aggregated engines.
+                raise ValueError(
+                    "policy.generation.disaggregation.enabled=true with "
+                    "policy.generation.backend='megatron' requires "
+                    "policy.generation.dynamo=true: Megatron prefill/decode engines "
+                    "are served only behind Dynamo. Set dynamo to true, or set "
+                    "disaggregation.enabled to false."
+                )
             reject_role_layouts_without_dynamo(policy_config["generation"])
-
-    @classmethod
-    def _validate_dynamo_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject ``policy.generation.dynamo=true`` until the engine fleet exists.
-
-        The config is checked first so a shape the fleet could never serve is
-        named as such; any config is then refused, because nothing builds
-        prefill/decode engines yet and the run would otherwise train plain
-        aggregated engines.
-        """
-        validate_megatron_dynamo_generation(master_config.policy["generation"])
-        raise NotImplementedError(
-            "policy.generation.dynamo=true is not served by MegatronGeneration yet: "
-            "the Megatron prefill/decode engine fleet is not built. Remove "
-            "policy.generation.dynamo."
-        )
 
     @classmethod
     def verify_served_addresses(
@@ -780,16 +771,30 @@ class MegatronGeneration(GenerationInterface):
             )
         return self._policy.preinit_nvshmem()
 
-    def suspend_for_refit(self) -> None:
-        """Suspend the inference engine for safe weight updates."""
+    def suspend_for_refit(self, *, timeout_s: float | None = None) -> None:
+        """Suspend the inference engine for safe weight updates.
+
+        Args:
+            timeout_s: Bound on each worker's suspend; ``None`` waits as long
+                as it takes.
+        """
         ray.get(
-            self._policy.worker_group.run_all_workers_single_data("suspend_for_refit")
+            self._policy.worker_group.run_all_workers_single_data(
+                "suspend_for_refit", timeout_s=timeout_s
+            )
         )
 
-    def resume_after_refit(self) -> None:
-        """Resume the inference engine after weight updates."""
+    def resume_after_refit(self, *, timeout_s: float | None = None) -> None:
+        """Resume the inference engine after weight updates.
+
+        Args:
+            timeout_s: Bound on each worker's resume; ``None`` waits as long
+                as it takes.
+        """
         ray.get(
-            self._policy.worker_group.run_all_workers_single_data("resume_after_refit")
+            self._policy.worker_group.run_all_workers_single_data(
+                "resume_after_refit", timeout_s=timeout_s
+            )
         )
 
     def prepare_refit_info(
