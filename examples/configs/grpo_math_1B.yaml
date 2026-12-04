@@ -77,6 +77,8 @@ grpo:
     # when transient generation errors are expected and acceptable to drop.
     max_generation_failures: 0
     in_flight_weight_updates: false # Set to true to enable in-flight weight updates
+    # Without in-flight weight updates, also wait for the in-flight rollouts' rewards before a weight update.
+    refit_waits_for_rewards: true
     recompute_kv_cache_after_weight_updates: true # Set false to retain pre-update KV caches (avoids repeated prefill).
 
 # Reward-zeroing penalties applied to NeMo-Gym rollout results.

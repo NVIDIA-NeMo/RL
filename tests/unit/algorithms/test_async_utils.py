@@ -2080,6 +2080,152 @@ class TestAsyncTrajectoryCollector:
         assert collector._outstanding_task_indices == set()
         assert 3 not in collector._generating_targets
 
+    def test_failed_native_batch_counts_buffered_groups_once(self, monkeypatch):
+        """A sample fails after earlier groups of its native batch were buffered.
+
+        The buffered groups stay in the buffer once each and below the checkpoint
+        cut, the rest of the batch leaves the outstanding set, the target is
+        released, and the gap fill generates only the groups still missing. A
+        double count here is silent: the target would train on too few or too many
+        groups, or the cut would strand prompts.
+        """
+        import nemo_rl.experience.rollouts as rollouts_mod
+
+        class Ready:
+            def __init__(self, value):
+                self._value = value
+
+            def __await__(self):
+                async def resolve():
+                    return self._value
+
+                return resolve().__await__()
+
+        class Method:
+            def __init__(self, fn, awaitable=False):
+                self._fn, self._awaitable = fn, awaitable
+
+            def remote(self, *args):
+                value = self._fn(*args)
+                return Ready(value) if self._awaitable else value
+
+        buffer = ReplayBufferImpl(max_size=64, drop_incomplete_targets_on_restore=False)
+        adds = []
+
+        def add(trajectory, weight_version, target):
+            adds.append((trajectory[NEMO_GYM_TASK_INDEX_KEY], target))
+            return buffer.add(trajectory, weight_version, target)
+
+        replay_buffer = SimpleNamespace(
+            add=Method(add, awaitable=True),
+            get_trajectories_needed=Method(buffer.get_trajectories_needed),
+            get_last_target_weight_already_generated=Method(
+                buffer.get_last_target_weight_already_generated
+            ),
+            get_held_task_indices=Method(buffer.get_held_task_indices),
+        )
+        fail_now = threading.Event()
+        cancelled = []
+
+        def finished(sample_idx, state):
+            final_state = {
+                "message_log": state["message_log"],
+                "extra_env_info": state["extra_env_info"],
+                "task_name": state["task_name"],
+                "total_reward": torch.tensor(1.0),
+                "idx": sample_idx,
+            }
+            return final_state, {
+                "turn_count": 1,
+                "total_tokens": 1,
+                "assistant_tokens": 1,
+                "env_tokens": 0,
+                "terminated": True,
+                "truncated": False,
+                "max_turns_reached": False,
+                "total_reward": 1.0,
+                "turn_gen_tokens": [1],
+                "turn_input_tokens": [1],
+                "turn_total_tokens": [1],
+                "max_gen_tokens_per_turn": 1,
+                "env_step_seconds": 0.0,
+                "per_worker_token_counts": {},
+            }
+
+        async def sample_rollout(sample_idx, initial_sample_state, **kwargs):
+            # 4 prompts x 2 generations: groups 0 and 1 finish at once, sample 4
+            # (group 2) fails on demand, group 3 runs until it is cancelled.
+            try:
+                if sample_idx == 4:
+                    while not fail_now.is_set():
+                        await asyncio.sleep(0.01)
+                    raise RuntimeError("environment step failed")
+                if sample_idx >= 5:
+                    await asyncio.sleep(3600)
+                return finished(sample_idx, initial_sample_state)
+            except asyncio.CancelledError:
+                cancelled.append(sample_idx)
+                raise
+
+        def wait_until(predicate):
+            deadline = time.monotonic() + 15.0
+            while not predicate():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+
+        monkeypatch.setattr(trajectory_collector_mod.ray, "get", lambda value: value)
+        monkeypatch.setattr(
+            rollouts_mod, "run_sample_multi_turn_rollout", sample_rollout
+        )
+        collector = self.create_local_collector(
+            replay_buffer=replay_buffer, max_generation_failures=1
+        )
+        collector._num_prompts_per_step = 4
+        collector._num_generations_per_prompt = 2
+        collector.running = True
+        collector._next_nemo_gym_task_index = 10
+        collector._dataloader_snapshots.append((0, {"pos": 0}))
+        batch = self.create_mock_batch(size=4)
+        collector._stamp_task_indices(batch)
+
+        assert collector._process_batch(batch) is None
+        (worker,) = collector._live_threads
+        wait_until(lambda: len(adds) == 2)
+        assert collector._generating_targets == {0}
+        assert collector._outstanding_task_indices == {12, 13}
+        assert (
+            collector.get_checkpoint_state(14)["dataloader"]["frontier_ordinal"] == 10
+        )
+
+        fail_now.set()
+        worker.join(timeout=15.0)
+        assert not worker.is_alive()
+        assert sorted(adds) == [(10, 0), (11, 0)]
+        assert sorted(cancelled) == [5, 6, 7]
+        assert collector._fatal_error_message is None
+        assert collector._generating_targets == set()
+        assert collector._outstanding_task_indices == set()
+        assert buffer.get_trajectories_needed(0, 4) == 2
+        assert (
+            collector.get_checkpoint_state(14)["dataloader"]["frontier_ordinal"] == 10
+        )
+
+        async def healthy_rollout(sample_idx, initial_sample_state, **kwargs):
+            return finished(sample_idx, initial_sample_state)
+
+        monkeypatch.setattr(
+            rollouts_mod, "run_sample_multi_turn_rollout", healthy_rollout
+        )
+        next_batch = self.create_mock_batch(size=4)
+        collector._stamp_task_indices(next_batch)
+        leftover = collector._process_batch(next_batch)
+        assert leftover is not None and leftover.size == 2
+        wait_until(lambda: not any(t.is_alive() for t in collector._live_threads))
+        assert sorted(adds) == [(10, 0), (11, 0), (14, 0), (15, 0)]
+        assert buffer.get_trajectories_needed(0, 4) == 0
+        assert collector._generating_targets == set()
+        assert collector._outstanding_task_indices == set()
+
     def test_healthy_dispatch_leaves_cut_at_frontier_without_warning(
         self, monkeypatch, capsys
     ):
@@ -2793,6 +2939,173 @@ class TestAsyncTrajectoryCollector:
 
         assert collector.policy_generation.pause_generation_for_refit_calls == []
         collector.wait_for_pending_generations.assert_called_once_with()
+
+    @pytest.mark.parametrize("refit_waits_for_rewards", [False, True])
+    def test_refit_waits_for_generation_and_rewards_keep_their_version(
+        self, monkeypatch, refit_waits_for_rewards: bool
+    ) -> None:
+        """A refit never overlaps a generation; rewards may finish after it.
+
+        Trajectories scored after the refit keep the weight version that
+        generated them, and their prompts stay below the checkpoint cut until
+        they are buffered.
+        """
+        generation_release = threading.Event()
+        rewards_release = threading.Event()
+        add_calls = []
+
+        class AddResult:
+            def __await__(self):
+                async def resolve():
+                    return "success"
+
+                return resolve().__await__()
+
+        class Remote:
+            def __init__(self, result):
+                self._result = result
+
+            def remote(self, *args):
+                if self._result == "add":
+                    add_calls.append(args)
+                    return AddResult()
+                return self._result
+
+        replay_buffer = SimpleNamespace(
+            get_last_target_weight_already_generated=Remote(-1),
+            get_trajectories_needed=Remote(2),
+            get_held_task_indices=Remote([]),
+            add=Remote("add"),
+        )
+
+        async def fake_rollouts(**kwargs):
+            batch = kwargs["input_batch"]
+            num_generations = kwargs["num_generations"]
+            while not generation_release.is_set():
+                await asyncio.sleep(0.01)
+            for _ in range(batch.size):
+                kwargs["on_sample_generation_done"]()
+            while not rewards_release.is_set():
+                await asyncio.sleep(0.01)
+            for group_index in range(batch.size // num_generations):
+                yield trajectory_collector_mod.RolloutGroupResult(
+                    group_index=group_index,
+                    final_batch=batch.slice(
+                        group_index * num_generations,
+                        (group_index + 1) * num_generations,
+                    ),
+                    rollout_metrics={},
+                )
+
+        monkeypatch.setattr(trajectory_collector_mod.ray, "get", lambda value: value)
+        monkeypatch.setattr(
+            trajectory_collector_mod,
+            "run_async_multi_turn_rollout_groups",
+            fake_rollouts,
+        )
+        collector = self.create_local_collector(replay_buffer=replay_buffer)
+        collector.master_config.policy["generation"] = {
+            "backend": "vllm",
+            "vllm_cfg": {"async_engine": True},
+        }
+        collector.master_config.grpo.async_grpo.in_flight_weight_updates = False
+        collector._refit_waits_for_rewards = refit_waits_for_rewards
+        collector.running = True
+        collector._next_nemo_gym_task_index = 5
+        batch = self.create_mock_batch(size=2)
+        collector._stamp_task_indices(batch)
+
+        assert collector._process_batch(batch) is None
+        (worker,) = collector._live_threads
+        refit = threading.Thread(target=collector.prepare_for_refit)
+        refit.start()
+        refit.join(timeout=0.5)
+        assert refit.is_alive(), "the refit started while a generation was pending"
+
+        generation_release.set()
+        generation_released_at = time.perf_counter()
+        refit.join(timeout=0.5 if refit_waits_for_rewards else 15.0)
+        assert refit.is_alive() == refit_waits_for_rewards
+        if not refit_waits_for_rewards:
+            assert worker.is_alive() and add_calls == []
+            cut = collector.get_checkpoint_state(frontier_ordinal=7)["dataloader"]
+            assert cut["frontier_ordinal"] == 5
+            collector.set_weight_version(1)
+            collector.resume_after_refit()
+
+        rewards_released_at = time.perf_counter()
+        rewards_release.set()
+        worker.join(timeout=15.0)
+        refit.join(timeout=15.0)
+        assert not worker.is_alive() and not refit.is_alive()
+        assert [call[1:] for call in add_calls] == [(0, 0), (0, 0)]
+        # Both groups finished after the batch's last generation reply, so each
+        # reports how long it then waited on rewards alone.
+        for trajectory_group, _, _ in add_calls:
+            assert trajectory_group["rollout_metrics"]["max_reward_tail_s"] >= (
+                rewards_released_at - generation_released_at - 0.1
+            )
+        assert collector._outstanding_task_indices == set()
+        assert collector._batch_generations == {}
+
+    def test_flush_telemetry_joins_a_batch_still_scoring_after_the_refit(
+        self, monkeypatch
+    ) -> None:
+        """A refit that does not wait for rewards leaves the batch worker running.
+
+        Telemetry teardown must still wait for it, or the spans of the run's
+        last batches are dropped.
+        """
+        rewards_release = threading.Event()
+
+        async def fake_rollouts(**kwargs):
+            for _ in range(kwargs["input_batch"].size):
+                kwargs["on_sample_generation_done"]()
+            while not rewards_release.is_set():
+                await asyncio.sleep(0.01)
+            return
+            yield
+
+        monkeypatch.setattr(
+            trajectory_collector_mod,
+            "run_async_multi_turn_rollout_groups",
+            fake_rollouts,
+        )
+        monkeypatch.setattr(
+            trajectory_collector_mod, "shutdown_telemetry", mock.MagicMock()
+        )
+        replay_buffer = SimpleNamespace(
+            get_last_target_weight_already_generated=SimpleNamespace(remote=lambda: -1),
+            get_trajectories_needed=SimpleNamespace(remote=lambda *args: 2),
+            get_held_task_indices=SimpleNamespace(remote=lambda: []),
+        )
+        monkeypatch.setattr(trajectory_collector_mod.ray, "get", lambda value: value)
+        collector = self.create_local_collector(replay_buffer=replay_buffer)
+        collector.master_config.policy["generation"] = {
+            "backend": "vllm",
+            "vllm_cfg": {"async_engine": True},
+        }
+        collector.master_config.grpo.async_grpo.in_flight_weight_updates = False
+        collector._refit_waits_for_rewards = False
+        collector.running = True
+        batch = self.create_mock_batch(size=2)
+        collector._stamp_task_indices(batch)
+
+        assert collector._process_batch(batch) is None
+        (worker,) = collector._live_threads
+        collector.prepare_for_refit()
+        assert worker.is_alive()
+
+        flush = threading.Thread(
+            target=collector.flush_telemetry, kwargs={"quiesce_timeout_s": 30.0}
+        )
+        flush.start()
+        flush.join(timeout=0.5)
+        assert flush.is_alive(), "telemetry teardown did not wait for the batch"
+        rewards_release.set()
+        flush.join(timeout=15.0)
+        assert not flush.is_alive() and not worker.is_alive()
+        trajectory_collector_mod.shutdown_telemetry.assert_called_once_with()
 
     def test_non_vllm_async_backend_uses_pause_contract_and_legacy_fallback(
         self, capsys: pytest.CaptureFixture[str]
