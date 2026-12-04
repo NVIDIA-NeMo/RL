@@ -2771,6 +2771,7 @@ def from_parallel_hidden_states_to_logprobs(
     inference_only: bool = False,
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
     chunk_size: Optional[int] = None,
+    temperature: float = 1.0,
 ) -> torch.Tensor:
     """Get log probabilities from TP sharded hidden states."""
     target = target.roll(shifts=-1, dims=-1)
@@ -2786,6 +2787,7 @@ def from_parallel_hidden_states_to_logprobs(
         chunk_size,
         tp_group,
         inference_only,
+        temperature,
     ).contiguous()
 
     return logprobs[:, :-1]
@@ -2805,6 +2807,7 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
         chunk_size: int,
         tp_group: torch.distributed.ProcessGroup,
         inference_only: bool = False,
+        temperature: float = 1.0,
     ) -> torch.Tensor:
         target_mask = (target < vocab_start_index) | (target >= vocab_end_index)
         masked_target = target - vocab_start_index
@@ -2835,6 +2838,8 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
                 output_weight_layer.T,
             )
             logits = logits.to(dtype=torch.float32).transpose(0, 1).contiguous()
+            if temperature != 1.0:
+                logits.div_(temperature)
             log_probs = _compute_distributed_selected_logprobs(
                 logits,
                 masked_target=masked_target[:, chunk_start:chunk_end],
@@ -2862,13 +2867,14 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             )
             ctx.chunk_size = chunk_size
             ctx.tp_group = tp_group
+            ctx.temperature = temperature
 
         return log_probs
 
     @staticmethod
     def backward(
         ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor, None, torch.Tensor, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor, None, torch.Tensor, None, None, None, None, None, None]:
         grad_output = grad_outputs[0]
         # the tensor_parallel_hidden_states is already all gathered in the forward pass
         (
@@ -2890,6 +2896,7 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             tensor_parallel_hidden_states = torch.cat(all_hidden_states, dim=0)
         chunk_size = ctx.chunk_size
         tp_group = ctx.tp_group
+        temperature = ctx.temperature
         # this is the vocab size for this partition when the output_layer is a ColumnParallelLinear
         partition_vocab_size = output_weight_layer.size(0)
         seq_size = int(tensor_parallel_hidden_states.shape[0])
@@ -2906,6 +2913,8 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
                 output_weight_layer.T,
             )
             logits = logits.to(dtype=torch.float32).transpose(0, 1).contiguous()
+            if temperature != 1.0:
+                logits.div_(temperature)
             softmax_output = _compute_distributed_log_softmax(
                 logits,
                 group=tp_group,
@@ -2920,6 +2929,8 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             grad_input = is_chosen.float().sub_(softmax_output)
             used_grad_output = grad_output[:, chunk_start:chunk_end]
             grad_input.mul_(used_grad_output.unsqueeze(dim=-1))
+            if temperature != 1.0:
+                grad_input.div_(temperature)
             grad_input_hidden_states = torch.matmul(
                 grad_input, output_weight_layer.to(dtype=torch.float32)
             )  # [chunk_start:chunk_end, :, :]
@@ -2964,6 +2975,7 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -2996,6 +3008,7 @@ def _gpt_forward_with_linear_ce_fusion(
     padding_mask: Optional[torch.Tensor] = None,
     is_spec_decode: Optional[bool] = None,
     return_logprobs_for_linear_ce_fusion: bool = False,
+    linear_ce_fusion_temperature: float = 1.0,
 ) -> torch.Tensor:
     from megatron.core.parallel_state import (
         get_tensor_model_parallel_group,
@@ -3109,6 +3122,7 @@ def _gpt_forward_with_linear_ce_fusion(
         tp_group=get_tensor_model_parallel_group(),
         cp_group=self.cp_group,
         chunk_size=self._linear_ce_fusion_chunk_size,
+        temperature=linear_ce_fusion_temperature,
     )
     return logprobs
 
