@@ -36,10 +36,9 @@ def _patch_native_mxfp8_kernel(
     )
 
 
-def _make_collective_update_extension(backend):
-    ext = backend.VllmInternalWorkerExtension.__new__(
-        backend.VllmInternalWorkerExtension
-    )
+def _make_collective_update_extension(backend, *, extension_cls: type | None = None):
+    extension_cls = extension_cls or backend.VllmInternalWorkerExtension
+    ext = extension_cls.__new__(extension_cls)
     state_info = object()
     ext.state_dict_info = {"model.weight": state_info}
     ext.model_update_group = object()
@@ -52,6 +51,7 @@ def _make_collective_update_extension(backend):
         ),
         drafter=None,
     )
+    ext.model_runner.get_model = lambda: ext.model_runner.model
     ext.model_config = object()
     ext.device = object()
     return ext, state_info
@@ -69,6 +69,7 @@ def test_prepare_refit_info_builds_common_speculator_manifest(
         vllm_backend.VllmInternalWorkerExtension
     )
     ext.model_runner = SimpleNamespace(
+        model=torch.nn.Module(),
         get_draft_model=lambda: draft_model,
         vllm_config=SimpleNamespace(
             speculative_config=SimpleNamespace(method=speculator_type)
@@ -1276,7 +1277,9 @@ def test_fp8_load_uses_buffer_safe_model_loader(monkeypatch):
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
     )
-    ext.model_runner = SimpleNamespace(model=object(), vllm_config=object())
+    ext.model_runner = SimpleNamespace(
+        model=object(), vllm_config=SimpleNamespace(quant_config=object())
+    )
     weights = [("model.weight", torch.ones(2))]
     load_weights = MagicMock()
 
@@ -1313,7 +1316,9 @@ def test_fp8_layerwise_reload_passes_entire_quantized_generator(
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
     )
-    ext.model_runner = SimpleNamespace(model=model, vllm_config=object())
+    ext.model_runner = SimpleNamespace(
+        model=model, vllm_config=SimpleNamespace(quant_config=object())
+    )
     ext._nrl_layerwise_reload_active = native_reload
     source_weights = [("model.weight", torch.ones(2))]
     quantized_weights = [
@@ -2142,7 +2147,13 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
     ext, expected_state_info = _make_collective_update_extension(vllm_backend)
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, return_iterator=False
+        iterator,
+        group,
+        src,
+        post_unpack_func,
+        return_iterator=False,
+        *,
+        num_buffers=None,
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
@@ -2150,6 +2161,7 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
         assert src == 0
         assert post_unpack_func is None
         assert return_iterator is True
+        assert num_buffers is None
         return iter([("model.weight", "weight-value")])
 
     def reload_weights(*, weights_iterator):
@@ -2204,8 +2216,10 @@ def test_collective_reload_uses_runner_config_and_restores_previous_context(
     )
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, return_iterator=False
+        iterator, group, src, post_unpack_func, return_iterator=False, num_buffers=None
     ):
+        # Only native layerwise refit forces a single receive buffer.
+        assert num_buffers is None
         assert list(iterator) == [("model.weight", expected_state_info)]
         assert group is ext.model_update_group
         assert src == 0
@@ -2268,7 +2282,13 @@ def test_update_weights_from_collective_reload_closes_abandoned_iterator(monkeyp
     weight_iterator = CloseableIterator()
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, return_iterator=False
+        iterator,
+        group,
+        src,
+        post_unpack_func,
+        return_iterator=False,
+        *,
+        num_buffers=None,
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
@@ -2276,6 +2296,7 @@ def test_update_weights_from_collective_reload_closes_abandoned_iterator(monkeyp
         assert src == 0
         assert post_unpack_func is None
         assert return_iterator is True
+        assert num_buffers is None
         return weight_iterator
 
     def reload_weights(*, weights_iterator):
@@ -2304,6 +2325,7 @@ def test_collective_fp8_uses_native_reload_iterator(monkeypatch):
     from nemo_rl.models.generation.vllm.quantization import fp8
 
     ext, _ = _make_collective_update_extension(vllm_backend)
+    ext.model_runner.vllm_config.quant_config = object()
     monkeypatch.setattr(fp8, "is_fp8_model", lambda _config: True)
     source_weights = iter([("model.weight", "weight-value")])
     quantized_weights = iter(
@@ -2324,7 +2346,115 @@ def test_collective_fp8_uses_native_reload_iterator(monkeypatch):
 
 
 @pytest.mark.vllm
-def test_prepare_reload_weight_iterator_fixes_gemma3_vision_names(monkeypatch):
+def test_real_quant_mxfp8_collective_reload_preserves_canonical_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("modelopt.torch.quantization")
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+
+    from nemo_rl.modelopt.models.generation.vllm_quant_backend import (
+        VllmQuantInternalWorkerExtension,
+    )
+    from nemo_rl.models.generation.vllm import vllm_backend
+    from nemo_rl.models.generation.vllm.quantization import fp8
+
+    ext, _ = _make_collective_update_extension(
+        vllm_backend, extension_cls=VllmQuantInternalWorkerExtension
+    )
+    ext._is_real_quant_model = lambda: True
+    ext.model_runner.vllm_config.model_config.quantization = "modelopt_mxfp8"
+    ext.model_runner.vllm_config.quant_config = ModelOptMxFp8Config.from_config(
+        {"quant_method": "modelopt", "quant_algo": "MXFP8", "ignore": []}
+    )
+    assert fp8.is_fp8_model(ext.model_runner.vllm_config)
+    monkeypatch.setattr(fp8, "global_fp8_config", None)
+    legacy_converter = MagicMock(side_effect=AssertionError("legacy FP8 conversion"))
+    monkeypatch.setattr(fp8, "get_quantized_weight_iterator", legacy_converter)
+    monkeypatch.setattr(vllm_backend.gc, "collect", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    loaded_batches = []
+    receiver_buffer_counts = []
+    ext.model_runner.reload_weights = lambda *, weights_iterator: loaded_batches.append(
+        list(weights_iterator)
+    )
+
+    for value in (1.0, 2.0):
+        weights = [
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                torch.full((2, 32), value).to(torch.float8_e4m3fn),
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight_scale",
+                torch.full((2, 1), 127, dtype=torch.uint8),
+            ),
+        ]
+        ext.state_dict_info = {
+            name: (tuple(tensor.shape), tensor.dtype) for name, tensor in weights
+        }
+        expected_values = [tensor.float().clone() for _, tensor in weights]
+
+        def consume(
+            iterator, group, src, post_unpack_func, return_iterator, *, num_buffers=None
+        ):
+            assert dict(iterator) == ext.state_dict_info
+            assert group is ext.model_update_group
+            assert src == 0
+            assert post_unpack_func is None
+            assert return_iterator is True
+            receiver_buffer_counts.append(num_buffers)
+            return iter(weights)
+
+        monkeypatch.setattr(vllm_backend, "packed_broadcast_consumer", consume)
+
+        assert ext.update_weights_from_collective(refit_with_reload_api=True) is True
+        assert len(loaded_batches) == int(value)
+        for (name, loaded), (expected_name, expected), expected_value in zip(
+            loaded_batches[-1], weights, expected_values, strict=True
+        ):
+            assert name == expected_name
+            assert loaded is expected
+            assert loaded.dtype == expected.dtype
+            torch.testing.assert_close(loaded.float(), expected_value)
+
+    assert receiver_buffer_counts == [1, 1]
+    legacy_converter.assert_not_called()
+    assert fp8.global_fp8_config is None
+
+
+@pytest.mark.vllm
+def test_fake_quant_reload_retains_legacy_fp8_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("modelopt.torch.quantization")
+    from nemo_rl.modelopt.models.generation.vllm_quant_backend import (
+        VllmQuantInternalWorkerExtension,
+    )
+    from nemo_rl.models.generation.vllm import vllm_backend
+    from nemo_rl.models.generation.vllm.quantization import fp8
+
+    ext, _ = _make_collective_update_extension(
+        vllm_backend, extension_cls=VllmQuantInternalWorkerExtension
+    )
+    ext.model_runner.vllm_config.model_config.quantization = None
+    ext.model_runner.vllm_config.quant_config = object()
+    source_weights = iter([("model.weight", object())])
+    converted_weights = iter([("model.weight", object())])
+    monkeypatch.setattr(fp8, "is_fp8_model", lambda _: True)
+    converter = MagicMock(return_value=converted_weights)
+    monkeypatch.setattr(fp8, "get_quantized_weight_iterator", converter)
+
+    assert ext._prepare_reload_weight_iterator(source_weights) is converted_weights
+    converter.assert_called_once_with(
+        source_weights, ext.model_runner, refit_with_reload_api=True
+    )
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("skip_fp8_conversion", [False, True])
+def test_prepare_reload_weight_iterator_fixes_gemma3_vision_names(
+    monkeypatch, skip_fp8_conversion: bool
+):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.generation.vllm.quantization import fp8
 
@@ -2335,7 +2465,10 @@ def test_prepare_reload_weight_iterator_fixes_gemma3_vision_names(monkeypatch):
     monkeypatch.setattr(fp8, "is_fp8_model", lambda _config: False)
 
     result = list(
-        ext._prepare_reload_weight_iterator([("vision_tower.patch_embed.w", "w")])
+        ext._prepare_reload_weight_iterator(
+            [("vision_tower.patch_embed.w", "w")],
+            skip_fp8_conversion=skip_fp8_conversion,
+        )
     )
 
     assert result == [("vision_tower.vision_model.patch_embed.w", "w")]
@@ -3009,7 +3142,10 @@ def test_install_native_lora_rejects_trainable_skipped_module(monkeypatch):
 
 
 @pytest.mark.vllm
-def test_native_lora_ipc_clones_buffers_and_installs_adapter(monkeypatch):
+@pytest.mark.parametrize("load_after_ack", [False, True])
+def test_native_lora_ipc_clones_buffers_and_installs_adapter(
+    monkeypatch, load_after_ack
+):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.generation.vllm.lora_utils import NATIVE_LORA_CONFIG_KEY
     from nemo_rl.models.policy.utils import IPCProtocol, calculate_aligned_size
@@ -3069,6 +3205,7 @@ def test_native_lora_ipc_clones_buffers_and_installs_adapter(monkeypatch):
         installed.update(tensors)
 
     ext._install_native_lora = install_native_lora
+    ext._can_load_ipc_weights_after_ack = lambda: load_after_ack
     ext._synchronize_before_ipc_data_ack = lambda: events.append("sync")
     monkeypatch.setattr(
         vllm_backend,
@@ -3469,6 +3606,9 @@ def test_native_ipc_reload_drains_sender_after_loader_failure(monkeypatch):
     )
     ext.maybe_init_zmq = lambda: None
     ext._get_reload_weight_preparer = lambda: preparer
+    ext._can_load_ipc_weights_after_ack = lambda: pytest.fail(
+        "canonical preparers must dispatch before the legacy scheduling opt-in"
+    )
     ext._weight_update_errors_are_fatal = lambda: True
     ext._synchronize_before_ipc_data_ack = lambda: None
 
@@ -4888,7 +5028,10 @@ def test_load_weights_keeps_everything_when_vllm_reports_no_aliases(monkeypatch)
 
 
 @pytest.mark.vllm
-def test_prepare_reload_weight_iterator_drops_tied_aliases(monkeypatch):
+@pytest.mark.parametrize("skip_fp8_conversion", [False, True])
+def test_prepare_reload_weight_iterator_drops_tied_aliases(
+    monkeypatch, skip_fp8_conversion: bool
+):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.generation.vllm.quantization import fp8
 
@@ -4909,7 +5052,11 @@ def test_prepare_reload_weight_iterator_drops_tied_aliases(monkeypatch):
     )
     weights = iter([("lm_head.weight", "head"), ("model.norm.weight", "norm")])
 
-    kept = list(ext._prepare_reload_weight_iterator(weights))
+    kept = list(
+        ext._prepare_reload_weight_iterator(
+            weights, skip_fp8_conversion=skip_fp8_conversion
+        )
+    )
 
     assert kept == [("model.norm.weight", "norm")]
 

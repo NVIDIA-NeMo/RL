@@ -46,12 +46,20 @@ from nemo_rl.models.generation.vllm.metric_names import (
     GENERATIONS_FAILED_KEY,
     GENERATIONS_OK_KEY,
     OK_FINISH_REASONS,
+    PREEMPTION_COUNTERS,
+    PREEMPTIONS_KEY,
+    PREFIX_CACHE_HIT_COUNTERS,
+    PREFIX_CACHE_HIT_RATE_KEY,
+    PREFIX_CACHE_HITS_KEY,
+    PREFIX_CACHE_QUERIES_KEY,
+    PREFIX_CACHE_QUERY_COUNTERS,
     PROMPT_LENGTH_HISTOGRAMS,
     PROMPT_LENGTH_MEAN_KEY,
     PROMPT_TOKEN_COUNTERS,
     PROMPT_TOKENS_KEY,
     REQUEST_SUCCESS_COUNTERS,
 )
+from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
 
 
@@ -618,15 +626,45 @@ def on_policy_sampling(
     }
 
 
-def validate_rollout_prompt(expected: list[int], actual: list[int] | None) -> None:
-    """Reject rollouts generated from a different prompt than the learner's."""
-    if actual != expected:
-        actual_length = None if actual is None else len(actual)
-        raise ValueError(
-            "vLLM processed prompt differs from the learner prompt: "
-            f"expected_length={len(expected)}, actual_length={actual_length}. "
-            "Refusing to train on a different prompt."
-        )
+def validate_rollout_prompt(
+    expected: list[int],
+    actual: list[int] | None,
+    *,
+    expanded_placeholder_token_id: int | None = None,
+) -> None:
+    """Reject changed text, allowing an explicitly declared single media expansion.
+
+    Some models keep one media placeholder token in the learner prompt and
+    expand it inside their forward, while vLLM returns the expanded run of
+    placeholder tokens. With ``expanded_placeholder_token_id`` set, only that
+    one contiguous run may differ; the prefix and suffix must match exactly.
+    Without it, the prompts must be token-identical.
+    """
+    if actual == expected:
+        return
+    if (
+        actual is not None
+        and expanded_placeholder_token_id is not None
+        and expected.count(expanded_placeholder_token_id) == 1
+    ):
+        start = expected.index(expanded_placeholder_token_id)
+        width = len(actual) - len(expected) + 1
+        if (
+            width > 1
+            and actual[:start] == expected[:start]
+            and all(
+                token == expanded_placeholder_token_id
+                for token in actual[start : start + width]
+            )
+            and actual[start + width :] == expected[start + 1 :]
+        ):
+            return
+    actual_length = None if actual is None else len(actual)
+    raise ValueError(
+        "vLLM processed prompt differs from the learner prompt: "
+        f"expected_length={len(expected)}, actual_length={actual_length}. "
+        "Refusing to train on a different prompt."
+    )
 
 
 def format_prompt_for_vllm_generation(
@@ -1080,6 +1118,9 @@ _KEPT_COUNTER_NAMES: tuple[str, ...] = (
     + PROMPT_LENGTH_HISTOGRAMS
     + GENERATION_LENGTH_HISTOGRAMS
     + REQUEST_SUCCESS_COUNTERS
+    + PREFIX_CACHE_QUERY_COUNTERS
+    + PREFIX_CACHE_HIT_COUNTERS
+    + PREEMPTION_COUNTERS
 )
 
 
@@ -1168,7 +1209,7 @@ def compute_engine_step_metrics(
     start_counters: dict[str | tuple[str, int], float],
     end_counters: dict[str | tuple[str, int], float],
 ) -> dict[str, float]:
-    """Compute per-step vLLM engine token, sequence-length and outcome metrics.
+    """Compute per-step vLLM engine token, length, outcome, prefix-cache and preemption metrics.
 
     These are the engine's own accounting, which is why they are worth carrying
     even though the driver already derives token counts from the tensors a
@@ -1224,6 +1265,24 @@ def compute_engine_step_metrics(
     if saw_any:
         metrics[GENERATIONS_OK_KEY] = ok
         metrics[GENERATIONS_FAILED_KEY] = failed
+
+    prefix_cache_queries = _first_delta(delta, PREFIX_CACHE_QUERY_COUNTERS)
+    if prefix_cache_queries is not None:
+        metrics[PREFIX_CACHE_QUERIES_KEY] = prefix_cache_queries
+    prefix_cache_hits = _first_delta(delta, PREFIX_CACHE_HIT_COUNTERS)
+    if prefix_cache_hits is not None:
+        metrics[PREFIX_CACHE_HITS_KEY] = prefix_cache_hits
+    # No queries is "no data", not a 0% hit rate. Hits above queries means a
+    # restart dropped part of one series but not the other, so the pair is unusable.
+    if (
+        prefix_cache_queries
+        and prefix_cache_hits is not None
+        and prefix_cache_hits <= prefix_cache_queries
+    ):
+        metrics[PREFIX_CACHE_HIT_RATE_KEY] = prefix_cache_hits / prefix_cache_queries
+    preemptions = _first_delta(delta, PREEMPTION_COUNTERS)
+    if preemptions is not None:
+        metrics[PREEMPTIONS_KEY] = preemptions
 
     return metrics
 
@@ -1300,13 +1359,14 @@ GENERATION_WORKER_OVERRIDES = {
 }
 
 
-def resolve_generation_worker_cls(default_cls: str, config: dict) -> str:
-    """Return the quantized vLLM generation worker FQN if ``quant_cfg`` is set, else ``default_cls``.
-
-    Safe to call even when ModelOpt is not installed — returns ``default_cls``
-    unchanged whenever ``quant_cfg`` is ``None``, so the core generation path
-    stays import-free of ModelOpt.
-    """
-    if config.get("quant_cfg") is None:
-        return default_cls
-    return GENERATION_WORKER_OVERRIDES.get(default_cls, default_cls)
+def resolve_generation_worker_cls(default_cls: str, config: VllmConfig) -> str:
+    """Resolve the configured generation worker without importing ModelOpt."""
+    return resolve_worker_cls(
+        default_cls,
+        config,
+        quantized_cls=(
+            GENERATION_WORKER_OVERRIDES[default_cls]
+            if config.get("quant_cfg") is not None or config.get("real_quant")
+            else None
+        ),
+    )

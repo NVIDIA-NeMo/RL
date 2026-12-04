@@ -97,13 +97,6 @@ def resolve_generation_class(
 ) -> type[GenerationInterface]:
     """Map `generation_config` to its GenerationInterface class."""
     backend = generation_config["backend"]
-    if generation_config.get("dynamo") and backend not in ("vllm", "megatron"):
-        raise ValueError(
-            "policy.generation.dynamo=true serves vLLM workers or Megatron "
-            f"prefill/decode engines through Dynamo and does not apply to "
-            f"backend={backend!r}. Set policy.generation.backend=vllm or "
-            "policy.generation.backend=megatron, or remove policy.generation.dynamo."
-        )
     if backend == "vllm":
         from nemo_rl.models.generation.vllm import VllmGeneration
 
@@ -245,16 +238,6 @@ def configure_generation_config(
                     "sleeps while the policy trains, and the Dynamo frontend would "
                     "keep routing requests to it."
                 )
-            vllm_cfg = config["vllm_cfg"]
-            if vllm_cfg["expert_parallel_size"] > vllm_cfg["tensor_parallel_size"]:
-                # Data parallelism inside vLLM: above DP rank 0, vLLM rejects the
-                # per-engine ipc:// KV-event endpoint (dynamo_kv_events_config).
-                raise ValueError(
-                    "policy.generation.dynamo=true does not serve data parallelism "
-                    "inside vLLM yet (vllm_cfg.expert_parallel_size > "
-                    "tensor_parallel_size). Set expert_parallel_size <= "
-                    "tensor_parallel_size, or remove policy.generation.dynamo."
-                )
             if not config["vllm_cfg"]["async_engine"]:
                 # Dynamo serves the engine's AsyncLLM, so turning the async engine
                 # on is the switch; settings Dynamo cannot serve are rejected above.
@@ -290,13 +273,12 @@ def configure_generation_config(
                 )
             colocated = config.get("colocated")
             if not export_cpu_offload and (
-                colocated is None
-                or not colocated["enabled"]
-                or config.get("refit_transport") is not None
+                colocated is None or config.get("refit_transport") is not None
             ):
                 raise ValueError(
                     "generation.real_quant_export_cpu_offload=false requires "
-                    "colocated CUDA-IPC refit with no explicit refit_transport"
+                    "colocated CUDA-IPC or non-colocated collective refit "
+                    "with no explicit refit_transport"
                 )
 
         # set load_format
