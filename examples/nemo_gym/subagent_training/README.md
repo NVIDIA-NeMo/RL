@@ -5,17 +5,16 @@ Claude Code harness. The coordinator delegates two independent calculations, wai
 for the children, and combines their results. Gym grades the final sum locally.
 The eight bundled tasks are synthetic arithmetic examples, not a benchmark.
 
-**Runtime validation passed:** this configuration completed 20 training steps with
-W&B and a saved-tensor audit of coordinator and child calls. It still requires the
-Gym prerequisites listed below; an unmodified Gym checkout is not qualified.
+**Paired-runtime validation passed:** the earlier configuration completed 20 training steps with W&B and a saved-tensor audit of coordinator and child calls. The current recipe uses the renamed forest configuration keys; the earlier GPU results and current-source checks are distinguished below.
 
 ## What is trained
 
 ```yaml
 token_capture:
   enabled: true
-  forest_training: true
-  selection_policy: all_captured
+  forest:
+    enabled: true
+    selection_policy: all_captured
 ```
 
 All completed, eligible captured calls from a valid rollout are selected, including
@@ -52,19 +51,9 @@ handles the resulting context discontinuities.
   node. This example uses Gym's **local subprocess provider**, so it is intended
   for these trusted bundled tasks, not untrusted coding tasks.
 
-This example needs the following Gym compatibility fixes (tracked separately from
-this examples change):
+RL main's pinned Gym includes the Messages capture, transcript conversion, sandbox capture-mode propagation, and local-workdir fixes from [Gym #5771](https://github.com/NVIDIA-NeMo/Gym/pull/5771), integrated by [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432). No additional Gym patches are needed for those fixes. No new harness or agent loop is introduced by this example.
 
-1. Permit Messages requests on source-history capture.
-2. Canonicalize captured Messages output with the same converter as the next request,
-   so ordinary continuations retain their captured parent.
-3. Pass capture mode into `harness_agent`'s inner collector, without credentials.
-4. Resolve relative local-provider working directories under their sandbox workspace.
-
-The capture-aware Claude transcript parser is already in that Gym revision. No new
-harness or agent loop is introduced by this example. The NeMo-RL dependency pin and
-lockfile are unchanged; the prerequisite fixes must be integrated before this can be
-advertised as runnable on an unmodified checkout.
+[RL #5138](https://github.com/NVIDIA-NeMo/RL/pull/5138) adds safety checks and captured-prefix reuse for system updates appended by Claude Code, such as token-budget instructions. Without that gate enabled, Gym starts a new context root for such a suffix. With #5138, use a template that preserves those instructions in place; a template that drops or moves them is rejected. This example does not change dependency pins or lockfiles.
 
 ## Launch
 
@@ -147,6 +136,8 @@ The GPU run used RL `95095b7124f9b2526c12be772b04fac918ba0a47` and Gym
 `5911d628c744d0bf43fe1d9ddf3bda72d59b0f9a` plus the prerequisite fixes. The PR
 branches are rebased onto newer main revisions; their focused checks are recorded
 separately from this earlier GPU result.
+
+The December 3 refresh passed the current recipe schema and SingleController configuration checks with Gym pin `91666f9`, and independently checked all eight arithmetic reference answers. Those are configuration checks, not a repeat of the earlier 20-step training run.
 
 This validates the paired Gym prerequisite changes and this three-node configuration,
 not arbitrary models, background agents, forced compaction, or separate child rewards.
