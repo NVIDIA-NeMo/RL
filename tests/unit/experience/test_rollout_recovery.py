@@ -88,11 +88,8 @@ def test_selection_restore_preserves_physical_row_cap(limit: int | None) -> None
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("version", [7, 8, 9, 10])
 def test_forest_recovery_upgrades_uncapped_selection(version: int) -> None:
-    state = _forest_sealed_ledger().state_dict()
-    state["schema_version"] = version
+    state = _relabelled(_forest_sealed_ledger().state_dict(), version)
     attempt = state["groups"][0]["siblings"][0]["attempts"][0]
-    if version < 10:
-        del attempt["environment_task_index"]
     descriptor = attempt["logical_selection"]
     del descriptor["max_rows_per_rollout"]
     restored = RolloutRecoveryLedger.from_state_dict(state)
