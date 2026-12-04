@@ -298,14 +298,28 @@ def reject_outdated_dynamo_backend(config: dict[str, Any]) -> None:
         raise ValueError(" ".join(problems))
 
 
-def reject_outdated_context_compaction(config: dict[str, Any]) -> None:
-    """Reject the old forest-training switch before schema validation."""
+# Removed token_capture key -> its key in the token_capture.forest block.
+_MOVED_FOREST_KEYS = {
+    "context_compaction": "enabled",
+    "forest_training": "enabled",
+    "selection_policy": "selection_policy",
+}
+
+
+def reject_outdated_forest_keys(config: dict[str, Any]) -> None:
+    """Reject Forest keys that moved into the token_capture.forest block."""
     capture = config.get("token_capture")
-    if isinstance(capture, dict) and "context_compaction" in capture:
+    if not isinstance(capture, dict):
+        return
+    moved = [key for key in _MOVED_FOREST_KEYS if key in capture]
+    if moved:
+        renames = ", ".join(
+            f"token_capture.{key} -> token_capture.forest.{_MOVED_FOREST_KEYS[key]}"
+            for key in moved
+        )
         raise ValueError(
-            "token_capture.context_compaction was renamed to "
-            "token_capture.forest_training. Rename the key, keeping its value; "
-            "selection_policy=returned_history preserves the existing behavior."
+            f"Forest keys moved into the token_capture.forest block: {renames}. "
+            "Move each key, keeping its value."
         )
 
 
@@ -379,7 +393,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_dynamo_router_reset_states(config)
     reject_outdated_dynamo_router_mode(config)
     reject_outdated_dynamo_backend(config)
-    reject_outdated_context_compaction(config)
+    reject_outdated_forest_keys(config)
     reject_outdated_rollout_recovery_granularity(config)
     loss_config = config.get("loss_fn")
     if isinstance(loss_config, dict):

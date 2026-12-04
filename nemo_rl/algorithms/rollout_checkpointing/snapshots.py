@@ -365,11 +365,10 @@ class RolloutSnapshotter(_UsesRolloutParts):
             "sampler_name": self._async_cfg.sampler.name,
             "loss_normalization": self._master_config.loss_fn.resolved_normalization,
             "mode": "authoritative" if replay_metadata is not None else "shadow",
-            "forest_training": self._master_config.token_capture.forest_training,
+            "forest_training": self._master_config.token_capture.forest.enabled,
+            # Forest groups publish unpadded; restore rejects a saved multiple > 1.
             "forest_execution_row_multiple": (
-                self._rollout_manager.execution_row_multiple
-                if self._master_config.token_capture.forest_training
-                else None
+                1 if self._master_config.token_capture.forest.enabled else None
             ),
         }
         if replay_metadata is not None:
@@ -628,10 +627,17 @@ class RolloutSnapshotter(_UsesRolloutParts):
             )
             phases: dict[str, Awaitable[Any]] = {}
             if replay_metadata is not None:
+                # Only a mid-step snapshot may hold step padding copies;
+                # restore deletes them.
                 phases["replay_inventory"] = validate_replay_inventory(
                     replay_metadata,
                     dp_client=self._dp_client,
                     partition_id=self._partition_id,
+                    step_padding=(
+                        "allow"
+                        if snapshot and self._master_config.token_capture.forest.enabled
+                        else "reject"
+                    ),
                 )
             if snapshot or self._records_prompt_groups():
                 runtime = self._rollout_runtime

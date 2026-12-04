@@ -28,6 +28,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
+    field_validator,
     model_validator,
 )
 
@@ -46,7 +47,9 @@ from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
+    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -60,6 +63,7 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -476,29 +480,6 @@ class GenerationRouterConfig(BaseModel, extra="allow"):
         return self
 
 
-class WatchdogConfig(BaseModel, extra="allow"):
-    """Last-resort detection for stalls that no other layer catches."""
-
-    # How often the watchdog task runs its checks.
-    interval_s: PositiveFloat = 30.0
-    # Rollouts in flight but none committed for this long counts as a stall.
-    stall_timeout_s: PositiveFloat = 600.0
-    # Whether a detected stall only reports, or ends the run.
-    stall_action: Literal["warn", "abort"] = "warn"
-    # Poll NeMo-Gym's own RunHelper for dead subprocess servers each tick.
-    gym_subprocess_check: bool = True
-
-    @model_validator(mode="after")
-    def _check_consistent(self) -> "WatchdogConfig":
-        if self.stall_timeout_s <= self.interval_s:
-            raise ValueError(
-                f"async_rl.stall_watchdog.stall_timeout_s ({self.stall_timeout_s}) must be "
-                f"> interval_s ({self.interval_s}); otherwise the watchdog reports a "
-                "stall before it has had a chance to observe one."
-            )
-        return self
-
-
 class RefitActorConfig(BaseModel, extra="allow"):
     """Run the weight synchronizer in a separate CPU Ray actor (weight_sync/refit_actor.py)."""
 
@@ -737,6 +718,39 @@ class AsyncRLConfig(BaseModel, extra="allow"):
         return self
 
 
+class ForestConfigDisabled(BaseModel):
+    enabled: Literal[False] = False
+
+
+class ForestConfig(BaseModel, extra="allow"):
+    """Reconstruct selected capture paths as rows of one logical rollout.
+
+    Recovery persists selections across retries and trainer/rollout checkpoints.
+    Requires unit dataset loss weights.
+    """
+
+    enabled: Literal[True]
+    # returned_history preserves the harness-selected trajectory (default).
+    # all_captured includes every captured call, including abandoned attempts.
+    # Custom policies use an importable package.module:function path.
+    selection_policy: str = "returned_history"
+    # Cap physical rows, retaining a scored-call row in plan order; None keeps all.
+    max_rows_per_rollout: Optional[PositiveInt] = None
+    # Which segments the token-level reward penalties (unwanted tokens,
+    # malformed think tags) check.
+    # scored_segment: the scored segment up to the scored call, inclusive (default).
+    # all_segments: also every other segment in full, including rows
+    # max_rows_per_rollout drops; any hit zeroes the owner's reward.
+    # Text penalties run once per rollout, on the scored response.
+    penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+
+    @field_validator("selection_policy")
+    @classmethod
+    def validate_selection_policy(cls, value: str) -> str:
+        resolve_selection_policy(value)
+        return value
+
+
 class TokenCaptureConfig(BaseModel, extra="allow"):
     """Ledger-authoritative token capture (token-in/token-out via NeMo-Gym).
 
@@ -759,10 +773,18 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # Hard deadline per control-plane call (S5 finding: control-plane death must
     # surface as a failed dispatch, not a silent retry stall).
     control_timeout_s: float = 60.0
-    # Root for Gym's per-rollout capture ledgers and base capture layer. None =
-    # derived at setup
-    # under the run's log dir.
+    # Root for Gym's per-rollout capture ledgers and base capture layer.
+    # None = derived at setup as a fresh directory under /tmp/nemo_rl-<user>/token_capture on each Gym node's local disk.
+    # Ledger traffic is many small-file metadata operations, which must stay off shared filesystems.
+    # Each Gym actor runs all of its servers on its own node,
+    # and a checkpoint copies the ledger rows it needs into the checkpoint directory,
+    # so nothing reads the ledgers from another node or after the run.
     capture_dir: Optional[str] = None
+    # Delete this run's ledgers when each Gym actor shuts down.
+    # Set False to keep them for debugging,
+    # or to skip the delete when the Slurm or Kubernetes epilogue already wipes node-local disk,
+    # which saves shutdown time on long runs.
+    capture_dir_cleanup: bool = True
     # How NeMo-Gym reaches the capture host; derived during setup, users should not
     # set it. "dynamo" = vLLM served through the Dynamo frontend
     # (policy.generation.dynamo): same workers and capture code, but Gym's
@@ -774,24 +796,10 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     defer_routed_experts_to_policy: bool = False
     # Fixed CPU finalizer pool size; actors are never automatically replaced.
     num_reassembler_workers: PositiveInt = 2
-
-    # Reconstruct selected capture paths as rows of one logical rollout.
-    # Recovery persists selections across retries and trainer/rollout checkpoints.
-    # Requires unit dataset loss weights.
-    forest_training: bool = False
-    # returned_history preserves the harness-selected trajectory (default).
-    # all_captured includes every captured call, including abandoned attempts.
-    # Custom policies use an importable package.module:function path.
-    selection_policy: str = "returned_history"
-
-    @model_validator(mode="after")
-    def validate_selection_policy(self) -> "TokenCaptureConfig":
-        resolve_selection_policy(self.selection_policy)
-        if self.selection_policy != "returned_history" and not self.forest_training:
-            raise ValueError(
-                f"selection_policy={self.selection_policy} requires forest_training=true"
-            )
-        return self
+    # Forest training; its keys are inactive while it is disabled.
+    forest: ForestConfig | ForestConfigDisabled = Field(
+        default_factory=ForestConfigDisabled
+    )
 
 
 @dataclass(frozen=True)
@@ -837,9 +845,9 @@ class RolloutRecoveryConfig(BaseModel, extra="allow"):
     # Seconds Gym gets to park its in-flight steps; see the exemplar YAML.
     gym_prepare_timeout_s: Annotated[float, Field(gt=0)] = 300.0
     # With target_level='turn' or 'prefix', a Gym server whose checkpoint mode
-    # is restart_only (the default for agents and resources servers) starts
-    # every in-flight rollout over after a crash. False fails setup and names such
-    # servers; true accepts them with a warning.
+    # is restart_only (the default for agents, resources servers and environment
+    # servers) starts every in-flight rollout over after a crash. False fails
+    # setup and names such servers; true accepts them with a warning.
     allow_restart_only_gym_servers: bool = False
     # Per-generation-owner TQ I/O limits for saved partial responses
     # (target_level: prefix). Rows per TQ write at a checkpoint cut.
@@ -1115,7 +1123,7 @@ def validate_forest_objective(
     bad = [name for name, enabled in unsupported.items() if enabled]
     if bad:
         raise ValueError(
-            "Forest training (token_capture.forest_training) requires token-level "
+            "Forest training (token_capture.forest.enabled) requires token-level "
             f"GRPO or PPO with GAE; unsupported settings: {', '.join(bad)}"
         )
 
@@ -1174,7 +1182,7 @@ def forest_execution_row_multiple(
     policy_dp: int,
     value_dp: Optional[int] = None,
 ) -> int:
-    """Rows per Forest group must split evenly for the policy and any PPO critic.
+    """Forest batch rows must split evenly for the policy and any PPO critic.
 
     Policy and reference forwards share the policy mesh and logprob MBS. A PPO
     critic is a second consumer on its own mesh; its value forward uses
@@ -1457,9 +1465,9 @@ def _validate_privileged_value(master_config: MasterConfig) -> None:
         return
     ppo_config = master_config.ppo
     assert ppo_config is not None  # a value block implies the PPO path
-    if master_config.token_capture.forest_training:
+    if master_config.token_capture.forest.enabled:
         raise ValueError(
-            "value.privileged_value does not support token_capture.forest_training yet."
+            "value.privileged_value does not support token_capture.forest.enabled yet."
         )
     if ppo_config.value_training_mode != "whole_batch":
         raise ValueError(
@@ -1883,7 +1891,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     )
     # Forest critics train on the step's actual rows (gbs = its row count), so a
     # short step is fine there.
-    if drop_budget > 0 and not master_config.token_capture.forest_training:
+    if drop_budget > 0 and not master_config.token_capture.forest.enabled:
         raise ValueError(
             "PPO on the SingleController path without Forest training requires "
             "async_rl.rollout_failure.max_skipped_prompts=0 and "
@@ -2000,7 +2008,7 @@ def resolve_ppo_chunk_alignment(
     min_remaining_groups = (
         (min_groups + 1) // 2 if min_groups < ppo_config.num_prompts_per_step else 0
     )
-    if master_config.token_capture.forest_training:
+    if master_config.token_capture.forest.enabled:
         # Forest groups vary in row count, and execution padding already aligns
         # every chunk to both models, so any group count works.
         return 1, min_remaining_groups
@@ -2054,9 +2062,9 @@ def validate_grpo_chunk_cap_alignment(
     from an unaligned ``min_groups_for_streaming_train``, which no validator
     covers today.
 
-    Only a cap below ``num_prompts_per_step`` can bind, and Forest is exempt: its
-    producer pads each group to the policy execution row multiple, so the logical
-    group count is not the physical row count.
+    Only a cap below ``num_prompts_per_step`` can bind, and Forest is exempt:
+    execution padding brings each training batch to the execution row multiple,
+    so the logical group count is not the physical row count.
 
     Args:
         master_config: The run configuration.
@@ -2071,7 +2079,7 @@ def validate_grpo_chunk_cap_alignment(
     chunk_cap = master_config.async_rl.max_groups_for_streaming_train
     algo_cfg = algo_config(master_config)
     if (
-        master_config.token_capture.forest_training
+        master_config.token_capture.forest.enabled
         or chunk_cap is None
         or chunk_cap >= algo_cfg.num_prompts_per_step
     ):
@@ -2194,6 +2202,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     )
     _validate_algo_settings(master_config)
     _validate_automodel_single_controller_config(master_config)
+    _validate_fused_linear_logprobs_config(master_config.policy)
 
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
@@ -2329,15 +2338,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
             )
 
-        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
-        if megatron_cfg.get("enabled") and megatron_cfg.get(
-            "use_fused_linear_logprobs"
-        ):
+        if uses_fused_linear_logprobs(master_config.policy):
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
                 "need vocabulary logits; disable "
                 "policy.megatron_cfg.use_fused_linear_logprobs"
             )
+        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
         if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
             raise ValueError(
                 "loss_fn.score_centering reads the packed logits again; disable "
@@ -2416,11 +2423,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "token_capture.enabled=true; without token capture, unfinished Gym "
             "siblings have no durable receipts to recover"
         )
-    if token_capture_config.forest_training:
+    if token_capture_config.forest.enabled:
         forest_algo_cfg = algo_config(master_config)
         if not token_capture_config.enabled:
             raise ValueError(
-                "token_capture.forest_training requires token_capture.enabled=true"
+                "token_capture.forest.enabled requires token_capture.enabled=true"
             )
         if (
             forest_algo_cfg.invalid_tool_call_advantage is not None
@@ -2438,10 +2445,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if token_capture_config.defer_routed_experts_to_policy:
             raise ValueError("forest training requires direct routed-expert assembly")
         validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
-        if reward_penalties_enabled or opd_module.is_opd_enabled(master_config):
-            raise ValueError(
-                "Forest does not support reward penalties or on-policy distillation"
-            )
+        if opd_module.is_opd_enabled(master_config):
+            raise ValueError("Forest does not support on-policy distillation")
         # Validate the fixed-batch policy and critic shapes before
         # workers/generation start. Setup recomputes Q from the actual DP meshes.
         forest_execution_row_multiple(
@@ -2449,8 +2454,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         )
         if is_ppo_run(master_config):
             if forest_algo_cfg.value_training_mode != "whole_batch":  # type: ignore
-                # Not yet validated with Forest: group padding aligns every chunk to
-                # both models, but no test or run covers the per-chunk critic update.
+                # Not yet validated with Forest: padding aligns every chunk to both
+                # models, but no test or run covers the per-chunk critic update.
                 raise ValueError(
                     "forest training requires ppo.value_training_mode=whole_batch"
                 )

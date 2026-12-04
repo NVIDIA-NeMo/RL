@@ -1948,6 +1948,7 @@ def test_penalized_rewards_reach_grpo_advantages_without_token_changes(
     from nemo_rl.experience.reward_penalties import (
         aggregate_capture_reward_metrics,
         compute_reward_checks,
+        scored_text_checks,
     )
     from nemo_rl.experience.rollouts import EffortLevelsConfig
 
@@ -1967,7 +1968,9 @@ def test_penalized_rewards_reach_grpo_advantages_without_token_changes(
         "responses_create_params": {"input": [{"role": "user", "content": "budget"}]}
     }
     checks = [
-        compute_reward_checks({"response": {"output": output}}, prompt, effort)
+        compute_reward_checks(
+            prompt, effort, scored_text_checks({"response": {"output": output}})
+        )
         for output in ([], [{"content": "ok"}], [])
     ]
     finalizer = _finalizer(
@@ -2050,6 +2053,7 @@ def test_staged_penalties_match_non_capture_all_flags(
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig
     from nemo_rl.experience.reward_penalties import (
         compute_reward_checks,
+        scored_text_checks,
     )
     from nemo_rl.experience.rollouts import (
         EffortLevelsConfig,
@@ -2102,7 +2106,9 @@ def test_staged_penalties_match_non_capture_all_flags(
     }
     _apply_effort_shaping([inline], [prompt], effort)
     counts = apply_reward_penalties([inline], resolved)
-    checks = compute_reward_checks(inline["full_result"], prompt, effort)
+    checks = compute_reward_checks(
+        prompt, effort, scored_text_checks(inline["full_result"])
+    )
     actual = _finalizer(
         tq_client, reward_penalty_config=config, effort_config=effort
     ).finalize_rollout(
@@ -2125,7 +2131,10 @@ def test_effort_uses_terminal_call_with_carries_and_abandoned_branch(
 ):
     from nemo_gym.token_id_capture.staging.records import RolloutReceipt
 
-    from nemo_rl.experience.reward_penalties import compute_reward_checks
+    from nemo_rl.experience.reward_penalties import (
+        compute_reward_checks,
+        scored_text_checks,
+    )
     from nemo_rl.experience.rollouts import EffortLevelsConfig, _apply_effort_shaping
     from tests.unit.data_plane.token_capture_test_fixtures import _manifest, _record
 
@@ -2185,7 +2194,9 @@ def test_effort_uses_terminal_call_with_carries_and_abandoned_branch(
     inline = {"message_log": messages, "full_result": {"reward": raw_reward}}
     shaping = _apply_effort_shaping([inline], [prompt], config)
     finalizer = _finalizer(tq_client, effort_config=config)
-    checks = compute_reward_checks(inline["full_result"], prompt, config)
+    checks = compute_reward_checks(
+        prompt, config, scored_text_checks(inline["full_result"])
+    )
     for _ in range(2):
         actual = finalizer.finalize_rollout(
             "effort", receipt.model_dump(), reward=raw_reward, reward_checks=checks
