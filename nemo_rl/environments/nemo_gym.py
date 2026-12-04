@@ -798,27 +798,29 @@ def _mask_undrained_receipt(receipt: dict) -> dict:
 _POLICY_API_KEY_ENV = "NEMO_RL_POLICY_API_KEY"
 
 
-def _reject_typed_environment_servers(global_config: Mapping[str, Any]) -> None:
-    """Refuse turn recovery behind an environment server with a typed episode protocol.
+def _reject_queued_environment_servers(global_config: Mapping[str, Any]) -> None:
+    """Refuse turn recovery behind an environment server that queues episodes.
 
-    A restored attempt reaches Gym as the attempt-qualified rollout id
-    ``<id>-a<N>``. An agent decodes it, including behind the ``legacy_agent``
-    relay, but a typed environment server builds ``EpisodeId`` from it
-    directly, which Gym rejects, so every restored turn would be re-run from
-    scratch until its row budget is spent.
+    With ``max_concurrent_episodes`` set, a request beyond the limit waits for a
+    slot before it claims checkpoint state, so Gym's checkpoint does not report
+    it. A checkpoint parks the running episodes, which keep their slots, so the
+    queued request cannot start and every snapshot times out waiting for it.
     """
-    typed = sorted(
+    queued = sorted(
         f"{instance}={server_type}"
         for instance, entry in global_config.items()
         if isinstance(entry, Mapping)
-        for server_type in entry.get("environment_servers") or {}
-        if server_type != "legacy_agent"
+        for server_type, server_config in (
+            entry.get("environment_servers") or {}
+        ).items()
+        if isinstance(server_config, Mapping)
+        and server_config.get("max_concurrent_episodes") is not None
     )
-    if typed:
+    if queued:
         raise ValueError(
             "rollout_recovery.target_level='turn' or 'prefix' does not support "
-            f"environment servers with a typed episode protocol yet: {typed}; route these "
-            "rows through a legacy_agent environment server or use 'sibling'"
+            f"environment servers with max_concurrent_episodes set: {queued}; "
+            "set it to null or use 'sibling'"
         )
 
 
@@ -1184,6 +1186,11 @@ class NemoGym(EnvironmentInterface):
             if self._forest_training
             else None
         )
+        self._max_rows_per_rollout = (
+            capture_config["forest"]["max_rows_per_rollout"]
+            if capture_config and self._forest_training
+            else None
+        )
         # Populated by _spinup. Declared here so a restarted actor -- Ray recreates it
         # through __init__, which does not start the Gym servers -- reports what
         # actually happened instead of an AttributeError from deep inside a rollout.
@@ -1442,6 +1449,13 @@ Depending on your data shape, you may want to change these values."""
                 else "fingerprint",
                 "control_auth_token_env": _TOKEN_CAPTURE_CONTROL_ENV,
             }
+            if (
+                self._forest_training
+                and _external_staging_backend(token_capture) == "vllm_worker"
+            ):
+                initial_global_config_dict["token_id_capture"][
+                    "allow_system_suffix"
+                ] = True
             # Gym resolves the credential inside each serving process. Keep
             # only the variable name in serialized config and inherit the
             # secret through the server process environment.
@@ -1538,7 +1552,9 @@ Depending on your data shape, you may want to change these values."""
         if not self.cfg["turn_checkpointing_enabled"]:
             raise RuntimeError("Gym checkpoint coordination is not enabled")
         if self._checkpoint_adapter is None:
-            _reject_typed_environment_servers(self._control_client().global_config_dict)
+            _reject_queued_environment_servers(
+                self._control_client().global_config_dict
+            )
             self._checkpoint_adapter = GymCheckpointAdapter(
                 instance=self.cfg["checkpoint_instance"],
                 client=self._control_client(),
@@ -2249,7 +2265,12 @@ Depending on your data shape, you may want to change these values."""
         from nemo_gym.token_id_capture import UNCOMMITTED_CALL_REASON
         from nemo_gym.token_id_capture.staging.records import RolloutManifest
 
-        from nemo_rl.environments.call_selection import resolve_selection_policy
+        from nemo_rl.environments.call_selection import (
+            LENGTH_FINISH_REASONS,
+            TerminalNotIdentified,
+            resolve_scored_terminal,
+            resolve_selection_policy,
+        )
         from nemo_rl.experience.rollout_reassembler import (
             ActionOutputFlags,
             RolloutSelection,
@@ -2282,6 +2303,7 @@ Depending on your data shape, you may want to change these values."""
         )
         selected = []
         terminal_response_id = None
+        terminal_failure = None
         if not capture_failed:
             try:
                 assert self._selection_policy is not None
@@ -2301,6 +2323,10 @@ Depending on your data shape, you may want to change these values."""
                 if any(f.model_call_id in selected_call_ids for f in parsed.failures):
                     capture_failed = True
                     selected = []
+            except TerminalNotIdentified as error:
+                # Mask the owner rather than fail the run; reported per step.
+                print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
+                terminal_failure = str(error)
             except ValueError as error:
                 raise ValueError(f"Rollout {owner!r}: {error}") from error
         if any(r.response_status is None for r in selected):
@@ -2315,16 +2341,13 @@ Depending on your data shape, you may want to change these values."""
                 r.response_status == "completed"
                 or (
                     r.response_status == "incomplete"
-                    and r.finish_reason in ("length", "max_tokens", "max_output_tokens")
+                    and r.finish_reason in LENGTH_FINISH_REASONS
                 )
             )
             for r in selected
         ):
             raise ValueError("Selected capture is missing output validation evidence")
-        truncated = any(
-            r.finish_reason in ("length", "max_tokens", "max_output_tokens")
-            for r in selected
-        )
+        truncated = any(r.finish_reason in LENGTH_FINISH_REASONS for r in selected)
         receipt = self._assemble_receipt(
             owner,
             manifest,
@@ -2332,13 +2355,39 @@ Depending on your data shape, you may want to change these values."""
             reward=float(reward),
         )
         selected_call_ids = {r.model_call_id for r in selected}
+        if selected:
+            # The receipt sees the selection's terminal as declared; record the
+            # stage that actually named it when the policy chose the same call.
+            try:
+                named, terminal_selection, attribution_reason = resolve_scored_terminal(
+                    list(parsed.records), result
+                )
+            except ValueError:
+                pass
+            else:
+                if named.response_id == terminal_response_id:
+                    receipt.update(
+                        terminal_selection=terminal_selection,
+                        terminal_attribution_reason=attribution_reason or None,
+                    )
         if capture_failed:
             receipt.update(capture_poisoned=True, failure_reason="capture_incomplete")
+        elif terminal_failure is not None:
+            receipt.update(
+                capture_poisoned=True,
+                failure_reason="terminal_not_identified",
+                # No call was scored; drop any call _assemble_receipt named.
+                terminal_model_call_id=None,
+                terminal_selection=(
+                    "declared" if result.get("terminal_response_id") else "heuristic"
+                ),
+                terminal_attribution_reason=terminal_failure,
+            )
         elif any(
             r.response_status in ("failed", "unknown")
             or (
                 r.response_status == "incomplete"
-                and r.finish_reason not in ("length", "max_tokens", "max_output_tokens")
+                and r.finish_reason not in LENGTH_FINISH_REASONS
             )
             for r in selected
         ):
@@ -2366,6 +2415,7 @@ Depending on your data shape, you may want to change these values."""
                 for r in selected
             ),
             truncated=truncated,
+            max_rows_per_rollout=self._max_rows_per_rollout,
         )
         full_result: dict[str, Any] = {
             key: value
