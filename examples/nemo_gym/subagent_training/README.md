@@ -53,7 +53,7 @@ handles the resulting context discontinuities.
 
 RL main's pinned Gym includes the Messages capture, transcript conversion, sandbox capture-mode propagation, and local-workdir fixes from [Gym #5771](https://github.com/NVIDIA-NeMo/Gym/pull/5771), integrated by [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432). No additional Gym patches are needed for those fixes. No new harness or agent loop is introduced by this example.
 
-[RL #5138](https://github.com/NVIDIA-NeMo/RL/pull/5138) adds safety checks and captured-prefix reuse for system updates appended by Claude Code, such as token-budget instructions. Without that gate enabled, Gym starts a new context root for such a suffix. With #5138, use a template that preserves those instructions in place; a template that drops or moves them is rejected. This example does not change dependency pins or lockfiles.
+RL main also includes [#5138](https://github.com/NVIDIA-NeMo/RL/pull/5138), which checks system updates appended by Claude Code, such as token-budget instructions, before reusing captured prefixes. Use a template that preserves those instructions in place; a template that drops or moves them is rejected. This example does not change dependency pins or lockfiles.
 
 ## Launch
 
