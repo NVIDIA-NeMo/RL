@@ -49,6 +49,14 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
+from nemo_rl.models.automodel.model_owned import (
+    gather_model_owned_manifest,
+    get_model_owned_grad_divisor,
+    get_model_owned_process_group,
+    replicate_model_owned_hf_tensors,
+    restore_model_owned_markers,
+    snapshot_model_owned_markers,
+)
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -281,9 +289,36 @@ def _module_params_generator(
         canonical_parameter_fqn(name): module for name, module in model.named_modules()
     }
     state_dict = model.state_dict()
+    parameter_map = dict(model.named_parameters())
     _assert_lora_modules_reachable(module_map, state_dict)
     for name, tensor in state_dict.items():
         if _is_lora_adapter_tensor(name):
+            continue
+        parameter = parameter_map.get(name)
+        if get_model_owned_grad_divisor(parameter) is not None:
+            # Model-owned DTensors (e.g. Qwen4's PLE n-gram table) export
+            # rank-local HF views; full_tensor() would materialize the global
+            # parameter on one GPU. Broadcast the disjoint views one at a time
+            # so every rank streams the complete checkpoint-key set.
+            assert parameter is not None
+            if not isinstance(tensor, DTensor):
+                raise TypeError(
+                    f"Model-owned parameter {name!r} must remain a DTensor in "
+                    "state_dict()"
+                )
+            local_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
+            if any(isinstance(view, DTensor) for _, view in local_views):
+                raise TypeError(
+                    "State-dict adapter must export model-owned parameter "
+                    f"{name!r} as rank-local tensors"
+                )
+            yield from replicate_model_owned_hf_tensors(
+                local_views,
+                process_group=get_model_owned_process_group(parameter),
+                target_dtype=target_dtype,
+                device=tensor.to_local().device,
+            )
+            del local_views
             continue
         full_tensor = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
         merged_tensor = _maybe_merge_lora_weight(module_map, name, full_tensor)
@@ -1742,8 +1777,29 @@ class AutomodelPolicyWorkerImpl(
                 )
             }
         state_dict_info = {}
+        parameter_map = dict(self.model.named_parameters())
         for name, tensor in self.model.state_dict().items():
             if _is_lora_adapter_tensor(name):
+                continue
+            parameter = parameter_map.get(name)
+            if get_model_owned_grad_divisor(parameter) is not None:
+                # Same disjoint-view contract as _module_params_generator: merge
+                # the owner ranks' manifests so every rank reports the full set.
+                assert parameter is not None
+                local_manifest = {
+                    adapted_fqn: (adapted_tensor.shape, self.dtype)
+                    for adapted_fqn, adapted_tensor in _maybe_adapt_tensor_to_hf(
+                        self.model, name, tensor
+                    )
+                }
+                for adapted_fqn, metadata in gather_model_owned_manifest(
+                    local_manifest, get_model_owned_process_group(parameter)
+                ).items():
+                    if adapted_fqn in state_dict_info:
+                        raise ValueError(
+                            f"Duplicate HF refit key exported by the policy: {adapted_fqn!r}"
+                        )
+                    state_dict_info[adapted_fqn] = metadata
                 continue
             full_tensor = (
                 tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
@@ -2059,8 +2115,14 @@ class AutomodelPolicyWorkerImpl(
                     state[k] = v.to(device)
 
     def move_to_device(self, model: nn.Module, device: str | torch.device) -> nn.Module:
+        # ``Module.to`` can swap tensor-subclass Parameters and drop arbitrary
+        # Python attributes; model-owned DTensors rely on their marker to stay
+        # outside ordinary FSDP gathering, so snapshot and restore it by FQN.
+        model_owned_markers = snapshot_model_owned_markers(model)
         model = self.move_buffer_to_device(model, device)
-        return model.to(device)
+        model = model.to(device)
+        restore_model_owned_markers(model, model_owned_markers)
+        return model
 
     def move_buffer_to_device(
         self, model: nn.Module, device: str | torch.device
