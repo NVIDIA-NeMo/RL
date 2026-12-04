@@ -10,6 +10,9 @@ policy:
       gpu_memory_utilization: 0.8
       precision: "fp8"
       is_mx: true
+      # Keep the first 3 and last 12 layers in BF16, with 49 layers in MXFP8.
+      num_first_layers_in_bf16: 3
+      num_last_layers_in_bf16: 12
       quantization_ignore_patterns:
         - model.layers.*.self_attn.*
         - lm_head
