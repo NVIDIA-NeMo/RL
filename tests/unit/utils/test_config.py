@@ -221,6 +221,24 @@ def test_inheritance_preserves_missing_mandatory_value(temp_config_dir):
     assert OmegaConf.is_missing(config, "required")
 
 
+def test_inheritance_keeps_top_level_interpolation_unresolved(temp_config_dir):
+    """Test that a top-level interpolation may read a key the child file lacks."""
+    create_test_config(temp_config_dir, "parent.yaml", "root: /data")
+    child_path = create_test_config(
+        temp_config_dir,
+        "child.yaml",
+        """
+    defaults: parent.yaml
+    output_dir: ${root}/results
+    """,
+    )
+
+    config = load_config(child_path)
+
+    assert OmegaConf.is_interpolation(config, "output_dir")
+    assert config.output_dir == "/data/results"
+
+
 def test_interpolation(temp_config_dir):
     """Test that interpolation works with inherited configs."""
     # Create parent config
