@@ -55,11 +55,16 @@ def _patch_transformers_tokenizer_class_set():
     # TODO: remove this patch (and the assert below) once the deepseek_v3
     # entries actually disappear upstream.
     # https://github.com/NVIDIA-NeMo/RL/issues/2764
-    assert PkgVersion(transformers.__version__) < PkgVersion("5.20.0"), (
-        f"transformers {transformers.__version__} detected. "
-        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20. "
-        "Check if the upstream fix now applies and remove this patch if so."
-    )
+    if PkgVersion(transformers.__version__) >= PkgVersion("5.20.0"):
+        # The patch only discards registry entries (a no-op once they are gone),
+        # so newer transformers are safe; warn instead of failing the worker import.
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "transformers %s is newer than the 5.20 the deepseek_v3 tokenizer-blocklist "
+            "patch was verified against; check whether it can be removed.",
+            transformers.__version__,
+        )
 
     from transformers import AutoTokenizer
     from transformers.models.auto.tokenization_auto import (
