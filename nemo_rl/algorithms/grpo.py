@@ -17,6 +17,7 @@ import math
 import os
 import time
 import warnings
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
@@ -1174,7 +1175,7 @@ def setup(
     _raise_if_length_penalty_enabled_without_nemo_gym(
         master_config, enable_nemo_gym=enable_nemo_gym
     )
-    _raise_if_single_controller_masking_options_set(master_config)
+    _raise_if_single_controller_masking_options_set(master_config.env)
     nemo_gym_actor = None
 
     def _spinup_nemo_gym(base_urls, model_name, policy_api_key=None):
@@ -2652,7 +2653,7 @@ def _raise_if_length_penalty_enabled_without_nemo_gym(
 
 
 def _raise_if_single_controller_masking_options_set(
-    master_config: MasterConfig,
+    env_config: Mapping[str, object],
 ) -> None:
     """Reject ``env.mask_sample_rules`` on this driver.
 
@@ -2660,7 +2661,7 @@ def _raise_if_single_controller_masking_options_set(
     silently do nothing, so a run expecting timed-out rollouts to be masked would
     train on them instead.
     """
-    if master_config.env.get(ENV_MASK_SAMPLE_RULES_KEY):
+    if env_config.get(ENV_MASK_SAMPLE_RULES_KEY):
         raise ValueError(
             f"env.{ENV_MASK_SAMPLE_RULES_KEY} is only supported by the "
             "SingleController driver (examples/run_grpo_single_controller.py)."

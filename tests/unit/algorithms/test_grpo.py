@@ -1519,7 +1519,7 @@ def test_raise_if_single_controller_masking_options_set_noops_on_defaults(
     mock_grpo_components,
 ):
     _raise_if_single_controller_masking_options_set(
-        mock_grpo_components["master_config"]
+        mock_grpo_components["master_config"].env
     )
 
 
@@ -1532,7 +1532,7 @@ def test_raise_if_single_controller_masking_options_set_rejects_rules(
     ]
 
     with pytest.raises(ValueError, match="SingleController"):
-        _raise_if_single_controller_masking_options_set(master_config)
+        _raise_if_single_controller_masking_options_set(master_config.env)
 
 
 def test_raise_if_length_penalty_enabled_without_nemo_gym_noops_when_unset(
