@@ -399,6 +399,7 @@ def _capture(run_root: Path, replica: int) -> dict:
         "capture_dir": str(instance_dir),
         "capture_root": str(run_root),
         "capture_dir_cleanup": True,
+        "forest": {"enabled": False},
     }
 
 
