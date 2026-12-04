@@ -437,6 +437,8 @@ def test_streaming_rejects_aux_before_forward(
     gate._cumulative_expert_load = None
     gate.aux_loss_coeff = 0.01
     worker.model.add_module("gate", gate)
+    with pytest.raises(ValueError, match="router_aux_loss_coef"):
+        worker.validate_streaming_moe_aux_loss()
     forward = Mock()
     monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
     worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
@@ -444,25 +446,6 @@ def test_streaming_rejects_aux_before_forward(
         partial_batch(worker)
     forward.assert_not_called()
     worker.abort_train_step()
-
-
-def test_streaming_abort_restores_gate_diagnostics(worker):
-    gate = object.__new__(Gate)
-    torch.nn.Module.__init__(gate)
-    gate._cumulative_expert_load = torch.tensor([2, 3])
-    gate._last_expert_load = torch.tensor([3, 4])
-    gate._last_aux_loss = torch.tensor(0.5)
-    gate.aux_loss_coeff = 0.0
-    worker.model.add_module("gate", gate)
-    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
-    partial_batch(worker)
-    gate._cumulative_expert_load.add_(10)
-    gate._last_expert_load = None
-    gate._last_aux_loss = None
-    worker.abort_train_step()
-    torch.testing.assert_close(gate._cumulative_expert_load, torch.tensor([2, 3]))
-    torch.testing.assert_close(gate._last_expert_load, torch.tensor([3, 4]))
-    torch.testing.assert_close(gate._last_aux_loss, torch.tensor(0.5))
 
 
 @pytest.mark.parametrize("activation_checkpointing", [False, True])

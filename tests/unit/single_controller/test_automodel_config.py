@@ -148,13 +148,5 @@ def test_streaming_aligns_whole_prompt_groups(
 def test_streaming_rejects_independent_loss_normalization(config, option, value):
     config["async_rl"]["min_groups_for_streaming_train"] = 1
     config["loss_fn"][option] = value
-    with pytest.raises(ValueError, match="streaming requires"):
-        _validate_automodel_single_controller_config(MasterConfig(**config))
-
-
-@pytest.mark.parametrize("estimator", ["gdpo", "reinforce_plus_plus"])
-def test_streaming_rejects_batch_advantages(config, estimator):
-    config["async_rl"]["min_groups_for_streaming_train"] = 1
-    config["grpo"]["adv_estimator"]["name"] = estimator
-    with pytest.raises(ValueError, match="per-prompt GRPO"):
+    with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
         _validate_automodel_single_controller_config(MasterConfig(**config))

@@ -38,7 +38,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import (
     LossFunction,
-    LossType,
     MetricNormalizer,
     get_objective_reduction,
 )
@@ -122,12 +121,13 @@ from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
 
 
-@dataclass
-class _GateSnapshot:
-    gate: Gate
-    cumulative_load: Optional[torch.Tensor]
-    last_load: Optional[torch.Tensor]
-    last_aux_loss: Optional[torch.Tensor]
+def _validate_streaming_moe_aux_loss(gates: Iterable[Gate]) -> None:
+    if any(gate.aux_loss_coeff != 0 for gate in gates):
+        raise ValueError(
+            "AutoModel streaming requires MoE auxiliary loss coefficient=0. "
+            "For Qwen3.5, set "
+            "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
+        )
 
 
 @dataclass
@@ -137,7 +137,7 @@ class _TrainStepState:
     loss_fn: LossFunction
     gbs: int
     mbs: int
-    gates: list[_GateSnapshot]
+    gates: list[tuple[Gate, Optional[torch.Tensor]]]
     local_valid_seqs: torch.Tensor
     local_valid_toks: torch.Tensor
     metric_normalizations: dict[str, MetricNormalizer]
@@ -717,6 +717,12 @@ class AutomodelPolicyWorkerImpl(
             _runtime_is_reward_model,  # Duplicate, already set as _is_reward_model
         ) = runtime_config
 
+    def validate_streaming_moe_aux_loss(self) -> None:
+        """Validate the auxiliary-loss configuration of the loaded MoE gates."""
+        _validate_streaming_moe_aux_loss(
+            module for module in self.model.modules() if isinstance(module, Gate)
+        )
+
     def _update_moe_gate_bias_if_supported(self) -> None:
         """Update the non-gradient MoE routing bias after the optimizer step."""
         update_moe_gate_bias = getattr(self.model, "update_moe_gate_bias", None)
@@ -1059,16 +1065,10 @@ class AutomodelPolicyWorkerImpl(
             mbs=micro_batch_size,
             # AutoModel Gate keeps this training accumulator outside state_dict.
             gates=[
-                _GateSnapshot(
-                    gate=module,
-                    cumulative_load=module._cumulative_expert_load.detach().clone()
+                (
+                    module,
+                    module._cumulative_expert_load.detach().clone()
                     if module._cumulative_expert_load is not None
-                    else None,
-                    last_load=module._last_expert_load.detach().clone()
-                    if getattr(module, "_last_expert_load", None) is not None
-                    else None,
-                    last_aux_loss=module._last_aux_loss.detach().clone()
-                    if getattr(module, "_last_aux_loss", None) is not None
                     else None,
                 )
                 for module in self.model.modules()
@@ -1127,16 +1127,7 @@ class AutomodelPolicyWorkerImpl(
         if not state.dispatched:
             state.deferred_normalization = minimum < local_gbs
             if state.deferred_normalization:
-                if not isinstance(state.loss_fn, ClippedPGLossFn):
-                    raise ValueError("AutoModel streaming requires ClippedPGLossFn")
-                if state.loss_fn.positive_example_nll_weight != 0:
-                    raise ValueError(
-                        "AutoModel streaming requires positive_example_nll_weight=0"
-                    )
-                if any(snapshot.gate.aux_loss_coeff != 0 for snapshot in state.gates):
-                    raise ValueError(
-                        "AutoModel streaming requires MoE auxiliary loss coefficient=0"
-                    )
+                _validate_streaming_moe_aux_loss(gate for gate, _ in state.gates)
         state.dispatched = True
         with self.timer.time("train"):
             sequence_dim, _ = check_sequence_dim(data)
@@ -1155,20 +1146,9 @@ class AutomodelPolicyWorkerImpl(
 
             if state.deferred_normalization:
                 batch = data.to("cuda")
-                local_seqs = batch["sample_mask"].sum().to(torch.float64)
-                if "token_mask" in batch:
-                    local_toks = (
-                        (
-                            batch["token_mask"][:, 1:]
-                            * batch["sample_mask"].unsqueeze(-1)
-                        )
-                        .sum()
-                        .to(torch.float64)
-                    )
-                elif state.loss_fn.loss_type == LossType.TOKEN_LEVEL:
-                    raise ValueError("token-level loss requires token_mask")
-                else:
-                    local_toks = local_seqs * batch["input_ids"].shape[1]
+                local_seqs, local_toks, _ = get_objective_reduction(
+                    state.loss_fn
+                ).local_counts(batch)
                 state.local_valid_seqs += local_seqs
                 state.local_valid_toks += local_toks
                 placeholder = torch.tensor(1.0, device="cuda")
@@ -1308,10 +1288,8 @@ class AutomodelPolicyWorkerImpl(
         state = self._train_step_state
         if state is None:
             return
-        for snapshot in state.gates:
-            snapshot.gate._cumulative_expert_load = snapshot.cumulative_load
-            snapshot.gate._last_expert_load = snapshot.last_load
-            snapshot.gate._last_aux_loss = snapshot.last_aux_loss
+        for gate, cumulative_load in state.gates:
+            gate._cumulative_expert_load = cumulative_load
         self.optimizer.zero_grad()
         release_moe_dispatcher_state(self.model)
         self._train_step_state = None
