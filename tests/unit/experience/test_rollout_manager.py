@@ -101,6 +101,7 @@ from tests.unit.environments.test_nemo_gym import (
     nemo_gym_tokenizer,  # noqa: F401
     nemo_gym_vllm_generation,  # noqa: F401
 )
+from tests.unit.experience.test_rollout_generation_failures import _make_gym_impl
 from tests.unit.experience.test_rollouts import (
     initial_multi_step_calculator_batch,  # noqa: F401
     multi_step_calculator_environment,  # noqa: F401
@@ -3040,6 +3041,105 @@ class TestGenerateForFinalizationFlow:
         assert recovered.resolved_agent_name == request.resolved_agent_name
         assert recovered.receipts == request.receipts
         assert restored._impl.seen_generation_indices is None
+
+    def test_restored_gym_turn_sends_and_records_each_row_task_index(self) -> None:
+        """A continued sibling keeps its task index; a restarted one takes a fresh one."""
+        prompt = {
+            "prompt": "p",
+            "idx": 0,
+            "message_log": [],
+            "extra_env_info": {"task_source": "workplace_assistant"},
+        }
+        first = _make_capture_manager(
+            _FakeCaptureBuffer(),
+            recovery_config=RolloutRecoveryConfig(
+                target_level=RecoveryTargetLevel.TURN
+            ),
+        )
+        group_id = _with_cut(
+            first._tq_buffer,
+            lambda cut: first.reserve_prompt_group(
+                cut, prompt, target_step=None, admitted=True
+            ),
+        )
+        _with_cut(
+            first._tq_buffer,
+            lambda cut: first.recovery_ledger.mark_group_dispatched(
+                cut,
+                group_id,
+                environment_instance_id="nemo_gym/replica-0",
+                environment_task_indices={0: 5, 1: 5},
+            ),
+        )
+
+        restored = _make_capture_manager(_FakeCaptureBuffer())
+        _with_cut(
+            restored._tq_buffer,
+            lambda cut: restored.recovery_ledger.load_state_dict(
+                cut, first.recovery_ledger.state_dict()
+            ),
+        )
+        # Gym restored only sibling 0's episode, so sibling 1 starts over.
+        episode = restored.recovery_ledger.get_group(group_id).environment_episode(0)
+        _with_cut(
+            restored._tq_buffer,
+            lambda cut: restored.recovery_ledger.prepare_for_restart(
+                cut,
+                continued_attempts={
+                    ("nemo_gym/replica-0", episode.rollout_id, episode.attempt)
+                },
+            ),
+        )
+
+        class _RecordingGymMethod:
+            def __init__(self) -> None:
+                self.sent_task_indices: dict[int, int] = {}
+
+            def options(self, **kwargs):
+                del kwargs
+                return self
+
+            def remote(self, inputs, timer_prefix, per_prompt=False):
+                del timer_prefix, per_prompt
+                for row in inputs:
+                    self.sent_task_indices[row["_rowidx"]] = row[
+                        NEMO_GYM_TASK_INDEX_KEY
+                    ]
+                return self._stream(inputs)
+
+            async def _stream(self, inputs):
+                async def result(row):
+                    rollout_id = row["_ng_rollout_id"]
+                    return (
+                        row["_rowidx"],
+                        {"name": "agent"},
+                        {
+                            "input_message_log": [],
+                            "message_log": [],
+                            "full_result": {"reward": 1.0},
+                            "receipt": {
+                                "capture_key": rollout_id,
+                                "manifest": [{"staging_key": f"{rollout_id}/call"}],
+                            },
+                            "rollout_id": rollout_id,
+                            "scored_text_checks": (False, False),
+                        },
+                        None,
+                    )
+
+                for row in inputs:
+                    yield result(row)
+
+        method = _RecordingGymMethod()
+        restored._impl = _make_gym_impl(method)
+        restored._impl.set_next_nemo_gym_task_index(9)
+
+        _run(restored.generate_for_finalization(prompt, lineage_group_id=group_id))
+
+        assert method.sent_task_indices == {0: 5, 1: 9}
+        siblings = restored.recovery_ledger.get_group(group_id).siblings
+        assert siblings[0].current_attempt.environment_attempt == 1
+        assert [s.current_attempt.environment_task_index for s in siblings] == [5, 9]
 
     def test_terminal_gym_episode_is_not_retried(self) -> None:
         attempts = 0
