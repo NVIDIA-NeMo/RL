@@ -1741,21 +1741,11 @@ def _aggregate_multi_turn_rollout_metrics(
     return rollout_metrics
 
 
-async def _run_multi_turn_rollout_async(
-    policy_generation: GenerationInterface,
+def _initial_sample_states(
     input_batch: BatchedDataDict[DatumSpec],
-    tokenizer: TokenizerType,
-    task_to_env: dict[str, EnvironmentInterface],
-    max_seq_len: int,
-    max_rollout_turns: int = 999999,
-    greedy: bool = False,
-    deduplicate_multimodal_data: bool = False,
-) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
-    """Run one native rollout batch and retain metrics at sample granularity."""
+) -> list[dict[str, Any]]:
+    """The per-sample rollout states of a native batch, in input order."""
     batch_size = len(input_batch["message_log"])
-    # Reject unsupported caps before any generation starts.
-    _output_caps(input_batch["extra_env_info"], policy_generation)
-
     sample_initial_states = []
     for i in range(batch_size):
         sample_state = {
@@ -1769,35 +1759,20 @@ async def _run_multi_turn_rollout_async(
             if key in input_batch:
                 sample_state[key] = input_batch[key][i]
         sample_initial_states.append(sample_state)
+    return sample_initial_states
 
-    async def run_single_sample_with_error_handling(i, sample_state):
-        try:
-            return await run_sample_multi_turn_rollout(
-                sample_idx=i,
-                initial_sample_state=sample_state,
-                policy_generation=policy_generation,
-                tokenizer=tokenizer,
-                task_to_env=task_to_env,
-                max_seq_len=max_seq_len,
-                max_rollout_turns=max_rollout_turns,
-                greedy=greedy,
-                deduplicate_multimodal_data=deduplicate_multimodal_data,
-            )
-        except Exception as error:
-            raise RuntimeError(f"Error in sample {i} rollout: {error}") from error
 
-    sample_results = await asyncio.gather(
-        *(
-            run_single_sample_with_error_handling(i, sample_state)
-            for i, sample_state in enumerate(sample_initial_states)
-        ),
-        return_exceptions=False,
-    )
-    final_sample_states = [result[0] for result in sample_results]
-    all_sample_metrics = [result[1] for result in sample_results]
+def _rollout_batch_from_samples(
+    input_batch: BatchedDataDict[DatumSpec],
+    final_sample_states: list[dict[str, Any]],
+    all_sample_metrics: list[dict[str, Any]],
+    first_index: int = 0,
+) -> BatchedDataDict[DatumSpec]:
+    """Reconstruct the rollout batch of ``input_batch`` from its samples' final states.
 
-    # Reconstruct the batch in input order. asyncio.gather preserves the order
-    # of the sample coroutines even when they finish out of order.
+    ``first_index`` is the position of ``input_batch``'s first row in the batch it
+    was sliced from, the ``idx`` of a final state that carries none.
+    """
     final_batch = BatchedDataDict[DatumSpec](
         {
             "message_log": [state["message_log"] for state in final_sample_states],
@@ -1808,7 +1783,10 @@ async def _run_multi_turn_rollout_async(
             "total_reward": torch.stack(
                 [state["total_reward"] for state in final_sample_states]
             ),
-            "idx": [state.get("idx", i) for i, state in enumerate(final_sample_states)],
+            "idx": [
+                state.get("idx", first_index + i)
+                for i, state in enumerate(final_sample_states)
+            ],
             "truncated": torch.tensor(
                 [metrics["truncated"] for metrics in all_sample_metrics],
                 dtype=torch.bool,
@@ -1837,6 +1815,62 @@ async def _run_multi_turn_rollout_async(
         if key not in final_batch:
             final_batch[key] = input_batch[key]
 
+    return final_batch
+
+
+async def _rollout_sample(
+    sample_idx: int,
+    sample_state: dict[str, Any],
+    **rollout_kwargs: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """:func:`run_sample_multi_turn_rollout`, naming the failed sample."""
+    try:
+        return await run_sample_multi_turn_rollout(
+            sample_idx=sample_idx,
+            initial_sample_state=sample_state,
+            **rollout_kwargs,
+        )
+    except Exception as error:
+        raise RuntimeError(f"Error in sample {sample_idx} rollout: {error}") from error
+
+
+async def _run_multi_turn_rollout_async(
+    policy_generation: GenerationInterface,
+    input_batch: BatchedDataDict[DatumSpec],
+    tokenizer: TokenizerType,
+    task_to_env: dict[str, EnvironmentInterface],
+    max_seq_len: int,
+    max_rollout_turns: int = 999999,
+    greedy: bool = False,
+    deduplicate_multimodal_data: bool = False,
+) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
+    """Run one native rollout batch and retain metrics at sample granularity."""
+    # Reject unsupported caps before any generation starts.
+    _output_caps(input_batch["extra_env_info"], policy_generation)
+    sample_results = await asyncio.gather(
+        *(
+            _rollout_sample(
+                i,
+                sample_state,
+                policy_generation=policy_generation,
+                tokenizer=tokenizer,
+                task_to_env=task_to_env,
+                max_seq_len=max_seq_len,
+                max_rollout_turns=max_rollout_turns,
+                greedy=greedy,
+                deduplicate_multimodal_data=deduplicate_multimodal_data,
+            )
+            for i, sample_state in enumerate(_initial_sample_states(input_batch))
+        ),
+        return_exceptions=False,
+    )
+    # asyncio.gather preserves the order of the sample coroutines even when they
+    # finish out of order.
+    final_sample_states = [result[0] for result in sample_results]
+    all_sample_metrics = [result[1] for result in sample_results]
+    final_batch = _rollout_batch_from_samples(
+        input_batch, final_sample_states, all_sample_metrics
+    )
     return final_batch, all_sample_metrics
 
 
@@ -1898,11 +1932,11 @@ async def run_async_multi_turn_rollout_groups(
     greedy: bool = False,
     deduplicate_multimodal_data: bool = False,
 ) -> AsyncGenerator[RolloutGroupResult, None]:
-    """Run one native batch, then yield prompt groups with group-local metrics.
+    """Run one native batch and yield each prompt group as soon as its samples finish.
 
-    This intentionally retains the native path's full-batch completion barrier.
-    The group iterator gives the collector a common interface with NeMo-Gym
-    without changing native rollout scheduling semantics.
+    A group does not wait for the rest of the batch: its samples' rewards are in,
+    so it can go to the replay buffer while other groups still generate or score.
+    Groups that finish together are yielded in input order.
 
     Args:
         policy_generation: Generation interface used to produce policy responses.
@@ -1915,14 +1949,16 @@ async def run_async_multi_turn_rollout_groups(
         greedy: Whether policy generation should use greedy decoding.
 
     Yields:
-        Complete prompt groups in input order. Each ``RolloutGroupResult`` contains
-        exactly ``num_generations`` samples and metrics aggregated only over those
-        samples.
+        Complete prompt groups in completion order. Each ``RolloutGroupResult``
+        contains exactly ``num_generations`` samples in input order and metrics
+        aggregated only over those samples; ``group_index`` is its position in
+        the batch.
 
     Raises:
         ValueError: If ``num_generations`` is not positive or the batch size is not
             divisible by ``num_generations``.
-        RuntimeError: If an individual sample rollout fails.
+        RuntimeError: If an individual sample rollout fails. The batch's other
+            samples are cancelled.
     """
     if num_generations <= 0:
         raise ValueError("num_generations must be greater than zero")
@@ -1930,26 +1966,59 @@ async def run_async_multi_turn_rollout_groups(
         raise ValueError(
             "Native rollout batch size must be divisible by num_generations"
         )
+    # Reject unsupported caps before any generation starts.
+    _output_caps(input_batch["extra_env_info"], policy_generation)
 
-    final_batch, sample_metrics = await _run_multi_turn_rollout_async(
-        policy_generation=policy_generation,
-        input_batch=input_batch,
-        tokenizer=tokenizer,
-        task_to_env=task_to_env,
-        max_seq_len=max_seq_len,
-        max_rollout_turns=max_rollout_turns,
-        greedy=greedy,
-        deduplicate_multimodal_data=deduplicate_multimodal_data,
-    )
-    for group_index, start in enumerate(range(0, final_batch.size, num_generations)):
-        end = start + num_generations
-        yield RolloutGroupResult(
-            group_index=group_index,
-            final_batch=final_batch.slice(start, end),
-            rollout_metrics=_aggregate_multi_turn_rollout_metrics(
-                sample_metrics[start:end]
-            ),
+    sample_tasks = [
+        asyncio.create_task(
+            _rollout_sample(
+                i,
+                sample_state,
+                policy_generation=policy_generation,
+                tokenizer=tokenizer,
+                task_to_env=task_to_env,
+                max_seq_len=max_seq_len,
+                max_rollout_turns=max_rollout_turns,
+                greedy=greedy,
+                deduplicate_multimodal_data=deduplicate_multimodal_data,
+            )
         )
+        for i, sample_state in enumerate(_initial_sample_states(input_batch))
+    ]
+    pending_groups: dict[asyncio.Future, int] = {
+        asyncio.gather(*sample_tasks[start : start + num_generations]): group_index
+        for group_index, start in enumerate(
+            range(0, len(sample_tasks), num_generations)
+        )
+    }
+    try:
+        while pending_groups:
+            finished, _ = await asyncio.wait(
+                pending_groups, return_when=asyncio.FIRST_COMPLETED
+            )
+            for group_future in sorted(finished, key=pending_groups.__getitem__):
+                group_index = pending_groups.pop(group_future)
+                sample_results = group_future.result()
+                start = group_index * num_generations
+                sample_metrics = [result[1] for result in sample_results]
+                yield RolloutGroupResult(
+                    group_index=group_index,
+                    final_batch=_rollout_batch_from_samples(
+                        input_batch.slice(start, start + num_generations),
+                        [result[0] for result in sample_results],
+                        sample_metrics,
+                        first_index=start,
+                    ),
+                    rollout_metrics=_aggregate_multi_turn_rollout_metrics(
+                        sample_metrics
+                    ),
+                )
+    finally:
+        for task in sample_tasks:
+            task.cancel()
+        # Retrieve every outcome, so a cancelled or failed sample is not reported
+        # as an exception nobody retrieved.
+        await asyncio.gather(*sample_tasks, *pending_groups, return_exceptions=True)
 
 
 def _tensorize_by_key(message_logs: list, key: str):

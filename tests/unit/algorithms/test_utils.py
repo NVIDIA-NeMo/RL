@@ -28,6 +28,7 @@ from nemo_rl.algorithms.utils import (
     WALL_CLOCK_EFFICIENCY_CATEGORIES,
     calculate_baseline_and_std_per_prompt,
     calculate_trivial_reward_distributions,
+    fill_missing_reward_components,
     get_tokenizer,
     maybe_pad_last_batch,
     print_efficiency_summary,
@@ -1268,3 +1269,24 @@ class TestPrintEfficiencySummary:
         assert result["efficiency/total_waste_s"] == 60.0
         assert result["efficiency/productive_time_s"] == 0.0
         assert result["efficiency/efficiency_pct"] == 0.0
+
+
+def test_groups_with_different_reward_components_concatenate_with_zeros():
+    """Streamed prompt groups carry only their own GDPO components; the batch scores the rest zero."""
+    without = BatchedDataDict(
+        {"total_reward": torch.tensor([0.5, 0.5]), "reward/b": torch.tensor([0.5, 0.5])}
+    )
+    with_a = BatchedDataDict(
+        {
+            "total_reward": torch.tensor([1.0, 2.0]),
+            "reward/a": torch.tensor([1.0, 2.0], dtype=torch.float64),
+        }
+    )
+    batches = [without, with_a]
+    with pytest.raises(KeyError):
+        BatchedDataDict.from_batches(batches)
+    fill_missing_reward_components(batches)
+    batch = BatchedDataDict.from_batches(batches)
+    assert batch["reward/a"].tolist() == [0.0, 0.0, 1.0, 2.0]
+    assert batch["reward/a"].dtype == torch.float64
+    assert batch["reward/b"].tolist() == [0.5, 0.5, 0.0, 0.0]
