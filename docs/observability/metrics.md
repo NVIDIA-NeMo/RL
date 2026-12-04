@@ -139,13 +139,18 @@ Some categories are measured on the driver against wall time; others are summed 
 
 | `rl.efficiency.measurement` | Recorded on | Categories | Safe to sum against elapsed driver time? |
 |---|---|---|---|
-| `wall_clock` | driver, sequentially | `init/total`, `idle/buffer_starvation`, `idle/refit_bubble`, `idle/validation` | yes |
-| `collector_wall_clock` | collector's collection-loop thread, sequentially | `idle/refit_event_wait`, `idle/generation_limit_pause` | no — real durations, but on a timeline that runs concurrently with the driver's |
+| `wall_clock` | driver, sequentially | `init/total`, `idle/buffer_starvation`, `idle/refit_bubble`, `idle/validation`, `idle/train_data_log_wait` | yes |
+| `collector_wall_clock` | collector, sequentially: its collection-loop thread, or one clock across its batches | `idle/refit_event_wait`, `idle/generation_limit_pause`, `idle/no_generation_in_flight` | no — real durations, but on a timeline that runs concurrently with the driver's |
 | `thread_seconds` | collector's batch-worker threads, concurrently | `idle/buffer_full_backoff`, `wasted/failed_trajectory` | no — not durations at all |
 
 Eight rollout threads each backing off for 10s during the same 10s window produce a `thread_seconds` value of 80, not 10. Summing `rl.efficiency.seconds` by `rl.bucket` without filtering therefore overstates idle time — a wrong answer that looks like a real one. Filter to `rl.efficiency.measurement="wall_clock"` before comparing against elapsed time; read the other two per-phase, `thread_seconds` as a saturation signal.
 
 The non-`wall_clock` values also carry `rl.bucket` so all three share one vocabulary with the spans; the `measurement` attribute is what keeps a bucket rollup honest.
+
+Two of these say where the time of the async loop goes beyond the driver's own waits:
+
+- **`idle/train_data_log_wait`** is the driver waiting, at the end of a step, for the previous step's `train_data_step*.jsonl`, which is written on a thread of its own, before it hands over the current step's file. The wait is part of `total_step_time`. It is non-zero only when writing a file takes longer than a step.
+- **`idle/no_generation_in_flight`** is the time since collection started during which no rollout batch had a generation request outstanding: generation is idle, whether the collector is held by a refit, waiting for training, preparing the next batch, or only waiting on rewards. A batch counts as generating from its dispatch until each of its samples has received its last generation reply, or until its worker ends. `idle/refit_event_wait` and `idle/generation_limit_pause` explain part of it.
 
 Two deliberate metric/span disagreements to know about before comparing a metric rollup against a trace rollup:
 
@@ -158,12 +163,12 @@ Two deliberate metric/span disagreements to know about before comparing a metric
 
 | `rl.efficiency.window` | Categories | Meaning |
 |---|---|---|
-| `step` | `idle/buffer_starvation`, `idle/refit_bubble`, `idle/validation` | per-step delta — the driver resets its `Timer` every step, so these sum across steps |
-| `run` | `init/total`, all four collector-side categories, and `rl.efficiency.pct` on the async PPO path | cumulative since the process started — consecutive points already contain each other, so summing across steps multiplies by the step count |
+| `step` | `idle/buffer_starvation`, `idle/refit_bubble`, `idle/validation`, `idle/train_data_log_wait` | per-step delta — the driver resets its `Timer` every step, so these sum across steps |
+| `run` | `init/total`, all five collector-side categories, and `rl.efficiency.pct` on the async PPO path | cumulative since the process started — consecutive points already contain each other, so summing across steps multiplies by the step count |
 
-`init/total` is the driver-side exception: it is measured once, waiting for the first buffer fill before the step loop, then republished unchanged every step so it does not disappear from a dashboard after step 1. Read it as a constant. The collector's `Timer` is never reset, which is why everything from it is `run`.
+`init/total` is the driver-side exception: it is measured once, waiting for the first buffer fill before the step loop, then republished unchanged every step so it does not disappear from a dashboard after step 1. Read it as a constant. The collector's `Timer` is never reset, and its clock of generation idle time is not either, which is why everything from it is `run`.
 
-**`rl.efficiency.pct` carries whichever window its denominator had — read the attribute, do not assume.** `print_efficiency_summary` tags it `window="step"` when the caller passed a per-step wall time and `window="run"` when it fell back to the run's elapsed time. Async GRPO passes the per-step value; async PPO does not, so its points are `run`. The per-step form is the one to trust: its numerator is the three `step`-window idle categories over that step's wall time. `init/total` is deliberately excluded — it is a run constant, so folding it in would charge the whole startup cost to every step — and so are the collector's categories, which are on another clock. Against the run's elapsed time the ratio climbs toward 100% as the run lengthens no matter what the idle time does, which is why a `window="run"` point says little about how the run is actually doing.
+**`rl.efficiency.pct` carries whichever window its denominator had — read the attribute, do not assume.** `print_efficiency_summary` tags it `window="step"` when the caller passed a per-step wall time and `window="run"` when it fell back to the run's elapsed time. Async GRPO passes the per-step value; async PPO does not, so its points are `run`. The per-step form is the one to trust: its numerator is the four `step`-window idle categories over that step's wall time. `init/total` is deliberately excluded — it is a run constant, so folding it in would charge the whole startup cost to every step — and so are the collector's categories, which are on another clock. Against the run's elapsed time the ratio climbs toward 100% as the run lengthens no matter what the idle time does, which is why a `window="run"` point says little about how the run is actually doing.
 
 ## vLLM engine metrics (`rl.vllm.*`)
 

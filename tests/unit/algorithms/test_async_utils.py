@@ -2939,6 +2939,44 @@ class TestAsyncTrajectoryCollector:
         assert collector.policy_generation.pause_generation_for_refit_calls == []
         collector.wait_for_pending_generations.assert_called_once_with()
 
+    def test_generation_idle_clock_counts_time_with_no_batch_generating(
+        self, monkeypatch
+    ) -> None:
+        """Idle time runs from collection start whenever no batch generates."""
+        clock = [0.0]
+        monkeypatch.setattr(
+            trajectory_collector_mod.time, "perf_counter", lambda: clock[0]
+        )
+
+        def at(seconds):
+            clock[0] = seconds
+
+        idle = trajectory_collector_mod._GenerationIdleClock()
+        batch = trajectory_collector_mod._BatchGeneration
+        at(5.0)
+        before_start = batch(1, idle)
+        at(8.0)
+        before_start.finish()
+        at(10.0)
+        idle.start()
+        at(20.0)
+        first = batch(2, idle)
+        at(25.0)
+        second = batch(1, idle)
+        at(30.0)
+        first.sample_done()
+        first.sample_done()
+        # The worker's finally finishes the batch again; it counts once.
+        first.finish()
+        at(40.0)
+        second.finish()
+        at(55.0)
+        # [10, 20] and [40, 55]; nothing before collection started.
+        assert idle.idle_seconds() == 25.0
+
+        collector = self.create_local_collector()
+        assert "idle/no_generation_in_flight" in collector.get_efficiency_metrics()
+
     @pytest.mark.parametrize("refit_waits_for_rewards", [False, True])
     def test_refit_waits_for_generation_and_rewards_keep_their_version(
         self, monkeypatch, refit_waits_for_rewards: bool

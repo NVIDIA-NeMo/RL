@@ -28,8 +28,10 @@ from nemo_rl.algorithms.utils import (
     WALL_CLOCK_EFFICIENCY_CATEGORIES,
     calculate_baseline_and_std_per_prompt,
     calculate_trivial_reward_distributions,
+    engine_idle_metrics,
     fill_missing_reward_components,
     get_tokenizer,
+    log_generation_metrics,
     maybe_pad_last_batch,
     print_efficiency_summary,
     print_performance_metrics,
@@ -1238,10 +1240,13 @@ class TestPrintEfficiencySummary:
                 assert f"efficiency/{cat}_pct" in result
 
         # total_waste_s reflects the per-step wall-clock categories only
-        # (3 x 1.0): collector thread-seconds are reported separately rather
+        # (4 x 1.0): collector thread-seconds are reported separately rather
         # than folded into wall waste, and init/total is a run constant.
-        assert result["efficiency/total_waste_s"] == 3.0
-        assert result["efficiency/efficiency_pct"] == pytest.approx(97.0)
+        assert result["efficiency/total_waste_s"] == 4.0
+        assert result["efficiency/efficiency_pct"] == pytest.approx(96.0)
+        # The collector's generation idle clock contains its loop waits, so it
+        # is not added to the thread-seconds total of the other four.
+        assert result["efficiency/thread_seconds_total_s"] == 4.0
 
     def test_efficiency_with_collector_metrics_merge(self):
         """Test merging driver and collector metrics before computing efficiency."""
@@ -1290,3 +1295,21 @@ def test_groups_with_different_reward_components_concatenate_with_zeros():
     assert batch["reward/a"].tolist() == [0.0, 0.0, 1.0, 2.0]
     assert batch["reward/a"].dtype == torch.float64
     assert batch["reward/b"].tolist() == [0.5, 0.5, 0.0, 0.0]
+
+
+def test_log_generation_metrics_logs_how_long_each_engine_had_no_request_running():
+    """Engine 0 ran nothing for 3 of 4 samples, engine 1 for 1 of 4."""
+    logger = MagicMock()
+    log_generation_metrics(
+        {
+            "inflight_batch_sizes": {0: [0, 2, 0, 0], 1: [1, 1, 1, 0]},
+            "num_pending_samples": {0: [0, 0, 0, 0], 1: [0, 0, 0, 0]},
+        },
+        step=3,
+        timeline_interval=0.5,
+        logger=logger,
+    )
+    logger.log_metrics.assert_called_once_with(
+        {"engine_idle_s": 1.0, "engine_window_s": 2.0}, 3, prefix="generation_metrics"
+    )
+    assert engine_idle_metrics(None, 0.5) == {}

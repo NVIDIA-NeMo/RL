@@ -135,28 +135,91 @@ def _caused_by_ray_actor_death(error: BaseException) -> bool:
     return False
 
 
+class _GenerationIdleClock:
+    """Wall time since collection started with no rollout batch generating.
+
+    A batch generates from its creation until its :class:`_BatchGeneration` is
+    finished. Batches start and finish on different threads, so the clock
+    counts them under a lock instead of wrapping a block.
+    """
+
+    def __init__(self) -> None:
+        self._lock = _threading.Lock()
+        self._generating = 0
+        self._idle_s = 0.0
+        # Start of the running idle interval; None while a batch generates and
+        # before collection starts.
+        self._idle_since: Optional[float] = None
+        self._started = False
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            if self._generating == 0:
+                self._idle_since = time.perf_counter()
+
+    def batch_started(self) -> None:
+        with self._lock:
+            if self._generating == 0 and self._idle_since is not None:
+                self._idle_s += time.perf_counter() - self._idle_since
+                self._idle_since = None
+            self._generating += 1
+
+    def batch_finished(self) -> None:
+        with self._lock:
+            self._generating -= 1
+            if self._generating == 0 and self._started:
+                self._idle_since = time.perf_counter()
+
+    def idle_seconds(self) -> float:
+        """Idle seconds so far, including the running interval."""
+        with self._lock:
+            running = (
+                time.perf_counter() - self._idle_since
+                if self._idle_since is not None
+                else 0.0
+            )
+            return self._idle_s + running
+
+
 class _BatchGeneration:
     """Whether a rollout batch still has a generation request outstanding.
 
     ``finished`` is set once every sample of the batch has received its last
     generation, or when the batch worker ends, whichever comes first. Samples
     report from the batch worker's event loop; the refit reads from the actor.
+    An ``idle_clock`` counts the batch as generating until then.
     """
 
-    def __init__(self, num_samples: int) -> None:
+    def __init__(
+        self, num_samples: int, idle_clock: Optional[_GenerationIdleClock] = None
+    ) -> None:
         self._remaining = num_samples
         self._lock = _threading.Lock()
         self.finished = _threading.Event()
+        self._idle_clock = idle_clock
+        if idle_clock is not None:
+            idle_clock.batch_started()
+
+    def _set_finished(self) -> None:
+        with self._lock:
+            if self.finished.is_set():
+                return
+            self.finished.set()
+        if self._idle_clock is not None:
+            self._idle_clock.batch_finished()
 
     def sample_done(self) -> None:
         with self._lock:
             self._remaining -= 1
             last = self._remaining == 0
         if last:
-            self.finished.set()
+            self._set_finished()
 
     def finish(self) -> None:
-        self.finished.set()
+        self._set_finished()
 
 
 @ray.remote  # pragma: no cover
@@ -289,6 +352,7 @@ class AsyncTrajectoryCollector:
         # Generation state of each in-flight batch worker; the refit waits on
         # it rather than on the worker when it does not wait for rewards.
         self._batch_generations: dict[_threading.Thread, _BatchGeneration] = {}
+        self._generation_idle = _GenerationIdleClock()
         self._threads_lock: _threading.Lock = _threading.Lock()
 
         # Simple lock to prevent race conditions when checking/spawning workers
@@ -481,6 +545,7 @@ class AsyncTrajectoryCollector:
         """Start collecting trajectories from dataloader."""
         self.running = True
         self.dataloader = dataloader
+        self._generation_idle.start()
 
         print("Started continuous trajectory collection")
 
@@ -964,7 +1029,9 @@ class AsyncTrajectoryCollector:
                 )
             )
 
-            batch_generation = _BatchGeneration(repeated_batch.size)
+            batch_generation = _BatchGeneration(
+                repeated_batch.size, self._generation_idle
+            )
 
             def _run_rollout_batch() -> None:
                 # Reattached here too: this is a fresh thread, which inherits no
@@ -1249,10 +1316,12 @@ class AsyncTrajectoryCollector:
 
         Called by the driver process each step to merge collector-side metrics.
         """
-        return cast(
+        metrics = cast(
             dict[str, float],
             self._efficiency_timer.get_timing_metrics(reduction_op="sum"),
         )
+        metrics["idle/no_generation_in_flight"] = self._generation_idle.idle_seconds()
+        return metrics
 
     def flush_telemetry(self, quiesce_timeout_s: float = 5.0) -> None:
         """Stop collecting, then export whatever spans are still buffered here.
