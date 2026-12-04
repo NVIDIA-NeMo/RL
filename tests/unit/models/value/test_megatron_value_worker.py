@@ -641,10 +641,9 @@ def test_split_value_accepts_uneven_packed_dp_shard_and_sanitizes_media_mask():
     assert "media_token_validity_mask" not in data
 
 
-@pytest.mark.parametrize("column_present", [False, True])
 @pytest.mark.parametrize("router_padding_mask", [False, True])
 def test_whole_batch_value_train_ticks_scheduler_by_configured_batch_size(
-    router_padding_mask: bool, column_present: bool
+    router_padding_mask: bool,
 ):
     from nemo_rl.models.value.workers.megatron_value_worker import (
         MegatronValueWorkerImpl,
@@ -675,7 +674,7 @@ def test_whole_batch_value_train_ticks_scheduler_by_configured_batch_size(
         data = BatchedDataDict(
             {"input_ids": torch.ones((gbs, 2), dtype=torch.long, device="cuda")}
         )
-        if column_present:
+        if router_padding_mask:
             data[ROUTER_EXCLUDED_ROWS] = torch.zeros(gbs, dtype=torch.bool)
         rerun = SimpleNamespace(
             should_run_forward_backward=MagicMock(side_effect=[True, False])
@@ -714,10 +713,10 @@ def test_whole_batch_value_train_ticks_scheduler_by_configured_batch_size(
         ):
             MegatronValueWorkerImpl.train(worker, data, loss_fn=object(), gbs=gbs)
         worker.optimizer.step.assert_called_once_with()
-        # The router mask needs both the Forest option and the fetched column.
-        assert get_microbatch_iterator.call_args.kwargs[
-            "create_router_padding_mask"
-        ] == (router_padding_mask and column_present)
+        assert (
+            get_microbatch_iterator.call_args.kwargs["create_router_padding_mask"]
+            == router_padding_mask
+        )
         increments.append(worker.scheduler.step.call_args.kwargs["increment"])
 
     assert increments == [2, 2]

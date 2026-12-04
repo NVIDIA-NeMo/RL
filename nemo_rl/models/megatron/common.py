@@ -227,14 +227,13 @@ def get_aux_loss_track_names(model_config: Any) -> list[str]:
     return track_names
 
 
-def validate_forest_routers(model: Any) -> None:
+def validate_forest_routers(model: Any, *, pack_sequences: bool) -> bool:
     """Reject routers that Forest execution padding could perturb.
 
     Padding rows and failed owners' borrowed inputs run through the model, so
-    routing must be dropless and per-token.
+    routing must be dropless and per-token. Return whether expert-bias statistics
+    need a padding mask, and reject models with live updates that cannot take one.
     """
-    # Workers mask padding and borrowed inputs out of expert-bias statistics via
-    # require_router_padding_exclusion.
     # TODO: Exclude artificial inputs in general; see
     # https://github.com/NVIDIA-NeMo/RL/pull/4519.
     for chunk in _unwrapped_chunks(model):
@@ -256,8 +255,16 @@ def validate_forest_routers(model: Any) -> None:
                     "without auxiliary losses"
                 )
 
+    try:
+        return model_needs_router_padding_mask(model, pack_sequences=pack_sequences)
+    except ValueError as error:
+        raise ValueError(
+            "Forest training needs a router padding mask to keep execution padding "
+            f"and borrowed inputs out of expert-bias statistics: {error}"
+        ) from error
 
-def _model_self_packs_for_cp(model: Any) -> bool:
+
+def model_self_packs_for_cp(model: Any) -> bool:
     """Whether the model packs sequences + CP-shards inside its own forward.
 
     Such models (mbridge VLM wrappers) call ``preprocess_packed_seqs`` in their
@@ -267,10 +274,8 @@ def _model_self_packs_for_cp(model: Any) -> bool:
     compatibility fallback until that upstream model exposes the capability.
     """
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
-    from megatron.core.utils import unwrap_model
 
-    unwrapped = unwrap_model(model)
-    chunks = unwrapped if isinstance(unwrapped, (list, tuple)) else [unwrapped]
+    chunks = _unwrapped_chunks(model)
     return any(
         bool(getattr(chunk, "model_owns_packing", False))
         or isinstance(chunk, Qwen3VLModel)
@@ -278,7 +283,7 @@ def _model_self_packs_for_cp(model: Any) -> bool:
     )
 
 
-def _model_has_chunkwise_cp(model: Any) -> bool:
+def model_has_chunkwise_cp(model: Any) -> bool:
     return any(
         getattr(
             getattr(owner, "decoder", None),
@@ -290,22 +295,7 @@ def _model_has_chunkwise_cp(model: Any) -> bool:
     )
 
 
-def require_router_padding_exclusion(model: Any, *, pack_sequences: bool) -> bool:
-    """Keep Forest's artificial rows out of one model's expert-bias statistics.
-
-    Returns whether its expert-bias statistics need the padding mask, and
-    raises when the model has live expert-bias updates but cannot take one.
-    """
-    try:
-        return _model_needs_router_padding_mask(model, pack_sequences=pack_sequences)
-    except ValueError as error:
-        raise ValueError(
-            "Forest training needs a router padding mask to keep execution padding "
-            f"and borrowed inputs out of expert-bias statistics: {error}"
-        ) from error
-
-
-def _model_needs_router_padding_mask(
+def model_needs_router_padding_mask(
     model: Any,
     *,
     pack_sequences: bool = False,
@@ -326,7 +316,7 @@ def _model_needs_router_padding_mask(
         for chunk in chunks
     ):
         return False
-    if pack_sequences and _model_self_packs_for_cp(model):
+    if pack_sequences and model_self_packs_for_cp(model):
         raise ValueError(
             "Expert-bias padding masks are unsupported with model-owned sequence "
             "packing. Disable sequence packing or expert-bias updates; the model "
@@ -338,7 +328,7 @@ def _model_needs_router_padding_mask(
                 "Expert-bias padding masks require a model forward that "
                 f"explicitly accepts padding_mask; got {type(chunk).__name__}."
             )
-    if _model_has_chunkwise_cp(model):
+    if model_has_chunkwise_cp(model):
         if allow_unmasked_chunkwise_cp:
             log.warning(
                 "HybridBlock chunkwise context parallelism does not support padding "

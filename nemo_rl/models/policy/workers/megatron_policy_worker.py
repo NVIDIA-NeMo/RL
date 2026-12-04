@@ -96,15 +96,14 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NvFp4PerTokenRolloutConfig,
 )
 from nemo_rl.models.megatron.common import (
-    _model_has_chunkwise_cp,
-    _model_needs_router_padding_mask,
-    _model_self_packs_for_cp,
     clear_transient_megatron_caches,
     get_aux_loss_track_names,
     get_moe_metrics,
+    model_has_chunkwise_cp,
     model_media_placeholder_token_id,
+    model_needs_router_padding_mask,
+    model_self_packs_for_cp,
     model_slices_context_parallel_inputs,
-    require_router_padding_exclusion,
     validate_forest_routers,
 )
 from nemo_rl.models.megatron.data import (
@@ -749,7 +748,7 @@ class MegatronPolicyWorkerImpl(
         """Return the route layout from the initialized Megatron model config."""
         return router_replay_layout(self._get_model_config())
 
-    def validate_forest_execution_padding(self) -> None:
+    def configure_forest_router_padding(self) -> None:
         """Reject unqualified dummy-sensitive routers in the actual loaded model.
 
         Policy/reference logprobs and training use this same model (reference
@@ -758,8 +757,7 @@ class MegatronPolicyWorkerImpl(
         Also require that the model can mask Forest's artificial rows out of its
         expert-bias statistics.
         """
-        validate_forest_routers(self.model)
-        require_router_padding_exclusion(
+        validate_forest_routers(
             self.model, pack_sequences=self.cfg["sequence_packing"]["enabled"]
         )
 
@@ -1120,14 +1118,14 @@ class MegatronPolicyWorkerImpl(
         # Whether the model packs sequences + CP-shards inside its own forward
         # (mbridge VLM wrappers like Qwen3VL). If so, NeMo-RL must hand it an
         # unpacked [B, S] batch rather than pre-packing + CP-sharding itself.
-        self.delegate_pack_to_model = _model_self_packs_for_cp(self.model)
+        self.delegate_pack_to_model = model_self_packs_for_cp(self.model)
         self.allow_unmasked_chunkwise_cp = (
-            _model_has_chunkwise_cp(self.model)
+            model_has_chunkwise_cp(self.model)
             and uses_hybridep_flex_dispatcher(self.cfg["megatron_cfg"])
             and self.cfg["sequence_packing"]["enabled"]
             and self.cfg["sequence_packing"].get("fuse_loss", False)
         )
-        self.create_router_padding_mask = _model_needs_router_padding_mask(
+        self.create_router_padding_mask = model_needs_router_padding_mask(
             self.model,
             pack_sequences=self.cfg["sequence_packing"]["enabled"],
             allow_unmasked_chunkwise_cp=self.allow_unmasked_chunkwise_cp,

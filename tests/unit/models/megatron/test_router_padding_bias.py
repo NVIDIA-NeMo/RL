@@ -82,7 +82,7 @@ def test_forest_allows_bias_updates_but_keeps_other_router_guards(
     worker = SimpleNamespace(
         model=object(), cfg={"sequence_packing": {"enabled": False}}
     )
-    validate = module.MegatronPolicyWorkerImpl.validate_forest_execution_padding
+    validate = module.MegatronPolicyWorkerImpl.configure_forest_router_padding
     if rejected:
         with pytest.raises(ValueError, match="dropless per-token MoE routing"):
             validate(worker)
@@ -108,9 +108,8 @@ def test_forest_rejects_model_that_cannot_mask_router_padding(monkeypatch, criti
     from nemo_rl.models.policy.workers import megatron_policy_worker as policy
     from nemo_rl.models.value.workers import megatron_value_worker as value
 
-    monkeypatch.setattr(common, "_model_needs_router_padding_mask", _unmaskable)
-    monkeypatch.setattr(policy, "validate_forest_routers", lambda _model: None)
-    monkeypatch.setattr(value, "validate_forest_routers", lambda _model: None)
+    monkeypatch.setattr(common, "model_needs_router_padding_mask", _unmaskable)
+    monkeypatch.setattr(common, "_unwrapped_chunks", lambda _model: [])
     packing = {"sequence_packing": {"enabled": True}}
     if critic:
         worker = SimpleNamespace(
@@ -121,7 +120,7 @@ def test_forest_rejects_model_that_cannot_mask_router_padding(monkeypatch, criti
         validate = value.MegatronValueWorkerImpl.configure_forest_router_padding
     else:
         worker = SimpleNamespace(model=object(), cfg=packing)
-        validate = policy.MegatronPolicyWorkerImpl.validate_forest_execution_padding
+        validate = policy.MegatronPolicyWorkerImpl.configure_forest_router_padding
 
     with pytest.raises(ValueError, match="Forest training needs a router padding mask"):
         validate(worker)
@@ -135,9 +134,9 @@ def test_forest_critic_masks_router_padding_when_needed(monkeypatch, needs_mask)
     from nemo_rl.models.value.workers import megatron_value_worker as value
 
     monkeypatch.setattr(
-        common, "_model_needs_router_padding_mask", lambda *_a, **_k: needs_mask
+        common, "model_needs_router_padding_mask", lambda *_a, **_k: needs_mask
     )
-    monkeypatch.setattr(value, "validate_forest_routers", lambda _model: None)
+    monkeypatch.setattr(common, "_unwrapped_chunks", lambda _model: [])
     worker = SimpleNamespace(
         model=object(),
         _policy_like_cfg={"sequence_packing": {"enabled": False}},
@@ -223,7 +222,7 @@ def test_nonpacked_router_mask_requires_lengths(monkeypatch):
 def test_router_mask_uses_effective_update_config(
     enabled, rate, frozen, has_bias, expected
 ):
-    from nemo_rl.models.megatron.common import _model_needs_router_padding_mask
+    from nemo_rl.models.megatron.common import model_needs_router_padding_mask
 
     class Model(torch.nn.Module):
         def __init__(self):
@@ -237,12 +236,12 @@ def test_router_mask_uses_effective_update_config(
         def forward(self, input_ids, padding_mask=None):
             return input_ids
 
-    assert _model_needs_router_padding_mask(Model()) is expected
+    assert model_needs_router_padding_mask(Model()) is expected
 
 
 @pytest.mark.parametrize("chunkwise", [False, True])
 def test_router_mask_rejects_unsupported_model(chunkwise):
-    from nemo_rl.models.megatron.common import _model_needs_router_padding_mask
+    from nemo_rl.models.megatron.common import model_needs_router_padding_mask
 
     class Model(torch.nn.Module):
         def __init__(self):
@@ -263,7 +262,7 @@ def test_router_mask_rejects_unsupported_model(chunkwise):
             return input_ids
 
     with pytest.raises(ValueError, match="padding_mask|context parallelism"):
-        _model_needs_router_padding_mask(MaskModel() if chunkwise else Model())
+        model_needs_router_padding_mask(MaskModel() if chunkwise else Model())
 
 
 def test_nonpacked_router_mask_preserves_unequal_row_lengths(monkeypatch):
@@ -384,7 +383,7 @@ def test_packed_router_mask_with_alltoall_dispatcher(
 
 @pytest.mark.parametrize("chunkwise", [False, True])
 def test_nested_language_decoder_router_mask(chunkwise):
-    from nemo_rl.models.megatron.common import _model_needs_router_padding_mask
+    from nemo_rl.models.megatron.common import model_needs_router_padding_mask
 
     class Model(torch.nn.Module):
         def __init__(self):
@@ -402,14 +401,14 @@ def test_nested_language_decoder_router_mask(chunkwise):
 
     if chunkwise:
         with pytest.raises(ValueError, match="chunkwise context parallelism"):
-            _model_needs_router_padding_mask(Model())
+            model_needs_router_padding_mask(Model())
     else:
-        assert _model_needs_router_padding_mask(Model())
+        assert model_needs_router_padding_mask(Model())
 
 
 @pytest.mark.parametrize("packing", [False, True])
 def test_self_packing_expert_bias_rejected_at_setup(packing):
-    from nemo_rl.models.megatron.common import _model_needs_router_padding_mask
+    from nemo_rl.models.megatron.common import model_needs_router_padding_mask
 
     class Model(torch.nn.Module):
         model_owns_packing = True
@@ -426,9 +425,9 @@ def test_self_packing_expert_bias_rejected_at_setup(packing):
 
     if packing:
         with pytest.raises(ValueError, match="model-owned sequence packing"):
-            _model_needs_router_padding_mask(Model(), pack_sequences=packing)
+            model_needs_router_padding_mask(Model(), pack_sequences=packing)
     else:
-        assert _model_needs_router_padding_mask(Model(), pack_sequences=packing)
+        assert model_needs_router_padding_mask(Model(), pack_sequences=packing)
 
 
 def test_delegated_packing_cannot_silently_drop_router_mask(monkeypatch):
@@ -501,7 +500,7 @@ def test_hybridep_self_packing_requests_mask_only_for_bias_updates(
 def test_prepacked_hybridep_chunkwise_fallback(monkeypatch, caplog, chunkwise):
     from nemo_rl.distributed.batched_data_dict import BatchedDataDict
     from nemo_rl.models.megatron import data as module
-    from nemo_rl.models.megatron.common import _model_needs_router_padding_mask
+    from nemo_rl.models.megatron.common import model_needs_router_padding_mask
 
     class Model(torch.nn.Module):
         def __init__(self):
@@ -522,7 +521,7 @@ def test_prepacked_hybridep_chunkwise_fallback(monkeypatch, caplog, chunkwise):
             return input_ids
 
     model = Model()
-    create_mask = _model_needs_router_padding_mask(
+    create_mask = model_needs_router_padding_mask(
         model, pack_sequences=True, allow_unmasked_chunkwise_cp=chunkwise
     )
     assert len(caplog.records) == int(chunkwise)
@@ -658,7 +657,8 @@ def test_forest_router_check_allows_bias_updates_but_not_capacity():
         moe_router_bias_update_rate=0.001,
     )
     model = torch.nn.Sequential(router)
-    validate_forest_routers(model)
+    model.config = router.config
+    validate_forest_routers(model, pack_sequences=False)
     router.config.moe_expert_capacity_factor = 1.0
     with pytest.raises(ValueError, match="dropless"):
-        validate_forest_routers(model)
+        validate_forest_routers(model, pack_sequences=False)

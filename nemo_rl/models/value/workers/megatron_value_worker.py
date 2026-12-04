@@ -58,7 +58,6 @@ from nemo_rl.data.multimodal_utils import (
     PACKED_MULTIMODAL_FIELDS,
     attach_media_token_validity_mask,
 )
-from nemo_rl.data_plane.schema import ROUTER_EXCLUDED_ROWS
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import allgather_cp_sharded_tensor
@@ -70,7 +69,6 @@ from nemo_rl.models.megatron.common import (
     get_moe_metrics,
     model_media_placeholder_token_id,
     model_slices_context_parallel_inputs,
-    require_router_padding_exclusion,
     validate_forest_routers,
 )
 from nemo_rl.models.megatron.data import (
@@ -579,8 +577,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
 
     def configure_forest_router_padding(self) -> None:
         """Run the policy's Forest router checks; set the critic's padding mask flag."""
-        validate_forest_routers(self.model)
-        self._forest_router_padding_mask = require_router_padding_exclusion(
+        self._forest_router_padding_mask = validate_forest_routers(
             self.model,
             pack_sequences=self._policy_like_cfg["sequence_packing"]["enabled"],
         )
@@ -671,10 +668,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                     self._policy_like_cfg,
                     mbs,
                     straggler_timer=self.mcore_state.straggler_timer,
-                    create_router_padding_mask=(
-                        self._forest_router_padding_mask
-                        and ROUTER_EXCLUDED_ROWS in batch
-                    ),
+                    create_router_padding_mask=self._forest_router_padding_mask,
                     model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
                 )
                 total_num_microbatches += int(num_microbatches)

@@ -889,10 +889,6 @@ def process_microbatch(
             if prepacked:
                 if delegate_pack_to_model:
                     raise ValueError("Prepacked input cannot use model-owned packing.")
-                if ROUTER_EXCLUDED_ROWS in data_dict:
-                    raise NotImplementedError(
-                        "Row-level router exclusion is not supported for prepacked input."
-                    )
                 (
                     input_ids,
                     input_ids_cp_sharded,

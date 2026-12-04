@@ -55,8 +55,7 @@ async def pad_forest_step_rows(
     )
     fields["sample_mask"] = torch.zeros_like(fields["sample_mask"])
     # Copies are not data, so routers skip them even when the source is real.
-    if ROUTER_EXCLUDED_ROWS in fields.keys():
-        fields[ROUTER_EXCLUDED_ROWS] = torch.ones_like(fields[ROUTER_EXCLUDED_ROWS])
+    fields[ROUTER_EXCLUDED_ROWS] = torch.ones_like(fields[ROUTER_EXCLUDED_ROWS])
     # Ownerless padding of the source's dispatch group.
     tag = (
         dict(meta.tags[source])

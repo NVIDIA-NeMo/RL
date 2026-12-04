@@ -2746,7 +2746,7 @@ def setup_single_controller(
         # models before admitting rollouts, even if the first batch needs neither.
         ray.get(
             trainer.worker_group.run_all_workers_single_data(
-                "validate_forest_execution_padding"
+                "configure_forest_router_padding"
             )
         )
         if value is not None:

@@ -116,6 +116,9 @@ def _batch(
             "total_reward": torch.tensor(rewards),
             "token_mask": torch.tensor([[0.0, 1.0, 1.0]] * n),
             "sample_mask": torch.ones(n),
+            ROUTER_EXCLUDED_ROWS: torch.tensor(
+                [tag["is_execution_padding"] for tag in tags], dtype=torch.bool
+            ),
             "mask_sample": torch.zeros(n, dtype=torch.bool),
             "truncated": torch.zeros(n, dtype=torch.bool),
         },
@@ -1064,12 +1067,10 @@ class _UniqueIdRowStore(_RowStore):
         super().put_samples(sample_ids=sample_ids, **kwargs)
 
 
-def _step_padded(multiple: int = 4, *, router_rows: bool = False):
+def _step_padded(multiple: int = 4):
     """Five real rows in two groups, padded once for the whole batch."""
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)]), ("b", [(2.0, 1), (3.0, 1)])])
     data = _with_values(data, seed=2)
-    if router_rows:
-        data[ROUTER_EXCLUDED_ROWS] = torch.zeros(meta.size, dtype=torch.bool)
     meta = KVBatchMeta(
         "train", "train", meta.sample_ids, fields=list(data.keys()), tags=meta.tags
     )
@@ -1108,7 +1109,7 @@ def test_forest_step_padding_copies_rows_once_per_batch() -> None:
 
 
 def test_forest_step_padding_copies_are_router_excluded() -> None:
-    meta, _, pad_meta, store = _step_padded(router_rows=True)
+    meta, _, pad_meta, store = _step_padded()
     for pad_id in pad_meta.sample_ids:
         assert store.rows[pad_id][ROUTER_EXCLUDED_ROWS].all()
     assert not store.rows[meta.sample_ids[-1]][ROUTER_EXCLUDED_ROWS].any()
@@ -1159,7 +1160,7 @@ def test_critic_takes_every_forest_row_as_one_step(forest: bool) -> None:
     ctrl._value.train_from_meta.return_value = {}
     ctrl._value_loss_fn = object()
     ctrl._algo_cfg = SimpleNamespace(value_training_mode="whole_batch")
-    ctrl._router_excluded_fields = (ROUTER_EXCLUDED_ROWS,) if forest else ()
+    ctrl._forest_train_fields = (ROUTER_EXCLUDED_ROWS,) if forest else ()
     asyncio.run(ctrl._value_train_epochs([meta], num_epochs=2))
     calls = ctrl._value.train_from_meta.call_args_list
     assert len(calls) == 2
