@@ -20,6 +20,7 @@ import copy
 import itertools
 import json
 import statistics
+import time
 import uuid
 import warnings
 from collections import defaultdict
@@ -1561,6 +1562,8 @@ async def _run_sample_multi_turn_rollout(
     terminated = False
     truncated = False
     max_turns_reached = False
+    # Time spent waiting on the environment, e.g. a judge model's replies.
+    env_step_seconds = 0.0
 
     # Track per-turn metrics
     turn_gen_tokens = []
@@ -1638,7 +1641,9 @@ async def _run_sample_multi_turn_rollout(
 
         # Get environment feedback without holding a thread or blocking the
         # event loop that the batch's other samples run on.
+        env_step_started = time.perf_counter()
         env_output = await calculate_rewards_async(sample_batch, task_to_env)
+        env_step_seconds += time.perf_counter() - env_step_started
         # Update total reward and optional per-component reward signals.
         if isinstance(env_output.rewards, dict):
             multi_reward_seen = True
@@ -1724,6 +1729,7 @@ async def _run_sample_multi_turn_rollout(
         "turn_input_tokens": turn_input_tokens,
         "turn_total_tokens": turn_total_tokens,
         "max_gen_tokens_per_turn": max_gen_tokens_per_turn,
+        "env_step_seconds": env_step_seconds,
         # Pass-through per-worker per-turn accounting for aggregation at batch level
         "per_worker_token_counts": per_worker_token_counts,
     }
@@ -1787,6 +1793,15 @@ def _aggregate_multi_turn_rollout_metrics(
         "max_gen_tokens_per_turn/mean": sum(max_gen_tokens_per_turn_values)
         / batch_size,
         "max_gen_tokens_per_turn/p95": pct(max_gen_tokens_per_turn_values, 95),
+        # Time each sample waited on its environment steps, e.g. a judge
+        # model's replies including their queueing.
+        "mean_env_step_seconds_per_sample": sum(
+            m["env_step_seconds"] for m in all_sample_metrics
+        )
+        / batch_size,
+        "max_env_step_seconds_per_sample": max(
+            m["env_step_seconds"] for m in all_sample_metrics
+        ),
         # Reward metrics
         "mean_total_reward": sum(m["total_reward"] for m in all_sample_metrics)
         / batch_size,
