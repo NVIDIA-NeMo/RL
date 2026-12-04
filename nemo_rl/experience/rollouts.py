@@ -969,6 +969,33 @@ def calculate_rewards(
             - rewards: Tensor of rewards for the last turn.
             - terminateds: Tensor of booleans indicating if an episode ended naturally.
     """
+    futures, future_to_indices = _submit_environment_steps(batch, task_to_env)
+    return _environment_return(futures, future_to_indices, ray.get(futures))
+
+
+async def calculate_rewards_async(
+    batch: BatchedDataDict[DatumSpec],
+    task_to_env: dict[str, EnvironmentInterface],
+) -> EnvironmentReturn:
+    """:func:`calculate_rewards` for a coroutine: awaits the environment steps on its event loop.
+
+    Running ``calculate_rewards`` through ``asyncio.to_thread`` holds a thread of the loop's
+    default executor (at most 32) until the step returns, so no more than 32 samples of a
+    batch are scored at once, however many requests the environment can serve. Awaiting
+    the steps holds no thread, and cancelling the await (for example on a deadline)
+    releases everything the step held on this side.
+    """
+    futures, future_to_indices = _submit_environment_steps(batch, task_to_env)
+    return _environment_return(
+        futures, future_to_indices, await asyncio.gather(*futures)
+    )
+
+
+def _submit_environment_steps(
+    batch: BatchedDataDict[DatumSpec],
+    task_to_env: dict[str, EnvironmentInterface],
+) -> tuple[list[ray.ObjectRef], dict[ray.ObjectRef, list[int]]]:
+    """Send each task's messages to its environment; return the step futures and their rows."""
     # Extract message logs for environment (most recent interaction)
     to_env = [
         get_keys_from_message_log(batch["message_log"][i], ["role", "content"])
@@ -1002,7 +1029,15 @@ def calculate_rewards(
         futures.append(future)
         future_to_indices[future] = indices
 
-    results = ray.get(futures)
+    return futures, future_to_indices
+
+
+def _environment_return(
+    futures: list[ray.ObjectRef],
+    future_to_indices: dict[ray.ObjectRef, list[int]],
+    results: list[Any],
+) -> EnvironmentReturn:
+    """Merge the environment steps' returns back into batch order."""
     all_rewards: list = []  # list of per-sample scalars/tensors (single-reward envs)
     all_dict_rewards: dict[str, list] | None = None  # for dict-based multi-reward envs
     is_dict_rewards = False
@@ -1548,15 +1583,9 @@ async def run_sample_multi_turn_rollout(
             }
         )
 
-        # Get environment feedback.
-        # calculate_rewards uses blocking ray.get internally. Running it
-        # directly on the asyncio event loop (which this coroutine runs on)
-        # blocks every other in-flight rollout coroutine for the entire env
-        # step. In this case, need to wrap with asyncio.to_thread to make
-        # this function yieldable.
-        env_output = await asyncio.to_thread(
-            calculate_rewards, sample_batch, task_to_env
-        )
+        # Get environment feedback without holding a thread or blocking the
+        # event loop that the batch's other samples run on.
+        env_output = await calculate_rewards_async(sample_batch, task_to_env)
         # Update total reward and optional per-component reward signals.
         if isinstance(env_output.rewards, dict):
             multi_reward_seen = True
