@@ -411,7 +411,13 @@ def bootstrap_compatibility_identity(
         excluded_paths=excluded_paths,
         config=_drop_excluded_paths(
             dumped,
-            excluded_paths=parsed_excluded_paths,
+            # Resume-time batch selection does not affect a bootstrap rollout.
+            # Keep the serialized exclusion list compatible with older anchors.
+            excluded_paths=parsed_excluded_paths
+            + (
+                ("async_rl", "restart_discard_batches"),
+                ("async_rl", "restart_batch_guard"),
+            ),
         ),
     )
 

@@ -140,6 +140,12 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
     make_debug_writer,
 )
+from nemo_rl.algorithms.single_controller_utils.restart_batch_guard import (
+    CandidateLengths,
+    RestartBatchDecision,
+    RestartBatchGuard,
+    rollout_histogram,
+)
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
     _maybe_restore_native_data_plane_checkpoint,
@@ -412,6 +418,7 @@ class SingleControllerActor:
         )
         self._algo_cfg = algo_config(master_config)
         self._async_cfg = master_config.async_rl
+        self._restart_batch_origins: dict[str, str] = {}
         self._is_ppo: bool = is_ppo_run(master_config)
         self._streaming_ppo: bool = (
             self._is_ppo
@@ -921,6 +928,14 @@ class SingleControllerActor:
         if await self._rollout_restorer.restore():
             self._rollout_recovery_enabled = True
 
+        if self._async_cfg.restart_batch_guard is not None and self._train_steps > 0:
+            self._restart_batch_origins = dict.fromkeys(
+                self._buffer.group_ids, "restored_ready"
+            )
+            self._restart_batch_origins.update(
+                (group.group_id, "restored_unfinished")
+                for group in self._rollout_manager.recovery_ledger.groups()
+            )
         # Capture the baseline before either pump can dispatch generation.
         try:
             await asyncio.to_thread(self._gen.snapshot_step_metrics)
@@ -2812,6 +2827,108 @@ class SingleControllerActor:
             )
         return target
 
+    async def _evict_stale_groups(self, selected_group_ids: set[str]) -> int:
+        # The replay buffer owns the non-reentrant mutation cut for group removal.
+        evicted = await self._sampler.evict(current_train_weight=self._trainer_version)
+        if evicted:
+            for _ in range(evicted):
+                self._buffer_capacity.release()
+            self._prune_finalizer_state(selected_group_ids)
+        return evicted
+
+    async def _release_consumed_groups(
+        self,
+        metas: list[KVBatchMeta],
+        training_claim_ids: list[str],
+        group_ids: set[str],
+        group_count: int,
+    ) -> None:
+        """Clear rows and their owners together before releasing replay capacity."""
+        async with self._data_plane_checkpoint_barrier.mutation("sample_clears") as cut:
+            await self._cleanup_consumed_metas_unlocked(cut, metas)
+            self._buffer.release_training_claims(training_claim_ids)
+            # Same cut as the claim release: a snapshot between them would
+            # re-persist groups whose prefixes are gone.
+            if self._privilege_store is not None:
+                self._privilege_store.release(metas)
+            for group_id in group_ids:
+                self._rollout_runtime.finalizer_metrics_by_group.pop(group_id, None)
+                self._rollout_runtime.finalizer_rewards_by_group.pop(group_id, None)
+        for _ in range(group_count):
+            self._buffer_capacity.release()
+
+    def _evaluate_restart_batch(
+        self, guard: RestartBatchGuard, candidate: CandidateLengths, *, full: bool
+    ) -> RestartBatchDecision:
+        decision = guard.evaluate(candidate, full=full)
+        self._log_telemetry_metrics(
+            decision.metrics,
+            step=self._train_steps,
+            prefix="rollout/restart_batch_guard",
+        )
+        if full and not guard.in_window:
+            self._restart_batch_origins.clear()
+        return decision
+
+    async def _discard_restart_batches(self) -> bool:
+        """Drain eligible groups without sending them to any trainer worker."""
+        batch_size = self._algo_cfg.num_prompts_per_step
+        min_chunk = self._async_cfg.min_groups_for_streaming_train
+        chunk_cap = self._async_cfg.max_groups_for_streaming_train or batch_size
+        for batch in range(1, self._async_cfg.restart_discard_batches + 1):
+            groups = 0
+            rewards: list[float] = []
+            lengths: list[float] = []
+            while groups < batch_size:
+                await self._evict_stale_groups(set())
+                maximum = min(chunk_cap, batch_size - groups)
+                exhausted = self._rollout_exhausted.is_set()
+                meta, count = await self._sampler.select(
+                    current_train_weight=self._trainer_version,
+                    min_prompt_groups=1 if exhausted else min(min_chunk, maximum),
+                    max_prompt_groups=maximum,
+                )
+                if self._dynamic_sampling_enabled:
+                    self._enforce_windowed_filtered_budget(
+                        self._trainer_version, groups + count
+                    )
+                if meta is None:
+                    if exhausted:
+                        break
+                    await asyncio.sleep(0.005)
+                    continue
+                group_ids = prompt_group_ids(meta)
+                lengths.extend(rollout_histogram(meta, "gen_tokens_per_sample"))
+                if self._master_config.token_capture.enabled:
+                    by_group = self._rollout_runtime.finalizer_rewards_by_group
+                    rewards.extend(
+                        row.reward for gid in group_ids for row in by_group.get(gid, [])
+                    )
+                else:
+                    rewards.extend(rollout_histogram(meta, "total_reward"))
+                await self._release_consumed_groups(
+                    [meta], group_ids, set(group_ids), count
+                )
+                groups += count
+            metrics = {
+                "batch": float(batch),
+                "groups": float(groups),
+                "reward_observations": float(len(rewards)),
+                "length_observations": float(len(lengths)),
+            }
+            if rewards:
+                metrics["reward_mean"] = statistics.fmean(rewards)
+            if lengths:
+                metrics["generated_tokens_mean"] = statistics.fmean(lengths)
+                metrics["generated_tokens_p50"] = statistics.median(lengths)
+            self._log_telemetry_metrics(
+                metrics, step=self._train_steps, prefix="rollout/restart_discard"
+            )
+            if groups < batch_size:
+                return False
+            self._filtered_prompts_by_step.pop(self._trainer_version, None)
+        return True
+
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
 
@@ -2861,6 +2978,19 @@ class SingleControllerActor:
         is: 2b, 2c and 3 are skipped, and 5a is the simulated hold. Selection,
         cleanup, the version advance and the refit are the same code.
         """
+        guard = None
+        if guard_config := self._async_cfg.restart_batch_guard:
+            guard = RestartBatchGuard(
+                guard_config,
+                self._save_state.restart_batch_length_history,
+                restarting=self._train_steps > 0,
+            )
+        if (
+            0 < self._train_steps < self._algo_cfg.max_num_steps
+            and self._async_cfg.restart_discard_batches
+            and not await self._discard_restart_batches()
+        ):
+            return
         policy_training_start_step = (
             self._algo_cfg.policy_training_start_step if self._is_ppo else 0
         )
@@ -2886,6 +3016,8 @@ class SingleControllerActor:
             version_during_step = self._trainer_version
             self._step_assembler.begin_step(version_during_step)
             groups_dispatched = 0
+            candidate = CandidateLengths() if guard is not None else None
+            decision = None
             evicted_stale_prompt_groups = 0
             sample_lags: list[int] = []
             step_open = False
@@ -2953,12 +3085,8 @@ class SingleControllerActor:
                     with self._timer.time("exposed_generation"):
                         await asyncio.sleep(0)
 
-                        # Evict stale groups
-                        # TQReplayBuffer.remove() owns the group-removal mutation
-                        # cut. Acquiring another cut here would nest the same
-                        # non-reentrant barrier section in this task.
-                        evicted = await self._sampler.evict(
-                            current_train_weight=self._trainer_version,
+                        evicted = await self._evict_stale_groups(
+                            step_finalizer_group_ids
                         )
                         evicted_stale_prompt_groups += evicted
                         if evicted:
@@ -2966,9 +3094,6 @@ class SingleControllerActor:
                                 f"  evicted {evicted} stale prompt group(s)",
                                 flush=True,
                             )
-                            for _ in range(evicted):
-                                self._buffer_capacity.release()
-                            self._prune_finalizer_state(step_finalizer_group_ids)
 
                         # Select a batch. Read the target again rather than reusing
                         # the loop condition's value: the awaits above are a window in
@@ -3168,9 +3293,25 @@ class SingleControllerActor:
                                     float(value)
                                 )
 
+                        if candidate is not None and guard is not None:
+                            candidate.add(
+                                train_meta,
+                                self._restart_batch_origins
+                                if guard.in_window
+                                else None,
+                            )
+                            if (
+                                consumed_group_count
+                                == self._algo_cfg.num_prompts_per_step
+                            ):
+                                decision = self._evaluate_restart_batch(
+                                    guard, candidate, full=True
+                                )
                         selected_rollout_metrics.extend(
                             train_meta.extra_info.pop(ROLLOUT_METRICS, [])
                         )
+                    if decision is not None and decision.discard:
+                        break
 
                     # Safe mid-loop: colocated steps are assembled whole, so the loop closes after this.
                     # The gate reopens at the post-step _sync_weights wake, or after the save on save-bound steps.
@@ -3492,6 +3633,35 @@ class SingleControllerActor:
                             await asyncio.to_thread(self._value.prepare_for_inference)
                         value_inference_prepared = True
 
+                if guard is not None and candidate is not None and decision is None:
+                    decision = self._evaluate_restart_batch(
+                        guard, candidate, full=False
+                    )
+                if decision is not None and decision.discard:
+                    # Rollouts that finish while gradients and replay claims are
+                    # being released belong to the retry at this policy version.
+                    self._step_assembler.retry_step(version_during_step)
+                    self._filtered_prompts_by_step.pop(version_during_step, None)
+                    if step_open:
+                        await asyncio.to_thread(self._trainer.abort_train_step)
+                    await self._release_consumed_groups(
+                        consumed_metas,
+                        consumed_training_claim_ids,
+                        step_finalizer_group_ids,
+                        consumed_group_count,
+                    )
+                    self._step_log_dict = {k: [] for k in self._step_log_dict}
+                    self._opd_gap_sum = self._opd_stat_sum = self._opd_stat_sumsq = 0.0
+                    self._opd_stat_count = 0
+                    if self._train_data_dump is not None:
+                        await self._flush_advantage_dumps(discard=True)
+                        await asyncio.to_thread(
+                            self._train_data_dump.discard_parts,
+                            self._train_steps,
+                            self._train_data_dump_receipts,
+                        )
+                        self._train_data_dump_receipts.clear()
+                    continue
                 # No await separates the final target check from this advance.
                 self._step_assembler.finish_step(version_during_step)
 
@@ -3701,24 +3871,12 @@ class SingleControllerActor:
                     step_metrics.update(
                         self._privilege_store.step_metrics(consumed_metas)
                     )
-                async with self._data_plane_checkpoint_barrier.mutation(
-                    "sample_clears"
-                ) as cut:
-                    await self._cleanup_consumed_metas_unlocked(cut, consumed_metas)
-                    self._buffer.release_training_claims(consumed_training_claim_ids)
-                    # Same cut as the claim release: a snapshot between them would
-                    # re-persist groups whose prefixes are gone.
-                    if self._privilege_store is not None:
-                        self._privilege_store.release(consumed_metas)
-                    for group_id in step_finalizer_group_ids:
-                        self._rollout_runtime.finalizer_metrics_by_group.pop(
-                            group_id, None
-                        )
-                        self._rollout_runtime.finalizer_rewards_by_group.pop(
-                            group_id, None
-                        )
-                for _ in range(consumed_group_count):
-                    self._buffer_capacity.release()
+                await self._release_consumed_groups(
+                    consumed_metas,
+                    consumed_training_claim_ids,
+                    step_finalizer_group_ids,
+                    consumed_group_count,
+                )
                 step_metrics.update(
                     {
                         name: statistics.fmean(values)
@@ -3818,6 +3976,9 @@ class SingleControllerActor:
                 if not early_refit_done:
                     self._trainer_version += 1
                 self._train_steps += 1
+                if guard is not None and not skipped_step:
+                    assert decision is not None
+                    guard.committed(decision.history_median)
                 self._rollout_trace.emit(
                     "step_trained",
                     step=self._train_steps,
@@ -5617,13 +5778,19 @@ class SingleControllerActor:
         # full-batch meta carrying the union of those names is the whole result.
         return meta.with_fields(new_fields), has_valid_training_tokens
 
-    async def _flush_advantage_dumps(self) -> None:
+    async def _flush_advantage_dumps(self, *, discard: bool = False) -> None:
         """Wait until every advantage writer has stored this step's dump chunks."""
+        options = {"discard": True} if discard else {}
         if not self._advantage_actors:
-            await asyncio.to_thread(self._advantage_computer.flush_train_data_dump)
+            await asyncio.to_thread(
+                self._advantage_computer.flush_train_data_dump, **options
+            )
             return
         await asyncio.gather(
-            *(actor.flush_train_data_dump.remote() for actor in self._advantage_actors)
+            *(
+                actor.flush_train_data_dump.remote(**options)
+                for actor in self._advantage_actors
+            )
         )
 
     async def _run_advantage_stage(self, request: AdvantageRequest) -> AdvantageOutcome:

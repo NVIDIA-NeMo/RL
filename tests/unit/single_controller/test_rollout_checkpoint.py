@@ -256,6 +256,8 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
         "async_rl": {
             **base["async_rl"],
             "stall_watchdog": {"interval_s": 5},
+            "restart_discard_batches": 1,
+            "restart_batch_guard": {"history_steps": 8},
         },
         "checkpointing": CheckpointingConfig.model_construct(
             checkpoint_dir="/run/two/checkpoints"

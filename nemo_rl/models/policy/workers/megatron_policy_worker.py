@@ -2690,6 +2690,13 @@ class MegatronPolicyWorkerImpl(
             self.model.zero_grad_buffer()
             self.optimizer.zero_grad()
             self._train_step_state = None
+            self._clear_aborted_step_trackers()
+
+    def _clear_aborted_step_trackers(self) -> None:
+        """Keep discarded microbatches out of the next router bias update and metrics."""
+        reset_model_temporary_tensors(get_model_config(self.model), [self.model])
+        clear_aux_losses_tracker()
+        MTPLossLoggingHelper.clean_metrics_in_tracker()
 
     def _trainer_warmup_skip_reason(self) -> Optional[str]:
         """Why warmup_first_pass would leave state behind on this model, else None."""
@@ -2787,10 +2794,11 @@ class MegatronPolicyWorkerImpl(
             summary["train_s"] = time.perf_counter() - t
         finally:
             torch.set_grad_enabled(grad_enabled)
-            self.abort_train_step()
-            reset_model_temporary_tensors(get_model_config(self.model), [self.model])
-            clear_aux_losses_tracker()
-            MTPLossLoggingHelper.clean_metrics_in_tracker()
+            if getattr(self, "_train_step_state", None) is None:
+                # The logprob pass can fail before the synthetic train step opens.
+                self._clear_aborted_step_trackers()
+            else:
+                self.abort_train_step()
             torch.set_rng_state(cpu_rng_state)
             torch.cuda.set_rng_state(cuda_rng_state)
             live = rng_tracker.get_states()

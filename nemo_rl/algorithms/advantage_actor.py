@@ -65,9 +65,9 @@ class AdvantageActor:  # pragma: no cover
         """
         return run_checkpoint_command(body)
 
-    async def flush_train_data_dump(self) -> None:
+    async def flush_train_data_dump(self, *, discard: bool = False) -> None:
         """Wait until this worker's dump chunks are written (before the merge)."""
-        await asyncio.to_thread(self._computer.flush_train_data_dump)
+        await asyncio.to_thread(self._computer.flush_train_data_dump, discard=discard)
 
     def get_data_plane_snapshot(self) -> dict[str, Any] | None:
         if not is_metrics_client(self._dp_client):

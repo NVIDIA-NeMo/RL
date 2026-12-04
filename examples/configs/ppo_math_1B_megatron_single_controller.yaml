@@ -77,6 +77,8 @@ async_rl:
   # Build the trainer while setup reserves the vLLM workers (NeMo-Gym runs with
   # non-colocated vLLM, cluster.segment_size and no resume). Adds load on the Ray GCS.
   early_trainer_build: false
+  restart_discard_batches: 0  # Resume-only, with the windowed sampler.
+  restart_batch_guard: null  # Optional batch length monitoring and conditional discards.
   # Synthetic first training pass on a Megatron trainer. PPO steps are not covered,
   # so setup skips it and logs why.
   trainer_warmup:

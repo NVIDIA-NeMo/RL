@@ -320,6 +320,37 @@ Native TQ save/load works with `data_plane.backend: "simple"`, `"mooncake_cpu"` 
 
 All SC async-RL runtime knobs live under `async_rl:` in the master config. The most important choice is the `sampler`, which sets the staleness policy shared by the rollout pump (how far it may run ahead) and the train pump (which groups it may consume).
 
+### Discard a batch on restart
+
+With the windowed sampler, `async_rl.restart_discard_batches: 1` drains one optimizer batch of eligible prompt groups before the first training chunk on each resume from a nonzero step. The default is zero. Fresh starts and step-zero bootstrap recovery begin training immediately. The sampler selects groups in its usual order and releases their replay slots as each chunk is discarded. A finite dataset that ends during the discard finishes without an optimizer update.
+
+A discard advances neither the optimizer nor the trainer version. Each discard reports its group count, available rollout reward and generated-token statistics under `rollout/restart_discard`, including a partial batch at dataset exhaustion.
+
+### Check for unusual batch lengths after a restart
+
+Single-controller GRPO can compare the first few candidate batches after a resume with the batches that trained immediately before the checkpoint. This is useful when short completions arrive first, or when long unfinished rollouts accumulate during recovery.
+
+```yaml
+async_rl:
+  restart_discard_batches: 0
+  restart_batch_guard:
+    history_steps: 8
+    candidate_batches: 3
+    short_stddevs: 2.0
+    long_stddevs: 2.0
+    min_short_fraction: 0.30
+    min_long_fraction: 0.30
+    discard_short: false
+    discard_long: false
+    max_discards: 1
+```
+
+With these settings, the controller records the median generated token count across all selected rollout rows in each full training batch, before the final loss masks. For Forest rollouts, it measures each logical completion once using the rollout histogram. It checkpoints the last eight committed batch medians and freezes that reference for the first three candidate batches after a nonzero resume. A candidate is flagged when its log-transformed median (`log1p`) crosses the chosen number of sample standard deviations **and** its token count differs from the reference by the configured fraction in that direction. The reference token count is the inverse transform of the mean log median. An incomplete batch, missing lengths, insufficient history, or zero reference variance allows training to proceed.
+
+The example logs both directions. Set `discard_short` or `discard_long` to enable either action. Both share the same per-resume discard budget. Discarding requires the windowed sampler and the Megatron policy backend. The controller measures the last selected chunk before sending it to the trainer, clears gradients from earlier streamed chunks, releases the selected groups and refills at the same policy version. Earlier chunks still incur forward/backward compute. A fixed unconditional discard and conditional discards are mutually exclusive.
+
+The `rollout/restart_batch_guard` metrics include the candidate number, median tokens, reference, signed deviation, fractional change, flags, and discard decision. During recovery they also count selected fresh groups, restored ready groups, and restored unfinished groups. Per-route row counts and medians are available when the rollout supplies route histograms. A fresh run builds the history needed by its first restart. A checkpoint predating this feature builds that history as training continues. Set `restart_batch_guard: null` to disable collection.
+
 ### Sampler modes
 
 Pick one of five modes with `sampler.name`. Each mode takes its own knobs, listed below — a knob from one mode has no effect under another:

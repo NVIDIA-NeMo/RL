@@ -149,13 +149,20 @@ def test_unreachable_shard_fails_instead_of_publishing_a_short_dump(
     assert (tmp_path / "train_data_step1.jsonl").exists()
 
 
-def test_controller_publishes_a_step_it_never_wrote(tmp_path: Path) -> None:
+def test_controller_publishes_a_step_it_never_wrote(
+    tmp_path: Path, chunk: TrainChunk
+) -> None:
     """With a pool the controller holds a dump that only ever merges.
 
     It calls finish_step without a single add_chunk of its own, which the
     pre-pool writer rejected because it keyed off its own row counter.
     """
     worker = JsonDebugWriter(str(tmp_path), shard_id="7")
+    controller = JsonDebugWriter(str(tmp_path))
+    discarded = worker.add_chunk(replace(chunk, step=2))
+    worker.flush()
+    controller.discard_parts(2, [discarded])
+    assert not Path(discarded.ref).exists()
     receipt = worker.add_chunk(
         TrainChunk(
             step=2,
@@ -166,7 +173,6 @@ def test_controller_publishes_a_step_it_never_wrote(tmp_path: Path) -> None:
             scalars={},
         )
     )
-    controller = JsonDebugWriter(str(tmp_path))
     controller.finish_step(2, [receipt])
     rows = (tmp_path / "train_data_step3.jsonl").read_text().splitlines()
     assert [json.loads(line)["sample_id"] for line in rows] == [["only"]]
@@ -684,7 +690,7 @@ def test_parquet_writer_rejects_a_short_dump_and_a_missing_chunk(
 def test_parquet_writer_republishes_a_retried_step_without_losing_the_old_dump(
     tmp_path: Path, chunk: TrainChunk
 ) -> None:
-    pytest.importorskip("pyarrow.parquet")
+    pq = pytest.importorskip("pyarrow.parquet")
     cfg = DebugWriterConfig(target="parquet")
     first = make_debug_writer(cfg, str(tmp_path))
     old = first.add_chunk(chunk)
@@ -692,6 +698,10 @@ def test_parquet_writer_republishes_a_retried_step_without_losing_the_old_dump(
     directory = tmp_path / "train_data_parquet" / "step-00000001"
 
     retry = make_debug_writer(cfg, str(tmp_path))
+    discarded = retry.add_chunk(replace(chunk, sample_ids=["drop1", "drop2"]))
+    retry.flush()
+    first.discard_parts(0, [discarded])
+    assert not (directory / discarded.ref).exists()
     new = retry.add_chunk(chunk)
     # The published dump stays readable until the retry publishes.
     assert json.loads((directory / "_manifest.json").read_text())["files"] == [old.ref]
@@ -703,6 +713,9 @@ def test_parquet_writer_republishes_a_retried_step_without_losing_the_old_dump(
 
     retry.finish_step(0, [new])
     assert json.loads((directory / "_manifest.json").read_text())["files"] == [new.ref]
+    assert (
+        pq.read_table(directory / new.ref)["sample_id"].to_pylist() == chunk.sample_ids
+    )
     assert not (directory / old.ref).exists()
     assert not orphan.exists()
     assert sorted(p.name for p in directory.iterdir()) == sorted(
