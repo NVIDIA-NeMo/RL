@@ -2591,10 +2591,12 @@ def test_vllm_http_logprobs_contract(nemo_gym_vllm_generation):
 
 @pytest.mark.nemo_gym
 def test_spinup_hands_gym_the_policy_api_key_through_the_environment(monkeypatch):
-    """The Gym head server serves the merged global config unredacted and the
-    server commands inline it, so the key must reach Gym's servers as an
-    environment interpolation resolved in each server process, never as a
-    value in the config; without a key the placeholder is sent."""
+    """Private Gym config carries an environment reference rather than the key.
+
+    Each server resolves it in its own process; without a key a placeholder is
+    sent. The head's public config masks credential strings by default; this
+    test inspects the private startup config.
+    """
     import os
     from unittest.mock import MagicMock
 
