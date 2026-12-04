@@ -17,6 +17,7 @@ import gc
 import inspect
 import logging
 import os
+from functools import cached_property
 from typing import Any, Optional, cast
 
 import ray
@@ -49,6 +50,10 @@ from nemo_rl.models.generation.vllm.config import (
     vllm_fp32_lm_head_enabled,
 )
 from nemo_rl.models.generation.vllm.lora_utils import make_native_lora_request
+from nemo_rl.models.generation.vllm.output_limits import (
+    _context_capped_max_new_tokens,
+    per_request_output_limits,
+)
 from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
 from nemo_rl.models.generation.vllm.utils import (
     FINISHED_REASON_LABEL,
@@ -61,6 +66,7 @@ from nemo_rl.models.generation.vllm.utils import (
 )
 from nemo_rl.models.generation.vllm.video_utils import register_vllm_video_loader
 from nemo_rl.models.generation.vllm.worker_utils import (
+    find_dummy_weights_only_checkpoint,
     find_tokenizer_required_architectures,
     resolve_distributed_executor_backend,
     resolve_vllm_dp_settings,
@@ -84,19 +90,6 @@ from nemo_rl.weight_sync.checkpoint_engine_config import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _context_capped_max_new_tokens(
-    *, configured_max_new_tokens: int, input_length: int, max_model_len: int
-) -> int:
-    """Cap generation so the training prompt and response fit the context."""
-    remaining_context = max_model_len - input_length
-    if remaining_context <= 0:
-        raise ValueError(
-            "Cannot generate from an input whose training length exhausts the "
-            f"model context: input_length={input_length}, max_model_len={max_model_len}."
-        )
-    return min(configured_max_new_tokens, remaining_context)
 
 
 def _maybe_enable_vllm_native_tracing(llm_kwargs: dict[str, Any]) -> None:
@@ -664,7 +657,11 @@ class BaseVllmGenerationWorker:
             vllm_kwargs.update(kwarg_updates)
 
         load_format = self.cfg["vllm_cfg"]["load_format"]
-        if ModelFlag.VLLM_LOAD_FORMAT_AUTO.matches(self.model_name):
+        # Real-quant refit fills the packed runtime from dummy weights; a BF16
+        # checkpoint cannot populate packed parameters.
+        if not self.cfg.get("real_quant") and ModelFlag.VLLM_LOAD_FORMAT_AUTO.matches(
+            self.model_name
+        ):
             load_format = "auto"
 
         # MTP speculative decoding with load_format="dummy" gets its policy
@@ -723,11 +720,14 @@ class BaseVllmGenerationWorker:
         )
         if parse_nvfp4_pertoken_rollout(self.cfg) is not None:
             validate_nvfp4_pertoken_model(hf_config)
+        dummy_only_checkpoint = find_dummy_weights_only_checkpoint(hf_config)
+        assert dummy_only_checkpoint is None or load_format == "dummy", (
+            f"Loading a {dummy_only_checkpoint} checkpoint in vLLM is only supported "
+            "with load_format='dummy' (NeMo-RL refits bf16 weights). "
+            f"Got load_format={load_format!r}."
+        )
         if "GptOssForCausalLM" in getattr(hf_config, "architectures", []):
             if "quantization_config" in hf_config:
-                assert load_format == "dummy", (
-                    "Loading quantized GPT-OSS models is currently only supported with load_format='dummy'."
-                )
                 # disable quantization
                 vllm_kwargs["hf_overrides"]["quantization_config"] = {}
         elif detected_arch := find_tokenizer_required_architectures(
@@ -749,11 +749,6 @@ class BaseVllmGenerationWorker:
             # ZMQ (load_format='dummy'). Clear the auto-detected quantization_config
             # so vLLM allocates bf16 buffers instead of building Fp8Config.
             if hasattr(hf_config, "quantization_config"):
-                assert load_format == "dummy", (
-                    "Loading FP8-quantized Mistral3 in vLLM is only supported "
-                    "with load_format='dummy' (NeMo-RL refits bf16 weights via "
-                    "ZMQ). Got load_format=%r." % load_format
-                )
                 # NeMo-RL refits bf16 weights, so we intentionally clear any fp8
                 # quantization here -- including the quantization="fp8" that
                 # init_fp8 set above when precision == "fp8". Warn so a
@@ -841,6 +836,20 @@ class BaseVllmGenerationWorker:
     def is_alive(self):
         """Check if the worker is alive."""
         return True
+
+    @cached_property
+    def _expanded_placeholder_token_id(self) -> int | None:
+        """Resolve ``vllm_cfg.expanded_placeholder_token`` for prompt validation."""
+        token = self.cfg["vllm_cfg"].get("expanded_placeholder_token")
+        if token is None:
+            return None
+        vocab = self.llm.renderer.get_tokenizer().get_vocab()
+        if token not in vocab:
+            raise ValueError(
+                f"vllm_cfg.expanded_placeholder_token={token!r} is not a single "
+                "token in the generation tokenizer's vocabulary."
+            )
+        return vocab[token]
 
     def _tokenize_prompt_with_bos(
         self, prompt: str | dict[str, Any]
@@ -1003,7 +1012,7 @@ class BaseVllmGenerationWorker:
         """Get the vLLM engine's Prometheus counters.
 
         Returns the engine's whole snapshot -- the spec-decode counters plus the
-        token, sequence-length and request-outcome series -- so one RPC per
+        token, sequence-length, request-outcome, prefix-cache and preemption series -- so one RPC per
         snapshot serves every metric family the driver reports on.
 
         Two shapes in the snapshot do not survive a plain ``{name: value}`` read
@@ -1189,14 +1198,26 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             "Attempting to generate with either an uninitialized vLLM or non-model-owner"
         )
         cap_to_context = bool(self.cfg["vllm_cfg"].get("cap_max_tokens_to_context"))
-        if cap_to_context or spec_lookahead > 0:
+        output_caps = data.get("max_new_tokens_for_sample")
+        if cap_to_context or spec_lookahead > 0 or output_caps is not None:
             max_model_len = int(self.cfg["vllm_cfg"]["max_model_len"])
             configured_max_new_tokens = int(self.cfg["max_new_tokens"])
+            row_input_lengths = input_lengths.tolist()
+            row_max_new_tokens = (
+                [configured_max_new_tokens] * len(row_input_lengths)
+                if output_caps is None
+                else per_request_output_limits(
+                    output_caps,
+                    row_input_lengths,
+                    configured_max_new_tokens=configured_max_new_tokens,
+                    max_model_len=max_model_len,
+                )
+            )
             per_request_max_new_tokens = []
-            for input_length in input_lengths.tolist():
+            for input_length, row_limit in zip(row_input_lengths, row_max_new_tokens):
                 per_request_max_new_tokens.append(
                     self._request_max_new_tokens(
-                        configured_max_new_tokens=configured_max_new_tokens,
+                        configured_max_new_tokens=row_limit,
                         input_length=int(input_length),
                         max_model_len=max_model_len,
                         cap_to_context=cap_to_context,
@@ -1250,7 +1271,9 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             # Extract generated tokens
             sequence_length = input_lengths[i]
             validate_rollout_prompt(
-                input_ids[i, :sequence_length].tolist(), output.prompt_token_ids
+                input_ids[i, :sequence_length].tolist(),
+                output.prompt_token_ids,
+                expanded_placeholder_token_id=self._expanded_placeholder_token_id,
             )
             generation = output.outputs[0]
             generated_tokens = list(generation.token_ids)

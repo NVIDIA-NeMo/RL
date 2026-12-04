@@ -25,12 +25,14 @@ Two groups:
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import tempfile
 import uuid
+import weakref
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -48,19 +50,24 @@ from nemo_rl.data.processors import nemo_gym_data_processor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentReturn
 from nemo_rl.environments.nemo_gym import NemoGymShardSet
+from nemo_rl.environments.nemo_gym_multi_harness import MultiHarnessRoutes
 from nemo_rl.experience.failures import (
     GenerationUnavailable,
+    GymRowFailure,
     GymTerminalEpisodeFailure,
+    RestoredHarnessChanged,
 )
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     Completion,
     PromptGroupRecord,
 )
+from nemo_rl.experience.reward_penalties import RewardLogContext
 from nemo_rl.experience.rollout_manager import (
     AsyncNemoGymRolloutImpl,
     AsyncRolloutImpl,
@@ -69,11 +76,16 @@ from nemo_rl.experience.rollout_manager import (
     RolloutRetryPolicy,
     RolloutStats,
     _nemo_gym_metric_namespace,
+    _nemo_gym_task_indices,
 )
 from nemo_rl.experience.rollout_recovery import (
+    PromptGroupPhase,
     RecoveryGranularity,
     RecoveryTargetLevel,
+    RolloutAttemptRecord,
+    RolloutAttemptStatus,
     RolloutRecoveryLedger,
+    RolloutSiblingRecord,
 )
 from nemo_rl.experience.rollouts import (
     run_async_multi_turn_rollout,
@@ -89,6 +101,7 @@ from tests.unit.environments.test_nemo_gym import (
     nemo_gym_tokenizer,  # noqa: F401
     nemo_gym_vllm_generation,  # noqa: F401
 )
+from tests.unit.experience.test_rollout_generation_failures import _make_gym_impl
 from tests.unit.experience.test_rollouts import (
     initial_multi_step_calculator_batch,  # noqa: F401
     multi_step_calculator_environment,  # noqa: F401
@@ -198,7 +211,9 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
         _stop_strings,
         *,
         native_generation_data=None,
+        output_caps=None,
     ):
+        assert output_caps is None
         calls.append(dict(native_generation_data or {}))
         return (
             {
@@ -229,6 +244,7 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
         "nemo_rl.experience.rollout_manager.calculate_rewards", calculate_rewards
     )
     manager = object.__new__(AsyncRolloutImpl)
+    manager._policy_generation = None
     manager._generate_response = generate_response
     manager._tokenizer = _Tokenizer()
     manager._task_to_env = {}
@@ -361,6 +377,7 @@ def _make_manager(
     """
     mgr = object.__new__(RolloutManager)
     mgr._impl = impl
+    mgr._policy_failure_kinds = None
     mgr._tokenizer = None
     mgr._num_generations_per_prompt = 1
     mgr._rollout_recovery_config = RolloutRecoveryConfig()
@@ -973,6 +990,12 @@ def test_rollout_manager_forwards_mask_env_flagged_samples():
     reward_penalty_config = {"penalize_empty_final_answer": True}
     manager = RolloutManager(**common, reward_penalty_config=reward_penalty_config)
     assert manager._impl._reward_penalty_config is reward_penalty_config
+    # grpo.masked_reward_policy=exclude_infra: token-capture finalization reads
+    # the kinds from the manager itself (generate_for_finalization).
+    assert RolloutManager(**common)._policy_failure_kinds is None
+    kinds = frozenset({"agent_timeout"})
+    manager = RolloutManager(**common, policy_failure_kinds=kinds)
+    assert manager._policy_failure_kinds == kinds
 
 
 @pytest.mark.parametrize("use_nemo_gym", [False, True], ids=["native", "nemo_gym"])
@@ -1150,6 +1173,7 @@ def _mask_gate_receipt_result():
     return {
         "message_log": [],
         "receipt": {"capture_key": "r0", "manifest": []},
+        "scored_text_checks": (False, True),
         "rollout_id": "r0",
         "full_result": {
             "reward": 1.0,
@@ -1280,6 +1304,314 @@ def test_streamed_receipt_callback_uses_current_completion_conversion(
         assert "reward" not in json.loads(context.full_result_json)
 
 
+def test_streamed_receipt_names_a_mixed_taskset_reward_by_harness():
+    class _RunRolloutsRemote:
+        def options(self, *, num_returns):
+            assert num_returns == "streaming"
+            return self
+
+        def remote(self, pending, timer_prefix, per_prompt=False):
+            del pending, timer_prefix, per_prompt
+
+            async def result_ref():
+                result = _mask_gate_receipt_result()
+                result["full_result"]["_ng_harness"] = "pi_agent"
+                return (0, None, {**result, "attribution_key": "swe"}, None)
+
+            async def stream():
+                yield result_ref()
+
+            return stream()
+
+    impl = _nemo_gym_impl(False)
+    env = type("_Environment", (), {"run_rollouts": _RunRolloutsRemote()})()
+    streamed = []
+    pending_row = {"_rowidx": 0, "task_id": {"taskset": "swe"}, "task_input": {}}
+
+    async def on_completion(generation_index, completion):
+        streamed.append(completion)
+
+    _run(
+        impl._stream_rows(
+            env,
+            [pending_row],
+            [None],
+            [None],
+            1,
+            "timing/test",
+            on_completion=on_completion,
+        )
+    )
+
+    (completion,) = streamed
+    # The finalizer names reward metrics after this context, per harness;
+    # attribution stays the taskset.
+    assert completion.env_extras["ng_reward_log_context"].agent_name == ("swe/pi_agent")
+    assert completion.env_extras["attribution_key"] == "swe"
+
+
+class _PiGroupGym:
+    """A Gym actor stand-in whose rows all ran on Pi."""
+
+    def options(self, **kwargs):
+        return self
+
+    def remote(self, pending, *args, **kwargs):
+        async def value(row):
+            result = _mask_gate_result()
+            result["input_message_log"] = [{"role": "user", "token_ids": [9]}]
+            result["full_result"]["_ng_harness"] = "pi_agent"
+            return row["_rowidx"], None, {**result, "attribution_key": "swe"}, None
+
+        async def stream():
+            for row in pending:
+                yield value(row)
+
+        return stream()
+
+
+def _run_one_pi_group(env):
+    from nemo_rl.utils.timer import Timer
+
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    impl._task_to_env = {"nemo_gym": env}
+    inputs = [
+        {"_rowidx": i, "task_id": {"taskset": "swe", "task_id": "1"}, "task_input": {}}
+        for i in range(2)
+    ]
+    _, _, metrics = _run(impl._run_rollouts(inputs, Timer(), "test"))
+    return metrics
+
+
+def test_group_rollout_metrics_are_named_by_the_groups_harness():
+    metrics = _run_one_pi_group(SimpleNamespace(run_rollouts=_PiGroupGym()))
+
+    # One group runs on one harness, so its metrics are named by that harness.
+    assert metrics["swe/pi_agent/reward/mean"] == pytest.approx(1.0)
+    assert "swe/reward/mean" not in metrics
+    assert metrics["swe/pi_agent/num_groups"] == 1
+
+
+def test_group_counts_zero_for_the_tasksets_other_harnesses():
+    env = NemoGymShardSet(
+        handles={"only": [SimpleNamespace(run_rollouts=_PiGroupGym())]},
+        multi_harness=_SWE_ROUTES,
+    )
+
+    metrics = _run_one_pi_group(env)
+
+    assert metrics["swe/pi_agent/num_groups"] == 1
+    assert metrics["swe/opencode_agent/num_groups"] == 0
+
+
+_SWE_ROUTES = MultiHarnessRoutes(
+    candidates=(
+        (
+            "swe",
+            (
+                ("opencode_agent", "swe_opencode", 1.0),
+                ("pi_agent", "swe_pi", 1.0),
+            ),
+        ),
+    )
+)
+
+
+def _swe_impl(routes):
+    impl = _nemo_gym_impl(True)
+    impl._task_to_env = {
+        "nemo_gym": NemoGymShardSet(handles={"only": [Mock()]}, multi_harness=routes)
+    }
+    return impl
+
+
+def _swe_sample():
+    return {
+        "extra_env_info": {
+            "task_id": {"taskset": "swe", "task_id": "1"},
+            "task_input": {},
+        }
+    }
+
+
+def _restored_group(*recorded):
+    """Group g-17: finished rows that recorded these names, then one unfinished row."""
+    finished = [
+        SimpleNamespace(
+            current_attempt=SimpleNamespace(
+                status=RolloutAttemptStatus.SEALED,
+                reward_log_context=None
+                if name is None
+                else RewardLogContext(name, None),
+            )
+        )
+        for name in recorded
+    ]
+    unfinished = SimpleNamespace(
+        current_attempt=SimpleNamespace(
+            status=RolloutAttemptStatus.DISPATCHED, reward_log_context=None
+        )
+    )
+    return SimpleNamespace(group_id="g-17", siblings=[*finished, unfinished])
+
+
+def _check_restored_group(routes, *recorded):
+    """Run the resume check on group g-17 whose finished rows recorded these names."""
+    RolloutManager._require_unchanged_harness(
+        SimpleNamespace(_impl=_swe_impl(routes)),
+        _swe_sample(),
+        _restored_group(*recorded),
+    )
+
+
+def test_restored_group_continues_on_the_harness_its_rows_recorded():
+    harness = _SWE_ROUTES.select("swe", "g-17").harness
+    _check_restored_group(_SWE_ROUTES, f"swe/{harness}", f"swe/{harness}")
+    # Single-harness tasksets, including ledgers that recorded no context.
+    _check_restored_group(None, "swe", None)
+
+
+def test_restored_group_that_would_change_harness_stops_the_run():
+    harness = _SWE_ROUTES.select("swe", "g-17").harness
+    other = "pi_agent" if harness == "opencode_agent" else "opencode_agent"
+    for routes, recorded in (
+        (_SWE_ROUTES, f"swe/{other}"),  # edited weights or routes
+        (_SWE_ROUTES, "swe"),  # taskset moved into multi_harness
+        (None, f"swe/{harness}"),  # taskset moved out of multi_harness
+        (_SWE_ROUTES, None),  # nothing recorded to verify against
+    ):
+        with pytest.raises(RestoredHarnessChanged, match="'g-17'"):
+            _check_restored_group(routes, recorded)
+
+
+def test_harness_change_stops_a_restored_group_before_any_state_changes():
+    harness = _SWE_ROUTES.select("swe", "g-17").harness
+    other = "pi_agent" if harness == "opencode_agent" else "opencode_agent"
+    manager = object.__new__(RolloutManager)
+    manager._impl = _swe_impl(_SWE_ROUTES)
+    manager._recovery_ledger = Mock()
+    manager._recovery_ledger.get_group.return_value = _restored_group(f"swe/{other}")
+    manager._recovery_mutation = Mock()
+    manager._tq_buffer = Mock()
+
+    with pytest.raises(RestoredHarnessChanged, match="'g-17'"):
+        _run(
+            manager._generate_for_finalization_attempt(
+                _swe_sample(), recovery_group_id="g-17", inflight_registry=None
+            )
+        )
+    # Raised before the ledger is rewritten or buffer slots are reserved.
+    manager._recovery_mutation.assert_not_called()
+    manager._tq_buffer.reserve.assert_not_called()
+
+
+def test_harness_change_on_resume_is_not_retried():
+    manager = SimpleNamespace(
+        _tq_buffer=object(),
+        _forest_training=False,
+        _num_generations_per_prompt=2,
+        _recovery_ledger=SimpleNamespace(
+            get_group=lambda _: SimpleNamespace(
+                phase=PromptGroupPhase.ADMITTED, expected_generations=2
+            )
+        ),
+        _retry_policy=RolloutRetryPolicy(
+            max_infra_attempts=3, max_data_attempts=3, max_gym_row_attempts=1
+        ),
+        _generate_for_finalization_attempt=AsyncMock(
+            side_effect=RestoredHarnessChanged("moved")
+        ),
+    )
+
+    with pytest.raises(RestoredHarnessChanged):
+        _run(
+            RolloutManager.generate_for_finalization(
+                manager, {"idx": 0}, lineage_group_id="g-17"
+            )
+        )
+
+    assert manager._generate_for_finalization_attempt.await_count == 1
+
+
+_REWEIGHTED_SWE_ROUTES = MultiHarnessRoutes(
+    candidates=(
+        (
+            "swe",
+            (
+                ("opencode_agent", "swe_opencode", 1.0),
+                ("pi_agent", "swe_pi", 3.0),
+            ),
+        ),
+    )
+)
+
+
+def test_resume_requires_the_routes_the_checkpoint_saved():
+    manager = object.__new__(RolloutManager)
+    saved = _SWE_ROUTES.to_state()
+    manager._impl = _swe_impl(_SWE_ROUTES)
+    manager.require_unchanged_multi_harness(saved)
+
+    replaced = MultiHarnessRoutes(
+        candidates=(
+            (
+                "swe",
+                (
+                    ("opencode_agent", "swe_opencode_v2", 1.0),
+                    ("pi_agent", "swe_pi", 1.0),
+                ),
+            ),
+        )
+    )
+    for current, checkpoint in (
+        (_REWEIGHTED_SWE_ROUTES, saved),  # weights changed
+        (replaced, saved),  # a server replaced by another running the same agent
+        (_SWE_ROUTES, None),  # multi_harness added
+        (None, saved),  # multi_harness removed
+    ):
+        manager._impl = _swe_impl(current)
+        with pytest.raises(RestoredHarnessChanged, match="multi_harness differs"):
+            manager.require_unchanged_multi_harness(checkpoint)
+
+    # A run without multi_harness resumes a checkpoint saved without it.
+    manager._impl = _swe_impl(None)
+    manager.require_unchanged_multi_harness(None)
+
+
+def test_changed_routes_stop_restore_before_any_group_is_restored(
+    tmp_path, monkeypatch
+):
+    from nemo_rl.algorithms.rollout_checkpointing import restore as restore_mod
+
+    # A group whose generations were all mid-episode passes the per-group check.
+    _check_restored_group(_REWEIGHTED_SWE_ROUTES)
+    manager = object.__new__(RolloutManager)
+    manager._impl = _swe_impl(_REWEIGHTED_SWE_ROUTES)
+    manager._recovery_ledger = Mock()
+    restorer = object.__new__(restore_mod.RolloutRestorer)
+    restorer._resume = SimpleNamespace(
+        path=str(tmp_path),
+        data_plane_metadata={"rollout_recovery_payload_sha256": "sha"},
+    )
+    restorer._rollout_manager = manager
+    restorer._master_config = None
+    restorer._groups_to_regenerate = []
+    restorer._data_plane_checkpoint_barrier = Mock()
+    restorer._validate_forest_checkpoint_metadata = lambda: None
+
+    async def read_sidecar(*args, **kwargs):
+        return SimpleNamespace(multi_harness_routes=_SWE_ROUTES.to_state())
+
+    monkeypatch.setattr(restore_mod, "read_recovery_sidecar", read_sidecar)
+
+    with pytest.raises(RestoredHarnessChanged, match="multi_harness differs"):
+        _run(restorer._restore_recovery_ledger(restored_replay_groups=0))
+    # Refused before the ledger is touched, so no group is restored.
+    restorer._data_plane_checkpoint_barrier.mutation.assert_not_called()
+    manager._recovery_ledger.load_state_dict.assert_not_called()
+
+
 @pytest.mark.parametrize("log_full_result_tables", [False, True])
 def test_nemo_gym_full_result_tables_are_opt_in(log_full_result_tables):
     impl = _nemo_gym_impl(True, log_full_result_tables=log_full_result_tables)
@@ -1296,6 +1628,139 @@ def test_nemo_gym_full_result_tables_are_opt_in(log_full_result_tables):
     metrics = impl._compute_rollout_metrics([completion], "agent")
 
     assert ("agent/full_result" in metrics) is log_full_result_tables
+
+
+def test_stream_closures_release_completed_receipts_without_cyclic_gc() -> None:
+    class WeakResult(dict):
+        pass
+
+    references: list[weakref.ReferenceType[WeakResult]] = []
+
+    class RunRollouts:
+        def options(self, **kwargs):
+            return self
+
+        def remote(self, *args, **kwargs):
+            async def result_ref():
+                result = WeakResult(_mask_gate_receipt_result())
+                references.append(weakref.ref(result))
+                return 0, {"name": "agent"}, result, None
+
+            async def stream():
+                yield result_ref()
+
+            return stream()
+
+    async def exercise() -> None:
+        await _nemo_gym_impl(True)._stream_rows(
+            SimpleNamespace(run_rollouts=RunRollouts()),
+            [{"_rowidx": 0}],
+            [None],
+            [None],
+            1,
+            "test",
+        )
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        _run(exercise())
+        assert len(references) == 1
+        assert references[0]() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _assert_stream_rows_frees_received_result(stream_tail, run_stream) -> None:
+    """Land row 0, end the group through ``stream_tail``, and check row 0 is freed."""
+
+    class WeakResult(dict):
+        pass
+
+    references: list[weakref.ReferenceType[WeakResult]] = []
+
+    class RunRollouts:
+        def options(self, **kwargs):
+            return self
+
+        def remote(self, *args, **kwargs):
+            async def result_ref():
+                result = WeakResult(_mask_gate_receipt_result())
+                references.append(weakref.ref(result))
+                return 0, {"name": "agent"}, result, None
+
+            async def stream():
+                yield result_ref()
+                async for item_ref in stream_tail():
+                    yield item_ref
+
+            return stream()
+
+    async def exercise() -> None:
+        await run_stream(
+            _nemo_gym_impl(True)._stream_rows(
+                SimpleNamespace(run_rollouts=RunRollouts()),
+                [{"_rowidx": 0}, {"_rowidx": 1}],
+                [None, None],
+                [None, None],
+                2,
+                "test",
+            )
+        )
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        _run(exercise())
+        assert len(references) == 1
+        assert references[0]() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_stream_rows_deadline_releases_received_results_without_cyclic_gc() -> None:
+    async def hang():
+        await asyncio.Event().wait()
+        yield
+
+    async def run_stream(stream_rows) -> None:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(stream_rows, timeout=0.1)
+
+    _assert_stream_rows_frees_received_result(hang, run_stream)
+
+
+def test_stream_rows_failed_stream_releases_received_results_without_cyclic_gc() -> (
+    None
+):
+    async def broken():
+        raise RuntimeError("stream broke")
+        yield
+
+    async def run_stream(stream_rows) -> None:
+        with pytest.raises(RuntimeError, match="stream broke"):
+            await stream_rows
+
+    _assert_stream_rows_frees_received_result(broken, run_stream)
+
+
+def test_stream_rows_deferred_row_failure_releases_received_results_without_cyclic_gc() -> (
+    None
+):
+    async def infra_failure():
+        async def failure_ref():
+            # Built here so the test holds no reference to the raised error.
+            return GymRowFailure(rowidx=1, error=ConnectionError("gym down"))
+
+        yield failure_ref()
+
+    async def run_stream(stream_rows) -> None:
+        with pytest.raises(ConnectionError, match="gym down"):
+            await stream_rows
+
+    _assert_stream_rows_frees_received_result(infra_failure, run_stream)
 
 
 def test_nemo_gym_rollout_metrics_include_per_agent_live_metrics():
@@ -1511,6 +1976,21 @@ def test_nemo_gym_build_inputs_stamps_logical_group_coordinates():
     assert [row["_rowidx"] for row in rows] == [0, 1, 2]
 
 
+def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
+    # The single controller trains on every rollout it collects, so none skips capture.
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    extra_env_info = {
+        "responses_create_params": {},
+        NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True,
+    }
+
+    rows = impl._build_inputs({"extra_env_info": extra_env_info}, task_index=7)
+
+    assert [NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY in row for row in rows] == [False, False]
+    assert extra_env_info[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+
+
 def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 2
@@ -1530,6 +2010,69 @@ def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
     ]
     assert [row[NEMO_GYM_GROUP_ATTEMPT_KEY] for row in rows] == [2, 2]
     assert [row[NEMO_GYM_ROLLOUT_INDEX_KEY] for row in rows] == [0, 1]
+
+
+def test_nemo_gym_build_inputs_stamps_each_rows_own_task_index():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 3
+    input_sample = {"extra_env_info": {"responses_create_params": {}}}
+
+    rows = impl._build_inputs(
+        input_sample, task_indices={0: 4, 2: 9}, generation_indices=[0, 2]
+    )
+
+    assert [row[NEMO_GYM_TASK_INDEX_KEY] for row in rows] == [4, 9]
+    with pytest.raises(ValueError, match="cover every generation index"):
+        impl._build_inputs(input_sample, task_indices={0: 4}, generation_indices=[0, 2])
+    with pytest.raises(ValueError, match="exactly one of task_index"):
+        impl._build_inputs(input_sample, task_index=4, task_indices={0: 4})
+
+
+def _sibling(generation_index: int, *, environment_attempt: int, task_index):
+    return RolloutSiblingRecord(
+        generation_index=generation_index,
+        attempts=[
+            RolloutAttemptRecord(
+                attempt_uuid=uuid.uuid4(),
+                status=RolloutAttemptStatus.RESERVED,
+                environment_instance_id="tools/replica-0",
+                environment_attempt=environment_attempt,
+                environment_task_index=task_index,
+            )
+        ],
+    )
+
+
+def test_continued_rows_keep_their_task_index_and_the_rest_share_a_fresh_one():
+    """Gym resumes a restored episode only for the task it recorded."""
+    impl = _nemo_gym_impl(True)
+    impl.set_next_nemo_gym_task_index(11)
+    record = SimpleNamespace(
+        siblings=[
+            _sibling(0, environment_attempt=1, task_index=5),
+            # Restarted from its prompt: it must not reuse the dead attempt's keys.
+            _sibling(1, environment_attempt=0, task_index=5),
+            _sibling(2, environment_attempt=0, task_index=None),
+            # Restored from a checkpoint that predates the recorded index.
+            _sibling(3, environment_attempt=1, task_index=None),
+        ]
+    )
+
+    task_indices = _nemo_gym_task_indices(record, [0, 1, 2, 3], impl)
+
+    assert task_indices == {0: 5, 1: 11, 2: 11, 3: 11}
+    assert impl.get_next_nemo_gym_task_index() == 12
+
+
+def test_all_continued_rows_take_no_fresh_task_index():
+    impl = _nemo_gym_impl(True)
+    impl.set_next_nemo_gym_task_index(11)
+    record = SimpleNamespace(
+        siblings=[_sibling(0, environment_attempt=2, task_index=5)]
+    )
+
+    assert _nemo_gym_task_indices(record, [0], impl) == {0: 5}
+    assert impl.get_next_nemo_gym_task_index() == 11
 
 
 @pytest.mark.parametrize("dataset_task_index", [None, 99])
@@ -2335,10 +2878,11 @@ def _make_capture_manager(
     instance_configs=None,
     verify_fields=None,
     recovery_config: RolloutRecoveryConfig | None = None,
+    policy_failure_kinds=None,
 ):
     mgr = object.__new__(RolloutManager)
+    mgr._policy_failure_kinds = policy_failure_kinds
     mgr._forest_training = False
-    mgr._execution_row_multiple = 1
     mgr._tokenizer = None
     mgr._num_generations_per_prompt = num_generations
     mgr._rollout_recovery_config = recovery_config or RolloutRecoveryConfig()
@@ -2420,6 +2964,26 @@ def _make_capture_manager(
 
 
 class TestGenerateForFinalizationFlow:
+    def test_streamed_identity_and_routing_do_not_copy_sealed_receipts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mgr = _make_capture_manager(_FakeCaptureBuffer())
+        ledger = mgr.recovery_ledger
+        original_copy = ledger._copy_group
+
+        def copy_unsealed_group(record):
+            assert all(
+                sibling.current_attempt.receipt is None for sibling in record.siblings
+            ), "identity/routing lookup copied sealed receipts"
+            return original_copy(record)
+
+        monkeypatch.setattr(ledger, "_copy_group", copy_unsealed_group)
+        request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+
+        assert len(request.receipts) == 2
+        assert request.resolved_agent_name == "resolved-agent"
+        assert request.attribution_key == "resolved-agent"
+
     @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
     @pytest.mark.parametrize("materialized", [False, True])
     def test_resolved_route_survives_all_sealed_restore(
@@ -2478,6 +3042,105 @@ class TestGenerateForFinalizationFlow:
         assert recovered.receipts == request.receipts
         assert restored._impl.seen_generation_indices is None
 
+    def test_restored_gym_turn_sends_and_records_each_row_task_index(self) -> None:
+        """A continued sibling keeps its task index; a restarted one takes a fresh one."""
+        prompt = {
+            "prompt": "p",
+            "idx": 0,
+            "message_log": [],
+            "extra_env_info": {"task_source": "workplace_assistant"},
+        }
+        first = _make_capture_manager(
+            _FakeCaptureBuffer(),
+            recovery_config=RolloutRecoveryConfig(
+                target_level=RecoveryTargetLevel.TURN
+            ),
+        )
+        group_id = _with_cut(
+            first._tq_buffer,
+            lambda cut: first.reserve_prompt_group(
+                cut, prompt, target_step=None, admitted=True
+            ),
+        )
+        _with_cut(
+            first._tq_buffer,
+            lambda cut: first.recovery_ledger.mark_group_dispatched(
+                cut,
+                group_id,
+                environment_instance_id="nemo_gym/replica-0",
+                environment_task_indices={0: 5, 1: 5},
+            ),
+        )
+
+        restored = _make_capture_manager(_FakeCaptureBuffer())
+        _with_cut(
+            restored._tq_buffer,
+            lambda cut: restored.recovery_ledger.load_state_dict(
+                cut, first.recovery_ledger.state_dict()
+            ),
+        )
+        # Gym restored only sibling 0's episode, so sibling 1 starts over.
+        episode = restored.recovery_ledger.get_group(group_id).environment_episode(0)
+        _with_cut(
+            restored._tq_buffer,
+            lambda cut: restored.recovery_ledger.prepare_for_restart(
+                cut,
+                continued_attempts={
+                    ("nemo_gym/replica-0", episode.rollout_id, episode.attempt)
+                },
+            ),
+        )
+
+        class _RecordingGymMethod:
+            def __init__(self) -> None:
+                self.sent_task_indices: dict[int, int] = {}
+
+            def options(self, **kwargs):
+                del kwargs
+                return self
+
+            def remote(self, inputs, timer_prefix, per_prompt=False):
+                del timer_prefix, per_prompt
+                for row in inputs:
+                    self.sent_task_indices[row["_rowidx"]] = row[
+                        NEMO_GYM_TASK_INDEX_KEY
+                    ]
+                return self._stream(inputs)
+
+            async def _stream(self, inputs):
+                async def result(row):
+                    rollout_id = row["_ng_rollout_id"]
+                    return (
+                        row["_rowidx"],
+                        {"name": "agent"},
+                        {
+                            "input_message_log": [],
+                            "message_log": [],
+                            "full_result": {"reward": 1.0},
+                            "receipt": {
+                                "capture_key": rollout_id,
+                                "manifest": [{"staging_key": f"{rollout_id}/call"}],
+                            },
+                            "rollout_id": rollout_id,
+                            "scored_text_checks": (False, False),
+                        },
+                        None,
+                    )
+
+                for row in inputs:
+                    yield result(row)
+
+        method = _RecordingGymMethod()
+        restored._impl = _make_gym_impl(method)
+        restored._impl.set_next_nemo_gym_task_index(9)
+
+        _run(restored.generate_for_finalization(prompt, lineage_group_id=group_id))
+
+        assert method.sent_task_indices == {0: 5, 1: 9}
+        siblings = restored.recovery_ledger.get_group(group_id).siblings
+        assert siblings[0].current_attempt.environment_attempt == 1
+        assert [s.current_attempt.environment_task_index for s in siblings] == [5, 9]
+
     def test_terminal_gym_episode_is_not_retried(self) -> None:
         attempts = 0
 
@@ -2524,6 +3187,46 @@ class TestGenerateForFinalizationFlow:
         # measure it from; the finalizer computes it from each row's rebuilt
         # length instead.
         assert request.mask_sample == (True, True, False)
+        # Only grpo.masked_reward_policy=exclude_infra asks for the flags.
+        assert request.infra_failure is None
+
+    @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+    @pytest.mark.parametrize(
+        "policy_failure_kinds, expected",
+        [
+            (frozenset({"agent_timeout"}), (True, False, False)),
+            (None, None),
+        ],
+    )
+    def test_request_carries_infra_failure_flags(
+        self, policy_failure_kinds, expected, granularity
+    ):
+        """The receipt path classifies masks like the native payload path: a
+        mask with no failure_kind (OSWorld's evaluator error) is an
+        infrastructure failure, a listed policy kind is not, and an unmasked
+        row never is. The raw kind is sealed in the recovery ledger."""
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            num_generations=3,
+            verify_fields=[
+                {"mask_sample": True},
+                {"mask_sample": True, "failure_kind": "agent_timeout"},
+                {"mask_sample": False, "failure_kind": "judge_failed"},
+            ],
+            policy_failure_kinds=policy_failure_kinds,
+            recovery_config=RolloutRecoveryConfig(default_granularity=granularity),
+        )
+
+        request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+
+        assert request.mask_sample == (True, True, False)
+        assert request.infra_failure == expected
+        assert mgr.recovery_ledger.finalization_inputs(request.group_id)[7] == [
+            None,
+            "agent_timeout",
+            "judge_failed",
+        ]
 
     def test_mints_ids_and_returns_metadata_request(self):
         buf = _FakeCaptureBuffer()

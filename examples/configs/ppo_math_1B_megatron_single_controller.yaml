@@ -103,9 +103,11 @@ async_rl:
     # INDEPENDENT counters, so one prompt can consume up to their sum minus one.
     max_skipped_prompts: 0
     # CONSECUTIVE prompts allowed to exhaust their infra budget and be dropped; any
-    # committed rollout resets the count. Must stay 0 on a PPO run: a drop shortens the
-    # step, and the critic shards it against the configured value.train_global_batch_size
-    # rather than its actual size, so _validate_algo_settings rejects a non-zero budget.
+    # committed rollout resets the count. Must stay 0 on a PPO run without
+    # token_capture.forest.enabled: a drop shortens the step, and the critic shards it
+    # against the configured value.train_global_batch_size rather than its actual size,
+    # so _validate_algo_settings rejects a non-zero budget. A Forest PPO critic trains on
+    # the step's actual row count.
     # (On GRPO you may raise it on a large fleet where losing the odd shard is expected.)
     max_consecutive_dropped_prompts: 0
     # Smallest batch a step may train on, as a fraction of num_prompts_per_step.
@@ -306,6 +308,8 @@ data_plane:
     storage_unit_segment_size: 0     # >0: CPU storage units own all memory (bytes each)
     num_storage_units: null          # null = 2 per selected node
     storage_unit_placement: all      # all, or cluster names: [inference], [train, teacher:<name>]
+  # Optional TransferQueue controller metrics port (integer 1024-65535); omit to keep it off.
+  # metrics_port: 8200
   # observability:                    # NotRequired
   #   enabled: false
 
@@ -313,6 +317,16 @@ data_plane:
 # single-controller recovery options require it.
 token_capture:
   enabled: false
+  # Optional multi-path reconstruction; one reward per rollout, GAE per row.
+  # The other forest keys apply only with enabled: true.
+  forest:
+    enabled: false
+    # returned_history (default) or all_captured, including discarded attempts.
+    selection_policy: returned_history
+    # Cap physical rows, retaining a scored-call row; null keeps all.
+    max_rows_per_rollout: null
+    # Segments the token penalties check: scored_segment or all_segments.
+    penalty_scope: scored_segment
   staging_partition: rollout_staging
 
 # Target recovery boundary for unfinished token-capture groups. "prefix" also
@@ -321,7 +335,7 @@ token_capture:
 # regenerates every sibling in an unfinished group.
 # "turn" and "prefix" also require env.should_use_nemo_gym, the vllm generation
 # backend, token_capture.enabled: true, rollout_checkpointing.restore_mode: latest,
-# both override maps left empty, only legacy_agent Gym environment servers, and
+# both override maps left empty, and
 # async_rl.stall_watchdog.stall_timeout_s above
 # gym_prepare_timeout_s + 2 * token_capture.control_timeout_s.
 rollout_recovery:
@@ -342,7 +356,7 @@ rollout_recovery:
   # other Gym control call.
   gym_prepare_timeout_s: 300.0
   # With "turn" or "prefix", setup fails if a Gym server's checkpoint mode is
-  # restart_only (the default for agents and resources servers). Such a server's in-flight
+  # restart_only (the default for agents, resources servers and environment servers). Such a server's in-flight
   # rollouts start over after a crash.
   # Set true to accept that with a warning; only valid with target_level: turn or prefix.
   allow_restart_only_gym_servers: false

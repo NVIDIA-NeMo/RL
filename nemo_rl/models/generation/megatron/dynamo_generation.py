@@ -41,6 +41,8 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, _get_node_ip_local
+from nemo_rl.models.generation.disagg_layout import ROLES, Role
+from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.dynamo.managed_runtime import (
     ManagedDynamoRuntime,
     wait_for_engine_registrations,
@@ -54,43 +56,37 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
 from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
-    MegatronDynamoCfg,
-    MegatronDynamoRole,
-    disaggregation_cfg,
-    engine_roles,
-    engine_widths,
-    megatron_dynamo_cfg,
+    plan_megatron_engines,
+    role_overrides,
     validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
-from nemo_rl.weight_sync.membership import RefitMembership, desired_membership
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
-    from nemo_rl.data.captured_media import MediaColumnSpec
-    from nemo_rl.data_plane.interfaces import DataPlaneConfig
     from nemo_rl.distributed.worker_groups import RayWorkerGroup
     from nemo_rl.models.policy.lm_policy import Policy
+    from nemo_rl.weight_sync.membership import RefitMembership
 
 LOGGER = logging.getLogger(__name__)
 
 
 def role_policy_config(
     policy_config: Mapping[str, Any],
-    role: MegatronDynamoRole,
+    role: Role,
     overrides: Mapping[str, int],
 ) -> dict[str, Any]:
     """The policy config a worker of one role builds its engine from.
 
     A deep copy of ``policy_config`` with the role in
-    ``generation._dynamo_role`` (what makes the worker build the handoff
+    ``generation._disaggregation_role`` (what makes the worker build the handoff
     engine for that role) and ``overrides`` (the role's
-    ``dynamo_cfg.prefill_engine`` / ``decode_engine`` keys) merged into
+    ``mcore_generation_config.prefill_engine`` / ``decode_engine`` keys) merged into
     ``generation.mcore_generation_config``, which is where the dedicated
     inference policy takes its layout from. ``generation.dynamo`` is turned
     off: each engine is a plain Megatron engine sized by its own layout, and
@@ -100,7 +96,7 @@ def role_policy_config(
     Args:
         policy_config: The full ``policy`` config.
         role: ``prefill`` or ``decode``.
-        overrides: Keys from ``MegatronDynamoCfg.role_overrides``; empty for
+        overrides: Keys from ``dynamo_config.role_overrides``; empty for
             a role that keeps the shared ``mcore_generation_config``.
 
     Returns:
@@ -108,17 +104,115 @@ def role_policy_config(
     """
     config = copy.deepcopy(dict(policy_config))
     generation: dict[str, Any] = dict(config["generation"])
-    # Off, or the engine's NVLink span would be a whole prefill/decode replica
-    # instead of its own width.
+    # Off, so each plain MegatronGeneration derives its NVLink span from its
+    # own layout rather than using the fleet's widest engine.
     generation["dynamo"] = False
-    generation["_dynamo_role"] = role
+    generation["_disaggregation_role"] = role
     if overrides:
         generation["mcore_generation_config"] = {
-            **(generation.get("mcore_generation_config") or {}),
+            **generation["mcore_generation_config"],
             **overrides,
         }
     config["generation"] = generation
     return config
+
+
+def engine_node_slots(
+    widths: Sequence[int], gpus_per_node: int, nodes_per_segment: int | None
+) -> list[list[int]]:
+    """Inference-node indices each engine takes, listed in launch order.
+
+    An engine wider than a node takes ``width / gpus_per_node`` whole, empty
+    nodes; with ``nodes_per_segment`` set (the inference cluster's node pins
+    come in NVLink-domain segments of that many nodes), those nodes lie inside
+    one segment, so every engine stays inside one NVLink domain. Engines no
+    wider than a node share nodes.
+
+    Placement is greedy first-fit, not an optimal packing: wide engines first,
+    each on the lowest free run of nodes that fits, then sub-node engines, each
+    on the lowest node with enough free GPUs. Each pass runs in launch order
+    and in widest-first order (ties in launch order), and the combination
+    ending on the lowest node wins, launch order on a tie. Neither order alone
+    is enough: with segments of two 4-GPU nodes, launch order strands a node on
+    ``[8, 4, 8, 4]`` (seven nodes instead of six), while widest first needs a
+    third 16-GPU node for four ``[2, 3, 3]`` replicas that fill two.
+
+    Args:
+        widths: GPUs each engine spans, in launch order.
+        gpus_per_node: GPUs on every inference node.
+        nodes_per_segment: Nodes per pinned segment, or None without pins.
+
+    Returns:
+        One list of node indices per engine, in the order of ``widths``.
+
+    Raises:
+        ValueError: An engine wider than a node is not a whole number of
+            nodes, or is wider than one segment.
+    """
+    spans: dict[int, int] = {}
+    for index, width in enumerate(widths):
+        if width <= gpus_per_node:
+            continue
+        if width % gpus_per_node != 0:
+            raise ValueError(
+                f"A Megatron engine behind Dynamo spans {width} GPUs, which is wider "
+                f"than a node and not a multiple of {gpus_per_node} GPUs per node; "
+                "an engine wider than a node takes whole nodes."
+            )
+        span = width // gpus_per_node
+        if nodes_per_segment is not None and span > nodes_per_segment:
+            raise ValueError(
+                f"A Megatron engine behind Dynamo spans {span} nodes, more than "
+                f"one NVLink segment of {nodes_per_segment} nodes; engines "
+                "wider than an NVLink domain are not supported."
+            )
+        spans[index] = span
+    wide = list(spans)
+    small = [index for index in range(len(widths)) if index not in spans]
+
+    def place(wide_order: list[int], small_order: list[int]) -> list[list[int]]:
+        used: list[int] = []  # GPUs taken on each node so far
+        slots: dict[int, list[int]] = {}
+        for index in wide_order:
+            span, start = spans[index], 0
+            while True:
+                if nodes_per_segment is not None:
+                    segment_end = (start // nodes_per_segment + 1) * nodes_per_segment
+                    if start + span > segment_end:
+                        start = segment_end
+                        continue
+                busy = [
+                    n for n in range(start, start + span) if n < len(used) and used[n]
+                ]
+                if not busy:
+                    break
+                start = busy[-1] + 1
+            used.extend([0] * (start + span - len(used)))
+            for node in range(start, start + span):
+                used[node] = gpus_per_node
+            slots[index] = list(range(start, start + span))
+        for index in small_order:
+            node = 0
+            while node < len(used) and used[node] + widths[index] > gpus_per_node:
+                node += 1
+            used.extend([0] * (node + 1 - len(used)))
+            used[node] += widths[index]
+            slots[index] = [node]
+        return [slots[index] for index in range(len(widths))]
+
+    def widest_first(indices: list[int]) -> list[int]:
+        return sorted(indices, key=lambda i: -widths[i])  # stable: ties keep order
+
+    candidates = [
+        place(wide_order, small_order)
+        for wide_order in (wide, widest_first(wide))
+        for small_order in (small, widest_first(small))
+    ]
+    # min keeps the first of equals, so launch order wins a tie.
+    return min(
+        candidates,
+        key=lambda slots: max((max(nodes) for nodes in slots), default=-1),
+    )
 
 
 @ray.remote(num_cpus=0)
@@ -127,24 +221,46 @@ def cluster_node_ip() -> str:  # pragma: no cover
     return _get_node_ip_local()
 
 
-def _deadline(timeout_s: Optional[float]) -> Optional[float]:
-    """When ``timeout_s`` from now ends; None (no deadline) for a None timeout."""
+def _deadline(timeout_s: float | None) -> float | None:
+    """Monotonic deadline ``timeout_s`` from now; ``None`` means no deadline."""
     return None if timeout_s is None else time.monotonic() + timeout_s
 
 
-def _seconds_left(deadline: Optional[float]) -> Optional[float]:
-    """Time to the deadline for ``ray.get``; None waits without a deadline."""
+def _seconds_left(deadline: float | None) -> float | None:
+    """Time left before ``deadline``, never negative; ``None`` waits indefinitely."""
     return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
+def _wait_on_engine(
+    refs: list[ray.ObjectRef], *, deadline: float | None, what: str, instance_id: str
+) -> list[Any]:
+    """``ray.get`` under ``deadline``; a timeout becomes a ``RuntimeError`` naming the engine.
+
+    Not a ``TimeoutError``: the SingleController treats any ``TimeoutError``
+    raised inside a refit as its own refit budget running out and reports a
+    generic abort without the engine's name. Ray's ``GetTimeoutError`` is
+    one, so it is chained as the cause instead.
+
+    Raises:
+        RuntimeError: When the deadline passes before every ref is ready.
+    """
+    try:
+        return ray.get(refs, timeout=_seconds_left(deadline))
+    except ray.exceptions.GetTimeoutError as error:
+        raise RuntimeError(
+            f"{what} on Megatron engine {instance_id} did not finish before its "
+            "deadline"
+        ) from error
+
+
 @dataclasses.dataclass(frozen=True)
-class MegatronDynamoEngine:
-    """One running Megatron engine, as the refit side sees it: its record and worker handles.
+class MegatronDynamoEngineHandle:
+    """A handle to one running Megatron engine: what the refit side drives it through.
 
     Holds plain data and actor handles only. ``MegatronGeneration`` (through
     its ``Policy``) and the ``RayVirtualCluster`` behind its worker group both
     shut the engine down when garbage collected, so any process that unpickled
-    either and then dropped it would kill the engine. This record never does;
+    either and then dropped it would kill the engine. This handle never does;
     the ``MegatronDynamoGeneration`` that built the engine owns its lifetime,
     and the SingleController actor's copy drives the engine through the handles.
 
@@ -152,12 +268,13 @@ class MegatronDynamoEngine:
         role: ``prefill`` or ``decode``.
         world_size: Ranks the engine spans.
         instance_id: ``<role>-<ordinal>``, the engine's name in logs and errors.
-        node_ip: The node every rank of the engine sits on.
+        node_ip: The node rank zero sits on: where the engine's coordinator
+            listens.
         workers: Every worker of the engine, in rank order.
         leader: The worker leading the engine's single DP shard.
     """
 
-    role: MegatronDynamoRole
+    role: Role
     world_size: int
     instance_id: str
     node_ip: str
@@ -165,16 +282,16 @@ class MegatronDynamoEngine:
     leader: "ActorHandle"
 
     @classmethod
-    def of(
+    def from_generation(
         cls,
         generation: MegatronGeneration,
         *,
-        role: MegatronDynamoRole,
+        role: Role,
         world_size: int,
         instance_id: str,
         node_ip: str,
-    ) -> "MegatronDynamoEngine":
-        """The record of a running engine, read off the ``MegatronGeneration`` that owns it.
+    ) -> "MegatronDynamoEngineHandle":
+        """The handle of a running engine, read off the ``MegatronGeneration`` that owns it.
 
         Args:
             generation: The engine's owning object; its worker group supplies
@@ -182,10 +299,11 @@ class MegatronDynamoEngine:
             role: ``prefill`` or ``decode``.
             world_size: Ranks the engine spans.
             instance_id: ``<role>-<ordinal>``, the engine's name in logs and errors.
-            node_ip: The node every rank of the engine sits on.
+            node_ip: The node rank zero sits on: where the engine's
+                coordinator listens.
 
         Returns:
-            A record holding the workers in rank order and the single DP shard's leader.
+            A handle holding the workers in rank order and the single DP shard's leader.
         """
         group = generation.worker_group
         workers = tuple(group.workers)
@@ -257,16 +375,22 @@ class MegatronDynamoEngine:
         )
 
     def swap_weights_via_reshard(self) -> list[ray.ObjectRef]:
+        # The native refit's receive side; the trainers send with is_source=True.
         return self._all("swap_weights_via_reshard", is_source=False)
 
-    def suspend_for_refit(self) -> list[ray.ObjectRef]:
-        return self._all("suspend_for_refit")
+    # Each worker gets the caller's remaining time, so a transition stuck on a
+    # live engine gives up on the worker too, not only in the caller's wait;
+    # otherwise the worker's next call (the resume) would queue behind it.
+    def suspend_for_refit(self, *, timeout_s: float | None) -> list[ray.ObjectRef]:
+        return self._all("suspend_for_refit", timeout_s=timeout_s)
 
-    def resume_after_refit(self) -> list[ray.ObjectRef]:
-        return self._all("resume_after_refit")
+    def resume_after_refit(self, *, timeout_s: float | None) -> list[ray.ObjectRef]:
+        return self._all("resume_after_refit", timeout_s=timeout_s)
 
-    def prepare_for_generation(self, *, tags: list[str]) -> list[ray.ObjectRef]:
-        return self._all("prepare_for_generation", tags=tags)
+    def prepare_for_generation(
+        self, *, tags: list[str], timeout_s: float | None
+    ) -> list[ray.ObjectRef]:
+        return self._all("prepare_for_generation", tags=tags, timeout_s=timeout_s)
 
     def attach_dynamo_events(self, *, parent_event_address: str) -> list[ray.ObjectRef]:
         return self._all(
@@ -286,11 +410,12 @@ class MegatronDynamoGeneration(GenerationInterface):
     A sibling of ``MegatronGeneration``, not a subclass: ``resolve_generation_class``
     picks it over ``MegatronGeneration`` when the switch is set. Instead of one
     dedicated inference policy it owns one ``MegatronGeneration`` per prefill or
-    decode engine, each over
-    its own one-node virtual cluster and built with ``skip_weight_load=True`` so
-    its inference engine comes up at the first weight refit. Every engine has
+    decode engine, each over its own virtual cluster on the nodes it takes and
+    built with ``skip_weight_load=True`` so its inference engine comes up at the
+    first weight refit. An engine wider than a node takes whole nodes inside one
+    pinned NVLink segment. Every engine has
     the layout the policy config gives plus its role's
-    ``dynamo_cfg.prefill_engine`` / ``decode_engine`` overrides, so prefill and
+    ``mcore_generation_config.prefill_engine`` / ``decode_engine`` overrides, so prefill and
     decode engines may differ in TP and PP (the KV handoff reshards between
     them). An engine's role, carried in its config, also picks the engine
     variant and KV-transfer agents its ranks build and the Dynamo component it
@@ -307,16 +432,17 @@ class MegatronDynamoGeneration(GenerationInterface):
     This object is also the engines' refit side: every refit call the trainer
     makes here (collective init, prepare the weights, transfer, suspend,
     prepare the KV cache, resume) is fanned out over the engines' Ray workers
-    in engine order. Rank placement comes from the shared ``RefitMembership``
-    arithmetic: engine ``i`` starts at the trainers plus the widths of the
-    engines before it, so a prefill engine at TP 4 may sit next to decode
-    engines at TP 2. Every engine suspends in one wave, with no wait for the
-    KV blocks prefill pins for decode, and resumes in one wave. After a failed
-    suspend the fleet attempts a best-effort resume of every engine and the
-    original error still propagates. The object owns no policy and no worker
-    group of its own.
+    in engine order. Engine ``i`` joins the refit group at the trainers plus
+    the widths of the engines before it, so a prefill engine at TP 4 may sit
+    next to decode engines at TP 2. Every engine suspends in one wave,
+    with no wait for the KV blocks prefill pins for decode, and resumes in one
+    wave. After a failed suspend the fleet resumes
+    every engine, including one that stopped partway (each worker resumes from
+    the state its engine is actually in); the original error still
+    propagates, with any resume failure attached. The object owns no policy
+    and no worker group of its own.
 
-    Pickling keeps the engine records (plain data plus the workers' actor
+    Pickling keeps the engine handles (plain data plus the workers' actor
     handles), the frontend URL, the namespace and engine environment, and
     drops the owning objects and the runtime, so the SingleController actor's
     copy drives refits and starts the engines' endpoints without being able to
@@ -333,7 +459,8 @@ class MegatronDynamoGeneration(GenerationInterface):
         The Megatron backend's checks run first, then the engines' config is checked
         so a shape the engines could never serve is named as such. Router replay
         is refused next: the KV handoff moves a prompt's cache from a prefill to
-        a decode engine but not its routing-replay buffers. Any config is then
+        a decode engine but not its routing-replay buffers. ``policy.quant_cfg``
+        is refused too: quantized engines are not supported. Any config is then
         refused, because the prefill/decode engines are built, refit and
         registered with the frontend, but nothing posts rollouts to it yet, and
         the run would otherwise fail at its first generation.
@@ -345,6 +472,11 @@ class MegatronDynamoGeneration(GenerationInterface):
                 "policy.router_replay.enabled must be false when "
                 "policy.generation.dynamo=true: the KV handoff does not transfer "
                 "the prompt's routing-replay buffers."
+            )
+        if master_config.policy.get("quant_cfg") is not None:
+            raise ValueError(
+                "policy.quant_cfg must be unset when policy.generation.dynamo=true: "
+                "quantized prefill/decode engines are not supported."
             )
         raise NotImplementedError(
             "policy.generation.dynamo=true is not served by MegatronGeneration yet: "
@@ -371,10 +503,11 @@ class MegatronDynamoGeneration(GenerationInterface):
         engines have no weights yet; they start serving and register at the
         first refit (:meth:`resume_after_refit`).
 
-        ``cluster`` contributes the node shape, port range and node pins only;
-        each engine gets its own one-node cluster. Its placement groups stay
-        unmaterialized, or the engines' GPUs would be booked twice. ``policy``
-        (colocation) and ``processor`` (VLM prompts) are refused;
+        ``cluster`` contributes the node shape, port range, node pins
+        and segment size only; each engine gets its own cluster on the nodes it
+        takes. Its placement groups stay unmaterialized, or the engines' GPUs
+        would be booked twice.
+        ``policy`` (colocation) and ``processor`` (VLM prompts) are refused;
         ``name_prefix``, ``skip_weight_load`` and ``reserved_http_server_ports``
         do not apply, since every engine is built with ``skip_weight_load=True``
         and serves no HTTP server of its own.
@@ -390,9 +523,11 @@ class MegatronDynamoGeneration(GenerationInterface):
             reserved_http_server_ports: Unused; the engines expose no HTTP server.
 
         Raises:
-            ValueError: On an engine wider than a node, or more engines than
-                the node pins hold.
-            RuntimeError: When an engine's GPUs land on more than one node.
+            ValueError: On an engine wider than a node that is not a whole
+                number of nodes or wider than a pinned segment, or more engines
+                than the node pins hold.
+            RuntimeError: When an engine's ranks do not land node by node as
+                planned.
         """
         if policy is not None:
             raise ValueError(
@@ -406,29 +541,31 @@ class MegatronDynamoGeneration(GenerationInterface):
         assert cluster is not None, "Megatron engines behind Dynamo need a cluster."
         # The state the weight synchronizer and setup read off a generation object.
         self._policy_config = config
-        self.cfg: MCoreGenerationConfig = config["generation"]
+        # validate_megatron_dynamo_generation below checks it is a Megatron one.
+        self.cfg = cast(MCoreGenerationConfig, config["generation"])
+        self._dynamo_cfg = dynamo_cfg(self.cfg)
         # The frontend URL once the engines serve; the engines expose no HTTP server.
         self.dp_openai_server_base_urls: list[Optional[str]] = []
         # Installed by setup via create_weight_synchronizer.
         self.weight_synchronizer: Optional[WeightSynchronizer] = None
         self._tokenizer: Optional[PreTrainedTokenizerBase] = tokenizer
-        # The engines take the policy config as-is; MegatronGeneration types it.
-        self._dynamo_cfg: MegatronDynamoCfg = megatron_dynamo_cfg(self.cfg)
         # Names these engines' placement groups apart from any other run's.
         self._fleet_id = uuid.uuid4().hex[:8]
         self._num_gpus_per_node = cluster.num_gpus_per_node
         self._port_range_low = cluster.port_range_low
         self._port_range_high = cluster.port_range_high
         self._node_resource_constraints = cluster.node_resource_constraints
-        # One record per engine, in launch (refit rank) order; what refit calls use.
-        self._engine_records: list[MegatronDynamoEngine] = []
+        # Nodes per pinned NVLink segment; engines never cross one.
+        self._segment_size = cluster.segment_size
+        # One handle per engine, in launch (refit rank) order; what refit calls use.
+        self._engine_handles: list[MegatronDynamoEngineHandle] = []
         # The owning objects, in the same order; empty on a copy.
         self._engines: list[MegatronGeneration] = []
         self._clusters: list[RayVirtualCluster] = []
         # Set once every engine's endpoint is started; a repeat call is a no-op.
         self._endpoints_started = False
         # True on a copy that was unpickled (the SingleController actor's).
-        self._is_client_copy = False
+        self._is_pickled_copy = False
         # The runtime stays with the driver; a pickled copy keeps the plain
         # values below, which is all the first resume needs to serve the engines.
         self._dynamo_runtime: Optional[ManagedDynamoRuntime] = None
@@ -438,8 +575,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         self._dynamo_fleet_ready = False
 
         validate_megatron_dynamo_generation(self.cfg)
-        widths = engine_widths(self._policy_config)
-        roles = engine_roles(disaggregation_cfg(self.cfg), cluster.world_size(), widths)
+        roles, widths = plan_megatron_engines(self._policy_config, cluster.world_size())
         try:
             self._start_engines(roles, widths)
             runtime = ManagedDynamoRuntime(
@@ -478,7 +614,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         """Leave the owning objects and the Dynamo runtime behind when shipped to an actor.
 
         A copy that dropped a ``MegatronGeneration`` or a ``RayVirtualCluster``
-        would shut the engine down, so the copy keeps the engine records (plain
+        would shut the engine down, so the copy keeps the engine handles (plain
         data plus worker handles), the frontend URL, the namespace and engine
         environment, and can drive refits and start the engines' endpoints but
         owns no process.
@@ -488,27 +624,22 @@ class MegatronDynamoGeneration(GenerationInterface):
         state["_clusters"] = []
         state["_tokenizer"] = None
         state["_dynamo_runtime"] = None
-        state["_is_client_copy"] = True
+        state["_is_pickled_copy"] = True
         return state
-
-    @property
-    def is_client_copy(self) -> bool:
-        """True on an unpickled copy, which drives the engines but owns none."""
-        return self._is_client_copy
 
     # ------------------------------------------------------------------
     # Geometry, workers and liveness
     # ------------------------------------------------------------------
 
     @property
-    def engine_records(self) -> list[MegatronDynamoEngine]:
-        """One record per engine, in launch (refit shard) order."""
-        return list(self._engine_records)
+    def engine_handles(self) -> list[MegatronDynamoEngineHandle]:
+        """One handle per engine, in launch (refit shard) order."""
+        return list(self._engine_handles)
 
     @property
     def shard_widths(self) -> tuple[int, ...]:
-        """Ranks each engine spans, in record (refit shard) order."""
-        return tuple(record.world_size for record in self._engine_records)
+        """Ranks each engine spans, in handle (refit shard) order."""
+        return tuple(handle.world_size for handle in self._engine_handles)
 
     @property
     def inference_world_size(self) -> int:
@@ -518,13 +649,13 @@ class MegatronDynamoGeneration(GenerationInterface):
     @property
     def num_engines(self) -> int:
         """How many engines run, each a refit shard of its own."""
-        return len(self._engine_records)
+        return len(self._engine_handles)
 
     def expected_components(self) -> dict[str, int]:
         """Dynamo component name to the number of engines registering under it."""
         counts: dict[str, int] = {}
-        for record in self._engine_records:
-            component = DYNAMO_COMPONENT_BY_ROLE[record.role]
+        for handle in self._engine_handles:
+            component = DYNAMO_COMPONENT_BY_ROLE[handle.role]
             counts[component] = counts.get(component, 0) + 1
         return counts
 
@@ -553,17 +684,17 @@ class MegatronDynamoGeneration(GenerationInterface):
             ray.exceptions.GetTimeoutError: A probe ran past the deadline.
         """
         deadline = _deadline(timeout_s)
-        pending = [(record, record.liveness_ref()) for record in self._engine_records]
+        pending = [(handle, handle.liveness_ref()) for handle in self._engine_handles]
         dead: list[str] = []
         first_error: Exception | None = None
-        for record, future in pending:
+        for handle, future in pending:
             try:
                 alive = ray.get(future, timeout=_seconds_left(deadline))
             except ray.exceptions.RayActorError as error:
                 first_error = first_error or error
                 alive = False
             if not alive:
-                dead.append(record.instance_id)
+                dead.append(handle.instance_id)
         if dead:
             raise RuntimeError(
                 f"Megatron engines died: {', '.join(dead)}"
@@ -572,14 +703,14 @@ class MegatronDynamoGeneration(GenerationInterface):
             return
         errors = ray.get(
             [
-                record.leader.dynamo_endpoint_error.remote()
-                for record in self._engine_records
+                handle.leader.dynamo_endpoint_error.remote()
+                for handle in self._engine_handles
             ],
             timeout=_seconds_left(deadline),
         )
         stopped = [
-            f"{record.instance_id}: {error}"
-            for record, error in zip(self._engine_records, errors)
+            f"{handle.instance_id}: {error}"
+            for handle, error in zip(self._engine_handles, errors)
             if error is not None
         ]
         if stopped:
@@ -615,7 +746,7 @@ class MegatronDynamoGeneration(GenerationInterface):
 
     def shard_liveness_ref(self, shard_idx: int) -> ray.ObjectRef:
         """Liveness of the worker leading engine ``shard_idx`` (its rank zero)."""
-        return self._engine_records[shard_idx].liveness_ref()
+        return self._engine_handles[shard_idx].liveness_ref()
 
     # ------------------------------------------------------------------
     # Fan-out over the engines
@@ -624,92 +755,71 @@ class MegatronDynamoGeneration(GenerationInterface):
     def _call_engines(
         self,
         indices: Sequence[int],
-        call: Callable[[MegatronDynamoEngine], list[ray.ObjectRef]],
+        call: Callable[[MegatronDynamoEngineHandle], list[ray.ObjectRef]],
         *,
         what: str,
-        deadline: Optional[float],
+        deadline: float | None,
     ) -> None:
         """Run ``call`` on every listed engine at once; raise the first failure.
 
-        The failure keeps its type (callers recover from ``RayActorError``) and
-        gains a note naming the engine and the step.
+        A missed deadline is a ``RuntimeError`` naming the engine (see
+        :func:`_wait_on_engine`). Any other failure keeps its type (callers
+        recover from ``RayActorError``) and gains a note naming the engine and
+        the step.
         """
-        pending = [(index, call(self._engine_records[index])) for index in indices]
+        pending = [(index, call(self._engine_handles[index])) for index in indices]
         for index, futures in pending:
+            instance_id = self._engine_handles[index].instance_id
             try:
-                ray.get(futures, timeout=_seconds_left(deadline))
-            except Exception as error:
-                error.add_note(
-                    f"{what} failed on engine {self._engine_records[index].instance_id}"
+                _wait_on_engine(
+                    futures, deadline=deadline, what=what, instance_id=instance_id
                 )
+            except Exception as error:
+                error.add_note(f"{what} failed on engine {instance_id}")
                 raise
 
     def _attempt(
         self,
         indices: Sequence[int],
-        call: Callable[[MegatronDynamoEngine], list[ray.ObjectRef]],
+        call: Callable[[MegatronDynamoEngineHandle], list[ray.ObjectRef]],
         *,
         what: str,
-        deadline: Optional[float],
+        deadline: float | None,
         errors: list[str],
-    ) -> list[int]:
-        """Run ``call`` on every listed engine at once; return the ones that succeeded."""
-        pending = [(index, call(self._engine_records[index])) for index in indices]
-        succeeded: list[int] = []
+    ) -> None:
+        """Run ``call`` on every listed engine at once; add each failure to ``errors``."""
+        pending = [(index, call(self._engine_handles[index])) for index in indices]
         for index, futures in pending:
+            instance_id = self._engine_handles[index].instance_id
             try:
-                ray.get(futures, timeout=_seconds_left(deadline))
-            except Exception as error:
-                errors.append(
-                    f"{self._engine_records[index].instance_id}: {what}: {error!r}"
+                _wait_on_engine(
+                    futures, deadline=deadline, what=what, instance_id=instance_id
                 )
-            else:
-                succeeded.append(index)
-        return succeeded
+            except Exception as error:
+                errors.append(f"{instance_id}: {what}: {error!r}")
 
     # ------------------------------------------------------------------
     # Refit collective
     # ------------------------------------------------------------------
 
-    def check_full_fleet(self, membership: RefitMembership) -> None:
-        """Reject any membership but every engine, in order: the engine set is fixed.
+    def set_refit_membership(self, membership: "RefitMembership") -> None:
+        """Accept only every engine: the engine set is fixed.
 
-        Engine ``i``'s prefix is the sum of the widths before it, and its width
-        must be the one its record reports.
+        ``RefitMembership`` describes equal-width shards, so its
+        ``workers_per_shard`` cannot describe engines of different widths and
+        is not read. Each refit call computes the engines' ranks from their
+        handles instead (:meth:`engine_rank_offsets`); nothing is stored.
+
+        Raises:
+            NotImplementedError: For a membership that leaves an engine out.
         """
-        widths = self.shard_widths
-        full_fleet: dict[int, int] = {}
-        prefix = 0
-        for index, width in enumerate(widths):
-            full_fleet[index] = prefix
-            prefix += width
-        if (
-            membership.shard_prefixes != full_fleet
-            or membership.workers_per_shard != widths
-        ):
+        every_engine = list(range(self.num_engines))
+        if membership.surviving_shards != every_engine:
             raise NotImplementedError(
                 "Megatron engines behind Dynamo are a fixed fleet; refit membership "
-                f"must be every engine {full_fleet} with ranks {list(widths)}, got "
-                f"{membership.shard_prefixes} with {list(membership.workers_per_shard)}."
+                f"must be every engine {every_engine}, got "
+                f"{membership.surviving_shards}."
             )
-
-    def full_fleet_membership(self, train_world_size: int) -> RefitMembership:
-        """Every engine, each a DP shard of its own TP x PP ranks after the trainers."""
-        return desired_membership(
-            absent_shards=[],
-            dp_size=self.num_engines,
-            total_gen_workers=self.inference_world_size,
-            train_world_size=train_world_size,
-            shard_widths=self.shard_widths,
-        )
-
-    def set_refit_membership(self, membership: RefitMembership) -> None:
-        """Check the membership; the engine set is fixed, so it must be every engine.
-
-        Nothing is stored: every refit call recomputes the full-fleet membership
-        from the engine records, so there is no per-call membership to keep.
-        """
-        self.check_full_fleet(membership)
 
     def init_collective(
         self,
@@ -745,9 +855,12 @@ class MegatronDynamoGeneration(GenerationInterface):
         futures: list[ray.ObjectRef] = []
         if self.uses_native_refit:
             mcore_cfg = self.cfg["mcore_generation_config"]
-            for record, offset in zip(self._engine_records, offsets, strict=True):
+            refit_backend = mcore_cfg["refit_backend"]
+            # validate_megatron_dynamo_generation admits only these two.
+            assert refit_backend == "nccl" or refit_backend == "gloo", refit_backend
+            for handle, offset in zip(self._engine_handles, offsets, strict=True):
                 futures.extend(
-                    record.init_collective_mcore_generation(
+                    handle.init_collective_mcore_generation(
                         ip,
                         port,
                         world_size,
@@ -755,13 +868,13 @@ class MegatronDynamoGeneration(GenerationInterface):
                         refit_execution_batch_bytes=mcore_cfg[
                             "refit_execution_batch_bytes"
                         ],
-                        refit_backend=mcore_cfg["refit_backend"],
+                        refit_backend=refit_backend,
                     )
                 )
             return futures
-        for record, offset in zip(self._engine_records, offsets, strict=True):
+        for handle, offset in zip(self._engine_handles, offsets, strict=True):
             futures.extend(
-                record.init_collective(
+                handle.init_collective(
                     ip,
                     port,
                     world_size,
@@ -772,16 +885,17 @@ class MegatronDynamoGeneration(GenerationInterface):
         return futures
 
     def engine_rank_offsets(self, train_world_size: int) -> list[int]:
-        """Refit-group rank of each engine's rank zero, in record order.
+        """Refit-group rank of each engine's rank zero, in handle order.
 
         The trainers take ranks ``0 .. train_world_size - 1``; engine ``i``
         starts right after the trainers and the engines before it.
         """
-        membership = self.full_fleet_membership(train_world_size)
-        return [
-            membership.train_world_size + membership.shard_prefixes[index]
-            for index in range(self.num_engines)
-        ]
+        offsets: list[int] = []
+        rank = train_world_size
+        for width in self.shard_widths:
+            offsets.append(rank)
+            rank += width
+        return offsets
 
     def prepare_refit_info(
         self, state_dict_info: Optional[dict[str, Any]]
@@ -799,8 +913,9 @@ class MegatronDynamoGeneration(GenerationInterface):
         info_ref = ray.put(state_dict_info)
         self._call_engines(
             range(self.num_engines),
-            lambda record: record.prepare_refit_info(info_ref),
+            lambda handle: handle.prepare_refit_info(info_ref),
             what="prepare_refit_info",
+            # No deadline of its own, as on the other generation backends.
             deadline=None,
         )
         return None
@@ -818,18 +933,18 @@ class MegatronDynamoGeneration(GenerationInterface):
         futures: list[ray.ObjectRef] = []
         if self.uses_native_refit:
             reject_unenforceable_refit_deadline("Megatron", refit_timeout_s)
-            for record in self._engine_records:
-                futures.extend(record.swap_weights_via_reshard())
+            for handle in self._engine_handles:
+                futures.extend(handle.swap_weights_via_reshard())
             return futures
-        for record in self._engine_records:
-            futures.extend(record.update_weights_from_collective(refit_timeout_s))
+        for handle in self._engine_handles:
+            futures.extend(handle.update_weights_from_collective(refit_timeout_s))
         return futures
 
     def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the policy epoch every engine stamps on its requests."""
         self._call_engines(
             range(self.num_engines),
-            lambda record: record.set_rollout_weight_version(version),
+            lambda handle: handle.set_rollout_weight_version(version),
             what="set_rollout_weight_version",
             deadline=None,
         )
@@ -839,13 +954,20 @@ class MegatronDynamoGeneration(GenerationInterface):
     # ------------------------------------------------------------------
 
     def _restore_engines(
-        self, indices: Sequence[int], *, deadline: Optional[float]
+        self,
+        indices: Sequence[int],
+        *,
+        deadline: float | None,
+        worker_timeout_s: float | None,
     ) -> list[str]:
-        """Resume ``indices`` in one wave, in record order; return the failures."""
+        """Resume ``indices`` in one wave and wait until ``deadline``; return the failures.
+
+        ``worker_timeout_s`` bounds each worker's own resume transition.
+        """
         errors: list[str] = []
         self._attempt(
-            list(indices),
-            lambda record: record.resume_after_refit(),
+            indices,
+            lambda handle: handle.resume_after_refit(timeout_s=worker_timeout_s),
             what="resume_after_refit",
             deadline=deadline,
             errors=errors,
@@ -865,38 +987,45 @@ class MegatronDynamoGeneration(GenerationInterface):
         before the refit is decoded with the new weights, as an aggregated
         engine's in-flight request is.
 
-        If any step fails or the deadline passes, the fleet attempts a
-        best-effort resume of every engine and the original error still
-        propagates, with any resume failures added to it as notes. A worker
-        that failed mid-transition may need the next refit to recover.
+        If any step fails or the deadline passes, the fleet resumes every
+        engine and the original error still propagates, with any resume
+        failures added to it as notes. Each worker resumes from the state its
+        engine is actually in, so an engine the failed suspend left paused or
+        suspended goes back into service too. Each worker also gets what is
+        left of the deadline, so a transition stuck on a live engine gives up on
+        the worker and the resume can run there. The resume shares the
+        suspend's deadline for this call's wait: if the suspend used it up, the
+        resumes are still sent but not waited for, and the note says they were
+        not confirmed in time. The workers run that resume without a deadline
+        of their own, since cutting a recovery short would leave the engine
+        half-way again.
 
         Args:
-            timeout_s: One deadline for the whole suspend, and a fresh one of
-                the same length for the resume after a failure; ``None`` waits
-                without a deadline.
+            timeout_s: One deadline for the suspend and any resume after it;
+                ``None`` waits indefinitely, as on ``MegatronGeneration``.
 
         Raises:
-            ray.exceptions.GetTimeoutError: A suspend call ran past the
-                deadline.
-            ray.exceptions.RayActorError: A worker died during a suspend.
-                Other worker errors propagate unchanged; every error from
-                those calls carries a note naming the engine and the step.
+            RuntimeError: When an engine misses the deadline; the message
+                names the engine.
         """
+        deadline = _deadline(timeout_s)
         # Every engine, even one whose call failed: the call may have taken
         # effect anyway, so every engine is resumed after a failure.
         indices = list(range(self.num_engines))
         try:
             self._call_engines(
                 indices,
-                lambda record: record.suspend_for_refit(),
+                lambda handle: handle.suspend_for_refit(
+                    timeout_s=_seconds_left(deadline)
+                ),
                 what="suspend_for_refit",
-                deadline=_deadline(timeout_s),
+                deadline=deadline,
             )
         except Exception as error:
-            # The weights are unchanged, so a plain resume puts each engine back
-            # in service. A fresh deadline: the suspend may have used up its own.
+            # The weights are unchanged, so a resume puts each engine back in
+            # service. Same deadline: the caller's budget covers the restore too.
             restore_errors = self._restore_engines(
-                indices, deadline=_deadline(timeout_s)
+                indices, deadline=deadline, worker_timeout_s=None
             )
             if restore_errors:
                 error.add_note(
@@ -916,11 +1045,15 @@ class MegatronDynamoGeneration(GenerationInterface):
         tags = kwargs.get("tags")
         if tags is None:
             return True
+        # The caller's timeout_s; None waits indefinitely.
+        deadline = _deadline(kwargs.get("timeout_s"))
         self._call_engines(
             range(self.num_engines),
-            lambda record: record.prepare_for_generation(tags=list(tags)),
+            lambda handle: handle.prepare_for_generation(
+                tags=list(tags), timeout_s=_seconds_left(deadline)
+            ),
             what=f"prepare_for_generation({list(tags)})",
-            deadline=_deadline(kwargs.get("timeout_s")),
+            deadline=deadline,
         )
         return True
 
@@ -938,17 +1071,25 @@ class MegatronDynamoGeneration(GenerationInterface):
         engine does not keep the rest down. The first refit built the engines, so only
         now do their endpoints start and register with the frontend (as vLLM
         engines do once they serve), and this waits until the frontend routes
-        the model before returning.
+        the model before returning; that wait is bounded by
+        ``dynamo_cfg.startup_timeout_s``, not ``timeout_s``.
+
+        Args:
+            timeout_s: One deadline for every engine's resume; ``None`` waits
+                indefinitely.
 
         Args:
             timeout_s: One deadline for every engine's resume; ``None`` waits
                 without a deadline.
 
         Raises:
-            RuntimeError: Any engine failed to resume.
+            RuntimeError: Any engine failed to resume or missed the deadline.
         """
+        deadline = _deadline(timeout_s)
         errors = self._restore_engines(
-            range(self.num_engines), deadline=_deadline(timeout_s)
+            range(self.num_engines),
+            deadline=deadline,
+            worker_timeout_s=_seconds_left(deadline),
         )
         if errors:
             raise RuntimeError(
@@ -997,7 +1138,7 @@ class MegatronDynamoGeneration(GenerationInterface):
     ) -> None:
         """Serve every engine through Dynamo; the engines must already be built.
 
-        Engine by engine, in record order: rank zero starts Megatron-LM's
+        Engine by engine, in handle order: rank zero starts Megatron-LM's
         adapter (``start_dynamo_endpoint``), then every rank points its events
         at it (``attach_dynamo_events``) and rank zero's "ready" lets the adapter
         register the engine. The vLLM backend does the same once its engines
@@ -1018,11 +1159,11 @@ class MegatronDynamoGeneration(GenerationInterface):
         # Ports are node-local: a later engine on a node avoids the ports the
         # earlier engines on that node took.
         ports_by_node: dict[str, set[int]] = {}
-        for record in self._engine_records:
-            used_ports = ports_by_node.setdefault(record.node_ip, set())
+        for handle in self._engine_handles:
+            used_ports = ports_by_node.setdefault(handle.node_ip, set())
             try:
                 metadata = ray.get(
-                    record.leader.start_dynamo_endpoint.remote(
+                    handle.leader.start_dynamo_endpoint.remote(
                         namespace=namespace,
                         manager_env=dict(engine_env),
                         model_name=model_name,
@@ -1038,18 +1179,18 @@ class MegatronDynamoGeneration(GenerationInterface):
                     {int(metadata["event_port"]), int(metadata["system_port"])}
                 )
                 ray.get(
-                    record.attach_dynamo_events(
+                    handle.attach_dynamo_events(
                         parent_event_address=metadata["parent_event_address"]
                     ),
                     timeout=_seconds_left(deadline),
                 )
             except Exception as error:
                 error.add_note(
-                    f"while starting the Dynamo endpoint of {record.instance_id}"
+                    f"while starting the Dynamo endpoint of {handle.instance_id}"
                 )
                 raise
             print(
-                f"  [Dynamo:{record.instance_id}] endpoint started on "
+                f"  [Dynamo:{handle.instance_id}] endpoint started on "
                 f"{metadata['node_ip']}, handoff owner={metadata['handoff_owner']}",
                 flush=True,
             )
@@ -1066,7 +1207,7 @@ class MegatronDynamoGeneration(GenerationInterface):
     def generate(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> BatchedDataDict[GenerationOutputSpec]:
-        """Not served yet: the engines register with no frontend."""
+        """Not served yet: nothing posts requests to the frontend."""
         raise NotImplementedError(
             "Megatron engines behind Dynamo do not serve rollouts yet; nothing "
             "posts requests to the frontend."
@@ -1075,85 +1216,55 @@ class MegatronDynamoGeneration(GenerationInterface):
     async def generate_async(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
-        """Not served yet: the engines register with no frontend."""
+        """Not served yet: nothing posts requests to the frontend."""
         raise NotImplementedError(
             "Megatron engines behind Dynamo do not serve rollouts yet; nothing "
             "posts requests to the frontend."
         )
         yield  # pragma: no cover  (makes this an async generator)
 
-    def setup_token_capture(
-        self,
-        dp_cfg: "DataPlaneConfig",
-        staging_partition: str,
-        *,
-        capture_media: bool = False,
-        top_logprobs: int = 0,
-    ) -> "Optional[MediaColumnSpec]":
-        """Not served yet: token capture rides on NeMo-Gym rollouts through the frontend."""
-        raise NotImplementedError(
-            "Token capture needs NeMo-Gym rollouts, which are not yet served "
-            "through the Dynamo frontend."
-        )
-
     # ------------------------------------------------------------------
     # Engine lifecycle
     # ------------------------------------------------------------------
 
-    def _start_engines(
-        self,
-        roles: Sequence[MegatronDynamoRole],
-        widths: Mapping[MegatronDynamoRole, int],
-    ) -> None:
-        """Bring up one engine per role, in role order.
+    def _start_engines(self, roles: Sequence[Role], widths: Sequence[int]) -> None:
+        """Bring up one engine per planned entry, in plan order.
 
         Args:
             roles: ``prefill`` / ``decode`` per engine, from
-                ``dynamo_config.engine_roles``; the order is the refit rank order.
-            widths: GPU ranks an engine of each role spans, from
-                ``dynamo_config.engine_widths``.
+                ``dynamo_config.plan_megatron_engines``; the order is the refit
+                rank order.
+            widths: GPU ranks each engine spans, parallel to ``roles``.
 
         Raises:
-            ValueError: On an engine wider than a node, or more engines than
-                the node pins hold.
-            RuntimeError: When an engine's GPUs land on more than one node.
+            ValueError: On an engine wider than a node that is not a whole
+                number of nodes or wider than a pinned segment, or more engines
+                than the node pins hold.
+            RuntimeError: When an engine's ranks do not land node by node as
+                planned.
         """
-        roles = list(roles)
-        # Distinct roles in first-seen order; typed so the per-role lookups
-        # below keep the role literal.
-        distinct_roles: list[MegatronDynamoRole] = []
-        for role in roles:
-            if role not in distinct_roles:
-                distinct_roles.append(role)
-        for role in distinct_roles:
-            if widths[role] > self._num_gpus_per_node:
-                raise ValueError(
-                    f"A Megatron {role} engine spans {widths[role]} GPUs "
-                    f"but nodes have {self._num_gpus_per_node}; multi-node "
-                    "engines are not supported behind Dynamo. Lower "
-                    f"policy.generation.dynamo_cfg.{role}_engine or "
-                    "mcore_generation_config tensor_model_parallel_size x "
-                    "pipeline_model_parallel_size."
-                )
-        # Which pinned inference node each engine takes, when the shared
-        # inference cluster has node pins. Engines tile the pinned nodes in
-        # launch order, each engine wholly on one node: an engine that does not
-        # fit in the GPUs the earlier engines left on the current node starts
-        # the next one. With one width this is engine_index // engines_per_node.
+        # Which inference nodes each engine takes: wider-than-a-node engines
+        # take whole nodes inside one pinned segment, sub-node engines share
+        # what is left (engine_node_slots).
         constraints = self._node_resource_constraints
-        pin_index_by_engine: list[int] = []
-        node_index = 0
-        used_on_node = 0
-        for role in roles:
-            width = widths[role]
-            if used_on_node + width > self._num_gpus_per_node:
-                node_index += 1
-                used_on_node = 0
-            pin_index_by_engine.append(node_index)
-            used_on_node += width
-        nodes_needed = node_index + 1
+        nodes_per_segment = self._segment_size if constraints is not None else None
+        # One engine at a time first, so a width that cannot be placed names
+        # its role and the config key to change.
+        for role, width in zip(roles, widths, strict=True):
+            try:
+                engine_node_slots([width], self._num_gpus_per_node, nodes_per_segment)
+            except ValueError as err:
+                raise ValueError(
+                    f"{err} Change policy.generation.mcore_generation_config."
+                    f"{role}_engine (or the shared mcore_generation_config) "
+                    "tensor_model_parallel_size x pipeline_model_parallel_size."
+                ) from err
+        node_slots_by_engine = engine_node_slots(
+            widths, self._num_gpus_per_node, nodes_per_segment
+        )
+        nodes_needed = 1 + max(max(slots) for slots in node_slots_by_engine)
         if constraints is not None and nodes_needed > len(constraints):
-            widths_by_role = {role: widths[role] for role in distinct_roles}
+            widths_by_role = dict(zip(roles, widths, strict=True))
             raise ValueError(
                 f"{len(roles)} Megatron engines of widths {widths_by_role} GPUs tile "
                 f"{nodes_needed} nodes of {self._num_gpus_per_node} GPUs, more "
@@ -1161,23 +1272,30 @@ class MegatronDynamoGeneration(GenerationInterface):
             )
         # Each role's engines are built from the policy config with that
         # role and its overrides.
-        policy_config_by_role: dict[str, dict[str, Any]] = {}
-        for role in distinct_roles:
-            policy_config_by_role[role] = role_policy_config(
-                self._policy_config, role, self._dynamo_cfg.role_overrides(role)
+        policy_config_by_role: dict[str, dict[str, Any]] = {
+            role: role_policy_config(
+                self._policy_config, role, role_overrides(self.cfg, role)
             )
+            for role in ROLES
+        }
         # One call per engine, in launch order, that starts it.
-        starts: list[Callable[[], tuple[MegatronGeneration, MegatronDynamoEngine]]] = []
+        starts: list[
+            Callable[[], tuple[MegatronGeneration, MegatronDynamoEngineHandle]]
+        ] = []
         role_counts: dict[str, int] = {}
-        for engine_index, role in enumerate[MegatronDynamoRole](roles):
+        for engine_index, (role, width) in enumerate(zip(roles, widths, strict=True)):
             ordinal = role_counts.get(role, 0)
             role_counts[role] = ordinal + 1
             instance_id = f"{role}-{ordinal}"
-            width = widths[role]
             engine_policy_config = cast("PolicyConfig", policy_config_by_role[role])
+            node_slots = node_slots_by_engine[engine_index]
             cluster = RayVirtualCluster(
                 name=f"dynamo_{self._fleet_id}_{instance_id}",
-                bundle_ct_per_node_list=[width],
+                bundle_ct_per_node_list=(
+                    [width]
+                    if len(node_slots) == 1
+                    else [self._num_gpus_per_node] * len(node_slots)
+                ),
                 use_gpus=True,
                 num_gpus_per_node=self._num_gpus_per_node,
                 max_colocated_worker_groups=1,
@@ -1186,7 +1304,7 @@ class MegatronDynamoGeneration(GenerationInterface):
                 node_resource_constraints=(
                     None
                     if constraints is None
-                    else [constraints[pin_index_by_engine[engine_index]]]
+                    else [constraints[node] for node in node_slots]
                 ),
             )
             # Owned from here on, so a failed build still removes every
@@ -1195,6 +1313,7 @@ class MegatronDynamoGeneration(GenerationInterface):
             starts.append(
                 functools.partial(
                     self._start_engine,
+                    num_nodes=len(node_slots),
                     role=role,
                     instance_id=instance_id,
                     width=width,
@@ -1205,7 +1324,7 @@ class MegatronDynamoGeneration(GenerationInterface):
 
         # Every engine is built at once, as RayWorkerGroup starts the workers of
         # a group: startup takes as long as the slowest engine.
-        started: dict[int, tuple[MegatronGeneration, MegatronDynamoEngine]] = {}
+        started: dict[int, tuple[MegatronGeneration, MegatronDynamoEngineHandle]] = {}
         first_error: Optional[BaseException] = None
         with ThreadPoolExecutor(max_workers=max(1, len(starts))) as pool:
             futures = {pool.submit(start): index for index, start in enumerate(starts)}
@@ -1217,12 +1336,12 @@ class MegatronDynamoGeneration(GenerationInterface):
         # Registered in launch order (the refit rank order), including every
         # engine that built while another failed, so shutdown stops it too.
         for index in sorted(started):
-            engine, record = started[index]
+            engine, handle = started[index]
             self._engines.append(engine)
-            self._engine_records.append(record)
+            self._engine_handles.append(handle)
             print(
-                f"  [Dynamo:{record.instance_id}] engine ready for refit on "
-                f"{record.node_ip} ({record.world_size} ranks)",
+                f"  [Dynamo:{handle.instance_id}] engine ready for refit on "
+                f"{handle.node_ip} ({handle.world_size} ranks)",
                 flush=True,
             )
         if first_error is not None:
@@ -1231,12 +1350,13 @@ class MegatronDynamoGeneration(GenerationInterface):
     def _start_engine(
         self,
         *,
-        role: MegatronDynamoRole,
+        role: Role,
         instance_id: str,
         width: int,
+        num_nodes: int,
         config: PolicyConfig,
         cluster: RayVirtualCluster,
-    ) -> tuple[MegatronGeneration, MegatronDynamoEngine]:
+    ) -> tuple[MegatronGeneration, MegatronDynamoEngineHandle]:
         """Place one engine on its cluster and start it, without weights until the first refit.
 
         Runs on a build thread of its own, one per engine; ``cluster`` belongs to
@@ -1246,19 +1366,21 @@ class MegatronDynamoGeneration(GenerationInterface):
             role: ``prefill`` or ``decode``.
             instance_id: ``<role>-<ordinal>``, the engine's name in logs and errors.
             width: Ranks the engine spans.
+            num_nodes: Nodes the engine's ranks take.
             config: The engine's role-specific policy config.
-            cluster: The engine's own one-node cluster.
+            cluster: The engine's own cluster.
 
         Returns:
-            The engine and its record.
+            The engine and its handle.
 
         Raises:
-            RuntimeError: When the engine's GPUs land on more than one node.
+            RuntimeError: When the engine's ranks do not land node by node as
+                planned.
         """
         # Reserved as the engine will reserve them (PACK; idempotent), so a
         # split engine fails before any worker is scheduled.
         MegatronGeneration.init_cluster_placement_groups(cluster, config)
-        node_ip = self._engine_node_ip(cluster, instance_id)
+        node_ip = self._engine_node_ip(cluster, instance_id, num_nodes)
         engine = MegatronGeneration(
             config=config,
             tokenizer=self._tokenizer,
@@ -1267,7 +1389,7 @@ class MegatronDynamoGeneration(GenerationInterface):
             skip_weight_load=True,
         )
         try:
-            record = MegatronDynamoEngine.of(
+            handle = MegatronDynamoEngineHandle.from_generation(
                 engine,
                 role=role,
                 world_size=width,
@@ -1278,33 +1400,51 @@ class MegatronDynamoGeneration(GenerationInterface):
             # Not registered yet, so shutdown() would never reach it.
             self._stop_engine(engine)
             raise
-        return engine, record
+        return engine, handle
 
-    def _engine_node_ip(self, cluster: RayVirtualCluster, instance_id: str) -> str:
-        """Node every bundle of an engine's cluster sits on.
+    def _engine_node_ip(
+        self, cluster: RayVirtualCluster, instance_id: str, num_nodes: int
+    ) -> str:
+        """Rank zero's node, after checking the engine landed node by node as planned.
 
+        Ranks are read in rank order (``MegatronGeneration._rank_placement``).
+        Each block of ``num_gpus_per_node`` ranks (all ranks, for an engine
+        within one node) must share one node, so its tensor-parallel group stays
+        on NVLink, and the blocks must sit on ``num_nodes`` different nodes.
         ``PACK`` is best effort: on a fragmented or partly busy cluster Ray may
-        spread an engine's bundles over several nodes, and its tensor-parallel
-        group would then silently run across them.
+        spread bundles, and the engine would then silently run its collectives
+        across nodes.
         """
+        placement_groups = cluster.get_placement_groups()
         refs = [
             cluster_node_ip.options(
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
-                    placement_group=placement_group,
+                    placement_group=placement_groups[pg_index],
                     placement_group_bundle_index=bundle_index,
                 )
             ).remote()
-            for placement_group in cluster.get_placement_groups()
-            for bundle_index in range(placement_group.bundle_count)
+            for pg_index, bundle_index in MegatronGeneration._rank_placement(cluster)
         ]
-        node_ips = set(ray.get(refs))
-        if len(node_ips) != 1:
+        rank_ips = ray.get(refs)
+        block = len(rank_ips) if num_nodes == 1 else self._num_gpus_per_node
+        block_ips = []
+        for start in range(0, len(rank_ips), block):
+            ips = set(rank_ips[start : start + block])
+            if len(ips) != 1:
+                raise RuntimeError(
+                    f"Megatron engine {instance_id} ranks {start}-{start + block - 1} "
+                    f"span multiple nodes {sorted(ips)}; each node's worth of ranks "
+                    "must share one node."
+                )
+            block_ips.append(ips.pop())
+        if len(set(block_ips)) != num_nodes:
             raise RuntimeError(
-                f"Megatron engine {instance_id} spans multiple nodes "
-                f"{sorted(node_ips)}. Multi-node engines are not supported "
-                "behind Dynamo."
+                f"Megatron engine {instance_id} landed on {len(set(block_ips))} "
+                f"nodes, planned {num_nodes}. Ray placed the engine's per-node "
+                "bundles on fewer nodes than planned; make sure the pinned NVLink "
+                "domain has that many free whole nodes."
             )
-        return next(iter(node_ips))
+        return rank_ips[0]
 
     def _engine_node_ids(self) -> list[str]:
         """The distinct Ray nodes the engines run on, in engine order."""
@@ -1328,7 +1468,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         every failure is logged and the teardown continues. A copy that owns
         neither engines nor services does nothing.
         """
-        if self._is_client_copy:
+        if self._is_pickled_copy:
             return True
         self._stop_engines(self._engines)
         for cluster in self._clusters:
@@ -1336,7 +1476,7 @@ class MegatronDynamoGeneration(GenerationInterface):
                 cluster.shutdown()
             except Exception:
                 LOGGER.exception("Could not remove an engine placement group")
-        self._engine_records.clear()
+        self._engine_handles.clear()
         self._engines.clear()
         self._clusters.clear()
         self._endpoints_started = False

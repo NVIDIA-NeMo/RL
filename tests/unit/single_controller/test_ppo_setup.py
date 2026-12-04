@@ -54,12 +54,17 @@ from nemo_rl.algorithms.single_controller_utils import (
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
     algo_config,
     logprob_passes_required,
     validate_single_controller_config,
 )
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
-from nemo_rl.models.value.config import ValueResourcesConfig
+from nemo_rl.models.value.config import (
+    PrivilegedValueConfig,
+    PrivilegedValueConfigDisabled,
+    ValueResourcesConfig,
+)
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig
@@ -246,6 +251,22 @@ class TestAlgoConfigSelection:
         mc = _make_master_config()
 
         assert algo_config(mc) is mc.grpo
+
+
+@pytest.mark.parametrize("make_config", [_make_master_config, _ppo_master_config])
+@pytest.mark.parametrize("real_quant", [False, True])
+def test_single_controller_real_quant_support(make_config, real_quant: bool) -> None:
+    mc = make_config(megatron_enabled=True)
+    mc.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
+    mc.policy["generation"].update(quant_cfg=None, real_quant=real_quant)
+
+    if real_quant:
+        with pytest.raises(
+            ValueError, match="real-quant.*SingleController.*GRPO or distillation"
+        ):
+            validate_single_controller_config(mc)
+    else:
+        validate_single_controller_config(mc)
 
 
 class TestPPOValidation:
@@ -670,6 +691,80 @@ class TestPPOValidation:
             self._warmup_ckpt_config(constant_structure=False)
         )
 
+    @staticmethod
+    def _privileged_config(
+        *,
+        value_seq_len: int = 352,
+        builder: str = "ground_truth_privilege_prefix",
+    ) -> MasterConfig:
+        mc = _ppo_master_config()
+        mc.value["max_total_sequence_length"] = value_seq_len
+        mc.value["privileged_value"] = PrivilegedValueConfig(
+            enabled=True,
+            max_total_tokens=64,
+            prefix_builder_fqn=(
+                f"nemo_rl.algorithms.ppo_utils.{builder}.build_privilege_prefix"
+            ),
+        )
+        return mc
+
+    def test_accepts_a_privileged_value_with_room_for_the_block(self):
+        # policy 32 + budget (64 + 256 template slack)
+        validate_single_controller_config(self._privileged_config(value_seq_len=352))
+
+    def test_rejects_a_privileged_value_without_room_for_the_block(self):
+        mc = self._privileged_config(value_seq_len=351)
+
+        with pytest.raises(ValueError, match="value.max_total_sequence_length"):
+            validate_single_controller_config(mc)
+
+    def test_rejects_a_privileged_value_packing_budget_without_room(self):
+        mc = self._privileged_config(value_seq_len=352)
+        mc.value["sequence_packing"] = {
+            "enabled": True,
+            "train_mb_tokens": 352,
+            "logprob_mb_tokens": 351,
+        }
+
+        with pytest.raises(
+            ValueError, match="value.sequence_packing.logprob_mb_tokens"
+        ):
+            validate_single_controller_config(mc)
+
+    def test_rejects_a_privileged_value_with_split_value_training(self):
+        mc = self._privileged_config(value_seq_len=352)
+        mc.ppo.value_training_mode = "split"
+
+        with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
+            validate_single_controller_config(mc)
+
+    def test_rejects_a_privileged_value_with_forest_training(self):
+        mc = self._privileged_config()
+        mc.token_capture.forest = ForestConfig(enabled=True)
+
+        with pytest.raises(ValueError, match="privileged_value does not support"):
+            validate_single_controller_config(mc)
+
+    def test_rejects_an_unloadable_privileged_value_prefix_builder(self):
+        mc = self._privileged_config(builder="no_such_module")
+
+        with pytest.raises(ImportError, match="no_such_module"):
+            validate_single_controller_config(mc)
+
+    def test_runs_the_prefix_builder_kwargs_startup_check(self):
+        # The SWE builder's hook requires caps; the block carries none.
+        mc = self._privileged_config(builder="swe_privilege_prefix")
+
+        with pytest.raises(ValueError, match="caps"):
+            validate_single_controller_config(mc)
+
+    def test_disabled_privileged_value_needs_no_extra_room(self):
+        mc = _ppo_master_config()
+        mc.value["max_total_sequence_length"] = 32
+        mc.value["privileged_value"] = PrivilegedValueConfigDisabled(enabled=False)
+
+        validate_single_controller_config(mc)
+
     def test_accepts_dapo_reward_shaping_on_a_ppo_run(self) -> None:
         """SC setup accepts a validated PPO reward-shaping configuration."""
         mc = _ppo_master_config()
@@ -724,7 +819,7 @@ class TestPPOValidation:
         }
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.token_capture.enabled = True
-        mc.token_capture.forest_training = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
         with pytest.raises(
             ValueError, match="Forest training does not support grpo.length_penalty"
         ):
@@ -1477,7 +1572,7 @@ def _in_loss_ppo_config(*, streaming: bool = False) -> MasterConfig:
     mc.ppo.seq_logprob_error_threshold = 2.0
     mc.loss_fn.seq_logprob_error_in_loss = True
     mc.loss_fn.force_on_policy_ratio = True
-    mc.loss_fn.token_level_loss = True
+    mc.loss_fn.normalization = "global_token_mean"
     mc.ppo.adv_estimator.normalize_advantages = False
     return mc
 

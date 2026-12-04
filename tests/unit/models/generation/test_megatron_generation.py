@@ -12,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import asyncio
 import gc
-import threading
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -422,7 +420,7 @@ def test_megatron_generation_rebuild_dispatches_only_selected_ranks() -> None:
         world_size=10,
         train_world_size=8,
         shard_prefixes={0: 0, 2: 1},
-        workers_per_shard=(1, 1, 1),
+        workers_per_shard=1,
     )
     generation.set_refit_membership(membership)
 
@@ -1775,111 +1773,3 @@ def test_finish_generation_clears_router_replay_record_state(monkeypatch):
         assert RouterReplay.global_router_replay_instances == [replay]
     finally:
         RouterReplay.clear_global_router_replay_instances()
-
-
-class _ControlSignalEngine:
-    """Applies Megatron-LM's control-signal checks; a transition lands on wait_until.
-
-    A signal only requests a transition (the engine loop applies it on a later
-    iteration), so a worker that sends the next signal before awaiting the
-    state the previous one leads to fails here, as the engine loop's state
-    assertion does when that transition has not finished. PAUSE outside
-    RUNNING is ignored, as in the engine.
-    """
-
-    def __init__(self):
-        from megatron.core.inference.engines.dynamic_engine import EngineState
-
-        self.states = EngineState
-        self.state = EngineState.RUNNING
-        self.pending = None
-        self.log = []
-
-    def signal(self, header):
-        states = self.states
-        self.log.append(header)
-        if header == "pause":
-            if self.state == states.RUNNING and self.pending is None:
-                self.pending = states.PAUSED
-            return
-        assert self.pending is None, (
-            f"{header} sent while {self.state} -> {self.pending} is in flight"
-        )
-        if header == "unpause":
-            assert self.state == states.PAUSED, f"UNPAUSE in {self.state}"
-            self.pending = states.RUNNING
-        elif header == "suspend":
-            assert self.state == states.PAUSED, f"SUSPEND in {self.state}"
-            self.pending = states.SUSPENDED
-        elif header == "resume":
-            assert self.state == states.SUSPENDED, f"RESUME in {self.state}"
-            self.pending = states.RESUMED
-
-    async def wait_until(self, state):
-        if self.pending is None:
-            reached = self.state
-        else:
-            reached, self.pending = self.pending, None
-            # RESUMED is reached on the way back to PAUSED.
-            self.state = (
-                self.states.PAUSED if reached is self.states.RESUMED else reached
-            )
-        assert state == reached, f"awaited {state}, the engine reached {reached}"
-
-
-@pytest.fixture
-def serving_worker(monkeypatch):
-    """A running engine on a real inference loop, driven through its client."""
-    from nemo_rl.models.generation.megatron.megatron_worker import (
-        MegatronGenerationRefitMixin,
-    )
-
-    class _Worker(MegatronGenerationRefitMixin, MegatronGenerationMixin):
-        pass
-
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: 0)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **k: None)
-    worker = object.__new__(_Worker)
-    worker._init_inference_engine_state()
-    worker.rank = 0
-    engine = _ControlSignalEngine()
-    worker.dynamic_inference_engine = engine
-    worker.inference_client = SimpleNamespace(
-        pause_engines=lambda: engine.signal("pause"),
-        unpause_engines=lambda: engine.signal("unpause"),
-        suspend_engines=lambda: engine.signal("suspend"),
-        resume_engines=lambda: engine.signal("resume"),
-    )
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    worker._inference_loop = loop
-    worker._inference_engine_initialized = True
-    worker._inference_engine_asleep = False
-    yield worker, engine
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join(timeout=5)
-    loop.close()
-
-
-@pytest.mark.mcore
-def test_failed_barrier_after_suspend_leaves_the_engine_asleep(
-    serving_worker, monkeypatch
-):
-    """The flag follows the engine, not the barrier that aligns the ranks."""
-    worker, engine = serving_worker
-
-    def failing_barrier(*args, **kwargs):
-        raise RuntimeError("barrier failed")
-
-    monkeypatch.setattr(torch.distributed, "barrier", failing_barrier)
-    with pytest.raises(RuntimeError, match="barrier failed"):
-        worker.suspend_for_refit()
-    assert engine.state == engine.states.SUSPENDED
-    assert worker._inference_engine_asleep
-
-    # The wake resumes the suspended engine.
-    monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **k: None)
-    worker.resume_after_refit()
-    assert engine.log == ["pause", "suspend", "resume", "unpause"]
-    assert engine.state == engine.states.RUNNING

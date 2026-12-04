@@ -33,7 +33,6 @@ from nemo_rl.models.generation.dynamo.managed_runtime import (
     frontend_argv,
     wait_for_engine_registrations,
 )
-from nemo_rl.models.generation.megatron.dynamo_config import MegatronDynamoCfg
 
 _MODULE = "nemo_rl.models.generation.dynamo.managed_runtime"
 
@@ -411,11 +410,14 @@ def test_frontends_spread_over_the_nodes_with_the_extra_environment(
     runtime = _runtime(
         True,
         num_frontends=3,
-        extra_env={"DYN_TCP_LISTEN_BACKLOG": "8192"},
+        extra_env={"DYN_TCP_LISTEN_BACKLOG": "8192", "POD_NAME": "extra-env-pod"},
     )
     runtime._manager_env = {"DYN_NAMESPACE": "nemo-rl-test"}
     # What the driver sets after init_ray() is only in its own environment.
     monkeypatch.setenv("VLLM_USE_FASTOKENS", "1")
+    # An excluded name stays out of the frontends' environment, even from extra_env.
+    monkeypatch.setenv("POD_NAME", "driver-pod")
+    monkeypatch.setenv("NRL_WORKER_ENV_EXCLUDE", "POD_NAME")
 
     node_a, node_b = "a" * 56, "b" * 56  # Ray node IDs are hex
     runtime._start_frontends([node_a, node_b])
@@ -436,6 +438,7 @@ def test_frontends_spread_over_the_nodes_with_the_extra_environment(
         assert started["env"]["DYN_NAMESPACE"] == "nemo-rl-test"
         assert started["env"]["VIRTUAL_ENV"] == "/venvs/vllm"
         assert started["env"]["VLLM_USE_FASTOKENS"] == "1"
+        assert "POD_NAME" not in started["env"]
         # The open-file limit a frontend had as the driver's child.
         assert started["env"]["DYN_FRONTEND_FD_LIMIT_TARGET"] == "65536"
         # The Ray cluster its chat engine reads token-capture prefixes through.
@@ -628,18 +631,6 @@ def test_shutdown_logs_the_kv_events_the_router_applied(
     )
 
 
-# The runtime reads only startup_timeout_s and frontend_args, so the Megatron
-# engines' dynamo_cfg serves it as well as the vLLM one above.
-def _megatron_runtime(**overrides) -> ManagedDynamoRuntime:
-    return ManagedDynamoRuntime(
-        dynamo_cfg=MegatronDynamoCfg(**overrides),
-        model_name="model",
-        frontend_python="/venvs/engine/bin/python",
-        ray_address="10.0.0.1:6379",
-        serves_chat=False,
-    )
-
-
 def _instance(component: str, instance_id: str, namespace: str = "ns") -> dict:
     return {
         "namespace": namespace,
@@ -657,7 +648,7 @@ _CHAT_OPTIONS = ChatProcessorOptions(
 )
 
 
-def _argv(cfg: MegatronDynamoCfg) -> list[str]:
+def _argv(cfg: DynamoCfg) -> list[str]:
     return frontend_argv(
         host="0.0.0.0",
         port=1313,
@@ -668,23 +659,25 @@ def _argv(cfg: MegatronDynamoCfg) -> list[str]:
 
 
 def test_frontend_argv_rejects_repeated_options() -> None:
-    cfg = MegatronDynamoCfg(
-        frontend_args={"extra_cli_args": ["--kv-overlap-score-weight=2"]}
+    cfg = DynamoCfg(
+        frontend_args=DynamoFrontendArgs(extra_cli_args=["--kv-overlap-score-weight=2"])
     )
     argv = _argv(cfg)
     assert argv[:4] == ["--http-host", "0.0.0.0", "--http-port", "1313"]
     assert "--router-mode" in argv and argv[-1] == "--kv-overlap-score-weight=2"
-    cfg = MegatronDynamoCfg(frontend_args={"extra_cli_args": ["--router_mode=kv"]})
+    cfg = DynamoCfg(
+        frontend_args=DynamoFrontendArgs(extra_cli_args=["--router_mode=kv"])
+    )
     with pytest.raises(ValueError, match="--router-mode is set by both"):
         _argv(cfg)
     # Spellings that differ only in "_" vs "-" are the same option.
-    cfg = MegatronDynamoCfg(
-        frontend_args={
-            "extra_cli_args": [
+    cfg = DynamoCfg(
+        frontend_args=DynamoFrontendArgs(
+            extra_cli_args=[
                 "--kv-overlap-score-weight=1",
                 "--kv_overlap_score_weight=2",
             ]
-        }
+        )
     )
     with pytest.raises(ValueError, match="--kv-overlap-score-weight is repeated"):
         _argv(cfg)
@@ -834,7 +827,7 @@ def test_wait_times_out_naming_what_is_missing(monkeypatch) -> None:
 def test_runtime_wait_takes_a_count_or_one_per_component(
     monkeypatch, expected_engines, components
 ) -> None:
-    runtime = _megatron_runtime(startup_timeout_s=7.0)
+    runtime = _runtime()
     runtime._frontend_urls = ["http://10.0.0.2:1313/v1", "http://10.0.0.3:1313/v1"]
     runtime._namespace = "ns"
     monkeypatch.setattr(runtime, "_assert_services_alive", lambda: None)
@@ -856,12 +849,12 @@ def test_runtime_wait_takes_a_count_or_one_per_component(
         "namespace": "ns",
         "expected_components": components,
         "model_name": "model",
-        "timeout_s": 7.0,
+        "timeout_s": 5,
     }
 
 
 def test_runtime_wait_checks_its_own_processes(monkeypatch) -> None:
-    runtime = _megatron_runtime()
+    runtime = _runtime()
     runtime._frontend_urls = ["http://10.0.0.2:1313/v1"]
     runtime._namespace = "ns"
     # No service process was started: the probe says so before any HTTP call.

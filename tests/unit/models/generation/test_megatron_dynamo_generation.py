@@ -16,6 +16,7 @@
 
 import asyncio
 import copy
+import inspect
 import pickle
 import threading
 from collections.abc import Iterator
@@ -25,19 +26,23 @@ from typing import Any
 import pytest
 import ray
 import torch
-from ray.exceptions import GetTimeoutError
+from ray.exceptions import GetTimeoutError, RayActorError
 
 import nemo_rl.models.generation.megatron.dynamo_generation as generation_module
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation import resolve_generation_class
+from nemo_rl.models.generation.dynamo.config import DynamoCfg, dynamo_enabled
 from nemo_rl.models.generation.megatron.dynamo_config import (
-    dynamo_enabled,
     engine_width,
-    megatron_dynamo_cfg,
+    role_overrides,
 )
 from nemo_rl.models.generation.megatron.dynamo_generation import (
-    MegatronDynamoEngine,
+    MegatronDynamoEngineHandle,
     MegatronDynamoGeneration,
+    engine_node_slots,
+)
+from nemo_rl.models.generation.megatron.dynamo_worker_mixin import (
+    MegatronDynamoGenerationMixin,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.weight_sync.membership import desired_membership
@@ -56,6 +61,8 @@ _IDS = ["prefill-0", "decode-0", "decode-1"]
 _SHORT = {"prefill-0": "p0", "decode-0": "d0", "decode-1": "d1"}
 _NAMES = list(_SHORT.values())
 _TIMEOUT_S = 600.0
+# dynamo_cfg.startup_timeout_s with the default config.
+_STARTUP_TIMEOUT_S = DynamoCfg().startup_timeout_s
 
 # The fakes the module under test is patched with; set by the ``env`` fixture.
 # Workers reach it by name so they stay picklable.
@@ -136,9 +143,22 @@ class _FakeCluster:
         self.log = env.log
         self.name = kwargs["name"].rsplit("_", 1)[-1]
         index = len(env.clusters)
-        (width,) = kwargs["bundle_ct_per_node_list"]
-        bundle_nodes = env.bundle_nodes.get(index, [env.nodes[index]] * width)
+        per_node = kwargs["bundle_ct_per_node_list"]
+        # One fake host per logical node; a one-node engine keeps env.nodes[index].
+        default = (
+            [env.nodes[index]] * per_node[0]
+            if len(per_node) == 1
+            else [
+                f"{env.nodes[index]}-n{node}"
+                for node, count in enumerate(per_node)
+                for _ in range(count)
+            ]
+        )
+        bundle_nodes = env.bundle_nodes.get(index, default)
         self.placement_group = _FakePlacementGroup(bundle_nodes)
+        # Set to a permutation to model a unified placement group, whose ranks
+        # take bundles in NVLink-sorted order rather than bundle order.
+        self._sorted_bundle_indices = env.sorted_bundle_indices.get(index)
         self.placement_policy_config = None
         self.log.append(f"cluster {self.name} up")
 
@@ -204,7 +224,9 @@ class _FakeEngine:
         self.faults: dict[str, object] = {}
         # Every method rank zero was called with, in call order.
         self.calls: list[str] = []
-        (width,) = kwargs["cluster"].kwargs["bundle_ct_per_node_list"]
+        # Rank zero's timeout_s per call, for the control calls that take one.
+        self.worker_timeouts: list[tuple[str, float | None]] = []
+        width = sum(kwargs["cluster"].kwargs["bundle_ct_per_node_list"])
         workers = [_FakeWorker(self.short, rank) for rank in range(width)]
         self.worker_group = SimpleNamespace(
             workers=workers,
@@ -225,6 +247,11 @@ class _FakeEngine:
             "attach_dynamo_events",
             "dynamo_endpoint_error",
         ):
+            # Bound to the real worker method, so a renamed argument fails here,
+            # at call time as with Ray; the fake's own failures stay on the ref.
+            inspect.signature(getattr(MegatronDynamoGenerationMixin, method)).bind(
+                None, **kwargs
+            )
             fault = self.faults.get(method)
             if fault == "hang":
                 return _Ref(hang=True)
@@ -236,6 +263,8 @@ class _FakeEngine:
                 return _Ref(error=error)
         if rank == 0:
             self.log.append(self._entry(method, kwargs))
+            if "timeout_s" in kwargs:
+                self.worker_timeouts.append((method, kwargs["timeout_s"]))
         fault = self.faults.get(method)
         if fault == "hang":
             return _Ref(hang=True)
@@ -264,13 +293,13 @@ class _FakeEngine:
         if method == "swap_weights_via_reshard":
             return f"{self.short}.swap(source={kwargs['is_source']})"
         if method in ("prepare_for_generation", "set_rollout_weight_version"):
-            (value,) = kwargs.values()
+            value = kwargs["tags"] if "tags" in kwargs else kwargs["version"]
             return f"{self.short}.{method}({value})"
         return f"{self.short}.{short[method]}"
 
     @property
     def role(self) -> str:
-        return self.kwargs["config"]["generation"]["_dynamo_role"]
+        return self.kwargs["config"]["generation"]["_disaggregation_role"]
 
     def _start_dynamo_endpoint(self, rank, **kwargs):
         """Rank zero's endpoint start: node-local ports, an owner for decode."""
@@ -369,6 +398,8 @@ class _Env:
         _STATE = self
         self.nodes = nodes
         self.bundle_nodes: dict[int, list[str]] = {}
+        # Cluster index -> rank-ordered bundle indices of a unified placement group.
+        self.sorted_bundle_indices: dict[int, list[int]] = {}
         self.log: list[str] = []
         self.clusters: list[_FakeCluster] = []
         # Every engine built, in completion order; ``engines`` is launch order.
@@ -403,6 +434,8 @@ class _Env:
             self.log.append(f"placement {cluster.name}")
 
         make_engine.init_cluster_placement_groups = init_cluster_placement_groups
+        # The real rank-to-bundle mapping, so the node check reads ranks in order.
+        make_engine._rank_placement = MegatronGeneration._rank_placement
 
         # The per-engine MegatronGeneration is looked up by name at build time.
         monkeypatch.setattr(generation_module, "MegatronGeneration", make_engine)
@@ -433,6 +466,7 @@ class _Env:
             port_range_low=None,
             port_range_high=None,
             node_resource_constraints=None,
+            segment_size=None,
         )
         cluster.update(cluster_overrides)
         generation = MegatronDynamoGeneration(
@@ -497,7 +531,7 @@ def _with_role(policy_config: dict, role: str) -> dict:
         "generation": {
             **policy_config["generation"],
             "dynamo": False,
-            "_dynamo_role": role,
+            "_disaggregation_role": role,
         },
     }
 
@@ -508,11 +542,7 @@ def _widths(width: int) -> dict[str, int]:
 
 
 def _with_layout(prefill: dict | None = None, decode: dict | None = None) -> dict:
-    generation = _megatron_config()
-    generation["dynamo_cfg"].update(
-        prefill_engine=prefill or {}, decode_engine=decode or {}
-    )
-    return generation
+    return _megatron_config(prefill_engine=prefill or {}, decode_engine=decode or {})
 
 
 # ---------------------------------------------------------------------------
@@ -523,12 +553,12 @@ def _with_layout(prefill: dict | None = None, decode: dict | None = None) -> dic
 def test_builds_one_cluster_and_engine_per_role(env):
     generation = env.generation()
 
-    records = generation.engine_records
-    assert [r.instance_id for r in records] == _IDS
-    assert [r.role for r in records] == _ROLES
-    assert [r.node_ip for r in records] == _NODES
-    assert all(r.world_size == 2 for r in records)
-    assert generation.engine_records is not generation.engine_records
+    handles = generation.engine_handles
+    assert [r.instance_id for r in handles] == _IDS
+    assert [r.role for r in handles] == _ROLES
+    assert [r.node_ip for r in handles] == _NODES
+    assert all(r.world_size == 2 for r in handles)
+    assert generation.engine_handles is not generation.engine_handles
     assert generation.shard_widths == (2, 2, 2)
     assert generation.inference_world_size == 6
     assert generation.get_inference_world_size() == 6
@@ -618,15 +648,15 @@ def _layout(engine_config: dict) -> tuple[int, int]:
     ids=["prefill_tp4", "decode_pp2"],
 )
 def test_each_role_builds_with_its_own_layout(env, prefill, decode, widths, layouts):
-    """Cluster width, record width and engine config follow the role."""
+    """Cluster width, handle width and engine config follow the role."""
     generation_config = _with_layout(prefill, decode)
     shared = {**MEGATRON_POLICY, "generation": generation_config}
     replica = widths["prefill"] + 2 * widths["decode"]
 
     generation = env.generation(generation_config, world_size=replica)
 
-    records = generation.engine_records
-    assert [r.world_size for r in records] == [widths[role] for role in _ROLES]
+    handles = generation.engine_handles
+    assert [r.world_size for r in handles] == [widths[role] for role in _ROLES]
     assert [c.kwargs["bundle_ct_per_node_list"] for c in env.clusters] == [
         [widths[role]] for role in _ROLES
     ]
@@ -640,34 +670,21 @@ def test_each_role_builds_with_its_own_layout(env, prefill, decode, widths, layo
         )
 
 
-@pytest.mark.parametrize(
-    ("mcore_generation_config", "overrides", "layout"),
-    [
-        # A null shared block is the policy layout plus the role's overrides.
-        (None, {"tensor_model_parallel_size": 4}, (4, 1)),
-        # Overrides win over the shared block's layout keys.
-        (
-            {"pipeline_model_parallel_size": 2},
-            {"tensor_model_parallel_size": 4},
-            (4, 2),
-        ),
-    ],
-    ids=["null_shared_block", "shared_block_present"],
-)
-def test_role_policy_config_merges_overrides_into_a_copy(
-    mcore_generation_config, overrides, layout
-):
+def test_role_policy_config_merges_overrides_into_a_copy():
+    """Overrides win over the shared block's layout keys."""
     generation = {
         **_megatron_config(),
-        "mcore_generation_config": mcore_generation_config,
+        "mcore_generation_config": {"pipeline_model_parallel_size": 2},
     }
     shared = {**MEGATRON_POLICY, "generation": generation}
     before = copy.deepcopy(shared)
 
-    merged = generation_module.role_policy_config(shared, "decode", overrides)
+    merged = generation_module.role_policy_config(
+        shared, "decode", {"tensor_model_parallel_size": 4}
+    )
 
-    assert _layout(merged) == layout
-    assert merged["generation"]["_dynamo_role"] == "decode"
+    assert _layout(merged) == (4, 2)
+    assert merged["generation"]["_disaggregation_role"] == "decode"
     assert shared == before
     assert merged["generation"] is not shared["generation"]
 
@@ -675,12 +692,13 @@ def test_role_policy_config_merges_overrides_into_a_copy(
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_prefill_max_requests_caps_only_prefill(role):
     generation = _megatron_config()
-    generation["mcore_generation_config"] = {"max_requests": 64}
-    generation["dynamo_cfg"]["prefill_engine"] = {"max_requests": 256}
+    generation["mcore_generation_config"].update(
+        max_requests=64, prefill_engine={"max_requests": 256}
+    )
     shared = {**MEGATRON_POLICY, "generation": generation}
 
     engine_config = generation_module.role_policy_config(
-        shared, role, megatron_dynamo_cfg(generation).role_overrides(role)
+        shared, role, role_overrides(generation, role)
     )
 
     expected = 256 if role == "prefill" else 64
@@ -696,11 +714,13 @@ def test_engine_config_builds_a_plain_engine_of_its_own_width(role):
     prefill/decode replica instead of its own width.
     """
     generation = _megatron_config()
-    generation["dynamo_cfg"]["prefill_engine"] = {"tensor_model_parallel_size": 4}
+    generation["mcore_generation_config"]["prefill_engine"] = {
+        "tensor_model_parallel_size": 4
+    }
     shared = {**MEGATRON_POLICY, "generation": generation}
 
     engine_config = generation_module.role_policy_config(
-        shared, role, megatron_dynamo_cfg(generation).role_overrides(role)
+        shared, role, role_overrides(generation, role)
     )
 
     assert not dynamo_enabled(engine_config["generation"])
@@ -712,28 +732,219 @@ def test_engine_config_builds_a_plain_engine_of_its_own_width(role):
 
 
 @pytest.mark.parametrize(
-    ("prefill", "decode", "world_size", "match"),
+    ("widths", "gpus_per_node", "nodes_per_segment", "slots"),
     [
+        # Sub-node engines share nodes in launch order.
+        pytest.param([4, 4, 4], 8, None, [[0], [0], [1]], id="uniform_4"),
+        pytest.param([4, 2, 2], 8, None, [[0], [0], [0]], id="mixed_fits_one_node"),
+        pytest.param([8, 4, 4], 8, None, [[0], [1], [1]], id="mixed_spills"),
+        # A later small engine fills a node an earlier one left part-empty.
+        pytest.param([6, 4, 2], 8, None, [[0], [1], [0]], id="fills_earlier_gap"),
+        # Sub-node engines go widest first: two TP 2 prefill and two TP 6
+        # decode engines fit two 8-GPU nodes, not three.
+        pytest.param([2, 2, 6, 6], 8, 1, [[0], [1], [0], [1]], id="small_widest_first"),
+        # ...but launch order when that ends lower: four [2, 3, 3] replicas
+        # fill two 16-GPU nodes exactly; widest first would need a third.
         pytest.param(
-            {"tensor_model_parallel_size": 16},
-            {"tensor_model_parallel_size": 16},
-            48,
-            "multi-node engines",
-            id="multi_node",
+            [2, 3, 3] * 4, 16, 1, [[0]] * 6 + [[1]] * 6, id="small_launch_order"
         ),
+        # A two-node TP 8 engine on 4-GPU nodes.
+        pytest.param([8, 4, 4], 4, None, [[0, 1], [2], [3]], id="two_node_tp8"),
+        # Wide engines take whole nodes; two replicas fit either order, so
+        # launch order wins.
         pytest.param(
-            {},
-            {"tensor_model_parallel_size": 16},
-            34,
-            r"decode engine spans 16 GPUs.*decode_engine",
-            id="named_role",
+            [16, 8, 8, 16, 8, 8],
+            4,
+            8,
+            [[0, 1, 2, 3], [4, 5], [6, 7], [8, 9, 10, 11], [12, 13], [14, 15]],
+            id="two_replicas",
+        ),
+        # Widest first strands one node here; launch order fits seven.
+        pytest.param(
+            [16, 16, 24], 8, 4, [[0, 1], [2, 3], [4, 5, 6]], id="wide_launch_order"
+        ),
+        # Wide engines are placed before sub-node ones, so a small engine
+        # launched first does not push a wide one off its node.
+        pytest.param([2, 8], 4, None, [[2], [0, 1]], id="wide_after_small"),
+        pytest.param([8, 2, 2], 4, None, [[0, 1], [2], [2]], id="small_after_wide"),
+        # A wide engine that would straddle a segment moves to the next one.
+        pytest.param([12, 8], 4, 4, [[0, 1, 2], [4, 5]], id="no_segment_straddle"),
+        # Segments as wide as the widest engine (its NVLink span): two TP 8
+        # prefill + TP 4 decode replicas fit six nodes, not seven.
+        pytest.param(
+            [8, 4, 8, 4], 4, 2, [[0, 1], [4], [2, 3], [5]], id="mixed_replicas"
         ),
     ],
 )
-def test_rejects_engines_wider_than_a_node(env, prefill, decode, world_size, match):
+def test_engine_node_slots(widths, gpus_per_node, nodes_per_segment, slots):
+    assert engine_node_slots(widths, gpus_per_node, nodes_per_segment) == slots
+
+
+@pytest.mark.parametrize(
+    ("widths", "gpus_per_node", "nodes_per_segment", "match"),
+    [
+        # TP 2 x PP 3 on 4-GPU nodes: wider than a node but not whole nodes.
+        pytest.param([6], 4, None, r"6 GPUs.*multiple of 4", id="partial_tail"),
+        pytest.param([12], 8, None, r"12 GPUs.*multiple of 8", id="not_whole_nodes"),
+        pytest.param([32], 4, 4, r"8 nodes.*segment of 4", id="wider_than_segment"),
+    ],
+)
+def test_engine_node_slots_rejects(widths, gpus_per_node, nodes_per_segment, match):
     with pytest.raises(ValueError, match=match):
-        env.generation(_with_layout(prefill, decode), world_size=world_size)
+        engine_node_slots(widths, gpus_per_node, nodes_per_segment)
+
+
+def _wide(env, **overrides):
+    """A 16-GPU prefill (TP 4 x PP 4) and two 8-GPU decodes (TP 4 x PP 2) on 4-GPU nodes."""
+    return env.generation(
+        _with_layout(
+            {"tensor_model_parallel_size": 4, "pipeline_model_parallel_size": 4},
+            {"tensor_model_parallel_size": 4, "pipeline_model_parallel_size": 2},
+        ),
+        world_size=32,
+        num_gpus_per_node=4,
+        **overrides,
+    )
+
+
+def test_engines_wider_than_a_node_take_whole_pinned_nodes(env):
+    pins = [{f"nvl-{i}": 0.001} for i in range(8)]
+    generation = _wide(env, segment_size=8, node_resource_constraints=pins)
+
+    assert [c.kwargs["bundle_ct_per_node_list"] for c in env.clusters] == [
+        [4, 4, 4, 4],
+        [4, 4],
+        [4, 4],
+    ]
+    assert [c.kwargs["node_resource_constraints"] for c in env.clusters] == [
+        pins[0:4],
+        pins[4:6],
+        pins[6:8],
+    ]
+    assert [r.world_size for r in generation.engine_handles] == [16, 8, 8]
+    # The refit offsets follow the engine widths, multi-node or not.
+    assert generation.engine_rank_offsets(8) == [8, 24, 32]
+
+
+def test_mixed_width_replicas_fit_segments_as_wide_as_the_widest_engine(env):
+    """Setup sizes node segments by the NVLink span, the widest engine (TP 8 =
+    two 4-GPU nodes); both replicas' engines fit the six pinned nodes."""
+    config = _megatron_config(
+        prefill_engine={"tensor_model_parallel_size": 8},
+        decode_engine={"tensor_model_parallel_size": 4},
+        disaggregation={
+            "enabled": True,
+            "num_prefill_engines": 1,
+            "num_decode_engines": 1,
+        },
+    )
+    span = MegatronGeneration.nvlink_domain_span(
+        {**MEGATRON_POLICY, "generation": config}  # type: ignore[arg-type]
+    )
+    assert span == 8
+    pins = [{f"nvl-{i}": 0.001} for i in range(6)]
+    env.nodes = [f"10.0.1.{i}" for i in range(4)]  # one host per engine
+    generation = env.generation(
+        config,
+        world_size=24,
+        num_gpus_per_node=4,
+        segment_size=span // 4,
+        node_resource_constraints=pins,
+    )
+
+    assert [c.kwargs["node_resource_constraints"] for c in env.clusters] == [
+        pins[0:2],
+        pins[4:5],
+        pins[2:4],
+        pins[5:6],
+    ]
+    assert [r.world_size for r in generation.engine_handles] == [8, 4, 8, 4]
+
+
+def test_engines_needing_more_nodes_than_pinned_are_refused(env):
+    """Refuse a fleet whose highest node index plus one exceeds its pins.
+
+    Three TP 12 decodes use nodes 0-8; three TP 8 prefills use [9, 10],
+    [12, 13] and [15, 16] (segments of three nodes), so 17 nodes versus 15
+    pins, though the last launched engine ends on node 8.
+    """
+    config = _megatron_config(
+        prefill_engine={"tensor_model_parallel_size": 8},
+        decode_engine={"tensor_model_parallel_size": 12},
+        disaggregation={
+            "enabled": True,
+            "num_prefill_engines": 1,
+            "num_decode_engines": 1,
+        },
+    )
+    pins = [{f"nvl-{i}": 0.001} for i in range(15)]
+    with pytest.raises(ValueError, match=r"tile 17 nodes .* than the 15 pinned"):
+        env.generation(
+            config,
+            world_size=60,
+            num_gpus_per_node=4,
+            segment_size=3,
+            node_resource_constraints=pins,
+        )
     assert env.log == []
+
+
+def test_engine_width_not_a_whole_number_of_nodes_names_the_role(env):
+    with pytest.raises(
+        ValueError,
+        match=r"12 GPUs.*multiple of 8.*mcore_generation_config\.decode_engine",
+    ):
+        env.generation(
+            _with_layout({}, {"tensor_model_parallel_size": 12}),
+            world_size=2 + 2 * 12,
+        )
+    assert env.log == []
+
+
+def test_engine_wider_than_a_pinned_segment_names_the_role(env):
+    pins = [{f"nvl-{i}": 0.001} for i in range(8)]
+    with pytest.raises(
+        ValueError,
+        match=r"4 nodes.*segment of 2.*mcore_generation_config\.prefill_engine",
+    ):
+        _wide(env, segment_size=2, node_resource_constraints=pins)
+    assert env.log == []
+
+
+def test_multi_node_engine_records_rank_zero_node(env):
+    generation = _wide(env)
+    assert [r.node_ip for r in generation.engine_handles] == [
+        f"{env.nodes[0]}-n0",
+        f"{env.nodes[1]}-n0",
+        f"{env.nodes[2]}-n0",
+    ]
+
+
+def test_multi_node_engine_with_a_node_split_across_hosts_is_rejected(env):
+    # Prefill's second node-sized block of ranks lands on two hosts.
+    env.bundle_nodes[0] = ["h0"] * 4 + ["h1", "h1", "h2", "h2"] + ["h3"] * 8
+    with pytest.raises(RuntimeError, match=r"prefill-0 ranks 4-7 span"):
+        _wide(env)
+    assert "cluster prefill-0 down" in env.log
+
+
+def test_multi_node_engine_reads_a_unified_placement_group_in_rank_order(env):
+    # Bundles alternate between hosts; the sorted indices put each host's
+    # bundles together, so rank order lands node by node and bundle order does not.
+    env.bundle_nodes[0] = ["h1", "h0", "h3", "h2"] * 4
+    # Rank r of node n sits on bundle 4 * r + host n's offset.
+    env.sorted_bundle_indices[0] = [
+        4 * rank + offset for offset in (1, 0, 3, 2) for rank in range(4)
+    ]
+    generation = _wide(env)
+    assert generation.engine_handles[0].node_ip == "h0"
+
+
+def test_multi_node_engine_on_too_few_hosts_is_rejected(env):
+    # 16 ranks packed onto 2 hosts instead of 4.
+    env.bundle_nodes[0] = ["h0"] * 8 + ["h1"] * 8
+    with pytest.raises(RuntimeError, match=r"prefill-0 .* 2 nodes, planned 4"):
+        _wide(env)
 
 
 _PINS = [{"nvl-a": 0.001}, {"nvl-b": 0.001}]
@@ -849,12 +1060,13 @@ def test_every_engine_is_built_at_once_in_the_refit_rank_order(monkeypatch):
         return engine
 
     build.init_cluster_placement_groups = placing
+    build._rank_placement = make_engine._rank_placement
     monkeypatch.setattr(generation_module, "MegatronGeneration", build)
     monkeypatch.setattr(generation_module, "cluster_node_ip", _Locating())
     try:
         generation = wide_env.generation(generation_config, world_size=_WIDE_FLEET)
-        assert [r.instance_id for r in generation.engine_records] == ids
-        assert [r.node_ip for r in generation.engine_records] == nodes
+        assert [h.instance_id for h in generation.engine_handles] == ids
+        assert [h.node_ip for h in generation.engine_handles] == nodes
     finally:
         wide_env.close()
 
@@ -875,17 +1087,17 @@ def test_a_failed_build_stops_every_engine_that_did_build(env, failed):
     assert env.runtimes == []
 
 
-def test_an_engine_whose_record_fails_is_stopped(env, monkeypatch):
+def test_an_engine_whose_handle_fails_is_stopped(env, monkeypatch):
     """An engine built but never registered is stopped before the error propagates."""
-    make_record = MegatronDynamoEngine.of
+    make_handle = MegatronDynamoEngineHandle.from_generation
 
-    def of(engine, **kwargs):
+    def from_generation(engine, **kwargs):
         if kwargs["instance_id"] == "decode-0":
-            raise RuntimeError("no record")
-        return make_record(engine, **kwargs)
+            raise RuntimeError("no handle")
+        return make_handle(engine, **kwargs)
 
-    monkeypatch.setattr(MegatronDynamoEngine, "of", of)
-    with pytest.raises(RuntimeError, match="no record"):
+    monkeypatch.setattr(MegatronDynamoEngineHandle, "from_generation", from_generation)
+    with pytest.raises(RuntimeError, match="no handle"):
         env.generation()
     assert [engine.name for engine in env.engines] == _IDS
     assert [engine.shutdown_calls for engine in env.engines] == [1, 1, 1]
@@ -893,7 +1105,7 @@ def test_an_engine_whose_record_fails_is_stopped(env, monkeypatch):
 
 def test_engine_split_across_nodes_is_rejected(env):
     env.bundle_nodes[1] = ["10.0.0.1", "10.0.0.2"]
-    with pytest.raises(RuntimeError, match=r"decode-0 spans multiple nodes"):
+    with pytest.raises(RuntimeError, match=r"decode-0 ranks 0-\d+ span multiple nodes"):
         env.generation()
     # Rejected while placing its cluster, before its workers exist; the
     # engines built next to it are stopped.
@@ -918,7 +1130,7 @@ def test_rejects_colocation_and_a_cluster_that_does_not_fit_the_replica(env):
         )
     generation_config = _megatron_config()
     generation_config["disaggregation"]["num_prefill_engines"] = 2
-    with pytest.raises(ValueError, match="not a multiple of one replica"):
+    with pytest.raises(ValueError, match="does not divide the 4 inference GPUs"):
         env.generation(generation_config, world_size=4)
     assert env.log == [] and env.runtimes == []
 
@@ -949,7 +1161,7 @@ def test_shutdown_stops_every_engine_at_once_then_the_clusters_and_the_runtime(e
     assert env.log[len(_IDS) :] == _CLUSTERS_DOWN + ["runtime down"]
     # Killing the workers ends the endpoints too: no worker call at shutdown.
     assert [engine.calls for engine in env.engines] == [[], [], []]
-    assert generation.engine_records == [] and generation.num_engines == 0
+    assert generation.engine_handles == [] and generation.num_engines == 0
     assert generation.expected_components() == {}
     env.log.clear()
     assert generation.shutdown() is True
@@ -981,7 +1193,7 @@ def _start_endpoints(generation) -> None:
         namespace="ns",
         engine_env={"ETCD_ENDPOINTS": "http://etcd:2379"},
         model_name="Qwen/Qwen3-0.6B",
-        timeout_s=_TIMEOUT_S,
+        timeout_s=_STARTUP_TIMEOUT_S,
     )
 
 
@@ -1169,16 +1381,16 @@ def test_pickled_copy_awaits_the_frontend_over_http(env, monkeypatch):
 _RESUMED = [f"{name}.resume" for name in _NAMES]
 
 
-def test_records_hold_only_worker_handles_never_the_generation(env):
+def test_handles_hold_only_worker_handles_never_the_generation(env):
     # A copy holding the MegatronGeneration would shut the engine down when it
     # is garbage collected; the refit path keeps only the workers' handles.
     generation = env.started()
-    for record, engine in zip(generation.engine_records, env.engines, strict=True):
-        assert isinstance(record, MegatronDynamoEngine)
+    for handle, engine in zip(generation.engine_handles, env.engines, strict=True):
+        assert isinstance(handle, MegatronDynamoEngineHandle)
         workers = engine.worker_group.workers
-        assert record.workers == tuple(workers)
-        assert record.leader is workers[0]
-    assert set(MegatronDynamoEngine.__dataclass_fields__) == {
+        assert handle.workers == tuple(workers)
+        assert handle.leader is workers[0]
+    assert set(MegatronDynamoEngineHandle.__dataclass_fields__) == {
         "role",
         "world_size",
         "instance_id",
@@ -1193,13 +1405,13 @@ def test_pickled_copy_drives_the_engines_but_owns_none(env):
 
     clone = pickle.loads(pickle.dumps(generation))
 
-    assert clone.is_client_copy and not generation.is_client_copy
-    # The records travel: plain fields as they were, the workers as handles.
-    assert [(r.role, r.instance_id, r.node_ip) for r in clone.engine_records] == [
-        (r.role, r.instance_id, r.node_ip) for r in generation.engine_records
+    assert clone._is_pickled_copy and not generation._is_pickled_copy
+    # The handles travel: plain fields as they were, the workers as handles.
+    assert [(r.role, r.instance_id, r.node_ip) for r in clone.engine_handles] == [
+        (r.role, r.instance_id, r.node_ip) for r in generation.engine_handles
     ]
-    assert [[(w.short, w.rank) for w in r.workers] for r in clone.engine_records] == [
-        [(w.short, w.rank) for w in r.workers] for r in generation.engine_records
+    assert [[(w.short, w.rank) for w in r.workers] for r in clone.engine_handles] == [
+        [(w.short, w.rank) for w in r.workers] for r in generation.engine_handles
     ]
     assert clone.shard_widths == (2, 2, 2)
     assert clone._engines == [] and clone._clusters == [] and clone._tokenizer is None
@@ -1244,12 +1456,7 @@ def test_collective_fans_out_in_record_order_with_rank_prefixes(
     shard_widths = (prefill_tp, 2, 2)
     assert generation.shard_widths == shard_widths
     assert generation.inference_world_size == sum(shard_widths)
-    full = generation.full_fleet_membership(train_world_size=8)
-    assert full.shard_prefixes == dict(enumerate(prefixes))
-    assert full.workers_per_shard == shard_widths
-    generation.check_full_fleet(full)
-    # The full fleet is the one membership set_refit_membership accepts.
-    generation.set_refit_membership(full)
+    assert generation.engine_rank_offsets(8) == [8 + prefix for prefix in prefixes]
 
     assert generation.prepare_refit_info({"w": ((1,), "float32")}) is None
     futures = generation.init_collective(
@@ -1269,9 +1476,9 @@ def test_collective_fans_out_in_record_order_with_rank_prefixes(
         + [f"{name}.update" for name in _NAMES]
         + [f"{name}.set_rollout_weight_version(3)" for name in _NAMES]
     )
-    # prepare_refit_info and set_rollout_weight_version wait without a
-    # deadline, as VllmGeneration's do.
-    assert env.ray.get_timeouts == [None] * (2 * len(_NAMES))
+    # prepare_refit_info and set_rollout_weight_version take no deadline of
+    # their own, as on the other generation backends.
+    assert env.refit_timeouts() == []
     with pytest.raises(ValueError, match=f"does not match expected {world_size}"):
         generation.init_collective("10.0.0.9", 1234, world_size - 1, train_world_size=8)
     with pytest.raises(ValueError, match="must not be None"):
@@ -1465,6 +1672,7 @@ def test_refit_sequence_suspends_every_engine_in_one_wave(env, monkeypatch):
     """The Megatron weight synchronizer's sequence, phase by phase."""
     generation = env.started()
     _log_waits(env, monkeypatch)
+    generation._dynamo_fleet_ready = True  # the first resume's startup is covered above
     log = env.log
     generation.suspend_for_refit()
     # Every suspend is sent before the first wait: no engine waits on another.
@@ -1487,17 +1695,25 @@ def test_refit_sequence_suspends_every_engine_in_one_wave(env, monkeypatch):
     generation.resume_after_refit()
     # Every resume is sent before the first wait, too.
     assert log[: 2 * len(_NAMES)] == _RESUMED + ["wait"] * len(_NAMES)
+    # No timeout_s: no deadline, as on MegatronGeneration.
+    assert env.ray.get_timeouts and env.refit_timeouts() == []
 
 
-def test_the_callers_timeout_bounds_every_refit_wait(env):
+def test_a_caller_timeout_bounds_every_wait_of_that_call(env):
     generation = env.started()
-    generation._dynamo_fleet_ready = True  # the readiness wait is covered above
+    generation._dynamo_fleet_ready = True  # the first resume's startup is covered above
     generation.suspend_for_refit(timeout_s=30.0)
-    generation.prepare_for_generation(tags=["weights"], timeout_s=30.0)
-    generation.resume_after_refit(timeout_s=30.0)
+    generation.prepare_for_generation(tags=["kv_cache"], timeout_s=20.0)
+    generation.resume_after_refit(timeout_s=10.0)
     timeouts = env.ray.get_timeouts
     assert len(timeouts) == 3 * len(_NAMES)
-    assert all(0 < t <= 30.0 for t in timeouts)
+    suspend, prepare, resume = (
+        timeouts[i : i + len(_NAMES)] for i in range(0, len(timeouts), len(_NAMES))
+    )
+    # One deadline per call: each later engine gets what the earlier ones left.
+    assert all(0 < t <= 30.0 for t in suspend) and suspend == sorted(suspend)[::-1]
+    assert all(0 < t <= 20.0 for t in prepare)
+    assert all(0 < t <= 10.0 for t in resume)
 
 
 @pytest.mark.parametrize("engine", ["p0", "d1"], ids=["prefill", "decode"])
@@ -1532,15 +1748,75 @@ def test_a_hung_engine_call_times_out_and_the_engines_are_resumed(env, monkeypat
 
     monkeypatch.setattr(env.ray, "get", get_that_waits_out)
     env.engine("d0").faults["suspend_for_refit"] = "hang"
-    with pytest.raises(GetTimeoutError) as caught:
+    with pytest.raises(
+        RuntimeError, match="suspend_for_refit on Megatron engine decode-0"
+    ) as caught:
+        generation.suspend_for_refit(timeout_s=0.5)
+    # Not a TimeoutError: the SingleController would take that for its own
+    # refit budget and drop the engine's name.
+    assert not isinstance(caught.value, TimeoutError)
+    assert isinstance(caught.value.__cause__, GetTimeoutError)
+    assert "suspend_for_refit failed on engine decode-0" in "".join(
+        caught.value.__notes__
+    )
+    assert [entry for entry in env.log if entry.endswith(".resume")] == [
+        f"{name}.resume" for name in _NAMES
+    ]
+    # The suspend and the restore after it share one deadline of timeout_s:
+    # the restore gets only what the suspend left, never a fresh budget.
+    timeouts = env.refit_timeouts()
+    # p0's and d0's suspend waits (d0 times out), then one resume wait per engine.
+    assert len(timeouts) == 2 + len(_NAMES)
+    assert all(t <= 0.5 for t in timeouts)
+    assert timeouts == sorted(timeouts)[::-1]
+
+
+def test_workers_get_the_callers_remaining_time(env):
+    """A stuck transition must give up on the worker too, or the resume queues behind it."""
+    generation = env.started()
+    generation.suspend_for_refit(timeout_s=30.0)
+    generation.prepare_for_generation(tags=["kv_cache"], timeout_s=20.0)
+    generation.resume_after_refit(timeout_s=10.0)
+    generation.suspend_for_refit()
+    for engine in env.engines:
+        (suspend, prepare, resume, unbounded) = engine.worker_timeouts
+        assert suspend[0] == "suspend_for_refit" and 0 < suspend[1] <= 30.0
+        assert prepare[0] == "prepare_for_generation" and 0 < prepare[1] <= 20.0
+        assert resume[0] == "resume_after_refit" and 0 < resume[1] <= 10.0
+        # No caller timeout: the workers wait as long as the transition takes.
+        assert unbounded == ("suspend_for_refit", None)
+
+
+def test_the_restore_after_a_failed_suspend_runs_unbounded_on_the_workers(env):
+    """This call stops waiting at the suspend's deadline; the workers finish the resume."""
+    generation = env.started()
+    env.engine("d0").faults["suspend_for_refit"] = "hang"
+    with pytest.raises(RuntimeError, match="suspend_for_refit"):
+        generation.suspend_for_refit(timeout_s=0.5)
+    for engine in env.engines:
+        assert engine.worker_timeouts[-1] == ("resume_after_refit", None)
+
+
+def test_a_restore_after_a_timed_out_suspend_is_reported_when_unconfirmed(env):
+    generation = env.started()
+    env.engine("d0").faults["suspend_for_refit"] = "hang"
+    env.engine("d0").faults["resume_after_refit"] = "hang"
+    with pytest.raises(RuntimeError, match="suspend_for_refit") as caught:
         generation.suspend_for_refit(timeout_s=0.5)
     notes = "".join(caught.value.__notes__)
-    assert "suspend_for_refit failed on engine decode-0" in notes
-    # The restore gets a fresh deadline of timeout_s, not what the suspend
-    # left (nothing), so every engine resumes.
-    assert "also failed" not in notes
-    assert [entry for entry in env.log if entry.endswith(".resume")] == _RESUMED
-    assert env.ray.get_timeouts == [0.5, 0.5] + [0.5] * len(_NAMES)
+    assert "resuming engines after the failed suspend also failed" in notes
+    assert "resume_after_refit on Megatron engine decode-0 did not finish" in notes
+
+
+def test_a_dead_engine_still_raises_ray_actor_error(env):
+    """The controller recovers from RayActorError, so its type is kept."""
+    generation = env.started()
+    env.engine("d1").faults["suspend_for_refit"] = RayActorError()
+    with pytest.raises(RayActorError) as caught:
+        generation.suspend_for_refit(timeout_s=5.0)
+    assert "suspend_for_refit failed on engine decode-1" in "".join(
+        caught.value.__notes__
+    )
 
 
 def test_failed_restore_is_reported_on_the_original_error(env):
@@ -1564,45 +1840,76 @@ def test_resume_attempts_every_engine_and_reports_all_failures(env):
     assert [entry for entry in env.log if entry.endswith(".resume")] == _RESUMED
 
 
-@pytest.mark.parametrize(
-    ("prefill_tp", "membership", "match"),
-    [
-        pytest.param(
-            2,
-            dict(absent_shards=[1], dp_size=3, total_gen_workers=6),
-            "fixed fleet",
-            id="partial",
-        ),
-        # An evenly sharded membership would start the decode engines at the
-        # wrong ranks next to a wider prefill engine.
-        pytest.param(
-            4,
-            dict(absent_shards=[], dp_size=3, total_gen_workers=6),
-            r"ranks \[4, 2, 2\]",
-            id="uniform_prefixes_against_mixed_widths",
-        ),
-        # Same prefixes but a width that is not the engine's is refused too.
-        pytest.param(
-            4,
-            dict(
-                absent_shards=[], dp_size=3, total_gen_workers=8, shard_widths=(4, 3, 1)
-            ),
-            "fixed fleet",
-            id="mismatched_widths",
-        ),
-    ],
-)
-def test_refit_membership_must_be_every_engine_in_order(
-    env, prefill_tp, membership, match
-):
+def _native(refit_backend: str, prefill_tp: int = 2) -> dict:
+    """A config whose engines refit through Megatron-Core's native path."""
+    generation = _with_layout({"tensor_model_parallel_size": prefill_tp})
+    generation["refit_transport"] = "mcore"
+    generation["mcore_generation_config"]["refit_backend"] = refit_backend
+    generation["mcore_generation_config"]["refit_execution_batch_bytes"] = None
+    return generation
+
+
+@pytest.mark.parametrize("refit_backend", ["gloo", "nccl"])
+@pytest.mark.parametrize("prefill_tp", [2, 4], ids=["uniform", "mixed"])
+def test_native_refit_fans_out_with_rank_offsets(env, prefill_tp, refit_backend):
     generation = env.started(
-        generation_config=_with_layout({"tensor_model_parallel_size": prefill_tp}),
-        world_size=prefill_tp + 4,
+        generation_config=_native(refit_backend, prefill_tp), world_size=prefill_tp + 4
     )
-    generation.check_full_fleet(generation.full_fleet_membership(train_world_size=8))
-    with pytest.raises(NotImplementedError, match=match):
+    assert generation.uses_native_refit
+    world_size = 8 + prefill_tp + 4
+    prefixes = (0, prefill_tp, prefill_tp + 2)
+
+    # No HF conversion tasks on the native path: nothing reaches an engine.
+    assert generation.prepare_refit_info(None) is None
+    assert env.log == []
+
+    futures = generation.init_collective(
+        "10.0.0.9", 1234, world_size, train_world_size=8
+    )
+    futures += generation.update_weights_from_collective()
+    # One future per rank of every engine, for the init and for the swap.
+    assert len(futures) == 2 * (prefill_tp + 4)
+    assert env.log == [
+        f"{name}.mcore_init(ws={world_size},off={8 + prefix},"
+        f"backend={refit_backend},batch=None)"
+        for name, prefix in zip(_NAMES, prefixes, strict=True)
+    ] + [f"{name}.swap(source=False)" for name in _NAMES]
+
+    # The native transfer cannot be aborted: a deadline is refused before any
+    # engine is entered.
+    env.log.clear()
+    with pytest.raises(NotImplementedError, match="cannot enforce a refit deadline"):
+        generation.update_weights_from_collective(refit_timeout_s=5.0)
+    assert env.log == []
+
+
+def test_rank_offsets_continue_across_replicas(env):
+    """A second replica's engines start after the first replica's, not at the trainers."""
+    env.nodes = ["10.0.0.1"] * 3 + ["10.0.0.2"] * 3
+    generation = env.started(
+        generation_config=_with_layout({"tensor_model_parallel_size": 4}),
+        world_size=16,
+    )
+    assert generation.shard_widths == (4, 2, 2, 4, 2, 2)
+    assert generation.engine_rank_offsets(8) == [8, 12, 14, 16, 20, 22]
+    # The offsets tile the generation block with no gap or overlap.
+    offsets = generation.engine_rank_offsets(8)
+    ends = [o + w for o, w in zip(offsets, generation.shard_widths, strict=True)]
+    assert offsets[1:] == ends[:-1] and ends[-1] == 8 + 16
+
+
+def test_refit_membership_must_be_every_engine(env):
+    generation = env.started()
+    generation.set_refit_membership(
+        desired_membership(
+            absent_shards=[], dp_size=3, total_gen_workers=6, train_world_size=8
+        )
+    )
+    with pytest.raises(NotImplementedError, match=r"fixed fleet.*got \[0, 2\]"):
         generation.set_refit_membership(
-            desired_membership(train_world_size=8, **membership)
+            desired_membership(
+                absent_shards=[1], dp_size=3, total_gen_workers=6, train_world_size=8
+            )
         )
 
 
@@ -1625,5 +1932,22 @@ def test_rollouts_are_not_served_yet(env):
 
     with pytest.raises(NotImplementedError, match="do not serve rollouts yet"):
         asyncio.run(collect())
-    with pytest.raises(NotImplementedError, match="NeMo-Gym"):
-        generation.setup_token_capture({}, "staging")  # type: ignore[arg-type]
+    # Called with every keyword setup passes, so a stale override with an
+    # older signature would raise TypeError instead of the refusal.
+    with pytest.raises(
+        NotImplementedError,
+        match="token_capture.enabled is not supported for MegatronDynamoGeneration",
+    ):
+        generation.setup_token_capture(
+            {},  # type: ignore[arg-type]
+            "staging",
+            capture_media=False,
+            media_family=None,
+            top_logprobs=0,
+            generation_prefix_cuts_enabled=False,
+            generation_cut_control_token=None,
+            generation_cut_control_timeout_s=None,
+            prefix_write_max_rows=1,
+            prefix_write_max_tokens=1,
+            prefix_read_max_rows=1,
+        )
