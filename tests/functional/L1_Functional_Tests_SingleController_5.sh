@@ -57,6 +57,9 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_con
 # The same active-decode recovery with MoE router replay, on a tiny random MoE:
 # each restored call must stage the routes it restored for training.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_router_replay_prefix_recovery_single_controller_1n2g.sh
+# Trainer initialized from checkpointing.pretrained_checkpoint (megatron_bridge,
+# then megatron_lm) holding weights that differ from policy.model_name's.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_megatron_mbridge_restore_single_controller.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then
