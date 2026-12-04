@@ -97,6 +97,8 @@ policy: &POLICY_BASE
 
     megatron_cfg: &MEGATRON_BASE
         enabled: false
+        restart_lr_warmup_steps: 0
+        restart_lr_warmup_start_lr: null
         checkpoint:
           async_save: false
           ckpt_assume_constant_structure: false

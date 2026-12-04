@@ -103,6 +103,8 @@ policy:
     - milestones: [20]
   megatron_cfg:
     enabled: true
+    restart_lr_warmup_steps: 0
+    restart_lr_warmup_start_lr: null
     env_vars:
       TORCH_CUDA_ARCH_LIST: "9.0"
     checkpoint:
