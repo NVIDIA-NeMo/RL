@@ -1,0 +1,53 @@
+# SingleController variant of grpo_rm_1B.yaml: rewards come from a reward-model
+# environment instead of the math verifier. Run with:
+# uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
+#
+# The reward model gets its own GPUs (env.reward_model.resources). On one node
+# they come out of cluster.gpus_per_node, next to the trainer and the
+# non-colocated generation GPUs; on more nodes the reward model takes whole nodes.
+defaults: grpo_math_1B_megatron_single_controller.yaml
+
+data:
+  default:
+    env_name: "reward_model"
+
+env:
+  reward_model:
+    processor: "math_hf_data_processor"
+    model_name: "Skywork/Skywork-Reward-V2-Qwen3-0.6B"
+    tokenizer:
+      name: ${env.reward_model.model_name}
+    precision: "bfloat16"
+    batch_size: ${policy.train_micro_batch_size}
+    checkpoint_path: null
+    max_model_len: 2048
+    offload_optimizer_for_logprob: false
+    resources:
+      gpus_per_node: 1
+      num_nodes: 1
+    # TODO: Mcore path support https://github.com/NVIDIA-NeMo/RL/issues/1154
+    automodel_cfg:
+      checkpoint:
+        model_save_format: "safetensors"
+        save_consolidated: "false"
+      enabled: true
+      sequence_parallel: false
+      tensor_parallel_size: 1
+      context_parallel_size: 1
+      pipeline_parallel_size: 1
+      custom_parallel_plan: null
+      cpu_offload: false
+      activation_checkpointing: false
+    reward_model_cfg:
+      enabled: true
+      reward_model_type: "bradley_terry"
+    dynamic_batching:
+      enabled: false
+    sequence_packing:
+      enabled: false
+    max_grad_norm: null
+
+cluster:
+  # One GPU each for training, generation and the reward model.
+  gpus_per_node: 3
+  num_nodes: 1
