@@ -36,6 +36,29 @@ type SelectionPolicy = Callable[
 ]
 
 
+def flatten_transition_snapshots(output: list[Any]) -> list[dict[str, Any]]:
+    """Merge transition snapshots into one item list, keeping each item ID once."""
+    items = []
+    seen = {}
+    for snapshot in output:
+        if not isinstance(snapshot, list):
+            raise ValueError("Malformed transition snapshot")
+        for item in snapshot:
+            if not isinstance(item, dict):
+                raise ValueError("Malformed ordinary output item")
+            identity = item.get("id")
+            if identity and identity in seen:
+                if item != seen[identity]:
+                    raise ValueError(
+                        "Snapshot reused an item ID with different content"
+                    )
+                continue
+            if identity:
+                seen[identity] = item
+            items.append(item)
+    return items
+
+
 def _output_items(
     result: dict[str, Any], *, captured_response_ids: set[str]
 ) -> tuple[list[dict[str, Any]], dict[int, str | None]]:
@@ -50,30 +73,13 @@ def _output_items(
     items = []
     terminals = {}
     for response in responses:
-        response_items = []
         output = response.get("output")
         if not isinstance(output, list):
             raise ValueError("Expected ordinary response output")
         if response.get("contains_transitions"):
-            seen = {}
-            for snapshot in output:
-                if not isinstance(snapshot, list):
-                    raise ValueError("Malformed transition snapshot")
-                for item in snapshot:
-                    if not isinstance(item, dict):
-                        raise ValueError("Malformed ordinary output item")
-                    identity = item.get("id")
-                    if identity and identity in seen:
-                        if item != seen[identity]:
-                            raise ValueError(
-                                "Snapshot reused an item ID with different content"
-                            )
-                        continue
-                    if identity:
-                        seen[identity] = item
-                    response_items.append(item)
+            response_items = flatten_transition_snapshots(output)
         else:
-            response_items.extend(output)
+            response_items = list(output)
         if any(not isinstance(item, dict) for item in response_items):
             raise ValueError("Malformed ordinary output item")
         authored = []

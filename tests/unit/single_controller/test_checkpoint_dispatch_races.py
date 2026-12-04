@@ -71,6 +71,7 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     write_gym_checkpoint_manifest,
 )
 from nemo_rl.experience.rollout_manager import (
+    RolloutManager,
     RolloutOutcome,
 )
 from nemo_rl.experience.rollout_recovery import (
@@ -213,7 +214,10 @@ class _PendingLedger:
             for group in self._groups
         ]
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(
+        self, *, exclude_group_ids: set[str] | None = None
+    ) -> dict[str, Any]:
+        excluded = exclude_group_ids or set()
         return {
             "schema_version": ROLLOUT_RECOVERY_SCHEMA_VERSION,
             "groups": [
@@ -231,6 +235,7 @@ class _PendingLedger:
                     "phase": ("reserved" if group.target_step is None else "admitted"),
                 }
                 for group in self._groups
+                if group.group_id not in excluded
             ],
         }
 
@@ -253,6 +258,13 @@ class _RecoveryRolloutManager:
     def __init__(self, ledger: RolloutRecoveryLedger) -> None:
         self.recovery_ledger = ledger
         self.recovered: list[tuple[str, int | None]] = []
+
+    # Snapshot and restore ask the manager for its multi-harness routes; this
+    # one has none, and refuses a checkpoint saved with some as the real one does.
+    def multi_harness_routes_state(self) -> None:
+        return None
+
+    require_unchanged_multi_harness = RolloutManager.require_unchanged_multi_harness
 
     async def complete_recovery(
         self,
@@ -300,6 +312,13 @@ class _BlockingRolloutManager:
 
     def set_weight_version(self, version: int) -> None:
         self.weight_version = version
+
+    # Snapshot and restore ask the manager for its multi-harness routes; this
+    # one has none, and refuses a checkpoint saved with some as the real one does.
+    def multi_harness_routes_state(self) -> None:
+        return None
+
+    require_unchanged_multi_harness = RolloutManager.require_unchanged_multi_harness
 
     def get_next_nemo_gym_task_index(self) -> int:
         return self.next_nemo_gym_task_index
@@ -1169,6 +1188,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
                         attempt.pop("logical_selection", None)
                         attempt.pop("gym_instance_id")
                         attempt.pop("gym_attempt")
+                        attempt.pop("environment_task_index")
         recovery_path = tmp_path / ROLLOUT_RECOVERY_STATE_FILENAME
         torch.save(saved_state, recovery_path)
         payload_sha256 = hashlib.sha256(recovery_path.read_bytes()).hexdigest()
@@ -1183,7 +1203,9 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
         controller._sampler = sampler
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
-            token_capture=SimpleNamespace(enabled=False, forest_training=False)
+            token_capture=SimpleNamespace(
+                enabled=False, forest=SimpleNamespace(enabled=False)
+            )
         )
         controller._resume = ResumeSource(
             path=str(tmp_path),
@@ -1316,7 +1338,9 @@ async def _turn_recovery_restart(
         manager=rollout_manager,
     )
     controller._master_config = SimpleNamespace(
-        token_capture=SimpleNamespace(enabled=False, forest_training=False)
+        token_capture=SimpleNamespace(
+            enabled=False, forest=SimpleNamespace(enabled=False)
+        )
     )
     # A rollout snapshot, which holds Gym state; a test of a trainer checkpoint
     # clears from_rollout_snapshot.
@@ -1658,7 +1682,9 @@ def test_recovery_readmits_one_reserved_batch_only_once(tmp_path) -> None:
         controller._sampler = sampler
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
-            token_capture=SimpleNamespace(enabled=False, forest_training=False)
+            token_capture=SimpleNamespace(
+                enabled=False, forest=SimpleNamespace(enabled=False)
+            )
         )
         controller._resume = ResumeSource(
             path=str(tmp_path),
@@ -1829,7 +1855,9 @@ def test_recovery_load_does_not_require_every_unfinished_group_to_fit_at_once(
         controller._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
-            token_capture=SimpleNamespace(enabled=False, forest_training=False)
+            token_capture=SimpleNamespace(
+                enabled=False, forest=SimpleNamespace(enabled=False)
+            )
         )
         controller._resume = ResumeSource(
             path=str(tmp_path),
@@ -2194,7 +2222,7 @@ def test_recovery_rejects_a_corrupt_ledger_sidecar(tmp_path) -> None:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     controller = object.__new__(controller_cls)
     controller._master_config = SimpleNamespace(
-        token_capture=SimpleNamespace(forest_training=False)
+        token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False))
     )
     controller._resume = ResumeSource(
         path=str(tmp_path),
@@ -2222,7 +2250,7 @@ def test_recovery_rejects_a_missing_advertised_ledger_sidecar(tmp_path) -> None:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     controller = object.__new__(controller_cls)
     controller._master_config = SimpleNamespace(
-        token_capture=SimpleNamespace(forest_training=False)
+        token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False))
     )
     controller._resume = ResumeSource(
         path=str(tmp_path),

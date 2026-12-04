@@ -80,12 +80,12 @@ grpo:
 - **`reward_shaping`**: When enabled, applies the overlong penalty mechanism described in the Reward Shaping section above. Responses whose total generated assistant-turn length exceeds `max_response_length - overlong_buffer_length` receive penalties proportional to their excess length, helping to reduce reward noise and stabilize training.
 
 > [!NOTE]
-> When dynamic sampling is enabled, monitor the `filtered_reward` metric to track the average reward of the prompts with std > 0.
+> When dynamic sampling is enabled, `reward` is the average reward of the prompts the step trains on (those with std > 0), so it can stay flat while the policy improves. Monitor `unfiltered_reward`, the average reward before filtering, to track progress. On the `run_grpo.py` loops it covers only the first `num_prompts_per_step * num_generations_per_prompt` generated rows of the step (the whole first generation batch when `batch_multiplier` is 1); the SingleController averages every generated group.
 
 > [!NOTE]
 > **Clip-Higher** and **Token-Level Policy Gradient Loss** are already supported in NeMo RL and can be configured through the `loss_fn` section of your experiment config:
 > - Set `ratio_clip_max` to enable Clip-Higher (e.g., `ratio_clip_max: 0.28`)
-> - Set `token_level_loss: true` to enable Token-Level Policy Gradient Loss (see [Loss Normalization](grpo.md#loss-normalization-token_level_loss) for what this changes and the tradeoff against sequence-level normalization)
+> - Set `normalization: global_token_mean` to enable Token-Level Policy Gradient Loss (see [Loss Normalization](grpo.md#loss-normalization) for what this changes and the tradeoff against sequence-level normalization)
 > 
 > See the full [DAPO example config](../../examples/configs/recipes/llm/dapo-qwen2.5-7b.v2.yaml) for reference.
 

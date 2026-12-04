@@ -25,6 +25,7 @@ import pytest
 
 from nemo_rl.environments.nemo_gym import NemoGym, _external_staging_backend
 from nemo_rl.experience.failures import GymTransportError
+from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
 
 # Receipt assembly imports nemo_gym at call time (resolve_terminal etc.), so
 # these tests must run in the Nemo_Gym shard, not the base-env Environments one.
@@ -65,6 +66,48 @@ def _capture_stream_env(
         run_examples=lambda **kwargs: [completed(row) for row in kwargs["examples"]]
     )
     return env, rows
+
+
+def test_the_skip_token_capture_key_matches_gym() -> None:
+    """RL copies Gym's key name, because the driver runs without nemo_gym; they must not drift."""
+    from nemo_gym.config import SKIP_TOKEN_CAPTURE_KEY_NAME
+
+    assert NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY == SKIP_TOKEN_CAPTURE_KEY_NAME
+
+
+def test_capture_stream_reads_no_manifest_for_a_rollout_rl_skipped() -> None:
+    gym_result = {"reward": 0.5, "response": {"output": []}}
+
+    async def completed(row: dict) -> tuple[dict, dict]:
+        return row, dict(gym_result)
+
+    env, rows = _capture_stream_env(False, completed)
+    rows[1][NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
+    rows[1]["_ng_rollout_id"] = "val-1"
+    receipt_rows: list[int] = []
+
+    async def postprocess(row: dict, result: dict) -> dict:
+        receipt_rows.append(row["_rowidx"])
+        return {"owner": row["_rowidx"], **result}
+
+    env._postprocess_receipt_mode = postprocess
+
+    async def collect() -> list:
+        return [item async for item in env.run_rollouts(rows, "test")]
+
+    results = {item[0]: item[2] for item in asyncio.run(collect())}
+
+    # Only the captured rollout's manifest is read; the other keeps its reward and text.
+    assert receipt_rows == [0]
+    assert results[0] == {"owner": 0, **gym_result, "attribution_key": "agent"}
+    assert results[1] == {
+        "message_log": [],
+        "input_message_log": [],
+        "full_result": gym_result,
+        "rollout_id": "val-1",
+        "receipt": None,
+        "attribution_key": "agent",
+    }
 
 
 @pytest.mark.parametrize("forest_training", [False, True])
@@ -391,6 +434,39 @@ def test_receipt_assembly_ignores_uncommitted_call_failures_off_the_terminal_cha
                 "model_call_id": "c3",
                 "reason": "request_finished_without_staged_coordinates",
             }
+        ],
+    }
+    receipt = env._assemble_receipt(
+        "r0", manifest, terminal_response_id="resp-c2", reward=1.0
+    )
+    assert receipt["capture_poisoned"] is False
+    assert receipt["failure_reason"] is None
+    assert receipt["terminal_model_call_id"] == "c2"
+
+
+def test_receipt_assembly_ignores_every_unserved_call_reason_gym_names() -> None:
+    """Gym lists the failure reasons of a call that served no completion in
+    ``UNSERVED_CALL_FAILURE_REASONS``, among them the inference engine's
+    refusal of a prompt that no longer fits the context window. No such call
+    can be a lineage parent, so none of these rows poisons the verified chain."""
+    # Deferred: collection also runs in shards without nemo_gym.
+    from nemo_gym.token_id_capture import (
+        ENGINE_REFUSED_CALL_REASON,
+        UNSERVED_CALL_FAILURE_REASONS,
+    )
+
+    # The engine's refusal stays under test whatever else the set holds.
+    assert ENGINE_REFUSED_CALL_REASON in UNSERVED_CALL_FAILURE_REASONS
+    env = _capture_env()
+    manifest = {
+        "capture_key": "r0",
+        "records": [
+            _manifest_record("c1"),
+            _manifest_record("c2", parent="c1"),
+        ],
+        "failures": [
+            {"model_call_id": f"unserved-{index}", "reason": reason}
+            for index, reason in enumerate(sorted(UNSERVED_CALL_FAILURE_REASONS))
         ],
     }
     receipt = env._assemble_receipt(
@@ -930,18 +1006,14 @@ def test_setup_nemo_gym_config_megatron_keeps_async_rollout_check_satisfied() ->
         ),
         # The frontend answers every request carrying bad_words with a 400.
         ({"extra_body": {"bad_words": ["x"]}}, "bad_words"),
-        # The frontend accepts stop_token_ids but drops it before our chat engine.
-        ({"extra_body": {"stop_token_ids": [7]}}, "stop_token_ids"),
         # Gym sends sampling_overrides keys on every request too.
         ({"sampling_overrides": {"bad_words": ["x"]}}, "sampling_overrides.bad_words"),
-        (
-            {"sampling_overrides": {"logprob_token_ids": [7]}},
-            "sampling_overrides.*logprob_token_ids",
-        ),
+        # The frontend hands vLLM's token-level fields to NeMo RL's chat engine.
+        ({"extra_body": {"stop_token_ids": [7]}}, None),
     ],
 )
 def test_gym_actor_config_dynamo_turns_on_gyms_dynamo_dialect(
-    vllm_model: dict, expected: dict | str
+    vllm_model: dict, expected: dict | str | None
 ) -> None:
     from responses_api_models.vllm_model.app import VLLMModelConfig
 
@@ -1014,6 +1086,8 @@ def test_gym_actor_config_dynamo_turns_on_gyms_dynamo_dialect(
     assert gym_model.dynamo_frontend is True
     # The frontend refuses reasoning under both of Gym's keys.
     assert gym_model.reasoning_field == "reasoning_content"
+    # One frontend: Gym keeps its unlimited connection retries.
+    assert "route_around_failing_endpoints" not in composed
     assert gym_model.chat_template_kwargs == expected
     assert "dynamo_dialect" not in gym_config
     # The user's overlay is left as written.

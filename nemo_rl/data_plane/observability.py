@@ -881,6 +881,44 @@ def cluster_step_metrics(
     return metrics
 
 
+def reduce_step_snapshots(
+    driver_client: Any,
+    snapshots: "list[dict[str, Any]]",
+    prev_cluster_snapshot: dict[str, Any],
+    step_time_s: float,
+    collect_ms: float,
+) -> tuple[dict[str, float], str, dict[str, Any]]:
+    """Reduce one step's snapshots to its data-plane cost and the scope it covers.
+
+    Reported as the cluster's or the driver's, never both, so there is a single
+    answer to "what did the data plane cost". The driver reading is taken every
+    step, even when the cluster view supersedes it, so that a step which falls
+    back after N cluster steps differences against last step rather than
+    reporting N steps' accumulated history as one.
+
+    Args:
+        driver_client: Metrics client that owns the driver's counters and baseline.
+        snapshots: This step's snapshots, the driver's first. Reading it closed
+            the driver's step window, so it is handed over rather than taken again.
+        prev_cluster_snapshot: The caller's cluster baseline from its last cluster step.
+        step_time_s: Step wall time, for the share of the step.
+        collect_ms: What collecting the snapshots cost, charged to the step.
+
+    Returns:
+        ``(metrics, scope, cluster_baseline)``: scope is ``"cluster"``, or
+        ``"driver"`` when only the driver's snapshot arrived; the baseline is
+        the one the caller keeps for its next call.
+    """
+    driver = driver_client.get_step_metrics(step_time_s, snapshots[0], collect_ms)
+    if len(snapshots) == 1:
+        return driver, "driver", prev_cluster_snapshot
+    merged = merge_snapshots(snapshots)
+    metrics = cluster_step_metrics(
+        merged, prev_cluster_snapshot, step_time_s, collect_ms
+    )
+    return metrics, "cluster", merged
+
+
 def _step_metrics(
     snap: dict[str, Any],
     prev: dict[str, Any],
@@ -1116,6 +1154,29 @@ def metrics_never_fail_the_step(step: int) -> Iterator[None]:
             )
 
 
+def backend_health_metrics(backend: str) -> tuple[str, dict[str, float]] | None:
+    """The backend's own counters for the driver to log every step, with their prefix.
+
+    Logged even with observability off, by the single controller:
+    a leak only shows over a long run, and the first SSD
+    spill (nixl) or offload round (Mooncake) of a run logs its one warning
+    from inside these readers. ``None`` for the simple backend or a process
+    without the backend's TQ client. Blocking (Mooncake reads the master's
+    ``/metrics`` over HTTP), so an async caller runs it in a thread.
+    """
+    if backend == "nixl":
+        from nemo_rl.data_plane.adapters.tq_nixl import unit_metrics
+
+        unit = unit_metrics()
+        return ("data_plane/nixl", unit) if unit else None
+    if backend == "mooncake_cpu":
+        from nemo_rl.data_plane.adapters.mooncake_ssd_offload import step_metrics
+
+        master = step_metrics()
+        return ("data_plane/mooncake", master) if master else None
+    return None
+
+
 def log_step_metrics(
     logger: Any, metrics: dict[str, float], step: int, scope: str
 ) -> None:
@@ -1261,13 +1322,6 @@ class DataPlaneStats:
     # unpacking runs inside the adapter's ``get_samples`` and is otherwise
     # billed as transport. Kept out of ``total_wall_ms`` so ``frac_of_step``
     # and ``percent_of_dataplane`` keep meaning time spent in the data plane.
-    #
-    # Same coverage gap as ``comm_volume`` and for the same reason: only a
-    # process that drains the codec timer reports its own pad cost, and the
-    # rollout actor is not on the policy worker group the fan-out reaches. So
-    # ``pack_ms`` omits ``kv_first_write``, the largest single pack in the job.
-    # The single-controller path has no fan-out at all, so there it is
-    # driver-only on both counters.
     pack_ms: float = 0.0
     unpack_ms: float = 0.0
     hash_verify: HashStats = field(default_factory=HashStats)

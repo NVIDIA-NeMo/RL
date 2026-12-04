@@ -40,6 +40,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     MasterConfig,
     RolloutCheckpointConfig,
+    RolloutRecoveryConfig,
     TokenCaptureConfig,
 )
 from nemo_rl.data import DataConfig
@@ -208,6 +209,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             "control_auth_token": "secret-one",
             "control_timeout_s": 60.0,
             "enabled": True,
+            "forest": {"enabled": False},
             "num_reassembler_workers": 2,
             "on_capture_failure": "continue",
             "staging_partition": "rollout_staging",
@@ -220,7 +222,13 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             checkpoint_dir="/run/one/checkpoints"
         ),
         "rollout_checkpointing": {"snapshot_attempt_interval_s": 120},
-        "rollout_recovery": {"target_level": "turn", "gym_prepare_timeout_s": 300.0},
+        "rollout_recovery": {
+            "target_level": "prefix",
+            "gym_prepare_timeout_s": 300.0,
+            "prefix_write_max_rows": 256,
+            "prefix_write_max_tokens": 4_194_304,
+            "prefix_read_max_rows": 256,
+        },
         "cluster": {"num_nodes": 2},
         "logger": LoggerConfig(log_dir="/run/one"),
     }
@@ -256,6 +264,9 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
         "rollout_recovery": {
             **base["rollout_recovery"],
             "gym_prepare_timeout_s": 900.0,
+            "prefix_write_max_rows": 64,
+            "prefix_write_max_tokens": 1_048_576,
+            "prefix_read_max_rows": 1,
         },
         "cluster": {"num_nodes": 8},
         "logger": LoggerConfig(log_dir="/run/two"),
@@ -368,6 +379,7 @@ def test_builtin_fingerprint_exclusions_reference_declared_config_fields() -> No
         ("policy", "generation"): _fields(VllmConfig),
         ("policy", "generation", "vllm_cfg"): _fields(VllmSpecificArgs),
         ("rollout_checkpointing",): _fields(RolloutCheckpointConfig),
+        ("rollout_recovery",): _fields(RolloutRecoveryConfig),
         ("token_capture",): _fields(TokenCaptureConfig),
     }
     for excluded_path in snapshot_manifest._BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS:
@@ -415,6 +427,7 @@ def test_bootstrap_fingerprint_rejects_rollout_semantic_changes(
         "grpo": {"num_generations_per_prompt": 4},
         "token_capture": {
             "enabled": True,
+            "forest": {"enabled": False},
             "mixed_weight_version_policy": "allow",
         },
         "async_rl": {"sampler": {"name": "windowed", "max_staleness_versions": 1}},
@@ -973,7 +986,7 @@ def test_manifest_rejects_dispatch_index_below_initial_state():
 
 def test_capture_bootstrap_uses_semantic_reward_settings(tmp_path: Path) -> None:
     base = {
-        "token_capture": {"enabled": True},
+        "token_capture": {"enabled": True, "forest": {"enabled": False}},
         "reward_penalties": {
             "penalize_unwanted_tokens": True,
             "token_ids": {"unwanted": [42, 7, 42]},
@@ -1031,7 +1044,11 @@ def test_capture_bootstrap_uses_semantic_reward_settings(tmp_path: Path) -> None
 
 
 def test_capture_bootstrap_normalizes_disabled_effort() -> None:
-    base = {"token_capture": {"enabled": True}, "reward_penalties": {}, "env": {}}
+    base = {
+        "token_capture": {"enabled": True, "forest": {"enabled": False}},
+        "reward_penalties": {},
+        "env": {},
+    }
     changed = {
         **base,
         "env": {
@@ -1041,6 +1058,35 @@ def test_capture_bootstrap_normalizes_disabled_effort() -> None:
     assert bootstrap_fingerprint(
         cast(Any, _DumpedConfig(base))
     ) == bootstrap_fingerprint(cast(Any, _DumpedConfig(changed)))
+
+
+@pytest.mark.parametrize("token_penalty", [False, True])
+def test_capture_bootstrap_compares_forest_penalty_scope_only_with_token_penalty(
+    token_penalty: bool,
+) -> None:
+    def fingerprint(scope: str) -> str:
+        return bootstrap_fingerprint(
+            cast(
+                Any,
+                _DumpedConfig(
+                    {
+                        "token_capture": {
+                            "enabled": True,
+                            "forest": {"enabled": True, "penalty_scope": scope},
+                        },
+                        "reward_penalties": {
+                            "penalize_unwanted_tokens": token_penalty,
+                            "token_ids": {"unwanted": [7]},
+                        },
+                        "env": {},
+                    }
+                ),
+            )
+        )
+
+    assert (
+        fingerprint("scored_segment") != fingerprint("all_segments")
+    ) is token_penalty
 
 
 @pytest.mark.parametrize("counter", [None, 0, 123])

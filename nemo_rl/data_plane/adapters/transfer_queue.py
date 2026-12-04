@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import psutil
+import ray
 import torch
 
 # Loading this loads mooncake, which snapshots MC_* on the way in. Configure the
@@ -66,6 +67,7 @@ from nemo_rl.data_plane.interfaces import (
     gdr_enabled,
     storage_unit_placement,
 )
+from nemo_rl.data_plane.local_disk import note_ssd_dir_fallback_once
 from nemo_rl.data_plane.schema import MICROBATCH_PADDED_FIELDS
 from nemo_rl.distributed.virtual_cluster import _reserve_data_plane_ports
 
@@ -268,7 +270,7 @@ class _StagingPoolRegistry:
 
     def _build(self, client: Any) -> _NativeStagingPool:
         # Deferred: mooncake.store is a compiled extension, absent without the wheel.
-        from mooncake.store import BufferPool  # pyrefly: ignore[import-error]
+        from mooncake.store import BufferPool  # pyrefly: ignore[missing-import]
 
         pool_bytes = self._n_slots * self._max_bytes
         if client.local_buffer_size < pool_bytes:
@@ -817,7 +819,6 @@ def _connect_existing_with_segment_size(segment_size: int) -> None:
     process only. ``tq.init()`` ignores any config once a controller exists,
     so the client is attached from a copy of the controller's config.
     """
-    import ray
     from transfer_queue import interface as tq_interface
 
     controller = ray.get_actor("TransferQueueController", namespace="transfer_queue")
@@ -1006,7 +1007,11 @@ def _init_tq(
             _pin_simple_storage_units(storage_unit_node_ids)
         ssd = simple_cfg.ssd_offload
         if ssd.enabled:
-            overlay["backend"]["SimpleStorage"]["ssd_offload"] = ssd.model_dump()
+            # TQ raises on an empty path: send the resolved folder.
+            overlay["backend"]["SimpleStorage"]["ssd_offload"] = {
+                **ssd.model_dump(),
+                "path": ssd.dir(),
+            }
     elif backend == "mooncake_cpu":
         # The mooncake-transfer-engine wheel ships `mooncake_master` at
         # <site-packages>/mooncake/, NOT on $PATH. TQ's
@@ -1054,11 +1059,13 @@ def _init_tq(
         _patch_mooncake_master_metrics_port(
             metrics_port, mooncake_ssd_offload.master_args(mooncake_cfg)
         )
+        metrics_url = f"http://{local_ip}:{metrics_port}/metrics"
         if mooncake_cfg.ssd_offload.enabled:
+            if mooncake_cfg.ssd_offload.path is None:
+                note_ssd_dir_fallback_once(LOGGER)
             # Stop the run if Mooncake ever deletes an SSD copy for space.
             mooncake_ssd_offload.watch_master_disk_evictions(
-                f"http://{local_ip}:{metrics_port}/metrics",
-                str(mooncake_cfg.ssd_offload.path),
+                metrics_url, mooncake_cfg.ssd_offload.dir()
             )
         overlay = {
             **controller_overlay,
@@ -1074,6 +1081,10 @@ def _init_tq(
                     # mooncake_master + the metadata server bind to.
                     "metadata_server": f"{local_ip}:{metadata_port}",
                     "master_server_address": f"{local_ip}:{master_port}",
+                    # Read by the single controller every step
+                    # (mooncake_ssd_offload.step_metrics) from whichever process
+                    # it runs in; every client gets this block from the controller.
+                    "metrics_url": metrics_url,
                     # Runtime mode derived from the existing trainer settings,
                     # not a second user-facing checkpoint switch.
                     "checkpoint": {"enabled": checkpointing},
@@ -1102,6 +1113,16 @@ def _init_tq(
         import nemo_rl.data_plane.adapters.tq_nixl  # noqa: F401
 
         nixl_cfg = backend_config(cfg)
+        if nixl_cfg.ssd.enabled and nixl_cfg.ssd.path is None:
+            note_ssd_dir_fallback_once(LOGGER)
+        if nixl_cfg.async_checkpoint:
+            # As configure_simple_checkpoint(), minus the unit patch: NixlStorageUnit
+            # has the capture methods built in.
+            from nemo_rl.data_plane.adapters.tq_controller_checkpoint import (
+                configure_controller_checkpoint,
+            )
+
+            configure_controller_checkpoint()
         block = nixl_cfg.model_dump()
         placement = block.pop("storage_unit_placement")
         if not block.get("node_ids"):
@@ -1116,6 +1137,9 @@ def _init_tq(
         raise ValueError(f"unknown TQ backend: {backend!r}")
 
     conf = OmegaConf.merge(base, overlay)
+    metrics_port = cfg.get("metrics_port")
+    if metrics_port is not None:
+        OmegaConf.update(conf, "metrics", {"enabled": True, "port": metrics_port})
 
     configure_controller_patch()
     # pyrefly: ignore  # bad-argument-type
@@ -1244,7 +1268,7 @@ class TQDataPlaneClient(DataPlaneClient):
         # — once tq.init/connect runs, Mooncake's engine.so reads the
         # env vars and they can't be changed. MC_TCP_BIND_ADDRESS is
         # needed in EVERY process that builds a TQ client (driver,
-        # SyncRolloutActor, every MegatronPolicyWorker rank): Mooncake
+        # every MegatronPolicyWorker rank): Mooncake
         # engine.so writes it into desc.ip_or_host_name, the address peers
         # receive from the metadata service. Without it, getifaddrs()[0]
         # picks usb0 (169.254.x APIPA) and peers fail to connect.
@@ -1306,8 +1330,9 @@ class TQDataPlaneClient(DataPlaneClient):
             _connect_existing_with_segment_size(segment_size)
         if self._gdr_requested and torch.cuda.is_initialized():
             _bind_mooncake_cuda_device()
-        # TQ has built this process's store by now; a no-op unless it owns memory.
-        mooncake_ssd_offload.require_offloading_store()
+        if cfg["backend"] == "mooncake_cpu":
+            # TQ has built this process's store by now; a no-op unless it owns memory.
+            mooncake_ssd_offload.require_offloading_store()
         self._poll_interval_s = cfg["claim_meta_poll_interval_s"]
         self._closed = False
         # TQ restore is non-transactional and requires a globally clean system.
@@ -1401,14 +1426,25 @@ class TQDataPlaneClient(DataPlaneClient):
         fields = [f for f in fields if f not in already]
         if not fields:
             return
+        self._mark_data_operation_started()
+        # Restored or shared partitions already have typed columns. A float
+        # placeholder would conflict with their live integer or boolean rows.
+        schema_key = (
+            f"__schema__:{partition_id}:{os.getpid()}:{id(self)}:{time.time_ns()}"
+        )
+        # The client rejects an empty key list. A missing unique key yields
+        # no rows while preserving the controller's registered field schema.
+        existing = tq.get_client().kv_retrieve_meta(
+            keys=[schema_key], partition_id=partition_id, create=False
+        )
+        already.update(existing.field_schema)
+        fields = [f for f in fields if f not in already]
+        if not fields:
+            return
         # Use a unique KV key instead of ``client.put``'s default row id
         # (``0@field`` at the Mooncake storage layer). Mooncake does not
         # support upsert, so repeated schema warmups can collide with
         # stale metadata from a previous registration.
-        self._mark_data_operation_started()
-        schema_key = (
-            f"__schema__:{partition_id}:{os.getpid()}:{id(self)}:{time.time_ns()}"
-        )
         dummy_td = TensorDict(
             {f: torch.zeros(1) for f in fields},
             batch_size=[1],
@@ -1619,10 +1655,12 @@ class TQDataPlaneClient(DataPlaneClient):
         return _from_wire(td)
 
     def list_sample_ids(self, partition_id: str) -> list[str]:
-        """List TQ keys in ``partition_id`` without fetching tensor payloads."""
+        """List TQ keys in ``partition_id`` without fetching payloads or tags."""
         self._mark_data_operation_started()
-        listing = tq.kv_list(partition_id=partition_id)
-        return sorted(listing.get(partition_id, {}).keys())
+        controller = ray.get_actor(
+            "TransferQueueController", namespace="transfer_queue"
+        )
+        return list(ray.get(controller.nrl_list_keys.remote(partition_id)))
 
     def clear_samples(self, sample_ids: list[str] | None, partition_id: str) -> None:
         cleared_via_none = sample_ids is None
@@ -1659,23 +1697,35 @@ class TQDataPlaneClient(DataPlaneClient):
         *,
         metadata: dict[str, Any] | None = None,
     ) -> CheckpointCapture | None:
-        if self._backend != "simple":
+        if self._backend not in ("simple", "nixl"):
             return None
-        simple_cfg = backend_config(self._cfg)
-        if not simple_cfg.async_checkpoint:
+        cfg = backend_config(self._cfg)
+        if not cfg.async_checkpoint:
             return None
-        # The capture implementation depends on pinned SimpleStorage internals.
-        from nemo_rl.data_plane.adapters.tq_simple_checkpoint import (
-            capture_simple_checkpoint,
-        )
-
         self._require_checkpointing_support()
         _connect_existing()
-        return capture_simple_checkpoint(
+        # Only the inputs differ: simple finds units by rank, nixl by directory.
+        if self._backend == "simple":
+            # The capture implementation depends on pinned SimpleStorage internals.
+            from nemo_rl.data_plane.adapters.tq_simple_checkpoint import (
+                capture_simple_checkpoint,
+            )
+
+            return capture_simple_checkpoint(
+                checkpoint_dir,
+                num_storage_units=cfg.num_storage_units,
+                metadata=metadata,
+                timeout_s=cfg.checkpoint_io_timeout_s,
+            )
+        from nemo_rl.data_plane.adapters.tq_nixl_checkpoint import (
+            capture_nixl_checkpoint,
+        )
+
+        return capture_nixl_checkpoint(
+            tq.get_client(),
             checkpoint_dir,
-            num_storage_units=simple_cfg.num_storage_units,
             metadata=metadata,
-            timeout_s=simple_cfg.checkpoint_io_timeout_s,
+            timeout_s=cfg.checkpoint_io_timeout_s,
         )
 
     def save_checkpoint(

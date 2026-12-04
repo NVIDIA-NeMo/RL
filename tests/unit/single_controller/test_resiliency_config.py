@@ -22,6 +22,7 @@ hour three of a run.
 
 import warnings
 from typing import get_args
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -36,16 +37,20 @@ from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     FleetHealthConfig,
+    ForestConfig,
     GenerationRouterConfig,
     MasterConfig,
     RefitActorConfig,
     RolloutFailureConfig,
     TokenCaptureConfig,
-    WatchdogConfig,
     logprob_passes_required,
     validate_single_controller_config,
 )
-from nemo_rl.algorithms.single_controller_utils.setup import _build_retry_policy
+from nemo_rl.algorithms.single_controller_utils.setup import (
+    _build_retry_policy,
+    setup_single_controller,
+)
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 
 
@@ -111,10 +116,10 @@ def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
 
 def test_single_forward_threshold_rejected_for_forest_training() -> None:
     cfg = _single_forward_config()
-    # enabled=True so the "forest_training requires token_capture.enabled"
+    # enabled=True so the "forest.enabled requires token_capture.enabled"
     # check cannot stand in for the in-loss rejection.
     cfg.token_capture = TokenCaptureConfig.model_construct(
-        enabled=True, forest_training=True
+        enabled=True, forest=ForestConfig(enabled=True)
     )
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
         validate_single_controller_config(cfg)
@@ -195,6 +200,19 @@ def test_refit_actor_rejected_with_non_nccl_refit_transport() -> None:
     cfg.policy["generation"]["refit_transport"] = "nixl"
     with pytest.raises(ValueError, match="NCCL refit transports"):
         validate_single_controller_config(cfg)
+
+
+def test_group_token_mean_requires_megatron_before_setup() -> None:
+    cfg = _master_config()
+    cfg.loss_fn.normalization = "group_token_mean"
+    cfg.policy["megatron_cfg"] = {"enabled": True}
+    validate_single_controller_config(cfg)
+    cfg.policy["megatron_cfg"]["enabled"] = False
+    # Missing setup fields must not hide this compatibility error.
+    with pytest.raises(
+        ValueError, match="group_token_mean requires SingleController GRPO"
+    ):
+        setup_single_controller(cfg, MagicMock(pad_token_id=0))
 
 
 class TestRolloutFailureValidation:

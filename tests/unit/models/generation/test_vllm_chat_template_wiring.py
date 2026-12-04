@@ -740,8 +740,10 @@ def test_capture_bypasses_upstream_route_encoding_without_changing_plain_request
             ]
 
 
-@pytest.mark.parametrize("capture_media", [False, True])
-def test_prefix_splice_remaps_image_once(monkeypatch, capture_media):
+@pytest.mark.parametrize(
+    "capture_media,empty_prefix", [(False, False), (True, False), (False, True)]
+)
+def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefix):
     """Captured and ordinary requests must use the same final image positions."""
 
     @dataclass(frozen=True)
@@ -825,7 +827,9 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media):
     renderer = renderers[0]
     renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
     renderer.model_config = SimpleNamespace(max_model_len=64)
-    request = SimpleNamespace(required_prefix_token_ids=[10, 77, 31, 2])
+    request = SimpleNamespace(
+        required_prefix_token_ids=[] if empty_prefix else [10, 77, 31, 2]
+    )
     request.model_copy = lambda **kwargs: request
     result = asyncio.run(
         renderer.preprocess_chat(
@@ -838,8 +842,12 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media):
     )
 
     engine_prompt = result[1][0]
-    assert engine_prompt["prompt_token_ids"] == final_tokens
-    assert engine_prompt["mm_placeholders"]["image"][0].offset == 5
+    assert engine_prompt["prompt_token_ids"] == (
+        template_tokens if empty_prefix else final_tokens
+    )
+    assert engine_prompt["mm_placeholders"]["image"][0].offset == (
+        4 if empty_prefix else 5
+    )
     if capture_media:
         assert captured[0].items[0].placeholder_offset == 5
 
@@ -975,18 +983,15 @@ def test_restored_call_reaches_the_engine_with_the_remaining_budget(
         "_resolve_admission_prefix",
         lambda self, admission: list(conversation),
     )
-    monkeypatch.setattr(
-        NoPrefixRecovery,
-        "resolve_restore",
-        lambda self, admission, prefix: (
-            admission,
-            _ResolvedGenerationCut(
-                snapshot=SimpleNamespace(token_ids_delta=delta, token_mask_delta=mask),
-                routed_experts=routes,
-                sampler_topk=sampler_topk,
-            ),
-        ),
-    )
+
+    async def resolve_restore(self, admission, prefix):
+        return admission, _ResolvedGenerationCut(
+            snapshot=SimpleNamespace(token_ids_delta=delta, token_mask_delta=mask),
+            routed_experts=routes,
+            sampler_topk=sampler_topk,
+        )
+
+    monkeypatch.setattr(NoPrefixRecovery, "resolve_restore", resolve_restore)
     begin = MagicMock()
     monkeypatch.setattr(VllmAsyncGenerationWorkerImpl, "_begin_request_capture", begin)
     renderers, _, _ = _build_server(monkeypatch, {}, app=app)
@@ -1064,3 +1069,353 @@ def test_setup_refuses_a_full_generator_without_the_restored_call_arguments():
 
     with pytest.raises(RuntimeError, match=r"no \['parser'\] parameter"):
         _full_generator_signature(renamed)
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("rewrite_history", [False, True])
+@pytest.mark.parametrize("render_only", [False, True])
+def test_system_suffix_checks_rendered_prefix_before_capture(
+    monkeypatch: pytest.MonkeyPatch, rewrite_history: bool, render_only: bool
+) -> None:
+    """A harmless history rewrite must root without rejecting the instruction."""
+    from nemo_gym.token_id_capture.replay import replay_context, summarize_replay
+    from nemo_gym.token_id_capture.staging.records import CaptureAdmission
+
+    history = [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    messages = history + [{"role": "system", "content": "budget"}]
+    full_tokens = (
+        [10, 88, 31, 2, 99, 2, 7] if rewrite_history else [10, 31, 2, 99, 2, 7]
+    )
+    admission = CaptureAdmission(
+        capture_key="attempt",
+        model_call_id="next",
+        mode="candidate",
+        parent_call_id="previous",
+        prev_len=4,
+        required_prefix_token_ids=[10, 77, 31, 2],
+        parent_chain_hash="a" * 64,
+        requires_empty_tool_content_equivalence=False,
+        candidate_replay=summarize_replay(
+            replay_context(history, render_digest="b" * 64)
+        ),
+        request_replay=replay_context(messages, render_digest="b" * 64),
+    )
+    renders = []
+
+    async def preprocess(self, *, messages, **kwargs):
+        renders.append(len(messages))
+        ids = full_tokens if len(messages) == 3 else [10, 31, 2]
+        return messages, [
+            {
+                "prompt_token_ids": list(ids),
+                "prompt": " ".join(message["content"] for message in messages),
+            }
+        ]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_media", False, raising=False
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl,
+        "_capture_admission",
+        lambda self, request: admission,
+    )
+    resolve = MagicMock(return_value=[10, 77, 31, 2])
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_resolve_admission_prefix", resolve
+    )
+    begin = MagicMock()
+    monkeypatch.setattr(VllmAsyncGenerationWorkerImpl, "_begin_request_capture", begin)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    renderer = renderers[0]
+    renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
+    renderer.model_config = SimpleNamespace(max_model_len=64)
+    request = SimpleNamespace(required_prefix_token_ids=None)
+    request.model_copy = lambda **kwargs: request
+    if render_only:
+        rendered = asyncio.run(
+            renderer._render_chat_call(request, messages, {}, admission=admission)
+        )
+        assert rendered.template_token_ids == full_tokens
+        assert rendered.admission.mode == ("text" if rewrite_history else "token_in")
+        assert (rendered.serving_admission is None) == rewrite_history
+        resolve.assert_not_called()
+    else:
+        result = asyncio.run(
+            renderer.preprocess_chat(request, messages, None, None, {})
+        )
+        expected = full_tokens if rewrite_history else [10, 77, 31, 2, 99, 2, 7]
+        assert result[1][0]["prompt_token_ids"] == expected
+        assert begin.call_args.kwargs["admission"].mode == (
+            "text" if rewrite_history else "token_in"
+        )
+        assert resolve.call_count == int(not rewrite_history)
+    assert renders == [3, 3, 2]
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("content_parts", [False, True])
+@pytest.mark.parametrize("assistant_tool_call", [False, True])
+@pytest.mark.parametrize("capture_mode", ["candidate", "token_in"])
+@pytest.mark.parametrize("template_behavior", ["preserve", "hoist", "drop", "no_text"])
+def test_late_system_message_reproduction(
+    monkeypatch: pytest.MonkeyPatch,
+    content_parts: bool,
+    assistant_tool_call: bool,
+    capture_mode: str,
+    template_behavior: str,
+) -> None:
+    """Reject template-incompatible instructions before any TQ read or capture."""
+    from nemo_gym.token_id_capture.replay import replay_context, summarize_replay
+    from nemo_gym.token_id_capture.staging.records import CaptureAdmission
+
+    from nemo_rl.models.generation.capture_context import SystemMessageReordered
+
+    assistant = {"role": "assistant", "content": "answer"}
+    if assistant_tool_call:
+        assistant = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tool-1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        }
+    history = [{"role": "user", "content": "task"}, assistant]
+    messages = history + [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "budget"}]
+            if content_parts
+            else "budget",
+        }
+    ]
+    captured = [10, 77, 31, 2]
+    rendered_history = [10, 31, 2]
+    full_tokens = {
+        "preserve": [10, 31, 2, 99, 2, 7],
+        "hoist": [99, 2, 10, 31, 2, 7],
+        "drop": [10, 31, 2, 7],
+        "no_text": [10, 31, 2, 99, 2, 7],
+    }[template_behavior]
+    admission = CaptureAdmission(
+        capture_key="attempt",
+        model_call_id="next",
+        mode=capture_mode,
+        parent_call_id="previous",
+        prev_len=len(captured),
+        required_prefix_token_ids=captured,
+        parent_chain_hash="a" * 64,
+        requires_empty_tool_content_equivalence=False
+        if capture_mode == "candidate"
+        else None,
+        candidate_replay=summarize_replay(
+            replay_context(history, render_digest="b" * 64)
+        )
+        if capture_mode == "candidate"
+        else None,
+        request_replay=replay_context(messages, render_digest="b" * 64)
+        if capture_mode == "candidate"
+        else None,
+    )
+
+    async def preprocess(self, *, messages, **kwargs):
+        ids = full_tokens if len(messages) == 3 else rendered_history
+        texts = []
+        for message in messages:
+            content = message.get("content") or ""
+            text = (
+                " ".join(part["text"] for part in content)
+                if isinstance(content, list)
+                else content
+            )
+            if message["role"] == "system":
+                if template_behavior == "drop":
+                    continue
+                if template_behavior == "hoist":
+                    texts.insert(0, text)
+                    continue
+            texts.append(text)
+        prompt = {"prompt_token_ids": list(ids)}
+        if template_behavior != "no_text":
+            prompt["prompt"] = " ".join(texts)
+        return messages, [prompt]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_media", False, raising=False
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl,
+        "_capture_admission",
+        lambda self, request: admission,
+    )
+    resolve = MagicMock(return_value=captured)
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_resolve_admission_prefix", resolve
+    )
+    begin = MagicMock()
+    monkeypatch.setattr(VllmAsyncGenerationWorkerImpl, "_begin_request_capture", begin)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    renderer = renderers[0]
+    renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
+    renderer.model_config = SimpleNamespace(max_model_len=64)
+    request = SimpleNamespace(required_prefix_token_ids=None)
+    request.model_copy = lambda **kwargs: request
+
+    original = deepcopy(messages)
+    if template_behavior != "preserve":
+        with pytest.raises(SystemMessageReordered) as exc:
+            asyncio.run(renderer.preprocess_chat(request, messages, None, None, {}))
+        abort = MagicMock(return_value=True)
+        failure = asyncio.run(
+            sys.modules[_PROMPT_AND_CAPTURE].abort_capture(
+                SimpleNamespace(_abort_request_capture=abort), request, exc.value
+            )
+        )
+        abort.assert_called_once_with(
+            request, reason="system_message_reordered", blocking=False
+        )
+        assert failure.status == 400
+        assert failure.param == "messages"
+        assert failure.code == failure.abort_reason == "system_message_reordered"
+        assert not failure.acknowledge
+        resolve.assert_not_called()
+        begin.assert_not_called()
+    else:
+        result = asyncio.run(
+            renderer.preprocess_chat(request, messages, None, None, {})
+        )
+        assert result[1][0]["prompt_token_ids"] == captured + [99, 2, 7]
+        assert begin.call_args.kwargs["admission"].mode == "token_in"
+        resolve.assert_called_once()
+    assert messages == original
+
+
+@pytest.mark.parametrize("anchor_role", [None, "user", "tool"])
+@pytest.mark.parametrize(
+    "probe_behavior", ["preserve", "no_text", "reverse", "duplicate"]
+)
+def test_system_suffix_probe_is_text_only_and_preserves_assistant(
+    monkeypatch: pytest.MonkeyPatch, anchor_role: str | None, probe_behavior: str
+) -> None:
+    from nemo_rl.models.generation.capture_context import SystemMessageReordered
+
+    assistant = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "<think>reason</think>answer"}],
+        "tool_calls": [
+            {
+                "id": "tool-1",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{}"},
+            }
+        ],
+    }
+    messages = (
+        []
+        if anchor_role is None
+        else [
+            {
+                "role": anchor_role,
+                "content": [
+                    {"type": "text", "text": "observation"},
+                    {"type": "image_url", "image_url": {"url": "must-not-fetch"}},
+                ],
+            }
+        ]
+    ) + [
+        assistant,
+        {"role": "system", "content": "budget"},
+        {"role": "system", "content": [{"type": "text", "text": "deadline"}]},
+    ]
+    original = deepcopy(messages)
+    seen = []
+
+    async def preprocess(self, *, request, messages, **kwargs):
+        seen.append(messages)
+        assert kwargs == {"default_template_kwargs": {"enable_thinking": False}}
+        assert messages[-3] == assistant
+        assert all(
+            part["type"] == "text"
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+        )
+        text = " ".join(
+            " ".join(part["text"] for part in message["content"])
+            if isinstance(message.get("content"), list)
+            else message.get("content", "")
+            for message in messages
+        )
+        if probe_behavior == "reverse":
+            text = " ".join(text.split()[::-1])
+        elif probe_behavior == "duplicate":
+            text += " " + text
+        return messages, [{} if probe_behavior == "no_text" else {"prompt": text}]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    request = SimpleNamespace(model_copy=lambda: SimpleNamespace())
+    coroutine = renderers[0]._check_system_suffix(
+        request, messages, {"default_template_kwargs": {"enable_thinking": False}}
+    )
+    if probe_behavior == "preserve":
+        asyncio.run(coroutine)
+    else:
+        with pytest.raises(SystemMessageReordered):
+            asyncio.run(coroutine)
+    assert len(seen) == 1
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "system", "content": "initial"}, {"role": "user", "content": "task"}],
+        [
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "observation"},
+        ],
+    ],
+)
+def test_no_system_suffix_needs_no_probe(
+    monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, Any]]
+) -> None:
+    async def must_not_render(*args, **kwargs):
+        raise AssertionError("ordinary messages must not trigger a diagnostic render")
+
+    monkeypatch.setattr(
+        _OnlineRenderer, "preprocess_chat", must_not_render, raising=False
+    )
+    renderers, _, _ = _build_server(monkeypatch, {})
+    asyncio.run(renderers[0]._check_system_suffix(SimpleNamespace(), messages, {}))
+
+
+def test_uncaptured_late_system_message_does_not_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = []
+
+    async def preprocess(self, *, request, messages, **kwargs):
+        seen.append(messages)
+        return messages, [{"prompt_token_ids": [10, 2, 99, 2]}]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    messages = [
+        {"role": "assistant", "content": "answer"},
+        {"role": "system", "content": "budget"},
+    ]
+    asyncio.run(
+        renderers[0]._render_chat_call(SimpleNamespace(), messages, {}, admission=None)
+    )
+    assert seen == [messages]
