@@ -86,7 +86,7 @@ def test_selection_restore_preserves_physical_row_cap(limit: int | None) -> None
 
 
 @pytest.mark.nemo_gym
-@pytest.mark.parametrize("version", [7, 8, 9])
+@pytest.mark.parametrize("version", [7, 8, 9, 10])
 def test_forest_recovery_upgrades_uncapped_selection(version: int) -> None:
     state = _forest_sealed_ledger().state_dict()
     state["schema_version"] = version

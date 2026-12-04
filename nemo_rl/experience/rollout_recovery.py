@@ -46,9 +46,9 @@ if TYPE_CHECKING:
     from nemo_rl.experience.rollout_reassembler import RolloutSelection
 
 # Version 9 adds each sealed attempt's ``failure_kind``. Older ledgers
-# predate it and load with ``failure_kind=None``. Version 10 adds the Forest
+# predate it and load with ``failure_kind=None``. Version 11 adds the Forest
 # selection's ``max_rows_per_rollout``; older selections load uncapped.
-ROLLOUT_RECOVERY_SCHEMA_VERSION = 10
+ROLLOUT_RECOVERY_SCHEMA_VERSION = 11
 # Schemas 2 to 5 predate turn-level recovery; they load through
 # _upgrade_pre_turn_recovery_groups.
 _PRE_TURN_RECOVERY_SCHEMA_VERSIONS = frozenset({2, 3, 4, 5})
@@ -58,6 +58,7 @@ SUPPORTED_ROLLOUT_RECOVERY_SCHEMA_VERSIONS = {
     7,
     8,
     9,
+    10,
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
 }
 ROLLOUT_RECOVERY_STATE_FILENAME = "rollout_recovery.pt"
@@ -2109,7 +2110,7 @@ class RolloutRecoveryLedger:
                         f"recovery attempt is missing logical_selection: gate_id={base_gate_id!r}"
                     )
                 selection_state = attempt_state.get("logical_selection")
-                if schema_version < 10 and isinstance(selection_state, dict):
+                if schema_version < 11 and isinstance(selection_state, dict):
                     selection_state = {
                         "max_rows_per_rollout": None,
                         **selection_state,
