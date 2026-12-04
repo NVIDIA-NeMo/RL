@@ -266,7 +266,7 @@ def verified_media_items(call: FetchedStagedCall) -> tuple[CapturedMediaItem, ..
     if bool(items) != call.media_present:
         raise MediaCaptureRejected("Media presence disagrees with captured occurrences")
     modalities = {item.modality for item in items}
-    if len(modalities) > 1 or call.media_has_frames != (modalities == {"video"}):
+    if call.media_has_frames != ("video" in modalities):
         raise MediaCaptureRejected(
             "Media frame flags disagree with captured occurrences"
         )
@@ -300,9 +300,11 @@ def verify_media_geometry(
         raise MediaCaptureRejected(
             "Media tensor geometry disagrees with captured occurrences"
         )
-    expected_frames = [
-        len(item.imgs_sizes) for item in items if item.modality == "video"
-    ]
+    expected_frames = (
+        [len(item.imgs_sizes) for item in items]
+        if any(item.modality == "video" for item in items)
+        else []
+    )
     actual_frames = media.num_frames.tolist() if media.num_frames is not None else []
     if actual_frames != expected_frames:
         raise MediaCaptureRejected(
@@ -500,10 +502,9 @@ def capture_processed_media(
             for span, item in zip(spans, items, strict=True)
         )
     occurrences.sort(key=lambda occurrence: occurrence[0])
-    if len({modality for _, modality, _, _ in occurrences}) > 1:
-        raise MediaCaptureRejected(
-            "Shared media capture currently requires image-only or video-only conversations"
-        )
+    has_video = any(occurrence[1] == "video" for occurrence in occurrences)
+    if has_video and media_family != "omni":
+        raise MediaCaptureRejected("Video capture requires the Omni processor")
     if occurrences and (patch_size is None or patch_size <= 0):
         raise MediaCaptureRejected("Media capture requires the model patch size")
     added, seen, packed, sizes_parts, frame_counts = [], [], [], [], []
@@ -650,14 +651,16 @@ def capture_processed_media(
                 "imgs": torch.cat(packed, dim=1),
                 "imgs_sizes": torch.cat(sizes_parts, dim=0),
             }
-            if occurrences[0][1] == "video":
+            if has_video:
                 full["num_frames"] = torch.tensor(frame_counts, dtype=torch.int32)
             # Existing TQ media bundles are ordered along the accepted chain.
             # Compare without concatenating another copy of historical pixels.
             offsets = {name: 0 for name in full}
             for part in retained_tensors:
                 for name, current in full.items():
-                    previous = getattr(part, name)
+                    previous = (
+                        part.frame_counts if name == "num_frames" else getattr(part, name)
+                    )
                     if previous is None:
                         raise MediaCaptureRejected(
                             "Retained media tensor fields changed"
@@ -696,7 +699,7 @@ def capture_processed_media(
                 "imgs": torch.cat(packed[new], dim=1),
                 "imgs_sizes": torch.cat(sizes_parts[new], dim=0),
             }
-            if occurrences[0][1] == "video":
+            if any(item.modality == "video" for item in added):
                 delta["num_frames"] = torch.tensor(frame_counts[new], dtype=torch.int32)
             tensors = {
                 name: tensor.detach().cpu().clone() for name, tensor in delta.items()
