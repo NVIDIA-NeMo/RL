@@ -472,6 +472,8 @@ class AdvantageComputer:
         if logical:
             validate_forest_estimator(self._advantage_estimator, is_ppo=cfg.is_ppo)
         input_fields = cfg.input_fields()
+        if meta.fields is not None and "is_placeholder" in meta.fields:
+            input_fields.append("is_placeholder")
         if logical and adv_cfg.prompt_ids_field not in input_fields:
             input_fields.append(adv_cfg.prompt_ids_field)
 
@@ -798,36 +800,43 @@ class AdvantageComputer:
                 malformed_thinking_advantage=cfg.algo.malformed_thinking_advantage,
             )
 
-        masking_stats = new_masking_stats_accumulator()
-        accumulate_masking_stats(
-            masking_stats,
-            prompt_ids=prompt_ids,
-            rewards=rewards,
-            sample_mask=sample_mask,
-            mask_sample=mask_sample,
-            truncated=truncated,
-            overlong_filtering=overlong_filtering,
-            pre_seq_error_sample_mask=pre_seq_error_sample_mask,
-            final_sample_mask=final_sample_mask,
-            baseline_mask=advantage_valid_mask,
-        )
-        rollout_stats = new_rollout_stats_accumulator()
-        accumulate_rollout_stats(
-            rollout_stats,
-            prompt_ids=prompt_ids,
-            rewards=rewards,
-            sample_mask=final_sample_mask,
-            token_mask=token_mask,
-            truncated=truncated,
-            # Optional: the seq_len metrics are skipped for a step whose rows
-            # carry no lengths.
-            seq_lens=(
-                tensor_field(data, INPUT_LENGTHS)
-                if INPUT_LENGTHS in data.keys()
-                else None
-            ),
-            baseline_mask=advantage_valid_mask,
-        )
+        masking_stats = rollout_stats = None
+        if not logical:
+            masking_stats = new_masking_stats_accumulator()
+            accumulate_masking_stats(
+                masking_stats,
+                prompt_ids=prompt_ids,
+                rewards=rewards,
+                sample_mask=sample_mask,
+                is_placeholder=(
+                    tensor_field(data, "is_placeholder")
+                    if "is_placeholder" in data.keys()
+                    else torch.zeros_like(sample_mask, dtype=torch.bool)
+                ),
+                mask_sample=mask_sample,
+                truncated=truncated,
+                overlong_filtering=overlong_filtering,
+                pre_seq_error_sample_mask=pre_seq_error_sample_mask,
+                final_sample_mask=final_sample_mask,
+                baseline_mask=advantage_valid_mask,
+            )
+            rollout_stats = new_rollout_stats_accumulator()
+            accumulate_rollout_stats(
+                rollout_stats,
+                prompt_ids=prompt_ids,
+                rewards=rewards,
+                sample_mask=final_sample_mask,
+                token_mask=token_mask,
+                truncated=truncated,
+                # Optional: the seq_len metrics are skipped for a step whose rows
+                # carry no lengths.
+                seq_lens=(
+                    tensor_field(data, INPUT_LENGTHS)
+                    if INPUT_LENGTHS in data.keys()
+                    else None
+                ),
+                baseline_mask=advantage_valid_mask,
+            )
         metric_rows = (
             owner_batch.representative_rows if owner_batch is not None else slice(None)
         )
@@ -949,6 +958,10 @@ class AdvantageComputer:
             opd_gap_sum=opd_gap_sum,
             train_data_dump_s=train_data_dump_s,
             train_data_dump_receipt=train_data_dump_receipt,
-            masking_stats=None if logical else stats_accumulator_to_rpc(masking_stats),
-            rollout_stats=None if logical else stats_accumulator_to_rpc(rollout_stats),
+            masking_stats=stats_accumulator_to_rpc(masking_stats)
+            if masking_stats is not None
+            else None,
+            rollout_stats=stats_accumulator_to_rpc(rollout_stats)
+            if rollout_stats is not None
+            else None,
         )

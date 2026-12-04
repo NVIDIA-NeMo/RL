@@ -56,6 +56,8 @@ default, leaves every code path exactly as before.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, Union
 
 from pydantic import (
@@ -71,6 +73,14 @@ from pydantic import (
 )
 
 ENV_MASK_SAMPLE_RULES_KEY = "mask_sample_rules"
+
+
+@dataclass
+class MaskRuleStepStats:
+    counts: dict[str, int] = dataclass_field(default_factory=dict)
+    reward_sums: dict[str, float] = dataclass_field(default_factory=dict)
+    any_count: int = 0
+    rollouts_seen: int = 0
 
 
 class MaskSampleRule(BaseModel, extra="forbid", frozen=True):
@@ -174,13 +184,8 @@ def copy_rule_fields(
         node[leaf] = value
 
 
-def mask_rule_step_metrics(
-    counts: Mapping[str, int],
-    rules: Sequence[MaskSampleRule],
-    *,
-    reward_sums: Mapping[str, float],
-    any_count: int,
-    rollouts_seen: int,
+def aggregate_mask_rule_metrics(
+    stats: MaskRuleStepStats, rules: Sequence[MaskSampleRule]
 ) -> dict[str, float]:
     """Step-level rule metrics, logged by the controller under ``train/``.
 
@@ -189,21 +194,23 @@ def mask_rule_step_metrics(
     (when it matched), plus ``mask_rules/any_count`` / ``mask_rules/any_frac``.
     Empty when no rules are configured or no rollout was seen.
     """
-    if not rules or rollouts_seen <= 0:
+    if not rules or stats.rollouts_seen <= 0:
         return {}
-    out: dict[str, float] = {"mask_rules/rollouts_seen": float(rollouts_seen)}
+    out: dict[str, float] = {"mask_rules/rollouts_seen": float(stats.rollouts_seen)}
     for rule in rules:
-        count = counts.get(rule.name, 0)
+        count = stats.counts.get(rule.name, 0)
         out[f"mask_rules/{rule.name}_count"] = float(count)
-        out[f"mask_rules/{rule.name}_frac"] = count / rollouts_seen
-        if count and rule.name in reward_sums:
-            out[f"mask_rules/{rule.name}_reward_mean"] = reward_sums[rule.name] / count
-    out["mask_rules/any_count"] = float(any_count)
-    out["mask_rules/any_frac"] = any_count / rollouts_seen
+        out[f"mask_rules/{rule.name}_frac"] = count / stats.rollouts_seen
+        if count and rule.name in stats.reward_sums:
+            out[f"mask_rules/{rule.name}_reward_mean"] = (
+                stats.reward_sums[rule.name] / count
+            )
+    out["mask_rules/any_count"] = float(stats.any_count)
+    out["mask_rules/any_frac"] = stats.any_count / stats.rollouts_seen
     return out
 
 
-def mask_rule_metrics(
+def calculate_mask_rule_metrics(
     counts: Mapping[str, int],
     rules: Sequence[MaskSampleRule],
     num_results: int,

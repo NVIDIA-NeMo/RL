@@ -1403,6 +1403,9 @@ class RolloutReassembler:
             "generation_logprobs": logprobs,
             "token_mask": token_mask,
             "sample_mask": sample_mask,
+            "is_placeholder": torch.tensor(
+                [not row.valid for row in rows], dtype=torch.bool
+            ),
             "prompt_ids_for_adv": prompt_ids_for_adv,
             "total_reward": rewards_t,
             MASK_SAMPLE: torch.tensor(mask_sample, dtype=torch.bool),

@@ -1497,6 +1497,44 @@ def test_request_override_applies_the_threshold_like_the_separate_pass(override)
 # ── grpo.masked_reward_policy ──────────────────────────────────────────────
 
 
+def test_infra_timeout_is_not_counted_as_a_placeholder() -> None:
+    meta = _meta_for_group_sizes([2])
+    rows = {
+        sid: {
+            "total_reward": torch.tensor(0.0),
+            "token_mask": torch.zeros(SEQ) if index == 0 else torch.ones(SEQ),
+            "sample_mask": torch.tensor(0.0),
+            "is_placeholder": torch.tensor(index == 0),
+            "mask_sample": torch.tensor(index == 1),
+            "truncated": torch.tensor(False),
+            "input_lengths": torch.tensor(SEQ),
+        }
+        for index, sid in enumerate(meta.sample_ids)
+    }
+    meta = meta.with_fields(list(rows[meta.sample_ids[0]]))
+    computer = AdvantageComputer(
+        _RowStore(rows),
+        config=_config(
+            algo=GRPOConfig(
+                num_generations_per_prompt=2,
+                seq_logprob_error_threshold=None,
+                masked_reward_policy="exclude_infra",
+            )
+        ),
+        advantage_estimator=_RecordingEstimator(),
+    )
+    outcome = asyncio.run(computer.run(AdvantageRequest(meta=meta)))
+    assert not outcome.has_valid_training_tokens
+    assert outcome.masking_stats is not None
+    masking = new_masking_stats_accumulator()
+    merge_stats_accumulator(masking, outcome.masking_stats)
+    metrics = reduce_masking_stats(masking)
+    assert metrics["masking/placeholder_rows"] == 1
+    assert metrics["masking/env_flag_rows"] == 1
+    assert metrics["masking/masked_rows"] == 1
+    assert metrics["masking/masked_frac"] == 1.0
+
+
 class _RecordingEstimator:
     """Records what the stage hands the estimator; returns zero advantages."""
 

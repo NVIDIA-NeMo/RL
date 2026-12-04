@@ -195,7 +195,7 @@ env:
 
 A rule matches when the dotted `field` exists and equals `equals` (type-strict for booleans). Rules apply after the `env.should_mask_flagged_samples` gate, so they are honored even when the environment's own flags are dropped. They require the NeMo-Gym rollout path; setup rejects them otherwise, and the legacy GRPO driver rejects them too.
 
-A masked row never contributes a gradient. `grpo.masked_reward_policy` decides whether its reward still votes in the group baseline/std: `include` (the default) keeps it, so a timed-out attempt still counts as a failure for its siblings; `exclude` drops it. Token-capture placeholders never vote.
+A masked row contributes no loss. By default, `grpo.masked_reward_policy: exclude_infra` also excludes an environment-flagged row's reward from the baseline unless its `failure_kind` is listed in `grpo.policy_failure_kinds`. See [Masked rewards in advantage statistics](grpo.md#masked-rewards-in-advantage-statistics) for all three policies. Token-capture placeholders never vote.
 
 Per-step metrics, logged under `train/`:
 

@@ -16,10 +16,11 @@ from __future__ import annotations
 import pytest
 
 from nemo_rl.experience.mask_sample_rules import (
+    MaskRuleStepStats,
     MaskSampleRule,
+    aggregate_mask_rule_metrics,
+    calculate_mask_rule_metrics,
     copy_rule_fields,
-    mask_rule_metrics,
-    mask_rule_step_metrics,
     matching_rules,
     parse_mask_sample_rules,
 )
@@ -120,9 +121,9 @@ def test_copied_rule_fields_match_like_the_full_response():
 
 def test_metrics_report_a_rate_for_every_configured_rule():
     rules = parse_mask_sample_rules({"mask_sample_rules": RULES_CFG})
-    assert mask_rule_metrics({}, (), 16) == {}
-    assert mask_rule_metrics({"eval_incomplete": 4}, rules, 0) == {}
-    assert mask_rule_metrics(
+    assert calculate_mask_rule_metrics({}, (), 16) == {}
+    assert calculate_mask_rule_metrics({"eval_incomplete": 4}, rules, 0) == {}
+    assert calculate_mask_rule_metrics(
         {"eval_incomplete": 4, "harness_unfinished": 1},
         rules,
         16,
@@ -133,7 +134,7 @@ def test_metrics_report_a_rate_for_every_configured_rule():
         "mask_rules/verify_status_rate": 0.0,
         "mask_rules/any_rate": 0.25,
     }
-    assert mask_rule_metrics({"eval_incomplete": 2}, rules, 8) == {
+    assert calculate_mask_rule_metrics({"eval_incomplete": 2}, rules, 8) == {
         "mask_rules/eval_incomplete_rate": 0.25,
         "mask_rules/harness_unfinished_rate": 0.0,
         "mask_rules/verify_status_rate": 0.0,
@@ -143,20 +144,16 @@ def test_metrics_report_a_rate_for_every_configured_rule():
 
 def test_step_metrics_report_counts_fracs_and_reward_means():
     rules = parse_mask_sample_rules({"mask_sample_rules": RULES_CFG})
-    assert (
-        mask_rule_step_metrics({}, (), reward_sums={}, any_count=0, rollouts_seen=512)
-        == {}
-    )
-    assert (
-        mask_rule_step_metrics({}, rules, reward_sums={}, any_count=0, rollouts_seen=0)
-        == {}
-    )
-    out = mask_rule_step_metrics(
-        {"eval_incomplete": 6, "harness_unfinished": 4},
+    assert aggregate_mask_rule_metrics(MaskRuleStepStats(rollouts_seen=512), ()) == {}
+    assert aggregate_mask_rule_metrics(MaskRuleStepStats(), rules) == {}
+    out = aggregate_mask_rule_metrics(
+        MaskRuleStepStats(
+            counts={"eval_incomplete": 6, "harness_unfinished": 4},
+            reward_sums={"eval_incomplete": 0.0, "harness_unfinished": 1.0},
+            any_count=9,
+            rollouts_seen=512,
+        ),
         rules,
-        reward_sums={"eval_incomplete": 0.0, "harness_unfinished": 1.0},
-        any_count=9,  # one rollout matched both rules
-        rollouts_seen=512,
     )
     assert out == {
         "mask_rules/rollouts_seen": 512.0,

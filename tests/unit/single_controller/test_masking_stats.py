@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 from nemo_rl.algorithms.single_controller_utils.masking_stats import (
@@ -45,6 +46,9 @@ def test_breakdown_counts_every_mask_source_once():
         prompt_ids=prompt_ids,
         rewards=rewards,
         sample_mask=sample_mask,
+        is_placeholder=torch.tensor(
+            [False, False, False, True, False, False, False, False]
+        ),
         mask_sample=mask_sample,
         truncated=truncated,
         overlong_filtering=True,
@@ -84,6 +88,7 @@ def test_truncation_only_counts_as_masked_when_filtering_is_on():
         prompt_ids=torch.tensor([1, 1]),
         rewards=torch.tensor([1.0, 0.0]),
         sample_mask=torch.ones(2),
+        is_placeholder=torch.zeros(2, dtype=torch.bool),
         mask_sample=torch.zeros(2, dtype=torch.bool),
         truncated=torch.tensor([True, False]),
     )
@@ -113,6 +118,7 @@ def test_reasons_follow_per_row_overlong_and_the_seq_error_mask():
         prompt_ids=torch.tensor([1, 1, 1, 1]),
         rewards=torch.zeros(4),
         sample_mask=torch.ones(4),
+        is_placeholder=torch.zeros(4, dtype=torch.bool),
         mask_sample=torch.zeros(4, dtype=torch.bool),
         truncated=torch.tensor([True, True, False, False]),
         overlong_filtering=torch.tensor([True, False, False, False]),
@@ -138,6 +144,7 @@ def test_groups_with_fewer_than_two_trained_rows_and_multi_chunk_ids():
             prompt_ids=pid,
             rewards=torch.zeros(3),
             sample_mask=torch.ones(3),
+            is_placeholder=torch.zeros(3, dtype=torch.bool),
             mask_sample=torch.tensor([False, True, True]),
             truncated=torch.zeros(3, dtype=torch.bool),
             overlong_filtering=False,
@@ -149,3 +156,27 @@ def test_groups_with_fewer_than_two_trained_rows_and_multi_chunk_ids():
     # Two chunks of different prompt widths -> two groups; the first has one trained row.
     assert out["masking/groups"] == 2 and out["masking/groups_lt2_trained_frac"] == 0.5
     assert reduce_masking_stats(new_masking_stats_accumulator()) == {}
+
+
+@pytest.mark.parametrize("overlong", [False, True])
+def test_overlapping_flags_and_zero_weight_rows(overlong: bool) -> None:
+    acc = new_masking_stats_accumulator()
+    accumulate_masking_stats(
+        acc,
+        prompt_ids=torch.tensor([1, 1, 1]),
+        rewards=torch.zeros(3),
+        sample_mask=torch.tensor([1.0, 0.0, 0.0]),
+        is_placeholder=torch.tensor([False, False, True]),
+        mask_sample=torch.ones(3, dtype=torch.bool),
+        truncated=torch.ones(3, dtype=torch.bool),
+        overlong_filtering=overlong,
+        pre_seq_error_sample_mask=torch.zeros(3),
+        final_sample_mask=torch.zeros(3),
+        baseline_mask=torch.zeros(3),
+    )
+    metrics = reduce_masking_stats(acc)
+    assert metrics["masking/placeholder_rows"] == 1
+    assert metrics["masking/env_flag_rows"] == 2
+    assert metrics["masking/masked_rows"] == 2
+    assert metrics["masking/masked_frac"] == 1.0
+    assert metrics["masking/truncated_masked_rows"] == int(overlong)

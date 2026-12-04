@@ -18,7 +18,7 @@ import asyncio
 import math
 from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -474,7 +474,17 @@ def test_filter_metric_counts_owners_not_segments_or_padding(
         # Match the finalizer's environment-mask field on execution padding.
         data["mask_sample"][-1] = True
     ctrl = _controller(meta, data)
-    asyncio.run(ctrl._advantage_stage(meta))
+    with (
+        patch(
+            "nemo_rl.algorithms.single_controller_utils.advantage_stage.accumulate_masking_stats"
+        ) as masking,
+        patch(
+            "nemo_rl.algorithms.single_controller_utils.advantage_stage.accumulate_rollout_stats"
+        ) as rollouts,
+    ):
+        asyncio.run(ctrl._advantage_stage(meta))
+    masking.assert_not_called()
+    rollouts.assert_not_called()
     assert ctrl._step_log_dict["num_mask_sample_filtered"] == [expected_count]
     # Per-row reason counts would count segments and padding, so none are kept.
     assert ctrl._step_log_dict["sample_mask_metrics"] == []

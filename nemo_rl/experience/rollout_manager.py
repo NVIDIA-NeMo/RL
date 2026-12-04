@@ -97,9 +97,10 @@ from nemo_rl.experience.interfaces import (
     PromptGroupRecord,
 )
 from nemo_rl.experience.mask_sample_rules import (
+    MaskRuleStepStats,
     MaskSampleRule,
-    mask_rule_metrics,
-    mask_rule_step_metrics,
+    aggregate_mask_rule_metrics,
+    calculate_mask_rule_metrics,
     matching_rules,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
@@ -1129,10 +1130,7 @@ class AsyncNemoGymRolloutImpl:
         self._mask_sample_rules = tuple(mask_sample_rules)
         # Rule hits since the last pop_mask_rule_metrics(). Unlike the per-group
         # rollout_metrics, these also count groups that are filtered or retried.
-        self._mask_rule_step_counts: dict[str, int] = {}
-        self._mask_rule_step_reward_sums: dict[str, float] = {}
-        self._mask_rule_step_any = 0
-        self._mask_rule_step_seen = 0
+        self._mask_rule_step_stats = MaskRuleStepStats()
         self._log_full_result_tables = log_full_result_tables
         self._reward_penalty_config = reward_penalty_config
         self._forest_training = forest_training
@@ -1945,7 +1943,7 @@ class AsyncNemoGymRolloutImpl:
             )
             mask_rule_counts, mask_rule_any_count = mask_rule_stats
             rollout_metrics.update(
-                mask_rule_metrics(
+                calculate_mask_rule_metrics(
                     mask_rule_counts,
                     self._mask_sample_rules,
                     len(completed_results),
@@ -2064,14 +2062,14 @@ class AsyncNemoGymRolloutImpl:
         if record_rule_hits and self._mask_sample_rules:
             # Only the group-level conversion records, so the streamed per-row
             # conversion of the same result does not double count.
-            self._mask_rule_step_seen += len(results)
-            self._mask_rule_step_any += mask_rule_any_count
+            self._mask_rule_step_stats.rollouts_seen += len(results)
+            self._mask_rule_step_stats.any_count += mask_rule_any_count
             for name, count in mask_rule_counts.items():
-                self._mask_rule_step_counts[name] = (
-                    self._mask_rule_step_counts.get(name, 0) + count
+                self._mask_rule_step_stats.counts[name] = (
+                    self._mask_rule_step_stats.counts.get(name, 0) + count
                 )
-                self._mask_rule_step_reward_sums[name] = (
-                    self._mask_rule_step_reward_sums.get(name, 0.0)
+                self._mask_rule_step_stats.reward_sums[name] = (
+                    self._mask_rule_step_stats.reward_sums.get(name, 0.0)
                     + mask_rule_reward_sums.get(name, 0.0)
                 )
 
@@ -2134,17 +2132,10 @@ class AsyncNemoGymRolloutImpl:
 
     def pop_mask_rule_metrics(self) -> dict[str, float]:
         """Drain the step-level env.mask_sample_rules hits as ``mask_rules/*`` metrics."""
-        out = mask_rule_step_metrics(
-            self._mask_rule_step_counts,
-            self._mask_sample_rules,
-            reward_sums=self._mask_rule_step_reward_sums,
-            any_count=self._mask_rule_step_any,
-            rollouts_seen=self._mask_rule_step_seen,
+        out = aggregate_mask_rule_metrics(
+            self._mask_rule_step_stats, self._mask_sample_rules
         )
-        self._mask_rule_step_counts = {}
-        self._mask_rule_step_reward_sums = {}
-        self._mask_rule_step_any = 0
-        self._mask_rule_step_seen = 0
+        self._mask_rule_step_stats = MaskRuleStepStats()
         return out
 
     def _compute_reward_penalty_metrics(

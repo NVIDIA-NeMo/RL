@@ -170,3 +170,19 @@ def test_chunks_accumulate_across_calls_and_empty_is_empty():
         empty, prompt_ids=[1, 1], rewards=[1, 0], sample_mask=[0, 0], gen_tokens=[2, 4]
     )
     assert reduce_rollout_stats(empty) == {}
+
+
+def test_identical_fractional_rewards_are_not_mixed() -> None:
+    acc = new_rollout_stats_accumulator()
+    _fill(
+        acc,
+        prompt_ids=[1] * 8,
+        rewards=[0.3] * 8,
+        sample_mask=[1] * 8,
+        gen_tokens=[2] * 8,
+    )
+    out = reduce_rollout_stats(acc)
+    assert out["groups/mixed_count"] == 0
+    assert out["groups/mixed_frac"] == 0
+    assert out["groups/zero_advantage_sample_frac"] == 1
+    assert math.isclose(out["groups/reward_std_mean"], 0.0, abs_tol=1e-7)

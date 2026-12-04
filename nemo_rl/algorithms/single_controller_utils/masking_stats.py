@@ -15,18 +15,18 @@
 
 Accumulated once per advantage-stage chunk from the masks that stage already
 holds, reduced once per step. Counts are rows (samples); ``*_frac`` values are
-over the rows the finalizer delivered with tokens (``sample_mask > 0``), so
+over the non-placeholder rows delivered by the finalizer, so
 placeholder rows are reported but do not dilute the fractions.
 
 * ``masking/rows``: rows in the step's batches (incl. placeholders).
-* ``masking/placeholder_rows``: finalizer placeholders (rejected captures,
-  ``sample_mask`` 0); never trained, never in the baseline.
+* ``masking/placeholder_rows``: explicitly marked finalizer placeholders
+  (rejected captures); never trained, never in the baseline.
 * ``masking/env_flag_rows`` / ``_frac``: rows flagged ``mask_sample`` by the
   environment or by ``env.mask_sample_rules``.
 * ``masking/truncated_rows`` / ``_frac``: rows whose sequence hit the length
   limit, whether or not ``grpo.overlong_filtering`` (or the row's
   ``grpo.agent_overrides`` entry) masks them; ``masking/truncated_masked_rows``:
-  those actually masked for it (and not already env-flagged).
+  eligible rows masked by overlong filtering, before environment flags.
 * ``masking/seq_logprob_error_rows``: rows the sequence-logprob-error check
   dropped after the other masks.
 * ``masking/masked_rows`` / ``masked_frac``: rows with tokens that ended up
@@ -35,7 +35,7 @@ placeholder rows are reported but do not dilute the fractions.
   ``trained_frac``: rows that train.
 * ``masking/baseline_rows``: rows whose reward enters the group baseline/std;
   ``masking/reinstated_rows``: masked rows that still vote there, which
-  ``grpo.masked_reward_policy: include`` (the default) allows.
+  ``grpo.masked_reward_policy: include`` allows.
 * ``masking/reward_mean_{trained,env_flag,truncated,masked}``: mean reward of
   each population, omitted when the population is empty, so the effect of
   masking on the reward signal is visible.
@@ -56,9 +56,7 @@ import torch
 MASKING_STATS_KEYS: tuple[str, ...] = (
     "group_ids",
     "rewards",
-    # sample_mask per row, but not under that name: the accumulator crosses
-    # the advantage-actor RPC and rpc_guard rejects column names as dict keys.
-    "delivered",
+    "placeholders",
     "env_flag",
     "truncated",
     "truncated_masked",
@@ -78,6 +76,7 @@ def accumulate_masking_stats(
     prompt_ids: torch.Tensor,
     rewards: torch.Tensor,
     sample_mask: torch.Tensor,
+    is_placeholder: torch.Tensor,
     mask_sample: torch.Tensor,
     truncated: torch.Tensor,
     overlong_filtering: bool | torch.Tensor,
@@ -101,11 +100,12 @@ def accumulate_masking_stats(
     trunc = truncated.detach().bool().reshape(batch)
     acc["group_ids"].append(local_groups.reshape(batch).long().cpu() + offset)
     acc["rewards"].append(rewards.detach().float().reshape(batch).cpu())
-    acc["delivered"].append(sample_mask.detach().float().reshape(batch).cpu())
+    acc["placeholders"].append(is_placeholder.detach().bool().reshape(batch).cpu())
     acc["env_flag"].append(env_flag.cpu())
     acc["truncated"].append(trunc.cpu())
     overlong = torch.as_tensor(overlong_filtering, dtype=torch.bool).cpu()
-    acc["truncated_masked"].append(trunc.cpu() & ~env_flag.cpu() & overlong)
+    eligible = sample_mask.detach().reshape(batch).cpu() > 0
+    acc["truncated_masked"].append(eligible & trunc.cpu() & overlong)
     acc["seq_error_dropped"].append(
         (
             (pre_seq_error_sample_mask.detach().reshape(batch) > 0)
@@ -125,7 +125,7 @@ def reduce_masking_stats(acc: dict[str, list[torch.Tensor]]) -> dict[str, float]
     if not acc.get("rewards"):
         return {}
     rewards = torch.cat(acc["rewards"])
-    has_tokens = torch.cat(acc["delivered"]) > 0
+    has_tokens = ~torch.cat(acc["placeholders"])
     env_flag = torch.cat(acc["env_flag"]) & has_tokens
     truncated = torch.cat(acc["truncated"]) & has_tokens
     truncated_masked = torch.cat(acc["truncated_masked"]) & has_tokens

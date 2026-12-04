@@ -50,7 +50,7 @@ mask_sample, overlong filter, sequence-logprob-error masking) are excluded
 from every per-sample statistic, matching what the advantage estimator trains
 on. The ``groups/*`` block is computed over the rows the estimator's
 baseline/std saw instead (``baseline_mask``), which ``grpo.masked_reward_policy``
-selects: under ``include`` (the default) masked rows with a nonzero dataset
+selects: under ``include`` masked rows with a nonzero dataset
 weight vote too.
 
 Statistics are per physical row, so these metrics are not emitted under Forest
@@ -272,11 +272,12 @@ def reduce_rollout_stats(
     num_groups = int(group_index.max()) + 1
     counts = torch.bincount(group_index, minlength=num_groups).float()
     sums = torch.bincount(group_index, weights=rewards, minlength=num_groups)
-    sums_sq = torch.bincount(
-        group_index, weights=rewards * rewards, minlength=num_groups
-    )
     means = sums / counts
-    variances = (sums_sq / counts - means * means).clamp_min(0.0)
+    centered = rewards - means[group_index]
+    variances = (
+        torch.bincount(group_index, weights=centered.square(), minlength=num_groups)
+        / counts
+    )
     stds = variances.sqrt()
     group_min = torch.full((num_groups,), float("inf")).scatter_reduce(
         0, group_index, rewards, reduce="amin"
@@ -285,7 +286,7 @@ def reduce_rollout_stats(
         0, group_index, rewards, reduce="amax"
     )
     multi = counts >= 2
-    mixed = multi & (stds > 1e-6)
+    mixed = multi & (group_min != group_max)
     all_pass = multi & (group_min >= _PASS_THRESHOLD)
     all_fail = multi & (group_max < _PASS_THRESHOLD)
     num_multi = int(multi.sum())
