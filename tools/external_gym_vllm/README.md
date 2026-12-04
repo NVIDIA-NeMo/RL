@@ -148,6 +148,7 @@ Each pool container must provide:
 - the `ray` command on `PATH`.
 
 `serve_vllm_on_ray.py` loads NeMo RL's vLLM compatibility patch module directly from the matching source checkout and applies it before importing the vLLM API server. This avoids importing NeMo RL's policy modules and training dependency stack into a purpose-built serving container. If the source checkout is not available, the wrapper falls back to the installed `nemo_rl` package.
+The wrapper skips the Nemotron VL vision refit patches. A pool server loads its weights from the checkpoint and is never refit, and those patches fail on a vLLM source they do not know, so a pool image can pin a different vLLM version than NeMo RL.
 `CONTAINER` must provide `EXTERNAL_VLLM_LB_PYTHON` with `aiohttp` installed.
 
 ### Persistent compile caches for NeMo RL workers
