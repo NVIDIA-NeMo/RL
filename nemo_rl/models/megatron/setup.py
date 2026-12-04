@@ -2150,6 +2150,7 @@ def _create_checkpoint_config(
             call-site default. When a field (or the whole block) is absent, Megatron
             Bridge's own ``CheckpointConfig`` default applies, so ``async_save``
             falls back to synchronous save for configs that don't set it.
+            ``load_optim: false`` resumes the weights with a fresh optimizer.
     """
     cfg = ckpt_cfg or {}
 
@@ -2157,7 +2158,11 @@ def _create_checkpoint_config(
         save_interval=100,
         save=weights_path,
         load=weights_path,
-        load_optim=optimizer_path is not None,
+        # ``load_optim: false`` resumes the weights with a fresh optimizer and LR
+        # scheduler. Megatron keys saved param groups by max_lr/min_lr, so a run
+        # that continues another run's weights at a different LR cannot load its
+        # optimizer state.
+        load_optim=optimizer_path is not None and cfg.get("load_optim", True),
         pretrained_checkpoint=pretrained_path,
         fully_parallel_save=True,
         fully_parallel_load=True,
