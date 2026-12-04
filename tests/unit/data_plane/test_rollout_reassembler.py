@@ -103,6 +103,7 @@ def partitions(tq_client):
             "generation_logprobs",
             "token_mask",
             "sample_mask",
+            "is_placeholder",
             "prompt_ids_for_adv",
             "total_reward",
             "mask_sample",

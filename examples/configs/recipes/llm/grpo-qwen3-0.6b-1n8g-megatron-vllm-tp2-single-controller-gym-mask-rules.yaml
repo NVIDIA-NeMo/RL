@@ -11,7 +11,8 @@ policy:
     vllm_kwargs:
       max_num_seqs: 128
 token_capture:
-  forest_training: false
+  forest:
+    enabled: false
 env:
   mask_sample_rules:
     - name: output_limit

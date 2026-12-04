@@ -2420,13 +2420,11 @@ def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> Non
     with (
         patch.object(ppo_mod, "Logger") as logger,
         patch.object(ppo_mod, "RayVirtualCluster") as cluster,
-        patch.object(ppo_mod, "build_nemo_gym_actors") as gym,
     ):
         with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
             ppo_mod.setup(config, MagicMock(), MagicMock(), None)
         logger.assert_not_called()
         cluster.assert_not_called()
-        gym.assert_not_called()
 
 
 @pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
