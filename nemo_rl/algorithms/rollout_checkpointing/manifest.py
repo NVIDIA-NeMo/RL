@@ -81,6 +81,7 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
         "rollout_recovery.prefix_write_max_rows",
         "rollout_recovery.prefix_write_max_tokens",
         "token_capture.capture_dir",
+        "token_capture.capture_dir_cleanup",
         "token_capture.control_auth_token",
         "token_capture.control_timeout_s",
         "token_capture.num_reassembler_workers",
@@ -355,12 +356,17 @@ def _normalize_capture_reward_config(dumped: dict[str, Any]) -> None:
     capture = dumped.get("token_capture")
     if capture is None or not capture["enabled"]:
         return
+    forest = capture["forest"]
     settings = CaptureRewardSettings.from_configs(
         RewardPenaltyConfig.model_validate(dumped["reward_penalties"]),
         get_effort_config(dumped["env"]),
         get_nemo_gym_thinking_tags(dumped["env"]),
+        forest_penalty_scope=forest["penalty_scope"] if forest["enabled"] else None,
     ).to_state()
     dumped["reward_penalties"] = settings["penalties"]
+    if forest["enabled"]:
+        # The scope only matters while a token penalty runs.
+        forest["penalty_scope"] = settings.get("forest_penalty_scope")
     # verbose is a logging switch the length sidecar already excludes from its
     # semantic compare; drop it from the bootstrap identity too so a verbose-only
     # change does not reject the restart before that compare runs.

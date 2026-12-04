@@ -27,6 +27,21 @@ NEMO_GYM_ROLLOUT_INDEX_KEY = "_ng_rollout_index"
 NEMO_GYM_MODEL_SAMPLING_KEY = "_ng_model_sampling"
 NEMO_GYM_MODEL_SAMPLING_HEADER = "x-ng-sampling"
 NEMO_GYM_MODEL_SAMPLING_NULL = "null"
+# Gym's verify-response field that names why a sample failed.
+FAILURE_KIND = "failure_kind"
+# Gym's MODEL_FAULT_KINDS minus the model-call kinds; test_default_policy_failure_kinds_follow_gyms_shared_kind_list checks it.
+# https://github.com/NVIDIA-NeMo/Gym/blob/main/nemo_gym/core/failure_kinds.py
+DEFAULT_POLICY_FAILURE_KINDS = (
+    "agent_timeout",
+    "agent_command_not_allowed",
+    "agent_limit",
+    "agent_invalid_output",
+    "model_context_limit",
+)
+# Gym's SKIP_TOKEN_CAPTURE_KEY_NAME, copied because the driver runs without nemo_gym;
+# a test checks they still match. True on a rollout RL does not train on (a
+# validation rollout), so Gym captures none of its model calls.
+NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY = "_ng_skip_token_capture"
 NEXT_NEMO_GYM_TASK_INDEX_KEY = "next_ng_task_index"
 # Unconsumed suffix of a gap-fill dataloader batch, carried in the async
 # collector's rollouts state so a checkpoint cannot strand yielded prompts.

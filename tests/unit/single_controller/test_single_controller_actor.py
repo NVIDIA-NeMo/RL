@@ -54,6 +54,7 @@ from nemo_rl.algorithms.grpo import (
     RewardScalingConfig,
     _create_advantage_estimator,
     _initial_grpo_save_state,
+    exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
@@ -72,6 +73,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     AsyncRLConfig,
+    ForestConfig,
+    ForestConfigDisabled,
     MasterConfig,
     TokenCaptureConfig,
     logprob_passes_required,
@@ -90,9 +93,11 @@ from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    DP_VALUE_TRAIN_FIELDS,
     GROUP_ID_TAG,
     GROUP_TOKEN_MEAN_WEIGHT,
     ROLLOUT_METRICS,
+    ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS, STAGING_FIELDS
@@ -100,6 +105,7 @@ from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_reassembler_actor import RolloutReassemblerActor
 from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
+from nemo_rl.experience.rollouts import infra_failure_flags
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
@@ -255,6 +261,7 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         restored_from_rollout_snapshot=False,
         ppo_group_multiple=1,
         ppo_min_remaining_groups=0,
+        forest_step_row_multiple=1,
         trainer_warmup_kwargs=None,
     )
     args.update(overrides)
@@ -383,7 +390,9 @@ def test_ppo_chunk_alignment_skips_group_counts_under_forest(forest: bool) -> No
         policy=packed,
         value=packed,
         async_rl=AsyncRLConfig(min_groups_for_streaming_train=4),
-        token_capture=TokenCaptureConfig.model_construct(forest_training=forest),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
     )
     if forest:
         assert resolve_ppo_chunk_alignment(config, 4, 4) == (1, 2)
@@ -442,7 +451,9 @@ def _grpo_chunk_cap_config(
             "sequence_packing": {"enabled": sequence_packing},
         },
         token_capture=TokenCaptureConfig.model_construct(
-            forest_training=forest_training
+            forest=ForestConfig(enabled=True)
+            if forest_training
+            else ForestConfigDisabled()
         ),
         async_rl=AsyncRLConfig(
             min_groups_for_streaming_train=2,
@@ -510,8 +521,8 @@ def test_grpo_ignores_microbatch_sizes_when_the_consumer_bins_its_own(
     validate_grpo_chunk_cap_alignment(config, 2)
 
 
-def test_forest_is_exempt_because_its_groups_are_padded_to_execution_rows() -> None:
-    """Forest's producer pads each group to the policy execution row multiple.
+def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> None:
+    """Forest pads each training batch to the policy execution row multiple.
 
     Its logical group count is therefore not its physical row count, so the
     sample arithmetic this guard does would be measuring the wrong thing.
@@ -961,6 +972,40 @@ def test_train_fields_carry_the_reducer_columns(
     assert (GROUP_TOKEN_MEAN_WEIGHT in controller._train_fields) is (
         normalization == "group_token_mean"
     )
+
+
+@pytest.mark.parametrize("forest", [False, True])
+def test_forest_policy_fetches_router_excluded_rows(monkeypatch, tmp_path, forest):
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    master_config = MasterConfig.model_construct(
+        data_plane=_data_plane_config(),
+        policy={
+            "train_global_batch_size": 8,
+            "generation": {
+                "top_k": None,
+                "top_p": 1.0,
+                "colocated": {"enabled": False},
+            },
+        },
+        grpo=GRPOConfig.model_construct(
+            num_prompts_per_step=2,
+            num_generations_per_prompt=4,
+            skip_reference_policy_logprobs_calculation=False,
+        ),
+        loss_fn=ClippedPGLossConfig(),
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=1,
+            max_buffered_rollouts=4,
+        ),
+        logger=LoggerConfig.model_construct(),
+        env={},
+        checkpointing=_checkpointing_config(tmp_path),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
+    )
+    controller = _init_controller(master_config, _actor_args_for_init())
+    assert (ROUTER_EXCLUDED_ROWS in controller._train_fields) is forest
 
 
 @pytest.mark.parametrize("with_critic", [True, False], ids=["ppo", "grpo"])
@@ -1542,7 +1587,7 @@ class _MaskRecordingAdvantageEstimator:
         return rewards.unsqueeze(-1).expand_as(mask).clone()
 
 
-@pytest.mark.parametrize("policy", ["exclude", "include"])
+@pytest.mark.parametrize("policy", ["exclude", "include", "exclude_infra"])
 def test_advantage_stage_composes_all_filters_before_computing_advantages(
     capsys: pytest.CaptureFixture[str],
     policy: str,
@@ -1638,10 +1683,12 @@ def test_advantage_stage_composes_all_filters_before_computing_advantages(
     assert estimator.mask is not None
     assert estimator.mask[0].all()
     assert estimator.mask[1:].count_nonzero() == 0
+    # This env-masked row kept its weight (a policy-caused mask), so
+    # exclude_infra votes like include.
     expected_valid_mask = (
-        torch.ones(batch_size)
-        if policy == "include"
-        else torch.tensor([1.0, 0.0, 0.0, 0.0])
+        torch.tensor([1.0, 0.0, 0.0, 0.0])
+        if policy == "exclude"
+        else torch.ones(batch_size)
     )
     assert torch.equal(estimator.valid_mask, expected_valid_mask)
     torch.testing.assert_close(
@@ -2662,6 +2709,8 @@ def _train_pump_controller(*, sampler) -> object:
         rollout_recovery=SimpleNamespace(generation_prefix_cuts_enabled=False),
     )
     ctrl._algo_cfg = ctrl._master_config.grpo
+    # Only __init__ sets this; 1 means no step padding.
+    ctrl._forest_step_row_multiple = 1
     ctrl._message_level_advantage_penalties_enabled = False
     ctrl._async_cfg = SimpleNamespace(
         min_groups_for_streaming_train=1,
@@ -2687,6 +2736,7 @@ def _train_pump_controller(*, sampler) -> object:
         reference_logprobs_required=False,
         sampler_head_required=False,
     )
+    ctrl._forest_train_fields = ()
     ctrl._advantage_estimator = None
     ctrl._partition_id = "rollout_data"
     ctrl._sampler = sampler
@@ -4080,7 +4130,7 @@ class _NoOpValue:
         self.resident_calls.append(("prepare_for_inference", self._keep_resident))
         self._record("prepare_for_inference")
 
-    def get_values_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
         del meta
         self._record("get_values_from_meta")
 
@@ -4176,6 +4226,53 @@ def test_whole_batch_value_mode_replays_all_chunks_per_critic_epoch() -> None:
     assert value.trained_sample_ids == [
         ["sample-0", "sample-1"],
         ["sample-0", "sample-1"],
+    ]
+
+
+class _PrivilegedValue(_NoOpValue):
+    """Records the privilege kwargs each critic call receives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.privilege_kwargs: list[tuple[str, dict]] = []
+
+    def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
+        self.privilege_kwargs.append(("forward", kwargs))
+        super().get_values_from_meta(meta)
+
+    def train_from_meta(self, meta: KVBatchMeta, loss_fn, **kwargs) -> dict:
+        self.privilege_kwargs.append(("train", kwargs))
+        return super().train_from_meta(meta, loss_fn)
+
+
+def test_privileged_value_calls_carry_the_batch_prefixes() -> None:
+    # Without these kwargs the critic would train and predict blind, silently.
+    first_meta = _single_group_meta()
+    second_meta = _single_group_meta()
+    second_meta.sample_ids = ["sample-1"]
+    controller, value = _ppo_train_pump_controller(
+        sampler=_OneThenEmptySampler(first_meta),
+        value=_PrivilegedValue(),
+        value_training_mode="whole_batch",
+    )
+    controller._privilege_store = MagicMock()
+    controller._privilege_store.prefixes_for.side_effect = lambda meta: {
+        "instance": tuple(meta.sample_ids)
+    }
+
+    asyncio.run(controller._value_stage(first_meta))
+    asyncio.run(controller._value_train_epochs([first_meta, second_meta], num_epochs=1))
+
+    assert value.privilege_kwargs == [
+        ("forward", {"privilege_prefixes": {"instance": ("sample-0",)}}),
+        (
+            "train",
+            {
+                "gbs": None,
+                "train_fields": DP_VALUE_TRAIN_FIELDS,
+                "privilege_prefixes": {"instance": ("sample-0", "sample-1")},
+            },
+        ),
     ]
 
 
@@ -4634,7 +4731,7 @@ class _StreamingPPOValue(_NoOpValue):
         self.inference_prepared = True
         super().prepare_for_inference()
 
-    def get_values_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
         assert self.inference_prepared
         super().get_values_from_meta(meta)
 
@@ -5281,7 +5378,7 @@ def test_streaming_ppo_aligns_complete_groups_to_both_model_dp_sizes(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
-                token_capture=SimpleNamespace(forest_training=False),
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             policy_dp,
             value_dp,
@@ -5336,7 +5433,7 @@ def test_streaming_ppo_rejects_unshardable_full_batch_during_setup(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
-                token_capture=SimpleNamespace(forest_training=False),
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             8,
             4,
@@ -6063,7 +6160,7 @@ def test_advantage_stage_over_length_prompts_never_vote(policy: str) -> None:
     An over-length prompt reaches the data plane with ``sample_mask`` 0 (the
     dataset's ``loss_multiplier``). It never votes under either policy, so
     Reinforce++ normalizes over the trainable rows only and gives them
-    ``[1, -1]``, as the legacy and TransferQueue trainers do.
+    ``[1, -1]``, as the legacy trainers do.
     """
     cfg = GRPOConfig(
         masked_reward_policy=policy,
@@ -6245,6 +6342,96 @@ def test_advantage_stage_placeholders_never_vote(
         return torch.stack(written.unbind()[:2])
 
     torch.testing.assert_close(compute(placeholders=True), compute(placeholders=False))
+
+
+@pytest.mark.parametrize("policy", ["exclude_infra", "exclude", "include"])
+@pytest.mark.parametrize("estimator_name", ["grpo", "gdpo", "reinforce_plus_plus"])
+def test_advantage_stage_infra_masked_reward_never_moves_valid_siblings(
+    policy: str, estimator_name: str
+) -> None:
+    """#4160 follow-up regression on SingleController (see the trainer test in
+    ``test_grpo.py``): an OSWorld evaluator error, masked with no
+    ``failure_kind``, cannot move its valid siblings under ``exclude_infra`` or
+    ``exclude``; ``include`` keeps letting it vote."""
+    cfg = GRPOConfig(
+        masked_reward_policy=policy,
+        seq_logprob_error_threshold=None,
+        adv_estimator=AdvEstimatorConfig(name=estimator_name, minus_baseline=True),
+    )
+    master = SimpleNamespace(
+        grpo=cfg, loss_fn=ClippedPGLossConfig(use_kl_in_reward=False)
+    )
+    env_extras = [{}, {}, {"mask_sample": True}]
+    # sample_mask as the payload builders publish it (0 for infra failures).
+    sample_mask = torch.ones(3)
+    policy_failure_kinds = exclude_infra_policy_kinds(cfg)
+    if policy_failure_kinds is not None:
+        sample_mask[infra_failure_flags(env_extras, policy_failure_kinds)] = 0.0
+
+    def compute(evaluator_reward: float) -> tuple[torch.Tensor, torch.Tensor]:
+        rewards = torch.tensor([1.0, 0.0, evaluator_reward])
+        data = TensorDict(
+            {
+                "prompt_ids_for_adv": torch.tensor([[1]] * 3),
+                "total_reward": rewards,
+                "reward/a": rewards.clone(),
+                "reward/b": 2 * rewards,
+                "token_mask": torch.tensor([[0.0, 1.0, 1.0]] * 3),
+                "sample_mask": sample_mask.clone(),
+                "mask_sample": torch.tensor([False, False, True]),
+                "truncated": torch.zeros(3, dtype=torch.bool),
+            },
+            batch_size=[3],
+        )
+        plane = _AdvantageDataPlane(data)
+        estimator = MagicMock(wraps=_create_advantage_estimator(master))
+        ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
+        ctrl._dp_client = plane
+        ctrl._advantage_cfg = AdvantageConfig(
+            repeated_batch_fields=["reward/a", "reward/b"]
+        )
+        ctrl._advantage_estimator = estimator
+        ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
+        ctrl._policy_logprobs_required = False
+        ctrl._reference_logprobs_required = False
+        ctrl._teacher_logprobs_required = False
+        ctrl._is_ppo = False
+        ctrl._master_config = master
+        ctrl._algo_cfg = cfg
+        ctrl._message_level_advantage_penalties_enabled = False
+        ctrl._step_log_dict = {
+            key: []
+            for key in (
+                "reward_partials",
+                "advantage_partials",
+                "sequence_lengths",
+                "num_mask_sample_filtered",
+                "seq_logprob_error_metrics",
+            )
+        }
+        _stamp_advantage_stage_config(ctrl, shardable=False)
+        meta = KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=[f"sample-{i}" for i in range(3)],
+            fields=list(data.keys()),
+            sequence_lengths=[3] * 3,
+            tags=[{GROUP_ID_TAG: "group"} for _ in range(3)],
+        )
+        _, trainable = asyncio.run(ctrl._advantage_stage(meta))
+        assert trainable
+        assert plane.written_fields is not None
+        advantages = plane.written_fields["advantages"]
+        valid_mask = estimator.compute_advantage.call_args.kwargs["valid_mask"]
+        return valid_mask, torch.stack(advantages.unbind()[:2])
+
+    mask_at_0, advantages_at_0 = compute(0.0)
+    mask_at_1, advantages_at_1 = compute(1.0)
+
+    votes = [1.0, 1.0, 1.0] if policy == "include" else [1.0, 1.0, 0.0]
+    for valid_mask in (mask_at_0, mask_at_1):
+        torch.testing.assert_close(valid_mask, torch.tensor(votes))
+    assert torch.allclose(advantages_at_0, advantages_at_1) is (policy != "include")
 
 
 def test_worker_group_snapshots_fan_out_and_drop_silent_ranks(monkeypatch) -> None:
