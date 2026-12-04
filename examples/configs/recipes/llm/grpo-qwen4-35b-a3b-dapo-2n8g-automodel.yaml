@@ -1,0 +1,16 @@
+defaults: ./grpo-qwen4-35b-a3b-dapo-4n4g-automodel.yaml
+# Same recipe on 2 nodes x 8 GPUs (16 GPUs, for example 80 GB H100/H200 nodes).
+# EARLY ACCESS: not yet validated. AutoModel's own Qwen4-35B-A3B recipes need
+# about 32 GiB per GPU of weights, gradients and optimizer state on 16 GPUs.
+checkpointing:
+  checkpoint_dir: results/grpo-qwen4-35b-a3b-dapo-2n8g-automodel
+policy:
+  generation:
+    vllm_cfg:
+      gpu_memory_utilization: 0.5
+logger:
+  wandb:
+    name: grpo-qwen4-35b-a3b-dapo-2n8g-automodel
+cluster:
+  gpus_per_node: 8
+  num_nodes: 2
