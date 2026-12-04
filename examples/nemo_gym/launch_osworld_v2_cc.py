@@ -32,6 +32,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 
@@ -66,7 +67,7 @@ def compose_and_validate_config(
     resolved = OmegaConf.to_container(config, resolve=True)
     if not isinstance(resolved, dict):
         raise TypeError("OSWorld recipe did not resolve to a mapping")
-    check_outdated_config(resolved)
+    check_outdated_config(cast(dict[str, Any], resolved))
     master_config = MasterConfig.model_validate(resolved)
     validate_single_controller_config(master_config)
     return master_config
