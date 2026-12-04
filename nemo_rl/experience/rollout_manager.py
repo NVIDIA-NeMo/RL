@@ -97,6 +97,7 @@ from nemo_rl.experience.interfaces import (
     PromptGroupRecord,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
+from nemo_rl.experience.prompt_cache import PromptCache
 from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
@@ -2379,6 +2380,7 @@ class RolloutManager:
     # under. A class attribute so a manager built without a controller tallies only the
     # stamped groups.
     _tally_step_provider: Optional[Callable[[], int]] = None
+    prompt_cache: PromptCache | None = None
 
     def __init__(
         self,
@@ -2637,6 +2639,8 @@ class RolloutManager:
     ) -> None:
         """Release a reservation that will intentionally never be dispatched."""
         self._recovery_ledger.discard_group(cut, group_id)
+        if self.prompt_cache is not None:
+            self.prompt_cache.commit_filtered(group_id)
 
     def set_weight_version(self, version: int) -> None:
         """Set the weight_version used for rollout tags.
@@ -2750,6 +2754,36 @@ class RolloutManager:
     def drain_step_reward_metrics(self, step: int) -> dict[str, float]:
         """Report this step's rewards and retire this and older step tallies."""
         return drain_step_reward_metrics(self._step_rewards, step)
+
+    def _observe_prompt_cache(
+        self,
+        prompt: DatumSpec,
+        record: PromptGroupRecord,
+        version: int,
+        *,
+        pending_filtered_group: str | None = None,
+    ) -> None:
+        if self.prompt_cache is None:
+            return
+        rows = record.completions
+        self.prompt_cache.observe(
+            (prompt.get("task_name"), prompt["idx"]),
+            version=version,
+            pending_filtered_group=pending_filtered_group,
+            expected=self._num_generations_per_prompt,
+            raw=[
+                c.reward if c.reward_original is None else c.reward_original
+                for c in rows
+            ],
+            rewards=[c.reward for c in rows],
+            mean_length=record.rollout_metrics.get("mean_gen_tokens_per_sample"),
+            masked=record.loss_multiplier <= 0
+            or any(
+                mask_sample_flagged(c.env_extras)
+                or (c.env_extras or {}).get(FAILURE_KIND)
+                for c in rows
+            ),
+        )
 
     async def generate_and_push(
         self,
@@ -2894,6 +2928,12 @@ class RolloutManager:
                     # A filtered group is a healthy rollout and breaks a consecutive infrastructure-failure run.
                     self._consecutive_infra_drops = 0
                     self._stats.zero_variance_groups += 1
+                    self._observe_prompt_cache(
+                        input_sample,
+                        record,
+                        start_version,
+                        pending_filtered_group=lineage_group_id,
+                    )
                     rewards = [c.reward for c in record.completions]
                     self.record_group_rewards(
                         target_step,
@@ -2919,6 +2959,7 @@ class RolloutManager:
                     start_weight_version=start_version,
                     end_weight_version=end_version,
                 )
+                self._observe_prompt_cache(input_sample, record, start_version)
                 # After the commit, so a re-run on commit failure cannot count twice.
                 self.record_group_rewards(
                     target_step,

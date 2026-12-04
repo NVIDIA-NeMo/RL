@@ -26,6 +26,8 @@ async_rl:
     name: in_order
     # How far generation may run ahead of the trainer.
     max_lookahead_versions: 1
+  # Optional whole-group resampling based on previously observed pass rates.
+  prompt_cache: null
   # Run the weight synchronizer in its own CPU Ray actor instead of the controller's
   # process. Requires non-colocated generation and an NCCL refit transport.
   refit_actor:

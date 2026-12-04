@@ -102,6 +102,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
+from nemo_rl.data.dataloader import PromptCacheDataLoader
 from nemo_rl.data.multimodal_utils import (
     WIRE_MULTIMODAL_FIELDS,
     per_token_multimodal_schema,
@@ -1998,8 +1999,10 @@ def setup_single_controller(
             train_dataset, val_dataset, train_env_handles, _val_env_handles = (
                 response_data
             )
-        train_dataloader = StatefulDataLoader(
+        train_dataloader = PromptCacheDataLoader(
             train_dataset,
+            cache_config=master_config.async_rl.prompt_cache,
+            seed=algo_cfg.seed,
             batch_size=algo_cfg.num_prompts_per_step,
             shuffle=data_config["shuffle"],
             collate_fn=rl_collate_fn,

@@ -111,6 +111,7 @@ from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
+from nemo_rl.experience.prompt_cache import PromptCacheConfig
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
@@ -303,7 +304,7 @@ def patched_factories():
         ) as mock_setup_response,
         patch.object(
             sc_setup_mod,
-            "StatefulDataLoader",
+            "PromptCacheDataLoader",
             return_value=fake_dataloader,
         ) as mock_dataloader,
         patch.object(
@@ -352,7 +353,7 @@ def patched_factories():
         yield {
             "setup_response_data": mock_setup_response,
             "validate_policy_failure_kinds": mock_validate_kinds,
-            "StatefulDataLoader": mock_dataloader,
+            "PromptCacheDataLoader": mock_dataloader,
             "_build_clusters": mock_clusters,
             "_build_generation": mock_gen,
             "_build_trainer": mock_trainer,
@@ -2328,8 +2329,10 @@ class TestSetup:
 
         validate_single_controller_config(mc)
 
-    def test_returns_actor_args(self, patched_factories):
+    @pytest.mark.parametrize("cache", [None, PromptCacheConfig(min_observed_groups=3)])
+    def test_returns_actor_args(self, patched_factories, cache):
         mc = _make_master_config()
+        mc.async_rl.prompt_cache = cache
         tokenizer = MagicMock(pad_token_id=0)
 
         actor_args, _ = setup_single_controller(mc, tokenizer)
@@ -2343,6 +2346,10 @@ class TestSetup:
             is patched_factories["build_data_plane_client"].return_value
         )
         assert actor_args.dataloader is patched_factories["dataloader"]
+        assert (
+            patched_factories["PromptCacheDataLoader"].call_args.kwargs["cache_config"]
+            == cache
+        )
         assert actor_args.weight_synchronizer is (
             patched_factories["create_weight_synchronizer"].return_value
         )

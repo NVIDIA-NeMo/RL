@@ -51,7 +51,7 @@ import time
 import uuid
 import warnings
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
 from pathlib import Path
@@ -161,6 +161,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
+from nemo_rl.data.dataloader import PromptCacheDataLoader
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
 from nemo_rl.data_plane import (
@@ -195,6 +196,7 @@ from nemo_rl.environments.checkpointing.interfaces import (
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
+from nemo_rl.experience.prompt_cache import PromptCache
 from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
     aggregate_capture_reward_metrics,
@@ -344,6 +346,8 @@ class SingleControllerActor:
     # async_rl.defer_async_checkpoint_finalize, and the (tmp_step_N path, step) of a
     # policy save whose async write has not been finalized and published yet.
     _defer_checkpoint_finalize: bool = False
+    _prompt_cache: PromptCache | None = None
+    _filtered_spare_waiters: int = 0
     _pending_checkpoint: Optional[tuple[PathLike, int]] = None
     # rollout_checkpointing.trace's event log. Disabled by default; a disabled
     # trace holds no state, so one instance serves every controller.
@@ -552,6 +556,9 @@ class SingleControllerActor:
         )
         self._buffer = actor_args.tq_buffer
         self._rollout_manager = actor_args.rollout_manager
+        if isinstance(self._dataloader, PromptCacheDataLoader):
+            self._prompt_cache = self._dataloader.prompt_cache
+            self._rollout_manager.prompt_cache = self._prompt_cache
         self._rollout_manager.set_next_nemo_gym_task_index(
             actor_args.save_state.next_nemo_gym_task_index
         )
@@ -1478,7 +1485,7 @@ class SingleControllerActor:
                 break
             if self._dataloader_exhausted:
                 break
-            await asyncio.sleep(0.1)
+            await self._poll_filtered_spare()
         try:
             yield
         finally:
@@ -1572,7 +1579,7 @@ class SingleControllerActor:
                 "group_commits"
             ) as cut:
                 ledger = self._rollout_recovery_ledger
-                ledger.mark_finalization_started(cut, request.group_id)
+                prompt_ref = ledger.mark_finalization_started(cut, request.group_id)
                 try:
                     rpc_submitted = True
                     finalized = await actor.finalize.remote(request)
@@ -1761,6 +1768,24 @@ class SingleControllerActor:
                         request.group_id
                     ] = list(finalized.reward_observations)
                     committed = True
+                if (
+                    self._prompt_cache is not None
+                    and not finalized.dropped
+                    and not isinstance(rejected, BelowValidFractionGroup)
+                ):
+                    self._prompt_cache.observe(
+                        (prompt_ref.task_name, int(prompt_ref.sample_id)),
+                        version=finalized.group_min_wv,
+                        expected=len(request.rollout_ids),
+                        raw=finalized.reward_original,
+                        rewards=[o.reward for o in finalized.reward_observations],
+                        mean_length=finalized.token_metrics.get(
+                            "mean_gen_tokens_per_sample"
+                        ),
+                        masked=finalized.loss_multiplier <= 0
+                        or any(finalized.reward_mask_sample)
+                        or any(finalized.reward_infra_failure or ()),
+                    )
         finally:
             self._active_finalizers -= 1
             if actor_reusable or not rpc_submitted:
@@ -1864,7 +1889,27 @@ class SingleControllerActor:
 
     # ── the three pumps + the inline advantage stage ───────────────────────
     async def _rollout_pump(self) -> None:
-        """Continuously dispatch rollout tasks until cancellation.
+        """Dispatch and drain rollouts until the loader has no eligible prompts."""
+        self._rollout_exhausted.clear()
+        print("rollout_pump: starting", flush=True)
+        restore_groups = self._rollout_recovery_enabled
+        while await self._dispatch_until_exhausted(restore_groups=restore_groups):
+            # A finalizer or tracked filter published a grade while draining.
+            self._dataloader_exhausted = False
+            restore_groups = False
+
+        cache = self._prompt_cache
+        if cache is not None:
+            self._log_telemetry_metrics(
+                cache.total.metrics(),
+                step=self._train_steps,
+                prefix="rollout/prompt_cache",
+            )
+        self._rollout_exhausted.set()
+        print(f"rollout_pump: completed {self._current_epoch} epoch(s)", flush=True)
+
+    async def _dispatch_until_exhausted(self, *, restore_groups: bool) -> bool:
+        """Dispatch and drain one pass, returning whether new grades require another pass.
 
         Per batch:
           0. Under on_dropped_prompt="replace" or dynamic sampling, divert the batch
@@ -1893,8 +1938,6 @@ class SingleControllerActor:
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
         sem = asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
-        self._rollout_exhausted.clear()
-        print("rollout_pump: starting", flush=True)
 
         async def _dispatch_one_prompt(
             prompt: DatumSpec,
@@ -2212,7 +2255,14 @@ class SingleControllerActor:
                 self._buffer_capacity.release()
                 sem.release()
 
-        dataloader_iterator = self._iter_prompt_batches()
+        observed_at_exhaustion = None
+
+        def prompt_batches() -> Iterator[BatchedDataDict[DatumSpec] | None]:
+            nonlocal observed_at_exhaustion
+            observed_at_exhaustion = yield from self._iter_prompt_batches()
+            self._dataloader_exhausted = True
+
+        dataloader_iterator = prompt_batches()
 
         async def maybe_refill() -> None:
             if (
@@ -2230,7 +2280,6 @@ class SingleControllerActor:
             ):
                 batch = next(dataloader_iterator, None)
                 if batch is None:
-                    self._dataloader_exhausted = True
                     return
                 for i in range(batch.size):
                     prompt = cast(
@@ -2312,7 +2361,7 @@ class SingleControllerActor:
             )
 
         async with asyncio.TaskGroup() as rollout_tasks:
-            if self._rollout_recovery_enabled:
+            if restore_groups:
                 await self._rollout_restorer.redispatch_restored(
                     _launch,
                     partial(
@@ -2322,14 +2371,18 @@ class SingleControllerActor:
                         else None,
                     ),
                 )
-            while True:
+            waiting_for_observation = False
+            while not self._dataloader_exhausted:
+                if waiting_for_observation:
+                    await asyncio.sleep(0.1)
                 prompt_dispatches: list[tuple[DatumSpec, Optional[str]]] = []
                 async with self._dispatch_reservation("prompt_reservations") as cut:
-                    try:
-                        prompt_batch = next(dataloader_iterator)
-                    except StopIteration:
-                        self._dataloader_exhausted = True
-                        break
+                    prompt_batch = next(dataloader_iterator, None)
+                    waiting_for_observation = prompt_batch is None
+                    if prompt_batch is None or not prompt_batch.size:
+                        # Give active generations and checkpoints a turn on a cache-only batch.
+                        await asyncio.sleep(0)
+                        continue
                     if await self._divert_batch_to_reserve(prompt_batch):
                         continue
                     admission_id = str(uuid.uuid4())
@@ -2373,15 +2426,57 @@ class SingleControllerActor:
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
 
-        self._rollout_exhausted.set()
-        print(f"rollout_pump: completed {self._current_epoch} epoch(s)", flush=True)
+        return (
+            observed_at_exhaustion is not None
+            and self._prompt_cache is not None
+            and self._prompt_cache.total.fresh != observed_at_exhaustion
+        )
 
-    def _iter_prompt_batches(self) -> Iterator[BatchedDataDict[DatumSpec]]:
-        """Traverse epochs for both ordinary dispatch and on-demand refills."""
+    def _iter_prompt_batches(
+        self,
+    ) -> Generator[BatchedDataDict[DatumSpec] | None, None, int | None]:
+        """Yield admissions or wait markers. Return the fresh count at cache exhaustion."""
+        loader = self._dataloader
+        cache = self._prompt_cache
         max_epochs = self._algo_cfg.max_num_epochs
+        previous_pass_all_cached = False
         while max_epochs is None or self._current_epoch < max_epochs:
-            yield from self._dataloader
+            if isinstance(loader, PromptCacheDataLoader) and loader.filters_admissions:
+                before = cache.deterministic_hits if cache else 0
+                fresh_before = cache.total.fresh if cache else 0
+                visited = 0
+                for batch in loader:
+                    visited += batch.size
+                    yield loader.eligible_batch(
+                        batch, require_full=not self._sampler.closes_short_at_exhaustion
+                    )
+                if max_epochs is None and cache is not None:
+                    if not visited and not len(loader):
+                        return None
+                    all_cached = (
+                        visited > 0
+                        and cache.deterministic_hits - before == visited
+                        and cache.total.fresh == fresh_before
+                    )
+                    # The first pass may start at a restored mid-epoch cursor.
+                    if (
+                        all_cached
+                        and previous_pass_all_cached
+                        and loader.covers_all_future_draws(visited)
+                    ):
+                        while cache.total.fresh == fresh_before:
+                            active = len(self._dispatched_rollouts)
+                            if not self._rollout_runtime.filtered_reserve:
+                                active -= self._filtered_spare_waiters
+                            if not active:
+                                return fresh_before
+                            # Revisiting the same cached rows would skew visit-weighted metrics.
+                            yield None
+                    previous_pass_all_cached = all_cached
+            else:
+                yield from loader
             self._current_epoch += 1
+        return None
 
     async def _divert_batch_to_reserve(
         self, prompt_batch: BatchedDataDict[DatumSpec]
@@ -2632,13 +2727,21 @@ class SingleControllerActor:
             "reward/prompt mix."
         )
 
+    async def _poll_filtered_spare(self) -> None:
+        # A task waiting only on the loader must not prevent cache exhaustion.
+        self._filtered_spare_waiters += 1
+        try:
+            await asyncio.sleep(0.1)
+        finally:
+            self._filtered_spare_waiters -= 1
+
     async def _wait_for_filtered_reserve(self) -> None:
         """Wait for pump refill without holding a checkpoint mutation cut."""
         while (
             not self._rollout_runtime.filtered_reserve
             and not self._dataloader_exhausted
         ):
-            await asyncio.sleep(0.1)
+            await self._poll_filtered_spare()
 
     def _pop_filtered_replacement(
         self, target_step: Optional[int]
@@ -3959,6 +4062,8 @@ class SingleControllerActor:
                     version_during_step
                 )
                 step_metrics.update(reward_metrics)
+                if self._prompt_cache is not None:
+                    step_metrics.update(self._prompt_cache.log_window())
 
                 # Checkpointing (mirrors async_grpo_train's save block).
                 if will_save_checkpoint:

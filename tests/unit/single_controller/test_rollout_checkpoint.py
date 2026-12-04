@@ -278,6 +278,14 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     )
 
 
+def test_bootstrap_fingerprint_preserves_pre_cache_checkpoints() -> None:
+    def fingerprint(async_rl: dict[str, Any]) -> str:
+        return bootstrap_fingerprint(cast(Any, _DumpedConfig({"async_rl": async_rl})))
+
+    assert fingerprint({}) == fingerprint({"prompt_cache": None})
+    assert fingerprint({}) != fingerprint({"prompt_cache": {"namespace": "new"}})
+
+
 def test_bootstrap_fingerprint_includes_unknown_config_by_default() -> None:
     base = {"custom_algo": {"semantic_setting": "one"}}
     changed = {"custom_algo": {"semantic_setting": "two"}}

@@ -81,6 +81,7 @@ from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
 )
+from nemo_rl.experience.prompt_cache import PromptCacheConfig
 from nemo_rl.experience.rollout_recovery import (
     RecoveryGranularity,
     RecoveryTargetLevel,
@@ -501,6 +502,7 @@ class TrainerWarmupConfig(BaseModel, extra="allow"):
 
 
 class AsyncRLConfig(BaseModel, extra="allow"):
+    prompt_cache: PromptCacheConfig | None = None
     # Stream every consumed sample's untruncated token tensors to JSONL. Files
     # are published only after the optimizer step completes; disabled by default.
     log_full_train_data: bool = False

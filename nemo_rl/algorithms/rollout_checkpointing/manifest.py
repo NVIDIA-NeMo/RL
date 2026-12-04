@@ -390,6 +390,10 @@ def bootstrap_compatibility_identity(
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
     _normalize_capture_reward_config(dumped)
+    # A disabled prompt cache uses the same admissions as pre-cache checkpoints.
+    async_rl = dumped.get("async_rl")
+    if async_rl is not None and async_rl.get("prompt_cache") is None:
+        async_rl.pop("prompt_cache", None)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
         raise TypeError("rollout_checkpointing config must be a mapping")

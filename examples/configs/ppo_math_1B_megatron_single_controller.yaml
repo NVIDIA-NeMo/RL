@@ -41,6 +41,8 @@ async_rl:
     # warmup is not also a generation stall. null keeps the value above
     # throughout. Buffer capacity below must cover the wider of the two.
     warmup_lookahead_versions: null
+  # Optional whole-group resampling based on previously observed pass rates.
+  prompt_cache: null
   # Run the weight synchronizer in its own CPU Ray actor instead of the controller's
   # process. Requires non-colocated generation and an NCCL refit transport.
   refit_actor:

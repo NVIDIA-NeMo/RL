@@ -553,3 +553,22 @@ Set `async_rl.log_full_train_data: true` to write every consumed sample to the l
 The default `async_rl.debug_writer.target: parquet` selects `ParquetDebugWriter`: it writes each chunk as a Parquet file under `train_data_parquet/step-<N>/` in the logger directory, adds reference logprobs and PPO values/returns when computed, and publishes `_manifest.json` in the step directory after the optimizer step. Read only the files the manifest lists; the chunks alone are not proof of a completed step. It needs `pyarrow` and a log directory shared by the workers and the controller. To store the dump elsewhere, set `target` to the dotted import path of a `DebugWriter` subclass, for example `my_pkg.my_module.MyWriter`; any other keys under `async_rl.debug_writer` are passed to its constructor after `log_dir` and `shard_id`. The class implements `_write_chunk`, which receives each validated chunk as tensors, and `_publish_step`, and may override `close`, which the controller calls once at shutdown. It is built on the controller and on every advantage shard, so it must be importable in each of those processes.
 
 The per-step `timing/train/train_data_dump` metric reports wall-clock seconds summed across chunk preparation/writes and final-file publication. Chunk dump time is also included in `advantage_calculation`; these timings overlap.
+
+## Prompt revisit cache
+
+Set `async_rl.prompt_cache` to decide once per dataset prompt whether to generate its entire group again. A cache hit skips generation and grading. Only newly generated groups can enter the training buffer. The default `null` disables the feature.
+
+```yaml
+async_rl:
+  prompt_cache:
+    min_observed_groups: 1
+    namespace: default
+    # [previous raw pass rate, probability to generate a full new group]
+    probability_curve: [[0, 1], [0.8125, 1], [0.875, 0.25], [1, 0.05]]
+```
+
+With 16 completions, this example reruns every prompt last solved at most 13 times, 25% of prompts with 14 successes, 15% with 15 successes, and 5% with 16 successes. Intermediate probabilities are linearly interpolated. Set the last probability to zero to skip an observed perfect group indefinitely. Unseen prompts always run. A complete unmasked group with binary original grades can refresh the cache even when dynamic sampling rejects it for training. The cached reward uses its final rewards, including shaping. The cached length is its mean generated token count.
+
+The dataloader checkpoint stores the latest observation per task and dataset index, its policy version, the sampling RNG, metric totals, and any prompts held to fill a full admission batch. Resume against the same indexed dataset. Set a new namespace when changing the grading or reward definition to start with empty observations. Old checkpoints start cold.
+
+`train/reward` measures training data. `train/prompt_cache/estimated_reward` averages over completed fresh groups and cache hits since the previous training report, giving one vote to each prompt visit. For example, two cache hits with last observed reward 0.8 and one fresh group with reward 0 give an estimate of 0.533. `fresh_reward`, `estimated_length`, and `cache_hit_fraction` share that prefix. The `running_` versions cover the run. Fresh results are counted when they complete, so a report can include generations dispatched before its interval. Cached values describe the model at its last measured visit.

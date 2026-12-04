@@ -1250,7 +1250,9 @@ def patched_ppo_factories():
             "setup_response_data",
             return_value=(list(range(8)), None, {"math": MagicMock()}, {}),
         ),
-        patch.object(sc_setup_mod, "StatefulDataLoader", return_value=fake_dataloader),
+        patch.object(
+            sc_setup_mod, "PromptCacheDataLoader", return_value=fake_dataloader
+        ),
         patch.object(
             sc_setup_mod,
             "_build_clusters",
