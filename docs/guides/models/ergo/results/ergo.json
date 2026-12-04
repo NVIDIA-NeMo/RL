@@ -1,0 +1,454 @@
+{
+ "source": "TensorBoard scalars of the 64-node SGLang BF16 jobs (also logged to W&B project nvidia/GRPO-Ergo); raw logged values indexed by nemo_rl/step",
+ "experiments": {
+  "sglang-bf16-sync": {
+   "label": "SGLang BF16, sync (64 nodes)",
+   "wandb_runs": [
+    {
+     "id": "ergo-full64-20261202-105903",
+     "name": "grpo-ergo-full64-20261202-105903"
+    }
+   ],
+   "training": [
+    {
+     "nemo_rl/step": 1,
+     "timing/train/total_step_time": 307.09442138671875,
+     "train/approx_entropy": 0.27387478947639465,
+     "train/gen_kl_error": 0.03404328227043152,
+     "train/loss": 0.0057584200985729694,
+     "train/mean_gen_tokens_per_sample": 2263.66796875,
+     "train/policy_kl_error": 8.22465705871582,
+     "train/reward": 0.41796875,
+     "train/truncation_rate": 0.5078125
+    },
+    {
+     "nemo_rl/step": 2,
+     "timing/train/total_step_time": 281.3859558105469,
+     "train/approx_entropy": 0.23865213990211487,
+     "train/gen_kl_error": 0.031512580811977386,
+     "train/loss": 0.023900065571069717,
+     "train/mean_gen_tokens_per_sample": 2262.6015625,
+     "train/policy_kl_error": 33.70803451538086,
+     "train/reward": 0.48046875,
+     "train/truncation_rate": 0.45703125
+    },
+    {
+     "nemo_rl/step": 3,
+     "timing/train/total_step_time": 252.28395080566406,
+     "train/approx_entropy": 0.2607150077819824,
+     "train/gen_kl_error": 0.035047996789216995,
+     "train/loss": 0.002753662411123514,
+     "train/mean_gen_tokens_per_sample": 2196.40234375,
+     "train/policy_kl_error": 5984036.5,
+     "train/reward": 0.5390625,
+     "train/truncation_rate": 0.4296875
+    },
+    {
+     "nemo_rl/step": 4,
+     "timing/train/total_step_time": 265.2290954589844,
+     "train/approx_entropy": 0.25061699748039246,
+     "train/gen_kl_error": 0.03267733380198479,
+     "train/loss": -0.005577548407018185,
+     "train/mean_gen_tokens_per_sample": 2524.09765625,
+     "train/policy_kl_error": 79.30899047851562,
+     "train/reward": 0.36328125,
+     "train/truncation_rate": 0.59765625
+    },
+    {
+     "nemo_rl/step": 5,
+     "timing/train/total_step_time": 262.3817138671875,
+     "train/approx_entropy": 0.25755003094673157,
+     "train/gen_kl_error": 0.03474176302552223,
+     "train/loss": -0.014625533483922482,
+     "train/mean_gen_tokens_per_sample": 2393.4609375,
+     "train/policy_kl_error": 7.479639053344727,
+     "train/reward": 0.44921875,
+     "train/truncation_rate": 0.54296875
+    },
+    {
+     "nemo_rl/step": 6,
+     "timing/train/total_step_time": 255.30050659179688,
+     "train/approx_entropy": 0.23846960067749023,
+     "train/gen_kl_error": 0.03384729474782944,
+     "train/loss": -0.03927906975150108,
+     "train/mean_gen_tokens_per_sample": 2089.49609375,
+     "train/policy_kl_error": 19.0626277923584,
+     "train/reward": 0.578125,
+     "train/truncation_rate": 0.3671875
+    },
+    {
+     "nemo_rl/step": 7,
+     "timing/train/total_step_time": 262.4002380371094,
+     "train/approx_entropy": 0.26367470622062683,
+     "train/gen_kl_error": 0.03270101919770241,
+     "train/loss": -0.016860356554389,
+     "train/mean_gen_tokens_per_sample": 2451.35546875,
+     "train/policy_kl_error": 4.1867194175720215,
+     "train/reward": 0.359375,
+     "train/truncation_rate": 0.6171875
+    },
+    {
+     "nemo_rl/step": 8,
+     "timing/train/total_step_time": 248.23434448242188,
+     "train/approx_entropy": 0.23679177463054657,
+     "train/gen_kl_error": 0.031557828187942505,
+     "train/loss": -0.019150620326399803,
+     "train/mean_gen_tokens_per_sample": 2296.19921875,
+     "train/policy_kl_error": 560.1840209960938,
+     "train/reward": 0.41796875,
+     "train/truncation_rate": 0.5234375
+    },
+    {
+     "nemo_rl/step": 9,
+     "timing/train/total_step_time": 257.4499816894531,
+     "train/approx_entropy": 0.25493746995925903,
+     "train/gen_kl_error": 0.033654097467660904,
+     "train/loss": -0.019249310716986656,
+     "train/mean_gen_tokens_per_sample": 2380.09765625,
+     "train/policy_kl_error": 2.778075933456421,
+     "train/reward": 0.41796875,
+     "train/truncation_rate": 0.55859375
+    },
+    {
+     "nemo_rl/step": 10,
+     "timing/train/total_step_time": 465.7981872558594,
+     "train/approx_entropy": 0.22797277569770813,
+     "train/gen_kl_error": 0.031192725524306297,
+     "train/loss": -0.008226368576288223,
+     "train/mean_gen_tokens_per_sample": 2207.46484375,
+     "train/policy_kl_error": 500.72735595703125,
+     "train/reward": 0.52734375,
+     "train/truncation_rate": 0.40234375
+    },
+    {
+     "nemo_rl/step": 11,
+     "timing/train/total_step_time": 248.55101013183594,
+     "train/approx_entropy": 0.2689187526702881,
+     "train/gen_kl_error": 0.03421814367175102,
+     "train/loss": 0.007740259636193514,
+     "train/mean_gen_tokens_per_sample": 2334.109375,
+     "train/policy_kl_error": 33.58949661254883,
+     "train/reward": 0.453125,
+     "train/truncation_rate": 0.48046875
+    },
+    {
+     "nemo_rl/step": 12,
+     "timing/train/total_step_time": 256.8892822265625,
+     "train/approx_entropy": 0.26653221249580383,
+     "train/gen_kl_error": 0.03395767882466316,
+     "train/loss": -0.024222357198596,
+     "train/mean_gen_tokens_per_sample": 2629.03515625,
+     "train/policy_kl_error": 4356186.0,
+     "train/reward": 0.28515625,
+     "train/truncation_rate": 0.6875
+    },
+    {
+     "nemo_rl/step": 13,
+     "timing/train/total_step_time": 260.90679931640625,
+     "train/approx_entropy": 0.26503318548202515,
+     "train/gen_kl_error": 0.03425038233399391,
+     "train/loss": 0.015420106239616871,
+     "train/mean_gen_tokens_per_sample": 2254.16015625,
+     "train/policy_kl_error": 9.366212844848633,
+     "train/reward": 0.45703125,
+     "train/truncation_rate": 0.5234375
+    },
+    {
+     "nemo_rl/step": 14,
+     "timing/train/total_step_time": 254.77206420898438,
+     "train/approx_entropy": 0.23287394642829895,
+     "train/gen_kl_error": 0.03164178133010864,
+     "train/loss": -0.00658543361350894,
+     "train/mean_gen_tokens_per_sample": 2110.77734375,
+     "train/policy_kl_error": 0.7051202654838562,
+     "train/reward": 0.55859375,
+     "train/truncation_rate": 0.43359375
+    },
+    {
+     "nemo_rl/step": 15,
+     "timing/train/total_step_time": 257.5567932128906,
+     "train/approx_entropy": 0.2741928994655609,
+     "train/gen_kl_error": 0.03398020938038826,
+     "train/loss": -0.01916668750345707,
+     "train/mean_gen_tokens_per_sample": 2387.06640625,
+     "train/policy_kl_error": 0.3837248384952545,
+     "train/reward": 0.44140625,
+     "train/truncation_rate": 0.51171875
+    },
+    {
+     "nemo_rl/step": 16,
+     "timing/train/total_step_time": 257.1123046875,
+     "train/approx_entropy": 0.29358726739883423,
+     "train/gen_kl_error": 0.03365681320428848,
+     "train/loss": -0.020078042522072792,
+     "train/mean_gen_tokens_per_sample": 2407.10546875,
+     "train/policy_kl_error": 51.66567611694336,
+     "train/reward": 0.44921875,
+     "train/truncation_rate": 0.54296875
+    },
+    {
+     "nemo_rl/step": 17,
+     "timing/train/total_step_time": 251.35260009765625,
+     "train/approx_entropy": 0.2748281955718994,
+     "train/gen_kl_error": 0.0340757891535759,
+     "train/loss": 0.004497151356190443,
+     "train/mean_gen_tokens_per_sample": 2316.74609375,
+     "train/policy_kl_error": 182.42591857910156,
+     "train/reward": 0.40625,
+     "train/truncation_rate": 0.53125
+    },
+    {
+     "nemo_rl/step": 18,
+     "timing/train/total_step_time": 257.17462158203125,
+     "train/approx_entropy": 0.2458479106426239,
+     "train/gen_kl_error": 0.03074698895215988,
+     "train/loss": 0.02636587806046009,
+     "train/mean_gen_tokens_per_sample": 2217.15234375,
+     "train/policy_kl_error": 34.93408203125,
+     "train/reward": 0.5390625,
+     "train/truncation_rate": 0.41796875
+    },
+    {
+     "nemo_rl/step": 19,
+     "timing/train/total_step_time": 412.73974609375,
+     "train/approx_entropy": 0.2557935416698456,
+     "train/gen_kl_error": 0.030928844586014748,
+     "train/loss": -0.005867206025868654,
+     "train/mean_gen_tokens_per_sample": 2225.65625,
+     "train/policy_kl_error": 6.980989456176758,
+     "train/reward": 0.5625,
+     "train/truncation_rate": 0.42578125
+    },
+    {
+     "nemo_rl/step": 20,
+     "timing/train/total_step_time": 571.1541748046875,
+     "train/approx_entropy": 0.2557176351547241,
+     "train/gen_kl_error": 0.03223956748843193,
+     "train/loss": -0.005978556349873543,
+     "train/mean_gen_tokens_per_sample": 2382.625,
+     "train/policy_kl_error": 90.53028869628906,
+     "train/reward": 0.359375,
+     "train/truncation_rate": 0.546875
+    },
+    {
+     "nemo_rl/step": 21,
+     "timing/train/total_step_time": 272.2358703613281,
+     "train/approx_entropy": 0.2348916083574295,
+     "train/gen_kl_error": 0.030097758397459984,
+     "train/loss": 0.003940303344279528,
+     "train/mean_gen_tokens_per_sample": 2272.54296875,
+     "train/policy_kl_error": 2.7700390815734863,
+     "train/reward": 0.4921875,
+     "train/truncation_rate": 0.4765625
+    },
+    {
+     "nemo_rl/step": 22,
+     "timing/train/total_step_time": 258.9444885253906,
+     "train/approx_entropy": 0.28397834300994873,
+     "train/gen_kl_error": 0.034358490258455276,
+     "train/loss": 0.025970308110117912,
+     "train/mean_gen_tokens_per_sample": 2217.1015625,
+     "train/policy_kl_error": 139320.28125,
+     "train/reward": 0.44140625,
+     "train/truncation_rate": 0.46484375
+    },
+    {
+     "nemo_rl/step": 23,
+     "timing/train/total_step_time": 261.87384033203125,
+     "train/approx_entropy": 0.2498549222946167,
+     "train/gen_kl_error": 0.0305719505995512,
+     "train/loss": -0.024003446102142334,
+     "train/mean_gen_tokens_per_sample": 2327.640625,
+     "train/policy_kl_error": 104.19978332519531,
+     "train/reward": 0.46484375,
+     "train/truncation_rate": 0.5234375
+    },
+    {
+     "nemo_rl/step": 24,
+     "timing/train/total_step_time": 262.0280456542969,
+     "train/approx_entropy": 0.2684831917285919,
+     "train/gen_kl_error": 0.03252449259161949,
+     "train/loss": 0.001498760306276381,
+     "train/mean_gen_tokens_per_sample": 2005.12890625,
+     "train/policy_kl_error": 34452.88671875,
+     "train/reward": 0.58984375,
+     "train/truncation_rate": 0.41015625
+    },
+    {
+     "nemo_rl/step": 25,
+     "timing/train/total_step_time": 262.1761779785156,
+     "train/approx_entropy": 0.26999717950820923,
+     "train/gen_kl_error": 0.031529445201158524,
+     "train/loss": -0.013755584135651588,
+     "train/mean_gen_tokens_per_sample": 1928.109375,
+     "train/policy_kl_error": 45252.1953125,
+     "train/reward": 0.625,
+     "train/truncation_rate": 0.36328125
+    },
+    {
+     "nemo_rl/step": 26,
+     "timing/train/total_step_time": 252.40065002441406,
+     "train/approx_entropy": 0.2569482624530792,
+     "train/gen_kl_error": 0.030187029391527176,
+     "train/loss": -0.012810096144676208,
+     "train/mean_gen_tokens_per_sample": 2056.31640625,
+     "train/policy_kl_error": 219.7431182861328,
+     "train/reward": 0.6015625,
+     "train/truncation_rate": 0.390625
+    },
+    {
+     "nemo_rl/step": 27,
+     "timing/train/total_step_time": 256.4962158203125,
+     "train/approx_entropy": 0.2637556791305542,
+     "train/gen_kl_error": 0.03151480108499527,
+     "train/loss": -0.008885611779987812,
+     "train/mean_gen_tokens_per_sample": 2347.125,
+     "train/policy_kl_error": 68257.9453125,
+     "train/reward": 0.453125,
+     "train/truncation_rate": 0.50390625
+    },
+    {
+     "nemo_rl/step": 28,
+     "timing/train/total_step_time": 253.93118286132812,
+     "train/approx_entropy": 0.2610420882701874,
+     "train/gen_kl_error": 0.028555341064929962,
+     "train/loss": 0.01205121073871851,
+     "train/mean_gen_tokens_per_sample": 2164.9765625,
+     "train/policy_kl_error": 301717.59375,
+     "train/reward": 0.44921875,
+     "train/truncation_rate": 0.48828125
+    },
+    {
+     "nemo_rl/step": 29,
+     "timing/train/total_step_time": 256.1691589355469,
+     "train/approx_entropy": 0.25916627049446106,
+     "train/gen_kl_error": 0.030757157132029533,
+     "train/loss": -0.012523997575044632,
+     "train/mean_gen_tokens_per_sample": 1926.32421875,
+     "train/policy_kl_error": 11.312320709228516,
+     "train/reward": 0.62109375,
+     "train/truncation_rate": 0.359375
+    },
+    {
+     "nemo_rl/step": 30,
+     "timing/train/total_step_time": 463.8463439941406,
+     "train/approx_entropy": 0.27169889211654663,
+     "train/gen_kl_error": 0.03036365658044815,
+     "train/loss": 0.0068854945711791515,
+     "train/mean_gen_tokens_per_sample": 2312.62109375,
+     "train/policy_kl_error": 8492.310546875,
+     "train/reward": 0.484375,
+     "train/truncation_rate": 0.5078125
+    },
+    {
+     "nemo_rl/step": 31,
+     "timing/train/total_step_time": 245.6854248046875,
+     "train/approx_entropy": 0.2623650133609772,
+     "train/gen_kl_error": 0.0313071683049202,
+     "train/loss": -0.0036980947479605675,
+     "train/mean_gen_tokens_per_sample": 2067.76953125,
+     "train/policy_kl_error": 0.3106606602668762,
+     "train/reward": 0.5859375,
+     "train/truncation_rate": 0.390625
+    },
+    {
+     "nemo_rl/step": 32,
+     "timing/train/total_step_time": 259.8741149902344,
+     "train/approx_entropy": 0.27962183952331543,
+     "train/gen_kl_error": 0.030549192801117897,
+     "train/loss": 0.03130388259887695,
+     "train/mean_gen_tokens_per_sample": 2260.65625,
+     "train/policy_kl_error": 50.11483383178711,
+     "train/reward": 0.46875,
+     "train/truncation_rate": 0.48046875
+    },
+    {
+     "nemo_rl/step": 33,
+     "timing/train/total_step_time": 256.7369079589844,
+     "train/approx_entropy": 0.22416740655899048,
+     "train/gen_kl_error": 0.02694331668317318,
+     "train/loss": -0.017196882516145706,
+     "train/mean_gen_tokens_per_sample": 1969.07421875,
+     "train/policy_kl_error": 151.0137939453125,
+     "train/reward": 0.57421875,
+     "train/truncation_rate": 0.34375
+    },
+    {
+     "nemo_rl/step": 34,
+     "timing/train/total_step_time": 254.9239959716797,
+     "train/approx_entropy": 0.27370113134384155,
+     "train/gen_kl_error": 0.03037305548787117,
+     "train/loss": -0.03660828620195389,
+     "train/mean_gen_tokens_per_sample": 2377.24609375,
+     "train/policy_kl_error": 144.28326416015625,
+     "train/reward": 0.4609375,
+     "train/truncation_rate": 0.53515625
+    },
+    {
+     "nemo_rl/step": 35,
+     "timing/train/total_step_time": 268.43603515625,
+     "train/approx_entropy": 0.24734638631343842,
+     "train/gen_kl_error": 0.029799871146678925,
+     "train/loss": -0.024066463112831116,
+     "train/mean_gen_tokens_per_sample": 1980.9296875,
+     "train/policy_kl_error": 4.331294536590576,
+     "train/reward": 0.66015625,
+     "train/truncation_rate": 0.296875
+    },
+    {
+     "nemo_rl/step": 36,
+     "timing/train/total_step_time": 251.04583740234375,
+     "train/approx_entropy": 0.25585150718688965,
+     "train/gen_kl_error": 0.02915770560503006,
+     "train/loss": -0.021556485444307327,
+     "train/mean_gen_tokens_per_sample": 2024.05859375,
+     "train/policy_kl_error": 322808.0,
+     "train/reward": 0.5234375,
+     "train/truncation_rate": 0.3828125
+    },
+    {
+     "nemo_rl/step": 37,
+     "timing/train/total_step_time": 257.31353759765625,
+     "train/approx_entropy": 0.2763327956199646,
+     "train/gen_kl_error": 0.030695201829075813,
+     "train/loss": 0.012602820992469788,
+     "train/mean_gen_tokens_per_sample": 2331.0546875,
+     "train/policy_kl_error": 177.69456481933594,
+     "train/reward": 0.4375,
+     "train/truncation_rate": 0.5390625
+    },
+    {
+     "nemo_rl/step": 38,
+     "timing/train/total_step_time": 255.6155548095703,
+     "train/approx_entropy": 0.2635313868522644,
+     "train/gen_kl_error": 0.02947755716741085,
+     "train/loss": -0.006192768458276987,
+     "train/mean_gen_tokens_per_sample": 1967.515625,
+     "train/policy_kl_error": 5.314722061157227,
+     "train/reward": 0.62109375,
+     "train/truncation_rate": 0.3515625
+    }
+   ],
+   "validation": [
+    {
+     "nemo_rl/step": 10,
+     "validation/accuracy": 0.3046875,
+     "validation/avg_length": 2679.83984375,
+     "timing/validation/total_validation_time": 126.82644653320312
+    },
+    {
+     "nemo_rl/step": 20,
+     "validation/accuracy": 0.33203125,
+     "validation/avg_length": 2631.9375,
+     "timing/validation/total_validation_time": 137.65249633789062
+    },
+    {
+     "nemo_rl/step": 30,
+     "validation/accuracy": 0.34375,
+     "validation/avg_length": 2552.26171875,
+     "timing/validation/total_validation_time": 125.97785949707031
+    }
+   ]
+  }
+ }
+}
