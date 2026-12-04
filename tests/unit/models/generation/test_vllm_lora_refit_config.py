@@ -211,6 +211,12 @@ def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
             "HTTP server",
         ),
         (
+            lambda cfg: cfg["generation"]["vllm_cfg"].update(
+                {"discard_weights_on_sleep": True}
+            ),
+            "cannot restore discarded base weights",
+        ),
+        (
             lambda cfg: cfg["generation"].update({"real_quant": True}),
             "quantized rollout",
         ),
