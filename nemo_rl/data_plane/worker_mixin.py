@@ -37,7 +37,6 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 import numpy as np
 import torch
 
-from nemo_rl.data.llm_message_utils import attach_message_log_view
 from nemo_rl.data.multimodal_utils import PER_TOKEN_MULTIMODAL_FIELDS, PackedTensor
 from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
 from nemo_rl.data_plane.codec import pad_batch
@@ -609,9 +608,6 @@ class TQWorkerMixin:
                 data = self._assemble_routed_experts(
                     meta, data, plans, fragments_by_row, record_fallbacks=is_leader
                 )
-            # Reconstruct message_log after broadcast so the views alias
-            # the per-rank local ``input_ids`` rather than the leader's.
-            attach_message_log_view(data)
             trace_tq_fetch_payload(
                 stage=meta.task_name or "unknown",
                 keys=meta.sample_ids,
@@ -638,7 +634,6 @@ class TQWorkerMixin:
             tags=meta.tags,
         )
         data = self._maybe_assemble_routed_experts(meta, data)
-        attach_message_log_view(data)
         trace_tq_fetch_payload(
             stage=meta.task_name or "unknown",
             keys=meta.sample_ids,

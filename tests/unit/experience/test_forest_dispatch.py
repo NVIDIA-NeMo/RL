@@ -56,6 +56,7 @@ def _env(harness):
     env = object.__new__(NemoGym.__ray_metadata__.modified_class)
     env._forest_training = True
     env._selection_policy = "returned_history"
+    env._max_rows_per_rollout = None
     env.cfg = {}
 
     async def control(method, path):
@@ -231,8 +232,10 @@ def test_actor_creation_preserves_foundation_no_replay_defaults(
         token_capture={
             "enabled": True,
             "capture_dir": "/capture",
-            "forest_training": forest_training,
-            "selection_policy": "returned_history",
+            "forest": {
+                "enabled": forest_training,
+                "selection_policy": "returned_history",
+            },
         },
     )
     assert created is actor

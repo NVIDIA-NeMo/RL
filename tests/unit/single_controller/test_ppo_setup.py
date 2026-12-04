@@ -54,6 +54,7 @@ from nemo_rl.algorithms.single_controller_utils import (
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
     algo_config,
     logprob_passes_required,
     validate_single_controller_config,
@@ -739,9 +740,9 @@ class TestPPOValidation:
 
     def test_rejects_a_privileged_value_with_forest_training(self):
         mc = self._privileged_config()
-        mc.token_capture.forest_training = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
 
-        with pytest.raises(ValueError, match="token_capture.forest_training"):
+        with pytest.raises(ValueError, match="privileged_value does not support"):
             validate_single_controller_config(mc)
 
     def test_rejects_an_unloadable_privileged_value_prefix_builder(self):
@@ -818,7 +819,7 @@ class TestPPOValidation:
         }
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.token_capture.enabled = True
-        mc.token_capture.forest_training = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
         with pytest.raises(
             ValueError, match="Forest training does not support grpo.length_penalty"
         ):
