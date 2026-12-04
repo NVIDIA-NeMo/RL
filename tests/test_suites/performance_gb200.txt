@@ -13,6 +13,9 @@ tests/test_suites/llm/performance/grpo-deepseek-v3-64n4g.sh
 tests/test_suites/llm/performance/grpo-qwen3-235b-16n4g.sh
 tests/test_suites/llm/performance/grpo-qwen3-235b-32n4g.sh
 tests/test_suites/llm/performance/grpo-nemotron3-super-120BA12B-32n4g.sh
+tests/test_suites/llm/performance/grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo.sh
+tests/test_suites/llm/performance/grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation.sh
+tests/test_suites/llm/performance/grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation-zero-kl.sh
 
 ## ASYNC 1-off
 tests/test_suites/llm/performance/grpo-llama3.1-8b-instruct-2n4g-async-1off.sh
