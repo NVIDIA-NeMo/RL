@@ -215,6 +215,7 @@ def _fetch_rows(tq_client, sample_ids):
         sample_ids=sample_ids,
         partition_id=CANONICAL_PARTITION,
         select_fields=[
+            "is_placeholder",
             "input_ids",
             "input_lengths",
             "generation_logprobs",

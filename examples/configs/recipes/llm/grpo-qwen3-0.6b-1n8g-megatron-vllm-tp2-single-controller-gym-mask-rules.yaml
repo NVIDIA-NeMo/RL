@@ -5,6 +5,7 @@ grpo:
   masked_reward_policy: exclude_infra
 policy:
   generation:
+    max_new_tokens: 48
     vllm_cfg:
       http_api_server_count: 1
       gpu_memory_utilization: 0.35
