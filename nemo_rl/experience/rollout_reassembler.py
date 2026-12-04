@@ -416,6 +416,7 @@ class RolloutReassembler:
         max_seq_len: int,
         reward_penalty_config: RewardPenaltyConfig | None = None,
         length_penalty_config: LengthPenaltyConfig | None = None,
+        overlong_filtering: bool = False,
         effort_config: EffortLevelsConfig | None = None,
         router_replay_enabled: bool = False,
         defer_routed_experts_to_policy: bool = False,
@@ -433,6 +434,7 @@ class RolloutReassembler:
         # NeMo-Gym agent so the advantage stage can apply per-agent settings.
         self._stamp_agent_names = bool(stamp_agent_names)
         self._length_penalty_config = length_penalty_config
+        self._overlong_filtering = overlong_filtering
         # Decodes generations for the malformed-think-tag string check.
         self._tokenizer = tokenizer
         self._thinking_tags = thinking_tags
@@ -1002,7 +1004,10 @@ class RolloutReassembler:
             else infra_failure
         )
         _rollouts_ms = (time.perf_counter() - _group_t0) * 1000.0
-        length_metrics = self._apply_length_penalty(rows, checks_by_rollout)
+        truncated_flags = self._truncated_flags(rows, logical)
+        length_metrics = self._apply_length_penalty(
+            rows, checks_by_rollout, rewards, mask_sample, truncated_flags
+        )
         valid_rows = [row for row in rows if row.valid]
         staging_keys = (
             logical.staging_keys
@@ -1170,7 +1175,6 @@ class RolloutReassembler:
         # Truncated rollouts among the reward observations, pooled into
         # termination rates like the penalty counts; receipt-side rates only
         # saw a placeholder truncated=False.
-        truncated_flags = self._truncated_flags(rows, logical)
         reward_mask_sample = [
             mask_sample[index] for index, _, row in reward_rows if row.valid
         ]
@@ -1234,6 +1238,9 @@ class RolloutReassembler:
         self,
         rows: list[FinalizedRollout],
         checks: tuple[RewardChecks | None, ...],
+        verifier_rewards: Sequence[float],
+        mask_sample: Sequence[bool],
+        truncated: Sequence[bool],
     ) -> dict[str, float]:
         """Adjust each verified rollout once before publishing any rows.
 
@@ -1263,6 +1270,12 @@ class RolloutReassembler:
             generated_lengths=[int(value) for value in generated],
             low_effort=bypass,
             config=config,
+            verifier_rewards=[
+                None
+                if mask_sample[i] or (self._overlong_filtering and truncated[i])
+                else verifier_rewards[i]
+                for i in valid_indices
+            ],
         )
         for index, reward in zip(valid_indices, adjusted, strict=True):
             rows[index] = replace(rows[index], reward=reward)

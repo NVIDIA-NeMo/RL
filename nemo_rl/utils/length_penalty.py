@@ -37,7 +37,13 @@ import statistics
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
@@ -56,6 +62,17 @@ _PROFILE_BAND_CHANNELS: tuple[ProfileBandChannelName, ...] = (
     "reasoning",
     "answer",
 )
+
+
+class BoundedCorrectLength(BaseModel, extra="forbid"):
+    """A bounded reward for correct rollouts in a mixed binary group."""
+
+    base: float = Field(default=0.99, gt=0, lt=1, allow_inf_nan=False)
+    max_deduction: float = Field(default=0.85, ge=0, allow_inf_nan=False)
+    first_penalized_count: int = Field(default=2, ge=2)
+    beta: float = Field(default=2.0, ge=0, allow_inf_nan=False)
+    q: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    gamma: float = Field(default=2.0, gt=0, allow_inf_nan=False)
 
 
 class LengthPenaltyParams(BaseModel, extra="forbid"):
@@ -95,6 +112,7 @@ class LengthPenaltyParams(BaseModel, extra="forbid"):
     profiled_reward_correct_threshold: float = 0.0
     profiled_length_allow_non_binary_rewards: bool = False
     pass_rate_length_penalty_weight: float = 0.0
+    bounded_correct_length: BoundedCorrectLength | None = None
     profile_band_total: bool = False
     profile_band_reasoning: bool = False
     profile_band_answer: bool = False
@@ -148,6 +166,30 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
     agent_overrides: Optional[dict[str, Optional[LengthPenaltyParams]]] = None
     profile_band: Optional[ProfileBandConfig] = None
 
+    @model_serializer(mode="wrap")
+    def serialize_rules(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Keep legacy checkpoint identities and preserve inherited bounded rules on reload."""
+        rules = handler(self)
+        default = self.default.bounded_correct_length
+        if default is None and "default" in rules:
+            rules["default"].pop("bounded_correct_length", None)
+        for name, profile in (rules.get("agent_overrides") or {}).items():
+            if profile is None:
+                continue
+            override = (self.agent_overrides or {})[name]
+            assert override is not None
+            if default is None and override.bounded_correct_length is None:
+                profile.pop("bounded_correct_length", None)
+                continue
+            # Keep the caller's field selection, but persist only explicit overrides.
+            include: dict[str, Any] = dict.fromkeys(profile, True)
+            if isinstance(bounded := profile.get("bounded_correct_length"), dict):
+                include["bounded_correct_length"] = set(bounded)
+            rules["agent_overrides"][name] = override.model_dump(
+                include=include, exclude_unset=True
+            )
+        return rules
+
     def resolved_defaults(self) -> dict[str, Any]:
         """Return ``default`` as a dict, with global profile-band channels on.
 
@@ -173,6 +215,12 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
             for agent in self.agent_overrides or {}
         ]
         for name, params in resolved:
+            if params["bounded_correct_length"] is not None:
+                bounded = BoundedCorrectLength.model_validate(
+                    params["bounded_correct_length"]
+                )
+                if bounded.max_deduction >= bounded.base:
+                    raise ValueError(f"{name}: max_deduction must be smaller than base")
             if params["enabled"]:
                 _validate_resolved_params(name, params)
         return self
@@ -327,6 +375,18 @@ def _validate_resolved_params(name: str, params: dict[str, Any]) -> None:
     Raises:
         ValueError: One of the combinations above.
     """
+    if params["bounded_correct_length"] is not None:
+        defaults = LengthPenaltyParams().model_dump()
+        conflicts = [
+            key
+            for key, value in params.items()
+            if key not in ("enabled", "length_type", "bounded_correct_length")
+            and value != defaults[key]
+        ]
+        if conflicts:
+            raise ValueError(
+                f"{name}: bounded_correct_length replaces other length adjustments: {conflicts}"
+            )
     zero_over_max = params["profiled_length_penalty_type"] == "zero_over_max"
     if zero_over_max and params["profiled_length_penalty"] != 0.0:
         raise ValueError(
@@ -431,6 +491,38 @@ def prepare_length_penalty_input(
     )
 
 
+def _bounded_correct_rewards(
+    verdicts: list[float | None], lengths: list[int], config: BoundedCorrectLength
+) -> dict[int, float]:
+    """Shape measured binary outcomes. Missing verdicts and uniform groups keep their input rewards."""
+    measured = [i for i, v in enumerate(verdicts) if v is not None]
+    correct = [i for i in measured if verdicts[i] == 1]
+    n, k = len(measured), len(correct)
+    if k == 0 or k == n:
+        return {}
+    target = {i: config.base if verdicts[i] == 1 else 0.0 for i in measured}
+    first = config.first_penalized_count
+    if k < first:
+        return target
+    t = ((k - first + 1) / (n - first)) ** config.q
+    beta = config.beta
+    # This form of expm1(beta*t)/expm1(beta) remains finite for large beta.
+    ramp = (
+        math.exp(beta * (t - 1)) * math.expm1(-beta * t) / math.expm1(-beta)
+        if beta
+        else t
+    )
+    median = max(1.0, statistics.median(lengths[i] for i in correct))
+    for i in correct:
+        if lengths[i] == 0:
+            continue
+        z = config.gamma * (math.log(lengths[i]) - math.log(median))
+        e = math.exp(-abs(z))
+        share = (1 if z >= 0 else e) / (1 + e)
+        target[i] -= config.max_deduction * ramp * share
+    return target
+
+
 def apply_group_length_penalties_from_inputs(
     inputs: list[LengthPenaltyInput],
     rewards: list[float],
@@ -438,6 +530,7 @@ def apply_group_length_penalties_from_inputs(
     generated_lengths: list[int],
     low_effort: list[bool],
     config: LengthPenaltyConfig,
+    verifier_rewards: list[float | None] | None = None,
 ) -> tuple[list[float], dict[str, float]]:
     """Apply shared length adjustments to one complete prompt group.
 
@@ -446,6 +539,7 @@ def apply_group_length_penalties_from_inputs(
         rewards: Rewards after effort shaping and reward penalties, in the same order.
         generated_lengths: Verified generated-token totals in rollout order.
         low_effort: Per-rollout flags that bypass the group's length adjustments.
+        verifier_rewards: Optional raw verdicts for bounded shaping, with excluded rows set to None.
         config: Shared length-adjustment settings.
 
     Returns:
@@ -480,7 +574,11 @@ def apply_group_length_penalties_from_inputs(
             )
         )
     metrics = apply_group_length_penalties(
-        results, config, len(results), lengths=lengths
+        results,
+        config,
+        len(results),
+        lengths=lengths,
+        verifier_rewards=verifier_rewards,
     )
     return [result["full_result"]["reward"] for result in results], metrics
 
@@ -492,6 +590,7 @@ def apply_group_length_penalties(
     tokenizer: Any = None,
     *,
     lengths: list[tuple[int, int, int]] | None = None,
+    verifier_rewards: list[float | None] | None = None,
 ) -> dict[str, float]:
     """Apply per-prompt-group length bonuses/penalties.
 
@@ -506,6 +605,8 @@ def apply_group_length_penalties(
         group_size: Number of contiguous rows per prompt group.
         tokenizer: Tokenizer for computing reasoning/answer token counts.
         lengths: Optional precomputed (reasoning, answer, total) lengths per row.
+        verifier_rewards: Optional binary outcomes before reward shaping, with None for excluded rows.
+            In direct calls without this argument, bounded shaping uses the supplied rewards.
 
     Returns:
         ``length_penalty/*`` rollout metrics, all per-row means over
@@ -538,6 +639,10 @@ def apply_group_length_penalties(
     defaults = cfg.resolved_defaults()
 
     n = len(results)
+    if verifier_rewards is not None and len(verifier_rewards) != n:
+        raise ValueError(
+            "verifier_rewards must cover every rollout; None denotes an excluded row"
+        )
     if lengths is not None and len(lengths) != n:
         raise ValueError("precomputed lengths must cover every rollout")
     original_rewards = [r["full_result"]["reward"] for r in results]
@@ -602,9 +707,18 @@ def apply_group_length_penalties(
                 "grpo.length_penalty.agent_overrides."
             )
         # Adjustments assume binary single-reward rows; see docs/guides/length-penalty.md for the zero_over_max exception.
-        is_binary = not has_reward_components and all(
-            _is_binary_reward(original_rewards[g + k]) for k in range(group_size)
-        )
+        bounded = params.pop("bounded_correct_length")
+        if bounded is not None:
+            verdicts = (
+                original_rewards if verifier_rewards is None else verifier_rewards
+            )[g : g + group_size]
+            is_binary = not has_reward_components and all(
+                v is None or v in (0, 1) for v in verdicts
+            )
+        else:
+            is_binary = not has_reward_components and all(
+                _is_binary_reward(original_rewards[g + k]) for k in range(group_size)
+            )
         cap_only = (
             not is_binary
             and zero_over_max
@@ -621,7 +735,7 @@ def apply_group_length_penalties(
                     f"its prompt groups"
                 )
             continue
-        if is_binary:
+        if is_binary and bounded is None:
             for k in range(group_size):
                 binary_ok[g + k] = True
         if any(results[g + k].get("low_effort_applied") for k in range(group_size)):
@@ -654,6 +768,15 @@ def apply_group_length_penalties(
             )
             total_lengths[idx] = reasoning_lengths[idx] + answer_lengths[idx]
 
+        if bounded is not None:
+            shaped = _bounded_correct_rewards(
+                verdicts,
+                total_lengths[g : g + group_size],
+                BoundedCorrectLength.model_validate(bounded),
+            )
+            for index, reward in shaped.items():
+                results[g + index]["full_result"]["reward"] = reward
+            continue
         if cap_only:
             # Only the cap is defined for non-binary rewards.
             all_profiled_length_adj[g : g + group_size] = _profiled_length_adjustments(
@@ -788,6 +911,13 @@ def apply_group_length_penalties(
                     f" longest_answer_penalty={defaults['longest_answer_penalty']})",
                     flush=True,
                 )
+            elif params["bounded_correct_length"] is not None and not disabled:
+                for idx in range(g, g + group_size):
+                    print(
+                        f"    [{idx}] bounded_correct_length: {original_rewards[idx]} -> {results[idx]['full_result']['reward']}",
+                        flush=True,
+                    )
+                continue
             elif disabled:
                 print(
                     f"\n  group {g // num_gens} agent={agent_name} [disabled]"
@@ -1256,9 +1386,12 @@ def _resolve_agent_params(
         return dict(defaults)
 
     # Only keys the user set under the override replace ``default``.
-    merged = dict(defaults)
-    merged.update(overrides.model_dump(exclude_unset=True))
-    return merged
+    updates = overrides.model_dump(exclude_unset=True)
+    if (bounded := updates.get("bounded_correct_length")) is not None:
+        updates["bounded_correct_length"] = (
+            defaults["bounded_correct_length"] or {}
+        ) | bounded
+    return defaults | updates
 
 
 def _zmad_local_outliers(

@@ -2214,11 +2214,13 @@ def test_effort_uses_terminal_call_with_carries_and_abandoned_branch(
 
 
 @pytest.mark.parametrize("length_type", ["chars", "all_generated_tokens"])
+@pytest.mark.parametrize("bounded", [False, True])
 def test_length_penalty_published_rewards_match_shared_hook(
-    tq_client, partitions, length_type
+    tq_client, partitions, length_type, bounded
 ):
     from nemo_rl.experience.reward_penalties import RewardChecks
     from nemo_rl.utils.length_penalty import (
+        BoundedCorrectLength,
         LengthPenaltyConfig,
         LengthPenaltyParams,
         apply_group_length_penalties,
@@ -2226,21 +2228,24 @@ def test_length_penalty_published_rewards_match_shared_hook(
     )
 
     group_id = "length-penalty"
-    rollout_ids = [f"{group_id}_g{i}" for i in range(3)]
+    raw = [1.0, 1.0, 0.0] if bounded else [1.0, 1.0]
+    rollout_ids = [f"{group_id}_g{i}" for i in range(len(raw) + 1)]
     receipts, rows, results = [], [], []
-    for i in range(2):
+    for i, reward in enumerate(raw):
         receipt, _ = _stage_fixture(
             tq_client, "worked_example", rollout_id=rollout_ids[i]
         )
         receipts.append(receipt)
         rows.append(
-            _finalizer(tq_client).finalize_rollout(rollout_ids[i], receipt, reward=1.0)
+            _finalizer(tq_client).finalize_rollout(
+                rollout_ids[i], receipt, reward=reward
+            )
         )
         results.append(
             {
                 "agent_ref": {"name": "agent"},
                 "full_result": {
-                    "reward": 1.0,
+                    "reward": reward,
                     "response": {
                         "output": [
                             {
@@ -2266,7 +2271,9 @@ def test_length_penalty_published_rewards_match_shared_hook(
         )
     config = LengthPenaltyConfig(
         default=LengthPenaltyParams(
-            length_type=length_type, group_total_length_penalty_coeff=0.2
+            length_type=length_type,
+            group_total_length_penalty_coeff=0.0 if bounded else 0.2,
+            bounded_correct_length=BoundedCorrectLength() if bounded else None,
         )
     )
     checks = [
@@ -2278,20 +2285,22 @@ def test_length_penalty_published_rewards_match_shared_hook(
         )
         for result in results
     ]
-    expected_metrics = apply_group_length_penalties(results, config, 2)
+    expected_metrics = apply_group_length_penalties(results, config, len(raw))
     finalizer = _finalizer(tq_client, length_penalty_config=config)
     finalized = finalizer.finalize_group(
         group_id,
         rollout_ids,
         receipts + [None],
-        [1.0, 1.0, 0.0],
-        mask_sample=[False] * 3,
+        raw + [0.0],
+        mask_sample=[False] * len(rollout_ids),
         fallback_weight_version=0,
         prompt_idx=7,
         reward_checks=checks + [None],
     )
     batch = _fetch_rows(tq_client, rollout_ids)
     expected = [result["full_result"]["reward"] for result in results]
+    if bounded:
+        assert all(0 < reward < 0.99 for reward in expected[:2]) and expected[2] == 0
     assert batch["total_reward"].flatten().tolist() == pytest.approx(expected + [0.0])
     assert [
         observation.reward for observation in finalized.reward_observations
@@ -2300,5 +2309,5 @@ def test_length_penalty_published_rewards_match_shared_hook(
         key: finalized.metrics[f"finalize/{key}_sum"] / len(results)
         for key in expected_metrics
     } == pytest.approx(expected_metrics)
-    assert finalized.valid_row_count == 2
-    assert finalized.total_row_count == 3
+    assert finalized.valid_row_count == len(raw)
+    assert finalized.total_row_count == len(rollout_ids)

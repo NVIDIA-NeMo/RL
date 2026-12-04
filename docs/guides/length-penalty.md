@@ -558,6 +558,30 @@ grpo:
       pass_rate_length_penalty_weight: 0.2
 ```
 
+<a id="bounded-reward-for-correct-rollouts"></a>
+
+### 9. Bounded Reward for Correct Rollouts
+
+Set `bounded_correct_length` under `grpo.length_penalty.default` or an agent override to shape the reward before computing advantages. Use `length_type: all_generated_tokens` to measure the entire completion. This mode replaces other group-length adjustments for that agent.
+
+In each mixed group, only measured, unmasked binary verifier outcomes vote. Let `k` be the number of correct rollouts, `n` the number of eligible rollouts, and `m` the median length of the correct ones (at least one length unit). When overlong filtering is enabled, length-stopped rollouts also sit out this calculation. The bounded mode constructs eligible rewards from those raw verdicts even when an earlier per-row penalty changed the scalar reward. Incorrect eligible rollouts get zero. Correct rollouts start at `base`. Uniform groups keep their input rewards, as do masked rows. Groups with low-effort shaping keep the existing bypass behavior.
+
+For a correct rollout of length `L`, the deduction is `max_deduction * ramp * L^gamma / (L^gamma + m^gamma)`. Below `first_penalized_count`, the ramp is zero. Otherwise, with `t = ((k - first_penalized_count + 1) / (n - first_penalized_count))^q`, the ramp is `expm1(beta * t) / expm1(beta)`, or `t` when `beta = 0`. The deduction stays below the base, preserving positive rewards for correct answers.
+
+```yaml
+grpo:
+  length_penalty:
+    default:
+      length_type: all_generated_tokens
+      bounded_correct_length:
+        base: 0.99
+        max_deduction: 0.875
+        first_penalized_count: 2
+        beta: 2
+        q: 1
+        gamma: 2
+```
+
 ## Metrics
 
 When `grpo.length_penalty` is set, the rollout postprocessor reports, next to the other reward shapers' metrics (logged under `train/`):

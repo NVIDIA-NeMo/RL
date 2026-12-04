@@ -160,6 +160,7 @@ class RolloutReassemblerActorConfig:
     # penalize_malformed_think_tag needs to decode generations.
     tokenizer_config: TokenizerConfig | None = None
     thinking_tags: tuple[str, ...] | None = None
+    overlong_filtering: bool = False
 
 
 @ray.remote(
@@ -196,6 +197,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             media_columns=config.media_columns,
             reward_penalty_config=config.reward_penalty_config,
             length_penalty_config=config.length_penalty_config,
+            overlong_filtering=config.overlong_filtering,
             effort_config=config.effort_config,
             tokenizer=tokenizer,
             thinking_tags=config.thinking_tags,

@@ -1104,6 +1104,7 @@ class AsyncNemoGymRolloutImpl:
         log_full_result_tables: bool = False,
         forest_training: bool = False,
         length_penalty_config: LengthPenaltyConfig | None = None,
+        overlong_filtering: bool = False,
         **kwargs: Any,
     ) -> None:
         self._tokenizer = tokenizer
@@ -1117,6 +1118,7 @@ class AsyncNemoGymRolloutImpl:
         self._reward_penalty_config = reward_penalty_config
         self._forest_training = forest_training
         self._length_penalty_config = length_penalty_config
+        self._overlong_filtering = overlong_filtering
         self._timeouts = timeouts if timeouts is not None else RolloutTimeouts()
         self._deadline_registry = deadline_registry
         self._max_gym_row_attempts = (
@@ -1909,6 +1911,13 @@ class AsyncNemoGymRolloutImpl:
                         for result in completed_results
                     ],
                     config=self._length_penalty_config,
+                    verifier_rewards=[
+                        None
+                        if mask_sample_flagged(c.env_extras)
+                        or (self._overlong_filtering and c.truncated)
+                        else c.reward_original
+                        for c in completions
+                    ],
                 )
                 for completion, result, reward in zip(
                     completions, completed_results, adjusted, strict=True
@@ -2467,6 +2476,7 @@ class RolloutManager:
             effort_config=effort_config,
             forest_training=forest_training,
             length_penalty_config=length_penalty_config,
+            overlong_filtering=overlong_filtering,
         )
         self._tokenizer = tokenizer
         self._num_generations_per_prompt = num_generations_per_prompt

@@ -1440,7 +1440,15 @@ class TestNemoGymPostprocessHook:
     """
 
     @staticmethod
-    def postprocess(rows, texts, grpo_config, reward_penalty_config=None):
+    def postprocess(
+        rows,
+        texts,
+        grpo_config,
+        reward_penalty_config=None,
+        *,
+        outcomes=None,
+        overlong_filtering=False,
+    ):
         torch = pytest.importorskip("torch")
 
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1457,6 +1465,16 @@ class TestNemoGymPostprocessHook:
             }
             for reasoning, answer in texts
         ]
+        if outcomes is not None:
+            for result, (reward, masked, truncated) in zip(
+                results, outcomes, strict=True
+            ):
+                result["full_result"].update(reward=reward, mask_sample=masked)
+                if truncated:
+                    result["full_result"]["response"].update(
+                        status="incomplete",
+                        incomplete_details={"reason": "max_output_tokens"},
+                    )
         rollout_result = _postprocess_single_nemo_gym_group(
             nemo_gym_rows=rows,
             results=results,
@@ -1469,8 +1487,32 @@ class TestNemoGymPostprocessHook:
             reward_penalty_config=reward_penalty_config,
             length_penalty_config=grpo_config["length_penalty"],
             group_size=grpo_config["num_generations_per_prompt"],
+            overlong_filtering=overlong_filtering,
         )
         return rollout_result
+
+    @pytest.mark.parametrize("exclude_stopped", [False, True])
+    def test_bounded_reward_masks_and_truncation(self, exclude_stopped):
+        rows = [{"agent_ref": {"name": AGENT}} for _ in range(4)]
+        result = self.postprocess(
+            rows,
+            [("", "a")] * 4,
+            make_config(
+                {"bounded_correct_length": {"base": 0.99, "max_deduction": 0.8}},
+                num_gens=4,
+            )["grpo"],
+            outcomes=[
+                (1, False, False),
+                (1, False, True),
+                (0, False, False),
+                (1, True, False),
+            ],
+            overlong_filtering=exclude_stopped,
+        )
+        expected = [0.99, 1, 0, 1] if exclude_stopped else [0.59, 0.59, 0, 1]
+        assert result.final_batch["total_reward"].flatten().tolist() == pytest.approx(
+            expected
+        )
 
     @pytest.mark.parametrize("materialized", [False, True])
     def test_each_prompt_group_uses_its_own_rows(self, materialized):
@@ -1699,3 +1741,118 @@ def test_capture_metadata_reads_materialized_task_profiles(
     )
     assert sample.agent_name == "dataset"
     assert adjusted == [expected_reward]
+
+
+def test_bounded_correct_uses_eligible_raw_verdicts_before_advantages():
+    from nemo_rl.utils.length_penalty import (
+        apply_group_length_penalties_from_inputs,
+        prepare_length_penalty_input,
+    )
+
+    config = LengthPenaltyConfig.model_validate(
+        make_config({"bounded_correct_length": {"base": 0.9, "max_deduction": 0.7}})[
+            "grpo"
+        ]["length_penalty"]
+    )
+    lengths = [2, 8, 14, 10, 100]
+    rewards = [1, 0.2, 1, 0.1, 0.5]
+    rows = [make_result("", "a" * n, r) for n, r in zip(lengths, rewards, strict=True)]
+    shaped, _ = apply_group_length_penalties_from_inputs(
+        [prepare_length_penalty_input(row, row, config, None) for row in rows],
+        rewards,
+        generated_lengths=lengths,
+        low_effort=[False] * len(rows),
+        config=config,
+        verifier_rewards=[1, 1, 1, 0, None],
+    )
+    # Three of four participants passed, so the ramp reaches one. Median correct length is eight.
+    assert shaped == pytest.approx(
+        [0.9 - 0.7 * n**2 / (8**2 + n**2) for n in (2, 8, 14)] + [0, 0.5]
+    )
+
+
+@pytest.mark.parametrize("passes", [0, 1, 2, 8, 15, 16])
+def test_bounded_correct_ramps_with_pass_rate(passes):
+    import math
+
+    rows = [make_result("", "a", float(i < passes)) for i in range(16)]
+    apply(
+        rows,
+        make_config({"bounded_correct_length": {"max_deduction": 0.875}}, num_gens=16),
+    )
+    if passes in (0, 16):
+        assert rewards_of(rows) == [float(passes == 16)] * 16
+        return
+    ramp = math.expm1(2 * (passes - 1) / 14) / math.expm1(2)
+    assert rewards_of(rows) == pytest.approx(
+        [0.99 - 0.875 * ramp / 2] * passes + [0] * (16 - passes)
+    )
+
+
+@pytest.mark.parametrize(
+    "default,override",
+    [
+        ({"base": 0.5}, None),
+        ({"base": 0.9, "max_deduction": 0.3}, {"max_deduction": 0.95}),
+    ],
+)
+def test_bounded_correct_rejects_nonpositive_resolved_floor(default, override):
+    rules = {"default": {"bounded_correct_length": default}}
+    if override is not None:
+        rules["agent_overrides"] = {AGENT: {"bounded_correct_length": override}}
+    with pytest.raises(ValueError, match="max_deduction must be smaller than base"):
+        LengthPenaltyConfig.model_validate(rules)
+
+
+@pytest.mark.parametrize(
+    "mode,exclude_unset",
+    [("python", False), ("json", False), ("json", True)],
+    ids=["config", "bootstrap", "capture-sidecar"],
+)
+def test_checkpoint_length_rules_preserve_legacy_and_partial_overrides(
+    mode, exclude_unset
+):
+    # Bootstrap dumps the whole config; the capture sidecar keeps explicit rules.
+    rules = LengthPenaltyConfig(
+        default=LengthPenaltyParams(length_type="chars"),
+        agent_overrides={AGENT: LengthPenaltyParams()},
+    )
+    saved = rules.model_dump(mode=mode, exclude_unset=exclude_unset)
+    assert "bounded_correct_length" not in saved["default"]
+    assert "bounded_correct_length" not in saved["agent_overrides"][AGENT]
+
+    partial = {"bounded_correct_length": {"base": 0.5}}
+    overrides = {
+        AGENT: partial,
+        "active": {**partial, "enabled": True},
+        "inherit": {},
+        "disable": {"bounded_correct_length": None},
+    }
+    rules = LengthPenaltyConfig.model_validate(
+        {
+            "default": {
+                "enabled": False,
+                "length_type": "all_generated_tokens",
+                "bounded_correct_length": {"base": 0.9, "max_deduction": 0.3},
+            },
+            "agent_overrides": overrides,
+        }
+    )
+    saved = rules.model_dump(mode=mode, exclude_unset=exclude_unset)
+    assert saved["agent_overrides"] == overrides
+    for agent, expected in [(AGENT, [1, 1, 0]), ("active", [0.35, 0.35, 0])]:
+        rows = [
+            make_result("", "a" * i, reward) for i, reward in enumerate((1, 1, 0), 1)
+        ]
+        for row in rows:
+            row["agent_ref"] = {"name": agent}
+            row["message_log"] = [{"role": "assistant", "token_ids": [1]}]
+        apply_group_length_penalties(rows, saved, 3)
+        assert rewards_of(rows) == pytest.approx(expected)
+
+
+def test_bounded_correct_rejects_combined_length_adjustments():
+    with pytest.raises(ValueError, match="replaces other length adjustments"):
+        LengthPenaltyConfig.model_validate(
+            {"default": {"bounded_correct_length": {}, "total_bonus": 1.0}}
+        )

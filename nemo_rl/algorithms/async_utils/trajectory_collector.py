@@ -1535,6 +1535,9 @@ class AsyncTrajectoryCollector:
                     else None
                 ),
                 reward_penalty_config=self.master_config.reward_penalties,
+                overlong_filtering=self.master_config.grpo.overlong_filtering
+                if isinstance(self.master_config, GRPOMasterConfig)
+                else False,
                 length_penalty_config=(
                     self.master_config.grpo.length_penalty
                     if isinstance(self.master_config, GRPOMasterConfig)
