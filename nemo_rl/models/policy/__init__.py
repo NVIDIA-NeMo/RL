@@ -692,9 +692,18 @@ class TokenizerConfig(TypedDict):
     use_fastokens: NotRequired[bool]
 
 
+class OptimizerParamGroupOverride(TypedDict):
+    """Name-matched optimizer multipliers applied before scheduler creation."""
+
+    pattern: str
+    lr_mult: float
+    wd_mult: float
+
+
 class PytorchOptimizerConfig(TypedDict):
     name: str
     kwargs: dict[str, Any]
+    param_group_overrides: NotRequired[list[OptimizerParamGroupOverride]]
 
 
 class SinglePytorchSchedulerConfig(TypedDict):
