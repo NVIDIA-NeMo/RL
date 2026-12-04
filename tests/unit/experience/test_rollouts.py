@@ -1180,6 +1180,92 @@ def test_async_rollout_rejects_output_caps_on_non_vllm_backends(monkeypatch):
     assert generation.generation_input is None
 
 
+@pytest.mark.parametrize(
+    ("max_rollout_turns", "terminate_after_turn", "truncate_turn", "expected_events"),
+    [
+        # The last allowed turn reports before its reward is computed.
+        (1, None, None, ["generate", "generation_done", "reward"]),
+        (
+            2,
+            None,
+            None,
+            ["generate", "reward", "generate", "generation_done", "reward"],
+        ),
+        # So does a truncated response, which ends the rollout after its reward.
+        (3, None, 1, ["generate", "generation_done", "reward"]),
+        # A turn that may be followed by another reports only once the
+        # environment has ended the episode.
+        (2, 1, None, ["generate", "reward", "generation_done"]),
+    ],
+)
+def test_sample_rollout_reports_generation_done_only_after_its_last_generation(
+    monkeypatch, max_rollout_turns, terminate_after_turn, truncate_turn, expected_events
+):
+    """A refit that waits for this signal must never cut off a later generation."""
+    events = []
+
+    async def fake_generate(policy_generation, sample_message_log, *args, **kwargs):
+        events.append("generate")
+        updated = deepcopy(sample_message_log)
+        updated.append(
+            {
+                "role": "assistant",
+                "content": "ok",
+                "token_ids": torch.tensor([9]),
+                "generation_logprobs": torch.tensor([0.0]),
+            }
+        )
+        input_length = sum(len(message["token_ids"]) for message in sample_message_log)
+        truncated = events.count("generate") == truncate_turn
+        return (
+            updated,
+            torch.tensor([9]),
+            torch.tensor(input_length),
+            {"_response_truncated": [truncated]},
+        )
+
+    async def fake_rewards(batch, task_to_env):
+        events.append("reward")
+        turns = events.count("generate")
+        return EnvironmentReturn(
+            observations=[{"role": "user", "content": "next"}],
+            metadata=[None],
+            next_stop_strings=[None],
+            rewards=torch.tensor([1.0]),
+            terminateds=torch.tensor([turns == terminate_after_turn]),
+            answers=[None],
+        )
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.async_generate_response_for_sample_turn",
+        fake_generate,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards_async", fake_rewards
+    )
+
+    asyncio.run(
+        run_sample_multi_turn_rollout(
+            sample_idx=0,
+            initial_sample_state={
+                "message_log": [
+                    {"role": "user", "content": "", "token_ids": torch.tensor([1])}
+                ],
+                "extra_env_info": None,
+                "task_name": "test",
+            },
+            policy_generation=object(),
+            tokenizer=_DummyTokenizer(),
+            task_to_env={},
+            max_seq_len=32,
+            max_rollout_turns=max_rollout_turns,
+            on_generation_done=lambda: events.append("generation_done"),
+        )
+    )
+
+    assert events == expected_events
+
+
 def test_generate_responses_async_requires_sglang_opt_in():
     generation_input_data = BatchedDataDict(
         {
@@ -1927,8 +2013,12 @@ def test_run_async_nemo_gym_rollout_warns_when_max_seq_len_exceeds_engine():
 def test_native_rollout_groups_stream_without_waiting_for_the_batch(monkeypatch):
     """A prompt group is yielded once its own samples finish, while another still runs."""
     release_group_0 = asyncio.Event()
+    generation_done = []
 
-    async def fake_sample_rollout(sample_idx, initial_sample_state, **kwargs):
+    async def fake_sample_rollout(
+        sample_idx, initial_sample_state, on_generation_done, **kwargs
+    ):
+        on_generation_done()
         if sample_idx < 2:
             await release_group_0.wait()
         final_state = {
@@ -1977,6 +2067,7 @@ def test_native_rollout_groups_stream_without_waiting_for_the_batch(monkeypatch)
             task_to_env={},
             max_seq_len=128,
             num_generations=2,
+            on_sample_generation_done=lambda: generation_done.append(True),
         )
         first = await asyncio.wait_for(anext(groups), timeout=5.0)
         release_group_0.set()
@@ -1984,6 +2075,7 @@ def test_native_rollout_groups_stream_without_waiting_for_the_batch(monkeypatch)
 
     groups = asyncio.run(collect())
 
+    assert generation_done == [True] * 4
     assert [group.group_index for group in groups] == [1, 0]
     for group in groups:
         start = 2 * group.group_index
