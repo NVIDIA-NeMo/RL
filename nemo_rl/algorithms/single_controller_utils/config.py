@@ -740,9 +740,11 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # and a checkpoint copies the ledger rows it needs into the checkpoint directory,
     # so nothing reads the ledgers from another node or after the run.
     capture_dir: Optional[str] = None
-    # Derived at setup; users should not set it.
-    # True when setup chose capture_dir, in which case each Gym actor removes its ledgers on shutdown.
-    capture_dir_derived: bool = False
+    # Delete this run's ledgers when each Gym actor shuts down.
+    # Set False to keep them for debugging,
+    # or to skip the delete when the Slurm or Kubernetes epilogue already wipes node-local disk,
+    # which saves shutdown time on long runs.
+    capture_dir_cleanup: bool = True
     # How NeMo-Gym reaches the capture host; derived during setup, users should not
     # set it. "dynamo" = vLLM served through the Dynamo frontend
     # (policy.generation.dynamo): same workers and capture code, but Gym's

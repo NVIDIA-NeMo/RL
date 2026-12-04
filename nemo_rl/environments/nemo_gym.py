@@ -1025,18 +1025,17 @@ def get_pad_dynamic_image_shapes(env_config: Mapping[str, Any]) -> bool:
     return bool(nemo_gym_config.get("pad_dynamic_image_shapes"))
 
 
-def _remove_derived_capture_dir(token_capture: Optional[Mapping[str, Any]]) -> None:
-    """Remove this actor's capture ledgers when setup chose their directory.
+def _remove_capture_dir(token_capture: Optional[Mapping[str, Any]]) -> None:
+    """Remove this actor's capture ledgers unless token_capture.capture_dir_cleanup is off.
 
-    Setup derives a fresh node-local directory per run.
-    Nothing reads it once the actor's servers have stopped,
+    Nothing reads the ledgers once the actor's servers have stopped,
     because a checkpoint commit has already copied the ledger rows it needs.
     Without this, the node's disk keeps every run's ledgers.
-    A directory the user configured is left alone.
+    Only this actor's own directory is removed.
     The run's directory and the layers between it and the actor's directory
     are removed by the last actor on the node to empty them.
     """
-    if not token_capture or not token_capture.get("capture_dir_derived"):
+    if not token_capture or not token_capture["capture_dir_cleanup"]:
         return
     instance_dir = Path(token_capture["capture_dir"])
     run_dir = Path(token_capture["capture_root"])
@@ -2908,7 +2907,7 @@ output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(s
             shutdown_telemetry()
         # After the flush: removing a long run's ledgers can outlast the shutdown timeout.
         # getattr: tests build actors with __new__ and set only rh.
-        _remove_derived_capture_dir(getattr(self, "cfg", {}).get("token_capture"))
+        _remove_capture_dir(getattr(self, "cfg", {}).get("token_capture"))
 
     def step(self, message_log_batch, metadata):
         # This is not used since NeMo-Gym will handle the rollouts entirely.
@@ -3269,10 +3268,9 @@ def _build_gym_actor_config(
             instance_token_capture["capture_dir"] = str(
                 checkpoint_instance.live_capture_dir(capture_root)
             )
-            if instance_token_capture.get("capture_dir_derived"):
-                # The actor removes a setup-derived directory on shutdown.
-                # It needs the run's root to clean up the layers above its own.
-                instance_token_capture["capture_root"] = capture_root
+            # The actor removes its directory on shutdown.
+            # It needs the run's root to clean up the layers above its own.
+            instance_token_capture["capture_root"] = capture_root
 
     if turn_checkpointing_enabled:
         if instance_token_capture is None or not instance_token_capture.get("enabled"):

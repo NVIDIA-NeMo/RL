@@ -609,6 +609,7 @@ def test_build_nemo_gym_config_router_replay_off_uses_default_dtype(
         {
             **token_capture,
             "capture_dir": "/capture/gym-instances/nemo_gym/replica-0",
+            "capture_root": "/capture",
         }
         if token_capture is not None
         else None
@@ -722,6 +723,7 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
     assert cfg["token_capture"] == {
         **token_capture,
         "capture_dir": "/tmp/cap/gym-instances/nemo_gym/replica-0",
+        "capture_root": "/tmp/cap",
     }
     assert token_capture == {"enabled": True, "capture_dir": "/tmp/cap"}
     assert cfg["checkpoint_instance"].instance_id == "nemo_gym/replica-0"
@@ -1403,7 +1405,6 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
     token_capture = {
         "enabled": True,
         "capture_dir": "/capture",
-        "capture_dir_derived": True,
         "control_auth_token": "secret",
     }
 
@@ -1439,7 +1440,7 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
         is True
     )
     assert token_capture["capture_dir"] == "/capture"
-    # The actor needs the run's root to clean up a setup-derived directory.
+    # The actor needs the run's root to clean up the layers above its own directory.
     assert config["token_capture"]["capture_root"] == "/capture"
 
 

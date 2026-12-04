@@ -1595,9 +1595,7 @@ def setup_single_controller(
             import secrets
 
             token_capture_cfg.control_auth_token = secrets.token_hex(32)
-        # Assigned on every path, so a value left in a reused config cannot mark a configured directory for removal.
-        token_capture_cfg.capture_dir_derived = token_capture_cfg.capture_dir is None
-        if token_capture_cfg.capture_dir_derived:
+        if token_capture_cfg.capture_dir is None:
             token_capture_cfg.capture_dir = _default_token_capture_dir()
 
     # Resolved once here so the student workers and the teacher worker group
