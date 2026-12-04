@@ -28,8 +28,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.advantage_estimator import (
     GAEConfig,
-    GeneralizedAdvantageEstimator,
-    RawRewardAdvantageEstimator,
+    create_advantage_estimator,
 )
 from nemo_rl.algorithms.grpo import (
     RewardScalingConfig,
@@ -48,9 +47,13 @@ from nemo_rl.algorithms.loss import (
     ClippedPGLossDataDict,
     ClippedPGLossFn,
 )
-from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.loss.interfaces import LossFunction, make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
-from nemo_rl.algorithms.metric_utils import SETUP_TIMING_PREFIX
+from nemo_rl.algorithms.metric_utils import (
+    PERFORMANCE_PREFIX,
+    SETUP_TIMING_PREFIX,
+    TOTAL_FLOPS_KEY,
+)
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
@@ -91,6 +94,7 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
+    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.sglang.config import SGLangConfig
@@ -98,6 +102,7 @@ from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -368,13 +373,24 @@ def setup(
     # Extract individual configs for easier access
     policy_config = master_config.policy
     value_config = master_config.value
+    if value_config.get("dedicated"):
+        raise ValueError(
+            "value.dedicated=true requires the SingleController PPO entrypoint"
+        )
     generation_config = master_config.policy["generation"]
     env_configs = master_config.env
     loss_config: ClippedPGLossConfig = master_config.loss_fn
-    if loss_config.score_centering:
+    if loss_config.score_centering or sampler_replay_enabled(generation_config):
         raise ValueError(
-            "Score centering requires SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
+            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
         )
+    megatron_cfg = policy_config.get("megatron_cfg")
+    make_objective_reduction(loss_config.resolved_normalization).validate_setup(
+        trainer="ppo",
+        algorithm="ppo",
+        megatron_enabled=megatron_cfg is not None and megatron_cfg["enabled"],
+        on_policy_distillation=False,
+    )
     ppo_config = master_config.ppo
     data_config = master_config.data
     logger_config = master_config.logger
@@ -382,8 +398,8 @@ def setup(
 
     if loss_config.seq_logprob_error_in_loss:
         raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss is not supported by PPO. "
-            "Use the non-streaming GRPO trainer."
+            "loss_fn.seq_logprob_error_in_loss is not supported by the legacy PPO "
+            "trainer. Use the SingleController trainer with ppo.ppo_epochs=1."
         )
 
     assert generation_config is not None, (
@@ -391,6 +407,11 @@ def setup(
     )
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
+        if generation_config.get("real_quant"):
+            raise ValueError(
+                "ModelOpt real-quant rollout is not supported by PPO: setup "
+                "requires policy-first initialization. Use GRPO or distillation."
+            )
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         vllm_config = cast(VllmConfig, generation_config)
         normalize_vllm_refit_config(vllm_config)
@@ -416,8 +437,8 @@ def setup(
         # checkpoint layout cannot represent both the warmup and training states.
         assert not (
             ppo_config.policy_training_start_step > 0
-            and master_config.checkpointing["enabled"]
-            and master_config.checkpointing["save_optimizer"]
+            and master_config.checkpointing.enabled
+            and master_config.checkpointing.save_optimizer
             and "checkpoint" in policy_megatron_config
             and policy_megatron_config["checkpoint"].get(
                 "ckpt_assume_constant_structure"
@@ -438,19 +459,17 @@ def setup(
                 "value.sequence_packing.enabled=true."
             )
     else:
-        # Automodel PPO value model currently doesn't support sequence packing and CP.
         assert (value_config.get("automodel_cfg") or {}).get("enabled"), (
             "Exactly one of value.megatron_cfg.enabled or value.automodel_cfg.enabled "
             "must be true for the PPO value model."
         )
-        assert value_config["sequence_packing"]["enabled"] is False, (
-            "Sequence packing is currently not supported for the Automodel PPO value model. "
-            "See https://github.com/NVIDIA-NeMo/RL/issues/2951."
-        )
-        assert value_config["automodel_cfg"]["context_parallel_size"] == 1, (
-            "Context parallelism (CP>1) is currently not supported for the Automodel PPO value model. "
-            "See https://github.com/NVIDIA-NeMo/RL/issues/2951."
-        )
+        if value_config["automodel_cfg"]["context_parallel_size"] > 1:
+            assert not value_config["sequence_packing"]["enabled"], (
+                "Automodel context parallelism is incompatible with value sequence "
+                "packing. Set value.sequence_packing.enabled=false when "
+                "value.automodel_cfg.context_parallel_size>1."
+            )
+
     # Set seed for all random number generators
     set_seed(ppo_config.seed)
 
@@ -535,6 +554,10 @@ def setup(
             == policy_config["train_global_batch_size"]
         ), (
             "force_on_policy_ratio requires train_global_batch_size == num_prompts_per_step * num_generations_per_prompt"
+        )
+        # Later epochs on the same batch would train without any trust region.
+        assert ppo_config.ppo_epochs == 1, (
+            f"force_on_policy_ratio requires ppo.ppo_epochs=1, got {ppo_config.ppo_epochs}"
         )
         os.environ["NRL_IGNORE_TP_ACCURACY_CHECK"] = "1"
         print("  ✓ force_on_policy_ratio enabled")
@@ -953,9 +976,8 @@ def setup(
                 "Currently when using FP8 KV cache in generation, then in megatron we only support pipeline_model_parallel_size=1. We will add more support in future."
             )
 
-        ## make vllm hf overrides match the training policy
-        generation_config["vllm_kwargs"]["hf_overrides"] = policy_config.get(
-            "hf_config_overrides", {}
+        merge_vllm_hf_overrides(
+            generation_config.setdefault("vllm_kwargs", {}), policy_config
         )
 
         policy_generation, policy, value_model = initialize_generation_with_policy(
@@ -1261,20 +1283,13 @@ def _create_advantage_estimator(master_config: MasterConfig):
     adv_estimator_config = ppo_config.adv_estimator
 
     adv_estimator_name = adv_estimator_config.name
+    adv_estimator = create_advantage_estimator(adv_estimator_config, loss_config)
     if adv_estimator_name == "gae":
-        adv_estimator = GeneralizedAdvantageEstimator(adv_estimator_config, loss_config)
         gae_lambda = adv_estimator_config.gae_lambda
         gae_gamma = adv_estimator_config.gae_gamma
         print(f"  ✓ Using GAE advantage estimator (λ={gae_lambda}, γ={gae_gamma})")
     elif adv_estimator_name == "raw_reward":
-        adv_estimator = RawRewardAdvantageEstimator(adv_estimator_config, loss_config)
         print("  ✓ Using raw reward advantage estimator (no value model, no baselines)")
-    else:
-        raise ValueError(
-            f"Invalid adv_estimator name for PPO: {adv_estimator_name!r}. "
-            f"PPO only supports 'gae' or 'raw_reward'."
-        )
-
     return adv_estimator
 
 
@@ -1322,6 +1337,24 @@ def _compute_critic_metrics(value_results: dict[str, Any]) -> dict[str, Any]:
     return critic_metrics
 
 
+def _accumulate_epoch_flops(
+    totals: dict[str, float], train_results: Optional[dict[str, Any]]
+) -> None:
+    """Add one actor epoch's FLOP count and worker GPU time into ``totals``.
+
+    ``policy_training`` sums every epoch while ``Policy.train`` resets the tracker
+    per call, so without this both rates read 1/``ppo_epochs`` of the truth.
+    ``train_elapsed_seconds``, the Megatron fallback's denominator, is last-epoch
+    only for the same reason.
+    """
+    if train_results is None:
+        return
+    for key in (TOTAL_FLOPS_KEY, "train_elapsed_seconds"):
+        value = train_results.get(key)
+        if value is not None:
+            totals[key] = totals.get(key, 0.0) + float(value)
+
+
 # ===============================================================================
 # Training & Validation
 # ===============================================================================
@@ -1356,7 +1389,7 @@ def ppo_train(
     _telemetry = get_telemetry_handle()
     _tracer = _telemetry.tracer if _telemetry is not None else None
     timeout = TimeoutChecker(
-        timeout=master_config.checkpointing["checkpoint_must_save_by"],
+        timeout=master_config.checkpointing.checkpoint_must_save_by,
         fit_last_save_time=True,
     )
     timeout.start_iterations()
@@ -1437,7 +1470,7 @@ def ppo_train(
         logger.log_metrics(val_metrics, current_step, prefix="validation")
         logger.log_metrics(validation_timings, current_step, prefix="timing/validation")
 
-    ft_save_period = master_config.checkpointing.get("ft_save_period")
+    ft_save_period = master_config.checkpointing.ft_save_period
 
     while current_epoch < max_num_epochs and total_steps < max_num_steps:
         memory_tracker.snapshot_start_of_stage("Preparing batch", dir())
@@ -1851,6 +1884,7 @@ def ppo_train(
                         POLICY_GENERATION_STALE = True
 
                     print("▶ Training policy...", flush=True)
+                    epoch_flops: dict[str, float] = {}
                     for policy_epoch in range(ppo_epochs):
                         print(
                             f"▶ Policy epoch {policy_epoch + 1}/{ppo_epochs}...",
@@ -1869,6 +1903,9 @@ def ppo_train(
                                 loss_fn,
                                 timer=timer,
                             )
+                        _accumulate_epoch_flops(epoch_flops, train_results)
+                    if train_results is not None:
+                        train_results.update(epoch_flops)
 
                 if train_results is not None:
                     print(
@@ -2023,8 +2060,7 @@ def ppo_train(
 
                 should_save_by_step = (
                     is_last_step
-                    or (total_steps + 1) % master_config.checkpointing["save_period"]
-                    == 0
+                    or (total_steps + 1) % master_config.checkpointing.save_period == 0
                     or (
                         ft_save_period is not None
                         and (total_steps + 1) % ft_save_period == 0
@@ -2033,7 +2069,7 @@ def ppo_train(
                 should_save_by_timeout = timeout.check_save()
 
                 memory_tracker.snapshot_start_of_stage("Checkpointing", dir())
-                if master_config.checkpointing["enabled"] and (
+                if master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 ):
                     ppo_save_state["current_step"] = current_step + 1
@@ -2046,7 +2082,7 @@ def ppo_train(
                         del ppo_save_state["val_reward"]
                     ppo_save_state["consumed_samples"] = consumed_samples
 
-                    full_metric_name = master_config.checkpointing["metric_name"]
+                    full_metric_name = master_config.checkpointing.metric_name
                     if full_metric_name is not None:
                         prefix, metric_name = full_metric_name.split(":", 1)
                         metrics_source = metrics if prefix == "train" else val_metrics
@@ -2198,7 +2234,7 @@ def ppo_train(
 
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             logger.log_metrics(
                 timing_metrics,
@@ -2316,7 +2352,7 @@ def async_ppo_train(
     timer = Timer(context={"worker": "driver"})
     training_wall_start = time.perf_counter()
     timeout = TimeoutChecker(
-        timeout=master_config.checkpointing["checkpoint_must_save_by"],
+        timeout=master_config.checkpointing.checkpoint_must_save_by,
         fit_last_save_time=True,
     )
     timeout.start_iterations()
@@ -2346,7 +2382,7 @@ def async_ppo_train(
     val_at_start = master_config.ppo.val_at_start
     val_at_end = master_config.ppo.val_at_end
     num_prompts_per_step = master_config.ppo.num_prompts_per_step
-    ft_save_period = master_config.checkpointing.get("ft_save_period")
+    ft_save_period = master_config.checkpointing.ft_save_period
     max_training_steps = max_num_steps
 
     replay_buffer: Any = None
@@ -2854,12 +2890,16 @@ def async_ppo_train(
                         )
                     with timer.time("training_prep"):
                         policy.prepare_for_training()
+                    epoch_flops: dict[str, float] = {}
                     for policy_epoch in range(ppo_epochs):
                         print(f"▶ Policy epoch {policy_epoch + 1}/{ppo_epochs}...")
                         with timer.time("policy_training"):
                             train_results = policy.train(
                                 train_data, loss_fn, timer=timer
                             )
+                        _accumulate_epoch_flops(epoch_flops, train_results)
+                    if train_results is not None:
+                        train_results.update(epoch_flops)
 
                 # ---- 8. Refit once after all PPO epochs ----
                 # Warmup still advances the replay-buffer version, but skips the
@@ -3014,11 +3054,11 @@ def async_ppo_train(
                 timeout.mark_iteration()
                 should_save_by_step = (
                     is_last_step
-                    or (step + 1) % master_config.checkpointing["save_period"] == 0
+                    or (step + 1) % master_config.checkpointing.save_period == 0
                     or (ft_save_period is not None and (step + 1) % ft_save_period == 0)
                 )
                 should_save_by_timeout = timeout.check_save()
-                if master_config.checkpointing["enabled"] and (
+                if master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 ):
                     ppo_save_state["current_step"] = step + 1
@@ -3033,7 +3073,7 @@ def async_ppo_train(
                     # Record the top-k ranking metric into the save state so
                     # get_best_checkpoint_path / top-k pruning work (parity with
                     # sync ppo_train and async_grpo_train).
-                    full_metric_name = master_config.checkpointing["metric_name"]
+                    full_metric_name = master_config.checkpointing.metric_name
                     if full_metric_name is not None:
                         prefix, metric_name = full_metric_name.split(":", 1)
                         metrics_source = metrics if prefix == "train" else val_metrics
@@ -3218,7 +3258,7 @@ def async_ppo_train(
                 merged_efficiency, total_wall_time, step + 1
             )
 
-            logger.log_metrics(performance_metrics, step + 1, prefix="performance")
+            logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             logger.log_metrics(

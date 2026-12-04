@@ -16,21 +16,30 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import ray
 
 from nemo_rl.data.captured_media import MediaColumnSpec
 from nemo_rl.data_plane import DataPlaneConfig, build_data_plane_client
 from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
+from nemo_rl.data_plane.observability import is_metrics_client
 from nemo_rl.data_plane.schema import forest_row_ids
+from nemo_rl.distributed.actor_environments import (
+    NEMO_GYM_ACTOR_FQN,
+    ROLLOUT_REASSEMBLER_ACTOR_FQN,
+)
 from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
 from nemo_rl.experience.rollout_reassembler import (
     FinalizedGroup,
     RolloutReassembler,
     RolloutSelection,
 )
-from nemo_rl.experience.rollout_recovery import _receipt_staging_keys
+from nemo_rl.experience.rollout_recovery import (
+    _owned_staging_key,
+    _receipt_staging_keys,
+)
+from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.rpc_guard import assert_metadata_only
 from nemo_rl.utils.venvs import make_actor_runtime_env
 
@@ -59,22 +68,24 @@ class ReassemblyRequest:
     mask_sample: tuple[bool, ...]
     # Dataset-level loss weight shared by every completion in this prompt group.
     loss_multiplier: float = 1.0
+    # Per-rollout infrastructure-failure flag under
+    # grpo.masked_reward_policy=exclude_infra (rollouts.infra_failure_flags):
+    # these rows get a sample_mask of 0. None under the other policies.
+    infra_failure: tuple[bool, ...] | None = None
     logical_selections: Optional[tuple[RolloutSelection, ...]] = None
-    execution_row_multiple: int = 1
     reward_checks: tuple[RewardChecks | None, ...] | None = None
     reward_log_contexts: tuple[RewardLogContext | None, ...] | None = None
-    # Resolved by Gym and persisted with the sealed receipts for teacher routing.
+    # Real agent identity for flat rows, retained for existing checkpoint readers.
     resolved_agent_name: Optional[str] = None
+    # Taskset or flat-agent attribution, persisted with sealed receipts.
+    attribution_key: Optional[str] = None
 
     @property
     def capture_receipts(self) -> tuple[Optional[dict[str, Any]], ...]:
         """Return cleanup receipts only after validating Forest capture ownership."""
         if self.logical_selections is None:
             return self.receipts
-        from nemo_gym.token_id_capture.staging.records import (
-            RolloutReceipt,
-            staging_key,
-        )
+        from nemo_gym.token_id_capture.staging.records import RolloutReceipt
 
         if len(self.logical_selections) != len(self.rollout_ids) or len(
             self.receipts
@@ -98,7 +109,10 @@ class ReassemblyRequest:
             if not selection.response_ids and not parsed.capture_poisoned:
                 raise ValueError("Trainable capture requires a nonempty selection")
             if parsed.capture_key != owner or any(
-                record.staging_key != staging_key(owner, record.model_call_id)
+                record.staging_key
+                != _owned_staging_key(
+                    owner, record.model_call_id, record.source_capture_key
+                )
                 for record in parsed.manifest
             ):
                 raise ValueError("Foreign capture scope in finalizer request")
@@ -106,7 +120,7 @@ class ReassemblyRequest:
 
     @property
     def cleanup_sample_ids(self) -> tuple[str, ...]:
-        """Return the segment publication plan, including exact padding."""
+        """Return the segment publication plan."""
         if self.logical_selections is None:
             return self.canonical_sample_ids
         _ = self.capture_receipts  # Validate scope before exposing cleanup IDs.
@@ -114,10 +128,7 @@ class ReassemblyRequest:
             list(self.rollout_ids), list(self.receipts), list(self.logical_selections)
         )
         return forest_row_ids(
-            self.group_id,
-            self.canonical_sample_ids,
-            [len(segments) for segments in plans],
-            execution_row_multiple=self.execution_row_multiple,
+            self.canonical_sample_ids, [len(segments) for segments in plans]
         )
 
 
@@ -138,7 +149,12 @@ class RolloutReassemblerActorConfig:
     # media rows in this geometry for groups without media), ``None`` otherwise.
     media_columns: Optional[MediaColumnSpec]
     top_logprobs: int
+    # ``token_capture.forest.penalty_scope``; None without Forest.
+    forest_penalty_scope: Literal["scored_segment", "all_segments"] | None
+    # grpo.agent_overrides is set: stamp rows with their agent name.
+    stamp_agent_names: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None
+    length_penalty_config: LengthPenaltyConfig | None = None
     effort_config: EffortLevelsConfig | None = None
     # Policy tokenizer and resolved think tags, set only when
     # penalize_malformed_think_tag needs to decode generations.
@@ -160,7 +176,7 @@ class RolloutReassemblerActor:  # pragma: no cover
         dp_config: DataPlaneConfig,
         config: RolloutReassemblerActorConfig,
     ) -> None:
-        dp_client = build_data_plane_client(dp_config, bootstrap=False)
+        self._dp_client = build_data_plane_client(dp_config, bootstrap=False)
         tokenizer = None
         if config.tokenizer_config is not None:
             # Deferred: loading a tokenizer pulls in transformers, which only
@@ -169,7 +185,7 @@ class RolloutReassemblerActor:  # pragma: no cover
 
             tokenizer = get_tokenizer(config.tokenizer_config)
         self._finalizer = RolloutReassembler(
-            dp_client,
+            self._dp_client,
             partition_id=config.partition_id,
             staging_partition=config.staging_partition,
             pad_token_id=config.pad_token_id,
@@ -179,15 +195,23 @@ class RolloutReassemblerActor:  # pragma: no cover
             capture_media=config.capture_media,
             media_columns=config.media_columns,
             reward_penalty_config=config.reward_penalty_config,
+            length_penalty_config=config.length_penalty_config,
             effort_config=config.effort_config,
             tokenizer=tokenizer,
             thinking_tags=config.thinking_tags,
             top_logprobs=config.top_logprobs,
+            forest_penalty_scope=config.forest_penalty_scope,
+            stamp_agent_names=config.stamp_agent_names,
         )
 
     def mooncake_checkpoint(self, body: dict[str, Any]) -> dict[str, Any] | None:
         """Run an owner-local checkpoint command; return metadata, never payloads."""
         return run_checkpoint_command(body)
+
+    def get_data_plane_snapshot(self) -> dict[str, Any] | None:
+        if not is_metrics_client(self._dp_client):
+            return None
+        return self._dp_client.snapshot(reset_step_window=True)
 
     def check_dependencies(self) -> None:
         """Import the finalization API before the controller starts rollouts."""
@@ -224,13 +248,15 @@ class RolloutReassemblerActor:  # pragma: no cover
             fallback_weight_version=request.fallback_weight_version,
             prompt_idx=request.prompt_idx,
             loss_multiplier=request.loss_multiplier,
+            infra_failure=list(request.infra_failure)
+            if request.infra_failure is not None
+            else None,
             canonical_sample_ids=list(request.canonical_sample_ids),
             logical_selections=(
                 list(request.logical_selections)
                 if request.logical_selections is not None
                 else None
             ),
-            execution_row_multiple=request.execution_row_multiple,
             reward_checks=list(request.reward_checks)
             if request.reward_checks is not None
             else None,
@@ -251,8 +277,14 @@ def create_rollout_reassembler_actors(
     """Construct and validate the pool after TQ partitions are registered."""
     if num_workers <= 0:
         raise ValueError(f"num_reassembler_workers must be positive, got {num_workers}")
+    # Deferred: the registry loads driver-only virtual-cluster dependencies.
+    from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
+
+    same_env = get_actor_python_env(
+        ROLLOUT_REASSEMBLER_ACTOR_FQN
+    ) == get_actor_python_env(NEMO_GYM_ACTOR_FQN)
     runtime_env = make_actor_runtime_env(
-        "nemo_rl.experience.rollout_reassembler_actor.RolloutReassemblerActor"
+        NEMO_GYM_ACTOR_FQN if same_env else ROLLOUT_REASSEMBLER_ACTOR_FQN
     )
     actors = [
         RolloutReassemblerActor.options(runtime_env=runtime_env).remote(

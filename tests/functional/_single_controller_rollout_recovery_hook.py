@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from examples import run_grpo_single_controller
+from nemo_rl.algorithms.single_controller_utils import entrypoint_utils
 from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome
 from tests.functional._single_controller_hook_utils import append_event
 
@@ -68,6 +69,7 @@ class _InstrumentedRolloutManager:
         target_step: int | None = None,
         inflight_registry: Any = None,
         lineage_group_id: str | None = None,
+        replacement_index: int = 0,
     ) -> RolloutOutcome:
         fields = {
             "group_id": lineage_group_id,
@@ -99,13 +101,14 @@ class _InstrumentedRolloutManager:
             target_step=target_step,
             inflight_registry=inflight_registry,
             lineage_group_id=lineage_group_id,
+            replacement_index=replacement_index,
         )
         if outcome is RolloutOutcome.COMMITTED:
             append_event(self._events_path, "canonical_tq_commit", **fields)
         return outcome
 
 
-_original_setup_single_controller = run_grpo_single_controller.setup_single_controller
+_original_setup_single_controller = entrypoint_utils.setup_single_controller
 
 
 def _setup_with_recovery_hook(*args: Any, **kwargs: Any) -> Any:
@@ -124,7 +127,7 @@ def _setup_with_recovery_hook(*args: Any, **kwargs: Any) -> Any:
     return actor_args, timing_metrics
 
 
-run_grpo_single_controller.setup_single_controller = _setup_with_recovery_hook
+entrypoint_utils.setup_single_controller = _setup_with_recovery_hook
 
 
 if __name__ == "__main__":

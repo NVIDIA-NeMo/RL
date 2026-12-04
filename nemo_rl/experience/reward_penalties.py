@@ -26,7 +26,10 @@ from collections.abc import Callable, Container, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from nemo_rl.environments.call_selection import flatten_transition_snapshots
+from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
 from nemo_rl.experience.metric_utils import calculate_single_metric
+from nemo_rl.utils.length_penalty import LengthPenaltyConfig, LengthPenaltyInput
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig
@@ -82,10 +85,11 @@ def effort_shaping_enabled(config: EffortLevelsConfig | None) -> bool:
 
 def is_low_effort(row: dict[str, Any], config: EffortLevelsConfig) -> bool:
     """Classify the original rollout input using the standard last-user rule."""
+    task_input = get_nemo_gym_task_input(row)
     prompt = next(
         (
             msg["content"]
-            for msg in reversed(row["responses_create_params"]["input"])
+            for msg in reversed(task_input["responses_create_params"]["input"])
             if msg.get("role") == "user" and "content" in msg
         ),
         "",
@@ -154,17 +158,7 @@ class RewardChecks:
     duplicated_reasoning: bool
     empty_final_answer: bool
     low_effort: bool
-
-    def __post_init__(self) -> None:
-        if any(
-            type(value) is not bool
-            for value in (
-                self.duplicated_reasoning,
-                self.empty_final_answer,
-                self.low_effort,
-            )
-        ):
-            raise ValueError("reward checks must be booleans")
+    length_penalty: LengthPenaltyInput | None = None
 
 
 @dataclass(frozen=True)
@@ -221,6 +215,30 @@ class EffortRewardSettings:
 
 
 @dataclass(frozen=True)
+class LengthRewardSettings:
+    """Checkpoint projection of grpo.length_penalty.
+
+    Mirrors how effort is stored: the reward-affecting rules only, excluding the
+    logging-only ``verbose`` flag, so a logging change does not block resume.
+    ``rules`` is the config's ``exclude_unset`` dump, so an omitted agent-override
+    field keeps its inherited value rather than this model's default.
+    """
+
+    rules: dict[str, Any]
+
+    @classmethod
+    def from_configs(
+        cls, length_penalty: LengthPenaltyConfig | None
+    ) -> LengthRewardSettings | None:
+        """Project live length-penalty config to its checkpoint settings."""
+        if length_penalty is None:
+            return None
+        rules = length_penalty.model_dump(mode="json", exclude_unset=True)
+        rules.pop("verbose", None)
+        return cls(rules)
+
+
+@dataclass(frozen=True)
 class CaptureRewardSettings:
     """Semantic checkpoint identity; user-config extras are never persisted."""
 
@@ -231,6 +249,9 @@ class CaptureRewardSettings:
     # configured ones (None = inferred from the tokenizer, which is fixed per run).
     think_tag_ids: tuple[int | None, int | None] | None
     thinking_tags: tuple[str, ...] | None
+    length_penalty: LengthRewardSettings | None = None
+    # token_capture.forest.penalty_scope, None unless Forest runs a token penalty.
+    forest_penalty_scope: str | None = None
 
     @classmethod
     def from_configs(
@@ -238,7 +259,22 @@ class CaptureRewardSettings:
         penalties: RewardPenaltyConfig,
         effort: EffortLevelsConfig | None,
         thinking_tags: Sequence[str] | None,
+        length_penalty: LengthPenaltyConfig | None = None,
+        *,
+        forest_penalty_scope: str | None = None,
     ) -> CaptureRewardSettings:
+        """Build the capture reward rules saved for checkpoint compatibility.
+
+        Args:
+            penalties: Configured token and text reward penalties.
+            effort: Optional low-effort shaping configuration.
+            thinking_tags: Resolved tag strings for the malformed-think-tag penalty.
+            length_penalty: Optional group length-adjustment configuration.
+            forest_penalty_scope: Forest's penalty scope, or None without Forest.
+
+        Returns:
+            Capture reward settings to persist and compare when restoring a run.
+        """
         unwanted: tuple[int, ...] = ()
         if penalties.penalize_unwanted_tokens:
             assert penalties.token_ids is not None
@@ -254,6 +290,11 @@ class CaptureRewardSettings:
             think_tag_ids = (
                 (ids.think_open, ids.think_close) if ids is not None else (None, None)
             )
+        length_settings = LengthRewardSettings.from_configs(length_penalty)
+        token_checks = any(
+            spec.text_match is None and spec.enabled(penalties)
+            for spec in CAPTURE_PENALTIES
+        )
         return cls(
             tuple(spec.flag for spec in CAPTURE_PENALTIES if spec.enabled(penalties)),
             unwanted,
@@ -266,13 +307,15 @@ class CaptureRewardSettings:
             tuple(thinking_tags)
             if penalties.penalize_malformed_think_tag and thinking_tags
             else None,
+            length_settings,
+            forest_penalty_scope if token_checks else None,
         )
 
     def to_state(self) -> dict[str, Any]:
-        """Serialize version 1 using the existing config field names.
+        """Serialize capture reward rules to their checkpoint representation.
 
-        Think-tag rules appear only with the think-tag penalty, which version-1
-        sidecars could not record before (capture rejected it), so no migration.
+        Returns:
+            A versioned dictionary containing the saved reward settings.
         """
         penalties: dict[str, Any] = {flag: True for flag in self.enabled_penalties}
         token_ids: dict[str, Any] = {}
@@ -284,32 +327,39 @@ class CaptureRewardSettings:
             penalties["token_ids"] = token_ids
         if self.thinking_tags is not None:
             penalties["thinking_tags"] = list(self.thinking_tags)
-        return {
-            "version": 1,
+        state: dict[str, Any] = {
+            "version": 2,
             "penalties": penalties,
             "effort": asdict(self.effort) if self.effort is not None else None,
+            "length_penalty": asdict(self.length_penalty)
+            if self.length_penalty is not None
+            else None,
         }
+        if self.forest_penalty_scope is not None:
+            state["forest_penalty_scope"] = self.forest_penalty_scope
+        return state
 
     @classmethod
     def from_state(cls, value: object) -> CaptureRewardSettings:
-        """Validate a version-1 record written by ``to_state``.
+        """Validate saved reward rules while accepting version-1 checkpoints.
 
-        Sidecars always write version 1; the live config never passes through
-        this path (see ``from_configs``). Existing model defaults fill absent
-        config fields. A future change to reward semantics must explicitly
-        version/migrate this projection.
+        Args:
+            value: A versioned capture reward-settings dictionary.
+
+        Returns:
+            Restored and validated capture reward settings.
         """
         # Config modules import this module for the shared calculations.
         from nemo_rl.algorithms.grpo import RewardPenaltyConfig
         from nemo_rl.experience.rollouts import EffortLevelsConfig
 
-        if not isinstance(value, dict) or set(value) != {
-            "version",
-            "penalties",
-            "effort",
+        required = {"version", "penalties", "effort"}
+        if not isinstance(value, dict) or not required <= set(value) <= required | {
+            "length_penalty",
+            "forest_penalty_scope",
         }:
             raise ValueError("invalid capture reward_settings record")
-        if type(value["version"]) is not int or value["version"] != 1:
+        if type(value["version"]) is not int or value["version"] not in (1, 2):
             raise ValueError(
                 f"unsupported capture reward_settings version={value['version']!r}"
             )
@@ -322,11 +372,41 @@ class CaptureRewardSettings:
         # An extra field on RewardPenaltyConfig; absent unless the think-tag
         # penalty was on, where from_configs rejects its absence.
         thinking_tags = value["penalties"].get("thinking_tags")
-        return cls.from_configs(penalties, effort, thinking_tags)
+        expected = required | ({"length_penalty"} if value["version"] == 2 else set())
+        if set(value) - {"forest_penalty_scope"} != expected:
+            raise ValueError("invalid capture reward_settings fields for version")
+        length_penalty = None
+        saved_length = value.get("length_penalty")
+        if saved_length is not None:
+            if (
+                not isinstance(saved_length, dict)
+                or set(saved_length) != {"rules"}
+                or not isinstance(saved_length["rules"], dict)
+            ):
+                raise ValueError("invalid length penalty reward settings")
+            length_penalty = LengthPenaltyConfig.model_validate(saved_length["rules"])
+        # Absent when no Forest token penalty ran.
+        scope = value.get("forest_penalty_scope")
+        if scope not in (None, "scored_segment", "all_segments"):
+            raise ValueError(f"invalid forest_penalty_scope={scope!r}")
+        settings = cls.from_configs(
+            penalties,
+            effort,
+            thinking_tags,
+            length_penalty,
+            forest_penalty_scope=scope,
+        )
+        if settings.forest_penalty_scope != scope:
+            raise ValueError("forest_penalty_scope saved without a token penalty")
+        return settings
 
     def require_compatible(self, current: CaptureRewardSettings) -> None:
         """Reject changed reward rules with actionable field names."""
         differences = []
+        # Both are the reward-only projection (logging excluded), so a verbose-only
+        # change compares equal and does not block resume.
+        if self.length_penalty != current.length_penalty:
+            differences.append("grpo.length_penalty")
         for spec in CAPTURE_PENALTIES:
             if (spec.flag in self.enabled_penalties) != (
                 spec.flag in current.enabled_penalties
@@ -338,6 +418,8 @@ class CaptureRewardSettings:
             differences.append("reward_penalties.token_ids.think_open/think_close")
         if self.thinking_tags != current.thinking_tags:
             differences.append("env.nemo_gym.thinking_tags")
+        if self.forest_penalty_scope != current.forest_penalty_scope:
+            differences.append("token_capture.forest.penalty_scope")
         if self.effort != current.effort:
             if self.effort is None or current.effort is None:
                 # No enabled flag: shaping is off when the block disables it.
@@ -356,7 +438,12 @@ class CaptureRewardSettings:
 
 @dataclass(frozen=True)
 class RewardLogContext:
-    """Agent identity and optional full-result table data, without raw reward."""
+    """Attribution and optional full-result table data, without raw reward.
+
+    ``agent_name`` retains its checkpoint field name and holds the metric
+    namespace: the taskset for materialized tasks (``<taskset>/<agent>`` in a
+    multi-harness taskset) or the resolved agent name for flat rows.
+    """
 
     agent_name: str
     full_result_json: str | None
@@ -413,17 +500,25 @@ def parse_reward_log_context(value: object) -> RewardLogContext | None:
     return RewardLogContext(value["agent_name"], value["full_result_json"])
 
 
-def compute_reward_checks(
-    result: dict[str, Any],
-    row: dict[str, Any],
-    effort_config: EffortLevelsConfig | None,
-) -> RewardChecks:
-    """Evaluate available checks before sealing, without changing the raw reward."""
+def scored_text_checks(result: dict[str, Any]) -> tuple[bool, bool]:
+    """Duplicated-reasoning and empty-final-answer checks on the scored response."""
     response = result.get("response")
     output = response.get("output", []) if isinstance(response, dict) else []
+    if isinstance(response, dict) and response.get("contains_transitions"):
+        output = flatten_transition_snapshots(output)
+    return has_duplicated_reasoning(output), has_empty_final_answer(output)
+
+
+def compute_reward_checks(
+    row: dict[str, Any],
+    effort_config: EffortLevelsConfig | None,
+    text_checks: tuple[bool, bool],
+) -> RewardChecks:
+    """Combine the scored-response text checks with the prompt's effort check."""
+    duplicated, empty = text_checks
     return RewardChecks(
-        has_duplicated_reasoning(output),
-        has_empty_final_answer(output),
+        duplicated,
+        empty,
         is_low_effort(row, effort_config)
         if effort_shaping_enabled(effort_config) and effort_config is not None
         else False,
@@ -476,49 +571,75 @@ def finalize_capture_reward(
                     counts[spec.name] = int(
                         spec.enabled(penalty_config) and spec.text_match(checks)
                     )
-        unwanted_ids: list[int] | None = None
-        if penalty_config.penalize_unwanted_tokens:
-            assert penalty_config.token_ids is not None
-            unwanted_ids = penalty_config.token_ids.unwanted
-            assert unwanted_ids is not None
-        think_tags: Sequence[str] | None = None
-        think_tag_ids: tuple[int, int] | None = None
-        if penalty_config.penalize_malformed_think_tag:
-            if decode is None or thinking_tags is None or len(thinking_tags) < 2:
-                raise RuntimeError(
-                    "penalize_malformed_think_tag needs decode and open/close "
-                    "thinking_tags; the finalizer was built without them"
-                )
-            think_tags = thinking_tags
-            think_ids = penalty_config.token_ids
-            if (
-                think_ids is not None
-                and think_ids.think_open is not None
-                and think_ids.think_close is not None
-            ):
-                think_tag_ids = (think_ids.think_open, think_ids.think_close)
-        offset = 0
-        for _, carry, generated in link_spans:
-            start = offset + carry
-            end = start + generated
-            generation = token_ids[start:end]
-            if unwanted_ids is not None and has_unwanted_tokens(
-                (generation,), unwanted_ids
-            ):
-                counts["unwanted_token"] = 1
-            if think_tags is not None and not counts["malformed_think_tag"]:
-                assert decode is not None
-                counts["malformed_think_tag"] = int(
-                    has_malformed_think_tag(
-                        token_ids[offset:start],
-                        generation,
-                        think_tag_ids=think_tag_ids,
-                        thinking_tags=think_tags,
-                        decode=decode,
-                    )
-                )
-            offset = end
+        counts.update(
+            capture_token_penalty_counts(
+                penalty_config,
+                token_ids=token_ids,
+                link_spans=link_spans,
+                decode=decode,
+                thinking_tags=thinking_tags,
+            )
+        )
     return (0.0 if any(counts.values()) else reward), counts, metrics
+
+
+def capture_token_penalty_counts(
+    penalty_config: RewardPenaltyConfig,
+    *,
+    token_ids: list[int],
+    link_spans: list[tuple[str, int, int]],
+    decode: Callable[[Sequence[int]], str] | None = None,
+    thinking_tags: Sequence[str] | None = None,
+) -> dict[str, int]:
+    """Count token-level penalties over the generated spans of one captured row.
+
+    Text penalties are rollout-scoped and read the final result instead. The
+    malformed-think-tag check needs ``decode`` and the open/close ``thinking_tags``.
+    """
+    counts: dict[str, int] = {}
+    unwanted_ids: list[int] | None = None
+    if penalty_config.penalize_unwanted_tokens:
+        assert penalty_config.token_ids is not None
+        unwanted_ids = penalty_config.token_ids.unwanted
+        assert unwanted_ids is not None
+        counts["unwanted_token"] = 0
+    think_tag_ids: tuple[int, int] | None = None
+    if penalty_config.penalize_malformed_think_tag:
+        if decode is None or thinking_tags is None or len(thinking_tags) < 2:
+            raise RuntimeError(
+                "penalize_malformed_think_tag needs decode and open/close "
+                "thinking_tags; the finalizer was built without them"
+            )
+        think_ids = penalty_config.token_ids
+        if (
+            think_ids is not None
+            and think_ids.think_open is not None
+            and think_ids.think_close is not None
+        ):
+            think_tag_ids = (think_ids.think_open, think_ids.think_close)
+        counts["malformed_think_tag"] = 0
+    offset = 0
+    for _, carry, generated in link_spans:
+        start = offset + carry
+        end = start + generated
+        generation = token_ids[start:end]
+        if unwanted_ids is not None and has_unwanted_tokens(
+            (generation,), unwanted_ids
+        ):
+            counts["unwanted_token"] = 1
+        if "malformed_think_tag" in counts and not counts["malformed_think_tag"]:
+            assert decode is not None and thinking_tags is not None
+            counts["malformed_think_tag"] = int(
+                has_malformed_think_tag(
+                    token_ids[offset:start],
+                    generation,
+                    think_tag_ids=think_tag_ids,
+                    thinking_tags=thinking_tags,
+                    decode=decode,
+                )
+            )
+        offset = end
+    return counts
 
 
 CAPTURE_PENALTY_METRICS = {spec.name: spec.metric for spec in CAPTURE_PENALTIES}
@@ -538,6 +659,11 @@ def aggregate_capture_reward_metrics(
     if not count:
         return {}
     result: dict[str, Any] = {"finalize/reward_count": float(count)}
+    for name, values in metrics.items():
+        if name.startswith("finalize/length_penalty/") and name.endswith("_sum"):
+            result[name.removeprefix("finalize/").removesuffix("_sum")] = (
+                sum(values) / count
+            )
     # finalize/penalty_count/*: summed over groups, then divided by valid rows.
     for category, metric in CAPTURE_PENALTY_METRICS.items():
         key = f"finalize/penalty_count/{category}"

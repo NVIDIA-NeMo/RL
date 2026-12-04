@@ -21,9 +21,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from nemo_rl.environments.checkpointing.interfaces import EnvironmentEpisode
+
 if TYPE_CHECKING:
     from nemo_gym._checkpoint.coordination import Participants, PrepareResult
     from nemo_gym.server_utils import ServerClient
+
+
+# Gym's episode identity is the backend-neutral one the recovery ledger uses.
+# ``capture_key`` mirrors Gym's ``EpisodeId.capture_key``.
+GymCheckpointEpisode = EnvironmentEpisode
 
 
 @dataclass(frozen=True)
@@ -84,40 +91,13 @@ class GymCheckpointCommitSummary:
                 f"unlisted={sorted(attributed - set(self.staging_keys))[:10]!r}"
             )
 
-    # Parked agent sessions that are not an agent's own /run episode. They
-    # cannot be restored and cannot finish while the deployment is prepared.
+    # Parked agent sessions whose episode no participant exported as its own.
+    # They cannot be restored and cannot finish while the deployment is prepared.
     unowned_live_episodes: tuple[GymCheckpointEpisode, ...] = ()
 
 
-@dataclass(frozen=True, order=True)
-class GymCheckpointEpisode:
-    """Serializable identity of one physical Gym episode attempt."""
-
-    rollout_id: str
-    attempt: int
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.rollout_id, str) or not self.rollout_id:
-            raise ValueError("Gym checkpoint rollout_id must not be empty")
-        if (
-            not isinstance(self.attempt, int)
-            or isinstance(self.attempt, bool)
-            or self.attempt < 0
-        ):
-            raise ValueError("Gym checkpoint attempt must be non-negative")
-
-    @property
-    def capture_key(self) -> str:
-        """Gym's attempt-qualified key: ``EpisodeId.capture_key``, mirrored."""
-        return (
-            self.rollout_id
-            if self.attempt == 0
-            else f"{self.rollout_id}-a{self.attempt}"
-        )
-
-    def next_attempt(self) -> GymCheckpointEpisode:
-        """Return the physical episode Gym creates when this one is restored."""
-        return GymCheckpointEpisode(self.rollout_id, self.attempt + 1)
+# Gym's model participants report these in each prepare reply's ``counts``.
+GENERATION_CUT_COUNT_NAMES = ("cut", "cut_failed", "cut_skipped")
 
 
 @dataclass(frozen=True)
@@ -131,9 +111,18 @@ class GymCheckpointPrepareSummary:
     prepared: bool
     blockers: dict[str, tuple[str, ...]]
     restarts: tuple[GymCheckpointEpisode, ...]
+    # Gym's per-checkpoint generation-cut outcome, summed over participants:
+    # calls cut, calls the worker could not cut, and calls never cut (their
+    # decoding is constrained). The last two regenerate after a restore.
+    generation_cut_counts: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_result(cls, result: PrepareResult) -> GymCheckpointPrepareSummary:
+        counts = {name: 0 for name in GENERATION_CUT_COUNT_NAMES}
+        for reply in result.replies.values():
+            reported = (reply.get("report") or {}).get("counts") or {}
+            for name in GENERATION_CUT_COUNT_NAMES:
+                counts[name] += int(reported.get(name, 0))
         return cls(
             prepared=result.prepared,
             blockers={
@@ -146,6 +135,7 @@ class GymCheckpointPrepareSummary:
                     for episode in result.restarts()
                 )
             ),
+            generation_cut_counts=counts,
         )
 
 
@@ -197,22 +187,6 @@ class GymCheckpointAdapter:
             return
         with _reraise_as_gym_checkpoint_unavailable():
             participants = await discover(self._client, auth_token=self._auth_token)
-        # Only typed environment servers take part in checkpoints, and turn
-        # recovery refuses them at setup; the legacy_agent relay is not a
-        # participant. Commits therefore assume every episode is an agent's own
-        # /run episode, so fail rather than misattribute one an environment
-        # server owns.
-        environment_servers = sorted(
-            member.server_name
-            for member in participants.members
-            if member.kind == "environment"
-        )
-        if environment_servers:
-            raise RuntimeError(
-                "Gym turn recovery does not support environment-server checkpoint "
-                f"participants yet: {environment_servers!r}. Route these rows through "
-                "a legacy_agent environment server or use target_level='sibling'."
-            )
         self._participants = participants
 
     async def restart_only_servers(self) -> list[str]:
@@ -282,9 +256,12 @@ class GymCheckpointAdapter:
             )
 
         requested_keys = {episode_id.capture_key for episode_id in episode_ids}
-        # A legacy_agent environment server only relays /run, so it never holds
-        # the episode: it is the agent's own /run episode instead.
-        run_episode_keys: set[str] = set()
+        # Each committed episode has exactly one owner. A typed environment
+        # server owns the episodes it runs, and the agent sessions it opens for
+        # them are not the agent's own. A legacy_agent environment server only
+        # relays /run and is no participant, so the agent's own /run episode is
+        # the one it owns.
+        owned_keys: set[str] = set()
         agent_session_keys: set[str] = set()
         staging_keys: set[str] = set()
         keys_by_capture_key: dict[str, set[str]] = {}
@@ -300,6 +277,10 @@ class GymCheckpointAdapter:
                     f"requested scope: participant={member.server_name!r}, "
                     f"unexpected={sorted(unexpected)!r}"
                 )
+            own_keys: set[str] = set()
+            if member.kind == "environment":
+                # Every episode an environment server exports is its own.
+                own_keys = capture_keys
             if member.kind == "agent" and capture_keys:
                 agent_session_keys.update(capture_keys)
                 # The committed episodes the agent's own /run drives.
@@ -311,13 +292,13 @@ class GymCheckpointAdapter:
                         f"participant={member.server_name!r}, "
                         f"unexported={sorted(unexported)!r}"
                     )
-                duplicate_owners = run_episode_keys.intersection(own_keys)
-                if duplicate_owners:
-                    raise RuntimeError(
-                        "Gym checkpoint episode was exported as their own /run episode "
-                        f"by multiple agent participants: {sorted(duplicate_owners)!r}"
-                    )
-                run_episode_keys.update(own_keys)
+            duplicate_owners = owned_keys.intersection(own_keys)
+            if duplicate_owners:
+                raise RuntimeError(
+                    "Gym checkpoint episode was exported as its own by multiple "
+                    f"participants: {sorted(duplicate_owners)!r}"
+                )
+            owned_keys.update(own_keys)
             if member.kind == "model":
                 staging_keys.update(reply["staging_keys"])
                 for capture_key, keys in reply["staging_keys_by_episode"].items():
@@ -334,9 +315,6 @@ class GymCheckpointAdapter:
                 )
             )
 
-        # An agent owns only its own /run episodes; discover refuses
-        # environment servers, the other kind of owner.
-        owned_keys = run_episode_keys
         return GymCheckpointCommitSummary(
             exported_episodes=_episodes(owned_keys),
             participants=tuple(

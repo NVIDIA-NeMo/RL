@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from nemo_rl.data.multimodal_utils import (
@@ -105,7 +106,7 @@ def _make_vlm_rollout_output(
 
 
 def _sync_rollout_write_loop(fb: BatchedDataDict, bulk_batch: BatchedDataDict) -> None:
-    """Replay the write loop in ``sync_rollout_actor.rollout_to_tq``.
+    """Write one rollout batch's fields the way a producer does.
 
     Copies non-multimodal fields verbatim, then hands every multimodal
     field to the *production* encoder ``encode_multimodal_for_wire`` —
@@ -309,7 +310,7 @@ def _stub_tq_policy(monkeypatch, captured: dict[str, KVBatchMeta]):
             pass
 
     pol = object.__new__(_StubTQPolicy)
-    pol.cfg = {}
+    pol.cfg = {"make_sequence_length_divisible_by": 1}
     pol._router_replay_enabled = False
     pol._opd_full_field = None  # opd_full off, as __init__ leaves it
     pol._opd_full_teacher_index_field = None
@@ -349,7 +350,7 @@ def test_train_dispatch_ships_the_same_multimodal_fields_as_logprob(monkeypatch)
     pol = _stub_tq_policy(monkeypatch, captured)
 
     pol.get_logprobs_from_meta(meta)
-    pol.train_from_meta(meta, loss_fn=None, gbs=2, mbs=1)
+    pol.train_microbatches_from_meta(meta)
 
     lp_fields = set(captured["prev_lp"].fields)
     train_fields = set(captured["train"].fields)
@@ -377,7 +378,7 @@ def test_text_only_dispatch_requests_no_multimodal_fields(monkeypatch):
     pol = _stub_tq_policy(monkeypatch, captured)
 
     pol.get_logprobs_from_meta(meta)
-    pol.train_from_meta(meta, loss_fn=None, gbs=2, mbs=1)
+    pol.train_microbatches_from_meta(meta)
 
     all_mm = PACKED_MULTIMODAL_FIELDS | PER_TOKEN_MULTIMODAL_FIELDS
     assert not (set(captured["prev_lp"].fields) & all_mm)
@@ -409,11 +410,32 @@ def test_ref_logprob_dispatch_ships_multimodal_fields(monkeypatch):
     assert set(mm_fields) <= set(captured["ref_lp"].fields)
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_prev_logprob_dispatch_ships_the_sampler_head_under_replay(monkeypatch, replay):
+    """Replay renormalizes prev logprobs over the captured sampler support."""
+    from nemo_rl.data_plane.schema import SAMPLER_TOPK_FIELDS
+
+    meta = KVBatchMeta(
+        partition_id="train",
+        task_name="rollout",
+        sample_ids=["a", "b"],
+        fields=["input_ids", "input_lengths", "token_mask", *SAMPLER_TOPK_FIELDS],
+        sequence_lengths=[8, 8],
+    )
+    captured: dict[str, KVBatchMeta] = {}
+    pol = _stub_tq_policy(monkeypatch, captured)
+    pol.cfg["generation"] = {"sampler_replay": {"enabled": replay}}
+
+    pol.get_logprobs_from_meta(meta)
+    pol.get_reference_policy_logprobs_from_meta(meta)
+
+    assert (set(SAMPLER_TOPK_FIELDS) <= set(captured["prev_lp"].fields)) == replay
+    # The reference KL stays on the unfiltered full-vocabulary pass.
+    assert not set(SAMPLER_TOPK_FIELDS) & set(captured["ref_lp"].fields)
+
+
 def test_sc_microbatch_dispatch_ships_multimodal_fields(monkeypatch):
-    """The single-controller split-API path (``train_microbatches_from_meta``)
-    carries its own copy of the multimodal add-on, separate from
-    ``train_from_meta``. Without a test here the SC path could regress to an
-    image-blind forward while the sync path stays green."""
+    """The split-API train dispatch requests the multimodal columns."""
     mm_fields = [
         "pixel_values",
         "image_grid_thw",
@@ -427,21 +449,13 @@ def test_sc_microbatch_dispatch_ships_multimodal_fields(monkeypatch):
         sequence_lengths=[8, 8],
     )
 
-    # One policy, one patch: ``_stub_tq_policy`` patches the module-level
-    # ``shard_meta_for_dp``, so two stubs would share the last patch and the
-    # first capture dict would stay empty.
     captured: dict[str, KVBatchMeta] = {}
     pol = _stub_tq_policy(monkeypatch, captured)
 
-    pol.train_from_meta(meta, loss_fn=None, gbs=2, mbs=1)
-    sync_fields = set(captured["train"].fields)
     pol.train_microbatches_from_meta(meta)
     sc_fields = set(captured["train"].fields)
 
     assert set(mm_fields) <= sc_fields
-    # Both train entrypoints must request the identical multimodal set.
-    all_mm = PACKED_MULTIMODAL_FIELDS | PER_TOKEN_MULTIMODAL_FIELDS
-    assert sc_fields & all_mm == sync_fields & all_mm
 
 
 def test_materialized_multimodal_batch_survives_microbatch_slicing():

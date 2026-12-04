@@ -17,12 +17,13 @@
 
 import asyncio
 import copy
+import itertools
 import json
 import statistics
 import uuid
 import warnings
 from collections import defaultdict
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -63,17 +64,29 @@ from nemo_rl.environments.nemo_gym import (
     DEFAULT_THINKING_TAGS,
     NemoGymShardSet,
     as_nemo_gym_shard_set,
-    get_nemo_gym_route_name,
     get_pad_dynamic_image_shapes,
+)
+from nemo_rl.environments.nemo_gym_multi_harness import (
+    MultiHarnessRoutes,
+    harness_metric_namespace,
+)
+from nemo_rl.environments.nemo_gym_task import (
+    get_nemo_gym_attribution_key,
+    get_nemo_gym_task_input,
+    is_nemo_gym_task,
 )
 from nemo_rl.environments.nemotron_utils import (
     verify_static_video_media_alignment,
 )
-from nemo_rl.experience.failures import GymRowFailure
+from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
+from nemo_rl.experience.failures import GymRowFailure, UnsupportedOutputCap
 from nemo_rl.experience.interfaces import (
+    FAILURE_KIND,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
+    NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
@@ -97,6 +110,7 @@ from nemo_rl.telemetry.instrumentation import dispatch_with_trace_context
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
     apply_group_length_penalties,
+    length_profile_fields,
 )
 from nemo_rl.utils.multimodal_payload_metrics import (
     collect_multimodal_payload_metrics,
@@ -171,8 +185,10 @@ def attach_initial_nemo_gym_image_payloads(
     ):
         if extra_env_info is None or not isinstance(extra_env_info, dict):
             continue
-        initial_messages = extra_env_info.get("responses_create_params", {}).get(
-            "input", []
+        initial_messages = (
+            get_nemo_gym_task_input(extra_env_info)
+            .get("responses_create_params", {})
+            .get("input", [])
         )
         # Load images from Responses-API input messages in encounter order.
         images = [
@@ -397,6 +413,38 @@ def _add_r3_fallback_metrics(
     )
 
 
+def _output_caps(
+    extra_env_info: list[Any] | None, policy_generation: GenerationInterface
+) -> list[int | None] | None:
+    """Return per-sample ``max_new_tokens_for_sample`` caps, or None when no row sets one."""
+    if extra_env_info is None:
+        return None
+    caps = [
+        info.get("max_new_tokens_for_sample") if isinstance(info, dict) else None
+        for info in extra_env_info
+    ]
+    if all(cap is None for cap in caps):
+        return None
+    generation_config = getattr(policy_generation, "cfg", None) or {}
+    if generation_config.get("backend") != "vllm":
+        raise UnsupportedOutputCap(
+            "Per-sample max_new_tokens_for_sample caps are only supported by the "
+            "vLLM generation backend."
+        )
+    return caps
+
+
+def _attach_output_caps(
+    generation_input_data: BatchedDataDict[GenerationDatumSpec],
+    batch: BatchedDataDict[DatumSpec],
+    policy_generation: GenerationInterface,
+) -> None:
+    """Forward per-sample ``extra_env_info["max_new_tokens_for_sample"]`` caps to generation."""
+    caps = _output_caps(batch.get("extra_env_info"), policy_generation)
+    if caps is not None:
+        generation_input_data["max_new_tokens_for_sample"] = caps
+
+
 def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
     """Return True for samples the environment asks GRPO to mask from loss.
 
@@ -407,14 +455,27 @@ def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
     flags only ``instance_config.mask_sample`` carries a false first-class
     field beside the true nested one.
     """
+    return torch.tensor(
+        [mask_sample_flagged(extra) for extra in extras], dtype=torch.bool
+    )
 
-    def flagged(extra: dict[str, Any] | None) -> bool:
-        extra = extra or {}
-        if extra.get(MASK_SAMPLE):
-            return True
-        return bool((extra.get("instance_config") or {}).get(MASK_SAMPLE, False))
 
-    return torch.tensor([flagged(extra) for extra in extras], dtype=torch.bool)
+def infra_failure_flags(
+    extras: Iterable[dict[str, Any] | None], policy_failure_kinds: Collection[str]
+) -> torch.Tensor:
+    """True for each ``mask_sample`` sample whose ``failure_kind`` is missing or not in ``policy_failure_kinds``.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    extras = [extra or {} for extra in extras]
+    masked = _mask_sample_flags(extras).tolist()
+    return torch.tensor(
+        [
+            is_masked and extra.get(FAILURE_KIND) not in policy_failure_kinds
+            for is_masked, extra in zip(masked, extras)
+        ],
+        dtype=torch.bool,
+    )
 
 
 def _attach_routed_experts_to_message_log_prefix(
@@ -598,12 +659,16 @@ def _apply_effort_shaping(
     lengths = [_terminal_completion_length(r) for r in results]
     orig_rewards = [r["full_result"]["reward"] for r in results]
     for i, result in enumerate(results):
+        # Record the low-effort classification so the group length penalty bypasses
+        # the same rollouts the capture path does (it reads RewardChecks.low_effort).
+        low_effort = is_low_effort(nemo_gym_rows[i], effort_config)
+        result["low_effort_applied"] = low_effort
         # Inline results with a missing or empty message log have no terminal
         # length. Skip them to avoid awarding an unearned shortness bonus.
         length = lengths[i]
         if length is None:
             continue
-        if is_low_effort(nemo_gym_rows[i], effort_config):
+        if low_effort:
             new_reward, length_reward = shape_effort_reward(
                 orig_rewards[i], length=length, config=effort_config
             )
@@ -667,6 +732,7 @@ def generate_responses(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Always use synchronous generation
     generation_outputs = policy_generation.generate(
@@ -752,12 +818,12 @@ async def generate_responses_async(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Check if this is a supported inference engine with async generation enabled.
     # SGLang exposes ``sglang_cfg`` and gates on ``use_async_rollouts``;
     # vLLM exposes ``cfg`` and gates on ``vllm_cfg.async_engine``;
     # TRT-LLM requires its flag; the Megatron backend is always async.
-    # Managed Dynamo always exposes its rollout frontend asynchronously.
     vllm_cfg = getattr(policy_generation, "cfg", None)
     sglang_cfg = getattr(policy_generation, "sglang_cfg", None)
     generation_config = vllm_cfg or sglang_cfg or {}
@@ -769,8 +835,6 @@ async def generate_responses_async(
         use_async_generation = bool(
             generation_config.get("vllm_cfg", {}).get("async_engine", False)
         )
-    elif backend == "dynamo":
-        use_async_generation = True
     elif backend == "trtllm":
         assert generation_config.get("trtllm_cfg", {}).get("async_engine", False), (
             "TRT-LLM backend requires trtllm_cfg.async_engine=true; the "
@@ -1282,6 +1346,7 @@ async def async_generate_response_for_sample_turn(
     *,
     sample_multimodal_data: dict[str, Any] | None = None,
     deduplicate_multimodal_data: bool = False,
+    sample_extra_env_info: dict[str, Any] | None = None,
 ) -> tuple[list[dict], torch.Tensor, torch.Tensor, dict[str, float]]:
     """Generate a response for a single sample's turn using async generation.
 
@@ -1295,6 +1360,8 @@ async def async_generate_response_for_sample_turn(
         sample_multimodal_data: vLLM-ready media fields for this sample.
         deduplicate_multimodal_data: Avoid sending both vLLM-ready and policy-ready
             media through the async generation boundary.
+        sample_extra_env_info: Environment metadata for this sample; carries the
+            optional ``max_new_tokens_for_sample`` cap.
 
     Returns:
         Tuple of (updated_message_log, generated_tokens, input_lengths, generation_metrics)
@@ -1324,6 +1391,7 @@ async def async_generate_response_for_sample_turn(
         {
             "message_log": batch_message_logs,
             "stop_strings": [sample_stop_strings],
+            "extra_env_info": [sample_extra_env_info],
         }
     )
     for key, value in (sample_multimodal_data or {}).items():
@@ -1442,6 +1510,7 @@ async def run_sample_multi_turn_rollout(
                 greedy=greedy,
                 sample_multimodal_data=turn_multimodal_data,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
+                sample_extra_env_info=current_extra_env_info,
             )
             current_message_log = updated_message_log
 
@@ -1464,6 +1533,8 @@ async def run_sample_multi_turn_rollout(
                     per_worker_token_counts.get(worker_idx, 0) + gen_token_count
                 )
 
+        except UnsupportedOutputCap:
+            raise
         except Exception as e:
             print(f"Error generating response for sample {sample_idx}: {e}")
             break
@@ -1682,6 +1753,8 @@ async def _run_multi_turn_rollout_async(
 ) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
     """Run one native rollout batch and retain metrics at sample granularity."""
     batch_size = len(input_batch["message_log"])
+    # Reject unsupported caps before any generation starts.
+    _output_caps(input_batch["extra_env_info"], policy_generation)
 
     sample_initial_states = []
     for i in range(batch_size):
@@ -1935,7 +2008,7 @@ class _NemoGymStreamAccumulator:
         self,
         row_index: int,
         result: dict,
-        resolved_agent_ref: dict,
+        resolved_agent_ref: dict | None,
     ) -> _CompletedNemoGymGroup | None:
         """Add one streamed row and return its group when that group is complete."""
         if not isinstance(row_index, int):
@@ -1950,7 +2023,8 @@ class _NemoGymStreamAccumulator:
         if row_index in self._received_row_indices:
             raise ValueError(f"NeMo-Gym returned duplicate row index {row_index}")
 
-        self._rows[row_index]["agent_ref"] = resolved_agent_ref
+        row = self._rows[row_index]
+        row["agent_ref"] = None if is_nemo_gym_task(row) else resolved_agent_ref
         self._received_row_indices.add(row_index)
         group_index = row_index // self._num_generations
         group_results = self._pending_results[group_index]
@@ -1972,10 +2046,11 @@ class _NemoGymStreamAccumulator:
 
         rows = self._rows[start:end]
         if not self._allow_mixed_agents:
-            agent_names = [row["agent_ref"]["name"] for row in rows]
-            if len(set(agent_names)) != 1:
+            attribution_keys = [get_nemo_gym_attribution_key(row) for row in rows]
+            if None in attribution_keys or len(set(attribution_keys)) != 1:
                 raise ValueError(
-                    f"Expected one NeMo-Gym agent per prompt group, got {agent_names}"
+                    "Expected one NeMo-Gym attribution key per prompt group, "
+                    f"got {attribution_keys}"
                 )
 
         ordered_results = [group_results[index] for index in expected_row_indices]
@@ -2401,18 +2476,39 @@ def apply_reward_penalties(
     return counts
 
 
+# Task indices for flat prompt groups that arrive without one, as on the synchronous path. Gym builds a flat row's task
+# from ``_ng_task_index``. This counter restarts with each process and counts apart from the async collector's, so the
+# rows it numbers also name their episode with ``_ng_rollout_id``: unless a row sets it, Gym names the episode
+# "{_ng_task_index}-{_ng_rollout_index}" and keys its captures and exports on that name. Materialized rows carry their
+# own task ID, and the NeMo-Gym actor names their synchronous episodes by prompt group in the same format.
+_unstamped_nemo_gym_task_indices = itertools.count()
+
+
 def _prepare_nemo_gym_rows(
     rows: list[dict],
     generation_config: GenerationConfig,
     sampling_params: GenerationSamplingParams,
     num_generations: int,
+    *,
+    skip_token_capture: bool = False,
 ) -> None:
-    """Apply NeMo-RL sampling parameters and stable row indices in place."""
+    """Stamp NeMo-RL sampling values, stable row indices and flat rows' task indices onto rows in place.
+
+    The values go beside the task, under ``_ng_model_sampling``, and the task is
+    left unchanged. Gym applies them to the model calls that the trained agent
+    makes through Gym's model servers.
+
+    ``skip_token_capture=True`` marks rows RL does not train on, such as
+    validation rows, so Gym captures none of their model calls. Otherwise any
+    earlier mark is removed: a row RL trains on never skips capture.
+    """
     if num_generations <= 0 or len(rows) % num_generations != 0:
         raise ValueError("NeMo-Gym rows must contain complete prompt groups")
 
     group_ids: dict[int, str] = {}
     group_attempts: dict[int, int] = {}
+    group_task_indices: dict[int, int | None] = {}
+    counter_groups: set[int] = set()
     for group_index, group_start in enumerate(range(0, len(rows), num_generations)):
         group_rows = rows[group_start : group_start + num_generations]
         existing_group_ids = {
@@ -2448,29 +2544,51 @@ def _prepare_nemo_gym_rows(
         group_attempts[group_index] = (
             existing_group_attempts.pop() if existing_group_attempts else 0
         )
+        existing_task_indices = {
+            int(row[NEMO_GYM_TASK_INDEX_KEY])
+            for row in group_rows
+            if row.get(NEMO_GYM_TASK_INDEX_KEY) is not None
+        }
+        if len(existing_task_indices) > 1 or any(
+            task_index < 0 for task_index in existing_task_indices
+        ):
+            raise ValueError(
+                f"NeMo-Gym prompt group {group_index} contains inconsistent or negative "
+                f"{NEMO_GYM_TASK_INDEX_KEY} values"
+            )
+        if existing_task_indices:
+            group_task_indices[group_index] = existing_task_indices.pop()
+        elif any(not is_nemo_gym_task(row) for row in group_rows):
+            group_task_indices[group_index] = next(_unstamped_nemo_gym_task_indices)
+            counter_groups.add(group_index)
+        else:
+            group_task_indices[group_index] = None
 
     for row_index, row in enumerate(rows):
         group_index = row_index // num_generations
         rollout_index = row_index % num_generations
-        responses_create_params = row.get("responses_create_params")
-        if not isinstance(responses_create_params, dict):
-            raise TypeError(
-                "Each NeMo-Gym row must contain a responses_create_params dict"
-            )
-
-        responses_create_params["temperature"] = sampling_params.temperature
-        responses_create_params["top_p"] = sampling_params.top_p
-        configured_max_tokens = generation_config["max_new_tokens"]
-        row_max_tokens = responses_create_params.get("max_output_tokens")
-        responses_create_params["max_output_tokens"] = (
-            min(row_max_tokens, configured_max_tokens)
-            if row_max_tokens is not None
-            else configured_max_tokens
-        )
+        # Gym's model server caps each call at the smaller of its own limit and
+        # max_new_tokens, so a task's smaller max_output_tokens is kept.
+        row[NEMO_GYM_MODEL_SAMPLING_KEY] = {
+            "temperature": sampling_params.temperature,
+            "top_p": sampling_params.top_p,
+            "max_output_tokens": generation_config["max_new_tokens"],
+        }
         row["_rowidx"] = row_index
         row[NEMO_GYM_GROUP_ID_KEY] = group_ids[group_index]
         row[NEMO_GYM_GROUP_ATTEMPT_KEY] = group_attempts[group_index]
+        if group_task_indices[group_index] is not None:
+            row[NEMO_GYM_TASK_INDEX_KEY] = group_task_indices[group_index]
+        if group_index in counter_groups:
+            row.setdefault(
+                "_ng_rollout_id",
+                f"{group_ids[group_index]}-g{rollout_index}-t{group_attempts[group_index]}",
+            )
         row[NEMO_GYM_ROLLOUT_INDEX_KEY] = rollout_index
+        if skip_token_capture:
+            row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
+        else:
+            row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
 
 
 def _bucket_nemo_gym_rows_by_instance(
@@ -2496,16 +2614,12 @@ def _bucket_nemo_gym_rows_by_instance(
         first-use order. Actors with no rows are omitted rather than sent an
         empty batch.
     """
+    if not rows:
+        return []
     buckets: dict[int, tuple[str, Any, list[dict]]] = {}
     for start in range(0, len(rows), num_generations):
         group = rows[start : start + num_generations]
-        route_names = {get_nemo_gym_route_name(row) for row in group}
-        if len(route_names) != 1:
-            raise ValueError(
-                f"NeMo-Gym prompt group at row {start} mixes routes "
-                f"{sorted(route_names)}. A group must reference exactly one route."
-            )
-        handle = shard_set.pick_handle(next(iter(route_names)))
+        handle = shard_set.pick_handle_for_group(group)
         if id(handle) not in buckets:
             buckets[id(handle)] = (shard_set.instance_label(handle), handle, [])
         buckets[id(handle)][2].extend(group)
@@ -2521,7 +2635,7 @@ async def _merge_nemo_gym_instance_streams(
     timer_prefix: str,
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
-) -> AsyncGenerator[tuple[int, dict, dict, dict | None, str], None]:
+) -> AsyncGenerator[tuple[int, dict | None, dict, dict | None, str], None]:
     """Interleave K actor streams into one, yielding rows as they complete.
 
     ``run_rollouts`` is a streaming generator, so there is nothing to gather:
@@ -2685,12 +2799,14 @@ async def run_async_nemo_gym_rollout(
     length_penalty_config: LengthPenaltyConfig | dict[str, Any] | None = None,
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     mask_env_flagged_samples: bool = True,
+    policy_failure_kinds: Collection[str] | None = None,
     returns_entire_batch: bool = False,
     routing_group_size: Optional[int] = None,
     sampling_params: Optional[GenerationSamplingParams] = None,
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
     identity_num_generations: Optional[int] = None,
+    skip_token_capture: bool = False,
 ) -> AsyncGenerator[NemoGymRolloutResult, None]:
     """Stream complete NeMo-Gym prompt groups in group-completion order.
 
@@ -2721,6 +2837,10 @@ async def run_async_nemo_gym_rollout(
         thinking_tags: Optional opening and closing tags used by thinking penalties.
         mask_env_flagged_samples: Whether to carry env-driven ``mask_sample``
             flags in the rollout batch for loss masking.
+        policy_failure_kinds: Under ``grpo.masked_reward_policy: exclude_infra``,
+            the ``grpo.policy_failure_kinds``: every other env-masked sample
+            gets a dataset weight of 0 (see ``infra_failure_flags``). ``None``
+            leaves the weights alone.
         returns_entire_batch: Whether to treat the input as one potentially
             heterogeneous group. This requires ``num_generations`` to equal the
             batch size and is used by synchronous callers.
@@ -2738,6 +2858,9 @@ async def run_async_nemo_gym_rollout(
             prompt-group identity. Defaults to ``num_generations``. Synchronous
             callers set this independently because they collect the full batch as
             one result while preserving per-prompt GenRM cohort identities.
+        skip_token_capture: ``True`` for rows RL does not train on, such as
+            validation rows: Gym then captures none of their model calls, so a
+            token-capture run stages nothing for them in TransferQueue.
 
     Yields:
         ``NemoGymRolloutResult`` objects in prompt-group completion order. Rows
@@ -2746,8 +2869,7 @@ async def run_async_nemo_gym_rollout(
 
     Raises:
         AssertionError: If an unsupported generation option is requested.
-        TypeError: If a row lacks a valid ``responses_create_params`` dictionary or
-            the actor returns a non-integer row index.
+        TypeError: If the actor returns a non-integer row index.
         ValueError: If either generation count is not positive, the batch is empty
             or not divisible by the relevant generation count,
             ``returns_entire_batch`` has an incompatible size, a streamed row index
@@ -2793,9 +2915,10 @@ async def run_async_nemo_gym_rollout(
         sampling_params = GenerationSamplingParams.from_generation_config(
             generation_config
         )
-    # Top k is not OpenAI compatible, so NeMo-Gym does not guarantee support over it.
-    assert not sampling_params.top_k, (
-        "Top k is not supported in the sampling params in NeMo-Gym path!"
+    # Top k is not OpenAI compatible, so NeMo-Gym requests leave it unset; only
+    # NeMo-RL's vLLM server pins it to the configured profile.
+    assert not sampling_params.top_k or generation_config["backend"] == "vllm", (
+        "Top k in the sampling params in NeMo-Gym path needs the vLLM backend!"
     )
     if num_generations <= 0:
         raise ValueError("num_generations must be greater than zero")
@@ -2843,6 +2966,7 @@ async def run_async_nemo_gym_rollout(
             generation_config,
             sampling_params,
             identity_num_generations,
+            skip_token_capture=skip_token_capture,
         )
         accumulator = _NemoGymStreamAccumulator(
             rows=nemo_gym_rows,
@@ -2910,7 +3034,9 @@ async def run_async_nemo_gym_rollout(
                         length_penalty_config=length_penalty_config,
                         thinking_tags=thinking_tags,
                         mask_env_flagged_samples=mask_env_flagged_samples,
+                        policy_failure_kinds=policy_failure_kinds,
                         group_size=identity_num_generations,
+                        multi_harness=shard_set.multi_harness,
                     )
                     if accumulator.is_complete:
                         final_rollout_result = rollout_result
@@ -2954,8 +3080,10 @@ def run_nemo_gym_rollout_sync(
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     sampling_params: Optional[GenerationSamplingParams] = None,
     mask_env_flagged_samples: bool = True,
+    policy_failure_kinds: Collection[str] | None = None,
     deduplicate_multimodal_data: bool = False,
     debug_payload_metrics: bool = False,
+    skip_token_capture: bool = False,
 ) -> NemoGymRolloutResult:
     """Run and return one complete NeMo-Gym batch synchronously.
 
@@ -2991,16 +3119,19 @@ def run_nemo_gym_rollout_sync(
             validation passes its own profile explicitly.
         mask_env_flagged_samples: Whether to carry env-driven ``mask_sample``
             flags in the rollout batch for loss masking.
+        policy_failure_kinds: See :func:`run_async_nemo_gym_rollout`.
         deduplicate_multimodal_data: Omit initial policy-ready media from the
             remote Gym return and restore it from the input batch.
         debug_payload_metrics: Emit exact Gym Ray-boundary media payload metrics.
+        skip_token_capture: ``True`` for rows RL does not train on, such as
+            validation rows; see :func:`run_async_nemo_gym_rollout`.
 
     Returns:
         The fully postprocessed NeMo-Gym rollout batch in input-row order.
 
     Raises:
         AssertionError: If an unsupported generation option is requested.
-        TypeError: If a NeMo-Gym row or streamed row index has an invalid type.
+        TypeError: If the actor returns a non-integer row index.
         ValueError: If streamed rows violate the ordering, uniqueness, grouping,
             or task-index invariants documented by
             :func:`run_async_nemo_gym_rollout`.
@@ -3028,10 +3159,12 @@ def run_nemo_gym_rollout_sync(
             length_penalty_config=length_penalty_config,
             thinking_tags=thinking_tags,
             mask_env_flagged_samples=mask_env_flagged_samples,
+            policy_failure_kinds=policy_failure_kinds,
             returns_entire_batch=True,
             sampling_params=sampling_params,
             deduplicate_multimodal_data=deduplicate_multimodal_data,
             debug_payload_metrics=debug_payload_metrics,
+            skip_token_capture=skip_token_capture,
         ):
             pass
         if rollout_result is None:
@@ -3039,6 +3172,34 @@ def run_nemo_gym_rollout_sync(
         return rollout_result
 
     return asyncio.run(_consume_rollout())
+
+
+def _nemo_gym_group_task_index(rows: list[dict], group_size: int | None) -> int | None:
+    """Return the task index of a single prompt group, or None for unstamped rows or several groups.
+
+    Every prompt group of ``group_size`` contiguous rows must share one ``_ng_task_index``. The synchronous path
+    hands in a whole batch of several groups, so its result carries no single task index.
+    """
+    if not rows or NEMO_GYM_TASK_INDEX_KEY not in rows[0]:
+        return None
+    if group_size is None:
+        group_size = len(rows)
+    task_indices: list[int] = []
+    for row in rows:
+        task_index = row.get(NEMO_GYM_TASK_INDEX_KEY)
+        if task_index is None:
+            raise ValueError(
+                "Expected one _ng_task_index per prompt group, got "
+                f"{[row.get(NEMO_GYM_TASK_INDEX_KEY) for row in rows]}"
+            )
+        task_indices.append(int(task_index))
+    for group_start in range(0, len(task_indices), group_size):
+        group = task_indices[group_start : group_start + group_size]
+        if len(set(group)) != 1:
+            raise ValueError(
+                f"Expected one _ng_task_index per prompt group, got {group}"
+            )
+    return task_indices[0] if len(rows) == group_size else None
 
 
 def _single_group_reward_diagnostics(results: list[dict]) -> dict[str, float]:
@@ -3232,7 +3393,9 @@ def _postprocess_single_nemo_gym_group(
     length_penalty_config: LengthPenaltyConfig | dict[str, Any] | None = None,
     thinking_tags: list[str] | tuple[str, ...] | None = None,
     mask_env_flagged_samples: bool = True,
+    policy_failure_kinds: Collection[str] | None = None,
     group_size: Optional[int] = None,
+    multi_harness: MultiHarnessRoutes | None = None,
 ) -> NemoGymRolloutResult:
     """Postprocess one complete prompt group from the NeMo-Gym stream.
 
@@ -3240,6 +3403,13 @@ def _postprocess_single_nemo_gym_group(
     (``identity_num_generations``); the synchronous path hands the whole batch
     in as one call, so it may hold several prompt groups. Defaults to the batch.
     """
+    for row, result in zip(nemo_gym_rows, results):
+        attribution_key = get_nemo_gym_attribution_key(row)
+        if attribution_key is None:
+            raise ValueError("NeMo-Gym rollout has no attribution key")
+        result["attribution_key"] = attribution_key
+        result["agent_ref"] = None if is_nemo_gym_task(row) else row["agent_ref"]
+
     # Length-based reward shaping for low-effort prompts
     shaping = _apply_effort_shaping(results, nemo_gym_rows, effort_config)
 
@@ -3256,12 +3426,7 @@ def _postprocess_single_nemo_gym_group(
     if length_penalty_config is not None:
         # Copy the per-row fields the length adjustments consume.
         for nemo_gym_row, result in zip(nemo_gym_rows, results):
-            result["agent_ref"] = nemo_gym_row["agent_ref"]
-            result["profiled_rewards"] = nemo_gym_row.get("profiled_rewards")
-            result["profiled_output_lengths"] = nemo_gym_row.get(
-                "profiled_output_lengths"
-            )
-            result["profile_band"] = nemo_gym_row.get("profile_band")
+            result.update(length_profile_fields(nemo_gym_row))
         env_rewards = torch.tensor([r["full_result"]["reward"] for r in results])
         length_penalty_metrics = apply_group_length_penalties(
             results,
@@ -3368,22 +3533,26 @@ def _postprocess_single_nemo_gym_group(
             # )
             # / batch_size,
         }
-    # Per-agent misc metrics
+    # Namespace metrics by taskset for materialized rows or agent for flat rows,
+    # and by agent within a multi-harness taskset.
     with timer.time(f"{timer_prefix}/per_agent_misc_metrics"):
         agent_to_results: dict[str, list[dict]] = defaultdict(list)
         agent_to_sample_metrics: dict[str, list[dict]] = defaultdict(list)
-        for nemo_gym_row, result, sample_metrics in zip(
-            nemo_gym_rows, results, all_sample_metrics
-        ):
-            agent_ref = nemo_gym_row["agent_ref"]
-            agent_name = agent_ref["name"]
+        for result, sample_metrics in zip(results, all_sample_metrics):
+            agent_name = harness_metric_namespace(
+                result["attribution_key"], result["full_result"]
+            )
             agent_to_results[agent_name].append(result["full_result"])
             agent_to_sample_metrics[agent_name].append(sample_metrics)
-            result["agent_ref"] = agent_ref
 
-        per_agent_metrics = {}
+        per_agent_metrics: dict[str, Any] = {}
         for agent_name, agent_results in agent_to_results.items():
             agent_sample_metrics = agent_to_sample_metrics[agent_name]
+            if group_size:
+                # Groups that ran on this harness, for one group or a whole batch.
+                per_agent_metrics[f"{agent_name}/num_groups"] = (
+                    len(agent_results) // group_size
+                )
             agent_truncations = [m["hit_max_tokens"] for m in agent_sample_metrics]
             per_agent_metrics[f"{agent_name}/truncation_rate"] = sum(
                 agent_truncations
@@ -3430,6 +3599,12 @@ def _postprocess_single_nemo_gym_group(
                     data=to_log, columns=["Full result"]
                 )
 
+        if group_size and multi_harness is not None:
+            # A harness of a multi-harness taskset that ran no group counts 0.
+            for taskset in {result["attribution_key"] for result in results}:
+                if taskset is not None and multi_harness.covers(taskset):
+                    for agent in multi_harness.agents_for(taskset):
+                        per_agent_metrics.setdefault(f"{taskset}/{agent}/num_groups", 0)
         rollout_metrics.update(per_agent_metrics)
 
     # Necessary for downstream nemo rl logging/printing.
@@ -3452,6 +3627,7 @@ def _postprocess_single_nemo_gym_group(
     final_batch = BatchedDataDict[DatumSpec](
         {
             "agent_ref": [r["agent_ref"] for r in results],
+            "attribution_key": [r["attribution_key"] for r in results],
             "message_log": [r["message_log"] for r in results],
             # length is used downstream for mean_prompt_length
             "length": torch.tensor(
@@ -3477,6 +3653,17 @@ def _postprocess_single_nemo_gym_group(
         final_batch[MASK_SAMPLE] = _mask_sample_flags(
             result["full_result"] for result in results
         )
+        if policy_failure_kinds is not None:
+            # exclude_infra: dataset weight 0 (see infra_failure_flags).
+            infra_failure = infra_failure_flags(
+                (result["full_result"] for result in results), policy_failure_kinds
+            )
+            loss_multiplier = torch.as_tensor(final_batch["loss_multiplier"]).clone()
+            loss_multiplier[infra_failure] = 0
+            final_batch["loss_multiplier"] = loss_multiplier
+            rollout_metrics["infra_failure_sample_rate"] = (
+                infra_failure.float().mean().item()
+            )
     if env_rewards is not None:
         final_batch["env_reward"] = env_rewards
 
@@ -3513,17 +3700,7 @@ def _postprocess_single_nemo_gym_group(
         # contract instead and fail fast on a real mismatch.
         validate_reward_components_match_scalar([r["full_result"] for r in results])
 
-    group_task_index = None
-    if nemo_gym_rows and NEMO_GYM_TASK_INDEX_KEY in nemo_gym_rows[0]:
-        group_task_index = int(nemo_gym_rows[0][NEMO_GYM_TASK_INDEX_KEY])
-        task_indices = [row.get(NEMO_GYM_TASK_INDEX_KEY) for row in nemo_gym_rows]
-        if any(
-            task_index is None or int(task_index) != group_task_index
-            for task_index in task_indices
-        ):
-            raise ValueError(
-                f"Expected one _ng_task_index per prompt group, got {task_indices}"
-            )
+    group_task_index = _nemo_gym_group_task_index(nemo_gym_rows, group_size)
 
     return NemoGymRolloutResult(
         input_ids=input_ids,

@@ -36,13 +36,25 @@ The value model is the key addition in PPO compared to GRPO. It is a language mo
 
 We define a [ValueInterface](../../nemo_rl/models/value/interfaces.py) that contains everything needed to run a Value model. Similar to the policy, the Value object holds a [RayWorkerGroup](../../nemo_rl/distributed/worker_groups.py) of SPMD (1 proc/GPU) processes coordinated so it appears like 1 GPU.
 
-The value model supports the **Megatron-Core backend** (`value.megatron_cfg.enabled: true`) and the **Automodel backend** (`value.automodel_cfg.enabled: true`). It uses the same architecture and tokenizer as the policy (configured via `value.model_name`), but is trained with a separate MSE loss on GAE returns.
+The value model supports the **Megatron-Core backend** (`value.megatron_cfg.enabled: true`) and the **Automodel backend** (`value.automodel_cfg.enabled: true`). It uses an architecture and tokenizer compatible with the policy (configured via `value.model_name`), but is trained with a separate MSE loss on GAE returns.
+
+### Multimodal PPO
+
+Multimodal PPO requires `examples/run_grpo_single_controller.py`; the legacy `examples/run_ppo.py` entrypoint does not support it.
+
+The Single-Controller path supports multimodal PPO with vLLM generation and Megatron policy/value workers. The critic must use a compatible VLM architecture and tokenizer so both workers consume the same packed media representation; its checkpoint path may differ from the policy's. Using `value.model_name: ${policy.model_name}` is the simplest compatible configuration.
+
+The validated configuration uses a Qwen2.5-VL-style wrapper with TP=2, PP=1, CP=1, and sequence packing disabled. Wrappers that self-pack inputs or slice context-parallel inputs, such as Qwen3-VL, are not yet supported by this value-worker path. See the [Qwen2.5-VL-3B Geometry3K recipe](../../examples/configs/recipes/vlm/vlm_ppo-qwen2.5-vl-3b-geometry3k-1n8g-megatron-single-controller.v1.yaml) for a complete configuration.
+
+![CLEVR-CoGenT 100-step and MMPR-Tiny 300-step PPO versus GRPO fixed-set accuracy](../assets/vlm-ppo-vs-grpo-fixed-accuracy.png)
 
 ### Deployment Architectures
 
 By default, PPO uses a colocated architecture where the **policy**, **value model**, and **generation engine** share one `RayVirtualCluster`. GPU memory is managed by offloading models to CPU between stages: the value model is loaded to GPU only during its inference and training phases, then offloaded to make room for the other components.
 
 PPO also supports non-colocated vLLM generation. In this mode, the policy and value model continue to time-share one training `RayVirtualCluster`, while vLLM runs on a separate inference `RayVirtualCluster` in the same Ray cluster. Updated policy weights are transferred to vLLM through the cross-cluster collective refit path.
+
+SingleController PPO can instead keep the value model on separate, resident GPUs by setting `value.dedicated: true` and `value.resources.num_nodes` to the number of full value nodes. The default is shared placement (`dedicated: false`, `num_nodes: null`). This mode requires a Megatron policy, non-colocated generation occupying full nodes, and at least one full policy node after reserving generation and value nodes. The legacy `run_ppo.py` entrypoint does not support dedicated value placement. See the [dedicated value recipe](../../examples/configs/recipes/llm/ppo-qwen2.5-1.5b-math-3n8g-megatron-dedicated-value.yaml).
 
 ```yaml
 policy:
@@ -190,10 +202,7 @@ ppo:
   critic_ppo_epochs: ${ppo.ppo_epochs}  # critic passes; follows actor by default
 ```
 
-Each pass uses the same returns and advantage estimates computed from the initial
-rollout. Both epoch counts must be at least 1 and can be configured independently;
-the exemplar uses interpolation so the critic follows the actor unless explicitly
-overridden.
+Each pass uses the same returns and advantage estimates computed from the initial rollout. Both epoch counts must be at least 1 and can be configured independently; the exemplar uses interpolation so the critic follows the actor unless explicitly overridden.
 
 ### Critic Warmup
 
@@ -223,6 +232,42 @@ The path is a `step_<n>` directory holding a `value/` subtree — the layout a P
 Because the optimizer is rebuilt, the seed and this run **do not** have to agree on the value scheduler: `value.megatron_cfg.optimizer.lr`/`.min_lr`, `value.megatron_cfg.scheduler`, `value.train_global_batch_size` and the `train_iters` budget are all free to differ, so a critic pretrained at a different learning rate, batch size or step budget is usable as is.
 
 The warm start applies to a fresh run only: once the run has written a checkpoint of its own, that checkpoint wins. That is what lets the setting stay in the config across resumes — a resubmitted run restores its own critic instead of re-seeding from the pretrained one, with no config edit in between.
+
+### Privileged Value
+
+On the SingleController path the critic can see what the policy never does: a per-prompt reference block, prefixed to every critic row. The policy's inputs are untouched, so its gradient stays unbiased: the reference is only part of the critic's baseline.
+
+A prefix builder, selected by `prefix_builder_fqn`, turns a prompt's `extra_env_info` into the block. Two builders ship under `nemo_rl.algorithms.ppo_utils`:
+
+| Builder | Block | `prefix_builder_kwargs` |
+|---|---|---|
+| `swe_privilege_prefix.build_privilege_prefix` | SWE agent rollouts: the instance's golden patch, test patch, `PASS_TO_PASS` and `FAIL_TO_PASS`, so the critic can check the agent's work against the answer instead of guessing the outcome from the trajectory alone | `caps`: per-field token ceilings |
+| `ground_truth_privilege_prefix.build_privilege_prefix` | the prompt's `ground_truth`, as the math environments carry it | none |
+
+```yaml
+value:
+  # policy length + max_total_tokens + 256 tokens of chat-template slack
+  max_total_sequence_length: ${add:${policy.max_total_sequence_length}, 33024}
+  privileged_value:
+    enabled: true
+    max_total_tokens: 32768  # budget for the whole reference block
+    prefix_builder_fqn: nemo_rl.algorithms.ppo_utils.swe_privilege_prefix.build_privilege_prefix
+    prefix_builder_kwargs:   # read by the builder; the SWE builder takes per-field ceilings
+      caps:
+        golden_patch: 24576
+        test_patch: 16384
+        pass_to_pass: 4096
+        fail_to_pass: 4096
+```
+
+- **Placement**: the block is a system turn *before* the first assistant token. The value head is causal, so this is the only position every supervised token can attend to.
+- **Budget**: `value.max_total_sequence_length` and every enabled value `sequence_packing` / `dynamic_batching` token budget must cover `policy.max_total_sequence_length + max_total_tokens + 256`; setup checks this at startup. The SWE builder truncates fields to fit `max_total_tokens` in the order `fail_to_pass` > `golden_patch` > `test_patch` > `pass_to_pass`, and marks a cut field in the block.
+- **Another environment**: point `prefix_builder_fqn` at a function `build_privilege_prefix(extra_env_info, tokenizer, cfg) -> (block, stats)` in your own module; `stats` carries `wanted_tokens`, `kept_tokens` and `truncated_fields`. An empty block fails the run rather than silently training a blind critic. The module may also define `validate_prefix_builder_kwargs(kwargs)`, which config validation calls at startup so a bad `prefix_builder_kwargs` fails before any worker starts.
+- **SWE data**: each prompt's `extra_env_info` must carry the instance's fields, either under `responses_create_params.metadata` (directly or in its `instance_dict` JSON) or at the row's top level. The golden patch is read from `golden_patch`, `gold_patch` or `patch`; R2E-Gym's structured `parsed_commit_content` is reassembled into a diff. A prompt without a golden patch fails the run.
+- **Constraints**: requires `ppo.value_training_mode: whole_batch`; the split value-training path does not splice the reference block. Not supported with `token_capture.forest.enabled: true` yet. The legacy `run_ppo.py` entrypoint rejects an enabled block.
+- **Warm start**: keep `max_total_tokens` and `prefix_builder_kwargs` identical to the critic-pretraining run you warm-start from; they decide what gets truncated.
+- **Metrics**: `privilege/*` per trained prompt, e.g. `privilege/frac_truncated` (share of prompts whose block was cut), `privilege/block_tokens_mean` and `privilege/dropped_tokens_mean`. `critic/privilege_prefix_tokens` is the number of prefix tokens the critic workers spliced into a value-training step; it is above 0 only when the critic really receives the blocks.
+- **Checkpoints**: the cached blocks are saved as `privilege_prefixes.pt` next to the replay-buffer metadata and restored with the replay groups on resume.
 
 ## Loss
 
@@ -307,7 +352,7 @@ loss_fn:
   ratio_clip_min: 0.2
   ratio_clip_max: 0.28
   ratio_clip_c: 10
-  token_level_loss: true
+  normalization: global_token_mean
   positive_example_nll_weight: 0.0
 
 value_loss_fn:

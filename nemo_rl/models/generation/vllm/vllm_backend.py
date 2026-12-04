@@ -45,6 +45,12 @@ from nemo_rl.models.generation.vllm.lora_utils import (
     collect_native_lora,
     native_lora_refit_settings,
 )
+from nemo_rl.models.generation.vllm.patches import (
+    finalize_radio_layerscale_loading,
+    prefetch_radio_checkpoint_index,
+    radio_layerscale_full_reload,
+    uses_identity_radio,
+)
 from nemo_rl.models.generation.vllm.speculator_runtime import (
     DRAFTER_OWNER_ATTRS,
     DraftRuntimeAdapter,
@@ -123,6 +129,24 @@ def _detach_pending_layerwise_weights(
                 arguments.arguments["loaded_weight"] = loaded_weight.clone()
 
 
+def _abort_layerwise_reload(root: torch.nn.Module) -> None:
+    """Restore runtime parameters after an incomplete layerwise reload."""
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        LOADING_LAYERS,
+        _place_kernel_tensors,
+        get_layerwise_info,
+    )
+
+    if hasattr(root, "_original_do_torchao_reload"):
+        root._do_torchao_reload = root._original_do_torchao_reload
+    for layer in root.modules():
+        info = get_layerwise_info(layer)
+        if info.kernel_tensors is not None:
+            _place_kernel_tensors(layer, info)
+        info.reset()
+        LOADING_LAYERS.discard(layer)
+
+
 def _refresh_hpc_modules_after_layerwise_reload(model: torch.nn.Module) -> None:
     """Rebuild kernel-specific state omitted by vLLM's layerwise finalizer.
 
@@ -177,49 +201,28 @@ def _process_mxfp8_modules_after_native_reload(
     model: torch.nn.Module, reloaded_module_ids: set[int]
 ) -> None:
     """Rebuild MXFP8 layouts outside the partial native reload."""
-    try:
-        from vllm.model_executor.layers.quantization.modelopt import (
-            ModelOptMxFp8FusedMoE,
-            ModelOptMxFp8LinearMethod,
-        )
-    except ImportError:
-        return
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptLinearMethod,
+        ModelOptMxFp8FusedMoE,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Static,
+    )
 
-    mxfp8_methods = (ModelOptMxFp8FusedMoE, ModelOptMxFp8LinearMethod)
     for module in model.modules():
         if id(module) in reloaded_module_ids:
             continue
         quant_method = getattr(module, "quant_method", None)
-        if isinstance(quant_method, mxfp8_methods):
+        if isinstance(quant_method, ModelOptMxFp8FusedMoE) or (
+            isinstance(quant_method, ModelOptLinearMethod)
+            and quant_method.spec.weight == kMxfp8Static
+        ):
             quant_method.process_weights_after_loading(module)
 
 
 def _model_uses_unquantized_flashinfer_trtllm(model: torch.nn.Module) -> bool:
     """Return whether a model realized the unquantized TRTLLM MoE backend."""
     return bool(_unquantized_flashinfer_trtllm_modules(model))
-
-
-def _local_shard_slices(param_info: dict[str, Any], rank: int) -> tuple[slice, ...]:
-    """Return this destination rank's slices in an HF-global tensor."""
-    from nemo_rl.weight_sync.xferdtensor_python import _compute_shard_slices
-
-    dst_mesh = param_info["dst_mesh_info"]
-    mesh_tensor = getattr(dst_mesh, "mesh", None)
-    if mesh_tensor is None:
-        mesh_tensor = getattr(dst_mesh, "_mesh", None)
-    if mesh_tensor is None:
-        raise ValueError("Destination DeviceMesh does not expose mesh ranks.")
-    coordinates = (mesh_tensor == rank).nonzero(as_tuple=False)
-    if coordinates.numel() == 0:
-        raise ValueError(f"Rank {rank} is absent from the destination mesh")
-    return tuple(
-        _compute_shard_slices(
-            param_info["global_shape"],
-            list(mesh_tensor.shape),
-            coordinates[0].tolist(),
-            param_info["dst_placements"],
-        )
-    )
 
 
 class _IPCWeightManifest:
@@ -516,7 +519,9 @@ class VllmReshardParamSpecCollection:
                 "BF16 FlashInfer TRTLLM nccl_reshard refit resolved an "
                 f"unregistered vLLM parameter for {param_info['name']!r}"
             )
-        local_slices = _local_shard_slices(param_info, rank)
+        from nemo_rl.weight_sync.xferdtensor_python import local_shard_slices
+
+        local_slices = local_shard_slices(param_info, rank)
         local_shape = tuple(
             global_size
             if shard_slice.start is None
@@ -682,11 +687,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     _model_update_manifest: ModelUpdateManifest | None = None
     _refit_unusable_reason: str | None = None
     _nrl_named_parameters: dict[str, torch.nn.Parameter]
+    _nrl_mxfp8_linear_reload_roots: tuple[torch.nn.Module, ...] | None = None
     hf_to_local_param_map: HFToLocalParamMap
     _nrl_layerwise_reload_active: bool = False
     # Initialization detaches parameters, so any later failure leaves this
     # worker unsafe to reuse. Keep the original failure for the worker lifetime.
-    _nrl_layerwise_reload_failure: Exception | None = None
+    _nrl_layerwise_reload_failure: BaseException | None = None
     # None until init_collective builds it. Declared so a rebuild can release the
     # previous group without probing for the attribute's existence.
     model_update_group: Any = None
@@ -704,6 +710,46 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             params = dict(self.model_runner.model.named_parameters())
             self._nrl_named_parameters = params
         return params
+
+    def _get_mxfp8_linear_reload_roots(self) -> tuple[torch.nn.Module, ...]:
+        roots = self._nrl_mxfp8_linear_reload_roots
+        if roots is None:
+            # Test doubles may omit model_runner or its model. Skip the cache
+            # until a real model exists so a later scan still finds its roots.
+            model = getattr(getattr(self, "model_runner", None), "model", None)
+            modules = getattr(model, "modules", None)
+            if modules is None:
+                return ()
+            # Only modules with a linear kernel can be native MXFP8. Filter first
+            # so models without one never import the vLLM-heavy fp8 module.
+            candidates = [
+                module
+                for module in modules()
+                if getattr(getattr(module, "quant_method", None), "kernel", None)
+                is not None
+            ]
+            roots = ()
+            if candidates:
+                from nemo_rl.models.generation.vllm.quantization.fp8 import (
+                    uses_native_mxfp8_linear_refit,
+                )
+
+                roots = tuple(
+                    module
+                    for module in candidates
+                    if uses_native_mxfp8_linear_refit(module)
+                )
+            if roots:
+                # The GB200 MXFP8 functional test greps this line.
+                kernels = sorted(
+                    {type(root.quant_method.kernel).__name__ for root in roots}
+                )
+                print(
+                    f"NRL_MXFP8_NATIVE_LINEAR_REFIT kernels={','.join(kernels)} "
+                    f"modules={len(roots)}"
+                )
+            self._nrl_mxfp8_linear_reload_roots = roots
+        return roots
 
     def _load_full_hf_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
@@ -747,6 +793,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 )
 
     def _load_hf_weights(self, policy_weights: list[tuple[str, torch.Tensor]]) -> None:
+        # Unquantized refit does not need the optional FP8 backend imports.
+        if getattr(self.model_runner.vllm_config, "quant_config", None) is None:
+            self._load_full_hf_weights(policy_weights)
+            return
+
         from nemo_rl.models.generation.vllm.quantization import fp8
 
         if fp8.is_fp8_model(self.model_runner.vllm_config):
@@ -782,9 +833,16 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         return kept
 
     def _prepare_reload_weight_iterator(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        skip_fp8_conversion: bool = False,
     ) -> Iterable[tuple[str, torch.Tensor]]:
-        """Prepare checkpoint-format weights for vLLM's native reload API."""
+        """Prepare checkpoint-format weights for vLLM's native reload API.
+
+        ``skip_fp8_conversion`` is for real-quant refit, whose weights are already
+        in deployment format.
+        """
         model_config = self.model_runner.vllm_config.model_config
         if "Gemma3ForConditionalGeneration" in model_config.architectures:
             weights = (
@@ -799,6 +857,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             weights = _drop_tied_embedding_aliases(
                 weights, aliases, getattr(model, "hf_to_vllm_mapper", None)
             )
+
+        if (
+            skip_fp8_conversion
+            or getattr(self.model_runner.vllm_config, "quant_config", None) is None
+        ):
+            return weights
 
         from nemo_rl.models.generation.vllm.quantization import fp8
 
@@ -1010,8 +1074,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         Raises:
             RuntimeError: If the model realizes the unquantized FlashInfer TRTLLM
-                MoE backend while a co-trained MTP drafter is enabled (unsupported
-                by the native layerwise refit lifecycle).
+                MoE backend or a native MXFP8 linear kernel while a co-trained
+                MTP drafter is enabled (unsupported by the native layerwise
+                refit lifecycle).
         """
         # Reject before storing any refit state. The draft check needs this
         # refit's manifest, so it runs again once the manifest exists.
@@ -1047,6 +1112,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             draft_owner_ranks=draft_owner_ranks,
         )
         self._reject_native_refit_of_trtllm_moe_draft()
+        if uses_identity_radio(self.model_runner.model):
+            prefetch_radio_checkpoint_index(self.model_config)
         self.state_dict_info = state_dict_info  # pyrefly: ignore[implicitly-defined-attribute]  This class does not define __init__ so assignments like this should be ignored
         _validate_draft_refit_info(
             self.model_runner,
@@ -1617,10 +1684,15 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
     def _uses_native_layerwise_refit(self, transport: WeightUpdateTransport) -> bool:
         """Return whether this transport needs vLLM's layerwise lifecycle."""
+        if transport not in ("ipc", "collective", "nccl_reshard"):
+            return False
+        # DSV4 FP8 stays limited to IPC and collective: NCCL reshard writes
+        # through prepare-time parameter specs that a full-model reload replaces.
         return (
-            transport in ("ipc", "collective", "nccl_reshard")
-            and self._uses_unquantized_flashinfer_trtllm()
-        ) or (transport in ("ipc", "collective") and self._uses_deepseek_v4_fp8_refit())
+            self._uses_unquantized_flashinfer_trtllm()
+            or (transport != "nccl_reshard" and self._uses_deepseek_v4_fp8_refit())
+            or bool(self._get_mxfp8_linear_reload_roots())
+        )
 
     def _uses_deepseek_v4_fp8_refit(self) -> bool:
         """Return whether the realized rollout model needs DSV4 FP8 reload hooks."""
@@ -1637,19 +1709,34 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         self, transport: WeightUpdateTransport | None = None
     ) -> None:
         """Reject unsupported features on the native layerwise reload path."""
-        if not self._uses_unquantized_flashinfer_trtllm():
+        if transport == "nccl_reshard" and self._uses_deepseek_v4_fp8_refit():
+            raise RuntimeError(
+                "nccl-reshard refit does not support DeepSeek V4 FP8 because it "
+                "bypasses the model's prepare/finalize refit hooks. Use IPC or "
+                "collective refit."
+            )
+        uses_unquantized_trtllm = self._uses_unquantized_flashinfer_trtllm()
+        uses_native_mxfp8_linear = bool(self._get_mxfp8_linear_reload_roots())
+        if not (uses_unquantized_trtllm or uses_native_mxfp8_linear):
             return
 
         if transport in ("ipc", "collective", "nccl_reshard") and (
             self._uses_fp8_kv_cache()
         ):
             raise RuntimeError(
-                "BF16 FlashInfer TRTLLM partial refit does not support an "
-                "FP8 KV cache because its static scales are outside the "
-                "targeted reload lifecycle"
+                "Native layerwise refit does not support an FP8 KV cache "
+                "because its static scales are outside the targeted reload "
+                "lifecycle"
             )
 
-        if transport == "nccl_reshard":
+        if transport == "nccl_reshard" and uses_native_mxfp8_linear:
+            raise RuntimeError(
+                "Native MXFP8 linear kernels require the component-aware "
+                "NCCL Reshard refit adapter; use IPC or collective refit until "
+                "that adapter is available"
+            )
+
+        if transport == "nccl_reshard" and uses_unquantized_trtllm:
             realized_placements = set()
             for module in _unquantized_flashinfer_trtllm_modules(
                 self.model_runner.model
@@ -1677,8 +1764,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         if self._mtp_drafter_refit_enabled():
             raise RuntimeError(
-                "Unquantized FlashInfer TRTLLM refit does not yet support "
-                "a co-trained MTP drafter"
+                "Native layerwise refit does not yet support a co-trained MTP drafter"
             )
 
         self._reject_native_refit_of_trtllm_moe_draft()
@@ -1726,6 +1812,43 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 "drafter would skip process_weights_after_loading and the "
                 "refit completeness check. Use IPC or collective refit."
             )
+        self._reject_native_mxfp8_linear_refit(label)
+
+    def _reject_native_mxfp8_linear_refit(self, label: str) -> None:
+        if self._get_mxfp8_linear_reload_roots():
+            raise RuntimeError(
+                f"{label} refit does not support native MXFP8 linear kernels "
+                "because it bypasses vLLM's native layerwise reload lifecycle"
+            )
+
+    def _reload_model_runner_weights(self, **kwargs: Any) -> None:
+        """Call the runner reload under the vLLM config it was built with."""
+        from vllm.config import set_current_vllm_config
+
+        with set_current_vllm_config(self.model_runner.vllm_config):
+            self.model_runner.reload_weights(**kwargs)
+
+    def _get_native_layerwise_reload_targets(self) -> list[torch.nn.Module]:
+        """Select modules whose runtime layout must be restored before loading.
+
+        Real-quant workers override this to reload the whole model.
+        """
+        model = self.model_runner.model
+        # DSV4 needs a full-model reload. Other mixed models reload the union of
+        # realized BF16 TRTLLM experts and native MXFP8 linears, so one lifecycle
+        # cannot restore checkpoint storage after the other installs runtime layout.
+        if self._uses_deepseek_v4_fp8_refit():
+            return [model]
+        reload_targets: list[torch.nn.Module] = []
+        seen_target_ids: set[int] = set()
+        for target in (
+            *_unquantized_flashinfer_trtllm_modules(model),
+            *self._get_mxfp8_linear_reload_roots(),
+        ):
+            if id(target) not in seen_target_ids:
+                seen_target_ids.add(id(target))
+                reload_targets.append(target)
+        return reload_targets
 
     @contextmanager
     def _weight_update_lifecycle(
@@ -1755,14 +1878,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             )
 
             model = self.model_runner.model
-            # DSV4 needs a full-model reload; BF16 TRTLLM reload stays scoped
-            # to its realized modules so mixed-model MXFP8 metadata survives.
-            reload_targets = (
-                [model]
-                if use_deepseek_v4_fp8
-                else _unquantized_flashinfer_trtllm_modules(model)
-            )
+            reload_targets = self._get_native_layerwise_reload_targets()
             reloaded_module_ids = _reload_target_module_ids(reload_targets)
+            initialized_targets: list[torch.nn.Module] = []
             added_skip_tensors: Any = None
             if use_deepseek_v4_fp8:
                 from nemo_rl.models.generation.vllm.quantization import deepseek_v4_fp8
@@ -1771,6 +1889,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
             def finalize() -> None:
                 with torch.device(self.device):
+                    finalize_radio_layerscale_loading(model, self.model_config)
                     finalize_layerwise_reload(model, self.model_config)
                     if use_deepseek_v4_fp8:
                         deepseek_v4_fp8.finalize_refit(model)
@@ -1783,6 +1902,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         process_weights_after_loading
                     )
                     self._maybe_process_mtp_drafter_after_loading()
+                    if getattr(model, "vision_model", None) is not None:
+                        self.model_runner.reset_encoder_cache()
+                        self.model_runner.reset_mm_cache()
                 torch.cuda.synchronize()
 
             try:
@@ -1791,10 +1913,19 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         if use_deepseek_v4_fp8:
                             added_skip_tensors = deepseek_v4_fp8.prepare_refit(model)
                         for reload_target in reload_targets:
+                            initialized_targets.append(reload_target)
                             initialize_layerwise_reload(reload_target)
                     self._nrl_layerwise_reload_active = True
                     yield finalize
-            except Exception as error:
+            except BaseException as error:
+                for reload_target in reversed(initialized_targets):
+                    try:
+                        _abort_layerwise_reload(reload_target)
+                    except Exception:
+                        logger.exception(
+                            "Failed to restore native layerwise reload target %s",
+                            type(reload_target).__name__,
+                        )
                 self._nrl_layerwise_reload_failure = error
                 raise
             finally:
@@ -1803,6 +1934,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     deepseek_v4_fp8.restore_refit(added_skip_tensors, model)
 
             return
+
+        # Subclasses can override the transport-specific reject (for example
+        # the quantized checkpoint-engine worker), so re-check here.
+        self._reject_native_mxfp8_linear_refit(transport.replace("_", "-"))
 
         from vllm.config import set_current_vllm_config
         from vllm.model_executor.model_loader.utils import (
@@ -1825,11 +1960,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 self._maybe_process_draft_after_loading(process_weights_after_loading)
             self._maybe_process_mtp_drafter_after_loading()
 
-        from nemo_rl.models.generation.vllm.quantization import fp8
-
         try:
-            if fp8.is_fp8_model(self.model_runner.vllm_config):
-                fp8.prepare_fp8_linear_refit(self.model_runner.model)
+            if getattr(self.model_runner.vllm_config, "quant_config", None) is not None:
+                from nemo_rl.models.generation.vllm.quantization import fp8
+
+                if fp8.is_fp8_model(self.model_runner.vllm_config):
+                    fp8.prepare_fp8_linear_refit(self.model_runner.model)
             yield finalize
             # KV-cache scales are covered by the full process_weights_after_loading
             # pass in finalize(); no second pass is needed.
@@ -1865,8 +2001,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
     def _weight_update_errors_are_fatal(self) -> bool:
         """Whether transport errors should propagate instead of returning False."""
-        return self._uses_unquantized_flashinfer_trtllm() or (
-            self._nrl_layerwise_reload_failure is not None
+        return (
+            self._uses_unquantized_flashinfer_trtllm()
+            or bool(self._get_mxfp8_linear_reload_roots())
+            or self._nrl_layerwise_reload_failure is not None
         )
 
     def _weight_update_error_must_raise(self, error: BaseException) -> bool:
@@ -1883,6 +2021,28 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     def _synchronize_before_ipc_data_ack(self) -> None:
         """Fence work consuming one IPC data batch before its acknowledgment."""
         torch.cuda.current_stream().synchronize()
+
+    def _prepare_ipc_weight_buffer(
+        self,
+        buffer: torch.Tensor,
+        used_bytes: int,
+        *,
+        coverage: ModelUpdateCoverage | None = None,
+    ) -> tuple[torch.Tensor, Callable[[Iterable[tuple[str, torch.Tensor]]], Any]]:
+        """Select the storage and loader for one received IPC packet.
+
+        Real-quant workers override this to load from an owned packet copy.
+        """
+        return buffer, partial(self._load_weights, coverage=coverage)
+
+    def _can_load_ipc_weights_after_ack(self) -> bool:
+        """Opt in only for independently owned storage and peer-free loading.
+
+        The prepared buffer must not alias IPC storage, and native loading must
+        not issue collectives with peers still exporting or acknowledging data.
+        Only real-quant workers opt in.
+        """
+        return False
 
     def _get_reload_weight_preparer(self) -> _ReloadWeightPreparer | None:
         """Return this worker's transport-neutral checkpoint preparer."""
@@ -2003,7 +2163,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             try:
                 preparer.reset()
                 prepared_iterator = iter_prepared_weights()
-                self.model_runner.reload_weights(
+                self._reload_model_runner_weights(
                     weights_iterator=prepared_iterator,
                     is_checkpoint_format=True,
                 )
@@ -2061,13 +2221,17 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if preparer is not None:
             return self._update_weights_via_ipc_zmq_with_reload(preparer)
 
+        ipc_buffer = None
         buffer = None
         weight = None
         weights = None
+        deferred_weights = None
+        deferred_load = None
         native_lora_tensors: dict[str, torch.Tensor] = {}
         native_lora_refit = self._native_lora_refit_settings() is not None
 
         try:
+            load_after_ack = self._can_load_ipc_weights_after_ack()
             self.maybe_init_zmq()
             manifest = _IPCWeightManifest(self.state_dict_info)
             # Native LoRA refit ships adapter tensors only, so full-model
@@ -2099,6 +2263,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                             self.zmq_socket.send(IPCProtocol.ACK.value.encode())
                         break
 
+                    deferred_weights = None
+                    deferred_load = None
                     batch_keys = None
                     batch_error = None
                     try:
@@ -2107,8 +2273,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         if batch_keys is None:
                             continue
 
-                        buffer = rebuild_cuda_tensor_from_ipc(
+                        ipc_buffer = rebuild_cuda_tensor_from_ipc(
                             ipc_handle, self.device.index
+                        )
+                        buffer, load_weights = self._prepare_ipc_weight_buffer(
+                            ipc_buffer, used_bytes, coverage=coverage
                         )
                         weights = []
                         offset = 0
@@ -2133,8 +2302,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         )
                         if native_lora_refit:
                             collect_native_lora(native_lora_tensors, weights)
+                        elif load_after_ack:
+                            deferred_weights, weights = weights, None
+                            deferred_load = load_weights
                         else:
-                            self._load_weights(weights, coverage=coverage)
+                            load_weights(weights)
                     except Exception as error:
                         batch_error = error
                         # The manifest only keeps the exception message; log
@@ -2150,7 +2322,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     finally:
                         # Synchronize before releasing or ACKing an IPC allocation,
                         # including when a loader failed after scheduling CUDA work.
-                        if buffer is not None:
+                        if ipc_buffer is not None:
                             try:
                                 self._synchronize_before_ipc_data_ack()
                             except Exception as error:
@@ -2159,15 +2331,48 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
                         if batch_error is not None:
                             manifest.record_load_failure(batch_error)
+                            if deferred_weights is not None:
+                                deferred_weights.clear()
+                                deferred_weights = None
                         elif batch_keys is not None:
                             manifest.record_loaded(batch_keys)
 
-                        # Drop every view before ACK permits sender-side reuse.
-                        del weight, weights, buffer
+                        # Drop transport views before sender-side reuse. An
+                        # opted-in loader retains only independently owned data.
+                        del weight, weights, buffer, ipc_buffer
                         weight = None
                         weights = None
                         buffer = None
+                        ipc_buffer = None
                         self.zmq_socket.send(IPCProtocol.ACK.value.encode())
+
+                    if deferred_weights is not None:
+                        assert deferred_load is not None
+                        try:
+                            deferred_load(deferred_weights)
+                        except Exception as error:
+                            batch_error = error
+                            logger.exception(
+                                "Owned IPC weight batch load failed (batch: %s)",
+                                [
+                                    (name, tuple(tensor.shape))
+                                    for name, tensor in deferred_weights[:40]
+                                ],
+                            )
+                        finally:
+                            # ACK released only the transport allocation. Keep
+                            # owned inputs alive until native CUDA work finishes.
+                            try:
+                                self._synchronize_before_ipc_data_ack()
+                            except Exception as error:
+                                logger.exception("Failed to fence owned IPC weights")
+                                if batch_error is None:
+                                    batch_error = error
+                            if batch_error is not None:
+                                manifest.record_load_failure(batch_error)
+                                deferred_weights.clear()
+                            # Successful loaders may retain the list itself.
+                            deferred_weights = None
 
             gc.collect()
             torch.cuda.empty_cache()
@@ -2179,7 +2384,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 "Error in VllmInternalWorkerExtension.update_weights_via_ipc_zmq: %s",
                 e,
             )
-            return False
+        finally:
+            # The poisoned worker keeps the raised error, whose traceback holds
+            # this frame; drop the owned packet so its GPU memory is released.
+            deferred_weights = None
+        return False
 
     @wrap_with_nvtx_name(
         "vllm_internal_worker_extension/update_weights_from_collective"
@@ -2260,15 +2469,23 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     src=0,
                     post_unpack_func=None,
                     return_iterator=True,
+                    # Native loaders can retain earlier tensors until a later
+                    # batch completes the layer; keep their stream ordered.
+                    num_buffers=1
+                    if self._uses_native_layerwise_refit("collective")
+                    else None,
                 )
                 assert weight_iterator is not None
                 reload_weight_iterator = self._prepare_reload_weight_iterator(
                     weight_iterator
                 )
                 try:
-                    self.model_runner.reload_weights(
-                        weights_iterator=reload_weight_iterator
-                    )
+                    with radio_layerscale_full_reload(
+                        self.model_runner.get_model(), self.model_config
+                    ):
+                        self._reload_model_runner_weights(
+                            weights_iterator=reload_weight_iterator
+                        )
                 finally:
                     iterators_to_close = [reload_weight_iterator]
                     if reload_weight_iterator is not weight_iterator:
@@ -2343,7 +2560,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         from nemo_rl.weight_sync.nccl_reshard_utils import (
             restore_refit_info_placements,
         )
+        from nemo_rl.weight_sync.xferdtensor import follow_source_reshard_path
 
+        follow_source_reshard_path(refit_info["source_uses_real_reshard_op"])
         self.nccl_reshard_refit_info = (  # pyrefly: ignore[implicitly-defined-attribute]
             restore_refit_info_placements(refit_info)
         )
@@ -2544,7 +2763,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
           - dense MLP down       -> ``down_proj`` (direct 1:1).
         """
         vllm_params = dict(self.model_runner.model.named_parameters())
-        mapping = {}
+        mapping: dict[str, tuple[torch.nn.Parameter, tuple[slice, ...] | None]] = {}
 
         # Collect FFN param names + global shapes from refit_info, plus the
         # grouped-expert tag (gate_proj/up_proj/down_proj) for MoE params.

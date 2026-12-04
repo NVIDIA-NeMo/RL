@@ -70,8 +70,8 @@ def test_rollout_capture_key_matches_gym_episode_identity(gym_attempt: int) -> N
                     RolloutAttemptRecord(
                         attempt_uuid=uuid.UUID(int=1),
                         status=RolloutAttemptStatus.DISPATCHED,
-                        gym_instance_id="tools/replica-0",
-                        gym_attempt=gym_attempt,
+                        environment_instance_id="tools/replica-0",
+                        environment_attempt=gym_attempt,
                     )
                 ],
             )
@@ -80,7 +80,7 @@ def test_rollout_capture_key_matches_gym_episode_identity(gym_attempt: int) -> N
         status=PromptGroupStatus.GENERATING,
     )
 
-    episode = group.gym_episode(0)
+    episode = group.environment_episode(0)
     rollout_id, attempt = episode.rollout_id, episode.attempt
     gym_episode = EpisodeId(rollout_id=rollout_id, attempt=attempt)
     capture_key = group.gate_rollout_id(0)
@@ -162,7 +162,7 @@ _CONTROL_TOKEN = "control-token"
 class _NoResourceSessions:
     """Resources server hooks with no per-session state to save."""
 
-    async def export_session_states(self, session_ids):
+    async def export_session_states(self, session_ids, *, checkpoint_id):
         return {}
 
     async def restore_session_states(self, states):
@@ -233,7 +233,7 @@ def _in_process_gym(
         def __init__(self) -> None:
             self.restored: list[Any] = []
 
-        async def export_agent_sessions(self, session_keys):
+        async def export_agent_sessions(self, session_keys, *, checkpoint_id):
             return {key: {"turns": 1} for key in session_keys}
 
         async def restore_agent_sessions(self, sessions):
@@ -428,6 +428,34 @@ def test_a_rollout_gym_cannot_capture_is_reported_as_a_restart(tmp_path: Path) -
         assert committed.exported_episodes == ()
 
     asyncio.run(exercise())
+
+
+def test_prepare_summary_sums_gym_generation_cut_counts() -> None:
+    from nemo_gym._checkpoint.coordination import PrepareResult
+
+    def reply(counts: dict[str, int]) -> dict:
+        return {"phase": "prepared", "report": {"ready": True, "counts": counts}}
+
+    summary = GymCheckpointPrepareSummary.from_result(
+        PrepareResult(
+            prepared=True,
+            replies={
+                "policy_model": reply(
+                    {"inflight": 4, "cut": 2, "cut_failed": 1, "cut_skipped": 1}
+                ),
+                "judge_model": reply({"inflight": 1, "cut": 1}),
+                # Agents and environments report no cut counts.
+                "tools_agent": reply({"inflight": 4}),
+                "tools_env": {"phase": "prepared"},
+            },
+        )
+    )
+
+    assert summary.generation_cut_counts == {
+        "cut": 3,
+        "cut_failed": 1,
+        "cut_skipped": 1,
+    }
 
 
 def test_two_adapters_keep_their_clients_and_participants_isolated(monkeypatch) -> None:
@@ -712,7 +740,7 @@ def test_adapter_rejects_a_run_episode_two_agents_claim(monkeypatch) -> None:
     claim = _commit_reply(
         "deployment", "agent", ["rollout-1"], run_episode_ids=["rollout-1"]
     )
-    with pytest.raises(RuntimeError, match="multiple agent participants"):
+    with pytest.raises(RuntimeError, match="multiple participants"):
         _commit_replies(
             monkeypatch,
             [("agent-a", "agent"), ("agent-b", "agent"), ("model", "model")],
@@ -720,34 +748,67 @@ def test_adapter_rejects_a_run_episode_two_agents_claim(monkeypatch) -> None:
         )
 
 
-def test_adapter_refuses_environment_server_participants(monkeypatch) -> None:
-    """Commits assume an agent owns every episode; an environment server would own its own."""
-    from nemo_gym._checkpoint import coordination
+_ENVIRONMENT_SERVER_MEMBERS = [
+    ("episodes", "environment"),
+    ("agent", "agent"),
+    ("model", "model"),
+]
 
-    client = object()
-    participants = SimpleNamespace(
-        client=client,
-        members=(
-            SimpleNamespace(
-                server_name="episodes", kind="environment", mode="exported"
+
+def test_adapter_assigns_an_environment_server_episode_to_it(monkeypatch) -> None:
+    """A typed environment server owns its episode; the agent only holds a session."""
+    summary = _commit_replies(
+        monkeypatch,
+        _ENVIRONMENT_SERVER_MEMBERS,
+        {
+            "episodes": _commit_reply("deployment", "environment", ["rollout-1"]),
+            "agent": _commit_reply(
+                "deployment", "agent", ["rollout-1"], run_episode_ids=[]
             ),
-            SimpleNamespace(server_name="model", kind="model", mode="exported"),
-        ),
-    )
-    monkeypatch.setattr(coordination, "discover", AsyncMock(return_value=participants))
-    adapter = GymCheckpointAdapter(
-        instance=GymCheckpointInstance("deployment", 0),
-        client=client,
-        auth_token="secret",
+            "model": _EMPTY_MODEL_REPLY,
+        },
     )
 
-    with pytest.raises(
-        RuntimeError, match="environment-server checkpoint participants"
-    ):
-        asyncio.run(adapter.discover())
-    # Nothing was discovered, so no later checkpoint can run against it.
-    with pytest.raises(RuntimeError, match="has not discovered"):
-        asyncio.run(adapter.prepare("save-1", deadline_ts=10.0))
+    assert summary.exported_episodes == (GymCheckpointEpisode("rollout-1", 0),)
+    assert summary.unowned_live_episodes == ()
+    assert summary.participants == ("agent", "episodes", "model")
+
+
+@pytest.mark.parametrize(
+    "members, replies",
+    [
+        pytest.param(
+            _ENVIRONMENT_SERVER_MEMBERS,
+            {
+                "episodes": _commit_reply("deployment", "environment", ["rollout-1"]),
+                "agent": _commit_reply(
+                    "deployment", "agent", ["rollout-1"], run_episode_ids=["rollout-1"]
+                ),
+                "model": _EMPTY_MODEL_REPLY,
+            },
+            id="an-environment-server-and-an-agent",
+        ),
+        pytest.param(
+            [
+                ("episodes-a", "environment"),
+                ("episodes-b", "environment"),
+                ("model", "model"),
+            ],
+            {
+                "episodes-a": _commit_reply("deployment", "environment", ["rollout-1"]),
+                "episodes-b": _commit_reply("deployment", "environment", ["rollout-1"]),
+                "model": _EMPTY_MODEL_REPLY,
+            },
+            id="two-environment-servers",
+        ),
+    ],
+)
+def test_adapter_rejects_an_episode_two_participants_claim(
+    monkeypatch, members, replies
+) -> None:
+    """Restoring it on either owner would leave the other's state behind."""
+    with pytest.raises(RuntimeError, match="multiple participants"):
+        _commit_replies(monkeypatch, members, replies)
 
 
 class TestRestoreRequiresTheCommittedParticipants:

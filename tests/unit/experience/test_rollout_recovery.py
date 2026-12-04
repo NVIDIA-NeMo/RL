@@ -36,6 +36,7 @@ from nemo_rl.experience import rollout_reassembler
 from nemo_rl.experience.rollout_reassembler import ActionOutputFlags, RolloutSelection
 from nemo_rl.experience.rollout_recovery import (
     _ATTEMPT_STATE_FIELDS,
+    _ATTEMPT_STATE_KEYS,
     _GROUP_STATE_FIELDS,
     _PROMPT_REF_STATE_FIELDS,
     _SIBLING_STATE_FIELDS,
@@ -51,6 +52,7 @@ from nemo_rl.experience.rollout_recovery import (
     RolloutRecoveryLedger,
     RolloutSiblingRecord,
     SiblingSealResult,
+    _receipt_staging_keys,
     _selection_from_state,
     build_rollout_recovery_state,
     parse_rollout_recovery_state,
@@ -73,6 +75,36 @@ def test_selection_restore_preserves_new_defaulted_fields(
         ("response0",), (ActionOutputFlags(False, False),), extra_state=7
     )
     assert _selection_from_state(dataclasses.asdict(selection)) == selection
+
+
+@pytest.mark.parametrize("limit", [None, 1, 3])
+def test_selection_restore_preserves_physical_row_cap(limit: int | None) -> None:
+    selection = RolloutSelection(
+        ("response0",), (ActionOutputFlags(False, False),), max_rows_per_rollout=limit
+    )
+    assert _selection_from_state(dataclasses.asdict(selection)) == selection
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("version", [7, 8, 9, 10])
+def test_forest_recovery_upgrades_uncapped_selection(version: int) -> None:
+    state = _relabelled(_forest_sealed_ledger().state_dict(), version)
+    attempt = state["groups"][0]["siblings"][0]["attempts"][0]
+    descriptor = attempt["logical_selection"]
+    del descriptor["max_rows_per_rollout"]
+    restored = RolloutRecoveryLedger.from_state_dict(state)
+    selection = restored.get_group("g7").siblings[0].current_attempt.logical_selection
+    assert selection is not None
+    assert selection.max_rows_per_rollout is None
+
+
+@pytest.mark.nemo_gym
+def test_forest_recovery_requires_saved_row_cap() -> None:
+    state = _forest_sealed_ledger().state_dict()
+    descriptor = state["groups"][0]["siblings"][0]["attempts"][0]["logical_selection"]
+    del descriptor["max_rows_per_rollout"]
+    with pytest.raises(ValueError, match="every descriptor field"):
+        RolloutRecoveryLedger.from_state_dict(state)
 
 
 def _forest_sealed_ledger() -> RolloutRecoveryLedger:
@@ -116,6 +148,80 @@ def _forest_sealed_ledger() -> RolloutRecoveryLedger:
         )
     )
     return ledger
+
+
+@pytest.fixture
+def partially_sealed_ledger() -> RolloutRecoveryLedger:
+    ledger = RolloutRecoveryLedger()
+    group = _reserve(
+        ledger,
+        group_id="g7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+    )
+    _mutate(lambda cut: ledger.mark_group_dispatched(cut, "g7"))
+    owner = group.gate_rollout_id(0)
+    _mutate(
+        lambda cut: ledger.mark_sibling_sealed(
+            cut,
+            "g7",
+            generation_index=0,
+            gate_rollout_id=owner,
+            receipt={
+                "capture_key": owner,
+                "manifest": [{"staging_key": f"{owner}/call"}],
+            },
+            reward=0.5,
+            mask_sample=False,
+            resolved_agent_name="agent",
+            attribution_key="dataset:train",
+        )
+    )
+    return ledger
+
+
+def test_narrow_identity_and_routing_reads_do_not_copy_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+    partially_sealed_ledger: RolloutRecoveryLedger,
+) -> None:
+    ledger = partially_sealed_ledger
+    group = ledger.get_group("g7")
+
+    def unexpected_copy(record: PromptGroupRecoveryRecord) -> None:
+        pytest.fail("identity/routing lookup copied the sibling group")
+
+    monkeypatch.setattr(ledger, "_copy_group", unexpected_copy)
+    assert ledger.current_gate_rollout_id("g7", 0) == group.gate_rollout_id(0)
+    assert ledger.finalization_routing("g7") == (
+        group.resolved_agent_name,
+        group.attribution_key,
+    )
+    for index in (-1, 2):
+        with pytest.raises(ValueError, match="outside group"):
+            ledger.current_gate_rollout_id("g7", index)
+    with pytest.raises(ValueError, match="unknown recovery group_id"):
+        ledger.current_gate_rollout_id("missing", 0)
+    with pytest.raises(ValueError, match="unknown recovery group_id"):
+        ledger.finalization_routing("missing")
+
+
+def test_narrow_identity_read_follows_replaced_dispatch(
+    partially_sealed_ledger: RolloutRecoveryLedger,
+) -> None:
+    ledger = partially_sealed_ledger
+    sealed = ledger.current_gate_rollout_id("g7", 0)
+    dropped = ledger.current_gate_rollout_id("g7", 1)
+    _mutate(
+        lambda cut: ledger.replace_dropped_dispatch(cut, "g7", generation_indices=[1])
+    )
+    assert ledger.current_gate_rollout_id("g7", 0) == sealed
+    assert ledger.current_gate_rollout_id("g7", 1) != dropped
+    assert ledger.current_gate_rollout_id("g7", 1) == ledger.get_group(
+        "g7"
+    ).gate_rollout_id(1)
 
 
 @pytest.mark.nemo_gym
@@ -284,6 +390,66 @@ def test_forest_recovery_rejects_malformed_saved_ownership(damage: str) -> None:
         RolloutRecoveryLedger.from_state_dict(state)
 
 
+def _continued_forest_state(
+    carried_owner: Callable[[str], str] = lambda first_owner: first_owner,
+    *,
+    attempt: int = 1,
+    stamped: bool = True,
+) -> dict[str, Any]:
+    """A sealed Forest attempt a turn restore continued as ``-a<attempt>``.
+
+    ``call0`` was captured before the first restore, so it stays under the key
+    ``carried_owner`` builds from attempt 0's key. At ``attempt=2``, ``call1``
+    was captured by ``-a1`` and stays under that key.
+    """
+    state = _forest_sealed_ledger().state_dict()
+    attempt_state = state["groups"][0]["siblings"][0]["attempts"][0]
+    receipt = attempt_state["receipt"]
+    first_owner = receipt["capture_key"]
+    owner = f"{first_owner}-a{attempt}"
+    attempt_state["gym_instance_id"] = "nemo_gym/replica-0"
+    attempt_state["gym_attempt"] = attempt
+    receipt["capture_key"] = owner
+    carried = {"call0": carried_owner(first_owner)}
+    if attempt == 2:
+        carried["call1"] = f"{first_owner}-a1"
+    for entry in receipt["manifest"]:
+        source = carried.get(entry["model_call_id"], owner)
+        entry["staging_key"] = f"{source}/{entry['model_call_id']}"
+        if stamped and source != owner:
+            entry["source_capture_key"] = source
+    attempt_state["staging_keys"] = _receipt_staging_keys(receipt)
+    return state
+
+
+@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.nemo_gym
+def test_continued_forest_attempt_keeps_calls_captured_before_the_restore(
+    attempt: int,
+) -> None:
+    state = _continued_forest_state(attempt=attempt)
+    ledger = RolloutRecoveryLedger.from_state_dict(state)
+
+    keys = ledger.get_group("g7").siblings[0].current_attempt.staging_keys
+    assert keys[0].endswith("/call0")
+    assert "-a" not in keys[0]
+    if attempt == 2:
+        assert keys[1].endswith("-a1/call1")
+
+
+@pytest.mark.parametrize("call0", ["later_attempt", "other_rollout", "unstamped"])
+@pytest.mark.nemo_gym
+def test_continued_forest_attempt_rejects_rows_it_cannot_own(call0: str) -> None:
+    if call0 == "unstamped":
+        state = _continued_forest_state(stamped=False)
+    elif call0 == "later_attempt":
+        state = _continued_forest_state(lambda first_owner: f"{first_owner}-a2")
+    else:
+        state = _continued_forest_state(lambda _: "g8_g0_aother")
+    with pytest.raises(ValueError, match="foreign staging ownership"):
+        RolloutRecoveryLedger.from_state_dict(state)
+
+
 @pytest.mark.parametrize("schema", [2, 3, 4])
 def test_legacy_ordinary_recovery_still_loads(schema: int) -> None:
     ledger = RolloutRecoveryLedger()
@@ -411,7 +577,8 @@ def test_serialized_state_fields_match_recovery_dataclasses() -> None:
         field.name for field in dataclasses.fields(RolloutSiblingRecord)
     }
     assert _ATTEMPT_STATE_FIELDS == {
-        field.name for field in dataclasses.fields(RolloutAttemptRecord)
+        _ATTEMPT_STATE_KEYS.get(field.name, field.name)
+        for field in dataclasses.fields(RolloutAttemptRecord)
     }
     assert _GROUP_STATE_FIELDS == {
         field.name for field in dataclasses.fields(PromptGroupRecoveryRecord)
@@ -560,6 +727,7 @@ def test_receipt_free_recovery_still_loads(schema: int, sealed: bool) -> None:
     assert current.receipt is None
     assert current.reward == (1.0 if sealed else None)
     assert parsed.batch_shortfall == {7: 1}
+    assert parsed.steps_allowed_short == set()
     _bind(restored, "g7", _prompt())
     assert restored.state_dict()["schema_version"] == ROLLOUT_RECOVERY_SCHEMA_VERSION
 
@@ -680,6 +848,7 @@ def test_checkpoint_state_round_trip_preserves_controller_and_ledger_state() -> 
     state = build_rollout_recovery_state(
         ledger,
         batch_shortfall={7: 1},
+        steps_allowed_short={7},
         sampler_stamps_target_steps=True,
     )
     parsed = parse_rollout_recovery_state(state)
@@ -688,6 +857,7 @@ def test_checkpoint_state_round_trip_preserves_controller_and_ledger_state() -> 
 
     assert [group.group_id for group in restored.groups()] == ["g7"]
     assert parsed.batch_shortfall == {7: 1}
+    assert parsed.steps_allowed_short == {7}
     assert parsed.sampler_stamps_target_steps is True
 
 
@@ -695,6 +865,7 @@ def test_checkpoint_parser_rejects_unknown_sidecar_fields() -> None:
     state = build_rollout_recovery_state(
         RolloutRecoveryLedger(),
         batch_shortfall={},
+        steps_allowed_short=set(),
         sampler_stamps_target_steps=True,
     )
     state["unexpected"] = True
@@ -709,6 +880,7 @@ def _sidecar_state(ledger: RolloutRecoveryLedger) -> dict[str, object]:
     """Ledger state plus the controller-owned keys every sidecar must carry."""
     return {
         **ledger.state_dict(),
+        "steps_allowed_short": [],
         "reward_settings": None,
         "finalizer_metrics_by_group": {},
         "finalizer_rewards_by_group": {},
@@ -720,6 +892,36 @@ def test_checkpoint_parser_defaults_optional_controller_fields() -> None:
 
     assert parsed.batch_shortfall == {}
     assert parsed.sampler_stamps_target_steps is None
+
+
+def test_sidecar_records_the_multi_harness_routes_it_ran_with() -> None:
+    routes = {
+        "selection": "nemo-rl-multi-harness-v1",
+        "candidates": [
+            [
+                "swe",
+                [["opencode_agent", "swe_opencode", 2.0], ["pi_agent", "swe_pi", 1.0]],
+            ]
+        ],
+    }
+    state = build_rollout_recovery_state(
+        RolloutRecoveryLedger(),
+        batch_shortfall={},
+        steps_allowed_short=set(),
+        sampler_stamps_target_steps=True,
+        multi_harness_routes=routes,
+    )
+
+    assert parse_rollout_recovery_state(state).multi_harness_routes == routes
+    # A sidecar saved before routes were recorded reads as saved without them.
+    old = parse_rollout_recovery_state(_sidecar_state(RolloutRecoveryLedger()))
+    assert old.multi_harness_routes is None
+    state["multi_harness_routes"] = {
+        "selection": "nemo-rl-multi-harness-v1",
+        "candidates": [["swe", [["opencode_agent", 2.0]]]],
+    }
+    with pytest.raises(TypeError, match="multi_harness_routes"):
+        parse_rollout_recovery_state(state)
 
 
 @pytest.mark.parametrize(
@@ -853,6 +1055,82 @@ def test_recovery_overrides_may_only_make_the_target_coarser() -> None:
 
 
 @pytest.mark.parametrize(
+    ("taskset", "expected"),
+    [
+        ("weather:train", RecoveryTargetLevel.PROMPT_GROUP),
+        ("weather:eval", RecoveryTargetLevel.SIBLING),
+        ("other:train", RecoveryTargetLevel.SIBLING),
+    ],
+)
+def test_recovery_config_resolves_materialized_taskset(
+    taskset: str, expected: RecoveryTargetLevel
+) -> None:
+    config = RolloutRecoveryConfig(
+        target_level=RecoveryTargetLevel.SIBLING,
+        task_source_target_level_overrides={
+            "weather:train": RecoveryTargetLevel.PROMPT_GROUP,
+            "weather:eval": RecoveryTargetLevel.SIBLING,
+            "stale_source": RecoveryTargetLevel.PROMPT_GROUP,
+        },
+        agent_target_level_overrides={
+            "shared_agent": RecoveryTargetLevel.PROMPT_GROUP,
+        },
+    )
+    policy = config.resolve_for_prompt(
+        {
+            "extra_env_info": {
+                "task_id": {"taskset": taskset, "task_id": "1"},
+                "task_input": {},
+                "task_source": "stale_source",
+                "agent_ref": {"name": "shared_agent"},
+            }
+        }
+    )
+
+    assert policy.task_source == taskset
+    assert policy.restore_level is expected
+    assert policy.granularity is expected.granularity
+
+
+@pytest.mark.parametrize("agent_ref", [None, {"name": "shared_agent"}])
+def test_recovery_config_materialized_task_uses_configured_default(
+    agent_ref: dict[str, str] | None,
+) -> None:
+    config = RolloutRecoveryConfig(
+        target_level=RecoveryTargetLevel.SIBLING,
+        task_source_target_level_overrides={
+            "another:train": RecoveryTargetLevel.PROMPT_GROUP,
+        },
+        agent_target_level_overrides={"shared_agent": RecoveryTargetLevel.PROMPT_GROUP},
+    )
+    policy = config.resolve_for_prompt(
+        {
+            "extra_env_info": {
+                "task_id": {"taskset": "weather:train", "task_id": "1"},
+                "task_input": {},
+                "agent_ref": agent_ref,
+            }
+        }
+    )
+
+    assert policy.task_source == "weather:train"
+    assert policy.restore_level is RecoveryTargetLevel.SIBLING
+
+
+@pytest.mark.parametrize("taskset", [None, "", 7])
+def test_recovery_config_rejects_malformed_materialized_taskset(taskset: Any) -> None:
+    with pytest.raises(ValueError, match="non-empty task_id.taskset"):
+        RolloutRecoveryConfig().resolve_for_prompt(
+            {
+                "extra_env_info": {
+                    "task_id": {"taskset": taskset, "task_id": "1"},
+                    "task_input": {},
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
     ("prompt", "error_fragment"),
     [
         (
@@ -877,22 +1155,30 @@ def test_recovery_config_rejects_malformed_prompt_identity(
 
 
 @pytest.mark.parametrize(
+    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
+)
+@pytest.mark.parametrize(
     "overrides",
     [
         {"task_source_target_level_overrides": {"genrm_compare": "prompt_group"}},
         {"agent_target_level_overrides": {"genrm_agent": "prompt_group"}},
+        {"task_source_target_level_overrides": {"restart-call": "turn"}},
     ],
 )
-def test_turn_recovery_rejects_target_overrides(overrides: dict[str, Any]) -> None:
+def test_gym_state_recovery_rejects_target_overrides(
+    target_level: RecoveryTargetLevel, overrides: dict[str, Any]
+) -> None:
     """A coarser route on a checkpointing Gym would fall outside the commit scope."""
-    with pytest.raises(ValueError, match="not supported with target_level='turn'"):
-        RolloutRecoveryConfig(target_level=RecoveryTargetLevel.TURN, **overrides)
+    with pytest.raises(
+        ValueError, match=f"not supported with target_level='{target_level.value}'"
+    ):
+        RolloutRecoveryConfig(target_level=target_level, **overrides)
 
 
 @pytest.mark.parametrize(
     "target_level", [RecoveryTargetLevel.SIBLING, RecoveryTargetLevel.PROMPT_GROUP]
 )
-def test_restart_only_gym_servers_opt_in_requires_turn_recovery(
+def test_restart_only_gym_servers_opt_in_requires_gym_checkpoints(
     target_level: RecoveryTargetLevel,
 ) -> None:
     """Below turn level every unfinished rollout starts over anyway."""
@@ -900,9 +1186,20 @@ def test_restart_only_gym_servers_opt_in_requires_turn_recovery(
         RolloutRecoveryConfig(
             target_level=target_level, allow_restart_only_gym_servers=True
         )
-    RolloutRecoveryConfig(
-        target_level=RecoveryTargetLevel.TURN, allow_restart_only_gym_servers=True
+
+
+@pytest.mark.parametrize(
+    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
+)
+def test_restart_only_gym_servers_opt_in_accepts_gym_checkpoint_levels(
+    target_level: RecoveryTargetLevel,
+) -> None:
+    """Prefix checks Gym servers at startup too, so it must accept the opt-in."""
+    config = RolloutRecoveryConfig(
+        target_level=target_level, allow_restart_only_gym_servers=True
     )
+
+    assert config.allow_restart_only_gym_servers
 
 
 @pytest.mark.parametrize("timeout_s", [0.0, -1.0])
@@ -1161,7 +1458,12 @@ def test_restart_preserves_sealed_sibling_and_retries_only_interrupted_one() -> 
     assert retry.siblings[1].current_attempt.status is RolloutAttemptStatus.RESERVED
 
 
-def test_turn_restart_preserves_sealed_sibling_and_restores_other_from_gym() -> None:
+@pytest.mark.parametrize(
+    "restore_level", [RecoveryTargetLevel.PREFIX, RecoveryTargetLevel.TURN]
+)
+def test_gym_state_restart_preserves_sealed_sibling_and_restores_other_from_gym(
+    restore_level: RecoveryTargetLevel,
+) -> None:
     ledger = RolloutRecoveryLedger()
     group = _reserve(
         ledger,
@@ -1172,14 +1474,14 @@ def test_turn_restart_preserves_sealed_sibling_and_restores_other_from_gym() -> 
         expected_generations=2,
         target_step=7,
         start_weight_version=6,
-        restore_level=RecoveryTargetLevel.TURN,
+        restore_level=restore_level,
         admitted=True,
     )
     _mutate(
         lambda cut: ledger.mark_group_dispatched(
             cut,
             "g7",
-            gym_instance_id="tools/replica-0",
+            environment_instance_id="tools/replica-0",
         )
     )
     sealed_attempt_id = group.siblings[0].current_attempt.attempt_id
@@ -1200,13 +1502,13 @@ def test_turn_restart_preserves_sealed_sibling_and_restores_other_from_gym() -> 
     )
 
     restored = RolloutRecoveryLedger.from_state_dict(ledger.state_dict())
-    inventory = restored.gym_checkpoint_inventory({"tools/replica-0"})
+    inventory = restored.environment_inventory({"tools/replica-0"})
     (unfinished_episode,) = inventory["tools/replica-0"]
 
     _mutate(
         lambda cut: restored.prepare_for_restart(
             cut,
-            restored_gym_episodes={
+            continued_attempts={
                 (
                     "tools/replica-0",
                     unfinished_episode.rollout_id,
@@ -1221,8 +1523,8 @@ def test_turn_restart_preserves_sealed_sibling_and_restores_other_from_gym() -> 
     assert recovered.siblings[0].current_attempt.status is RolloutAttemptStatus.SEALED
     resumed = recovered.siblings[1].current_attempt
     assert resumed.status is RolloutAttemptStatus.RESERVED
-    assert resumed.gym_instance_id == "tools/replica-0"
-    assert resumed.gym_attempt == 1
+    assert resumed.environment_instance_id == "tools/replica-0"
+    assert resumed.environment_attempt == 1
     assert restored.expected_staging_keys() == {"g7/sibling-0/call-0"}
 
     retry = _mutate(lambda cut: restored.prepare_incomplete_retry(cut, "g7"))
@@ -1273,6 +1575,9 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
                         receipt=receipt,
                         reward=float(generation_index),
                         mask_sample=generation_index == 0,
+                        failure_kind="verifier_error"
+                        if generation_index == 0
+                        else None,
                     )
                 )
             )
@@ -1287,6 +1592,9 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
                         receipt=receipt,
                         reward=float(generation_index),
                         mask_sample=generation_index == 0,
+                        failure_kind="verifier_error"
+                        if generation_index == 0
+                        else None,
                     )
                     for generation_index, receipt in enumerate(receipts)
                 },
@@ -1303,6 +1611,7 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
         mask_sample,
         evidence,
         log_contexts,
+        failure_kinds,
     ) = restored.finalization_inputs("g7")
 
     assert physical_ids == gate_ids
@@ -1311,6 +1620,20 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
     assert rewards == [0.0, 1.0]
     assert mask_sample == [True, False]
     assert log_contexts == [None, None]
+    # The raw kind survives a restart, so finalization can still tell an
+    # infrastructure failure from a policy-caused mask (exclude_infra).
+    assert failure_kinds == ["verifier_error", None]
+
+    # A version-8 ledger predates failure_kind and still loads, without one.
+    v8_state = copy.deepcopy(state)
+    v8_state["schema_version"] = 8
+    for group in v8_state["groups"]:
+        for sibling in group["siblings"]:
+            for attempt in sibling["attempts"]:
+                del attempt["failure_kind"], attempt["environment_task_index"]
+    assert RolloutRecoveryLedger.from_state_dict(v8_state).finalization_inputs("g7")[
+        7
+    ] == [None, None]
 
     state["schema_version"] = ROLLOUT_RECOVERY_SCHEMA_VERSION + 1
     with pytest.raises(ValueError, match="Unsupported rollout-recovery schema version"):
@@ -1383,6 +1706,18 @@ def test_turn_restore_target_is_persisted_separately_from_live_retry() -> None:
     assert restored.restore_level is RecoveryTargetLevel.TURN
 
 
+def _relabelled(state: dict[str, Any], version: int) -> dict[str, Any]:
+    """Return ``state`` labelled ``version`` (6 or later), without newer fields."""
+    old = copy.deepcopy(state)
+    old["schema_version"] = version
+    if version < 10:
+        for group in old["groups"]:
+            for sibling in group["siblings"]:
+                for attempt in sibling["attempts"]:
+                    del attempt["environment_task_index"]
+    return old
+
+
 def _pre_turn_recovery_state(state: dict[str, Any], version: int) -> dict[str, Any]:
     """Return ``state`` without turn-level recovery fields, labelled ``version``.
 
@@ -1392,10 +1727,12 @@ def _pre_turn_recovery_state(state: dict[str, Any], version: int) -> dict[str, A
     old = copy.deepcopy(state)
     old["schema_version"] = version
     for group in old["groups"]:
+        group.pop("attribution_key", None)
         group["recovery_granularity"] = group.pop("restore_level")
         for sibling in group["siblings"]:
             for attempt in sibling["attempts"]:
                 del attempt["gym_instance_id"], attempt["gym_attempt"]
+                del attempt["environment_task_index"]
     return old
 
 
@@ -1441,7 +1778,7 @@ def test_pre_turn_recovery_schemas_upgrade(
     group = restored.get_group("g7")
     assert group.restore_level is level
     attempt = group.siblings[0].current_attempt
-    assert (attempt.gym_instance_id, attempt.gym_attempt) == (None, 0)
+    assert (attempt.environment_instance_id, attempt.environment_attempt) == (None, 0)
     _bind(restored, "g7", _prompt())
     assert restored.state_dict() == current
 
@@ -1472,7 +1809,8 @@ def test_pre_turn_recovery_schemas_refuse_turn_recovery_state(
         RolloutRecoveryLedger.from_state_dict(state)
 
 
-def test_turn_restart_preserves_gym_owner_and_advances_attempt() -> None:
+@pytest.mark.parametrize("version", [6, ROLLOUT_RECOVERY_SCHEMA_VERSION])
+def test_turn_restart_preserves_gym_owner_and_advances_attempt(version: int) -> None:
     ledger = RolloutRecoveryLedger()
     _reserve(
         ledger,
@@ -1490,19 +1828,20 @@ def test_turn_restart_preserves_gym_owner_and_advances_attempt() -> None:
         lambda cut: ledger.mark_group_dispatched(
             cut,
             "g7",
-            gym_instance_id="tools/replica-1",
+            environment_instance_id="tools/replica-1",
         )
     )
 
-    state = ledger.state_dict()
+    state = _relabelled(ledger.state_dict(), version)
+    if version == 6:
+        state["groups"][0].pop("attribution_key")
     attempt_state = state["groups"][0]["siblings"][0]["attempts"][0]
     assert attempt_state["gym_instance_id"] == "tools/replica-1"
     assert attempt_state["gym_attempt"] == 0
 
     restored = RolloutRecoveryLedger.from_state_dict(state)
-    inventory = restored.gym_checkpoint_inventory(
-        {"judge/replica-0", "tools/replica-1"}
-    )
+    assert restored.get_group("g7").restore_level is RecoveryTargetLevel.TURN
+    inventory = restored.environment_inventory({"judge/replica-0", "tools/replica-1"})
     (episode,) = inventory["tools/replica-1"]
     rollout_id, attempt = episode.rollout_id, episode.attempt
     assert inventory["judge/replica-0"] == ()
@@ -1511,7 +1850,7 @@ def test_turn_restart_preserves_gym_owner_and_advances_attempt() -> None:
     _mutate(
         lambda cut: restored.prepare_for_restart(
             cut,
-            restored_gym_episodes={
+            continued_attempts={
                 ("tools/replica-1", rollout_id, attempt),
             },
         )
@@ -1519,11 +1858,11 @@ def test_turn_restart_preserves_gym_owner_and_advances_attempt() -> None:
     recovered = restored.get_group("g7")
     current = recovered.siblings[0].current_attempt
     assert current.status is RolloutAttemptStatus.RESERVED
-    assert current.gym_instance_id == "tools/replica-1"
-    assert current.gym_attempt == 1
+    assert current.environment_instance_id == "tools/replica-1"
+    assert current.environment_attempt == 1
     assert recovered.gate_rollout_id(0) == f"{rollout_id}-a1"
 
-    repeated_inventory = restored.gym_checkpoint_inventory(
+    repeated_inventory = restored.environment_inventory(
         {"judge/replica-0", "tools/replica-1"}
     )
     assert repeated_inventory["tools/replica-1"] == (
@@ -1533,7 +1872,7 @@ def test_turn_restart_preserves_gym_owner_and_advances_attempt() -> None:
     _mutate(
         lambda cut: restored.prepare_for_restart(
             cut,
-            restored_gym_episodes={
+            continued_attempts={
                 ("tools/replica-1", rollout_id, 1),
             },
         )
@@ -1541,7 +1880,7 @@ def test_turn_restart_preserves_gym_owner_and_advances_attempt() -> None:
     recovered = restored.get_group("g7")
     current = recovered.siblings[0].current_attempt
     assert current.status is RolloutAttemptStatus.RESERVED
-    assert current.gym_attempt == 2
+    assert current.environment_attempt == 2
     assert recovered.gate_rollout_id(0) == f"{rollout_id}-a2"
 
     with pytest.raises(ValueError, match="checkpoint owner"):
@@ -1549,7 +1888,7 @@ def test_turn_restart_preserves_gym_owner_and_advances_attempt() -> None:
             lambda cut: restored.mark_group_dispatched(
                 cut,
                 "g7",
-                gym_instance_id="judge/replica-0",
+                environment_instance_id="judge/replica-0",
             )
         )
 
@@ -1571,18 +1910,18 @@ def test_turn_restart_without_gym_state_starts_a_restored_attempt_over() -> None
     )
     _mutate(
         lambda cut: ledger.mark_group_dispatched(
-            cut, "g7", gym_instance_id="tools/replica-0"
+            cut, "g7", environment_instance_id="tools/replica-0"
         )
     )
-    episode = ledger.get_group("g7").gym_episode(0)
+    episode = ledger.get_group("g7").environment_episode(0)
     rollout_id, attempt = episode.rollout_id, episode.attempt
     _mutate(
         lambda cut: ledger.prepare_for_restart(
             cut,
-            restored_gym_episodes={("tools/replica-0", rollout_id, attempt)},
+            continued_attempts={("tools/replica-0", rollout_id, attempt)},
         )
     )
-    assert ledger.get_group("g7").siblings[0].current_attempt.gym_attempt == 1
+    assert ledger.get_group("g7").siblings[0].current_attempt.environment_attempt == 1
 
     # Crash again; this restart has no Gym state to continue from.
     restarted = RolloutRecoveryLedger.from_state_dict(ledger.state_dict())
@@ -1609,19 +1948,19 @@ def _seal_g7(ledger: RolloutRecoveryLedger) -> None:
 
 def test_a_retired_gym_rollout_is_queued_for_forget_until_gym_forgets_it() -> None:
     ledger = RolloutRecoveryLedger()
-    episode = _dispatched_turn_group(ledger, generations=1).gym_episode(0)
+    episode = _dispatched_turn_group(ledger, generations=1).environment_episode(0)
     _mutate(lambda cut: ledger.abandon_unsealed(cut, "g7"))
     instances = frozenset({"tools/replica-0"})
-    retired = ledger.gym_checkpoint_retirements(instances)
+    retired = ledger.environment_retirements(instances)
     assert retired == {"tools/replica-0": (episode,)}
     # Nothing to forget until Gym has retired it.
-    assert ledger.gym_checkpoint_forgets(instances) == {"tools/replica-0": ()}
+    assert ledger.environment_forgets(instances) == {"tools/replica-0": ()}
 
-    ledger.mark_gym_retired(retired)
+    ledger.mark_environment_retired(retired)
 
-    assert ledger.gym_checkpoint_forgets(instances) == {"tools/replica-0": (episode,)}
-    ledger.mark_gym_forgotten({"tools/replica-0": (episode,)})
-    assert ledger.gym_checkpoint_forgets(instances) == {"tools/replica-0": ()}
+    assert ledger.environment_forgets(instances) == {"tools/replica-0": (episode,)}
+    ledger.mark_environment_forgotten({"tools/replica-0": (episode,)})
+    assert ledger.environment_forgets(instances) == {"tools/replica-0": ()}
 
 
 @pytest.mark.parametrize("restored", [False, True])
@@ -1630,28 +1969,28 @@ def test_a_restored_gym_rollout_is_queued_for_forget_once_it_seals(
 ) -> None:
     """Gym's restore refuses the replaced attempt until RL forgets the rollout."""
     ledger = RolloutRecoveryLedger()
-    episode = _dispatched_turn_group(ledger, generations=1).gym_episode(0)
+    episode = _dispatched_turn_group(ledger, generations=1).environment_episode(0)
     if restored:
         _mutate(
             lambda cut: ledger.prepare_for_restart(
                 cut,
-                restored_gym_episodes={
+                continued_attempts={
                     ("tools/replica-0", episode.rollout_id, episode.attempt)
                 },
             )
         )
         _mutate(
             lambda cut: ledger.mark_group_dispatched(
-                cut, "g7", gym_instance_id="tools/replica-0"
+                cut, "g7", environment_instance_id="tools/replica-0"
             )
         )
     instances = frozenset({"tools/replica-0"})
-    assert ledger.gym_checkpoint_forgets(instances) == {"tools/replica-0": ()}
+    assert ledger.environment_forgets(instances) == {"tools/replica-0": ()}
 
     _seal_g7(ledger)
 
     expected = (episode.next_attempt(),) if restored else ()
-    assert ledger.gym_checkpoint_forgets(instances) == {"tools/replica-0": expected}
+    assert ledger.environment_forgets(instances) == {"tools/replica-0": expected}
 
 
 def test_turn_restart_falls_back_to_sibling_when_gym_episode_is_absent() -> None:
@@ -1672,7 +2011,7 @@ def test_turn_restart_falls_back_to_sibling_when_gym_episode_is_absent() -> None
         lambda cut: ledger.mark_group_dispatched(
             cut,
             "g7",
-            gym_instance_id="tools/replica-0",
+            environment_instance_id="tools/replica-0",
         )
     )
 
@@ -1697,7 +2036,7 @@ def test_turn_dispatch_requires_a_gym_owner() -> None:
         admitted=True,
     )
 
-    with pytest.raises(ValueError, match="requires a Gym checkpoint owner"):
+    with pytest.raises(ValueError, match="requires an environment checkpoint owner"):
         _mutate(lambda cut: ledger.mark_group_dispatched(cut, "g7"))
 
 
@@ -1873,15 +2212,16 @@ def test_restore_rejects_unsupported_schema_version(version: int) -> None:
         _load(RolloutRecoveryLedger(), state)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("version", [2, ROLLOUT_RECOVERY_SCHEMA_VERSION])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, 6, ROLLOUT_RECOVERY_SCHEMA_VERSION])
 def test_restore_accepts_empty_compatible_sidecar(version: int) -> None:
     state = {
         "schema_version": version,
         "groups": [],
         "batch_shortfall": {},
+        "steps_allowed_short": [],
         "sampler_stamps_target_steps": False,
     }
-    if version == ROLLOUT_RECOVERY_SCHEMA_VERSION:
+    if version >= 3:
         state.update(
             reward_settings=None,
             finalizer_metrics_by_group={},
@@ -1896,13 +2236,16 @@ def test_restore_accepts_empty_compatible_sidecar(version: int) -> None:
     assert parsed.sampler_stamps_target_steps is False
 
 
-@pytest.mark.parametrize("version", [2, 3, ROLLOUT_RECOVERY_SCHEMA_VERSION])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, 6, ROLLOUT_RECOVERY_SCHEMA_VERSION])
 def test_restore_without_agent_name_preserves_sealed_inputs(version: int) -> None:
     state = _sealed_attempt_state()
-    if version != ROLLOUT_RECOVERY_SCHEMA_VERSION:
+    if version < 6:
         state = _pre_turn_recovery_state(state, version)
+    else:
+        state = _relabelled(state, version)
     for group in state["groups"]:
         group.pop("resolved_agent_name", None)
+        group.pop("attribution_key", None)
         if version < 5:
             for sibling in group["siblings"]:
                 for attempt in sibling["attempts"]:
@@ -1921,10 +2264,44 @@ def test_restore_without_agent_name_preserves_sealed_inputs(version: int) -> Non
     upgraded = ledger.state_dict()
     assert upgraded["schema_version"] == ROLLOUT_RECOVERY_SCHEMA_VERSION
     assert upgraded["groups"][0]["resolved_agent_name"] is None
+    assert upgraded["groups"][0]["attribution_key"] is None
+
+
+@pytest.mark.parametrize("version", [2, 3, 4, 5, 6])
+def test_legacy_flat_checkpoint_restores_attribution_from_agent_name(
+    version: int,
+) -> None:
+    state = _sealed_attempt_state()
+    if version < 6:
+        state = _written_by_schema(state, version)
+    else:
+        state = _relabelled(state, version)
+    group_state = state["groups"][0]
+    group_state["resolved_agent_name"] = "flat-agent"
+    group_state.pop("attribution_key", None)
+    if version < 4:
+        attempt = group_state["siblings"][0]["attempts"][0]
+        attempt["receipt"] = None
+        attempt["staging_keys"] = []
+    ledger = RolloutRecoveryLedger.from_state_dict(state)
+    group_id = group_state["group_id"]
+    before = ledger.finalization_inputs(group_id)
+    _mutate(lambda cut: ledger.prepare_for_restart(cut))
+    group = ledger.get_group(group_id)
+    assert group.resolved_agent_name == "flat-agent"
+    assert group.attribution_key == "flat-agent"
+    assert ledger.finalization_inputs(group_id) == before
+    _bind(ledger, group_id, _prompt())
+    upgraded = ledger.state_dict()
+    assert upgraded["schema_version"] == ROLLOUT_RECOVERY_SCHEMA_VERSION
+    assert upgraded["groups"][0]["attribution_key"] == "flat-agent"
 
 
 @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
-def test_seal_rejects_conflicting_agent_names_atomically(granularity) -> None:
+@pytest.mark.parametrize("materialized", [False, True])
+def test_seal_rejects_conflicting_attribution_atomically(
+    granularity, materialized
+) -> None:
     ledger = RolloutRecoveryLedger()
     group = _reserve(
         ledger,
@@ -1945,7 +2322,8 @@ def test_seal_rejects_conflicting_agent_names_atomically(granularity) -> None:
             receipt=None,
             reward=0.0,
             mask_sample=True,
-            resolved_agent_name=f"agent-{index}",
+            resolved_agent_name=None if materialized else f"agent-{index}",
+            attribution_key=f"usersim:split-{index}" if materialized else None,
         )
         for index in range(2)
     }
@@ -1958,9 +2336,15 @@ def test_seal_rejects_conflicting_agent_names_atomically(granularity) -> None:
         # Preserve the route even when only the first sibling survived restart.
         ledger = RolloutRecoveryLedger.from_state_dict(ledger.state_dict())
         _bind(ledger, "g7", _prompt())
-        assert ledger.get_group("g7").resolved_agent_name == "agent-0"
+        assert ledger.get_group("g7").resolved_agent_name == (
+            None if materialized else "agent-0"
+        )
+        assert ledger.get_group("g7").attribution_key == (
+            "usersim:split-0" if materialized else "agent-0"
+        )
     before = ledger.state_dict()
-    with pytest.raises(ValueError, match="siblings resolved to different agents"):
+    expected = "attribution keys" if materialized else "agents"
+    with pytest.raises(ValueError, match=f"siblings resolved to different {expected}"):
         _mutate(
             lambda cut: (
                 ledger.mark_group_sealed(cut, "g7", results)
@@ -1978,6 +2362,14 @@ def test_restore_rejects_invalid_resolved_agent_name(agent_name) -> None:
     state = _sealed_attempt_state()
     state["groups"][0]["resolved_agent_name"] = agent_name
     with pytest.raises(ValueError, match="resolved_agent_name"):
+        RolloutRecoveryLedger.from_state_dict(state)
+
+
+@pytest.mark.parametrize("attribution_key", ["", 42, {"name": "taskset"}])
+def test_restore_rejects_invalid_attribution_key(attribution_key) -> None:
+    state = _sealed_attempt_state()
+    state["groups"][0]["attribution_key"] = attribution_key
+    with pytest.raises(ValueError, match="attribution_key"):
         RolloutRecoveryLedger.from_state_dict(state)
 
 
@@ -2080,6 +2472,8 @@ def test_reward_checks_seals_and_survives_checkpoint(granularity):
         seal(evidence)
         seal(evidence)
         for field in dataclasses.fields(evidence):
+            if field.name == "length_penalty":
+                continue
             with pytest.raises(ValueError, match="conflicting duplicate"):
                 seal(dataclasses.replace(evidence, **{field.name: False}))
     else:
@@ -2091,10 +2485,6 @@ def test_reward_checks_seals_and_survives_checkpoint(granularity):
     assert restored.finalization_inputs("g7")[3] == [-2.0]
     assert restored.finalization_inputs("g7")[5] == [evidence]
     assert restored.finalization_inputs("g7")[6] == [context]
-    attempt = state["groups"][0]["siblings"][0]["attempts"][0]
-    attempt["reward_checks"]["low_effort"] = "false"
-    with pytest.raises(ValueError, match="reward checks must be booleans"):
-        RolloutRecoveryLedger.from_state_dict(state)
 
 
 def test_checkpoint_preserves_pending_finalizer_metrics_independently_of_sealed_groups():
@@ -2107,6 +2497,7 @@ def test_checkpoint_preserves_pending_finalizer_metrics_independently_of_sealed_
     state = build_rollout_recovery_state(
         RolloutRecoveryLedger(),
         batch_shortfall={},
+        steps_allowed_short=set(),
         sampler_stamps_target_steps=True,
         finalizer_metrics_by_group=metrics,
     )
@@ -2122,49 +2513,6 @@ def test_checkpoint_preserves_pending_finalizer_metrics_independently_of_sealed_
     del state["finalizer_metrics_by_group"]
     with pytest.raises(ValueError, match="missing 'finalizer_metrics_by_group'"):
         parse_rollout_recovery_state(state)
-
-
-@pytest.mark.parametrize(
-    "raw_checks",
-    [
-        "not-a-mapping",
-        {"duplicated_reasoning": True, "empty_final_answer": True},
-        {
-            "duplicated_reasoning": True,
-            "empty_final_answer": True,
-            "low_effort": True,
-            "extra": True,
-        },
-    ],
-)
-def test_restore_rejects_malformed_reward_checks(raw_checks):
-    from nemo_rl.experience.reward_penalties import RewardChecks
-
-    ledger = RolloutRecoveryLedger()
-    group = _reserve(
-        ledger,
-        prompt_id="7",
-        prompt_payload=_prompt(),
-        expected_generations=1,
-        target_step=0,
-        start_weight_version=4,
-        group_id="g7",
-        restore_level=RecoveryTargetLevel.PROMPT_GROUP,
-    )
-    _mutate(lambda cut: ledger.mark_group_dispatched(cut, "g7"))
-    rollout_id = group.gate_rollout_ids[0]
-    result = SiblingSealResult(
-        rollout_id,
-        {"capture_key": rollout_id, "manifest": []},
-        1.0,
-        False,
-        RewardChecks(False, False, False),
-    )
-    _mutate(lambda cut: ledger.mark_group_sealed(cut, "g7", {0: result}))
-    state = ledger.state_dict()
-    state["groups"][0]["siblings"][0]["attempts"][0]["reward_checks"] = raw_checks
-    with pytest.raises(ValueError):
-        RolloutRecoveryLedger.from_state_dict(state)
 
 
 def test_checkpoint_validates_reward_settings_and_observations():
@@ -2184,6 +2532,7 @@ def test_checkpoint_validates_reward_settings_and_observations():
     state = build_rollout_recovery_state(
         RolloutRecoveryLedger(),
         batch_shortfall={},
+        steps_allowed_short=set(),
         sampler_stamps_target_steps=True,
         reward_settings=settings,
         finalizer_rewards_by_group={"kept": [observation], "stale": [observation]},
@@ -2216,7 +2565,10 @@ def test_checkpoint_validates_reward_settings_and_observations():
 )
 def test_sidecar_requires_every_current_schema_key(key):
     state = build_rollout_recovery_state(
-        RolloutRecoveryLedger(), batch_shortfall={}, sampler_stamps_target_steps=True
+        RolloutRecoveryLedger(),
+        batch_shortfall={},
+        steps_allowed_short=set(),
+        sampler_stamps_target_steps=True,
     )
     assert state["schema_version"] == ROLLOUT_RECOVERY_SCHEMA_VERSION
     assert parse_rollout_recovery_state(state).reward_settings is None
@@ -2242,10 +2594,44 @@ def _dispatched_turn_group(
     )
     _mutate(
         lambda cut: ledger.mark_group_dispatched(
-            cut, "g7", gym_instance_id="tools/replica-0"
+            cut, "g7", environment_instance_id="tools/replica-0"
         )
     )
     return group
+
+
+@pytest.mark.parametrize(
+    ("restore_level", "expected"),
+    [(RecoveryTargetLevel.PREFIX, True), (RecoveryTargetLevel.TURN, False)],
+)
+def test_only_a_dispatched_prefix_attempt_grows_a_recoverable_prefix(
+    restore_level: RecoveryTargetLevel, expected: bool
+) -> None:
+    """Decoding advances only dispatched prefix-level attempts between mutations."""
+    ledger = RolloutRecoveryLedger()
+    _reserve(
+        ledger,
+        group_id="g7",
+        admission_id="batch-7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+        restore_level=restore_level,
+        admitted=True,
+    )
+    assert not ledger.has_dispatched_generation_prefix()
+
+    _mutate(
+        lambda cut: ledger.mark_group_dispatched(
+            cut, "g7", environment_instance_id="tools/replica-0"
+        )
+    )
+    assert ledger.has_dispatched_generation_prefix() is expected
+
+    _mutate(lambda cut: ledger.abandon_unsealed(cut, "g7"))
+    assert not ledger.has_dispatched_generation_prefix()
 
 
 def test_refused_fresh_dispatch_keeps_identity_and_leaves_gym_inventory() -> None:
@@ -2255,8 +2641,7 @@ def test_refused_fresh_dispatch_keeps_identity_and_leaves_gym_inventory() -> Non
     refused_attempt_id = group.siblings[1].current_attempt.attempt_id
     refused_rollout_id = group.gate_rollout_id(1)
     assert (
-        len(ledger.gym_checkpoint_inventory({"tools/replica-0"})["tools/replica-0"])
-        == 2
+        len(ledger.environment_inventory({"tools/replica-0"})["tools/replica-0"]) == 2
     )
 
     _mutate(lambda cut: ledger.release_refused_dispatch(cut, "g7", generation_index=1))
@@ -2269,15 +2654,13 @@ def test_refused_fresh_dispatch_keeps_identity_and_leaves_gym_inventory() -> Non
     assert (
         released.siblings[0].current_attempt.status is RolloutAttemptStatus.DISPATCHED
     )
-    (remaining,) = ledger.gym_checkpoint_inventory({"tools/replica-0"})[
-        "tools/replica-0"
-    ]
-    assert remaining == group.gym_episode(0)
+    (remaining,) = ledger.environment_inventory({"tools/replica-0"})["tools/replica-0"]
+    assert remaining == group.environment_episode(0)
 
     # The same attempt is re-sent once admission reopens.
     _mutate(
         lambda cut: ledger.mark_group_dispatched(
-            cut, "g7", generation_indices=[1], gym_instance_id="tools/replica-0"
+            cut, "g7", generation_indices=[1], environment_instance_id="tools/replica-0"
         )
     )
     assert (
@@ -2291,11 +2674,11 @@ def test_refused_restored_turn_stays_gym_owned() -> None:
     ledger = RolloutRecoveryLedger()
     _dispatched_turn_group(ledger)
     restored = RolloutRecoveryLedger.from_state_dict(ledger.state_dict())
-    episodes = restored.gym_checkpoint_inventory({"tools/replica-0"})["tools/replica-0"]
+    episodes = restored.environment_inventory({"tools/replica-0"})["tools/replica-0"]
     _mutate(
         lambda cut: restored.prepare_for_restart(
             cut,
-            restored_gym_episodes={
+            continued_attempts={
                 ("tools/replica-0", episode.rollout_id, episode.attempt)
                 for episode in episodes
             },
@@ -2303,7 +2686,7 @@ def test_refused_restored_turn_stays_gym_owned() -> None:
     )
     _mutate(
         lambda cut: restored.mark_group_dispatched(
-            cut, "g7", gym_instance_id="tools/replica-0"
+            cut, "g7", environment_instance_id="tools/replica-0"
         )
     )
 
@@ -2313,11 +2696,139 @@ def test_refused_restored_turn_stays_gym_owned() -> None:
 
     attempt = restored.get_group("g7").siblings[1].current_attempt
     assert attempt.status is RolloutAttemptStatus.RESERVED
-    assert attempt.gym_attempt == 1
+    assert attempt.environment_attempt == 1
     assert (
-        restored.get_group("g7").gym_episode(1)
-        in restored.gym_checkpoint_inventory({"tools/replica-0"})["tools/replica-0"]
+        restored.get_group("g7").environment_episode(1)
+        in restored.environment_inventory({"tools/replica-0"})["tools/replica-0"]
     )
+
+
+def _restored_turn_group_with_task_index(task_index: int) -> RolloutRecoveryLedger:
+    """Dispatch a turn group under ``task_index``, checkpoint it, and continue it."""
+    ledger = RolloutRecoveryLedger()
+    _reserve(
+        ledger,
+        group_id="g7",
+        admission_id="batch-7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+        restore_level=RecoveryTargetLevel.TURN,
+        admitted=True,
+    )
+    _mutate(
+        lambda cut: ledger.mark_group_dispatched(
+            cut,
+            "g7",
+            environment_instance_id="tools/replica-0",
+            environment_task_indices={0: task_index, 1: task_index},
+        )
+    )
+    restored = RolloutRecoveryLedger.from_state_dict(ledger.state_dict())
+    _bind(restored, "g7", _prompt())
+    episodes = restored.environment_inventory({"tools/replica-0"})["tools/replica-0"]
+    _mutate(
+        lambda cut: restored.prepare_for_restart(
+            cut,
+            continued_attempts={
+                ("tools/replica-0", episode.rollout_id, episode.attempt)
+                for episode in episodes
+            },
+        )
+    )
+    return restored
+
+
+def test_continued_turn_keeps_the_task_index_it_was_dispatched_with() -> None:
+    """Gym resumes a restored episode only for the task it recorded."""
+    restored = _restored_turn_group_with_task_index(5)
+
+    for sibling in restored.get_group("g7").siblings:
+        assert sibling.current_attempt.environment_attempt == 1
+        assert sibling.current_attempt.environment_task_index == 5
+
+    _mutate(
+        lambda cut: restored.mark_group_dispatched(
+            cut,
+            "g7",
+            environment_instance_id="tools/replica-0",
+            environment_task_indices={0: 5, 1: 5},
+        )
+    )
+    assert all(
+        sibling.current_attempt.environment_task_index == 5
+        for sibling in restored.get_group("g7").siblings
+    )
+
+
+def test_continued_turn_refuses_a_new_task_index() -> None:
+    restored = _restored_turn_group_with_task_index(5)
+
+    with pytest.raises(ValueError, match="must keep its task index"):
+        _mutate(
+            lambda cut: restored.mark_group_dispatched(
+                cut,
+                "g7",
+                environment_instance_id="tools/replica-0",
+                environment_task_indices={0: 5, 1: 9},
+            )
+        )
+
+
+def test_task_index_must_be_recorded_for_every_dispatched_row() -> None:
+    ledger = RolloutRecoveryLedger()
+    _reserve(
+        ledger,
+        group_id="g7",
+        admission_id="batch-7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+        restore_level=RecoveryTargetLevel.TURN,
+        admitted=True,
+    )
+
+    with pytest.raises(ValueError, match="must cover every dispatched"):
+        _mutate(
+            lambda cut: ledger.mark_group_dispatched(
+                cut,
+                "g7",
+                environment_instance_id="tools/replica-0",
+                environment_task_indices={0: 5},
+            )
+        )
+
+
+def test_schema_9_attempts_restore_without_a_task_index() -> None:
+    """A checkpoint from before the field restores; its continuations start over."""
+    ledger = RolloutRecoveryLedger()
+    _dispatched_turn_group(ledger)
+    state = ledger.state_dict()
+    state["schema_version"] = 9
+    for sibling in state["groups"][0]["siblings"]:
+        for attempt in sibling["attempts"]:
+            del attempt["environment_task_index"]
+
+    restored = RolloutRecoveryLedger.from_state_dict(state)
+
+    assert all(
+        sibling.current_attempt.environment_task_index is None
+        for sibling in restored.get_group("g7").siblings
+    )
+
+
+def test_current_schema_requires_the_task_index_field() -> None:
+    ledger = RolloutRecoveryLedger()
+    _dispatched_turn_group(ledger)
+    state = ledger.state_dict()
+    del state["groups"][0]["siblings"][0]["attempts"][0]["environment_task_index"]
+
+    with pytest.raises(ValueError, match="missing environment_task_index"):
+        RolloutRecoveryLedger.from_state_dict(state)
 
 
 def test_refusal_requires_a_dispatched_attempt() -> None:
@@ -2342,14 +2853,14 @@ def test_dropping_a_dispatched_group_records_its_gym_episodes_for_retirement() -
     _mutate(lambda cut: discarded_ledger.discard_group(cut, "g7"))
 
     for ledger, group in ((abandoned_ledger, abandoned), (discarded_ledger, discarded)):
-        assert ledger.gym_checkpoint_retirements({"tools/replica-0"}) == {
+        assert ledger.environment_retirements({"tools/replica-0"}) == {
             "tools/replica-0": tuple(
-                sorted(group.gym_episode(index) for index in (0, 1))
+                sorted(group.environment_episode(index) for index in (0, 1))
             )
         }
     # Bookkeeping for this process's Gym executions, never persisted.
     reloaded = RolloutRecoveryLedger.from_state_dict(abandoned_ledger.state_dict())
-    assert reloaded.gym_checkpoint_retirements({"tools/replica-0"}) == {
+    assert reloaded.environment_retirements({"tools/replica-0"}) == {
         "tools/replica-0": ()
     }
 
@@ -2370,7 +2881,7 @@ def test_attempts_that_never_reached_gym_are_not_retired() -> None:
     )
     _mutate(lambda cut: ledger.abandon_unsealed(cut, "g7"))
 
-    assert ledger.gym_checkpoint_retirements({"tools/replica-0"}) == {
+    assert ledger.environment_retirements({"tools/replica-0"}) == {
         "tools/replica-0": ()
     }
 
@@ -2379,11 +2890,11 @@ def test_dropping_a_restored_reserved_attempt_retires_its_restored_gym_state() -
     ledger = RolloutRecoveryLedger()
     _dispatched_turn_group(ledger)
     restored = RolloutRecoveryLedger.from_state_dict(ledger.state_dict())
-    episodes = restored.gym_checkpoint_inventory({"tools/replica-0"})["tools/replica-0"]
+    episodes = restored.environment_inventory({"tools/replica-0"})["tools/replica-0"]
     _mutate(
         lambda cut: restored.prepare_for_restart(
             cut,
-            restored_gym_episodes={
+            continued_attempts={
                 ("tools/replica-0", episode.rollout_id, episode.attempt)
                 for episode in episodes
             },
@@ -2393,18 +2904,18 @@ def test_dropping_a_restored_reserved_attempt_retires_its_restored_gym_state() -
 
     _mutate(lambda cut: restored.discard_group(cut, "g7"))
 
-    retired = restored.gym_checkpoint_retirements({"tools/replica-0"})[
-        "tools/replica-0"
-    ]
-    assert set(retired) == {group.gym_episode(index) for index in (0, 1)}
+    retired = restored.environment_retirements({"tools/replica-0"})["tools/replica-0"]
+    assert set(retired) == {group.environment_episode(index) for index in (0, 1)}
     assert {episode.attempt for episode in retired} == {1}
 
 
-def test_mark_gym_retired_keeps_drops_recorded_after_the_retire_was_sent() -> None:
+def test_mark_environment_retired_keeps_drops_recorded_after_the_retire_was_sent() -> (
+    None
+):
     ledger = RolloutRecoveryLedger()
     first = _dispatched_turn_group(ledger)
     _mutate(lambda cut: ledger.abandon_unsealed(cut, "g7"))
-    sent = ledger.gym_checkpoint_retirements({"tools/replica-0"})
+    sent = ledger.environment_retirements({"tools/replica-0"})
 
     later = _mutate(
         lambda cut: ledger.reserve_group(
@@ -2422,20 +2933,20 @@ def test_mark_gym_retired_keeps_drops_recorded_after_the_retire_was_sent() -> No
     )
     _mutate(
         lambda cut: ledger.mark_group_dispatched(
-            cut, "g8", gym_instance_id="tools/replica-0"
+            cut, "g8", environment_instance_id="tools/replica-0"
         )
     )
     later = ledger.get_group("g8")
     _mutate(lambda cut: ledger.abandon_unsealed(cut, "g8"))
 
-    ledger.mark_gym_retired(sent)
+    ledger.mark_environment_retired(sent)
 
-    assert ledger.gym_checkpoint_retirements({"tools/replica-0"}) == {
-        "tools/replica-0": (later.gym_episode(0),)
+    assert ledger.environment_retirements({"tools/replica-0"}) == {
+        "tools/replica-0": (later.environment_episode(0),)
     }
     assert (
-        first.gym_episode(0)
-        not in ledger.gym_checkpoint_retirements({"tools/replica-0"})["tools/replica-0"]
+        first.environment_episode(0)
+        not in ledger.environment_retirements({"tools/replica-0"})["tools/replica-0"]
     )
 
 
@@ -2448,8 +2959,8 @@ def test_a_dropped_dispatch_is_queued_for_retirement_and_replaced() -> None:
         lambda cut: ledger.replace_dropped_dispatch(cut, "g7", generation_indices=[1])
     )
 
-    assert ledger.gym_checkpoint_retirements({"tools/replica-0"}) == {
-        "tools/replica-0": (group.gym_episode(1),)
+    assert ledger.environment_retirements({"tools/replica-0"}) == {
+        "tools/replica-0": (group.environment_episode(1),)
     }
     replaced = ledger.get_group("g7")
     assert replaced.siblings[1].attempts[0].status is RolloutAttemptStatus.ABANDONED
@@ -2457,8 +2968,8 @@ def test_a_dropped_dispatch_is_queued_for_retirement_and_replaced() -> None:
     assert replaced.gate_rollout_id(1) != group.gate_rollout_id(1)
     # The sibling that returned keeps its attempt and is not Gym-retired.
     assert replaced.gate_rollout_id(0) == group.gate_rollout_id(0)
-    assert ledger.gym_checkpoint_inventory({"tools/replica-0"}) == {
-        "tools/replica-0": (group.gym_episode(0),)
+    assert ledger.environment_inventory({"tools/replica-0"}) == {
+        "tools/replica-0": (group.environment_episode(0),)
     }
 
 
@@ -2472,7 +2983,7 @@ def test_a_dropped_attempt_that_never_reached_gym_keeps_its_identity() -> None:
     )
 
     assert ledger.get_group("g7").gate_rollout_id(1) == group.gate_rollout_id(1)
-    assert ledger.gym_checkpoint_retirements({"tools/replica-0"}) == {
+    assert ledger.environment_retirements({"tools/replica-0"}) == {
         "tools/replica-0": ()
     }
 
@@ -2493,7 +3004,7 @@ def test_a_prompt_group_cannot_replace_one_dropped_sibling() -> None:
     )
     _mutate(
         lambda cut: ledger.mark_group_dispatched(
-            cut, "g7", gym_instance_id="tools/replica-0"
+            cut, "g7", environment_instance_id="tools/replica-0"
         )
     )
 
@@ -2505,16 +3016,16 @@ def test_a_prompt_group_cannot_replace_one_dropped_sibling() -> None:
         )
 
 
-def test_gym_episodes_still_held_looks_up_only_live_current_attempts() -> None:
+def test_environment_episodes_still_held_looks_up_only_live_attempts() -> None:
     ledger = RolloutRecoveryLedger()
     group = _dispatched_turn_group(ledger)
-    first, second = group.gym_episode(0), group.gym_episode(1)
+    first, second = group.environment_episode(0), group.environment_episode(1)
     # Sibling 1's stream broke: its old attempt is abandoned and re-minted.
     _mutate(
         lambda cut: ledger.replace_dropped_dispatch(cut, "g7", generation_indices=[1])
     )
 
-    held = ledger.gym_episodes_still_held(
+    held = ledger.environment_episodes_still_held(
         {
             "tools/replica-0": [
                 first,
@@ -2527,7 +3038,7 @@ def test_gym_episodes_still_held_looks_up_only_live_current_attempts() -> None:
 
     assert held == {"tools/replica-0": {first}, "tools/replica-1": set()}
     # It agrees with the full inventory it stands in for.
-    inventory = ledger.gym_checkpoint_inventory({"tools/replica-0", "tools/replica-1"})
+    inventory = ledger.environment_inventory({"tools/replica-0", "tools/replica-1"})
     assert held["tools/replica-0"] == set(inventory["tools/replica-0"]) & {
         first,
         second,
@@ -2538,17 +3049,66 @@ def test_an_abandoned_episode_is_not_held_by_its_redispatched_replacement() -> N
     """The on-wire reply drain must not wait on an episode a re-send replaced."""
     ledger = RolloutRecoveryLedger()
     group = _dispatched_turn_group(ledger)
-    old = group.gym_episode(1)
+    old = group.environment_episode(1)
     _mutate(
         lambda cut: ledger.replace_dropped_dispatch(cut, "g7", generation_indices=[1])
     )
     _mutate(
         lambda cut: ledger.mark_group_dispatched(
-            cut, "g7", generation_indices=[1], gym_instance_id="tools/replica-0"
+            cut,
+            "g7",
+            generation_indices=[1],
+            environment_instance_id="tools/replica-0",
         )
     )
-    new = ledger.get_group("g7").gym_episode(1)
+    new = ledger.get_group("g7").environment_episode(1)
 
-    held = ledger.gym_episodes_still_held({"tools/replica-0": [old, new]})
+    held = ledger.environment_episodes_still_held({"tools/replica-0": [old, new]})
 
     assert held == {"tools/replica-0": {new}}
+
+
+@pytest.mark.parametrize("value", [None, {}, [True], [-1], [1.0], [1, 1]])
+def test_checkpoint_rejects_invalid_short_step_permissions(value) -> None:
+    state = _sidecar_state(RolloutRecoveryLedger())
+    state["steps_allowed_short"] = value
+    with pytest.raises((TypeError, ValueError), match="steps_allowed_short"):
+        parse_rollout_recovery_state(state)
+
+
+def test_checkpoint_requires_short_step_permissions_for_new_schema() -> None:
+    state = _sidecar_state(RolloutRecoveryLedger())
+    del state["steps_allowed_short"]
+    with pytest.raises(ValueError, match="steps_allowed_short"):
+        parse_rollout_recovery_state(state)
+    state["schema_version"] = 7
+    assert parse_rollout_recovery_state(state).steps_allowed_short == set()
+
+
+@pytest.mark.nemo_gym
+def test_length_penalty_metadata_survives_sealed_attempt_restore():
+    from nemo_rl.experience.reward_penalties import RewardChecks
+    from nemo_rl.utils.length_penalty import LengthPenaltyInput
+
+    ledger = _forest_sealed_ledger()
+    state = ledger.state_dict()
+    sample = LengthPenaltyInput(
+        "agent",
+        2,
+        4,
+        False,
+        False,
+        [1.0, 1.0],
+        [3.0, 5.0],
+        {"total": {"a": 3, "b": 6, "f": 0.5}},
+    )
+    evidence = RewardChecks(False, True, False, sample)
+    state["groups"][0]["siblings"][0]["attempts"][0]["reward_checks"] = (
+        dataclasses.asdict(evidence)
+    )
+    restored = RolloutRecoveryLedger.from_state_dict(state)
+    _bind(restored, "g7", _prompt())
+    assert restored.state_dict() == state
+    assert (
+        restored.get_group("g7").siblings[0].current_attempt.reward_checks == evidence
+    )

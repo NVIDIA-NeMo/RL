@@ -26,10 +26,19 @@ import torch
 from safetensors.torch import save_file
 
 
-def _make_collective_update_extension(backend):
-    ext = backend.VllmInternalWorkerExtension.__new__(
-        backend.VllmInternalWorkerExtension
+def _patch_native_mxfp8_kernel(
+    monkeypatch: pytest.MonkeyPatch, kernel_type: type
+) -> None:
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mxfp8.flashinfer.FlashInferTrtllmMxfp8LinearKernel",
+        kernel_type,
+        raising=False,
     )
+
+
+def _make_collective_update_extension(backend, *, extension_cls: type | None = None):
+    extension_cls = extension_cls or backend.VllmInternalWorkerExtension
+    ext = extension_cls.__new__(extension_cls)
     state_info = object()
     ext.state_dict_info = {"model.weight": state_info}
     ext.model_update_group = object()
@@ -42,6 +51,7 @@ def _make_collective_update_extension(backend):
         ),
         drafter=None,
     )
+    ext.model_runner.get_model = lambda: ext.model_runner.model
     ext.model_config = object()
     ext.device = object()
     return ext, state_info
@@ -59,6 +69,7 @@ def test_prepare_refit_info_builds_common_speculator_manifest(
         vllm_backend.VllmInternalWorkerExtension
     )
     ext.model_runner = SimpleNamespace(
+        model=torch.nn.Module(),
         get_draft_model=lambda: draft_model,
         vllm_config=SimpleNamespace(
             speculative_config=SimpleNamespace(method=speculator_type)
@@ -630,7 +641,13 @@ def test_postprocess_failure_is_recovered_by_next_refit(monkeypatch):
 @pytest.mark.vllm
 @pytest.mark.parametrize(
     ("cache_dtype", "expected"),
-    [("fp8", True), ("fp8_e4m3", True), ("fp8_ds_mla", False), ("auto", False)],
+    [
+        ("fp8", True),
+        ("fp8_e4m3", True),
+        ("fp8_ds_mla", False),
+        ("fp8_per_token_head", False),
+        ("auto", False),
+    ],
 )
 def test_uses_fp8_kv_cache_excludes_deepseek_mla(cache_dtype, expected):
     from nemo_rl.models.generation.vllm.vllm_backend import (
@@ -650,13 +667,23 @@ def test_uses_fp8_kv_cache_excludes_deepseek_mla(cache_dtype, expected):
 @pytest.mark.vllm
 @pytest.mark.parametrize(
     ("cache_dtype", "expected"),
-    [("fp8", True), ("fp8_e4m3", True), ("fp8_ds_mla", False), ("auto", False)],
+    [
+        ("fp8", True),
+        ("fp8_e4m3", True),
+        ("fp8_ds_mla", False),
+        ("fp8_per_token_head", False),
+        ("auto", False),
+    ],
 )
-def test_generation_kv_scale_sync_excludes_deepseek_mla(cache_dtype, expected):
+def test_generation_kv_scale_sync_excludes_dynamic_cache(cache_dtype, expected):
     from nemo_rl.models.generation.vllm.vllm_generation import VllmGeneration
 
     generation = VllmGeneration.__new__(VllmGeneration)
-    generation.cfg = {"vllm_cfg": {"kv_cache_dtype": cache_dtype}}
+    generation.cfg = {
+        "vllm_cfg": {
+            "kv_cache_dtype": cache_dtype,
+        }
+    }
     generation.weight_synchronizer = None
     generation.worker_group = SimpleNamespace(shutdown=lambda **_kwargs: True)
 
@@ -1052,12 +1079,24 @@ def test_unquantized_native_refit_processes_dense_draft(monkeypatch, transport):
 
 
 @pytest.mark.vllm
-@pytest.mark.parametrize("transport", ["ipc", "collective", "nccl_reshard"])
-def test_mixed_mxfp8_native_refit_processes_each_module_once(monkeypatch, transport):
+@pytest.mark.parametrize(
+    ("transport", "native_linear"),
+    [
+        ("ipc", True),
+        ("collective", True),
+        ("nccl_reshard", False),
+    ],
+)
+def test_mixed_mxfp8_native_refit_processes_each_module_once(
+    monkeypatch, transport, native_linear
+):
     """Mixed refits reload BF16 experts and rebuild each MXFP8 layout once."""
     from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptLinearMethod,
         ModelOptMxFp8FusedMoE,
-        ModelOptMxFp8LinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Static,
     )
 
     from nemo_rl.models.generation.vllm import vllm_backend
@@ -1069,9 +1108,8 @@ def test_mixed_mxfp8_native_refit_processes_each_module_once(monkeypatch, transp
     mxfp8_moe = torch.nn.Module()
     mxfp8_moe.quant_method = ModelOptMxFp8FusedMoE.__new__(ModelOptMxFp8FusedMoE)
     mxfp8_qkv = torch.nn.Module()
-    mxfp8_qkv.quant_method = ModelOptMxFp8LinearMethod.__new__(
-        ModelOptMxFp8LinearMethod
-    )
+    mxfp8_qkv.quant_method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
+    mxfp8_qkv.quant_method.spec = SimpleNamespace(weight=kMxfp8Static)
     last_bf16_moe = torch.nn.Module()
     last_bf16_moe.expert_map_manager = SimpleNamespace(placement_strategy="linear")
     model.add_module("first_bf16_moe", first_bf16_moe)
@@ -1089,7 +1127,8 @@ def test_mixed_mxfp8_native_refit_processes_each_module_once(monkeypatch, transp
     ext.device = torch.device("cpu")
     ext._mtp_drafter_refit_enabled = lambda: False
     ext._maybe_process_mtp_drafter_after_loading = lambda: call_order.append("mtp")
-    ext._maybe_process_fp8_kv_cache = MagicMock()
+    linear_roots = (mxfp8_qkv,) if native_linear else ()
+    ext._get_mxfp8_linear_reload_roots = lambda: linear_roots
 
     monkeypatch.setattr(
         vllm_backend,
@@ -1104,7 +1143,7 @@ def test_mixed_mxfp8_native_refit_processes_each_module_once(monkeypatch, transp
         ModelOptMxFp8FusedMoE, "process_weights_after_loading", process_mxfp8
     )
     monkeypatch.setattr(
-        ModelOptMxFp8LinearMethod, "process_weights_after_loading", process_mxfp8
+        ModelOptLinearMethod, "process_weights_after_loading", process_mxfp8
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
@@ -1130,7 +1169,7 @@ def test_mixed_mxfp8_native_refit_processes_each_module_once(monkeypatch, transp
             for module in target.modules():
                 quant_method = getattr(module, "quant_method", None)
                 if isinstance(
-                    quant_method, (ModelOptMxFp8FusedMoE, ModelOptMxFp8LinearMethod)
+                    quant_method, (ModelOptMxFp8FusedMoE, ModelOptLinearMethod)
                 ):
                     quant_method.process_weights_after_loading(module)
 
@@ -1151,19 +1190,34 @@ def test_mixed_mxfp8_native_refit_processes_each_module_once(monkeypatch, transp
         call_order.append("transfer")
         finalize()
 
-    assert call_order == [
-        "config_enter",
-        ("initialize", first_bf16_moe),
-        ("initialize", last_bf16_moe),
-        "transfer",
-        ("finalize", model, model_config),
-        ("process_mxfp8", mxfp8_moe),
-        ("process_mxfp8", mxfp8_qkv),
-        ("hpc", model),
-        "mtp",
-        "config_exit",
-    ]
-    ext._maybe_process_fp8_kv_cache.assert_not_called()
+    if native_linear:
+        expected_order = [
+            "config_enter",
+            ("initialize", first_bf16_moe),
+            ("initialize", last_bf16_moe),
+            ("initialize", mxfp8_qkv),
+            "transfer",
+            ("finalize", model, model_config),
+            ("process_mxfp8", mxfp8_qkv),
+            ("process_mxfp8", mxfp8_moe),
+            ("hpc", model),
+            "mtp",
+            "config_exit",
+        ]
+    else:
+        expected_order = [
+            "config_enter",
+            ("initialize", first_bf16_moe),
+            ("initialize", last_bf16_moe),
+            "transfer",
+            ("finalize", model, model_config),
+            ("process_mxfp8", mxfp8_moe),
+            ("process_mxfp8", mxfp8_qkv),
+            ("hpc", model),
+            "mtp",
+            "config_exit",
+        ]
+    assert call_order == expected_order
 
 
 @pytest.mark.vllm
@@ -1223,7 +1277,9 @@ def test_fp8_load_uses_buffer_safe_model_loader(monkeypatch):
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
     )
-    ext.model_runner = SimpleNamespace(model=object(), vllm_config=object())
+    ext.model_runner = SimpleNamespace(
+        model=object(), vllm_config=SimpleNamespace(quant_config=object())
+    )
     weights = [("model.weight", torch.ones(2))]
     load_weights = MagicMock()
 
@@ -1260,7 +1316,9 @@ def test_fp8_layerwise_reload_passes_entire_quantized_generator(
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
     )
-    ext.model_runner = SimpleNamespace(model=model, vllm_config=object())
+    ext.model_runner = SimpleNamespace(
+        model=model, vllm_config=SimpleNamespace(quant_config=object())
+    )
     ext._nrl_layerwise_reload_active = native_reload
     source_weights = [("model.weight", torch.ones(2))]
     quantized_weights = [
@@ -1524,6 +1582,52 @@ def test_mixed_native_refit_rejects_fp8_kv_cache(transport):
 
 
 @pytest.mark.vllm
+@pytest.mark.parametrize("transport", ["ipc", "collective", "nccl_reshard"])
+def test_native_mxfp8_linear_refit_rejects_fp8_kv_cache(monkeypatch, transport):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(model=model)
+    ext._uses_fp8_kv_cache = lambda: True
+    ext._mtp_drafter_refit_enabled = lambda: False
+
+    with pytest.raises(RuntimeError, match="FP8 KV cache"):
+        ext._validate_native_layerwise_refit(transport)
+
+
+@pytest.mark.vllm
+def test_native_mxfp8_linear_refit_rejects_nccl_reshard_without_component_adapter(
+    monkeypatch,
+):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(model=model)
+    ext._uses_fp8_kv_cache = lambda: False
+
+    with pytest.raises(RuntimeError, match="component-aware NCCL Reshard"):
+        ext._validate_native_layerwise_refit("nccl_reshard")
+
+
+@pytest.mark.vllm
 def test_unquantized_trtllm_param_ids_are_scoped_to_realized_modules(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_backend
 
@@ -1587,6 +1691,27 @@ def test_weight_update_errors_are_fatal_only_for_native_trtllm_refit(
 
 
 @pytest.mark.vllm
+def test_weight_update_errors_are_fatal_for_native_mxfp8_linear_refit(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(
+        model=model, vllm_config=SimpleNamespace(quant_config=object())
+    )
+
+    assert ext._weight_update_errors_are_fatal() is True
+
+
+@pytest.mark.vllm
 def test_unquantized_reload_rejects_cotrained_mtp_during_prepare():
     from nemo_rl.models.generation.vllm import vllm_backend
 
@@ -1606,6 +1731,28 @@ def test_unquantized_reload_rejects_cotrained_mtp_during_prepare():
         ext.prepare_refit_info({"model.weight": object()})
 
     assert not hasattr(ext, "state_dict_info")
+
+
+@pytest.mark.vllm
+def test_native_mxfp8_linear_refit_rejects_cotrained_mtp(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(model=model)
+    ext._uses_fp8_kv_cache = lambda: False
+    ext._mtp_drafter_refit_enabled = lambda: True
+
+    with pytest.raises(RuntimeError, match="co-trained MTP drafter"):
+        ext._validate_native_layerwise_refit("collective")
 
 
 @pytest.mark.vllm
@@ -1810,6 +1957,30 @@ def test_sparse_delta_refit_rejected_for_native_trtllm_backend():
 
 
 @pytest.mark.vllm
+def test_sparse_delta_refit_rejected_for_native_mxfp8_linear(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(model=model)
+
+    with pytest.raises(RuntimeError, match="native MXFP8 linear kernels"):
+        ext.prepare_sparse_delta_refit_info({})
+    with pytest.raises(RuntimeError, match="native MXFP8 linear kernels"):
+        ext.update_weights_from_decoded_sparse_payload(b"")
+
+
+@pytest.mark.vllm
 @pytest.mark.parametrize("enabled", [False, True])
 def test_prepare_refit_info_reports_only_fp8_weights(monkeypatch, enabled):
     from nemo_rl.models.generation.vllm import vllm_backend
@@ -1976,7 +2147,13 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
     ext, expected_state_info = _make_collective_update_extension(vllm_backend)
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, return_iterator=False
+        iterator,
+        group,
+        src,
+        post_unpack_func,
+        return_iterator=False,
+        *,
+        num_buffers=None,
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
@@ -1984,6 +2161,7 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
         assert src == 0
         assert post_unpack_func is None
         assert return_iterator is True
+        assert num_buffers is None
         return iter([("model.weight", "weight-value")])
 
     def reload_weights(*, weights_iterator):
@@ -1991,6 +2169,14 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
         assert list(weights_iterator) == [("model.weight", "weight-value")]
 
     ext.model_runner.reload_weights = reload_weights
+    config_context = MagicMock()
+    config_context.__enter__.side_effect = lambda: call_order.append("config_enter")
+    config_context.__exit__.side_effect = lambda *_args: call_order.append(
+        "config_exit"
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: config_context
+    )
     monkeypatch.setattr(
         vllm_backend, "packed_broadcast_consumer", packed_broadcast_consumer
     )
@@ -2002,7 +2188,68 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
     )
 
     assert ext.update_weights_from_collective(refit_with_reload_api=True) is True
-    assert call_order == ["broadcast", "reload", "gc", "empty_cache"]
+    assert call_order == [
+        "broadcast",
+        "config_enter",
+        "reload",
+        "config_exit",
+        "gc",
+        "empty_cache",
+    ]
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("reload_raises", [False, True])
+def test_collective_reload_uses_runner_config_and_restores_previous_context(
+    monkeypatch: pytest.MonkeyPatch, reload_raises: bool
+):
+    from vllm.config import get_current_vllm_config_or_none, set_current_vllm_config
+
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    ext, expected_state_info = _make_collective_update_extension(vllm_backend)
+    ext.model_runner.vllm_config.kernel_config = SimpleNamespace(
+        linear_backend="flashinfer_trtllm"
+    )
+    previous_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(linear_backend="auto")
+    )
+
+    def packed_broadcast_consumer(
+        iterator, group, src, post_unpack_func, return_iterator=False, num_buffers=None
+    ):
+        # Only native layerwise refit forces a single receive buffer.
+        assert num_buffers is None
+        assert list(iterator) == [("model.weight", expected_state_info)]
+        assert group is ext.model_update_group
+        assert src == 0
+        assert post_unpack_func is None
+        assert return_iterator is True
+        return iter([("model.weight", "updated-weight")])
+
+    def reload_weights(*, weights_iterator):
+        current_config = get_current_vllm_config_or_none()
+        assert current_config is ext.model_runner.vllm_config
+        assert current_config.kernel_config.linear_backend == "flashinfer_trtllm"
+        assert list(weights_iterator) == [("model.weight", "updated-weight")]
+        if reload_raises:
+            raise RuntimeError("reload failed")
+
+    ext.model_runner.reload_weights = reload_weights
+    monkeypatch.setattr(
+        vllm_backend, "packed_broadcast_consumer", packed_broadcast_consumer
+    )
+    monkeypatch.setattr(vllm_backend.gc, "collect", lambda: None)
+    monkeypatch.setattr(vllm_backend.torch.cuda, "empty_cache", lambda: None)
+
+    original_config = get_current_vllm_config_or_none()
+    with set_current_vllm_config(previous_config):
+        assert (
+            ext._update_weights_from_collective(refit_with_reload_api=True)
+            is not reload_raises
+        )
+        assert get_current_vllm_config_or_none() is previous_config
+    assert get_current_vllm_config_or_none() is original_config
 
 
 @pytest.mark.vllm
@@ -2035,7 +2282,13 @@ def test_update_weights_from_collective_reload_closes_abandoned_iterator(monkeyp
     weight_iterator = CloseableIterator()
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, return_iterator=False
+        iterator,
+        group,
+        src,
+        post_unpack_func,
+        return_iterator=False,
+        *,
+        num_buffers=None,
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
@@ -2043,6 +2296,7 @@ def test_update_weights_from_collective_reload_closes_abandoned_iterator(monkeyp
         assert src == 0
         assert post_unpack_func is None
         assert return_iterator is True
+        assert num_buffers is None
         return weight_iterator
 
     def reload_weights(*, weights_iterator):
@@ -2071,6 +2325,7 @@ def test_collective_fp8_uses_native_reload_iterator(monkeypatch):
     from nemo_rl.models.generation.vllm.quantization import fp8
 
     ext, _ = _make_collective_update_extension(vllm_backend)
+    ext.model_runner.vllm_config.quant_config = object()
     monkeypatch.setattr(fp8, "is_fp8_model", lambda _config: True)
     source_weights = iter([("model.weight", "weight-value")])
     quantized_weights = iter(
@@ -2091,7 +2346,115 @@ def test_collective_fp8_uses_native_reload_iterator(monkeypatch):
 
 
 @pytest.mark.vllm
-def test_prepare_reload_weight_iterator_fixes_gemma3_vision_names(monkeypatch):
+def test_real_quant_mxfp8_collective_reload_preserves_canonical_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("modelopt.torch.quantization")
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+
+    from nemo_rl.modelopt.models.generation.vllm_quant_backend import (
+        VllmQuantInternalWorkerExtension,
+    )
+    from nemo_rl.models.generation.vllm import vllm_backend
+    from nemo_rl.models.generation.vllm.quantization import fp8
+
+    ext, _ = _make_collective_update_extension(
+        vllm_backend, extension_cls=VllmQuantInternalWorkerExtension
+    )
+    ext._is_real_quant_model = lambda: True
+    ext.model_runner.vllm_config.model_config.quantization = "modelopt_mxfp8"
+    ext.model_runner.vllm_config.quant_config = ModelOptMxFp8Config.from_config(
+        {"quant_method": "modelopt", "quant_algo": "MXFP8", "ignore": []}
+    )
+    assert fp8.is_fp8_model(ext.model_runner.vllm_config)
+    monkeypatch.setattr(fp8, "global_fp8_config", None)
+    legacy_converter = MagicMock(side_effect=AssertionError("legacy FP8 conversion"))
+    monkeypatch.setattr(fp8, "get_quantized_weight_iterator", legacy_converter)
+    monkeypatch.setattr(vllm_backend.gc, "collect", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    loaded_batches = []
+    receiver_buffer_counts = []
+    ext.model_runner.reload_weights = lambda *, weights_iterator: loaded_batches.append(
+        list(weights_iterator)
+    )
+
+    for value in (1.0, 2.0):
+        weights = [
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                torch.full((2, 32), value).to(torch.float8_e4m3fn),
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight_scale",
+                torch.full((2, 1), 127, dtype=torch.uint8),
+            ),
+        ]
+        ext.state_dict_info = {
+            name: (tuple(tensor.shape), tensor.dtype) for name, tensor in weights
+        }
+        expected_values = [tensor.float().clone() for _, tensor in weights]
+
+        def consume(
+            iterator, group, src, post_unpack_func, return_iterator, *, num_buffers=None
+        ):
+            assert dict(iterator) == ext.state_dict_info
+            assert group is ext.model_update_group
+            assert src == 0
+            assert post_unpack_func is None
+            assert return_iterator is True
+            receiver_buffer_counts.append(num_buffers)
+            return iter(weights)
+
+        monkeypatch.setattr(vllm_backend, "packed_broadcast_consumer", consume)
+
+        assert ext.update_weights_from_collective(refit_with_reload_api=True) is True
+        assert len(loaded_batches) == int(value)
+        for (name, loaded), (expected_name, expected), expected_value in zip(
+            loaded_batches[-1], weights, expected_values, strict=True
+        ):
+            assert name == expected_name
+            assert loaded is expected
+            assert loaded.dtype == expected.dtype
+            torch.testing.assert_close(loaded.float(), expected_value)
+
+    assert receiver_buffer_counts == [1, 1]
+    legacy_converter.assert_not_called()
+    assert fp8.global_fp8_config is None
+
+
+@pytest.mark.vllm
+def test_fake_quant_reload_retains_legacy_fp8_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("modelopt.torch.quantization")
+    from nemo_rl.modelopt.models.generation.vllm_quant_backend import (
+        VllmQuantInternalWorkerExtension,
+    )
+    from nemo_rl.models.generation.vllm import vllm_backend
+    from nemo_rl.models.generation.vllm.quantization import fp8
+
+    ext, _ = _make_collective_update_extension(
+        vllm_backend, extension_cls=VllmQuantInternalWorkerExtension
+    )
+    ext.model_runner.vllm_config.model_config.quantization = None
+    ext.model_runner.vllm_config.quant_config = object()
+    source_weights = iter([("model.weight", object())])
+    converted_weights = iter([("model.weight", object())])
+    monkeypatch.setattr(fp8, "is_fp8_model", lambda _: True)
+    converter = MagicMock(return_value=converted_weights)
+    monkeypatch.setattr(fp8, "get_quantized_weight_iterator", converter)
+
+    assert ext._prepare_reload_weight_iterator(source_weights) is converted_weights
+    converter.assert_called_once_with(
+        source_weights, ext.model_runner, refit_with_reload_api=True
+    )
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("skip_fp8_conversion", [False, True])
+def test_prepare_reload_weight_iterator_fixes_gemma3_vision_names(
+    monkeypatch, skip_fp8_conversion: bool
+):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.generation.vllm.quantization import fp8
 
@@ -2102,7 +2465,10 @@ def test_prepare_reload_weight_iterator_fixes_gemma3_vision_names(monkeypatch):
     monkeypatch.setattr(fp8, "is_fp8_model", lambda _config: False)
 
     result = list(
-        ext._prepare_reload_weight_iterator([("vision_tower.patch_embed.w", "w")])
+        ext._prepare_reload_weight_iterator(
+            [("vision_tower.patch_embed.w", "w")],
+            skip_fp8_conversion=skip_fp8_conversion,
+        )
     )
 
     assert result == [("vision_tower.vision_model.patch_embed.w", "w")]
@@ -2271,6 +2637,283 @@ def test_update_weights_from_collective_preserves_mtp_batched_loading(monkeypatc
 
     assert process_calls == expected_process_calls
     assert call_order == expected_call_order
+
+
+@pytest.mark.vllm
+def test_mxfp8_native_linear_refit_uses_vllm_layerwise_reload(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+
+    extension = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    extension.model_runner = SimpleNamespace(
+        model=model,
+        vllm_config=object(),
+        reset_encoder_cache=lambda: calls.append("reset_encoder_cache"),
+        reset_mm_cache=lambda: calls.append("reset_mm_cache"),
+    )
+    extension.model_config = object()
+    extension.device = torch.device("cpu")
+    calls = []
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.initialize_layerwise_reload",
+        lambda root: calls.append(("initialize", root)),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.finalize_layerwise_reload",
+        lambda root, config: calls.append(("finalize", root, config)),
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+
+    with extension._weight_update_lifecycle("collective") as finish:
+        calls.append("load")
+        finish()
+
+    assert calls == [
+        ("initialize", linear),
+        "load",
+        ("finalize", model, extension.model_config),
+    ]
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("failure_type", [RuntimeError, KeyboardInterrupt])
+def test_mxfp8_native_linear_refit_restores_roots_after_initialize_failure(
+    monkeypatch, failure_type
+):
+    from vllm.model_executor.model_loader.reload import (
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linears = [torch.nn.Linear(1, 1) for _ in range(2)]
+    for linear in linears:
+        linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.ModuleList(linears)
+
+    extension = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    extension.model_runner = SimpleNamespace(model=model, vllm_config=object())
+    extension.model_config = object()
+    extension.device = torch.device("cpu")
+    calls = []
+    failure = failure_type("initialize failed")
+    runtime_parameters = [(linear.weight, linear.bias) for linear in linears]
+    record_metadata_for_reloading(model)
+
+    def initialize(root):
+        calls.append(("initialize", root))
+        initialize_layerwise_reload(root)
+        if root is linears[1]:
+            raise failure
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.initialize_layerwise_reload",
+        initialize,
+    )
+    finalize = MagicMock()
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.finalize_layerwise_reload", finalize
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+
+    with pytest.raises(failure_type, match="initialize failed"):
+        with extension._weight_update_lifecycle("collective"):
+            pytest.fail("weight transfer must not start after initialization fails")
+
+    assert calls == [
+        ("initialize", linears[0]),
+        ("initialize", linears[1]),
+    ]
+    finalize.assert_not_called()
+    assert extension._nrl_layerwise_reload_failure is failure
+    for linear, (weight, bias) in zip(linears, runtime_parameters, strict=True):
+        assert linear.weight is weight
+        assert linear.bias is bias
+
+
+@pytest.mark.vllm
+def test_mxfp8_native_linear_refit_aborts_partial_weight_load(monkeypatch):
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(2, 2)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+    record_metadata_for_reloading(model)
+
+    extension = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    extension.model_runner = SimpleNamespace(model=model, vllm_config=object())
+    extension.model_config = object()
+    extension.device = torch.device("cpu")
+    runtime_weight = linear.weight
+    runtime_bias = linear.bias
+    original_weight = runtime_weight.detach().clone()
+    original_bias = runtime_bias.detach().clone()
+    weight_ptr = runtime_weight.data_ptr()
+    bias_ptr = runtime_bias.data_ptr()
+
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        with extension._weight_update_lifecycle("collective"):
+            linear.weight.weight_loader(
+                linear.weight, torch.full_like(original_weight, 42)
+            )
+            raise RuntimeError("transfer failed")
+
+    assert linear.weight is runtime_weight
+    assert linear.bias is runtime_bias
+    assert linear.weight.data_ptr() == weight_ptr
+    assert linear.bias.data_ptr() == bias_ptr
+    assert torch.equal(linear.weight, original_weight)
+    assert torch.equal(linear.bias, original_bias)
+
+
+@pytest.mark.vllm
+def test_mxfp8_native_linear_refit_aborts_each_root_after_finalize_failure(
+    monkeypatch,
+):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linears = [torch.nn.Linear(1, 1) for _ in range(2)]
+    for linear in linears:
+        linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.ModuleList(linears)
+
+    extension = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    extension.model_runner = SimpleNamespace(model=model, vllm_config=object())
+    extension.model_config = object()
+    extension.device = torch.device("cpu")
+    initialized = []
+    finalized = []
+    aborted = []
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.initialize_layerwise_reload",
+        initialized.append,
+    )
+
+    def finalize(root, _config):
+        finalized.append(root)
+        raise RuntimeError("finalize failed")
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.finalize_layerwise_reload", finalize
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(vllm_backend, "_abort_layerwise_reload", aborted.append)
+
+    with pytest.raises(RuntimeError, match="finalize failed"):
+        with extension._weight_update_lifecycle("collective") as finish:
+            finish()
+
+    assert initialized == linears
+    assert finalized == [model]
+    assert aborted == list(reversed(linears))
+
+
+@pytest.mark.vllm
+def test_checkpoint_engine_lifecycle_processes_weights_once(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    ext, _state_info = _make_collective_update_extension(vllm_backend)
+    process_weights = MagicMock()
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.process_weights_after_loading",
+        process_weights,
+    )
+    ext._maybe_process_mtp_drafter_after_loading = MagicMock()
+
+    with ext._weight_update_lifecycle("checkpoint_engine") as finalize:
+        finalize()
+
+    process_weights.assert_called_once_with(
+        ext.model_runner.model, ext.model_config, ext.device
+    )
+    ext._maybe_process_mtp_drafter_after_loading.assert_called_once_with()
+
+
+@pytest.mark.vllm
+def test_checkpoint_engine_lifecycle_rejects_native_mxfp8_linear(monkeypatch):
+    """The lifecycle re-checks native MXFP8 so an MRO-bypassed validator cannot skip it."""
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    kernel_type = type("FlashInferTrtllmMxfp8LinearKernel", (), {})
+    _patch_native_mxfp8_kernel(monkeypatch, kernel_type)
+    linear = torch.nn.Linear(1, 1)
+    linear.quant_method = SimpleNamespace(kernel=kernel_type())
+    model = torch.nn.Module()
+    model.add_module("linear", linear)
+
+    extension = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    extension.model_runner = SimpleNamespace(model=model, vllm_config=object())
+    extension.model_config = object()
+    extension.device = torch.device("cpu")
+    extension._maybe_process_mtp_drafter_after_loading = MagicMock()
+    initialize = MagicMock()
+    finalize = MagicMock()
+    process_weights = MagicMock()
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.initialize_layerwise_reload",
+        initialize,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.finalize_layerwise_reload", finalize
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.process_weights_after_loading",
+        process_weights,
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="checkpoint-engine refit does not support native MXFP8 linear kernels",
+    ):
+        with extension._weight_update_lifecycle("checkpoint_engine") as finish:
+            finish()
+
+    initialize.assert_not_called()
+    finalize.assert_not_called()
+    process_weights.assert_not_called()
+    extension._maybe_process_mtp_drafter_after_loading.assert_not_called()
 
 
 @pytest.mark.vllm
@@ -2499,7 +3142,10 @@ def test_install_native_lora_rejects_trainable_skipped_module(monkeypatch):
 
 
 @pytest.mark.vllm
-def test_native_lora_ipc_clones_buffers_and_installs_adapter(monkeypatch):
+@pytest.mark.parametrize("load_after_ack", [False, True])
+def test_native_lora_ipc_clones_buffers_and_installs_adapter(
+    monkeypatch, load_after_ack
+):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.generation.vllm.lora_utils import NATIVE_LORA_CONFIG_KEY
     from nemo_rl.models.policy.utils import IPCProtocol, calculate_aligned_size
@@ -2559,6 +3205,7 @@ def test_native_lora_ipc_clones_buffers_and_installs_adapter(monkeypatch):
         installed.update(tensors)
 
     ext._install_native_lora = install_native_lora
+    ext._can_load_ipc_weights_after_ack = lambda: load_after_ack
     ext._synchronize_before_ipc_data_ack = lambda: events.append("sync")
     monkeypatch.setattr(
         vllm_backend,
@@ -2954,9 +3601,14 @@ def test_native_ipc_reload_drains_sender_after_loader_failure(monkeypatch):
     }
     ext.device = torch.device("cuda:0")
     ext.zmq_socket = FakeSocket()
-    ext.model_runner = SimpleNamespace(reload_weights=reload_weights)
+    ext.model_runner = SimpleNamespace(
+        reload_weights=reload_weights, vllm_config=object()
+    )
     ext.maybe_init_zmq = lambda: None
     ext._get_reload_weight_preparer = lambda: preparer
+    ext._can_load_ipc_weights_after_ack = lambda: pytest.fail(
+        "canonical preparers must dispatch before the legacy scheduling opt-in"
+    )
     ext._weight_update_errors_are_fatal = lambda: True
     ext._synchronize_before_ipc_data_ack = lambda: None
 
@@ -2964,6 +3616,9 @@ def test_native_ipc_reload_drains_sender_after_loader_failure(monkeypatch):
         vllm_backend,
         "rebuild_cuda_tensor_from_ipc",
         lambda _handle, _device_index: source_buffer,
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
     )
 
     with pytest.raises(RuntimeError, match="loader failed"):
@@ -3022,7 +3677,9 @@ def test_native_ipc_reload_acks_complete_after_preparer_finish_failure(monkeypat
     }
     ext.device = torch.device("cuda:0")
     ext.zmq_socket = FakeSocket()
-    ext.model_runner = SimpleNamespace(reload_weights=reload_weights)
+    ext.model_runner = SimpleNamespace(
+        reload_weights=reload_weights, vllm_config=object()
+    )
     ext.maybe_init_zmq = lambda: None
     ext._get_reload_weight_preparer = lambda: FailingPreparer()
     ext._weight_update_errors_are_fatal = lambda: True
@@ -3033,6 +3690,9 @@ def test_native_ipc_reload_acks_complete_after_preparer_finish_failure(monkeypat
         "rebuild_cuda_tensor_from_ipc",
         lambda _handle, _device_index: source_buffer,
     )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
 
     with pytest.raises(RuntimeError, match="unpaired projection"):
         ext.update_weights_via_ipc_zmq()
@@ -3041,7 +3701,7 @@ def test_native_ipc_reload_acks_complete_after_preparer_finish_failure(monkeypat
 
 
 @pytest.mark.vllm
-def test_native_ipc_reload_acks_incomplete_manifest_error():
+def test_native_ipc_reload_acks_incomplete_manifest_error(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.policy.utils import IPCProtocol
 
@@ -3063,11 +3723,15 @@ def test_native_ipc_reload_acks_incomplete_manifest_error():
     ext.device = torch.device("cuda:0")
     ext.zmq_socket = FakeSocket()
     ext.model_runner = SimpleNamespace(
-        reload_weights=lambda **kwargs: list(kwargs["weights_iterator"])
+        reload_weights=lambda **kwargs: list(kwargs["weights_iterator"]),
+        vllm_config=object(),
     )
     ext.maybe_init_zmq = lambda: None
     ext._get_reload_weight_preparer = lambda: preparer
     ext._weight_update_errors_are_fatal = lambda: True
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
 
     with pytest.raises(vllm_backend.IPCWeightManifestError, match="missing keys"):
         ext.update_weights_via_ipc_zmq()
@@ -3077,7 +3741,7 @@ def test_native_ipc_reload_acks_incomplete_manifest_error():
 
 
 @pytest.mark.vllm
-def test_native_ipc_reload_drains_sender_when_loader_returns_early():
+def test_native_ipc_reload_drains_sender_when_loader_returns_early(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.policy.utils import IPCProtocol
 
@@ -3108,10 +3772,15 @@ def test_native_ipc_reload_drains_sender_when_loader_returns_early():
     }
     ext.device = torch.device("cuda:0")
     ext.zmq_socket = FakeSocket()
-    ext.model_runner = SimpleNamespace(reload_weights=lambda **_kwargs: None)
+    ext.model_runner = SimpleNamespace(
+        reload_weights=lambda **_kwargs: None, vllm_config=object()
+    )
     ext.maybe_init_zmq = lambda: None
     ext._get_reload_weight_preparer = lambda: preparer
     ext._weight_update_errors_are_fatal = lambda: True
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
 
     with pytest.raises(RuntimeError, match="before exhausting"):
         ext.update_weights_via_ipc_zmq()
@@ -4359,7 +5028,10 @@ def test_load_weights_keeps_everything_when_vllm_reports_no_aliases(monkeypatch)
 
 
 @pytest.mark.vllm
-def test_prepare_reload_weight_iterator_drops_tied_aliases(monkeypatch):
+@pytest.mark.parametrize("skip_fp8_conversion", [False, True])
+def test_prepare_reload_weight_iterator_drops_tied_aliases(
+    monkeypatch, skip_fp8_conversion: bool
+):
     from nemo_rl.models.generation.vllm import vllm_backend
     from nemo_rl.models.generation.vllm.quantization import fp8
 
@@ -4380,7 +5052,11 @@ def test_prepare_reload_weight_iterator_drops_tied_aliases(monkeypatch):
     )
     weights = iter([("lm_head.weight", "head"), ("model.norm.weight", "norm")])
 
-    kept = list(ext._prepare_reload_weight_iterator(weights))
+    kept = list(
+        ext._prepare_reload_weight_iterator(
+            weights, skip_fp8_conversion=skip_fp8_conversion
+        )
+    )
 
     assert kept == [("model.norm.weight", "norm")]
 

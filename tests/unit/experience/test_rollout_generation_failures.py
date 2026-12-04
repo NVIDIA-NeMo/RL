@@ -46,6 +46,7 @@ from nemo_rl.experience.failures import (
     RolloutFailure,
     RolloutRedispatchExhausted,
     RolloutTimeout,
+    UnsupportedOutputCap,
     classify_rollout_failure,
 )
 from nemo_rl.experience.interfaces import NEMO_GYM_TASK_INDEX_KEY
@@ -119,9 +120,10 @@ class _FakeGeneration:
         self._behaviours = list(behaviours)
         self.calls = 0
         self.cancelled = 0
+        self.inputs = []
 
     async def generate_async(self, data):
-        del data
+        self.inputs.append(data)
         index = min(self.calls, len(self._behaviours) - 1)
         behaviour = self._behaviours[index]
         self.calls += 1
@@ -195,6 +197,11 @@ def _make_manager(buffer, impl, retry_policy=None) -> RolloutManager:
     manager._recovery_siblings_redispatched = 0
     manager._skipped_prompts = 0
     manager._consecutive_infra_drops = 0
+    manager._filter_zero_variance_groups = False
+    manager._masked_reward_policy = None
+    manager._policy_failure_kinds = None
+    manager._overlong_filtering = False
+    manager._step_rewards = {}
     return manager
 
 
@@ -270,6 +277,50 @@ class TestNoPartialCompletionSurvives:
 
         assert buffer.commits == [], "a failed generation must not be committed"
         assert len(buffer.removals) == 1, "the reserved slot must be released"
+
+
+class TestOutputCaps:
+    """Per-sample caps reach vLLM, and a cap the backend cannot honor stops the run."""
+
+    @staticmethod
+    def _capped_sample():
+        sample = _sample()
+        sample["extra_env_info"] = {"max_new_tokens_for_sample": 4}
+        return sample
+
+    def test_cap_reaches_vllm_generation(self, terminating_env):
+        generation = _FakeGeneration(["ok"])
+        generation.cfg = {"backend": "vllm"}
+        impl = _make_impl(generation)
+        asyncio.run(impl._run_single_rollout(self._capped_sample(), traj_idx=0))
+        assert generation.inputs[0]["max_new_tokens_for_sample"] == [4]
+
+    def test_uncapped_sample_sends_no_cap(self, terminating_env):
+        generation = _FakeGeneration(["ok"])
+        impl = _make_impl(generation)
+        asyncio.run(impl._run_single_rollout(_sample(), traj_idx=0))
+        assert "max_new_tokens_for_sample" not in generation.inputs[0]
+
+    @pytest.mark.parametrize("backend", ["megatron", "dynamo"])
+    def test_unsupported_cap_is_neither_retried_nor_skipped(self, backend):
+        # Dynamo is served by the vLLM backend but rejects the cap inside generation.
+        generation = _FakeGeneration(
+            [UnsupportedOutputCap("no caps here")] if backend == "dynamo" else ["ok"]
+        )
+        generation.cfg = {"backend": "vllm" if backend == "dynamo" else backend}
+        buffer = _RecordingBuffer()
+        manager = _make_manager(
+            buffer,
+            _make_impl(generation),
+            RolloutRetryPolicy.single_attempt(
+                max_data_attempts=3, max_skipped_prompts=5
+            ),
+        )
+        with pytest.raises(UnsupportedOutputCap):
+            asyncio.run(manager.generate_and_push(self._capped_sample()))
+        assert generation.calls == (1 if backend == "dynamo" else 0)
+        assert buffer.commits == []
+        assert manager._skipped_prompts == 0
 
 
 class TestSiblingCancellation:
@@ -532,7 +583,11 @@ class _FakeGymMethod:
             return (
                 rowidx,
                 {"name": "agent"},
-                {"input_message_log": [], "message_log": []},
+                {
+                    "input_message_log": [],
+                    "message_log": [],
+                    "full_result": {"reward": 1.0},
+                },
                 None,
             )
 
@@ -580,6 +635,8 @@ def _make_gym_impl(
     impl._reward_penalty_config = None
     # Effort-level reward shaping is off unless env.nemo_gym.effort_levels is set.
     impl._effort_config = None
+    # Group length penalties are off unless grpo.length_penalty is set.
+    impl._length_penalty_config = None
     return impl
 
 
@@ -1261,7 +1318,9 @@ class TestGymAdmissionClosedRows:
             manager._recovery_ledger = ledger
             manager._data_plane_checkpoint_barrier = barrier
             recorder = _LedgerDispatchRecorder(
-                manager=manager, group_id="g7", gym_instance_id="tools/replica-0"
+                manager=manager,
+                group_id="g7",
+                environment_instance_id="tools/replica-0",
             )
 
             def status(index: int) -> RolloutAttemptStatus:
@@ -1291,14 +1350,14 @@ class TestGymAdmissionClosedRows:
             async def checkpoint() -> tuple:
                 async with gate.checkpoint():
                     async with barrier.checkpoint():
-                        inventory = ledger.gym_checkpoint_inventory(
-                            {"tools/replica-0"}
-                        )["tools/replica-0"]
+                        inventory = ledger.environment_inventory({"tools/replica-0"})[
+                            "tools/replica-0"
+                        ]
                     await asyncio.sleep(0.05)
                     return inventory, status(1)
 
             inventory, held_status = await asyncio.wait_for(checkpoint(), timeout=5.0)
-            assert inventory == (group.gym_episode(0),)
+            assert inventory == (group.environment_episode(0),)
             assert held_status is RolloutAttemptStatus.RESERVED
 
             method.release_admitted.set()
@@ -1523,9 +1582,11 @@ class TestGymEarlyStreamEnd:
             for index in range(3)
         ]
         recorder = _LedgerDispatchRecorder(
-            manager=manager, group_id="g7", gym_instance_id="tools/replica-0"
+            manager=manager,
+            group_id="g7",
+            environment_instance_id="tools/replica-0",
         )
-        episodes = {index: group.gym_episode(index) for index in range(3)}
+        episodes = {index: group.environment_episode(index) for index in range(3)}
 
         async def run():
             return await impl._run_rollouts(
@@ -1546,7 +1607,7 @@ class TestGymEarlyStreamEnd:
     @staticmethod
     def _queued(ledger) -> set:
         return set(
-            ledger.gym_checkpoint_retirements({"tools/replica-0"})["tools/replica-0"]
+            ledger.environment_retirements({"tools/replica-0"})["tools/replica-0"]
         )
 
     def test_rows_still_running_are_queued_for_retirement_and_resent_under_new_ids(
@@ -1693,7 +1754,7 @@ class TestGymEarlyStreamEnd:
         async def exercise():
             task = asyncio.create_task(run())
             await asyncio.wait_for(parked.wait(), timeout=2)
-            held = ledger.gym_episodes_still_held(
+            held = ledger.environment_episodes_still_held(
                 {"tools/replica-0": list(episodes.values())}
             )["tools/replica-0"]
             resume.set()
