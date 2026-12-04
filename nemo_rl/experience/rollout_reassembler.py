@@ -171,12 +171,6 @@ class RolloutSelection:
     truncated: bool = False
     max_rows_per_rollout: int | None = None
 
-    def __post_init__(self) -> None:
-        if self.max_rows_per_rollout is not None and (
-            type(self.max_rows_per_rollout) is not int or self.max_rows_per_rollout < 1
-        ):
-            raise ValueError("max_rows_per_rollout must be a positive integer or None")
-
 
 @dataclass(frozen=True)
 class SegmentReceipt:
@@ -1756,7 +1750,7 @@ class RolloutReassembler:
         canonical_sample_ids: list[str],
         receipts: list[Optional[dict[str, Any]]],
         reward_checks: tuple[RewardChecks | None, ...],
-        dropped_segments: list[list[SegmentReceipt]] | None = None,
+        dropped_segments: list[list[SegmentReceipt]],
     ) -> _LogicalRows:
         """Verify ordinary segments, then keep all or none of each owner's rows.
 
@@ -1781,8 +1775,6 @@ class RolloutReassembler:
             raise ValueError("logical capture requires direct route assembly")
 
         prepared = _LogicalRows([], [], [], [], [], [], 0)
-        if dropped_segments is None:
-            dropped_segments = [[] for _ in rollout_ids]
         check_dropped = (
             self._forest_penalty_scope == "all_segments"
             and self._reward_penalty_config is not None

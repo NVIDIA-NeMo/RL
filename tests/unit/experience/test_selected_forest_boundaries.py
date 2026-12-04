@@ -9,7 +9,6 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -23,10 +22,7 @@ from responses_api_models.vllm_model.tests import test_framework_context as gym
 from nemo_rl.algorithms.grpo import RewardPenaltyConfig
 from nemo_rl.data_plane.schema import ROLLOUT_METRICS
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
-from nemo_rl.environments.call_selection import (
-    resolve_scored_terminal,
-    select_captured_calls,
-)
+from nemo_rl.environments.call_selection import select_captured_calls
 from nemo_rl.experience.reward_penalties import (
     RewardChecks,
     RewardLogContext,
@@ -1220,6 +1216,7 @@ def test_shared_paths_need_loss_ownership_beyond_planning(
         canonical_sample_ids=["group_g0"],
         receipts=[receipt(records, terminal=records[-1])],
         reward_checks=(None,),
+        dropped_segments=[[]],
     )
     assert prepared.valid_owner_count == 1
     assert all(row.valid for row in prepared.rows)
@@ -1303,6 +1300,7 @@ def test_shared_plan_and_masks_survive_selection_serialization(
             canonical_sample_ids=["group_g0"],
             receipts=[wire],
             reward_checks=(None,),
+            dropped_segments=[[]],
         )
         for plan in plans
     ]
@@ -1675,32 +1673,6 @@ def test_terminal_fallback_and_row_cap_share_a_rollout(
         [record for record in records if record.response_id in retained],
         records,
     )
-
-
-def test_unknown_gym_attribution_method_fails_loudly(forest, monkeypatch):
-    import nemo_gym.token_id_capture.staging as staging
-
-    records, replies = forest.capture([None])
-    attribution = SimpleNamespace(
-        attributed=True,
-        method="new_method",
-        model_call_id=records[0].model_call_id,
-        reason="",
-    )
-    monkeypatch.setattr(staging, "resolve_terminal", lambda *a, **k: attribution)
-    with pytest.raises(ValueError, match="new_method.*_RECEIPT_METHOD"):
-        resolve_scored_terminal(records, ordinary(replies))
-    # returned_history only annotates the receipt: the rollout still succeeds and
-    # the receipt keeps the method _assemble_receipt recorded.
-    env = _env(forest.harness)
-    env._selection_policy = "returned_history"
-    output = ordinary(replies)
-    output["reward"] = 1.0
-    processed = asyncio.run(
-        env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
-    )
-    assert processed["receipt"]["terminal_selection"] == "new_method"
-    assert not processed["receipt"]["capture_poisoned"]
 
 
 def test_publication_identity_drift_preserves_staging(forest, monkeypatch):

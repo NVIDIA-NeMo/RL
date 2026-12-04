@@ -85,14 +85,6 @@ def test_selection_restore_preserves_physical_row_cap(limit: int | None) -> None
     assert _selection_from_state(dataclasses.asdict(selection)) == selection
 
 
-@pytest.mark.parametrize("limit", [0, -1, True, 1.5, "2"])
-def test_selection_restore_rejects_invalid_row_cap(limit: Any) -> None:
-    state = dataclasses.asdict(RolloutSelection((), ()))
-    state["max_rows_per_rollout"] = limit
-    with pytest.raises(ValueError, match="max_rows_per_rollout"):
-        _selection_from_state(state)
-
-
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("version", [7, 8, 9])
 def test_forest_recovery_upgrades_uncapped_selection(version: int) -> None:

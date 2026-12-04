@@ -2322,8 +2322,6 @@ Depending on your data shape, you may want to change these values."""
                 # Mask the owner rather than fail the run; reported per step.
                 print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
                 terminal_failure = str(error)
-                selected = []
-                terminal_response_id = None
             except ValueError as error:
                 raise ValueError(f"Rollout {owner!r}: {error}") from error
         if any(r.response_status is None for r in selected):
@@ -2360,8 +2358,6 @@ Depending on your data shape, you may want to change these values."""
                     list(parsed.records), result
                 )
             except ValueError:
-                # Annotation only: an unnamed terminal or unknown Gym method
-                # keeps the receipt's default instead of failing the rollout.
                 pass
             else:
                 if named.response_id == terminal_response_id:

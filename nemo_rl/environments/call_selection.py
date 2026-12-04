@@ -291,20 +291,6 @@ class TerminalNotIdentified(ValueError):
     """No captured call can be named as the scored terminal; the owner is masked."""
 
 
-# Gym resolve_terminal attribution methods (nemo_gym/models/token_capture/terminal.py),
-# mapped to RolloutReceipt.terminal_selection values. Add new Gym methods here.
-_RECEIPT_METHOD = {
-    "explicit": "declared",
-    "declared": "declared",
-    "response_id": "response_id",
-    "content": "content",
-    "item_id": "content",
-    "content_output": "content",
-    "content_cumulative": "content",
-    "content_tool_ids": "content",
-}
-
-
 def resolve_scored_terminal(
     records: list[CallRecord], result: dict[str, Any]
 ) -> tuple[CallRecord, str, str]:
@@ -323,13 +309,11 @@ def resolve_scored_terminal(
     )
     by_call = {record.model_call_id: record for record in records}
     if attribution.attributed:
-        method = _RECEIPT_METHOD.get(attribution.method)
-        if method is None:
-            raise ValueError(
-                f"Unknown Gym attribution method {attribution.method!r}; "
-                "add it to call_selection._RECEIPT_METHOD"
-            )
-        return by_call[attribution.model_call_id], method, attribution.reason
+        return (
+            by_call[attribution.model_call_id],
+            attribution.method,
+            attribution.reason,
+        )
     if declared:
         raise TerminalNotIdentified(
             "declared terminal is not attributable: " + attribution.reason
