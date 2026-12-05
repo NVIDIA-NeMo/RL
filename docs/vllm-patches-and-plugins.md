@@ -1,6 +1,6 @@
 # vLLM Patches and Plugins
 
-Sometimes NeMo RL needs vLLM to behave differently at one spot. Every such change lives in one package, NeMo RL's vLLM plugin [`workspaces/nemo_rl_vllm_plugin`](../workspaces/nemo_rl_vllm_plugin/) (`nemo-rl-vllm-plugin`). This page covers the three ways to make a change, how to pick one, how each is tested, and the rules every change follows. Reviews and the `contributing` agent skill check changes against it (`skills/contributing/references/vllm-patches-and-plugins.md`).
+Sometimes NeMo RL needs vLLM to behave differently at one spot. Every such change lives in one package, NeMo RL's vLLM plugin [`workspaces/nemo_rl_vllm_plugin`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/nemo_rl_vllm_plugin) (`nemo-rl-vllm-plugin`). This page covers the three ways to make a change, how to pick one, how each is tested, and the rules every change follows. Reviews and the `contributing` agent skill check changes against it (`skills/contributing/references/vllm-patches-and-plugins.md`).
 
 ## The Plugin
 

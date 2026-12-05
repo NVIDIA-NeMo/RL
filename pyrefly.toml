@@ -40,7 +40,10 @@ project-includes = [
   "docs/*.py",
   "tools/**/*.py",
   "docker/*.py",
+  "workspaces/nemo_rl_vllm_plugin/**/*.py",
 ]
+# The vLLM plugin is a workspace package; its import root is its own folder.
+search-path = [".", "workspaces/nemo_rl_vllm_plugin"]
 
 # Errors that existed when a file was last baselined. `pyrefly check` reports only
 # errors not recorded here. Entries match on path, error kind and column, not on line
