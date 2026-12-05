@@ -3445,7 +3445,8 @@ def refit_policy_generation(
 
     if colocated_inference:
         policy.offload_after_refit()
-        policy_generation.prepare_for_generation(tags=["kv_cache"])
+        if not policy_generation.prepare_for_generation(tags=["kv_cache"]):
+            raise RuntimeError("Preparing the KV cache after weight refit failed")
 
     return {}
 

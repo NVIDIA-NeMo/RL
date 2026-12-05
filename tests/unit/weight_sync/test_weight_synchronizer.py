@@ -198,6 +198,21 @@ class TestInitializeRefitMetadata:
 
 class TestIPCWeightSynchronizer:
     @patch("nemo_rl.weight_sync.ipc_weight_synchronizer.ray")
+    def test_failed_kv_cache_wake_keeps_weights_stale(self, mock_ray):
+        mock_ray.get.return_value = [True]
+        policy = _mock_policy()
+        gen = _mock_generation()
+        gen.prepare_for_generation.side_effect = [True, False]
+        sync = IPCWeightSynchronizer(policy, gen)
+        sync._stale = False
+
+        with pytest.raises(RuntimeError, match="Preparing the KV cache"):
+            sync.sync_weights()
+
+        assert sync.is_stale
+        policy.offload_after_refit.assert_called_once()
+
+    @patch("nemo_rl.weight_sync.ipc_weight_synchronizer.ray")
     def test_sync_weights_calls_full_lifecycle(self, mock_ray):
         mock_ray.get.return_value = [True]
         policy = _mock_policy()
@@ -301,13 +316,16 @@ class TestIPCWeightSynchronizer:
             call(updated_info),
         ]
 
+    @pytest.mark.parametrize("generation_ready", [False, True])
     @patch("nemo_rl.weight_sync.ipc_weight_synchronizer.ray")
-    def test_phase_restoration_on_transfer_failure(self, mock_ray):
+    def test_phase_restoration_on_transfer_failure(self, mock_ray, generation_ready):
         """offload_after_refit and kv_cache prep run even when transfer raises."""
         mock_ray.get.side_effect = RuntimeError("IPC transfer exploded")
         policy = _mock_policy()
         gen = _mock_generation()
+        gen.prepare_for_generation.side_effect = [True, generation_ready]
         sync = IPCWeightSynchronizer(policy, gen)
+        sync._stale = False  # A failed transfer must invalidate a prior refit.
 
         with pytest.raises(RuntimeError, match="IPC transfer exploded"):
             sync.sync_weights()
