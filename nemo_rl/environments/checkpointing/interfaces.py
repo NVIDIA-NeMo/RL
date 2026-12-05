@@ -130,7 +130,12 @@ class EnvironmentSnapshot(Protocol):
         """
         ...
 
-    def metrics(self, paused_seconds: float) -> dict[str, float]:
+    @property
+    def paused_seconds(self) -> float:
+        """Seconds the backend held new rollouts, once the snapshot context exits."""
+        ...
+
+    def metrics(self) -> dict[str, float]:
         """Backend metrics for this snapshot, logged with the snapshot timings."""
         ...
 

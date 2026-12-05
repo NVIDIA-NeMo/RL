@@ -37,6 +37,7 @@ from typing import Any, Literal
 
 import torch
 
+from nemo_rl.algorithms.metric_utils import PrefixCutFailureReason
 from nemo_rl.data_plane.generation_cut_rows import (
     GenerationCutRow,
     StagedGenerationCut,
@@ -71,6 +72,7 @@ from nemo_rl.models.generation.prefix_recovery.write_pipeline import (
     WriteSettled,
 )
 from nemo_rl.models.generation.score_centering import extract_score_centering_slice
+from nemo_rl.telemetry.checkpoint import checkpoint_phase, record_prefix_inventory
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
@@ -396,10 +398,13 @@ class PrefixRecovery:
             # Measured from arrival so time queued behind a stale cut counts.
             timeout_s = self._parts.control_timeout_s
             deadline = None if timeout_s is None else time.monotonic() + timeout_s
-        future = self._pipeline.submit(
-            inventory, deadline=deadline, held_only=held_only
-        )
-        return await asyncio.shield(asyncio.wrap_future(future))
+        # The parent the pipeline threads attach this cut's phases to; nothing
+        # upstream has a span open here.
+        with checkpoint_phase("prefix.cut", checkpoint_id=inventory.checkpoint_id):
+            future = self._pipeline.submit(
+                inventory, deadline=deadline, held_only=held_only
+            )
+            return await asyncio.shield(asyncio.wrap_future(future))
 
     def _record_progress(
         self, states: list[_RequestCaptureState], *, deadline: float | None
@@ -495,7 +500,12 @@ class PrefixRecovery:
             ]
 
     @staticmethod
-    def _failed_ack(prefix: Any, *, reason: str, uncut: Counter[str]) -> Any:
+    def _failed_ack(
+        prefix: Any,
+        *,
+        reason: PrefixCutFailureReason,
+        uncut: Counter[PrefixCutFailureReason],
+    ) -> Any:
         """Acknowledge one uncut call and tally it under ``reason``."""
         from nemo_gym._checkpoint.generation_cut import GenerationCutPrefixAck
 
@@ -503,7 +513,7 @@ class PrefixRecovery:
         return GenerationCutPrefixAck.failure(prefix)
 
     def _completed_ack(
-        self, prefix: Any, checkpoint_id: str, uncut: Counter[str]
+        self, prefix: Any, checkpoint_id: str, uncut: Counter[PrefixCutFailureReason]
     ) -> Any:
         """Describe a call whose terminal path won the cut/abort race."""
         from nemo_gym._checkpoint.generation_cut import (
@@ -516,6 +526,7 @@ class PrefixRecovery:
             _require_inventory_identity(
                 prefix, completed.coords.capture_key, call_kind="completed"
             )
+        reason: PrefixCutFailureReason
         if completed is None:
             # Gym can name a call before its request reaches this worker, so
             # absence does not mean the call's finished result aged out.
@@ -558,7 +569,7 @@ class PrefixRecovery:
         prefix: Any,
         state: _RequestCaptureState,
         checkpoint_id: str,
-        uncut: Counter[str],
+        uncut: Counter[PrefixCutFailureReason],
         *,
         route_pieces: list[Any] | None = None,
     ) -> Generator[Any, Any, Any]:
@@ -855,10 +866,11 @@ class PrefixRecovery:
         ]
         route_pieces = self._record_progress(active_states, deadline=deadline)
         # Why each uncut call was left uncut; Gym counts them per checkpoint.
-        uncut: Counter[str] = Counter()
+        uncut: Counter[PrefixCutFailureReason] = Counter()
         acknowledgements = yield from self._cut_batched(
             inventory, prefixes, uncut, route_pieces=route_pieces, deadline=deadline
         )
+        record_prefix_inventory(acknowledgements, uncut)
         if uncut:
             LOGGER.info(
                 "generation cut %s left %d of %d model calls uncut: %s",
@@ -885,7 +897,7 @@ class PrefixRecovery:
         self,
         inventory: Any,
         prefixes: Sequence[Any],
-        uncut: Counter[str],
+        uncut: Counter[PrefixCutFailureReason],
         *,
         route_pieces: dict[str, list[Any]],
         deadline: float | None,

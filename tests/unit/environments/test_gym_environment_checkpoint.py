@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     GymCheckpointCommitResult,
     GymCheckpointCoordinator,
     GymCheckpointNotReady,
+    GymCheckpointTimings,
     load_gym_checkpoint_manifest,
 )
 from nemo_rl.experience.rollout_manager import (
@@ -637,7 +639,7 @@ def test_prefix_snapshot_metrics_report_the_cut_outcome(
         )
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
-        return snapshot.metrics(paused_seconds=2.0)
+        return snapshot.metrics()
 
     metrics = asyncio.run(exercise())
 
@@ -654,7 +656,7 @@ def test_turn_snapshot_metrics_leave_out_generation_cuts(tmp_path: Path) -> None
         gym = gym_environment_checkpoint(gym_coordinator(FakeGymActor()), ledger)
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
-        return snapshot.metrics(paused_seconds=2.0)
+        return snapshot.metrics()
 
     metrics = asyncio.run(exercise())
 
@@ -676,13 +678,142 @@ def test_prefix_snapshot_sums_cut_counts_over_gym_instances(tmp_path: Path) -> N
         )
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
-        return snapshot.metrics(paused_seconds=1.0)
+        return snapshot.metrics()
 
     metrics = asyncio.run(exercise())
 
     assert metrics["generation_cut_calls"] == 3.0
     assert metrics["generation_cut_failed_calls"] == 1.0
     assert metrics["generation_cut_skipped_calls"] == 3.0
+
+
+_SLOW_FLUSH_S = 0.5
+
+
+class _SlowFlushGeneration(_FlushRecordingGeneration):
+    def flush_obsolete_generation_cut_rows(self, epoch, *, timeout_s=None):
+        time.sleep(_SLOW_FLUSH_S)
+        return super().flush_obsolete_generation_cut_rows(epoch, timeout_s=timeout_s)
+
+
+def test_snapshot_times_gym_steps_and_leaves_row_deletion_out_of_parked_time(
+    tmp_path: Path,
+) -> None:
+    """Gym still accepts rollouts while the obsolete cut rows are deleted."""
+
+    async def exercise() -> dict[str, float]:
+        actor = FakeGymActor()
+        gym = gym_environment_checkpoint(
+            gym_coordinator(actor, FakeGymActor()),
+            RolloutRecoveryLedger(),
+            obsolete_cut_rows=ObsoleteGenerationCutRows(
+                _SlowFlushGeneration(actor), None
+            ),
+        )
+        async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
+            assert snapshot is not None
+        assert snapshot.paused_seconds == snapshot.metrics()["gym_parked_seconds"]
+        return snapshot.metrics()
+
+    metrics = asyncio.run(exercise())
+
+    assert metrics["obsolete_cut_rows_delete_seconds"] >= _SLOW_FLUSH_S
+    assert metrics["gym_parked_seconds"] < _SLOW_FLUSH_S
+    for step in ("retire", "prepare", "renew", "commit", "reply_drain", "resume"):
+        assert 0 < metrics[f"gym_{step}_seconds"] <= metrics["gym_parked_seconds"]
+    for operation in ("prepare", "commit"):
+        assert (
+            0
+            < metrics[f"gym_{operation}_median_reply_seconds"]
+            <= metrics[f"gym_{operation}_slowest_reply_seconds"]
+            <= metrics[f"gym_{operation}_seconds"]
+        )
+
+
+class _SlowGymActor(FakeGymActor):
+    """Answers each control operation after ``delays[operation]`` seconds."""
+
+    def __init__(self, delays: dict[str, float], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.delays = delays
+
+    async def _record(self, operation, args, kwargs) -> None:
+        await super()._record(operation, args, kwargs)
+        await asyncio.sleep(self.delays.get(operation, 0.0))
+
+
+def test_slowest_and_median_reply_name_one_slow_instance(tmp_path: Path) -> None:
+    """Three instances: the median is the typical one, the slowest the outlier."""
+    actors = [
+        _SlowGymActor({"prepare": 0.0, "commit": 0.0}),
+        _SlowGymActor({"prepare": 0.1, "commit": 0.05}),
+        _SlowGymActor({"prepare": 0.4, "commit": 0.25}),
+    ]
+
+    async def exercise() -> dict[str, float]:
+        gym = gym_environment_checkpoint(gym_coordinator(*actors))
+        async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
+            assert snapshot is not None
+        return snapshot.metrics()
+
+    metrics = asyncio.run(exercise())
+
+    # Lower bounds and orderings only: a loaded runner can only add time.
+    assert metrics["gym_prepare_median_reply_seconds"] >= 0.1
+    assert metrics["gym_prepare_slowest_reply_seconds"] >= 0.4
+    assert metrics["gym_commit_median_reply_seconds"] >= 0.05
+    assert metrics["gym_commit_slowest_reply_seconds"] >= 0.25
+    for operation in ("prepare", "commit"):
+        assert (
+            metrics[f"gym_{operation}_median_reply_seconds"]
+            < metrics[f"gym_{operation}_slowest_reply_seconds"]
+        )
+    assert (
+        metrics["gym_prepare_slowest_reply_seconds"]
+        > metrics["gym_commit_slowest_reply_seconds"]
+    )
+
+
+def test_every_lease_renewal_is_summed() -> None:
+    """The initial renewal and each background one all add to ``renew``."""
+    delay_s = 0.03
+    actor = _SlowGymActor({"renew": delay_s})
+    # Renewal interval is control_timeout_s / 3 = 0.1s.
+    coordinator = gym_coordinator(actor, control_timeout_s=0.3)
+    timings = GymCheckpointTimings()
+
+    async def exercise() -> None:
+        async with coordinator.prepared("save-1", timings=timings):
+            await asyncio.sleep(0.45)
+
+    asyncio.run(exercise())
+
+    renewals = actor.operations().count("renew")
+    assert renewals >= 3
+    assert timings.seconds["renew"] >= 0.9 * renewals * delay_s
+
+
+def test_waiting_for_the_admission_gate_counts_as_parked(tmp_path: Path) -> None:
+    """New rollouts queue from the moment the gate is requested, not acquired."""
+    hold_s = 0.3
+
+    async def exercise() -> float:
+        gym = gym_environment_checkpoint(gym_coordinator(FakeGymActor()))
+        entered = asyncio.Event()
+
+        async def in_flight_dispatch() -> None:
+            async with gym.admission_gate.mutation():
+                entered.set()
+                await asyncio.sleep(hold_s)
+
+        dispatch = asyncio.create_task(in_flight_dispatch())
+        await entered.wait()
+        async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
+            assert snapshot is not None
+        await dispatch
+        return snapshot.paused_seconds
+
+    assert asyncio.run(exercise()) >= 0.9 * hold_s
 
 
 def test_failed_cut_row_flush_fails_the_snapshot_before_gym_prepares(

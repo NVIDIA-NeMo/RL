@@ -31,6 +31,7 @@ from nemo_rl.data_plane.prefix_writer_actor import (
     PrefixWriterService,
     RayPrefixWriterClient,
 )
+from nemo_rl.data_plane.schema import ROUTED_EXPERTS_FIELD
 from nemo_rl.data_plane.tq_token_sink import MEDIA_IMGS_FIELD, TQTokenSink
 from nemo_rl.models.generation.prefix_recovery import PrefixRecovery
 from nemo_rl.models.generation.prefix_recovery import recovery as recovery_module
@@ -276,6 +277,62 @@ def test_cross_inventory_merge_duplicates_and_overlap_barrier() -> None:
     finally:
         release.set()
         pipeline.close(wait=True)
+
+
+def test_detail_batch_counts_come_from_the_pipeline_not_the_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With checkpoint_detail on, a row carrying only delta_len still writes."""
+    recorded: list[dict[str, int]] = []
+    monkeypatch.setattr(
+        write_pipeline_module, "checkpoint_details_enabled", lambda: True
+    )
+    monkeypatch.setattr(
+        write_pipeline_module,
+        "record_prefix_batch",
+        lambda **counts: recorded.append(counts),
+    )
+    sink = MagicMock()
+    sink.stage_generation_cut_rows.side_effect = lambda rows, **kwargs: [
+        row.key for row in rows
+    ]
+    routes = torch.zeros((5, 4), dtype=torch.int16)
+
+    def prepare(
+        inventory: Any, *, deadline: float | None, held_only: bool
+    ) -> CutWrites:
+        rows = (
+            SimpleNamespace(
+                key="a", delta_len=3, attachments={ROUTED_EXPERTS_FIELD: routes}
+            ),
+            SimpleNamespace(key="b", delta_len=2, attachments=None),
+        )
+        keys = yield PrefixWrite(
+            "cut",
+            rows,
+            100,
+            lambda error: [row.key for row in rows],
+        )
+        yield WriteSettled()
+        return keys
+
+    pipeline = PrefixWritePipeline(
+        limits=PREFIX_WRITE_LIMITS,
+        max_batch_rows=256,
+        max_batch_tokens=4_194_304,
+        sink=sink,
+        prepare=prepare,
+    )
+    try:
+        assert pipeline.submit(_inventory("one", ["a"]), deadline=None).result(5) == [
+            "a",
+            "b",
+        ]
+    finally:
+        pipeline.close(wait=True)
+    assert recorded == [
+        {"rows": 2, "delta_positions": 5, "payload_bytes": 100, "route_bytes": 40}
+    ]
 
 
 @pytest.mark.parametrize("failure", ["batch", "all", "deadline"])

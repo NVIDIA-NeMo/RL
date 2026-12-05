@@ -2416,7 +2416,8 @@ class VllmAsyncGenerationWorkerImpl(
             # Teardown must unblock an in-flight remote PUT, not await it forever.
             prefix_writer = getattr(self, "_prefix_writer", None)
             if prefix_writer is not None:
-                prefix_writer.close()
+                # Off the loop: close can wait on the writer's telemetry flush.
+                await asyncio.to_thread(prefix_writer.close)
                 self._prefix_writer = None
             # Waiting for a wedged TQ write here would make actor shutdown hang.
             prefix_recovery = getattr(self, "_prefix_recovery", None)

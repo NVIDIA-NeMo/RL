@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import statistics
 import time
 import uuid
 import warnings
@@ -40,12 +41,14 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     GymCheckpointCommitResult,
     GymCheckpointCoordinator,
     GymCheckpointOperationError,
+    GymCheckpointTimings,
     is_transient_gym_checkpoint_failure,
     load_gym_checkpoint_manifest,
     staging_keys_of,
     write_gym_checkpoint_manifest,
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set
+from nemo_rl.telemetry.checkpoint import checkpoint_timed
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneMutationCut
@@ -160,6 +163,7 @@ class GymEnvironmentSnapshot:
     checkpoint_path: Path
     # Filled in while the snapshot runs.
     generation_cut: GenerationCutStats = field(default_factory=GenerationCutStats)
+    timings: GymCheckpointTimings = field(default_factory=GymCheckpointTimings)
 
     @property
     def restarted_rollouts(self) -> int:
@@ -246,10 +250,37 @@ class GymEnvironmentSnapshot:
             )
         return expected_staging_keys
 
-    def metrics(self, paused_seconds: float) -> dict[str, float]:
+    @property
+    def paused_seconds(self) -> float:
+        return self.timings.seconds["parked"]
+
+    def metrics(self) -> dict[str, float]:
+        seconds = self.timings.seconds
+        prepare_replies = self.timings.reply_seconds["prepare"]
+        commit_replies = self.timings.reply_seconds["commit"]
         # A dict literal: the telemetry drift test reads these keys from source.
         return {
-            "gym_parked_seconds": paused_seconds,
+            "gym_parked_seconds": self.paused_seconds,
+            # Runs before Gym closes admission, so it is not part of the above.
+            "obsolete_cut_rows_delete_seconds": seconds.get(
+                "obsolete_cut_rows_delete", 0.0
+            ),
+            "gym_retire_seconds": seconds["retire"],
+            "gym_prepare_seconds": seconds["prepare"],
+            "gym_renew_seconds": seconds["renew"],
+            "gym_commit_seconds": seconds["commit"],
+            "gym_reply_drain_seconds": seconds["reply_drain"],
+            "gym_resume_seconds": seconds["resume"],
+            # The slowest instance against the typical one: a late or slow
+            # replica, rather than a slow Gym overall.
+            "gym_prepare_slowest_reply_seconds": max(prepare_replies.values()),
+            "gym_prepare_median_reply_seconds": statistics.median(
+                prepare_replies.values()
+            ),
+            "gym_commit_slowest_reply_seconds": max(commit_replies.values()),
+            "gym_commit_median_reply_seconds": statistics.median(
+                commit_replies.values()
+            ),
             # Episodes Gym could not capture; they start over after a crash.
             "gym_restarted_episodes": float(self.restarted_rollouts),
             **{
@@ -357,6 +388,7 @@ class GymEnvironmentCheckpoint:
 
     # ── snapshot ──────────────────────────────────────────────────────────
 
+    @checkpoint_timed("controller.retire")
     async def _retire_dropped_episodes(self, checkpoint_id: str) -> None:
         """Retire episodes RL dropped while Gym may still be running them.
 
@@ -425,6 +457,7 @@ class GymEnvironmentCheckpoint:
             return
         ledger.mark_environment_forgotten(forgets)
 
+    @checkpoint_timed("controller.reply_drain")
     async def _drain_non_exported_candidates(
         self,
         candidates: dict[str, tuple[GymCheckpointEpisode, ...]],
@@ -494,8 +527,12 @@ class GymEnvironmentCheckpoint:
         )
         coordinator = self.coordinator
         generation_cut = GenerationCutStats()
+        timings = GymCheckpointTimings()
         if self._obsolete_cut_rows is not None:
-            await self._obsolete_cut_rows.flush()
+            with timings.timed("obsolete_cut_rows_delete"):
+                await self._obsolete_cut_rows.flush()
+        # New dispatches queue behind the gate from the moment it is requested.
+        parked_since = time.monotonic()
         async with self.admission_gate.checkpoint():
             # Gym parks every live rollout until resume, so the wait must not
             # count against their deadlines. A separate holder keeps a
@@ -507,8 +544,11 @@ class GymEnvironmentCheckpoint:
                 # Gym refuses a retire once a checkpoint is open, so retire while
                 # it is still idle; dispatch is already closed, so nothing new
                 # races in.
-                await self._retire_dropped_episodes(checkpoint_id)
-                async with coordinator.prepared(checkpoint_id) as prepared:
+                with timings.timed("retire"):
+                    await self._retire_dropped_episodes(checkpoint_id)
+                async with coordinator.prepared(
+                    checkpoint_id, timings=timings
+                ) as prepared:
                     restarts = prepared.restarts
                     generation_cut.counts = dict(prepared.generation_cut_counts)
                     candidates = self.inventory()
@@ -527,30 +567,38 @@ class GymEnvironmentCheckpoint:
                         )
                         for instance_id, episodes in candidates.items()
                     }
-                    commit = await coordinator.commit(
-                        checkpoint_id,
-                        Path(checkpoint_path),
-                        scope,
-                        restarts={
-                            instance_id: tuple(
-                                episode
-                                for episode in episodes
-                                if episode in restarts[instance_id]
-                            )
-                            for instance_id, episodes in candidates.items()
-                        },
-                    )
-                    await self._drain_non_exported_candidates(candidates, commit)
+                    with timings.timed("commit"):
+                        commit = await coordinator.commit(
+                            checkpoint_id,
+                            Path(checkpoint_path),
+                            scope,
+                            restarts={
+                                instance_id: tuple(
+                                    episode
+                                    for episode in episodes
+                                    if episode in restarts[instance_id]
+                                )
+                                for instance_id, episodes in candidates.items()
+                            },
+                            reply_seconds=timings.reply_seconds.setdefault(
+                                "commit", {}
+                            ),
+                        )
+                    with timings.timed("reply_drain"):
+                        await self._drain_non_exported_candidates(candidates, commit)
                     yield GymEnvironmentSnapshot(
                         checkpoint=self,
                         commit=commit,
                         checkpoint_path=Path(checkpoint_path),
                         generation_cut=generation_cut,
+                        timings=timings,
                     )
             finally:
                 self._rollout_manager.resume_request_deadlines(
                     _GYM_CHECKPOINT_DEADLINE_HOLDER
                 )
+        # Admission reopened: every second since the gate was requested.
+        timings.seconds["parked"] = time.monotonic() - parked_since
 
     # ── restore ───────────────────────────────────────────────────────────
 
