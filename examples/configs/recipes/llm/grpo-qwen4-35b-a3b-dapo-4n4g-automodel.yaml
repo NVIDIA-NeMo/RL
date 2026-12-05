@@ -9,8 +9,8 @@ grpo:
   max_num_epochs: 1000
   max_num_steps: 10000
   use_leave_one_out_baseline: false
-  val_period: 5
-  val_at_start: false
+  val_period: 10
+  val_at_start: true
   val_at_end: false
   max_val_samples: 960
   val_batch_size: 960
@@ -31,9 +31,12 @@ loss_fn:
 checkpointing:
   enabled: true
   checkpoint_dir: results/grpo-qwen4-35b-a3b-dapo-4n4g-automodel
-  keep_top_k: 2
-  save_period: 5
-  checkpoint_must_save_by: 00:03:45:00
+  # A checkpoint with optimizer state is about 620 GB: keep only the latest, chosen by
+  # step rather than by validation metric, so a resume always starts from it.
+  metric_name: null
+  keep_top_k: 1
+  save_period: 10
+  checkpoint_must_save_by: 00:03:30:00
 policy:
   model_name: /path/to/Qwen4-35B-A3B
   tokenizer:
