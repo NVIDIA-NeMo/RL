@@ -28,7 +28,7 @@ from nemo_rl.algorithms.cross_tokenizer.loss_utils import (
     same_tokenizer_topk_kl,
 )
 from nemo_rl.algorithms.cross_tokenizer.token_aligner import TokenAligner
-from nemo_rl.algorithms.loss.cross_tokenizer.x_token import (
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (

@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""X-Token: projection-based cross-tokenizer distillation loss.
+
+Maps student logits into the teacher's vocabulary through a precomputed (student, teacher) projection matrix.
+Paper: https://arxiv.org/abs/2605.21699. Guide: ``docs/guides/cross-tokenizer-distillation.md``.
+"""
+
 from typing import Any, NotRequired, Optional, TypedDict
 
 import torch

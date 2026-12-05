@@ -54,7 +54,7 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
     xtoken_non_student_seq_keys,
     xtoken_off_policy_distillation_train,
 )
-from nemo_rl.algorithms.loss.cross_tokenizer.x_token import (
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
@@ -1065,7 +1065,7 @@ def test_averaged_logits_cross_tokenizer_skips_direct_kl_fast_path(monkeypatch):
 
     fn._compute_teacher_kd = _fallback
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.cross_tokenizer.x_token.same_tokenizer_full_vocab_kl",
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.same_tokenizer_full_vocab_kl",
         _fast_path,
     )
 
@@ -1104,7 +1104,7 @@ def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
         return torch.tensor(1.23)
 
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.cross_tokenizer.x_token.same_tokenizer_full_vocab_kl",
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.same_tokenizer_full_vocab_kl",
         _fast_path,
     )
     fn._compute_teacher_kd = MagicMock(

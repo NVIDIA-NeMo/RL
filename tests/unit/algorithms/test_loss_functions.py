@@ -37,7 +37,7 @@ from nemo_rl.algorithms.loss import (
     prepare_loss_input,
 )
 from nemo_rl.algorithms.loss.clipped_pg import clipped_pg_diagnostic_metrics
-from nemo_rl.algorithms.loss.cross_tokenizer.x_token import (
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
@@ -3087,7 +3087,7 @@ def test_cross_tokenizer_precomputed_ce_reduces_partitioned_cp_window(
         return value
 
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.cross_tokenizer.x_token.group_all_reduce_sum_with_grad",
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.group_all_reduce_sum_with_grad",
         reduce_sum,
     )
 

@@ -49,7 +49,7 @@ from nemo_rl.algorithms.cross_tokenizer.utils import (
     assert_xtoken_ipc_node_local,
     pad_distillation_val_batch,
 )
-from nemo_rl.algorithms.loss.cross_tokenizer.x_token import (
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )

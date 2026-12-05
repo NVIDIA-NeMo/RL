@@ -656,7 +656,7 @@
       "column": 48,
       "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
       "name": "bad-argument-type",
-      "concise_description": "Argument `dict[str, int | list[bool | None] | list[str | None] | list[float] | list[int] | object]` is not assignable to parameter `cfg` with type `CrossTokenizerDistillationLossConfig` in function `nemo_rl.algorithms.loss.cross_tokenizer.x_token.CrossTokenizerDistillationLossFn.__init__`",
+      "concise_description": "Argument `dict[str, int | list[bool | None] | list[str | None] | list[float] | list[int] | object]` is not assignable to parameter `cfg` with type `CrossTokenizerDistillationLossConfig` in function `nemo_rl.algorithms.loss.cross_tokenizer.projection_based.CrossTokenizerDistillationLossFn.__init__`",
       "severity": "error"
     },
     {
@@ -1508,126 +1508,126 @@
     },
     {
       "column": 9,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-override",
       "concise_description": "Class member `CrossTokenizerDistillationLossFn.__call__` overrides parent class `LossFunction` in an inconsistent manner",
       "severity": "error"
     },
     {
       "column": 23,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `input_ids` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.next_token_accuracy`",
       "severity": "error"
     },
     {
       "column": 24,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `token_mask` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.next_token_accuracy`",
       "severity": "error"
     },
     {
       "column": 16,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-return",
       "concise_description": "Returned type `tuple[bool | None, bool | None]` is not assignable to declared return type `tuple[bool, bool]`",
       "severity": "error"
     },
     {
       "column": 23,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "unbound-name",
       "concise_description": "`temp_weight` may be uninitialized",
       "severity": "error"
     },
     {
       "column": 39,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `tensor` with type `DTensor | Tensor` in function `nemo_rl.distributed.model_utils.to_local_if_dtensor`",
       "severity": "error"
     },
     {
       "column": 46,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `tensor` with type `DTensor | Tensor` in function `nemo_rl.distributed.model_utils.to_local_if_dtensor`",
       "severity": "error"
     },
     {
       "column": 42,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "unbound-name",
       "concise_description": "`temp_weight` may be uninitialized",
       "severity": "error"
     },
     {
       "column": 13,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `str | None` is not assignable to parameter `path` with type `PathLike[Unknown] | str` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.get_sparse_projection_matrix`",
       "severity": "error"
     },
     {
       "column": 26,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "unsupported-operation",
       "concise_description": "`&` is not supported between `Tensor` and `None`",
       "severity": "error"
     },
     {
       "column": 29,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `chunk_id` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.chunk_average_log_probs`",
       "severity": "error"
     },
     {
       "column": 31,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `chunk_id` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.chunk_average_log_probs`",
       "severity": "error"
     },
     {
       "column": 62,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | Unknown | None` is not assignable to parameter `pair_valid` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.valid_chunk_mask`",
       "severity": "error"
     },
     {
       "column": 13,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `str | None` is not assignable to parameter `path` with type `PathLike[Unknown] | str` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.build_exact_token_map`",
       "severity": "error"
     },
     {
       "column": 32,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `chunk_id` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.chunk_average_log_probs`",
       "severity": "error"
     },
     {
       "column": 32,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `chunk_id` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.chunk_average_log_probs`",
       "severity": "error"
     },
     {
       "column": 57,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | None` is not assignable to parameter `pair_valid` with type `Tensor` in function `nemo_rl.algorithms.cross_tokenizer.loss_utils.valid_chunk_mask`",
       "severity": "error"
     },
     {
       "column": 34,
-      "path": "nemo_rl/algorithms/loss/cross_tokenizer/x_token.py",
+      "path": "nemo_rl/algorithms/loss/cross_tokenizer/projection_based.py",
       "name": "unsupported-operation",
       "concise_description": "`None` is not subscriptable",
       "severity": "error"
