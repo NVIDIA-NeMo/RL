@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for ``nemo_rl/algorithms/cross_tokenizer/utils.py`` (CPU-only)."""
+"""Unit tests for the setup checks in the cross-tokenizer trainer (CPU-only)."""
 
 from __future__ import annotations
 
 import pytest
 
-from nemo_rl.algorithms.cross_tokenizer.utils import (
+from nemo_rl.algorithms.cross_tokenizer_distillation import (
     assert_teacher_student_batch_grid,
     assert_xtoken_ipc_node_local,
 )
