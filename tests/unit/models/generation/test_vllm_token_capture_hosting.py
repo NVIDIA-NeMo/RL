@@ -1643,8 +1643,6 @@ async def test_rewritten_history_call_is_served_but_fails_its_capture(
 ) -> None:
     from nemo_gym.token_id_capture.replay import replay_context
 
-    from nemo_rl.models.generation.vllm import chat_server
-    from nemo_rl.models.generation.vllm.prompt_and_capture import PreparedPrompt
     from tests.unit.experience.test_capture_context import candidate
     from tests.unit.models.generation.test_vllm_chat_template_wiring import (
         _build_server,
@@ -1652,6 +1650,9 @@ async def test_rewritten_history_call_is_served_but_fails_its_capture(
     )
 
     renderer = _build_server(monkeypatch, {})[0][0]
+    from nemo_rl.models.generation.vllm import chat_server
+    from nemo_rl.models.generation.vllm.prompt_and_capture import PreparedPrompt
+
     sink = _MemorySink()
     worker = _worker_with_capture(sink)
     worker._invalidate_rewritten_history = enabled
