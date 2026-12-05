@@ -18,7 +18,6 @@ import time
 from typing import Optional
 
 import ray
-import requests
 from ray.exceptions import RayError
 
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
@@ -277,7 +276,9 @@ class RolloutHealthMonitor:
 
     def _kill_engine(self, rollout_engine_id: int):
         logger.info(f"Killing server group {rollout_engine_id}...")
-        self._remove_router_worker(rollout_engine_id)
+        # Leave the router first so it stops routing to the dying server. This
+        # never raises: a failure is recorded and the engine is still reaped.
+        self._sglang_generation.retire_from_router(rollout_engine_id)
         for i in range(
             rollout_engine_id * self._sglang_generation.nodes_per_engine,
             (rollout_engine_id + 1) * self._sglang_generation.nodes_per_engine,
@@ -299,25 +300,3 @@ class RolloutHealthMonitor:
             else:
                 logger.info(f"Engine at index {i} is already None")
             self._sglang_generation.all_engines[i] = None
-
-    def _remove_router_worker(self, rollout_engine_id: int) -> None:
-        """Deregister using cached endpoints, without contacting a failed actor."""
-        generation = self._sglang_generation
-        worker_url = generation._engine_urls[
-            rollout_engine_id * generation.nodes_per_engine
-        ]
-        if worker_url is None:
-            return
-        workers_url = f"http://{generation.router_ip}:{generation.router_port}/workers"
-        try:
-            response = requests.get(workers_url, timeout=self._check_timeout)
-            response.raise_for_status()
-            for worker in response.json()["workers"]:
-                if worker["url"] == worker_url:
-                    response = requests.delete(
-                        f"{workers_url}/{worker['id']}", timeout=self._check_timeout
-                    )
-                    response.raise_for_status()
-        except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
-            # Router failure must not prevent reaping the server process tree.
-            logger.warning("Failed to deregister worker %s: %s", worker_url, exc)

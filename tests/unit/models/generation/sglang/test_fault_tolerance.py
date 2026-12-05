@@ -27,7 +27,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-import requests
 from ray.exceptions import GetTimeoutError, RayActorError
 
 from nemo_rl.models.generation.sglang import (
@@ -37,7 +36,13 @@ from nemo_rl.models.generation.sglang import (
 )
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
+from nemo_rl.models.generation.sglang.router_membership import (
+    RouterMembership,
+    RouterMembershipError,
+)
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.sglang.utils import ip_port_utils
+from tests.unit.models.generation.sglang.test_router_membership import _FakeRouter
 
 CHECK_INTERVAL = 0.01
 CHECK_TIMEOUT = 0.5
@@ -95,13 +100,46 @@ class _FakeGeneration:
     def __init__(self, engines, nodes_per_engine=1):
         self.all_engines = list(engines)
         self.nodes_per_engine = nodes_per_engine
-        self._engine_urls = [None] * len(engines)
-        self.router_ip = "127.0.0.1"
-        self.router_port = 3000
+        self.retired = []
 
     @property
     def engines(self):
         return self.all_engines[:: self.nodes_per_engine]
+
+    def retire_from_router(self, rollout_engine_id):
+        self.retired.append(rollout_engine_id)
+
+
+class _FakeMembership:
+    """Stands in for the RouterMembership actor handle.
+
+    Each ``retire`` raises the next of *retire_errors*, then succeeds.
+    """
+
+    def __init__(self, events=None, retire_errors=()):
+        self.events = [] if events is None else events
+        self._retire_errors = list(retire_errors)
+        self.admit = _RemoteMethod(lambda urls: self.events.append(("admit", urls)))
+        self.retire = _RemoteMethod(self._retire)
+        self.close_admission = _RemoteMethod(
+            lambda: self.events.append("close_admission")
+        )
+        self.retire_all = _RemoteMethod(lambda: self.events.append("retire_all"))
+
+    def _retire(self, url):
+        self.events.append(("retire", url))
+        if self._retire_errors:
+            raise self._retire_errors.pop(0)
+
+
+class _LocalActor:
+    """Calls a local object's methods through ``.remote``, like an actor handle."""
+
+    def __init__(self, obj):
+        self._obj = obj
+
+    def __getattr__(self, name):
+        return _RemoteMethod(getattr(self._obj, name))
 
 
 class _RecordingMonitor:
@@ -152,6 +190,7 @@ def _wait_until(predicate, timeout=WAIT_TIMEOUT):
 def fake_ray(monkeypatch):
     ray_stub = _FakeRay()
     monkeypatch.setattr(fault_tolerance, "ray", ray_stub)
+    monkeypatch.setattr(sglang_generation, "ray", ray_stub)
     return ray_stub
 
 
@@ -462,10 +501,33 @@ def _make_generation(monitor):
     gen.rollout_engine_lock = None
     gen._health_monitor = monitor
     gen._router_actor = None
+    gen._membership = None
+    gen._unretired = {}
+    gen._engine_urls = []
     gen._http_client = None
     gen._async_loop = None
     gen._recover = lambda: None
     return gen
+
+
+@pytest.fixture
+def generation_factory(fake_ray):
+    """Build generations that admit through a fake membership.
+
+    Each one is shut down while Ray is still faked, so its finalizer never
+    drives the fake handles through the real ``ray`` module.
+    """
+    built = []
+
+    def _build(monitor=None):
+        gen = _make_generation(monitor)
+        gen._membership = _FakeMembership()
+        built.append(gen)
+        return gen
+
+    yield _build
+    for gen in built:
+        gen.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -537,10 +599,11 @@ def test_recover_leaves_num_new_engines_alone_when_nothing_died():
     assert gen.num_new_engines == 4
 
 
-def test_recover_rearms_the_grace_period_for_restarted_engines():
+def test_recover_rearms_the_grace_period_for_restarted_engines(generation_factory):
     monitor = _RecordingMonitor()
-    gen = _make_generation(monitor)
+    gen = generation_factory(monitor)
     gen.all_engines = [None]
+    gen._engine_urls = ["http://engine:3001"]
     gen.num_new_engines = 1
     gen.needs_offload = False
     gen._start_engines = lambda: []
@@ -624,13 +687,15 @@ def test_refit_liveness_keeps_healthy_offloaded_engines(monitor_factory, fake_ra
     assert all(engine.health_check_count == 0 for engine in engines)
 
 
-def test_recover_probes_before_collecting_dead_slots(monitor_factory):
-    gen = _make_generation(None)
+def test_recover_probes_before_collecting_dead_slots(
+    monitor_factory, generation_factory
+):
+    gen = generation_factory()
     dead = _FakeEngine(alive_fn=lambda: False)
     survivor = _FakeEngine()
     replacement = _FakeEngine()
     gen.all_engines = [dead, survivor]
-    gen._engine_urls = [None, None]
+    gen._engine_urls = ["http://dead:3001", "http://survivor:3002"]
     gen._health_monitor = monitor_factory(gen)
     gen._health_monitor.start()
     gen.needs_offload = False
@@ -648,10 +713,10 @@ def test_recover_probes_before_collecting_dead_slots(monitor_factory):
     assert gen.num_new_engines == 1
 
 
-def test_replacement_weights_are_onloaded_once_after_recovery(monkeypatch, fake_ray):
-    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
-    gen = _make_generation(_RecordingMonitor())
+def test_replacement_weights_are_onloaded_once_after_recovery(generation_factory):
+    gen = generation_factory(_RecordingMonitor())
     gen.all_engines = [None]
+    gen._engine_urls = ["http://replacement:3003"]
     gen.num_new_engines = 1
     events = []
     replacement = _FakeEngine()
@@ -679,9 +744,12 @@ def test_replacement_weights_are_onloaded_once_after_recovery(monkeypatch, fake_
 
 
 @pytest.mark.parametrize("max_restarts", [0, 2])
-def test_restart_budget_aborts_before_boot(monitor_factory, max_restarts):
-    gen = _make_generation(None)
+def test_restart_budget_aborts_before_boot(
+    monitor_factory, generation_factory, max_restarts
+):
+    gen = generation_factory()
     gen.all_engines = [None]
+    gen._engine_urls = ["http://engine:3001"]
     gen._health_monitor = monitor_factory(gen, max_restarts=max_restarts)
     gen.needs_offload = False
     gen.num_new_engines = 1
@@ -712,55 +780,245 @@ def test_restart_budget_rejects_invalid_values(max_restarts):
         RolloutHealthMonitor(_FakeGeneration([]), _cfg(max_restarts=max_restarts))
 
 
-def test_monitor_deregisters_dead_worker_before_shutdown_and_kill(
+def test_monitor_retires_dead_worker_before_shutdown_and_kill(
     monitor_factory, fake_ray, monkeypatch
 ):
     events = []
     engine = _FakeEngine(shutdown_fn=lambda: events.append("shutdown"))
     generation = _FakeGeneration([engine])
-    generation._engine_urls = ["http://engine:3001"]
-    monitor = monitor_factory(generation)
-    listing = MagicMock()
-    listing.json.return_value = {
-        "workers": [
-            {"url": "http://survivor:3002", "id": "keep"},
-            {"url": "http://engine:3001", "id": "dead"},
-        ]
-    }
-    get = MagicMock(return_value=listing)
-    delete = MagicMock(
-        side_effect=lambda *args, **kwargs: events.append("delete") or MagicMock()
-    )
-    monkeypatch.setattr(fault_tolerance.requests, "get", get)
-    monkeypatch.setattr(fault_tolerance.requests, "delete", delete)
-    monkeypatch.setattr(fake_ray, "kill", lambda actor: events.append("kill"))
-
-    monitor._kill_engine(0)
-
-    get.assert_called_once_with("http://127.0.0.1:3000/workers", timeout=CHECK_TIMEOUT)
-    delete.assert_called_once_with(
-        "http://127.0.0.1:3000/workers/dead", timeout=CHECK_TIMEOUT
-    )
-    assert events == ["delete", "shutdown", "kill"]
-    assert generation.all_engines == [None]
-
-
-def test_router_failure_does_not_prevent_process_cleanup(
-    monitor_factory, fake_ray, monkeypatch
-):
-    engine = _FakeEngine()
-    generation = _FakeGeneration([engine])
-    generation._engine_urls = ["http://engine:3001"]
-    monitor = monitor_factory(generation)
     monkeypatch.setattr(
-        fault_tolerance.requests,
-        "get",
-        MagicMock(side_effect=requests.Timeout("router unavailable")),
+        generation, "retire_from_router", lambda i: events.append(("retire", i))
     )
+    monkeypatch.setattr(fake_ray, "kill", lambda actor: events.append("kill"))
+    monitor = monitor_factory(generation)
+
     monitor._kill_engine(0)
-    assert engine.shutdown_count == 1
-    assert fake_ray.killed == [engine]
+
+    assert events == [("retire", 0), "shutdown", "kill"]
     assert generation.all_engines == [None]
+
+
+def test_router_failure_is_recorded_reaped_and_retried_at_the_next_refit(
+    monitor_factory, fake_ray, generation_factory
+):
+    dead = _FakeEngine()
+    survivor = _FakeEngine()
+    replacement = _FakeEngine()
+    gen = generation_factory()
+    gen.all_engines = [dead, survivor]
+    gen._engine_urls = ["http://dead:3001", "http://survivor:3002"]
+    gen._membership = _FakeMembership(
+        retire_errors=[RouterMembershipError("reply lost")]
+    )
+    gen._health_monitor = monitor_factory(gen)
+    gen.needs_offload = False
+
+    def restart():
+        gen.all_engines[0] = replacement
+        gen._engine_urls[0] = "http://replacement:3003"
+        gen.num_new_engines = 1
+        return []
+
+    gen._start_engines = restart
+
+    gen._health_monitor._kill_engine(0)
+
+    # The monitor thread cannot raise, so the engine is still reaped.
+    assert dead.shutdown_count == 1
+    assert fake_ray.killed == [dead]
+    assert gen.all_engines == [None, survivor]
+    assert gen._unretired == {"http://dead:3001": "reply lost"}
+    # The next refit confirms the removal before it boots the replacement.
+    SGLangGeneration._recover(gen)
+    assert gen._membership.events == [
+        ("retire", "http://dead:3001"),
+        ("retire", "http://dead:3001"),
+        ("admit", ["http://replacement:3003"]),
+    ]
+    assert gen._unretired == {}
+
+
+def test_a_dead_engine_still_in_the_router_aborts_the_next_refit(
+    monitor_factory, fake_ray, generation_factory
+):
+    gen = generation_factory()
+    gen.all_engines = [_FakeEngine(), _FakeEngine()]
+    gen._engine_urls = ["http://dead:3001", "http://survivor:3002"]
+    gen._membership = _FakeMembership(
+        retire_errors=[RouterMembershipError("router unavailable")] * 2
+    )
+    gen._health_monitor = monitor_factory(gen)
+    gen._start_engines = MagicMock(side_effect=AssertionError("must not boot"))
+
+    gen._health_monitor._kill_engine(0)
+
+    with pytest.raises(
+        RouterMembershipError, match="http://dead:3001: router unavailable"
+    ):
+        SGLangGeneration._recover(gen)
+    gen._start_engines.assert_not_called()
+
+
+def test_recovery_admits_only_the_restarted_engines(
+    monitor_factory, generation_factory
+):
+    gen = generation_factory()
+    gen.all_engines = [_FakeEngine(), _FakeEngine(), None, None]
+    gen._engine_urls = [f"http://engine:{port}" for port in (3001, 3002, 3003, 3004)]
+    gen.num_gpus_per_engine = 2
+    gen.num_gpus_per_node = 1
+    gen.needs_offload = False
+    gen._health_monitor = monitor_factory(gen)
+
+    def restart():
+        gen.all_engines[2:] = [_FakeEngine(), _FakeEngine()]
+        gen.num_new_engines = 2
+        return []
+
+    gen._start_engines = restart
+    SGLangGeneration._recover(gen)
+
+    assert gen._membership.events == [("admit", ["http://engine:3003"])]
+
+
+class _HostEngine(_FakeEngine):
+    """An engine actor on one host whose server binds its port until it dies."""
+
+    def __init__(self, bound: set[int]):
+        super().__init__()
+        self._bound = bound
+        self._get_current_node_ip = _RemoteMethod(lambda: "10.0.0.1")
+        self._get_current_free_port = _RemoteMethod(self._free_port)
+        self.init = _RemoteMethod(self._init)
+        self.port = None
+
+    def _free_port(self, *, port_range_low, port_range_high, consecutive, start_port):
+        port = max(start_port, port_range_low)
+        while not self._bound.isdisjoint(range(port, port + consecutive)):
+            port += 1
+        assert port + consecutive <= port_range_high
+        return port
+
+    def _init(self, *, host, port, nccl_port, dist_init_addr):
+        self._bound.add(port)
+        self.port = port
+
+
+def _startable_generation(monkeypatch, fake_ray, bound):
+    """A one-engine generation whose ``_start_engines`` runs for real.
+
+    The engine actors and their port probes are fakes; the port allocator is
+    the real one. ``bound`` holds the host's ports in use.
+    """
+    gen = _make_generation(None)
+    gen.needs_offload = False
+    gen.cluster = SimpleNamespace(max_colocated_worker_groups=1)
+    gen.pg = "placement-group"
+    gen.pg_reordered_bundle_indices = [0]
+    gen.pg_reordered_gpu_ids = [0]
+    gen.rank_offset = 0
+    gen.sglang_cfg = {
+        "sglang_cfg": {"dp_size": 1, "sglang_server_config": {"num_gpus_per_engine": 1}}
+    }
+    gen.all_engines = [None]
+    gen._engine_urls = [None]
+    gen._serving_port_floor = {}
+    monkeypatch.setattr(ip_port_utils, "ray", fake_ray)
+    monkeypatch.setattr(
+        sglang_generation, "make_actor_runtime_env", lambda name: {"env_vars": {}}
+    )
+    monkeypatch.setattr(
+        sglang_generation, "get_nsight_config_if_pattern_matches", lambda name: {}
+    )
+    monkeypatch.setattr(
+        sglang_generation, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
+    )
+    monkeypatch.setattr(
+        sglang_generation,
+        "SGLangGenerationWorker",
+        SimpleNamespace(
+            options=lambda **options: SimpleNamespace(
+                remote=lambda *args, **kwargs: _HostEngine(bound)
+            )
+        ),
+    )
+    return gen
+
+
+def test_recovered_engines_never_reuse_a_url(monkeypatch, fake_ray):
+    """A replacement gets a new URL even when the dead engine's port is free again.
+
+    ``RouterMembership`` posts a URL at most once, so a reused URL would stop
+    recovery.
+    """
+    router = _FakeRouter()
+    router.install(monkeypatch)
+    bound: set[int] = set()
+    gen = _startable_generation(monkeypatch, fake_ray, bound)
+    gen._membership = _LocalActor(
+        RouterMembership("router", 30000, poll_interval_s=0.0)
+    )
+    fake_ray.get(gen._start_engines())
+    gen._admit([0])
+
+    urls = [gen._engine_urls[0]]
+    for _ in range(2):
+        gen.retire_from_router(0)
+        bound.discard(gen.all_engines[0].port)
+        gen.all_engines[0] = None
+        SGLangGeneration._recover(gen)
+        urls.append(gen._engine_urls[0])
+
+    assert len(set(urls)) == 3
+    assert router.delivered_posts == urls
+    assert list(router.registered.values()) == [urls[-1]]
+    gen.shutdown()
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_engines_do_not_serve_on_a_url_an_external_router_lists(
+    monkeypatch, fake_ray, external
+):
+    router = _FakeRouter()
+    router.install(monkeypatch)
+    # An earlier run on this host died without retiring its server, or another
+    # run that shares the router serves there.
+    router.leave_entry("http://10.0.0.1:3000")
+    gen = _startable_generation(monkeypatch, fake_ray, set())
+    gen._membership = _LocalActor(
+        RouterMembership("router", 30000, poll_interval_s=0.0)
+    )
+    if not external:
+        gen._router_actor = SimpleNamespace(stop=_RemoteMethod(lambda: None))
+
+    fake_ray.get(gen._start_engines())
+    gen.shutdown()
+
+    # Only an external router can list servers from outside this run; a managed
+    # one starts empty and is not read.
+    port = 3001 if external else 3000
+    assert gen._engine_urls == [f"http://10.0.0.1:{port}"]
+    # The entry is never removed: it may belong to a live server.
+    assert list(router.registered.values()) == ["http://10.0.0.1:3000"]
+
+
+def test_shutdown_retires_receipts_before_reaping_engines(fake_ray, monkeypatch):
+    events = []
+    gen = _make_generation(None)
+    gen._membership = _FakeMembership(events)
+    membership = gen._membership
+    gen.all_engines = [_FakeEngine(shutdown_fn=lambda: events.append("shutdown"))]
+    monkeypatch.setattr(fake_ray, "kill", lambda actor: events.append(("kill", actor)))
+
+    assert gen.shutdown() is True
+
+    assert events == [
+        "close_admission",
+        "retire_all",
+        "shutdown",
+        ("kill", membership),
+    ]
+    assert gen._membership is None
 
 
 @pytest.mark.parametrize("parent_alive", [True, False])

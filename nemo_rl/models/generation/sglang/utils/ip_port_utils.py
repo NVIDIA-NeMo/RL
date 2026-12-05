@@ -14,6 +14,8 @@
 
 import ipaddress
 import logging
+import re
+import urllib.parse
 
 import ray
 
@@ -46,12 +48,67 @@ def _format_v6_uri(addr):
     return addr
 
 
+# Host of a serving endpoint that may be any node: see ``serving_endpoints``.
+ANY_HOST = "*"
+
+
+def _canonical_host(host: str) -> str:
+    """Return one spelling of *host*, or ``ANY_HOST`` if it may name any node.
+
+    An IP is spelled as ``ipaddress`` prints it, an IPv4-mapped IPv6 address as
+    IPv4. A host name, loopback or unspecified address could be any node, as
+    seen from the router.
+    """
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return ANY_HOST
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_unspecified:
+        return ANY_HOST
+    return ip.compressed
+
+
+def server_url(url: str) -> str:
+    """Return the server a router-listed URL sends requests to.
+
+    A data-parallel-aware router lists ``<url>@<rank>`` for each rank, all
+    served by ``<url>``.
+    """
+    return re.sub(r"@\d+$", "", url)
+
+
+def serving_endpoints(urls: list[str]) -> set[tuple[str, int]]:
+    """Return the ``(host, port)`` each URL serves on, host as ``_canonical_host``."""
+    endpoints = set()
+    for url in urls:
+        try:
+            parts = urllib.parse.urlsplit(server_url(url))
+            port = parts.port
+        except ValueError:
+            logger.warning("Ignoring a router URL that does not parse: %s", url)
+            continue
+        if parts.hostname and port:
+            endpoints.add((_canonical_host(parts.hostname), port))
+    return endpoints
+
+
+def _is_listed(host: str, port: int, occupied) -> bool:
+    """Whether a listed endpoint in *occupied* may be ``host:port``."""
+    host = _canonical_host(host)
+    if host == ANY_HOST:
+        return any(listed_port == port for _, listed_port in occupied)
+    return (host, port) in occupied or (ANY_HOST, port) in occupied
+
+
 def _allocate_rollout_engine_addr_and_ports_normal(
     *,
     gpus_per_node: int,
     sglang_cfg,
     local_all_engines,
     serving_port_floor: dict[int, int],
+    occupied: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
     rank_offset=0,
     port_range_low: int = DEFAULT_GENERATION_PORT_RANGE_LOW,
     port_range_high: int = DEFAULT_GENERATION_PORT_RANGE_HIGH,
@@ -63,10 +120,10 @@ def _allocate_rollout_engine_addr_and_ports_normal(
     engine's nodes share its first node's dist-init address.
 
     A serving port comes from at or above its node's floor, which then moves
-    past it, so a replacement never reuses an earlier engine's URL. NCCL and
-    dist-init ports only have to be free, so they are probed from the bottom of
-    the band. Every probe skips the ports this call issued but has not bound
-    yet.
+    past it, so a replacement never reuses an earlier engine's URL. A serving
+    port the router already lists (*occupied*) is skipped. NCCL and dist-init
+    ports only have to be free, so they are probed from the bottom of the band.
+    Every probe skips the ports this call issued but has not bound yet.
 
     Args:
         gpus_per_node: GPUs per node.
@@ -74,6 +131,7 @@ def _allocate_rollout_engine_addr_and_ports_normal(
         local_all_engines: ``(rank, engine)`` pairs to allocate for, in rank order.
         serving_port_floor: Per node, where the next serving-port search
             starts; updated in place.
+        occupied: Serving endpoints not to use, from ``serving_endpoints``.
         rank_offset: Rank of this generation's first engine.
         port_range_low: Bottom of the generation port band.
         port_range_high: End (exclusive) of the generation port band.
@@ -121,14 +179,27 @@ def _allocate_rollout_engine_addr_and_ports_normal(
             host = get_host_info()[1]
 
         floor = serving_port_floor.get(node_index, port_range_low)
-        try:
-            port = take(engine, node_index, floor)
-        except RuntimeError as exc:
-            raise RuntimeError(
-                f"No free serving port left at or above {floor} on node "
-                f"{node_index} (band ends at {port_range_high}). Serving ports are "
-                "never reused within a run; widen the generation port range."
-            ) from exc
+        while True:
+            try:
+                port = take(engine, node_index, floor)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"No free serving port left at or above {floor} on node "
+                    f"{node_index} (band ends at {port_range_high}). Serving ports "
+                    "are never reused within a run; widen the generation port range."
+                ) from exc
+            if not _is_listed(host, port, occupied):
+                break
+            logger.warning(
+                "Not serving on %s:%d: the router already lists a server that may "
+                "be this endpoint, likely left by an earlier run that did not "
+                "remove it.",
+                host,
+                port,
+            )
+            # Free again for NCCL and dist-init ports.
+            issued[node_index].discard(port)
+            floor = port + 1
         serving_port_floor[node_index] = port + 1
 
         if local_rank % num_nodes_per_engine == 0:

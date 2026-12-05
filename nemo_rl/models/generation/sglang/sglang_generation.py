@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
 
 import ray
 import torch
+from ray.exceptions import RayError
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -41,6 +42,10 @@ from nemo_rl.models.generation.sglang.config import (
     SGLangFaultToleranceConfig,
 )
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
+from nemo_rl.models.generation.sglang.router_membership import (
+    RouterMembershipActor,
+    RouterMembershipError,
+)
 from nemo_rl.models.generation.sglang.sglang_router import _start_router
 from nemo_rl.models.generation.sglang.sglang_worker import SGLangGenerationWorker
 from nemo_rl.models.generation.sglang.utils.async_utils import AsyncLoopThread
@@ -48,6 +53,7 @@ from nemo_rl.models.generation.sglang.utils.http_utils import HttpClient
 from nemo_rl.models.generation.sglang.utils.ip_port_utils import (
     _allocate_rollout_engine_addr_and_ports_normal,
     _format_v6_uri,
+    serving_endpoints,
 )
 from nemo_rl.models.generation.sglang.utils.ray_utils import (
     NOSET_VISIBLE_DEVICES_ENV_VARS_LIST,
@@ -128,6 +134,10 @@ class SGLangGeneration(GenerationInterface):
         self._http_client: HttpClient | None = None
         self.all_engines: list = []
         self._router_actor: ray.actor.ActorHandle | None = None
+        self._membership: ray.actor.ActorHandle | None = None
+        # URL -> last error, for dead engines the router may still list;
+        # ``_recover`` retries them.
+        self._unretired: dict[str, str] = {}
         self.rollout_engine_lock: ray.actor.ActorHandle | None = None
 
         fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
@@ -180,8 +190,7 @@ class SGLangGeneration(GenerationInterface):
 
         # --- Router bootstrap --------------------------------------------
         # Resolved router endpoint is held only on the instance; we don't
-        # mutate the caller's config dict. Workers receive these as explicit
-        # ``router_ip`` / ``router_port`` kwargs in ``init.remote(...)``.
+        # mutate the caller's config dict.
         router_ip, router_port, router_actor = _start_router(
             sglang_cfg["sglang_cfg"].get("sglang_router_config") or {}
         )
@@ -191,11 +200,14 @@ class SGLangGeneration(GenerationInterface):
         # sglang_router_ip was not already configured). Kept so ``shutdown``
         # can terminate it cleanly.
         self._router_actor = router_actor
+        # The only writer to the router; engines never add or remove themselves.
+        self._membership = RouterMembershipActor.remote(router_ip, router_port)
 
         # --- Start engines -----------------------------------------------
         init_handles = self._start_engines()
         if init_handles:
             ray.get(init_handles)
+        self._admit(list(range(len(self.engines))))
 
         # Serializes weight-update broadcasts. Acquired per bucket by trainer
         # rank 0 in policy/utils.py; nothing on the generation side takes it.
@@ -341,11 +353,16 @@ class SGLangGeneration(GenerationInterface):
         gen_port_high = self.sglang_cfg.get("port_range_high")
         if gen_port_high is None:
             gen_port_high = DEFAULT_GENERATION_PORT_RANGE_HIGH
+        occupied: set[tuple[str, int]] = set()
+        if self._router_actor is None:
+            # An external router can list URLs of other runs: never serve on one.
+            occupied = serving_endpoints(ray.get(self._membership.listed_urls.remote()))
         addr_and_ports = _allocate_rollout_engine_addr_and_ports_normal(
             gpus_per_node=self.num_gpus_per_node,
             sglang_cfg=self.sglang_cfg,
             local_all_engines=local_all_engines,
             serving_port_floor=self._serving_port_floor,
+            occupied=occupied,
             rank_offset=self.rank_offset,
             port_range_low=gen_port_low,
             port_range_high=gen_port_high,
@@ -358,11 +375,7 @@ class SGLangGeneration(GenerationInterface):
             )
 
         init_handles = [
-            engine.init.remote(
-                **(addr_and_ports[rank]),
-                router_ip=self.router_ip,
-                router_port=self.router_port,
-            )
+            engine.init.remote(**(addr_and_ports[rank]))
             for rank, engine in local_all_engines
         ]
         return init_handles
@@ -386,6 +399,18 @@ class SGLangGeneration(GenerationInterface):
             # The serving probe is paused during training and refit. This
             # actor/process probe also works with weights and KV cache offloaded.
             self._health_monitor.check_liveness()
+        for url in list(self._unretired):
+            try:
+                ray.get(self._membership.retire.remote(url))
+            except (RouterMembershipError, RayError) as exc:
+                self._unretired[url] = str(exc)
+            else:
+                del self._unretired[url]
+        if self._unretired:
+            raise RouterMembershipError(
+                "Could not confirm that dead SGLang engines left the router: "
+                + "; ".join(f"{url}: {error}" for url, error in self._unretired.items())
+            )
         dead_indices = [
             i for i, engine in enumerate(self.all_engines) if engine is None
         ]
@@ -408,6 +433,7 @@ class SGLangGeneration(GenerationInterface):
         assert self.num_new_engines == len(dead_indices), (
             "num_new_engines does not match dead_indices length"
         )
+        self._admit(sorted({i // self.nodes_per_engine for i in dead_indices}))
 
         # Replacement engines are freshly booted and still loading weights, so
         # give them the configured grace period before the monitor probes them.
@@ -446,6 +472,30 @@ class SGLangGeneration(GenerationInterface):
         self._health_monitor.pause()
 
         self._recover()
+
+    def _admit(self, engine_ids: list[int]) -> None:
+        """Admit logical engines' servers to the router through ``RouterMembership``."""
+        if not engine_ids:
+            return
+        urls = [self._engine_urls[i * self.nodes_per_engine] for i in engine_ids]
+        ray.get(self._membership.admit.remote(urls))
+
+    def retire_from_router(self, rollout_engine_id: int) -> None:
+        """Remove a logical engine's server from the router before it is reaped.
+
+        The health monitor's kill path must reap the engine whatever the router
+        does, so a failure is recorded, not raised. ``_recover`` retries the
+        retirement at the next refit and raises while it stays unconfirmed;
+        ``shutdown`` retries it too.
+        """
+        url = self._engine_urls[rollout_engine_id * self.nodes_per_engine]
+        if url is None:
+            return
+        try:
+            ray.get(self._membership.retire.remote(url))
+        except (RouterMembershipError, RayError) as exc:
+            logger.warning("Failed to retire %s from the router: %s", url, exc)
+            self._unretired[url] = str(exc)
 
     def clear_updatable_num_new_engines(self):
         # Called by the refit dispatch once it has connected the new engines, so
@@ -532,6 +582,16 @@ class SGLangGeneration(GenerationInterface):
                 ok = False
             del self.rollout_engine_lock
 
+        # Leave the router before the servers stop. This also retries the
+        # monitor's failed retirements.
+        if self._membership is not None:
+            try:
+                ray.get(self._membership.close_admission.remote())
+                ray.get(self._membership.retire_all.remote())
+            except (RouterMembershipError, RayError) as e:
+                logger.warning(f"Router retirement failed: {e}")
+                ok = False
+
         engines = [e for e in self.all_engines if e is not None]
         if engines:
             try:
@@ -549,6 +609,14 @@ class SGLangGeneration(GenerationInterface):
                 logger.warning(f"Router terminate failed: {e}")
                 ok = False
             self._router_actor = None
+
+        if self._membership is not None:
+            try:
+                ray.kill(self._membership)
+            except RayError as e:
+                logger.warning(f"Router membership terminate failed: {e}")
+                ok = False
+            self._membership = None
 
         if self._http_client is not None:
             try:
@@ -577,8 +645,9 @@ class SGLangGeneration(GenerationInterface):
     def _shutdown_client_copy(self) -> bool:
         """Release only what this process created: the loop and HTTP client.
 
-        The engines, router, lock and distributed POST actors belong to the
-        driver's instance, whose ``shutdown`` terminates them.
+        The engines, router, router membership, lock and distributed POST
+        actors belong to the driver's instance, whose ``shutdown`` terminates
+        them.
         """
         ok = True
         if self._http_client is not None:
@@ -605,8 +674,8 @@ class SGLangGeneration(GenerationInterface):
     def __getstate__(self) -> dict[str, Any]:
         """Drop the driver's event-loop thread; the copy does not own the engines.
 
-        The engine, router and lock actor handles, the placement group and
-        the config pickle as they are. ``HttpClient`` drops its own
+        The engine, router, router membership and lock actor handles, the
+        placement group and the config pickle as they are. ``HttpClient`` drops its own
         loop-bound ``httpx`` client. The health monitor cannot cross
         processes: its thread would keep restarting engines in this
         process while the copy still holds the dead handles.

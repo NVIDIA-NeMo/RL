@@ -18,12 +18,17 @@ router integration, and the Lock actor.
 Instead of instantiating the full SGLangGeneration class (which needs
 RayVirtualCluster), we test each component that __init__ wires together:
   • multiple SGLangGenerationWorker actors started in parallel
-  • all workers registered with the real router
+  • all workers admitted to, then retired from, the real router through
+    RouterMembership
 """
 
 import pytest
 import ray
 import requests
+
+from nemo_rl.models.generation.sglang.router_membership import (
+    RouterMembershipActor,
+)
 
 from .helpers import create_worker
 
@@ -76,14 +81,28 @@ def test_multiple_workers_init(two_workers):
         assert ray.get(w.health_generate.remote()) is True
 
 
-def test_workers_register_with_router(two_workers, router):
-    """Both workers appear in the router's /workers list."""
-    worker_urls = {ray.get(w.get_base_url.remote()) for w in two_workers}
-    resp = requests.get(f"http://{router['ip']}:{router['port']}/workers", timeout=10)
-    assert resp.status_code == 200
-    workers_list = resp.json().get("workers", [])
-    registered_urls = {w["url"] for w in workers_list}
-    assert worker_urls.issubset(registered_urls)
+def test_membership_admits_and_retires_workers(two_workers, router):
+    """Workers appear in the router only once admitted, and leave on retirement."""
+    worker_urls = [ray.get(w.get_base_url.remote()) for w in two_workers]
+    workers_url = f"http://{router['ip']}:{router['port']}/workers"
+
+    def registered_urls() -> set[str]:
+        resp = requests.get(workers_url, timeout=10)
+        assert resp.status_code == 200
+        return {w["url"] for w in resp.json().get("workers", [])}
+
+    assert registered_urls().isdisjoint(worker_urls)
+    membership = RouterMembershipActor.remote(router["ip"], router["port"])
+    try:
+        ray.get(membership.admit.remote(worker_urls))
+        assert set(worker_urls).issubset(registered_urls())
+        assert set(ray.get(membership.receipts.remote())) == set(worker_urls)
+
+        ray.get(membership.retire_all.remote())
+        assert registered_urls().isdisjoint(worker_urls)
+        assert ray.get(membership.receipts.remote()) == {}
+    finally:
+        ray.kill(membership)
 
 
 def test_workers_have_distinct_urls(two_workers):
