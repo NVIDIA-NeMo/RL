@@ -852,7 +852,41 @@ class TestFinish:
         arg = w.model.scale_gradients.call_args.args[0]
         assert arg.item() == pytest.approx(1.0 / 8.0, rel=1e-4)
 
-    def test_group_token_mean_preserves_detached_mtp_normalization_across_dp(
+    @pytest.mark.parametrize("sample_weight", [0.25, 1.0])
+    def test_group_token_mean_preserves_fractional_indexer_denominator(
+        self, mock_module_symbols, sample_weight: float
+    ) -> None:
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
+
+        worker = _make_worker(LossType.TOKEN_LEVEL)
+        worker.model.config.experimental_attention_variant = "dsa"
+        indexer_param = torch.nn.Parameter(torch.ones(4))
+        indexer_param.main_grad = torch.ones_like(indexer_param)
+        worker.model.named_parameters.return_value = [
+            ("decoder.attention.indexer.weight", indexer_param),
+        ]
+        worker.model.scale_gradients.side_effect = lambda factor: (
+            indexer_param.main_grad.mul_(factor.item())
+        )
+
+        worker.begin_train_step(loss_fn=_normalization_loss_fn("group_token_mean"))
+        batch = _fake_batch()
+        batch["sample_mask"].zero_()
+        batch["sample_mask"][0] = sample_weight
+        batch["token_mask"].zero_()
+        batch["token_mask"][0, 1] = 1.0
+        batch[GROUP_TOKEN_MEAN_WEIGHT] = torch.full((8,), 1.0 / sample_weight)
+        worker.train_microbatch(batch)
+        assert worker._train_step_state["local_valid_toks"].item() == sample_weight
+        assert worker._train_step_state["local_objective_denominator"].item() == 1.0
+
+        worker.finish_train_step()
+
+        expected = torch.full_like(indexer_param.main_grad, 1.0 / sample_weight)
+        torch.testing.assert_close(indexer_param.main_grad, expected)
+
+    def test_group_token_mean_preserves_auxiliary_token_normalization_across_dp(
         self, mock_module_symbols
     ) -> None:
         # Keep optional MCore test dependencies inside the marked test.
@@ -861,13 +895,21 @@ class TestFinish:
 
         worker = _make_worker(LossType.TOKEN_LEVEL)
         worker.model.config.mtp_num_layers = 2
+        worker.model.config.experimental_attention_variant = "dsa"
         worker.mtp_enabled = True
         mtp_param, policy_param = self._mtp_params()
-        worker.model.parameters.return_value = [mtp_param, policy_param]
+        indexer_param = torch.nn.Parameter(torch.ones_like(policy_param.main_grad))
+        indexer_param.main_grad = torch.ones_like(indexer_param)
+        params = (mtp_param, policy_param, indexer_param)
+        worker.model.parameters.return_value = params
+        worker.model.named_parameters.return_value = [
+            ("decoder.attention.weight", policy_param),
+            ("decoder.attention.indexer.weight", indexer_param),
+        ]
 
         def scale_gradients(factor: torch.Tensor) -> None:
             scale = factor.item()
-            for param in (mtp_param, policy_param):
+            for param in params:
                 param.main_grad.mul_(scale)
 
         worker.model.scale_gradients.side_effect = scale_gradients
@@ -885,7 +927,7 @@ class TestFinish:
         grads_at_finalize = []
         worker._train_step_state["saved_finalize_model_grads_func"] = (
             lambda models, num_tokens: grads_at_finalize.append(
-                (mtp_param.main_grad.clone(), policy_param.main_grad.clone())
+                tuple(param.main_grad.clone() for param in params)
             )
         )
 
@@ -904,13 +946,15 @@ class TestFinish:
             0.5
         )
         # Two chunks contribute 4096 tokens and one group; the other DP rank
-        # contributes 1024 tokens and one group. MTP still uses 1/T, policy 1/G.
-        expected_mtp = torch.full((4,), 1 / 5120)
+        # contributes 1024 tokens and one group. MTP and DSA use 1/T, policy 1/G.
+        expected_aux = torch.full((4,), 1 / 5120)
         expected_policy = torch.full((4,), 1 / 2)
-        torch.testing.assert_close(mtp_param.main_grad, expected_mtp)
+        torch.testing.assert_close(mtp_param.main_grad, expected_aux)
         torch.testing.assert_close(policy_param.main_grad, expected_policy)
-        torch.testing.assert_close(grads_at_finalize[0][0], expected_mtp)
+        torch.testing.assert_close(indexer_param.main_grad, expected_aux)
+        torch.testing.assert_close(grads_at_finalize[0][0], expected_aux)
         torch.testing.assert_close(grads_at_finalize[0][1], expected_policy)
+        torch.testing.assert_close(grads_at_finalize[0][2], expected_aux)
 
     @pytest.mark.parametrize(
         "normalization,draft_loss_weight",
