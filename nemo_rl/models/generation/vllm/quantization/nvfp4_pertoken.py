@@ -534,9 +534,9 @@ def host_captured_experts_cls(experts_cls: type) -> type:
     vLLM gives the layer a ``RoutedExpertsSink`` and the FlashInfer launch fills
     ``routing_replay_out`` itself. The per-token launch has not been validated
     with a replay buffer attached. Reporting no in-kernel capture makes
-    NeMo-RL's binder fallback (``patches._patch_vllm_routed_experts_capture_router_fallback``)
+    NeMo-RL's binder fallback (``nemo_rl_vllm_plugin.moe.capture_through_router_when_kernel_cannot``)
     attach the capture to the layer's router, where
-    ``patches._patch_vllm_moe_routed_experts_capture`` fires ``select_experts``
+    ``nemo_rl_vllm_plugin.moe.capture_monolithic_routes`` fires ``select_experts``
     on the monolithic branch.
     Non-monolithic experts classes already capture through the router and are
     returned unchanged. The subclass keeps the original name as a suffix

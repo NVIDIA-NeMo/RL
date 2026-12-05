@@ -53,8 +53,21 @@ def check_vllm_version() -> None:
 
 
 def register() -> None:
-    """Apply NeMo RL's changes to vLLM in this process. Safe to call more than once."""
+    """Apply NeMo RL's changes to vLLM in this process. Safe to call more than once.
+
+    Most changes are attached to the vLLM module they edit and run when vLLM imports
+    it (``patching.when_imported``), so this does not import vLLM's model code.
+    """
     check_vllm_version()
+    from nemo_rl_vllm_plugin import distributed, models, moe
+
+    distributed.apply()
+    models.apply()
+    moe.apply()
+    if os.environ.get(envs.COMPILE_CACHE_PER_DEVICE) == "1":
+        from nemo_rl_vllm_plugin import compile_cache
+
+        compile_cache.apply()
     if os.environ.get(envs.NSYS_WORKER_PATTERNS):
         from nemo_rl_vllm_plugin.nsight import install_inner_worker_nsight
 
