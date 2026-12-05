@@ -270,7 +270,7 @@ def validate_simulator_config(
     if megatron is not None and megatron["enabled"]:
         peft = megatron.get("peft")
         if (
-            master_config.checkpointing.pretrained_checkpoint is not None
+            master_config.checkpointing.load.pretrained_checkpoint is not None
             or master_config.policy.get("pretrained_checkpoint") is not None
             or (
                 peft is not None
@@ -283,9 +283,9 @@ def validate_simulator_config(
                 "Use an HF-exported initial policy via policy.model_name and "
                 "remove the trainer-only checkpoint selectors."
             )
-    if master_config.checkpointing.enabled:
+    if master_config.checkpointing.save.enabled:
         raise ValueError(
-            "rollout_only requires checkpointing.enabled=false: the no_op train "
+            "rollout_only requires checkpointing.save.enabled=false: the no_op train "
             "backend has no model state to save, and the replay-buffer "
             "checkpoint is anchored to a trainer checkpoint."
         )
