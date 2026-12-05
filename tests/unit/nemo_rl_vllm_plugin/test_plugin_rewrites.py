@@ -40,91 +40,91 @@ REWRITES = [
         "VllmBackend",
         "__call__",
         compile_cache.name_torch_compile_cache_per_device,
-        "5d2e0bdf704337c1948fe0d673ef0d7646a3e1302335a2168e5a7ae965e32667",
+        "5d2e0bdf704337c1948fe0d673ef0d7646a3e1302335a2168e5a7ae965e32667",  # pragma: allowlist secret
     ),
     (
         "vllm.compilation.decorators",
         "",
         "_support_torch_compile",
         compile_cache.name_aot_compile_cache_per_device,
-        "c785b3c0c4259e483b7c2a4adb3f0e032d3993bb07eb15a71b27b179994704fb",
+        "c785b3c0c4259e483b7c2a4adb3f0e032d3993bb07eb15a71b27b179994704fb",  # pragma: allowlist secret
     ),
     (
         f"{M}.radio",
         "RadioModel",
         "load_weights",
         models.fill_radio_layerscale,
-        "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",
+        "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",  # pragma: allowlist secret
     ),
     (
         f"{M}.radio",
         "RadioModel",
         "load_weights",
         models.load_native_radio_names,
-        "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",
+        "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",  # pragma: allowlist secret
     ),
     (
         f"{M}.nano_nemotron_vl",
         "NemotronH_Nano_VL_V2",
         "load_weights",
         models.route_native_radio_names_to_vision_model,
-        "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",
+        "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",  # pragma: allowlist secret
     ),
     (
         f"{M}.nano_nemotron_vl",
         "NemotronH_Nano_VL_V2",
         "load_weights",
         models.load_nano_vl_projector_through_hooks,
-        "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",
+        "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",  # pragma: allowlist secret
     ),
     (
         f"{M}.nano_nemotron_vl",
         "NemotronH_Nano_VL_V2",
         "__init__",
         models.match_final_vision_layernorm,
-        "d619ee4742f9808455149da28e50d1be0e2d0deb7351a2524020940bb2835980",
+        "d619ee4742f9808455149da28e50d1be0e2d0deb7351a2524020940bb2835980",  # pragma: allowlist secret
     ),
     (
         f"{M}.nano_nemotron_vl",
         "NemotronH_Nano_VL_V2",
         "extract_feature_dynamic",
         models.match_final_vision_layernorm,
-        "312115ea5974956486b385c858546b785dc09fa71d69640d82f9a98a933a37a8",
+        "312115ea5974956486b385c858546b785dc09fa71d69640d82f9a98a933a37a8",  # pragma: allowlist secret
     ),
     (
         f"{M}.nano_nemotron_vl",
         "NemotronH_Nano_VL_V2",
         "extract_feature",
         models.match_final_vision_layernorm,
-        "afbbdb6f2b09c91784db9c656b2f6809e2d860a87ed6cb39d890ea831d86711c",
+        "afbbdb6f2b09c91784db9c656b2f6809e2d860a87ed6cb39d890ea831d86711c",  # pragma: allowlist secret
     ),
     (
         f"{M}.deepseek_v2",
         "DeepseekV2DecoderLayer",
         "__init__",
         models.keep_glm_moe_local_sequence_parallel,
-        "bfbe4abc03a31f475a6a954a1ddaf53958afe5c59d200019d43502eac5c1cc1d",
+        "bfbe4abc03a31f475a6a954a1ddaf53958afe5c59d200019d43502eac5c1cc1d",  # pragma: allowlist secret
     ),
     (
         f"{FUSED_MOE}.runner.moe_runner",
         "MoERunner",
         "_apply_quant_method",
         moe.capture_monolithic_routes,
-        "85ef322fafd4662686de1ed8020612eb27b8c1f8e2c018d03eb962f8766e89c9",
+        "85ef322fafd4662686de1ed8020612eb27b8c1f8e2c018d03eb962f8766e89c9",  # pragma: allowlist secret
     ),
     (
         f"{FUSED_MOE}.routed_experts_capturer",
         "",
         "bind_routed_experts_capturer",
         moe.capture_through_router_when_kernel_cannot,
-        "16f8f68f9d2aecae42c7d3eb0e11ec2eb5f2f7b6328aae39cb0aa5f84700da85",
+        "16f8f68f9d2aecae42c7d3eb0e11ec2eb5f2f7b6328aae39cb0aa5f84700da85",  # pragma: allowlist secret
     ),
     (
         "vllm.distributed.device_communicators.shm_broadcast",
         "MessageQueue",
         "__init__",
         distributed.bind_message_queue_in_port_band,
-        "4e4b88d58ea26f0d08525543bdbbb28cb72df9f99b599ab45e5785eca076daf9",
+        "4e4b88d58ea26f0d08525543bdbbb28cb72df9f99b599ab45e5785eca076daf9",  # pragma: allowlist secret
     ),
 ]
 IDS = [
