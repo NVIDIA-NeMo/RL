@@ -32,6 +32,8 @@ import nemo_rl.models.generation.megatron.dynamo_generation as generation_module
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation import resolve_generation_class
 from nemo_rl.models.generation.dynamo.config import DynamoCfg, dynamo_enabled
+from nemo_rl.models.generation.dynamo.managed_runtime import RUNTIME_DATA_KEY
+from nemo_rl.models.generation.dynamo.megatron.chat_backend import megatron_chat_spec
 from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_width,
     role_overrides,
@@ -295,6 +297,8 @@ class _FakeEngine:
         if method in ("prepare_for_generation", "set_rollout_weight_version"):
             value = kwargs["tags"] if "tags" in kwargs else kwargs["version"]
             return f"{self.short}.{method}({value})"
+        if method == "setup_token_capture":
+            return f"{self.short}.setup_token_capture({kwargs['staging_partition']})"
         return f"{self.short}.{short[method]}"
 
     @property
@@ -356,11 +360,16 @@ class _FakeRuntime:
         model_name,
         frontend_python,
         ray_address,
+        chat_backend,
         serves_chat,
     ):
         self.dynamo_cfg = dynamo_cfg
         self.ray_address = ray_address
+        self.chat_backend = chat_backend
         self.serves_chat = serves_chat
+        # What publish_chat_settings / publish_chat_capture were handed.
+        self.chat_settings: list[dict] = []
+        self.chat_capture: list[dict] = []
         self.model_name = model_name
         self.frontend_python = frontend_python
         self.log = env.log
@@ -374,6 +383,12 @@ class _FakeRuntime:
     def start(self, *, frontend_node_ids):
         self.frontend_node_ids = list(frontend_node_ids)
         self.log.append("runtime up")
+
+    def publish_chat_settings(self, settings):
+        self.chat_settings.append(settings)
+
+    def publish_chat_capture(self, **kwargs):
+        self.chat_capture.append(kwargs)
 
     def wait_for_engines(self, expected_components, check_engines):
         check_engines()
@@ -454,6 +469,7 @@ class _Env:
         *,
         world_size: int = 6,
         policy: dict | None = None,
+        reserved_http_server_ports: dict[int, int] | None = None,
         **cluster_overrides,
     ) -> MegatronDynamoGeneration:
         policy = policy or {
@@ -473,6 +489,7 @@ class _Env:
             config=policy,  # type: ignore[arg-type]
             tokenizer="tok",  # type: ignore[arg-type]
             cluster=SimpleNamespace(**cluster),  # type: ignore[arg-type]
+            reserved_http_server_ports=reserved_http_server_ports,
         )
         self.generations.append(generation)
         return generation
@@ -591,10 +608,16 @@ def test_builds_one_cluster_and_engine_per_role(env):
     # Frontends go on the engines' nodes, never the parent cluster's.
     assert env.runtime.frontend_node_ids == list(dict.fromkeys(env.nodes[:3]))
     assert generation._dynamo_namespace == "ns"
-    assert generation.dp_openai_server_base_urls == [
+    assert generation._dynamo_frontend_urls == (
         "http://10.0.0.1:1313/v1",
         "http://10.0.0.2:1313/v1",
-    ]
+    )
+    # No NeMo-Gym: the frontend starts no render workers and gets no settings.
+    assert env.runtime.chat_backend == "megatron"
+    assert env.runtime.serves_chat is False
+    assert env.runtime.chat_settings == []
+    assert generation.dp_openai_server_base_urls == []
+    assert "reserved_http_server_ports" not in env.engines[0].kwargs
 
     cluster = env.clusters[0]
     assert cluster.kwargs == {
@@ -1340,10 +1363,10 @@ def test_pickled_copy_awaits_the_frontend_over_http(env, monkeypatch):
     generation = env.started()
     clone = pickle.loads(pickle.dumps(generation))
     assert clone._dynamo_runtime is None
-    assert clone.dp_openai_server_base_urls == [
+    assert clone._dynamo_frontend_urls == (
         "http://10.0.0.1:1313/v1",
         "http://10.0.0.2:1313/v1",
-    ]
+    )
     with pytest.raises(RuntimeError, match="copy .* owns no engines"):
         clone.engine_python()
     # The copy owns nothing: shutdown stops no engine and no service.
@@ -1380,6 +1403,103 @@ def test_pickled_copy_awaits_the_frontend_over_http(env, monkeypatch):
     env.engine("p0").endpoint_error = "exited"
     with pytest.raises(RuntimeError, match="stopped serving: prefill-0: exited"):
         clone.resume_after_refit()
+
+
+# ---------------------------------------------------------------------------
+# NeMo-Gym: through the frontend's chat engine
+# ---------------------------------------------------------------------------
+
+
+# The TQ prefix-write bounds setup always passes; these engines take no cuts.
+_PREFIX_LIMITS = {
+    "prefix_write_max_rows": 1,
+    "prefix_write_max_tokens": 1,
+    "prefix_writers": 1,
+    "prefix_read_max_rows": 1,
+}
+
+
+def _gym_config() -> dict[str, Any]:
+    config = _megatron_config()
+    config["mcore_generation_config"].update(
+        expose_http_server=True, parsers=["deepseek-r1-reasoning"], max_model_len=4096
+    )
+    config.update(temperature=1.0, top_p=1.0, top_k=None)
+    return config
+
+
+def test_gym_calls_the_frontend_which_gets_the_chat_settings_up_front(env):
+    generation = env.generation(_gym_config())
+
+    # Every frontend routes to the whole fleet; Gym spreads its sessions over them.
+    assert generation.client_base_urls == [
+        "http://10.0.0.1:1313/v1",
+        "http://10.0.0.2:1313/v1",
+    ]
+    assert env.runtime.serves_chat is True
+    # The settings come from the config, before any engine has weights, and
+    # are what every engine registers (megatron_chat_spec).
+    (settings,) = env.runtime.chat_settings
+    assert settings == {RUNTIME_DATA_KEY: megatron_chat_spec(_gym_config())}
+    assert settings[RUNTIME_DATA_KEY]["generation"]["mcore_generation_config"] == {
+        "expose_http_server": True,
+        "parsers": ["deepseek-r1-reasoning"],
+        "max_model_len": 4096,
+    }
+    # No engine serves HTTP of its own.
+    assert generation.dp_openai_server_base_urls == []
+
+
+def test_engines_take_no_reserved_http_ports(env):
+    with pytest.raises(ValueError, match="no HTTP server of their own"):
+        env.generation(_gym_config(), reserved_http_server_ports={0: 5000})
+
+
+def test_plain_megatron_reservation_refuses_engines_behind_dynamo():
+    policy = {**MEGATRON_POLICY, "generation": _gym_config()}
+    with pytest.raises(ValueError, match="through the Dynamo frontend"):
+        MegatronGeneration.reserve_http_server_addresses("cluster", policy)  # type: ignore[arg-type]
+
+
+def test_token_capture_installs_on_every_engine_and_tells_the_frontend(env):
+    generation = env.started(generation_config=_gym_config())
+
+    assert (
+        generation.setup_token_capture(
+            {"backend": "simple"}, "staging", **_PREFIX_LIMITS
+        )
+        is None
+    )  # type: ignore[arg-type]
+
+    assert env.log == [f"{short}.setup_token_capture(staging)" for short in _NAMES]
+    assert env.runtime.chat_capture == [
+        {
+            "dp_cfg": {"backend": "simple"},
+            "staging_partition": "staging",
+            "capture_media": False,
+            "generation_cut_control_token": None,
+            "generation_cut_control_timeout_s": None,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        pytest.param({"top_logprobs": 2}, "sampler top-k", id="top_logprobs"),
+        pytest.param(
+            {"generation_prefix_cuts_enabled": True},
+            "generation-prefix recovery",
+            id="cuts",
+        ),
+        pytest.param({"capture_media": True}, "text prompts only", id="media"),
+    ],
+)
+def test_token_capture_refuses_what_the_engines_cannot_stage(env, kwargs, match):
+    generation = env.started(generation_config=_gym_config())
+    with pytest.raises(NotImplementedError, match=match):
+        generation.setup_token_capture({}, "staging", **kwargs, **_PREFIX_LIMITS)  # type: ignore[arg-type]
+    assert env.log == [] and env.runtime.chat_capture == []
 
 
 # ---------------------------------------------------------------------------
@@ -1970,26 +2090,6 @@ def test_rollouts_go_through_the_frontend(env, monkeypatch):
     assert output["gen_leader_worker_idx"] == [0]
     assert requests[0][0] == "http://10.0.0.2:1313/v1/completions"
     assert requests[0][2] is None, "request_timeout_s defaults to no deadline"
-    # Called with every keyword setup passes, so a stale override with an
-    # older signature would raise TypeError instead of the refusal.
-    with pytest.raises(
-        NotImplementedError,
-        match="token_capture.enabled is not supported for MegatronDynamoGeneration",
-    ):
-        generation.setup_token_capture(
-            {},  # type: ignore[arg-type]
-            "staging",
-            capture_media=False,
-            media_family=None,
-            top_logprobs=0,
-            generation_prefix_cuts_enabled=False,
-            generation_cut_control_token=None,
-            generation_cut_control_timeout_s=None,
-            prefix_write_max_rows=1,
-            prefix_write_max_tokens=1,
-            prefix_writers=1,
-            prefix_read_max_rows=1,
-        )
     assert generation.get_inference_world_size() == 6
 
 
@@ -2000,6 +2100,7 @@ def _master_config(
     data_plane: dict[str, Any] | None = None,
     gym: bool = False,
     is_vlm: bool = False,
+    token_capture: bool = False,
     generation_overrides: dict[str, Any] | None = None,
 ) -> SimpleNamespace:
     generation = _serving_config(**(generation_overrides or {}))
@@ -2012,6 +2113,7 @@ def _master_config(
         ),
         data_plane=data_plane or {"backend": "simple"},
         env={"should_use_nemo_gym": gym},
+        token_capture=SimpleNamespace(enabled=token_capture),
         policy={
             "megatron_cfg": {"enabled": megatron_trainer},
             "is_vlm": is_vlm,
@@ -2035,7 +2137,7 @@ _STORAGE_ON_INFERENCE = "must not include the 'inference'"
         pytest.param(
             {"recompute_kv_cache": True}, "kv_cache_management_mode='persist'", id="kv"
         ),
-        pytest.param({"gym": True}, "NeMo-Gym rollouts are not yet served", id="gym"),
+        pytest.param({"gym": True}, "expose_http_server=true", id="gym"),
         pytest.param({"is_vlm": True}, "text prompts only", id="vlm"),
         pytest.param(
             {"generation_overrides": {"colocated": {"enabled": True}}},
@@ -2110,12 +2212,12 @@ def test_validate_settings(settings, match) -> None:
             MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
 
 
-def test_validate_settings_refuses_gym_before_the_server_checks() -> None:
-    # A Gym config exposes the HTTP server (should_use_nemo_gym() asserts it
-    # does); it must hear about Gym, not about expose_http_server.
-    master_config = _master_config(gym=True)
+@pytest.mark.parametrize("token_capture", [False, True])
+def test_validate_settings_accepts_gym_through_the_frontend(token_capture) -> None:
+    # A Gym config exposes chat; the frontend's chat engine serves it, and
+    # the decode engines stage captured calls.
+    master_config = _master_config(gym=True, token_capture=token_capture)
     master_config.policy["generation"]["mcore_generation_config"][
         "expose_http_server"
     ] = True
-    with pytest.raises(NotImplementedError, match="NeMo-Gym rollouts are not yet"):
-        MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
+    MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
