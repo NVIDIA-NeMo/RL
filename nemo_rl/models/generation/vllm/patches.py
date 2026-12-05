@@ -188,7 +188,7 @@ def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
     logger.info("Successfully patched llama_eagle3 lm_head ownership.")
 
 
-# RayExecutorV2 is also patched at runtime by nemo_rl/utils/vllm_nsight_plugin.py
+# RayExecutorV2 is also patched at runtime by nemo_rl_vllm_plugin/nsight.py
 # (wraps _build_runtime_env; swaps the executor module's `ray` for per-worker GPU
 # metrics). Check both on a vLLM bump.
 def _patch_vllm_ray_executor_v2_tcpstore_port(logger) -> None:

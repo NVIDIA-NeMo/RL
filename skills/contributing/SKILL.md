@@ -20,7 +20,7 @@ The rules live in `references/`, one file per theme. Before writing or changing 
 | [error-handling](references/error-handling.md) | exceptions a change catches, and misconfigurations it must reject |
 | [linting-and-formatting](references/linting-and-formatting.md) | style of the Python and shell a change writes: naming, signatures, types, imports |
 | [reuse-and-precedent](references/reuse-and-precedent.md) | helpers, mechanisms, components, files and CI a change adds, where the repo may already have one |
-| [vllm-patches-and-plugins](references/vllm-patches-and-plugins.md) | changes to vLLM's behavior: engine args, supported hooks, patches, NeMo RL's vLLM plugin and rewrites of installed vLLM files |
+| [vllm-patches-and-plugins](references/vllm-patches-and-plugins.md) | changes to vLLM's behavior: supported hooks, patches and in-memory rewrites in NeMo RL's vLLM plugin package, and their tests |
 
 ## PR Title Format
 
