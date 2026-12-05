@@ -527,7 +527,7 @@ def test_recover_leaves_num_new_engines_alone_when_nothing_died():
     gen.all_engines = [_FakeEngine(), _FakeEngine()]
     gen.num_new_engines = 4
 
-    def _explode(port_cursors):
+    def _explode():
         raise AssertionError("_start_engines must not run when nothing died")
 
     gen._start_engines = _explode
@@ -543,7 +543,7 @@ def test_recover_rearms_the_grace_period_for_restarted_engines():
     gen.all_engines = [None]
     gen.num_new_engines = 1
     gen.needs_offload = False
-    gen._start_engines = lambda port_cursors: ([], {})
+    gen._start_engines = lambda: []
 
     SGLangGeneration._recover(gen)
 
@@ -635,11 +635,11 @@ def test_recover_probes_before_collecting_dead_slots(monitor_factory):
     gen._health_monitor.start()
     gen.needs_offload = False
 
-    def restart(port_cursors):
+    def restart():
         assert gen.all_engines == [None, survivor]
         gen.all_engines[0] = replacement
         gen.num_new_engines = 1
-        return [], port_cursors
+        return []
 
     gen._start_engines = restart
     gen._recover = lambda: SGLangGeneration._recover(gen)
@@ -662,9 +662,9 @@ def test_replacement_weights_are_onloaded_once_after_recovery(monkeypatch, fake_
         lambda tags: events.append(("resume", tags))
     )
 
-    def restart(port_cursors):
+    def restart():
         gen.all_engines[0] = replacement
-        return [], port_cursors
+        return []
 
     gen._start_engines = restart
     SGLangGeneration._recover(gen)
@@ -685,7 +685,7 @@ def test_restart_budget_aborts_before_boot(monitor_factory, max_restarts):
     gen._health_monitor = monitor_factory(gen, max_restarts=max_restarts)
     gen.needs_offload = False
     gen.num_new_engines = 1
-    gen._start_engines = MagicMock(return_value=([], {}))
+    gen._start_engines = MagicMock(return_value=[])
 
     for _ in range(max_restarts):
         SGLangGeneration._recover(gen)

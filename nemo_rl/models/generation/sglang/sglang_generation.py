@@ -173,6 +173,9 @@ class SGLangGeneration(GenerationInterface):
         # Number of engines created by the most recent ``_start_engines``
         # call that the refit dispatch has not connected yet.
         self.num_new_engines: int = 0
+        # Per node, where the next serving-port search starts. It only moves
+        # up, so a replacement never reuses an earlier engine's URL.
+        self._serving_port_floor: dict[int, int] = {}
         self.pause_generation_mode: str = sglang_server_cfg["pause_generation_mode"]
 
         # --- Router bootstrap --------------------------------------------
@@ -190,7 +193,7 @@ class SGLangGeneration(GenerationInterface):
         self._router_actor = router_actor
 
         # --- Start engines -----------------------------------------------
-        init_handles, _ = self._start_engines({})
+        init_handles = self._start_engines()
         if init_handles:
             ray.get(init_handles)
 
@@ -232,16 +235,12 @@ class SGLangGeneration(GenerationInterface):
             for j in range(len(self.engines))
         ]
 
-    def _start_engines(
-        self, port_cursors: dict[int, int] | None = None
-    ) -> tuple[list, dict[int, int]]:
-        """Create Ray actors, allocate ports, and fire ``engine.init()`` without waiting.
+    def _start_engines(self) -> list:
+        """Create actors for the empty slots, allocate their ports, and fire ``init``.
 
-        Returns ``(init_handles, port_cursors)`` where *init_handles* is a list
-        of Ray ObjectRefs and *port_cursors* maps node index -> next free port.
+        Returns:
+            The ``init`` ObjectRefs, not waited on.
         """
-        if port_cursors is None:
-            port_cursors = {}
         num_gpu_per_engine = min(self.num_gpus_per_engine, self.num_gpus_per_node)
         pg = self.pg
         reordered_bundle_indices = self.pg_reordered_bundle_indices
@@ -331,7 +330,7 @@ class SGLangGeneration(GenerationInterface):
         self.num_new_engines = len(local_all_engines)
 
         if self.num_new_engines == 0:
-            return [], port_cursors
+            return []
 
         # SGLang engine server/NCCL/dist_init ports come from the reserved
         # generation band (3000-4999 by default), below the ephemeral floor;
@@ -342,14 +341,14 @@ class SGLangGeneration(GenerationInterface):
         gen_port_high = self.sglang_cfg.get("port_range_high")
         if gen_port_high is None:
             gen_port_high = DEFAULT_GENERATION_PORT_RANGE_HIGH
-        addr_and_ports, port_cursors = _allocate_rollout_engine_addr_and_ports_normal(
+        addr_and_ports = _allocate_rollout_engine_addr_and_ports_normal(
             gpus_per_node=self.num_gpus_per_node,
             sglang_cfg=self.sglang_cfg,
             local_all_engines=local_all_engines,
+            serving_port_floor=self._serving_port_floor,
             rank_offset=self.rank_offset,
             port_range_low=gen_port_low,
             port_range_high=gen_port_high,
-            node_port_cursor=port_cursors,
         )
 
         for rank, _engine in local_all_engines:
@@ -366,7 +365,7 @@ class SGLangGeneration(GenerationInterface):
             )
             for rank, engine in local_all_engines
         ]
-        return init_handles, port_cursors
+        return init_handles
 
     # ------------------------------------------------------------------
     # Public API
@@ -402,8 +401,7 @@ class SGLangGeneration(GenerationInterface):
         if self._health_monitor is not None:
             self._health_monitor.record_restart_attempts(dead_indices)
 
-        port_cursors: dict[int, int] = {}
-        handles, _ = self._start_engines(port_cursors)
+        handles = self._start_engines()
         if handles:
             ray.get(handles)
 

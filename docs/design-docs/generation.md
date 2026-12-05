@@ -68,6 +68,8 @@ NeMo RL supports multiple generation backends that implement the {py:class}`Gene
 
 SGLang fault tolerance is opt-in. Its serving-health monitor checks engines during generation; a separate bounded actor/process liveness probe covers the training and offloaded windows. The latter does not detect a live-but-wedged server, so both detectors are necessary. Replacements wait until the next refit to receive current policy weights before rollout resumes. Failure after a weight transfer starts is outside this recovery boundary.
 
+A node's SGLang serving ports only move up within a run, so a replacement engine never reuses an earlier engine's URL.
+
 The SGLang exemplar documents the defaults below. Fault-tolerance and client defaults are centralized in `SGLangFaultToleranceConfig` and `SGLangHttpClientConfig`, respectively:
 
 ```yaml
