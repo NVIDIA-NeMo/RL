@@ -320,6 +320,19 @@ Gym leases are renewed throughout. Gym resumes as soon as the cut is captured, b
 
 Gym keeps a rollout it retired, or continued through a restore, refused by ID on every participant until the controller forgets it. Before each prepare, while Gym is idle, SC retires the episodes it dropped since the last snapshot and then forgets them, together with restored rollouts whose continued attempt has since sealed; RL never sends those rollout IDs again. A deployment that refuses the forget gets the retire again and then the forget. Forgetting is best effort: a deployment that still refuses keeps its rollouts queued for the next snapshot, since each costs one small entry, and the snapshot goes ahead.
 
+Some Gym servers keep part of a checkpoint outside it, such as a sandbox snapshot per session, which deleting a rollout snapshot leaves behind. After each rollout snapshot is published and older ones are pruned, and once more when the run ends, SC releases Gym: it names the Gym checkpoints that the published rollout snapshots still on disk use, and each server that reports `keeps_external_state` deletes what only other checkpoints used. Gym deletes in the background after SC releases its save lock, so a trainer checkpoint never waits for it; the next rollout snapshot waits for a release still running, and logs its duration as `gym_release_seconds`. Releasing is best effort: a release that fails, or that cannot read a snapshot's `gym_checkpoint.json`, is logged as a warning, and the next release deletes what it left. A snapshot whose `gym_checkpoint.json` reads but is not valid cannot be restored, so its Gym checkpoint is left out with a warning. Each Gym deployment records that state in its own Gym `checkpoint.state_dir`, which SC sets to `<checkpointing.checkpoint_dir>/gym_checkpoint_state/gym-instances/<shard>/replica-<n>`, so every run and its restarts have their own. Gym locks it with `flock` across nodes: on Lustre, the checkpoint directory's filesystem must be mounted with `-o flock`, not `localflock`. With an `msc://` checkpoint directory SC sets none, and Gym servers that checkpoint sandboxes refuse to start.
+
+A run keeps the sandbox snapshots of every checkpoint still on disk when it ends, whether it finishes or crashes, so that a later run can resume from them. The sandbox service never expires them, and deleting the checkpoint directory does not delete them. Once you no longer need a run's checkpoints, delete its sandbox snapshots first, while the checkpoint directory still holds each deployment's `state_dir_id`. With OpenSandbox, run Gym's snapshot tool from an environment with NeMo Gym installed; leave out `--reap` to list the snapshots without deleting them:
+
+```bash
+for id_file in <checkpoint_dir>/gym_checkpoint_state/gym-instances/*/*/state_dir_id; do
+  python -m nemo_gym.sandbox.providers.opensandbox.snapshots \
+    --connection-config <opensandbox-connection.yaml> \
+    --name-prefix "ng-$(cat "$id_file")-" \
+    --reap
+done
+```
+
 `rollout_recovery.gym_prepare_timeout_s` (default 300 seconds) bounds how long Gym gets to park its in-flight steps; raise it for long agent or environment steps. Every other Gym control call keeps `token_capture.control_timeout_s`. A snapshot whose Gym cannot park in time, or is unavailable, is skipped and retried under the `max_consecutive_failures` budget. The stall watchdog keeps counting while Gym is parked, so setup requires `async_rl.stall_watchdog.stall_timeout_s` to exceed `gym_prepare_timeout_s + 2 * token_capture.control_timeout_s`; raise it together with the prepare timeout.
 
 Gym state is saved only in rollout snapshots. A trainer checkpoint never pauses Gym, so a slow or unavailable Gym cannot fail it. It wakes the snapshot loop, which captures Gym anchored to it as soon as the checkpoint is durable.

@@ -1032,6 +1032,16 @@ def _spinup_gym(
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
     enable_router_replay = router_replay_enabled(policy_config)
+    checkpoint_dir = master_config.checkpointing.checkpoint_dir
+    # Gym keeps its record of sandbox snapshots in the run's own checkpoint
+    # directory: one per run, the same across restarts, and outside the step_N
+    # directories that checkpoint pruning deletes.
+    checkpoint_state_root = (
+        os.path.join(os.path.abspath(checkpoint_dir), "gym_checkpoint_state")
+        if master_config.rollout_recovery.turn_checkpointing_enabled
+        and not is_msc_path(checkpoint_dir)
+        else None
+    )
     shard_set = build_nemo_gym_actors(
         master_config.env,
         base_urls=base_urls,
@@ -1055,6 +1065,7 @@ def _spinup_gym(
             if master_config.token_capture.enabled
             else None
         ),
+        checkpoint_state_root=checkpoint_state_root,
     )
     return shard_set, time.perf_counter() - t0
 
