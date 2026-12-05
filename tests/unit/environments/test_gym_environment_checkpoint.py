@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import warnings
 from pathlib import Path
@@ -64,6 +65,39 @@ from tests.unit.environments.gym_checkpoint_fakes import (
 )
 
 _ASYNC_TEST_TIMEOUT_S = 10.0
+
+
+def test_turn_restore_rejects_anonymous_capture_lineage_before_installing_state(
+    tmp_path: Path,
+) -> None:
+    """A pre-identity Gym manifest must fail before any actor receives restore."""
+    actor = FakeGymActor()
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    (tmp_path / "gym_checkpoint.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "checkpoint_id": "save-1",
+                "instances": {
+                    "tools/replica-0": [{"rollout_id": "old-rollout", "attempt": 0}]
+                },
+                "staging_keys": {"tools/replica-0": ["old-rollout/call"]},
+                "restarts": {"tools/replica-0": []},
+                "participants": {"tools/replica-0": ["agent", "policy"]},
+            }
+        )
+    )
+
+    async def exercise() -> None:
+        with pytest.raises(
+            ValueError,
+            match="schema version 2.*restore_mode=trainer_checkpoint",
+        ):
+            async with gym.restored(tmp_path):
+                pytest.fail("pre-identity capture state was accepted")
+
+    asyncio.run(exercise())
+    assert actor.operations() == []
 
 
 def test_turn_checkpoint_drains_on_wire_reply_before_tq_cut(tmp_path: Path) -> None:

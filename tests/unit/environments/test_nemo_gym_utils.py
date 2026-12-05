@@ -422,6 +422,9 @@ def _stub_gym_spinup(run_helper):
     cli.RunHelper = lambda: run_helper
     config = types.ModuleType("nemo_gym.config")
     config.MODEL_CALL_SAMPLING_BLOCK = "model_call_sampling"
+    # Gym keeps the head server on the port RL picked (5000 below).
+    global_config = types.ModuleType("nemo_gym.global_config")
+    global_config.get_global_config_dict = lambda: {"head_server": {"port": 5000}}
     rollout_collection = types.ModuleType("nemo_gym.rollout_collection")
     rollout_collection.RolloutCollectionHelper = MagicMock
     server_utils = types.ModuleType("nemo_gym.server_utils")
@@ -435,6 +438,7 @@ def _stub_gym_spinup(run_helper):
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
                 "nemo_gym.config": config,
+                "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,
                 "nemo_gym.server_utils": server_utils,
             },
@@ -449,7 +453,10 @@ def _stub_gym_spinup(run_helper):
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("forest_training", [False, True])
-def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monkeypatch):
+@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo"])
+def test_spinup_passes_parent_resolution_to_gym(
+    forest_training, generation_backend, tmp_path, monkeypatch
+):
     from nemo_gym.token_id_capture.config import TokenIdCaptureConfig
 
     monkeypatch.setenv("NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN", "test-control")
@@ -462,9 +469,12 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
             "initial_global_config_dict": {},
             "token_capture": {
                 "enabled": True,
-                "forest_training": forest_training,
-                "selection_policy": "returned_history",
-                "generation_backend": "vllm",
+                "forest": {
+                    "enabled": forest_training,
+                    "selection_policy": "returned_history",
+                    "max_rows_per_rollout": None,
+                },
+                "generation_backend": generation_backend,
                 "capture_dir": str(tmp_path),
                 "control_auth_token": "test-control",
             },
@@ -485,6 +495,12 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
         "source_history" if forest_training else "fingerprint"
     )
     assert "framework_owned_context" not in config["token_id_capture"]
+
+    expected_system_suffix = forest_training and generation_backend == "vllm"
+    assert capture.allow_system_suffix is expected_system_suffix
+    assert (
+        "allow_system_suffix" in config["token_id_capture"]
+    ) is expected_system_suffix
 
 
 def test_spinup_stops_local_gym_servers_when_external_services_time_out():
@@ -616,6 +632,7 @@ def test_build_nemo_gym_config_router_replay_off_uses_default_dtype(
         {
             **token_capture,
             "capture_dir": "/capture/gym-instances/nemo_gym/replica-0",
+            "capture_root": "/capture",
         }
         if token_capture is not None
         else None
@@ -729,6 +746,7 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
     assert cfg["token_capture"] == {
         **token_capture,
         "capture_dir": "/tmp/cap/gym-instances/nemo_gym/replica-0",
+        "capture_root": "/tmp/cap",
     }
     assert token_capture == {"enabled": True, "capture_dir": "/tmp/cap"}
     assert cfg["checkpoint_instance"].instance_id == "nemo_gym/replica-0"
@@ -1480,6 +1498,8 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
         is True
     )
     assert token_capture["capture_dir"] == "/capture"
+    # The actor needs the run's root to clean up the layers above its own directory.
+    assert config["token_capture"]["capture_root"] == "/capture"
 
 
 @pytest.mark.nemo_gym
@@ -1542,25 +1562,48 @@ def test_checkpointing_leaves_the_callers_policy_model_untouched(detected_uv_dir
 
 
 @pytest.mark.parametrize("as_omegaconf", [False, True])
-def test_turn_recovery_rejects_typed_environment_servers(as_omegaconf):
-    """A typed environment server rejects the attempt-qualified ``<id>-a<N>``."""
+def test_turn_recovery_rejects_environment_servers_that_queue_episodes(as_omegaconf):
+    """A queued episode is invisible to Gym's checkpoint and cannot start while it is prepared."""
     from omegaconf import OmegaConf
 
-    relay = {
+    unlimited = {
         "policy_model": {"responses_api_models": {"vllm_model": {}}},
-        "env": {"environment_servers": {"legacy_agent": {"entrypoint": "app.py"}}},
+        "env": {
+            "environment_servers": {
+                "legacy_agent": {
+                    "entrypoint": "app.py",
+                    "max_concurrent_episodes": None,
+                }
+            }
+        },
+        "tool_env": {"environment_servers": {"single_agent_turn": {}}},
     }
-    typed = {
-        **relay,
-        "tool_env": {"environment_servers": {"single_agent_turn_legacy": {}}},
+    queued = {
+        **unlimited,
+        "tool_env": {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "max_concurrent_episodes": 4,
+                    "queue_timeout_seconds": 60,
+                }
+            }
+        },
+    }
+    queued_relay = {
+        **unlimited,
+        "env": {
+            "environment_servers": {"legacy_agent": {"max_concurrent_episodes": 2}}
+        },
     }
 
     def as_config(config):
         return OmegaConf.create(config) if as_omegaconf else config
 
-    nemo_gym_mod._reject_typed_environment_servers(as_config(relay))
-    with pytest.raises(ValueError, match="tool_env=single_agent_turn_legacy"):
-        nemo_gym_mod._reject_typed_environment_servers(as_config(typed))
+    nemo_gym_mod._reject_queued_environment_servers(as_config(unlimited))
+    with pytest.raises(ValueError, match="tool_env=single_agent_turn"):
+        nemo_gym_mod._reject_queued_environment_servers(as_config(queued))
+    with pytest.raises(ValueError, match="env=legacy_agent"):
+        nemo_gym_mod._reject_queued_environment_servers(as_config(queued_relay))
 
 
 def test_prefix_checkpointing_enables_generation_cuts_on_policy_model(
