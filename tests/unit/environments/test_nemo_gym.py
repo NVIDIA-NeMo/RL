@@ -54,6 +54,7 @@ from nemo_rl.environments.nemo_gym import (
     extract_reward_components,
     setup_nemo_gym_config,
     spinup_nemo_gym_actor,
+    validate_policy_failure_kinds,
     validate_reward_components_match_scalar,
 )
 from nemo_rl.environments.nemo_gym_multimodal import (
@@ -71,6 +72,7 @@ from nemo_rl.environments.nemotron_utils import (
     _expand_nemotron_video_placeholders,
     _flatten_nemotron_video_frame_messages,
 )
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.metric_utils import calculate_single_metric
 from nemo_rl.experience.rollouts import (
     _reattach_original_multimodal_payloads,
@@ -2589,10 +2591,12 @@ def test_vllm_http_logprobs_contract(nemo_gym_vllm_generation):
 
 @pytest.mark.nemo_gym
 def test_spinup_hands_gym_the_policy_api_key_through_the_environment(monkeypatch):
-    """The Gym head server serves the merged global config unredacted and the
-    server commands inline it, so the key must reach Gym's servers as an
-    environment interpolation resolved in each server process, never as a
-    value in the config; without a key the placeholder is sent."""
+    """Private Gym config carries an environment reference rather than the key.
+
+    Each server resolves it in its own process; without a key a placeholder is
+    sent. The head's public config masks credential strings by default; this
+    test inspects the private startup config.
+    """
     import os
     from unittest.mock import MagicMock
 
@@ -2617,6 +2621,13 @@ def test_spinup_hands_gym_the_policy_api_key_through_the_environment(monkeypatch
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     monkeypatch.setattr(
         gym_server_utils.ServerClient, "load_from_global_config", MagicMock()
@@ -2664,6 +2675,13 @@ def _fake_gym_run_helper(monkeypatch, gym_mod, gym_cli, gym_rollout_collection):
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     # _spinup resolves the rollout client up front, which would otherwise reach
     # the head server the fake RunHelper never started.
@@ -2843,6 +2861,13 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     monkeypatch.setattr(
         gym_server_utils.ServerClient, "load_from_global_config", MagicMock()
@@ -2859,6 +2884,7 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
             "top_logprobs": 4,
             "capture_dir": str(tmp_path),
             "control_auth_token": "test-token",
+            "forest": {"enabled": False},
         },
     }
     NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
@@ -2914,6 +2940,13 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     monkeypatch.setattr(
         gym_server_utils.ServerClient, "load_from_global_config", MagicMock()
@@ -2956,3 +2989,27 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
             "judge_model",
         ]
     }
+
+
+@pytest.mark.nemo_gym
+def test_validate_policy_failure_kinds_refuses_names_gym_does_not_register(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refused_failure_kinds = (
+        NemoGym.__ray_metadata__.modified_class.refused_failure_kinds
+    )
+    handle = SimpleNamespace(
+        refused_failure_kinds=SimpleNamespace(
+            remote=lambda kinds: refused_failure_kinds(None, kinds)
+        )
+    )
+    shard_set = SimpleNamespace(all_handles=[handle])
+    monkeypatch.setattr("nemo_rl.environments.nemo_gym.ray.get", lambda value: value)
+
+    validate_policy_failure_kinds(
+        shard_set, [*DEFAULT_POLICY_FAILURE_KINDS, "critpt:response_incomplete"]
+    )
+    # A misspelled kind, and a kind only Gym's evaluation gate derives.
+    for kind in ("agent_time_out", "truncated_answer"):
+        with pytest.raises(ValueError, match=f"policy_failure_kinds.*{kind}"):
+            validate_policy_failure_kinds(shard_set, ["agent_timeout", kind])

@@ -35,6 +35,7 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 
 import nemo_rl.algorithms.single_controller_utils.setup as sc_setup_mod
+import nemo_rl.algorithms.single_controller_utils.simulator as sc_simulator_mod
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
@@ -78,6 +79,9 @@ from nemo_rl.algorithms.rollout_checkpointing.manifest import (
 from nemo_rl.algorithms.single_controller_utils import (
     AsyncRLConfig,
     MasterConfig,
+    NoOpTrainer,
+    NoOpWeightSynchronizer,
+    SimulatorConfig,
     SingleControllerActorArgs,
     setup_single_controller,
 )
@@ -85,6 +89,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageStageConfig,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    ForestConfigDisabled,
     RolloutCheckpointConfig,
     RolloutRecoveryConfig,
     TokenCaptureConfig,
@@ -105,6 +111,7 @@ from nemo_rl.data_plane.schema import (
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
@@ -339,9 +346,13 @@ def patched_factories():
             return_value=32,
         ),
         patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
+        patch.object(
+            sc_setup_mod, "validate_policy_failure_kinds"
+        ) as mock_validate_kinds,
     ):
         yield {
             "setup_response_data": mock_setup_response,
+            "validate_policy_failure_kinds": mock_validate_kinds,
             "StatefulDataLoader": mock_dataloader,
             "_build_clusters": mock_clusters,
             "_build_generation": mock_gen,
@@ -377,6 +388,22 @@ def test_build_generation_passes_sglang_config():
         "Qwen/Qwen3-0.6B"
     )
     generation.finish_generation.assert_called_once_with()
+
+
+def test_build_generation_merges_vllm_hf_overrides():
+    """Generation-only vLLM HF overrides survive; the policy's win on shared keys."""
+    master_config = _make_master_config()
+    master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
+    master_config.policy["hf_config_overrides"] = {"shared": "policy"}
+    master_config.policy["generation"]["vllm_kwargs"] = {
+        "hf_overrides": {"generation_only": 1, "shared": "generation"}
+    }
+
+    with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
+        sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
+
+    vllm_kwargs = mock_vllm.call_args.kwargs["config"]["vllm_kwargs"]
+    assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "shared": "policy"}
 
 
 def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
@@ -431,7 +458,8 @@ def _make_forest_master_config() -> MasterConfig:
         env={"should_use_nemo_gym": True},
         sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
     )
-    mc.token_capture.enabled = mc.token_capture.forest_training = True
+    mc.token_capture.enabled = True
+    mc.token_capture.forest = ForestConfig(enabled=True)
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.policy.update(
         sequence_packing={"enabled": False},
@@ -1110,7 +1138,13 @@ class TestSetup:
 
         patched_factories["_build_generation"].side_effect = build_generation
 
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
+        # setup ordering.
+        with patch(
+            "nemo_rl.algorithms.single_controller_utils.config."
+            "_validate_automodel_single_controller_config"
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
@@ -1785,6 +1819,37 @@ class TestSetup:
         assert setup_kwargs["media_family"] == "omni"
         assert setup_kwargs["generation_prefix_cuts_enabled"] is True
 
+    def test_setup_forwards_prefix_writers_to_the_workers(
+        self, tmp_path: Path, patched_factories
+    ):
+        mc = _make_master_config(colocated=False, backend="vllm")
+        mc.checkpointing.checkpoint_dir = str(tmp_path / "checkpoints")
+        mc.checkpointing.enabled = True
+        mc.checkpointing.save_data_plane = True
+        mc.checkpointing.save_period = 1
+        mc.policy["generation"].update(
+            {
+                "model_name": "test-model",
+                "stop_strings": None,
+                "stop_token_ids": None,
+                "top_k": None,
+                "vllm_cfg": {"async_engine": True},
+            }
+        )
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = RecoveryTargetLevel.PREFIX
+        mc.rollout_recovery.prefix_writers = 3
+        mc.rollout_checkpointing = RolloutCheckpointConfig(
+            snapshot_attempt_interval_s=1.0
+        )
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+
+        with _patched_gym_token_capture([MagicMock(name="finalizer")]):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        generation, _ = patched_factories["_build_generation"].return_value
+        assert generation.setup_token_capture.call_args.kwargs["prefix_writers"] == 3
+
     def test_disabled_periodic_checkpointing_ignores_existing_snapshots(
         self,
         tmp_path: Path,
@@ -2168,6 +2233,16 @@ class TestSetup:
                 "defer_routed_experts_to_policy requires",
             ),
             (
+                "prefix_writers_without_prefix_recovery",
+                ValueError,
+                "prefix_writers > 1 applies only",
+            ),
+            (
+                "prefix_writers_on_local_data_plane",
+                ValueError,
+                "prefix_writers > 1 applies only.*data_plane.impl='local'",
+            ),
+            (
                 "deferred_routes_on_automodel_policy",
                 NotImplementedError,
                 "only wired for the Megatron",
@@ -2196,7 +2271,11 @@ class TestSetup:
         match: str,
         patched_factories,
     ):
-        use_gym = invalid_case in ("megatron_deferred_routes", "gym_on_sglang")
+        use_gym = invalid_case in (
+            "megatron_deferred_routes",
+            "gym_on_sglang",
+            "prefix_writers_on_local_data_plane",
+        )
         if invalid_case == "min_groups":
             mc = _make_master_config()
             mc.async_rl.min_groups_for_streaming_train = 5
@@ -2209,6 +2288,22 @@ class TestSetup:
         elif invalid_case == "deferred_routes_without_capture":
             mc = _make_master_config()
             mc.token_capture.defer_routed_experts_to_policy = True
+        elif invalid_case == "prefix_writers_without_prefix_recovery":
+            mc = _make_master_config()
+            mc.rollout_recovery.prefix_writers = 2
+        elif invalid_case == "prefix_writers_on_local_data_plane":
+            mc = _make_master_config(env={"should_use_nemo_gym": True})
+            mc.policy["generation"]["vllm_cfg"] = {
+                "async_engine": True,
+                "expose_http_server": True,
+            }
+            mc.token_capture.enabled = True
+            mc.rollout_recovery.target_level = RecoveryTargetLevel.PREFIX
+            mc.rollout_checkpointing = RolloutCheckpointConfig(
+                snapshot_attempt_interval_s=1.0
+            )
+            mc.data_plane["impl"] = "local"
+            mc.rollout_recovery.prefix_writers = 2
         elif invalid_case == "deferred_routes_on_automodel_policy":
             mc = _make_master_config()
             mc.token_capture.enabled = True
@@ -2419,6 +2514,30 @@ class TestSetup:
         assert call_kwargs["effort_config"] == EffortLevelsConfig(
             low_weight=1.0, low_penalty=2.0, low_ub=500, low_string="<budget>"
         )
+
+    @pytest.mark.parametrize("policy", ["exclude_infra", "include", "exclude"])
+    def test_policy_failure_kinds_reach_both_payload_paths(
+        self, policy: str, patched_factories
+    ):
+        """grpo.masked_reward_policy=exclude_infra hands grpo.policy_failure_kinds
+        to the native commit path (TQReplayBuffer) and to token-capture
+        finalization (RolloutManager); the other policies hand them None."""
+        mc = _make_master_config()
+        mc.grpo.masked_reward_policy = policy
+
+        with (
+            patch.object(sc_setup_mod, "TQReplayBuffer") as tq_buffer,
+            patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        expected = (
+            frozenset(mc.grpo.policy_failure_kinds)
+            if policy == "exclude_infra"
+            else None
+        )
+        assert tq_buffer.call_args.kwargs["policy_failure_kinds"] == expected
+        assert rollout_manager.call_args.kwargs["policy_failure_kinds"] == expected
 
     @pytest.mark.parametrize(
         ("wandb_enabled", "table_flag", "expected"),
@@ -2942,6 +3061,10 @@ class TestSetup:
             {"training": list(range(8)), "validation": None},
             agent_names={"training": set(), "validation": set()},
         )
+        # exclude_infra is the default, so the shards check the policy kind names.
+        patched_factories["validate_policy_failure_kinds"].assert_called_once_with(
+            fake_gym_shards, frozenset(DEFAULT_POLICY_FAILURE_KINDS)
+        )
         assert actor_args.env_handles["nemo_gym"] is fake_gym_shards
         warmup_fields = actor_args.dp_client.register_partition.call_args.kwargs[
             "fields"
@@ -3410,6 +3533,7 @@ class TestSetup:
         assert actor_config.pad_token_id == 9
         assert actor_config.capture_media is with_processor
         assert actor_config.effort_config == effort
+        assert actor_config.forest_penalty_scope is None
         # Only the malformed-think-tag penalty needs a finalizer-side tokenizer.
         if think_tag_penalty:
             assert actor_config.reward_penalty_config.penalize_malformed_think_tag
@@ -3450,6 +3574,7 @@ class TestSetup:
         )
         assert setup_kwargs["prefix_write_max_rows"] == 17
         assert setup_kwargs["prefix_write_max_tokens"] == 4096
+        assert setup_kwargs["prefix_writers"] == 1
         assert setup_kwargs["prefix_read_max_rows"] == 5
 
     @pytest.mark.parametrize("with_overrides", [False, True])
@@ -3836,9 +3961,14 @@ class TestSetup:
             ) as mock_spinup,
             patch.object(sc_setup_mod, "router_replay_enabled", return_value=False),
             patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch.object(
+                sc_setup_mod, "megatron_generation_cls"
+            ) as mock_megatron_generation_cls,
             patch.object(sc_setup_mod, "ray") as mock_ray,
             router_patch,
         ):
+            # The non-colocated build picks its class through the factory.
+            mock_megatron_generation_cls.return_value = mock_megatron
             mock_megatron.reserve_http_server_addresses.return_value = (
                 reserved_urls,
                 reserved_http_server_ports,
@@ -3999,6 +4129,85 @@ class TestSetup:
         assert mock_spinup.call_args.kwargs["policy_api_key"] is None
         mock_create_finalizer_actors.assert_called_once()
         assert actor_args.env_handles["nemo_gym"] is fake_gym_actor
+
+    def _run_token_capture_setup(self, mc: MasterConfig) -> dict:
+        """Run setup with Gym and Megatron stubbed; return the Gym token_capture."""
+        with (
+            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
+            patch.object(sc_setup_mod, "build_nemo_gym_actors") as mock_spinup,
+            patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
+            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch.object(sc_setup_mod, "ray"),
+            patch(
+                "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
+                return_value=[MagicMock(name="finalizer_0")],
+            ),
+        ):
+            mock_megatron.reserve_http_server_addresses.return_value = (
+                ["http://10.0.0.1:5555/v1"],
+                {0: 5555},
+                [MagicMock(name="port_holder_rank_0")],
+            )
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        return mock_spinup.call_args.kwargs["token_capture"]
+
+    def test_token_capture_defaults_to_a_fresh_node_local_dir(
+        self, patched_factories, monkeypatch
+    ):
+        """Ledgers stay off the run's log dir, which is on shared storage."""
+        monkeypatch.setenv("SLURM_JOB_ID", "4242")
+        monkeypatch.setattr("getpass.getuser", lambda: "alice")
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        capture_dirs = []
+        for _ in range(2):
+            mc = self._make_megatron_token_capture_config()
+            mc.logger.log_dir = "/lustre/run"
+            token_capture = self._run_token_capture_setup(mc)
+            capture_dirs.append(Path(token_capture["capture_dir"]))
+
+        for capture_dir in capture_dirs:
+            # Per user: the parent outlives the run, and another user's run could not create a directory in it.
+            assert capture_dir.parent == Path("/tmp/nemo_rl-alice/token_capture")
+            assert capture_dir.name.startswith("4242-")
+        # Two runs in one Slurm job may share a node and repeat rollout IDs.
+        assert capture_dirs[0] != capture_dirs[1]
+
+    def test_token_capture_default_outside_slurm(self, patched_factories, monkeypatch):
+        monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+        monkeypatch.setattr("getpass.getuser", lambda: "bob")
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        mc = self._make_megatron_token_capture_config()
+
+        token_capture = self._run_token_capture_setup(mc)
+
+        capture_dir = Path(token_capture["capture_dir"])
+        assert capture_dir.parent == Path("/tmp/nemo_rl-bob/token_capture")
+        assert capture_dir.name.startswith("local-")
+
+    def test_token_capture_default_without_a_user_name(
+        self, patched_factories, monkeypatch
+    ):
+        def no_user_name():
+            raise OSError("No username set in the environment")
+
+        monkeypatch.setattr("getpass.getuser", no_user_name)
+        monkeypatch.setattr("os.getuid", lambda: 12345)
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        mc = self._make_megatron_token_capture_config()
+
+        token_capture = self._run_token_capture_setup(mc)
+
+        capture_dir = Path(token_capture["capture_dir"])
+        assert capture_dir.parent == Path("/tmp/nemo_rl-12345/token_capture")
+
+    def test_token_capture_keeps_a_configured_capture_dir(self, patched_factories):
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        mc = self._make_megatron_token_capture_config()
+        mc.token_capture.capture_dir = "/scratch/my_capture"
+
+        token_capture = self._run_token_capture_setup(mc)
+
+        assert token_capture["capture_dir"] == "/scratch/my_capture"
 
     def test_megatron_token_capture_requires_exposed_http_server(
         self, patched_factories
@@ -4179,7 +4388,12 @@ def test_forest_router_is_validated_before_rollout_manager(
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=forest_training)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True,
+        forest=ForestConfig(enabled=True)
+        if forest_training
+        else ForestConfigDisabled(),
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4219,13 +4433,13 @@ def test_forest_router_is_validated_before_rollout_manager(
             ]
     if forest_training:
         trainer.worker_group.run_all_workers_single_data.assert_called_once_with(
-            "validate_forest_execution_padding"
+            "configure_forest_router_padding"
         )
     else:
         trainer.worker_group.run_all_workers_single_data.assert_not_called()
 
 
-def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
+def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None:
     mc = _make_master_config(megatron_enabled=True)
     mc.policy.update(
         sequence_packing={"enabled": True},
@@ -4240,7 +4454,9 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
         top_k=None,
         vllm_cfg={"async_engine": True},
     )
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True, penalty_scope="all_segments")
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
@@ -4254,18 +4470,21 @@ def test_forest_groups_pad_to_the_row_multiple(patched_factories) -> None:
         patch(
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
             return_value=[],
-        ),
-        patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
+        ) as create_finalizers,
+        patch.object(sc_setup_mod, "RolloutManager"),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert rollout_manager.call_args.kwargs["execution_row_multiple"] == 4
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert actor_args.forest_step_row_multiple == 4
+    assert create_finalizers.call_args.args[1].forest_penalty_scope == "all_segments"
 
 
 def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     patched_factories,
 ) -> None:
     mc = _forest_ppo_config(_make_forest_master_config())
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
     trainer.sharding_annotations.get_axis_size.return_value = 1
@@ -4279,7 +4498,7 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     events: list[Any] = []
 
     def rollout_manager(**kwargs):
-        events.append(("rollout_manager", kwargs["execution_row_multiple"]))
+        events.append("rollout_manager")
 
     with (
         patch.object(sc_setup_mod, "_build_value", return_value=(value, 0.0)),
@@ -4292,11 +4511,12 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
         ),
         patch.object(sc_setup_mod, "RolloutManager", side_effect=rollout_manager),
     ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert events == [trainer_check, value_check, ("rollout_manager", 3)]
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert events == [trainer_check, value_check, "rollout_manager"]
+    assert actor_args.forest_step_row_multiple == 3
     for consumer in (trainer, value):
         consumer.worker_group.run_all_workers_single_data.assert_called_once_with(
-            "validate_forest_execution_padding"
+            "configure_forest_router_padding"
         )
 
 
@@ -4328,6 +4548,26 @@ class TestAdaptiveLossRestore:
             actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert actor_args.loss_fn.cur_adaptive_ppo_clip_k == 0.5
+
+
+@pytest.mark.parametrize(
+    ("megatron_enabled", "use_fused", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_loss_fn_receives_fused_linear_logprobs_flag(
+    patched_factories, megatron_enabled, use_fused, expected
+):
+    """The worker emits per-token logprobs under the flag; the loss must expect them."""
+    patched_factories["ClippedPGLossFn"].side_effect = lambda cfg, **kwargs: (
+        ClippedPGLossFn(cfg, **kwargs)
+    )
+    mc = _make_master_config(megatron_enabled=megatron_enabled)
+    mc.policy["megatron_cfg"]["use_fused_linear_logprobs"] = use_fused
+    mc.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
+
+    actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    assert actor_args.loss_fn.use_fused_linear_logprobs is expected
 
 
 def _gym_vllm_config(**kwargs: Any) -> MasterConfig:
@@ -5418,7 +5658,9 @@ def test_load_opd_full_teacher_lm_heads_loads_one_head_per_unique_teacher(monkey
 @pytest.fixture
 def forest_config():
     mc = _make_master_config(megatron_enabled=True)
-    mc.token_capture = TokenCaptureConfig(enabled=True, forest_training=True)
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     mc.env = {"should_use_nemo_gym": True}
     mc.policy.update(
@@ -5438,7 +5680,6 @@ def forest_config():
         ("grpo.invalid_tool_call_advantage", 0.0, "message-level advantage"),
         ("grpo.malformed_thinking_advantage", 0.0, "message-level advantage"),
         ("token_capture.defer_routed_experts_to_policy", True, "direct routed-expert"),
-        ("reward_penalties.penalize_malformed_think_tag", True, "reward penalties"),
         ("policy.megatron_cfg.enabled", False, "non-interleaved Megatron"),
         ("policy.dynamic_batching.enabled", True, "non-interleaved Megatron"),
         (
@@ -5512,6 +5753,18 @@ def test_setup_and_advantage_share_logprob_requirements(
 @pytest.mark.parametrize("fraction", [0.5, 0.9, 1.0])
 def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
     forest_config.async_rl.rollout_failure.min_step_batch_fraction = fraction
+    validate_single_controller_config(forest_config)
+
+
+@pytest.mark.parametrize(
+    "penalties",
+    [
+        {"penalize_unwanted_tokens": True, "token_ids": {"unwanted": [7]}},
+        {"penalize_malformed_think_tag": True},
+    ],
+)
+def test_forest_startup_accepts_reward_penalties(forest_config, penalties):
+    forest_config.reward_penalties = RewardPenaltyConfig(**penalties)
     validate_single_controller_config(forest_config)
 
 
@@ -5702,6 +5955,33 @@ def test_token_capture_media_dedup_guard_reads_only_the_grpo_config(
         mock_gate.assert_called_once()
 
 
+@pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
+def test_mm_coding_capture_setup_accepts_inherited_visual_base(patched_factories, mode):
+    class _ReachedSeedInitialization(Exception):
+        pass
+
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / f"examples/nemo_gym/mm_coding/mm_coding_{mode}.yaml"
+    register_omegaconf_resolvers()
+    config = MasterConfig.model_validate(
+        OmegaConf.to_container(load_config(recipe), resolve=True)
+    )
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        patch.object(
+            sc_setup_mod, "set_seed", side_effect=_ReachedSeedInitialization
+        ) as seed,
+        pytest.raises(_ReachedSeedInitialization),
+    ):
+        setup_single_controller(
+            config, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    seed.assert_called_once()
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("processor_name", "message"),
     [
@@ -5848,20 +6128,6 @@ def test_minf_image_preprocessing_emits_float32_pixels():
 @pytest.mark.parametrize(
     "backend_cfg",
     [
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 2,
-                "context_parallel_size": 1,
-            }
-        },
-        {
-            "automodel_cfg": {
-                "enabled": True,
-                "tensor_parallel_size": 1,
-                "context_parallel_size": 2,
-            }
-        },
         {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
         {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
     ],
@@ -5878,6 +6144,50 @@ def test_score_centering_rejects_unsupported_trainer_logits(backend_cfg):
         mc.policy[name] = {**(mc.policy.get(name) or {}), **cfg}
     with pytest.raises(ValueError, match="loss_fn.score_centering"):
         validate_single_controller_config(mc)
+
+
+def _fused_linear_logprobs_config() -> MasterConfig:
+    mc = _make_master_config(megatron_enabled=True)
+    mc.policy["megatron_cfg"]["use_fused_linear_logprobs"] = True
+    mc.policy["sequence_packing"] = {"enabled": False}
+    mc.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
+    return mc
+
+
+def test_fused_linear_logprobs_accepts_unpacked_unfiltered_run():
+    validate_single_controller_config(_fused_linear_logprobs_config())
+
+
+def test_fused_linear_logprobs_rejects_sequence_packing():
+    mc = _fused_linear_logprobs_config()
+    mc.policy["sequence_packing"]["enabled"] = True
+    with pytest.raises(ValueError, match="policy.sequence_packing.enabled"):
+        validate_single_controller_config(mc)
+
+
+@pytest.mark.parametrize(("top_k", "top_p"), [(20, 1.0), (None, 0.9)])
+def test_fused_linear_logprobs_rejects_training_time_filtering(top_k, top_p):
+    mc = _fused_linear_logprobs_config()
+    mc.policy["generation"].update(top_k=top_k, top_p=top_p)
+    with pytest.raises(ValueError, match="top-k/top-p training-time filtering"):
+        validate_single_controller_config(mc)
+
+
+def test_fused_linear_logprobs_rejects_temperature_scaling():
+    """Temperature scaling would divide the fused logprobs, not the logits."""
+    mc = _fused_linear_logprobs_config()
+    mc.policy["generation"].update(temperature=0.7)
+    with pytest.raises(ValueError, match="policy.generation.temperature != 1.0"):
+        validate_single_controller_config(mc)
+
+
+def test_fused_linear_logprobs_guards_skip_non_megatron_policy():
+    """The flag only takes effect on the Megatron backend, like legacy GRPO."""
+    mc = _fused_linear_logprobs_config()
+    mc.policy["megatron_cfg"]["enabled"] = False
+    mc.policy["sequence_packing"]["enabled"] = True
+    mc.policy["generation"].update(top_k=20, temperature=0.7)
+    validate_single_controller_config(mc)
 
 
 @pytest.mark.parametrize("cap", [None, 2, 8, -1])
@@ -5956,6 +6266,241 @@ def test_generation_top_logprobs_requires_score_centering_or_replay():
     mc.policy["generation"]["top_logprobs"] = 4
     with pytest.raises(ValueError, match="only read by loss_fn.score_centering"):
         validate_single_controller_config(mc)
+
+
+# ── simulator (rollout_only): inference-only cluster, no-op trainer and refit ──
+
+
+class _FakeClusterRecorder:
+    """Stand-in for RayVirtualCluster that records its constructor kwargs."""
+
+    constructed: list["_FakeClusterRecorder"] = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        _FakeClusterRecorder.constructed.append(self)
+
+
+@pytest.fixture
+def fake_cluster_cls(monkeypatch):
+    _FakeClusterRecorder.constructed = []
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _FakeClusterRecorder)
+    return _FakeClusterRecorder
+
+
+def _inference_only_master_config(
+    *, num_nodes: int, gpus_per_node: int, segment_size: int | None = None, tp: int = 1
+) -> MasterConfig:
+    master_config = _make_master_config(colocated=False)
+    master_config.cluster = ClusterConfig(
+        num_nodes=num_nodes, gpus_per_node=gpus_per_node, segment_size=segment_size
+    )
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": gpus_per_node,
+        "num_nodes": num_nodes,
+    }
+    master_config.policy["generation"]["vllm_cfg"] = {
+        "tensor_parallel_size": tp,
+        "pipeline_parallel_size": 1,
+    }
+    return master_config
+
+
+def test_build_inference_only_cluster_gives_every_node_to_generation(
+    fake_cluster_cls,
+):
+    master_config = _inference_only_master_config(num_nodes=2, gpus_per_node=8)
+
+    inference_cluster = sc_setup_mod._build_inference_only_cluster(master_config)
+
+    assert len(fake_cluster_cls.constructed) == 1
+    assert inference_cluster.kwargs["name"] == "sc_inference_cluster"
+    assert inference_cluster.kwargs["bundle_ct_per_node_list"] == [8, 8]
+    assert inference_cluster.kwargs["num_gpus_per_node"] == 8
+    assert inference_cluster.kwargs["max_colocated_worker_groups"] == 1
+    assert inference_cluster.kwargs["segment_size"] is None
+    assert inference_cluster.kwargs["node_resource_constraints"] is None
+
+
+def test_build_inference_only_cluster_pins_multi_node_instances_to_a_domain(
+    fake_cluster_cls, monkeypatch
+):
+    """TP8 over 4-GPU nodes spans two nodes; four nodes make two pinned instances."""
+    master_config = _inference_only_master_config(
+        num_nodes=4, gpus_per_node=4, segment_size=2, tp=8
+    )
+    constraints = [{"domain-a": 1.0}] * 4
+    node_topology = {f"node{i}": ("domain-a", i) for i in range(5)}
+    seen: dict[str, Any] = {}
+
+    def fake_prepare(segment_size, num_nodes, *, topology=None, role="training"):
+        seen.update(segment_size=segment_size, num_nodes=num_nodes, role=role)
+        return constraints, ["node4"], dict(node_topology)
+
+    monkeypatch.setattr(sc_setup_mod, "prepare_segment_topology", fake_prepare)
+
+    inference_cluster = sc_setup_mod._build_inference_only_cluster(master_config)
+
+    assert seen == {"segment_size": 2, "num_nodes": 4, "role": "inference"}
+    assert inference_cluster.kwargs["segment_size"] == 2
+    assert inference_cluster.kwargs["node_resource_constraints"] is constraints
+
+
+def test_build_inference_only_cluster_skips_topology_when_nodes_do_not_divide(
+    fake_cluster_cls, monkeypatch, capsys
+):
+    master_config = _inference_only_master_config(
+        num_nodes=3, gpus_per_node=4, segment_size=2, tp=8
+    )
+    prepare = MagicMock(name="prepare_segment_topology")
+    monkeypatch.setattr(sc_setup_mod, "prepare_segment_topology", prepare)
+
+    inference_cluster = sc_setup_mod._build_inference_only_cluster(master_config)
+
+    prepare.assert_not_called()
+    assert inference_cluster.kwargs["segment_size"] is None
+    assert inference_cluster.kwargs["node_resource_constraints"] is None
+    assert "not divisible" in capsys.readouterr().out
+
+
+def test_build_inference_only_cluster_rejects_colocated_generation(fake_cluster_cls):
+    master_config = _make_master_config(colocated=True)
+    with pytest.raises(ValueError, match="colocated.enabled=false"):
+        sc_setup_mod._build_inference_only_cluster(master_config)
+    assert fake_cluster_cls.constructed == []
+
+
+class TestSimulatorRolloutOnlySetup:
+    """setup_single_controller with simulator settings: no trainer, no transport."""
+
+    def _rollout_only_config(self) -> MasterConfig:
+        mc = _make_master_config(colocated=False)
+        mc.policy["generation"]["colocated"]["resources"] = {
+            "gpus_per_node": 8,
+            "num_nodes": 2,
+        }
+        mc.policy["generation"]["vllm_cfg"] = {}
+        return mc
+
+    def test_builds_no_op_trainer_and_refit_without_a_training_cluster(
+        self, patched_factories, monkeypatch
+    ):
+        mc = self._rollout_only_config()
+        inference_cluster = MagicMock(name="inference_cluster")
+        build_inference_only = MagicMock(return_value=inference_cluster)
+        monkeypatch.setattr(
+            sc_setup_mod, "_build_inference_only_cluster", build_inference_only
+        )
+        # NoOpTrainer bootstraps TQ through its own module's import of the
+        # factory, so it needs the same mock the fixture gave setup.py.
+        monkeypatch.setattr(
+            sc_simulator_mod,
+            "build_data_plane_client",
+            patched_factories["build_data_plane_client"],
+        )
+        settings = SimulatorConfig(train_time_s=30.0, refit_time_s=1.5)
+
+        actor_args, _ = setup_single_controller(
+            mc, MagicMock(pad_token_id=0), simulator=settings
+        )
+
+        build_inference_only.assert_called_once_with(mc)
+        patched_factories["_build_clusters"].assert_not_called()
+        patched_factories["_build_trainer"].assert_not_called()
+        patched_factories["create_weight_synchronizer"].assert_not_called()
+        assert actor_args.train_cluster is None
+        assert actor_args.inference_cluster is inference_cluster
+        assert actor_args.simulator is settings
+        assert isinstance(actor_args.trainer_handle, NoOpTrainer)
+        assert isinstance(actor_args.weight_synchronizer, NoOpWeightSynchronizer)
+        assert actor_args.weight_synchronizer._refit_time_s == 1.5
+        # The engine is handed the no-op transport, as it is handed the real one.
+        assert patched_factories["fake_gen"].weight_synchronizer is (
+            actor_args.weight_synchronizer
+        )
+        # The no-op trainer bootstraps TQ where TQPolicy would; the driver connects.
+        bootstrap_flags = [
+            call.kwargs.get("bootstrap")
+            for call in patched_factories["build_data_plane_client"].call_args_list
+        ]
+        assert bootstrap_flags == [True, False]
+        assert actor_args.trainer_handle.dp_client is (
+            patched_factories["build_data_plane_client"].return_value
+        )
+
+    def test_rejects_checkpointing_before_any_factory_runs(self, patched_factories):
+        mc = self._rollout_only_config()
+        mc.checkpointing.enabled = True
+
+        with pytest.raises(ValueError, match="checkpointing.enabled=false"):
+            setup_single_controller(
+                mc, MagicMock(pad_token_id=0), simulator=SimulatorConfig()
+            )
+
+        patched_factories["setup_response_data"].assert_not_called()
+        patched_factories["_build_clusters"].assert_not_called()
+        patched_factories["build_data_plane_client"].assert_not_called()
+
+    def test_rejects_non_vllm_generation_before_any_factory_runs(
+        self, patched_factories
+    ):
+        mc = _make_master_config(colocated=False, backend="sglang")
+
+        with pytest.raises(NotImplementedError, match="vllm"):
+            setup_single_controller(
+                mc, MagicMock(pad_token_id=0), simulator=SimulatorConfig()
+            )
+
+        patched_factories["setup_response_data"].assert_not_called()
+        patched_factories["_build_clusters"].assert_not_called()
+
+    def test_does_not_resume_from_a_training_run_checkpoint(
+        self, tmp_path, patched_factories, monkeypatch
+    ):
+        """checkpointing.enabled=false only stops saves: a checkpoint_dir left by a
+        training run must not make the simulator resume at that run's step."""
+        mc = self._rollout_only_config()
+        monkeypatch.setattr(
+            sc_setup_mod,
+            "_build_inference_only_cluster",
+            MagicMock(return_value=MagicMock(name="inference_cluster")),
+        )
+        monkeypatch.setattr(
+            sc_simulator_mod,
+            "build_data_plane_client",
+            patched_factories["build_data_plane_client"],
+        )
+        checkpoint_path = tmp_path / "step_40"
+        checkpoint_path.mkdir()
+        checkpointer = MagicMock()
+        checkpointer.checkpoint_dir = tmp_path
+        checkpointer.get_latest_checkpoint_path.return_value = str(checkpoint_path)
+        # As the real one: training info only for a path, None for None.
+        checkpointer.load_training_info.side_effect = lambda path: (
+            vars(_save_state(step=40)) if path else None
+        )
+        checkpointer.get_resume_paths.return_value = (None, None)
+
+        with patch.object(sc_setup_mod, "CheckpointManager", return_value=checkpointer):
+            actor_args, _ = setup_single_controller(
+                mc, MagicMock(pad_token_id=0), simulator=SimulatorConfig()
+            )
+
+        checkpointer.get_latest_checkpoint_path.assert_not_called()
+        checkpointer.load_training_info.assert_called_once_with(None)
+        assert actor_args.save_state.current_step == 0
+
+    def test_training_run_still_builds_the_real_trainer(self, patched_factories):
+        """No simulator settings: the pre-existing wiring is untouched."""
+        mc = _make_master_config(colocated=False)
+
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        patched_factories["_build_clusters"].assert_called_once()
+        patched_factories["_build_trainer"].assert_called_once()
+        patched_factories["create_weight_synchronizer"].assert_called_once()
+        assert actor_args.trainer_handle is patched_factories["fake_policy"]
+        assert actor_args.simulator is None
 
 
 @pytest.mark.parametrize("normalization", ["global_token_mean", "group_token_mean"])
