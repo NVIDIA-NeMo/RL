@@ -39,14 +39,19 @@ from typing import TYPE_CHECKING, Any, Optional, cast
 import torch
 
 from nemo_rl.algorithms.advantage_estimator import (
+    GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
     create_advantage_estimator,
+)
+from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    build_logical_owner_batch,
 )
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     _apply_async_sample_masks,
     _binary_participation,
     _clip_grpo_advantages,
+    _votes_by_dataset_weight,
     compute_and_apply_seq_logprob_error_masking,
     scale_rewards,
 )
@@ -69,10 +74,6 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     TrainChunk,
     make_debug_writer,
 )
-from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
-    build_logical_owner_batch,
-    has_logical_owners,
-)
 from nemo_rl.algorithms.single_controller_utils.utils import (
     AdvantagePartial,
     RewardPartial,
@@ -90,6 +91,7 @@ from nemo_rl.data_plane.schema import (
     INPUT_IDS,
     INPUT_LENGTHS,
     SAMPLER_TOPK_FIELDS,
+    has_logical_owners,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
@@ -98,6 +100,18 @@ if TYPE_CHECKING:
     # Annotation-only: importing ppo at runtime here would close a cycle
     # back through the controller.
     from nemo_rl.algorithms.ppo import PPOConfig
+
+
+def validate_forest_estimator(estimator: Any, *, is_ppo: bool) -> None:
+    """Forest owners support the standard GRPO estimator and PPO's GAE."""
+    if is_ppo:
+        supported = isinstance(estimator, GeneralizedAdvantageEstimator)
+    else:
+        supported = isinstance(estimator, GRPOAdvantageEstimator)
+    if not supported:
+        raise ValueError(
+            "Forest logical owners require the standard GRPO estimator or PPO's GAE"
+        )
 
 
 def _train_fields_for_step(
@@ -437,15 +451,8 @@ class AdvantageComputer:
             )
         adv_cfg = cfg.advantage
         logical = has_logical_owners(meta)
-        if logical and (
-            cfg.is_ppo
-            or not isinstance(cfg.algo, GRPOConfig)
-            or cfg.algo.adv_estimator.name != "grpo"
-            or not isinstance(self._advantage_estimator, GRPOAdvantageEstimator)
-        ):
-            raise ValueError(
-                "Forest logical owners require the standard GRPO estimator"
-            )
+        if logical:
+            validate_forest_estimator(self._advantage_estimator, is_ppo=cfg.is_ppo)
         input_fields = cfg.input_fields()
         if logical and adv_cfg.prompt_ids_field not in input_fields:
             input_fields.append(adv_cfg.prompt_ids_field)
@@ -654,19 +661,13 @@ class AdvantageComputer:
                 ),
             )
         mask = token_mask * final_sample_mask.unsqueeze(-1)
-        # Statistics participation is binary and independent of the loss
-        # weights (grpo._binary_participation). ``include`` lets every row with
-        # a nonzero data-plane sample_mask vote, so token-capture placeholders
-        # and datums with a dataset-level loss_multiplier of 0 never do; the
-        # legacy and TransferQueue loops read the same dataset weight
-        # (grpo._include_valid_mask), so every trainer normalizes over the same
-        # rows. ``exclude`` lets the rows with a nonzero final loss weight vote.
+        # Binary participation (grpo._binary_participation): include and
+        # exclude_infra vote by dataset weight, as the other trainers do
+        # (grpo._include_valid_mask); exclude by the final loss weight. See
+        # "Masked rewards in advantage statistics" in docs/guides/grpo.md.
         # PPO's GAE ignores valid_mask.
         participation = final_sample_mask
-        if (
-            not cfg.is_ppo
-            and cast(GRPOConfig, cfg.algo).masked_reward_policy == "include"
-        ):
+        if not cfg.is_ppo and _votes_by_dataset_weight(cast(GRPOConfig, cfg.algo)):
             participation = sample_mask
         advantage_valid_mask = _binary_participation(participation)
 
@@ -704,7 +705,9 @@ class AdvantageComputer:
         # Value-model estimators (GAE) hand back the regression target alongside
         # the advantages; the group-relative ones return a bare tensor.
         returns: Optional[torch.Tensor] = None
-        if has_valid_training_tokens and owner_batch is not None:
+        # PPO runs GAE per physical row with its own values (below); GRPO
+        # computes one advantage per logical owner and fans it out.
+        if has_valid_training_tokens and owner_batch is not None and not cfg.is_ppo:
             rows = owner_batch.representative_rows
             owner_participation = torch.zeros_like(
                 owner_batch.valid_mask

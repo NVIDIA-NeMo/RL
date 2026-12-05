@@ -378,16 +378,15 @@ class VllmGeneration(GenerationInterface):
 
         assert_reload_refit_config_supported(self.cfg)
 
-        extension_fqn = self.cfg.get("worker_extension_cls_fqn")
-        if extension_fqn is not None and self.cfg.get("quant_cfg") is not None:
-            raise ValueError(
-                "worker_extension_cls_fqn and quant_cfg are mutually exclusive: "
-                "a custom generation worker cannot be combined with ModelOpt "
-                "quantization"
+        if self.cfg["vllm_cfg"]["async_engine"]:
+            worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
+        else:
+            worker_cls = (
+                "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker"
             )
-        if extension_fqn is not None:
-            # Validate registration before allocating workers or placement groups.
-            get_actor_python_env(extension_fqn)
+        worker_cls = resolve_generation_worker_cls(worker_cls, self.cfg)
+        # Validate registration before allocating workers or placement groups.
+        get_actor_python_env(worker_cls)
 
         self.sharding_annotations = NamedSharding(
             layout=np.arange(cluster.world_size()).reshape(
@@ -412,16 +411,6 @@ class VllmGeneration(GenerationInterface):
             use_unified_pg=needs_cross_node_parallelism,
         )
 
-        # Create worker builder for VllmGenerationWorker
-        if self.cfg["vllm_cfg"]["async_engine"]:
-            worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
-        else:
-            worker_cls = (
-                "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker"
-            )
-        worker_cls = resolve_generation_worker_cls(worker_cls, self.cfg)
-        if extension_fqn is not None:
-            worker_cls = extension_fqn
         # The exposed HTTP server's per-job bearer token. Generated once here so
         # every worker checks the same key, and kept on the instance so setup can
         # hand it to the NeMo-Gym model server as policy_api_key. Only the copy of
@@ -485,6 +474,7 @@ class VllmGeneration(GenerationInterface):
                 bundle_indices_list=node_bundle_indices,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             # Use standard worker group creation for non-parallel case
@@ -495,6 +485,7 @@ class VllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # Number of data parallel groups is the number of tied worker groups
@@ -1060,7 +1051,7 @@ class VllmGeneration(GenerationInterface):
         """Get vLLM engine metric deltas for the current window.
 
         Covers the speculative-decoding family plus the engine's token,
-        sequence-length and request-outcome series, all derived from the same
+        sequence-length, request-outcome, prefix-cache and preemption series, all derived from the same
         pair of snapshots so the wider coverage costs no extra RPC.
 
         Args:
@@ -1722,7 +1713,10 @@ class VllmGeneration(GenerationInterface):
         """One rollout through the frontend, sampled by the engine as natively."""
         # Local import: nemo_rl.experience pulls the rollout stack, which must not
         # become a load-time dependency of the generation backend.
-        from nemo_rl.experience.failures import GenerationUnavailable
+        from nemo_rl.experience.failures import (
+            GenerationUnavailable,
+            UnsupportedOutputCap,
+        )
         from nemo_rl.models.generation.dynamo.rollout_client import (
             post_rollout,
             rollout_payload,
@@ -1733,6 +1727,12 @@ class VllmGeneration(GenerationInterface):
             f"but received batch_size={data.size}. Please handle batching "
             "outside this method."
         )
+        if (data.get("max_new_tokens_for_sample") or [None])[0] is not None:
+            raise UnsupportedOutputCap(
+                "Per-sample max_new_tokens_for_sample caps are not supported "
+                "through the Dynamo frontend; set policy.generation.dynamo=false "
+                "to use them."
+            )
         verify_right_padding(data, pad_value=self.cfg["_pad_token_id"])
         input_length = int(data["input_lengths"][0].item())
         input_ids = data["input_ids"][0]

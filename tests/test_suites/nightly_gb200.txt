@@ -27,6 +27,7 @@ tests/test_suites/llm/grpo-nanov3-30BA3B-4n4g-megatron_generation-noncolocated-m
 tests/test_suites/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.sh
 
 # Zero train/generation KL (batch-invariant Megatron training + Megatron inference)
+tests/test_suites/llm/grpo-qwen3-30ba3b-1n4g-megatron_generation-colocated-zero-kl.sh
 tests/test_suites/llm/grpo-qwen3-30ba3b-2n4g-megatron_generation-noncolocated-zero-kl.sh
 tests/test_suites/llm/grpo-nanov3-30BA3B-2n4g-megatron_generation-noncolocated-zero-kl-mxfp8.sh
 
@@ -52,6 +53,7 @@ tests/test_suites/llm/grpo-moonlight-16ba3b-4n4g-megatron.sh
 # Quantized rollout smoke tests
 tests/test_suites/llm/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real.sh
 tests/test_suites/llm/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real.sh
+tests/test_suites/llm/distillation-qwen3-1.7b-1n4g-megatron-qa-nvfp4-real.sh
 tests/test_suites/llm/grpo-qwen3-30ba3b-4n4g-megatron-te-nvfp4-pertoken-quick.sh
 
 # Functional VLM run
@@ -79,6 +81,8 @@ tests/test_suites/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-megatron-single-contr
 tests/test_suites/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-megatron_generation-noncolocated-single-controller-async-lag4.sh
 tests/test_suites/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-megatron_generation-single-controller-async-lag4.sh
 tests/test_suites/llm/ppo-deepseek-r1-distill-qwen-7b-8n4g-megatron-noncolocated-async-single-controller.sh
+# Forest PPO on an MoE model with live expert-bias updates on the policy and critic
+tests/test_suites/llm/ppo-nanov3-30BA3B-3n4g-megatron-gym-single-controller-forest.sh
 
 #######
 # SFT #
@@ -134,3 +138,4 @@ tests/test_suites/llm/mopd-qwen3-1.7b-3n4g-megatron-pack-single-controller-fullv
 tests/test_suites/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-automodel-sglang.sh
 tests/test_suites/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-megatrontp1-sglang.sh
 tests/test_suites/llm/grpo-qwen2.5-math-1.5b-instruct-2n4g-megatrontp1-sglang-noncolocated.sh
+tests/test_suites/llm/grpo-qwen2.5-math-1.5b-instruct-2n4g-megatrontp1-sglang-noncolocated-single-controller.sh

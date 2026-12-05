@@ -356,6 +356,12 @@ class NixlStoreConfig(BaseModel, extra="allow"):
     debug_check_finite: bool = False
     ssd: NixlSsdConfig = Field(default_factory=NixlSsdConfig)
     nixl: NixlAgentConfig = Field(default_factory=NixlAgentConfig)
+    # Hold a cut of the units' blobs and write it after rollout dispatch resumes.
+    # After the capture the caller may put, update and clear keys: a cleared or
+    # replaced blob of the cut keeps its bytes until release().
+    async_checkpoint: bool = False
+    # RPC wait budget for each held-cut capture/persist/release operation.
+    checkpoint_io_timeout_s: Annotated[PositiveFloat, AllowInfNan(False)] = 600.0
 
 
 class DataPlaneConfig(TypedDict):
@@ -393,6 +399,7 @@ class DataPlaneConfig(TypedDict):
     mooncake_cpu: NotRequired[MooncakeCpuConfig]
     nixl: NotRequired[NixlStoreConfig]
     controller_address: NotRequired[str]
+    metrics_port: NotRequired[Annotated[int, Field(strict=True, ge=1024, le=65535)]]
     ack_timeout_ms: NotRequired[int]
     observability: NotRequired["ObservabilityConfig"]
 
@@ -543,30 +550,9 @@ class KVBatchMeta:
     def size(self) -> int:
         return len(self.sample_ids)
 
-    def stamp_tags(self, scalars: dict[str, "Sequence[Any]"]) -> None:
-        """Mirror per-row scalar columns onto :attr:`tags`.
-
-        Each entry in ``scalars`` is a length-``size`` sequence (list,
-        tensor, ndarray) whose elements are written to ``tags[i][name]``.
-        Initializes ``tags`` to a list of empty dicts if currently None.
-        """
-        n = self.size
-        if self.tags is None:
-            self.tags = [{} for _ in range(n)]
-        for name, values in scalars.items():
-            if len(values) != n:
-                raise ValueError(
-                    f"stamp_tags: {name!r} has {len(values)} values, expected {n}"
-                )
-            for i, v in enumerate(values):
-                self.tags[i][name] = v  # type: ignore[bad-specialization]
-
     # ── Pure-metadata transforms (no I/O) ──────────────────────────────
-    # Used by dynamic_sampling on the meta path: filter zero-std rows
-    # (subset), accumulate survivors across iterations (concat), trim
-    # an over-full cache to the training batch size (slice). Each
-    # returns a fresh KVBatchMeta — caller is responsible for clear_samples-
-    # ing any uids dropped from the working set.
+    # Each returns a fresh KVBatchMeta — caller is responsible for
+    # clear_samples-ing any uids dropped from the working set.
 
     def _replace(
         self,
@@ -874,15 +860,13 @@ class DataPlaneClient(ABC):
 
         Explicit form (``sample_ids=[...]``) drops exactly those uids and
         is the form callers should use whenever they have the meta in
-        hand — both sync GRPO callers (driver passes ``meta.sample_ids``)
-        and future async-RL data-loader actors that don't share a
-        process-local registry with the producer.
+        hand.
 
         Convenience form (``sample_ids=None``) drops "everything this
         process knows produced in this partition". Adapters implement
         this via a local registry populated by :meth:`put_samples`, with
         a fallback query to the underlying store. Useful for step-end
-        teardown when the caller is the producer (driver in sync GRPO).
+        teardown when the caller is the producer.
         Workers / loader actors that didn't produce the samples should
         pass explicit IDs — the ``None`` form may silently no-op for
         them, and adapters are expected to warn when that happens.

@@ -33,7 +33,10 @@ from nemo_rl.telemetry.instrumentation import (
     safe_set_span_attributes,
     setup_span,
 )
-from nemo_rl.utils.venvs import add_hf_modules_cache_to_pythonpath
+from nemo_rl.utils.venvs import (
+    add_hf_modules_cache_to_pythonpath,
+    driver_env_for_workers,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -444,7 +447,7 @@ def _init_ray(log_dir: Optional[str] = None) -> str:
 
     Any process env var that must reach every worker (e.g. a backend engine
     knob such as data_plane's) has to be set before this call, in the caller
-    — this function snapshots ``dict(os.environ)`` below into
+    — this function snapshots the driver's environment below into
     ``runtime_env["env_vars"]``, which is the only point such a setting
     becomes cluster-wide. See
     :func:`~nemo_rl.data_plane.factory.maybe_configure_data_plane_env`, which
@@ -460,7 +463,7 @@ def _init_ray(log_dir: Optional[str] = None) -> str:
     # Put Hugging Face's generated ``transformers_modules`` package on the
     # cluster-wide PYTHONPATH so trust_remote_code objects can be unpickled at
     # that boundary. This covers both V1 worker groups and direct V2/SC actors.
-    env_vars = add_hf_modules_cache_to_pythonpath(dict(os.environ))
+    env_vars = add_hf_modules_cache_to_pythonpath(driver_env_for_workers())
     env_vars.pop("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", None)
 
     runtime_env = {
@@ -567,6 +570,31 @@ def _get_gpu_id_info() -> tuple[int, str, int]:  # pragma: no cover
         if key == TOPO_RANK_KEY:
             topo_rank = int(val)
     return gpu_id, nvlink_domain, topo_rank
+
+
+@ray.remote(num_gpus=1)
+def _get_gpu_id() -> int | str:  # pragma: no cover
+    """Return the GPU id Ray assigned to the current task's bundle."""
+    return ray.get_gpu_ids()[0]
+
+
+def get_bundle_gpu_id(pg: PlacementGroup, bundle_index: int) -> int | str:
+    """Return the GPU id Ray assigned to one placement-group bundle.
+
+    Same probe as ``get_reordered_bundle``: a short task with a small GPU share (so it
+    also fits next to colocated workers) scheduled into the bundle. This is the id a
+    worker in that bundle gets from ``ray.get_gpu_ids()``.
+    """
+    return ray.get(
+        _get_gpu_id.options(
+            num_cpus=0,
+            num_gpus=0.01,
+            scheduling_strategy=PlacementGroupSchedulingStrategy(
+                placement_group=pg,
+                placement_group_bundle_index=bundle_index,
+            ),
+        ).remote()
+    )
 
 
 def get_reordered_bundle(
@@ -991,6 +1019,8 @@ class RayVirtualCluster:
             else DEFAULT_MASTER_PORT_RANGE_HIGH
         )
         self._allocated_master_ports: set[int] = set()
+        # Worker group whose workers sample nsys GPU metrics; see claim_gpu_metrics.
+        self._gpu_metrics_owner: Optional[str] = None
         self.segment_size = segment_size
         self.node_resource_constraints = node_resource_constraints
 
@@ -1256,6 +1286,26 @@ class RayVirtualCluster:
             f"Failed to find a unique master port after {max_retries} retries. "
             f"Already allocated ports: {self._allocated_master_ports}"
         )
+
+    def claim_gpu_metrics(
+        self, group_name: str, yields_shared_gpu: bool = False
+    ) -> bool:
+        """Whether this worker group samples nsys GPU metrics. One group per cluster does.
+
+        A yielding group (colocated generation) never claims shared GPUs; NeMo RL's
+        vLLM plugin applies the same rule to vLLM's internal TP workers.
+        """
+        if yields_shared_gpu and self.max_colocated_worker_groups > 1:
+            # Colocated generation: leave the shared GPUs to a training group.
+            return False
+        if self._gpu_metrics_owner in (None, group_name):
+            self._gpu_metrics_owner = group_name
+            return True
+        logger.info(
+            f"nsys GPU metrics for cluster {self.name} are in {self._gpu_metrics_owner}'s "
+            f"reports; {group_name}'s reports have none (only one process can sample a GPU)."
+        )
+        return False
 
     def _get_sorted_bundle_indices(self) -> Optional[list[int]]:
         """Gets the sorted bundle indices for the placement groups.

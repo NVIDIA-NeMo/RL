@@ -17,6 +17,7 @@ These run in the default L0 suite. Keep this module free of heavy imports
 (e.g. vllm) so the fast detector tests are not gated behind the nemo_gym extra.
 """
 
+import asyncio
 import copy
 import json
 import os
@@ -28,6 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+import ray.exceptions
 from omegaconf import DictConfig
 
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
@@ -42,6 +44,11 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     setup_nemo_gym_config,
     spinup_nemo_gym_actor,
+)
+from nemo_rl.environments.nemo_gym_multi_harness import (
+    EnvironmentServerInfo,
+    parse_multi_harness,
+    resolve_multi_harness,
 )
 
 
@@ -442,7 +449,10 @@ def _stub_gym_spinup(run_helper):
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("forest_training", [False, True])
-def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monkeypatch):
+@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo"])
+def test_spinup_passes_parent_resolution_to_gym(
+    forest_training, generation_backend, tmp_path, monkeypatch
+):
     from nemo_gym.token_id_capture.config import TokenIdCaptureConfig
 
     monkeypatch.setenv("NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN", "test-control")
@@ -455,9 +465,12 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
             "initial_global_config_dict": {},
             "token_capture": {
                 "enabled": True,
-                "forest_training": forest_training,
-                "selection_policy": "returned_history",
-                "generation_backend": "vllm",
+                "forest": {
+                    "enabled": forest_training,
+                    "selection_policy": "returned_history",
+                    "max_rows_per_rollout": None,
+                },
+                "generation_backend": generation_backend,
                 "capture_dir": str(tmp_path),
                 "control_auth_token": "test-control",
             },
@@ -478,6 +491,12 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
         "source_history" if forest_training else "fingerprint"
     )
     assert "framework_owned_context" not in config["token_id_capture"]
+
+    expected_system_suffix = forest_training and generation_backend == "vllm"
+    assert capture.allow_system_suffix is expected_system_suffix
+    assert (
+        "allow_system_suffix" in config["token_id_capture"]
+    ) is expected_system_suffix
 
 
 def test_spinup_stops_local_gym_servers_when_external_services_time_out():
@@ -609,6 +628,7 @@ def test_build_nemo_gym_config_router_replay_off_uses_default_dtype(
         {
             **token_capture,
             "capture_dir": "/capture/gym-instances/nemo_gym/replica-0",
+            "capture_root": "/capture",
         }
         if token_capture is not None
         else None
@@ -722,6 +742,7 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
     assert cfg["token_capture"] == {
         **token_capture,
         "capture_dir": "/tmp/cap/gym-instances/nemo_gym/replica-0",
+        "capture_root": "/tmp/cap",
     }
     assert token_capture == {"enabled": True, "capture_dir": "/tmp/cap"}
     assert cfg["checkpoint_instance"].instance_id == "nemo_gym/replica-0"
@@ -867,8 +888,19 @@ def _stub_gym_resolved_config(resolved):
     package = types.ModuleType("nemo_gym")
     module = types.ModuleType("nemo_gym.global_config")
     module.get_global_config_dict = MagicMock(return_value=resolved)
+    # Gym's attribution helper: the agent a server's agent_server names.
+    config_module = types.ModuleType("nemo_gym.config.global_config")
+    config_module.environment_server_attributed_agent = lambda server: (
+        server.get("agent_server") or {}
+    ).get("name")
     with patch.dict(
-        sys.modules, {"nemo_gym": package, "nemo_gym.global_config": module}
+        sys.modules,
+        {
+            "nemo_gym": package,
+            "nemo_gym.global_config": module,
+            "nemo_gym.config": types.ModuleType("nemo_gym.config"),
+            "nemo_gym.config.global_config": config_module,
+        },
     ):
         yield module.get_global_config_dict
 
@@ -1101,6 +1133,7 @@ class _FakeGymCluster:
         *,
         entries_by_index=None,
         environment_routes_by_index=None,
+        gym_configs_by_index=None,
         spinup_failures=None,
         spinup_timeouts=None,
         wedged_spinups=None,
@@ -1110,6 +1143,9 @@ class _FakeGymCluster:
     ):
         self.entries_by_index = entries_by_index or {}
         self.environment_routes_by_index = environment_routes_by_index or {}
+        # Each actor's resolved Gym config, which it describes its servers from.
+        self.gym_configs_by_index = gym_configs_by_index or {}
+        self.installed_routes = {}
         self.spinup_failures = spinup_failures or {}
         self.spinup_timeouts = set(spinup_timeouts or ())
         self.wedged_spinups = set(wedged_spinups or ())
@@ -1159,6 +1195,12 @@ class _FakeGymCluster:
                     "environment_routes",
                     index,
                 )
+                actor.describe_environment_servers.remote.side_effect = (
+                    lambda names, index=index: ("describe", index, tuple(names))
+                )
+                actor.set_multi_harness_routes.remote.side_effect = (
+                    lambda routes, index=index: ("install", index, routes)
+                )
                 self.actors.append(actor)
                 self.actor_options.append(option_kwargs)
                 self.actor_configs.append(config)
@@ -1177,6 +1219,17 @@ class _FakeGymCluster:
         if reference == "pg-ready":
             if self.pg_ready_error is not None:
                 raise self.pg_ready_error
+            return None
+        if reference[0] == "describe":
+            _, index, names = reference
+            config = self.gym_configs_by_index.get(index, {})
+            descriptions = {
+                name: _describe_fixture_server(name, config) for name in names
+            }
+            return {name: info for name, info in descriptions.items() if info}
+        if reference[0] == "install":
+            _, index, routes = reference
+            self.installed_routes[index] = routes
             return None
         kind, index = reference
         if kind == "spinup":
@@ -1441,6 +1494,8 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
         is True
     )
     assert token_capture["capture_dir"] == "/capture"
+    # The actor needs the run's root to clean up the layers above its own directory.
+    assert config["token_capture"]["capture_root"] == "/capture"
 
 
 @pytest.mark.nemo_gym
@@ -1503,25 +1558,48 @@ def test_checkpointing_leaves_the_callers_policy_model_untouched(detected_uv_dir
 
 
 @pytest.mark.parametrize("as_omegaconf", [False, True])
-def test_turn_recovery_rejects_typed_environment_servers(as_omegaconf):
-    """A typed environment server rejects the attempt-qualified ``<id>-a<N>``."""
+def test_turn_recovery_rejects_environment_servers_that_queue_episodes(as_omegaconf):
+    """A queued episode is invisible to Gym's checkpoint and cannot start while it is prepared."""
     from omegaconf import OmegaConf
 
-    relay = {
+    unlimited = {
         "policy_model": {"responses_api_models": {"vllm_model": {}}},
-        "env": {"environment_servers": {"legacy_agent": {"entrypoint": "app.py"}}},
+        "env": {
+            "environment_servers": {
+                "legacy_agent": {
+                    "entrypoint": "app.py",
+                    "max_concurrent_episodes": None,
+                }
+            }
+        },
+        "tool_env": {"environment_servers": {"single_agent_turn": {}}},
     }
-    typed = {
-        **relay,
-        "tool_env": {"environment_servers": {"single_agent_turn_legacy": {}}},
+    queued = {
+        **unlimited,
+        "tool_env": {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "max_concurrent_episodes": 4,
+                    "queue_timeout_seconds": 60,
+                }
+            }
+        },
+    }
+    queued_relay = {
+        **unlimited,
+        "env": {
+            "environment_servers": {"legacy_agent": {"max_concurrent_episodes": 2}}
+        },
     }
 
     def as_config(config):
         return OmegaConf.create(config) if as_omegaconf else config
 
-    nemo_gym_mod._reject_typed_environment_servers(as_config(relay))
-    with pytest.raises(ValueError, match="tool_env=single_agent_turn_legacy"):
-        nemo_gym_mod._reject_typed_environment_servers(as_config(typed))
+    nemo_gym_mod._reject_queued_environment_servers(as_config(unlimited))
+    with pytest.raises(ValueError, match="tool_env=single_agent_turn"):
+        nemo_gym_mod._reject_queued_environment_servers(as_config(queued))
+    with pytest.raises(ValueError, match="env=legacy_agent"):
+        nemo_gym_mod._reject_queued_environment_servers(as_config(queued_relay))
 
 
 def test_prefix_checkpointing_enables_generation_cuts_on_policy_model(
@@ -2583,3 +2661,541 @@ def test_shard_set_shutdown_releases_the_placement_group_once():
     assert kill.call_count == 4
     # Releasing a group twice raises; the second shutdown must not try.
     remove.assert_called_once_with(pg)
+
+
+def _gym_actor(remote):
+    """Stand in for a NemoGym actor handle whose health check call is ``remote``."""
+    return SimpleNamespace(health_check=SimpleNamespace(remote=remote))
+
+
+def _completed(_value=None):
+    """Return a future that holds a result, as a health check that passed does.
+
+    ``_value`` is ignored. It lets the caller record the call in the argument.
+    """
+    future: asyncio.Future = asyncio.get_event_loop().create_future()
+    future.set_result(None)
+    return future
+
+
+def _failed(error: BaseException):
+    """Return a future that holds ``error``, as a health check that raised does."""
+    future: asyncio.Future = asyncio.get_event_loop().create_future()
+    future.set_exception(error)
+    return future
+
+
+def test_an_unhealthy_actor_of_a_shard_set_is_named_by_its_instance_label():
+    """Each actor of the set is asked, and an unhealthy one is named by its label."""
+    asked = []
+    healthy = _gym_actor(lambda: _completed(asked.append("tools")))
+    unhealthy = _gym_actor(
+        lambda: _failed(RuntimeError("Process `search` finished unexpectedly!"))
+    )
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"tools": [healthy], "search": [unhealthy]}
+    )
+
+    problems = asyncio.run(shard_set.check_health(timeout_s=5.0))
+
+    assert len(problems) == 1, problems
+    assert "'nemo_gym' instance 'search' reported unhealthy" in problems[0]
+    assert "instance 'tools'" not in problems[0]
+    assert asked == ["tools"], "the healthy actor should have been asked too"
+
+
+def test_a_dead_gym_server_is_reported_in_one_line():
+    """Ray's task error holds the remote traceback and the dead server's output."""
+    cause = RuntimeError(
+        "Process `search` finished unexpectedly!\n"
+        "Process `search` stderr:\n" + "last output of the server\n" * 100
+    )
+    task_error = ray.exceptions.RayTaskError(
+        "health_check", "Traceback (most recent call last): ...", cause
+    ).as_instanceof_cause()
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"search": [_gym_actor(lambda: _failed(task_error))]}
+    )
+
+    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == [
+        "environment 'nemo_gym' instance 'search' reported unhealthy: "
+        "Process `search` finished unexpectedly!"
+    ]
+
+
+def test_a_dead_actor_is_reported_by_its_instance_label():
+    """A dead actor is reported like any other problem, not raised.
+
+    NemoGym actors are never restarted. Once one dies, every later call raises
+    Ray's ActorDiedError, which is not a RuntimeError. Raised out of the check,
+    it would end the run even under the stall watchdog's stall_action="warn".
+    """
+    dead = _gym_actor(lambda: _failed(ray.exceptions.ActorDiedError()))
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"search": [dead]})
+
+    problems = asyncio.run(shard_set.check_health(timeout_s=5.0))
+
+    assert len(problems) == 1, problems
+    assert "instance 'search' reported unhealthy" in problems[0]
+
+
+def test_a_shard_set_of_healthy_actors_reports_nothing():
+    """Every actor of the set is asked, and none of them is reported."""
+    asked = []
+    tools = _gym_actor(lambda: _completed(asked.append("tools")))
+    search = _gym_actor(lambda: _completed(asked.append("search")))
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"tools": [tools], "search": [search]}
+    )
+
+    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == []
+    assert set(asked) == {"tools", "search"}, (
+        "every actor of the shard set should have been asked"
+    )
+
+
+def test_a_silent_actor_of_a_shard_set_does_not_hide_the_other_actors():
+    """An actor that never answers is reported within its timeout, by its label.
+
+    The other replica of the shard is still asked, and the check returns.
+    """
+    never_resolves: list[asyncio.Future] = []
+
+    def _hang():
+        """Record and return a future that never completes."""
+        future: asyncio.Future = asyncio.get_event_loop().create_future()
+        never_resolves.append(future)
+        return future
+
+    asked = []
+    silent = _gym_actor(_hang)
+    answering = _gym_actor(lambda: _completed(asked.append("tools/1")))
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"tools": [silent, answering]})
+
+    # The outer bound fails the test instead of hanging it if the check ever
+    # waits for the silent actor without a timeout.
+    problems = asyncio.run(
+        asyncio.wait_for(shard_set.check_health(timeout_s=0.01), timeout=10.0)
+    )
+
+    assert len(problems) == 1, problems
+    assert (
+        "'nemo_gym' instance 'tools/0' did not answer its health check" in problems[0]
+    )
+    assert "tools/1" not in problems[0]
+    assert never_resolves, "the silent actor was never asked"
+    assert asked, "the actor after the silent one was never asked"
+
+
+def test_every_unhealthy_actor_of_a_shard_set_is_reported():
+    """One unhealthy actor does not hide the problem of another one.
+
+    The problems are listed in the order of the shard set. The order of the answers
+    is the opposite here: the second actor fails at once, and the first one only
+    runs into its timeout.
+    """
+    silent = _gym_actor(lambda: asyncio.get_event_loop().create_future())
+    failed = _gym_actor(
+        lambda: _failed(RuntimeError("Process `search` finished unexpectedly!"))
+    )
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"tools": [silent], "search": [failed]}
+    )
+
+    # The outer bound fails the test instead of hanging it if the check ever
+    # waits for the silent actor without a timeout.
+    problems = asyncio.run(
+        asyncio.wait_for(shard_set.check_health(timeout_s=0.01), timeout=10.0)
+    )
+
+    assert len(problems) == 2, problems
+    assert "instance 'tools' did not answer its health check" in problems[0]
+    assert "instance 'search' reported unhealthy" in problems[1]
+
+
+def test_the_actors_of_a_shard_set_are_asked_concurrently():
+    """Every actor is asked before the timeout of a silent one runs out.
+
+    Asked one after another, each silent actor would add a full timeout to the check.
+    """
+    asked = []
+
+    def _hang(label):
+        """Build a health check call that records ``label`` and never answers."""
+
+        def _remote():
+            """Record the call and return a future that never completes."""
+            asked.append(label)
+            return asyncio.get_event_loop().create_future()
+
+        return _remote
+
+    replicas = [_gym_actor(_hang("tools/0")), _gym_actor(_hang("tools/1"))]
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"tools": replicas})
+
+    async def _main():
+        """Start the check and return which actors were asked a moment later."""
+        # The timeout outlasts the test, so only a concurrent check reaches the
+        # second actor while the first one stays silent.
+        check = asyncio.ensure_future(shard_set.check_health(timeout_s=1000.0))
+        await asyncio.sleep(0.01)
+        asked_while_silent = list(asked)
+        check.cancel()
+        await asyncio.gather(check, return_exceptions=True)
+        return asked_while_silent
+
+    assert asyncio.run(_main()) == ["tools/0", "tools/1"]
+
+
+def test_silent_actors_of_a_shard_set_cost_one_timeout_together():
+    """However many actors stay silent, the check takes one timeout, not one each.
+
+    Asking every actor first and then waiting for each answer in turn passes the
+    test above, but adds a full timeout to the check for every silent actor.
+    """
+    replicas = [
+        _gym_actor(lambda: asyncio.get_event_loop().create_future()) for _ in range(3)
+    ]
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"tools": replicas})
+    timeout_s = 0.5
+
+    async def _timed_check():
+        """Run the check and return its problems and how long it took."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        # The outer bound fails the test when the check has no timeout of its own.
+        problems = await asyncio.wait_for(
+            shard_set.check_health(timeout_s=timeout_s), timeout=10.0
+        )
+        return problems, loop.time() - start
+
+    problems, elapsed = asyncio.run(_timed_check())
+    assert len(problems) == 3, problems
+    # One timeout for the three of them, with room for a slow machine. One
+    # timeout per actor would take three.
+    assert elapsed < 2 * timeout_s, f"three silent actors took {elapsed:.2f}s"
+
+
+_MULTI_HARNESS = {
+    "routes": {"swe": ["swe_opencode", "swe_pi"]},
+    "weights": {"oc": 2, "pi": 1},
+}
+# Agent names differ from their types: weights and labels use the names.
+_SWE_AGENTS = {"swe_opencode": ("oc", "opencode_agent"), "swe_pi": ("pi", "pi_agent")}
+
+
+def _swe_gym_config(*servers, pi_resources="swe_rebench"):
+    """A resolved Gym config holding the named swe servers and their agents."""
+    config = {}
+    for server in servers:
+        agent_name, agent_type = _SWE_AGENTS[server]
+        resources = pi_resources if server == "swe_pi" else "swe_rebench"
+        config[server] = {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "entrypoint": "app.py",
+                    "agent_server": {
+                        "type": "responses_api_agents",
+                        "name": agent_name,
+                    },
+                    "resources_server": {
+                        "type": "resources_servers",
+                        "name": resources,
+                    },
+                }
+            }
+        }
+        config[agent_name] = {
+            "responses_api_agents": {agent_type: {"entrypoint": "app.py"}}
+        }
+    return config
+
+
+def _describe_fixture_server(name, config):
+    """What a Gym actor reports for a fixture server; the real reader needs Gym."""
+    servers = (config.get(name) or {}).get("environment_servers")
+    if not servers:
+        return None
+    server_type, server = next(iter(servers.items()))
+    return EnvironmentServerInfo(
+        server_type=server_type,
+        agent=(server.get("agent_server") or {}).get("name"),
+        resources_server=(server.get("resources_server") or {}).get("name"),
+        tasksets=tuple(server.get("tasksets") or ())
+        if server_type == "harbor"
+        else None,
+    )
+
+
+def _resolved_routes(multi_harness=_MULTI_HARNESS):
+    gym_config = _swe_gym_config("swe_opencode", "swe_pi")
+    return resolve_multi_harness(
+        parse_multi_harness(multi_harness),
+        {name: _describe_fixture_server(name, gym_config) for name in _SWE_AGENTS},
+    )
+
+
+def _mixed_rows(group_id, generations=4):
+    return [
+        {
+            "task_id": {"taskset": "swe", "task_id": "1"},
+            "task_input": {},
+            "_ng_group_id": group_id,
+            "_ng_rollout_index": index,
+        }
+        for index in range(generations)
+    ]
+
+
+def _build(config):
+    return nemo_gym_mod.build_nemo_gym_actors(
+        config,
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        tokenizer=_TOKENIZER,
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+
+def test_build_nemo_gym_config_keeps_multi_harness_out_of_gyms_config(
+    detected_uv_dirs,
+):
+    cfg = build_nemo_gym_config(
+        _env_configs(multi_harness=_MULTI_HARNESS),
+        base_urls=[],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+    # Gym would read an unknown mapping as a server instance config.
+    assert "multi_harness" not in cfg["initial_global_config_dict"]
+
+
+def test_route_name_gives_every_generation_of_a_group_one_server():
+    routes = _resolved_routes()
+    gym_routes = {"math": "math_environment"}
+
+    chosen = set()
+    for i in range(50):
+        servers = {
+            nemo_gym_mod.get_nemo_gym_route_name(row, gym_routes, routes)
+            for row in _mixed_rows(f"group-{i}")
+        }
+        assert len(servers) == 1
+        chosen |= servers
+    assert chosen == {"swe_opencode", "swe_pi"}
+    math_row = {"task_id": {"taskset": "math", "task_id": "1"}, "task_input": {}}
+    assert (
+        nemo_gym_mod.get_nemo_gym_route_name(math_row, gym_routes, routes)
+        == "math_environment"
+    )
+    with pytest.raises(ValueError, match="prompt-group ID"):
+        nemo_gym_mod.get_nemo_gym_route_name(
+            {"task_id": {"taskset": "swe", "task_id": "1"}, "task_input": {}},
+            gym_routes,
+            routes,
+        )
+
+
+def test_pick_handle_for_group_sends_a_group_to_its_servers_shard():
+    routes = _resolved_routes()
+    shard_set = _sharded_set({"swe_opencode": "left", "swe_pi": "right"})
+    shard_set.multi_harness = routes
+
+    picked_shards = set()
+    for i in range(20):
+        group_id = f"group-{i}"
+        server = routes.select("swe", group_id).environment_server
+        expected = shard_set.route_to_shard[server]
+        assert (
+            shard_set.pick_handle_for_group(_mixed_rows(group_id))
+            is (shard_set.handles[expected][0])
+        )
+        picked_shards.add(expected)
+    assert picked_shards == {"left", "right"}
+
+
+def test_coverage_requires_every_server_a_group_can_use():
+    rows = [{"extra_env_info": json.dumps(_mixed_rows("group-0", 1)[0])}]
+    shard_set = _sharded_set({"swe_opencode": "left"})
+    shard_set.multi_harness = _resolved_routes()
+
+    with pytest.raises(nemo_gym_mod.ShardSetupError, match="swe_pi"):
+        nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": rows})
+
+    # Groups never go to a weight-0 agent's server.
+    shard_set.multi_harness = _resolved_routes(
+        {**_MULTI_HARNESS, "weights": {"oc": 1, "pi": 0}}
+    )
+    nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": rows})
+
+
+def test_stable_source_coverage_requires_every_server_a_group_can_use(tmp_path):
+    data_path = tmp_path / "gym.jsonl"
+    data_path.write_text(
+        json.dumps({"task_id": {"taskset": "swe", "task_id": "1"}, "task_input": {}})
+        + "\n"
+    )
+    source = nemo_gym_mod.NemoGymSourceIdentity.from_stat(
+        str(data_path.resolve()), data_path.stat()
+    )
+    rows = MagicMock()
+    dataset = SimpleNamespace(dataset=rows, agent_name_sources=frozenset({source}))
+    shard_set = _sharded_set({"swe_opencode": "left"})
+    shard_set.multi_harness = _resolved_routes()
+
+    with pytest.raises(nemo_gym_mod.ShardSetupError, match="swe_pi"):
+        nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": dataset})
+
+    shard_set = _sharded_set({"swe_opencode": "left", "swe_pi": "right"})
+    shard_set.multi_harness = _resolved_routes()
+    nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": dataset})
+    # Read from the source file, not by iterating the loaded rows.
+    rows.__iter__.assert_not_called()
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_actor_factory_installs_multi_harness_routes_on_every_actor(
+    detected_uv_dirs, sharded
+):
+    if sharded:
+        # Shard "judged" is actor 0; shard "tools" has replicas, actors 1 and 2.
+        entries = {
+            0: {"swe_opencode": ["environment_servers"]},
+            1: {"swe_pi": ["environment_servers"]},
+        }
+        gym_configs = {
+            0: _swe_gym_config("swe_opencode"),
+            1: _swe_gym_config("swe_pi"),
+        }
+        config = _shard_env_configs(multi_harness=_MULTI_HARNESS)
+    else:
+        entries = {
+            0: {
+                "swe_opencode": ["environment_servers"],
+                "swe_pi": ["environment_servers"],
+            }
+        }
+        gym_configs = {0: _swe_gym_config("swe_opencode", "swe_pi")}
+        config = _env_configs(multi_harness=_MULTI_HARNESS)
+    cluster = _FakeGymCluster(
+        entries_by_index=entries, gym_configs_by_index=gym_configs
+    )
+    with _patched_cluster(cluster):
+        shard_set = _build(config)
+        nemo_gym_mod.validate_dataset_agent_coverage(
+            shard_set,
+            {"train": [{"extra_env_info": json.dumps(_mixed_rows("group-0", 1)[0])}]},
+        )
+
+    expected = _resolved_routes()
+    assert shard_set.multi_harness == expected
+    assert cluster.installed_routes == dict.fromkeys(
+        range(len(cluster.actors)), expected
+    )
+    assert all(
+        "multi_harness" not in actor_config["initial_global_config_dict"]
+        for actor_config in cluster.actor_configs
+    )
+    if sharded:
+        assert shard_set.route_to_shard == {"swe_opencode": "judged", "swe_pi": "tools"}
+
+
+@pytest.mark.parametrize(
+    ("entries", "gym_config", "gym_routes", "weights", "error", "message"),
+    [
+        (
+            ["swe_opencode", "swe_pi"],
+            _swe_gym_config("swe_opencode", "swe_pi"),
+            {"swe": "swe_opencode"},
+            None,
+            nemo_gym_mod.ShardConfigError,
+            "in both environment_server_routes",
+        ),
+        (
+            ["swe_opencode"],
+            _swe_gym_config("swe_opencode"),
+            {},
+            None,
+            nemo_gym_mod.ShardSetupError,
+            r"not Environment Servers any Gym actor runs: \['swe_pi'\]",
+        ),
+        (
+            ["swe_opencode"],
+            _swe_gym_config("swe_opencode"),
+            {},
+            {"oc": 1, "pi": 0},
+            nemo_gym_mod.ShardSetupError,
+            r"not Environment Servers any Gym actor runs: \['swe_pi'\]",
+        ),
+        (
+            ["swe_opencode", "swe_pi"],
+            _swe_gym_config("swe_opencode", "swe_pi", pi_resources="scale_swe"),
+            {},
+            None,
+            ValueError,
+            "different resources servers",
+        ),
+    ],
+    ids=["in-both", "not-running", "weight-0-not-running", "different-verifiers"],
+)
+def test_actor_factory_cleans_up_after_refusing_multi_harness(
+    detected_uv_dirs, entries, gym_config, gym_routes, weights, error, message
+):
+    multi_harness = {**_MULTI_HARNESS, **({"weights": weights} if weights else {})}
+    cluster = _FakeGymCluster(
+        entries_by_index={0: dict.fromkeys(entries, ["environment_servers"])},
+        environment_routes_by_index={0: gym_routes},
+        gym_configs_by_index={0: gym_config},
+    )
+    with _patched_cluster(cluster):
+        with pytest.raises(error, match=message):
+            _build(_env_configs(multi_harness=multi_harness))
+
+    cluster.ray.kill.assert_called_once_with(cluster.actors[0])
+
+
+def test_sharded_factory_rejects_a_shard_override_of_multi_harness(detected_uv_dirs):
+    config = _shard_env_configs(
+        multi_harness=_MULTI_HARNESS,
+        shards=[
+            {"name": "judged", "config_paths": ["judge.yaml"]},
+            {
+                "name": "tools",
+                "config_paths": ["tools.yaml"],
+                "overrides": {"multi_harness": {"weights": {"oc": 1, "pi": 3}}},
+            },
+        ],
+    )
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        with pytest.raises(nemo_gym_mod.ShardConfigError, match="'tools' overrides"):
+            _build(config)
+
+    assert cluster.actors == []
+
+
+def test_actor_describes_its_servers_and_labels_rows_once_routes_are_installed():
+    routes = _resolved_routes()
+    actor = _spun_up_actor()
+    row = _mixed_rows("group-7", 1)[0]
+
+    with _stub_gym_resolved_config(
+        DictConfig(_swe_gym_config("swe_opencode", "swe_pi"))
+    ):
+        descriptions = actor.describe_environment_servers(
+            ["swe_opencode", "swe_pi", "oc", "missing"]
+        )
+
+    assert set(descriptions) == {"swe_opencode", "swe_pi"}
+    assert descriptions["swe_pi"].agent == "pi"
+    assert actor._selected_harness(row) is None
+    actor.set_multi_harness_routes(routes)
+    assert actor._selected_harness(row) == routes.select("swe", "group-7").harness
+    math_row = {"task_id": {"taskset": "math", "task_id": "1"}, "task_input": {}}
+    assert actor._selected_harness(math_row) is None
+    assert actor._selected_harness({"agent_ref": {"name": "agent"}}) is None

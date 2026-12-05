@@ -87,7 +87,6 @@ loss_fn:
   sequence_level_importance_ratios: false
   # global_token_mean (default) or sequence_mean.
   normalization: null
-  token_level_loss: null  # Deprecated true/false alias; do not set with normalization.
   force_on_policy_ratio: false
   seq_logprob_error_in_loss: false  # Supported by Megatron GRPO trainers and SingleController PPO (ppo_epochs=1).
   use_kl_in_reward: false  # No KL in reward (KL penalty is 0 anyway)
@@ -147,6 +146,7 @@ policy:
     activation_checkpointing: false
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1
     custom_parallel_plan: null
     lora_cfg:
       enabled: False
@@ -332,6 +332,8 @@ policy:
       flat_logprobs: false # Requires async_engine: true and expose_http_server: true. Store logprobs in vLLM's FlatLogprobs (not for requests asking for prompt logprobs); avoids long GC pauses on the generation actor under large backlogs
       packed_capture_logprobs: false # Text-only selected-token capture; requires flat_logprobs; each HTTP API server packs the requests it serves
       output_loop_yield_budget_ms: null # Requires async_engine: true. e.g. 20: make vLLM's output loops yield so refit/control calls are not starved under a backlog
+      expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
     vllm_kwargs: {}
     colocated:
       enabled: true
@@ -356,6 +358,15 @@ value:
   make_sequence_length_divisible_by: ${value.megatron_cfg.tensor_model_parallel_size}
   precision: "bfloat16"
 
+  # Privileged value: see docs/guides/ppo.md.
+  privileged_value:
+    # Only the SingleController entrypoint supports it; run_ppo.py rejects enabled: true.
+    enabled: false
+    max_total_tokens: 32768
+    # Built-in builders under nemo_rl.algorithms.ppo_utils: ground_truth_privilege_prefix
+    # and swe_privilege_prefix (the latter needs prefix_builder_kwargs.caps).
+    prefix_builder_fqn: nemo_rl.algorithms.ppo_utils.ground_truth_privilege_prefix.build_privilege_prefix
+
   reward_model_cfg:
     enabled: false
     reward_model_type: "regression"
@@ -372,6 +383,7 @@ value:
     activation_checkpointing: false
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1
     custom_parallel_plan: null
     lora_cfg:
       enabled: false
@@ -510,6 +522,7 @@ data:
 env:
   math:
     num_workers: 8
+    verifier_type: "math"
     math_verify_impl: "dapo_math_verify"
 
 logger:
