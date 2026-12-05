@@ -20,7 +20,15 @@ import enum
 import json
 import math
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Optional, Protocol
@@ -44,7 +52,15 @@ from nemo_rl.data_plane.schema import MASK_SAMPLE
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set
-from nemo_rl.environments.nemo_gym_task import get_nemo_gym_attribution_key
+from nemo_rl.environments.nemo_gym_multi_harness import (
+    HARNESS_RESULT_KEY,
+    MultiHarnessRoutes,
+    harness_metric_namespace,
+)
+from nemo_rl.environments.nemo_gym_task import (
+    get_nemo_gym_attribution_key,
+    is_nemo_gym_task,
+)
 from nemo_rl.experience.dynamic_sampling import (
     StepRewardStats,
     drain_step_reward_metrics,
@@ -60,18 +76,22 @@ from nemo_rl.experience.failures import (
     GymAdmissionClosed,
     GymRowFailure,
     GymTransportError,
+    RestoredHarnessChanged,
     RolloutDataFailure,
     RolloutFailure,
     RolloutRedispatchExhausted,
     RolloutTimeout,
+    UnsupportedOutputCap,
     classify_rollout_failure,
     is_terminal_gym_episode_failure,
 )
 from nemo_rl.experience.interfaces import (
+    FAILURE_KIND,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     Completion,
     PromptGroupRecord,
@@ -80,6 +100,7 @@ from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
+    PromptGroupRecoveryRecord,
     PromptGroupStatus,
     RecoveryGranularity,
     RolloutAttemptStatus,
@@ -97,11 +118,13 @@ from nemo_rl.experience.rollouts import (
     _EffortShapingMetrics,
     _find_routed_experts_template,
     _nemo_gym_group_metrics,
+    _output_caps,
     _tensorize_by_key,
     apply_reward_penalties,
     attach_static_multimodal_payload,
     calculate_rewards,
     compute_reward_penalty_metrics,
+    infra_failure_flags,
     nemo_gym_rollout_hit_max_tokens,
 )
 from nemo_rl.models.generation.interfaces import (
@@ -738,6 +761,9 @@ class AsyncRolloutImpl:
             if turn_count > 1 and VLLM_CONTENT_KEY in turn_native_generation_data:
                 turn_native_generation_data[VLLM_CONTENT_KEY] = None
 
+            output_caps = _output_caps(
+                [current_extra_env_info], self._policy_generation
+            )
             # Generate response for this sample using async generation.
             # A failure here must not be absorbed: returning a partial completion
             # would commit a zero-reward row that still counts toward this prompt
@@ -751,7 +777,10 @@ class AsyncRolloutImpl:
                     current_message_log,
                     current_stop_strings,
                     native_generation_data=turn_native_generation_data,
+                    output_caps=output_caps,
                 )
+            except UnsupportedOutputCap:
+                raise
             except Exception as e:
                 raise _classify_generation_failure(
                     e, prompt_idx=input_sample["idx"], traj_idx=traj_idx
@@ -879,6 +908,7 @@ class AsyncRolloutImpl:
         stop_strings: list[str] | None,
         *,
         native_generation_data: dict[str, Any] | None = None,
+        output_caps: list[int | None] | None = None,
     ) -> tuple[dict, torch.Tensor, dict[str, Any]]:
         """Generate a single-turn response for one sample.
 
@@ -909,6 +939,8 @@ class AsyncRolloutImpl:
             generation_input_data.update(
                 {key: [value] for key, value in native_generation_data.items()}
             )
+        if output_caps is not None:
+            generation_input_data["max_new_tokens_for_sample"] = output_caps
 
         # Generate response
         # TODO: update generate_async to return a single item directly
@@ -1111,7 +1143,8 @@ class AsyncNemoGymRolloutImpl:
             raise ValueError("next NeMo-Gym task index must be a non-negative integer")
         self._next_nemo_gym_task_index = value
 
-    def _take_nemo_gym_task_index(self) -> int:
+    def take_nemo_gym_task_index(self) -> int:
+        """Return a fresh Gym task index, one no earlier dispatch carried."""
         task_index = self._next_nemo_gym_task_index
         self._next_nemo_gym_task_index += 1
         return task_index
@@ -1140,6 +1173,7 @@ class AsyncNemoGymRolloutImpl:
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
+        task_indices: Optional[Mapping[int, int]] = None,
     ) -> PromptGroupRecord:
         """Run num_generations_per_prompt rollouts for one prompt.
 
@@ -1151,6 +1185,8 @@ class AsyncNemoGymRolloutImpl:
                 zero agent changes).
             dispatch_recorder: Recovery-ledger hooks that mark each submission
                 dispatched and unwind rows Gym refuses at checkpoint admission.
+            task_indices: The Gym task index of each generation index's row.
+                Without it, every row takes one fresh index.
 
         Returns:
             PromptGroupRecord with num_generations_per_prompt completions.
@@ -1161,7 +1197,10 @@ class AsyncNemoGymRolloutImpl:
 
         rollout_inputs = self._build_inputs(
             input_sample,
-            task_index=self._take_nemo_gym_task_index(),
+            task_index=(
+                self.take_nemo_gym_task_index() if task_indices is None else None
+            ),
+            task_indices=task_indices,
             rollout_ids=rollout_ids,
             generation_indices=generation_indices,
         )
@@ -1256,11 +1295,17 @@ class AsyncNemoGymRolloutImpl:
         self,
         input_sample: DatumSpec,
         *,
-        task_index: int,
+        task_index: Optional[int] = None,
+        task_indices: Optional[Mapping[int, int]] = None,
         rollout_ids: Optional[list[str]] = None,
         generation_indices: Optional[list[int]] = None,
     ) -> list[dict]:
-        """Build N row dicts from input_sample, applying generation config params."""
+        """Build N row dicts from input_sample, applying generation config params.
+
+        Rows take ``task_index``, or each its own entry of ``task_indices``.
+        """
+        if (task_index is None) == (task_indices is None):
+            raise ValueError("pass exactly one of task_index and task_indices")
         # Build a template row from the input_sample's extra_env_info, applying generation params.
         template_row: dict = copy.deepcopy(input_sample["extra_env_info"])  # type: ignore
         # One fresh ID per run_rollout attempt, shared by all sibling rows.
@@ -1269,7 +1314,12 @@ class AsyncNemoGymRolloutImpl:
         # ID would reuse an earlier attempt's key. Unlike the async collector,
         # this is NOT the prompt's dataloader position. Do not mutate the source
         # sample. Row-level redispatch reuses these rows and keeps the same ID.
+        # A row that continues a restored episode instead keeps the index it was
+        # first sent with (``task_indices``): Gym resumes the episode only for
+        # the task it recorded, whose ID a row without one takes from it.
         template_row[NEMO_GYM_TASK_INDEX_KEY] = task_index
+        # This path trains on every rollout it collects, so none skips capture.
+        template_row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
 
         # Gym applies these to the agent's model calls. A row-level max_seq_len limit
         # would mean "max new tokens", not "total sequence length", so none is set.
@@ -1305,9 +1355,13 @@ class AsyncNemoGymRolloutImpl:
             raise ValueError(
                 "generation_indices must be unique and within the prompt group"
             )
+        if task_indices is not None and set(indices) - set(task_indices):
+            raise ValueError("task_indices must cover every generation index")
         rows = []
         for i in indices:
             row = copy.deepcopy(template_row)
+            if task_indices is not None:
+                row[NEMO_GYM_TASK_INDEX_KEY] = task_indices[i]
             row["_rowidx"] = i
             row[NEMO_GYM_GROUP_ID_KEY] = group_id
             row[NEMO_GYM_GROUP_ATTEMPT_KEY] = group_attempt
@@ -1511,9 +1565,9 @@ class AsyncNemoGymRolloutImpl:
                 result["attribution_key"] = attribution_key
                 if "receipt" in result:
                     result["reward_checks"] = compute_reward_checks(
-                        result["full_result"],
                         inputs_by_rowidx[rowidx],
                         self._effort_config,
+                        text_checks=result["scored_text_checks"],
                     )
                     if self._length_penalty_config is not None:
                         result["reward_checks"] = replace(
@@ -1526,7 +1580,10 @@ class AsyncNemoGymRolloutImpl:
                             ),
                         )
                     result["reward_log_context"] = RewardLogContext(
-                        agent_name=_nemo_gym_metric_namespace(inputs_by_rowidx[rowidx]),
+                        agent_name=harness_metric_namespace(
+                            _nemo_gym_metric_namespace(inputs_by_rowidx[rowidx]),
+                            result["full_result"],
+                        ),
                         full_result_json=json.dumps(
                             {
                                 key: value
@@ -1555,8 +1612,13 @@ class AsyncNemoGymRolloutImpl:
                 if timing_metrics is not None:
                     env_timing_metrics = timing_metrics
 
+        consume_stream: (
+            Callable[[list[dict], int], Coroutine[Any, Any, None]] | None
+        ) = consume
+
         def submit(pending_rows: list[dict], refusal_streak: int = 0) -> None:
-            task = asyncio.create_task(consume(pending_rows, refusal_streak))
+            assert consume_stream is not None
+            task = asyncio.create_task(consume_stream(pending_rows, refusal_streak))
             streams.add(task)
             # A re-send can fail while the original stream is still blocked;
             # see its failure without waiting for that stream to end.
@@ -1571,12 +1633,27 @@ class AsyncNemoGymRolloutImpl:
         finally:
             # A failed stream or the group deadline must not leave a refused
             # row's re-send dispatching after the caller has moved on.
-            for task in streams:
-                task.cancel()
-            await asyncio.gather(*streams, return_exceptions=True)
+            try:
+                for task in streams:
+                    task.cancel()
+                await asyncio.gather(*streams, return_exceptions=True)
+            finally:
+                # The mutually recursive closures, and a failed task's traceback,
+                # otherwise retain receipt results until cyclic GC runs.
+                consume_stream = None
+                streams.clear()
+                while not finished.empty():
+                    finished.get_nowait()
+                task = None
 
         if row_failure is not None:
-            raise row_failure
+            # The closure cell would otherwise hold the raised error, whose
+            # traceback holds this frame.
+            failure, row_failure = row_failure, None
+            try:
+                raise failure
+            finally:
+                failure = None
         return env_timing_metrics
 
     async def _replace_unreturned_rows(
@@ -1839,11 +1916,16 @@ class AsyncNemoGymRolloutImpl:
                     completion.reward = reward
                     result["full_result"]["reward"] = reward
 
+        # One group runs on one harness, so its first result names it.
+        group_namespace = harness_metric_namespace(
+            _nemo_gym_metric_namespace(inputs[0]),
+            completed_results[0].get("full_result") if completed_results else None,
+        )
         # Compute rollout metrics.
         with timer.time(f"{timer_prefix}/compute_metrics"):
             rollout_metrics = self._compute_rollout_metrics(
                 completions,
-                _nemo_gym_metric_namespace(inputs[0]),
+                group_namespace,
                 full_results=[
                     result.get("full_result") or {} for result in completed_results
                 ],
@@ -1867,8 +1949,37 @@ class AsyncNemoGymRolloutImpl:
             label = shard_set.instance_label(handle)
             rollout_metrics[f"{timer_prefix}/routing/group_share/{label}"] = 0
         rollout_metrics[f"{timer_prefix}/routing/group_share/{instance_label}"] = 1
+        # 1 for this group's harness and 0 for the taskset's others; steps sum these.
+        routes, taskset = (
+            shard_set.multi_harness,
+            get_nemo_gym_attribution_key(inputs[0]),
+        )
+        if routes is not None and taskset is not None and routes.covers(taskset):
+            for agent in routes.agents_for(taskset):
+                rollout_metrics[
+                    f"{_nemo_gym_metric_namespace(inputs[0])}/{agent}/num_groups"
+                ] = 0
+        rollout_metrics[f"{group_namespace}/num_groups"] = 1
 
         return completions, prompt_message_log, rollout_metrics
+
+    def multi_harness_routes(self) -> MultiHarnessRoutes | None:
+        """Return the env.nemo_gym.multi_harness routes resolved at startup, if any."""
+        return as_nemo_gym_shard_set(self._task_to_env["nemo_gym"]).multi_harness
+
+    def metric_namespace_for_group(self, row: Mapping[str, Any], group_id: str) -> str:
+        """Name the metric namespace a group gets under the current routes.
+
+        This is the taskset, plus the agent the group runs for a multi-harness
+        taskset, as each finished row records it in its reward log context.
+        """
+        namespace = _nemo_gym_metric_namespace(row)
+        routes = self.multi_harness_routes()
+        taskset = get_nemo_gym_attribution_key(row)
+        if routes is None or taskset is None or not routes.covers(taskset):
+            return namespace
+        harness = routes.select(taskset, group_id).harness
+        return harness_metric_namespace(namespace, {HARNESS_RESULT_KEY: harness})
 
     def select_checkpoint_instance(self, input_sample: DatumSpec) -> str:
         """Choose and return the durable Gym actor identity for one prompt group."""
@@ -2166,6 +2277,35 @@ class AsyncNemoGymRolloutImpl:
         return rollout_metrics
 
 
+def _nemo_gym_task_indices(
+    record: PromptGroupRecoveryRecord,
+    generation_indices: Sequence[int],
+    impl: AsyncNemoGymRolloutImpl,
+) -> dict[int, int]:
+    """Choose the Gym task index each dispatched row carries.
+
+    An attempt that continues a restored Gym episode keeps the index it was
+    first sent with: Gym resumes the episode only for the task it recorded, and
+    a row without its own task ID takes that ID from the index. Every other row
+    shares one fresh index, so a restarted attempt never reuses keys the
+    attempt it replaces may have left in Gym.
+    """
+    fresh: Optional[int] = None
+    task_indices: dict[int, int] = {}
+    for index in generation_indices:
+        attempt = record.siblings[index].current_attempt
+        if (
+            attempt.environment_attempt > 0
+            and attempt.environment_task_index is not None
+        ):
+            task_indices[index] = attempt.environment_task_index
+            continue
+        if fresh is None:
+            fresh = impl.take_nemo_gym_task_index()
+        task_indices[index] = fresh
+    return task_indices
+
+
 @dataclass(frozen=True)
 class _LedgerDispatchRecorder:
     """Bind one prompt group's ledger attempts to its physical Gym submissions."""
@@ -2173,6 +2313,8 @@ class _LedgerDispatchRecorder:
     manager: RolloutManager
     group_id: str
     environment_instance_id: Optional[str]
+    # The Gym task index each generation index's row carries.
+    environment_task_indices: Optional[Mapping[int, int]] = None
 
     @asynccontextmanager
     async def submitting(
@@ -2197,6 +2339,7 @@ class _LedgerDispatchRecorder:
                         self.group_id,
                         generation_indices=reserved,
                         environment_instance_id=self.environment_instance_id,
+                        environment_task_indices=self.environment_task_indices,
                     )
 
             yield mark_dispatched
@@ -2249,6 +2392,7 @@ class RolloutManager:
         generation_config: Optional[GenerationConfig] = None,
         use_nemo_gym: bool = False,
         mask_env_flagged_samples: bool = True,
+        policy_failure_kinds: Collection[str] | None = None,
         reward_penalty_config: Optional[dict[str, Any]] = None,
         tq_buffer: Optional[TQReplayBuffer] = None,
         timeouts: Optional[RolloutTimeouts] = None,
@@ -2256,7 +2400,6 @@ class RolloutManager:
         effort_config: Optional[EffortLevelsConfig] = None,
         log_full_result_tables: bool = False,
         forest_training: bool = False,
-        execution_row_multiple: int = 1,
         filter_zero_variance_groups: bool = False,
         # Which rows vote in a group's reward statistics. Read only when the filter
         # above is on or a step's rewards are tallied; setup always passes the run's
@@ -2288,7 +2431,6 @@ class RolloutManager:
         # while a colocated engine is in training mode.
         self._request_deadlines = RequestDeadlineRegistry()
         self._forest_training = forest_training
-        self._execution_row_multiple = execution_row_multiple
         if forest_training and not use_nemo_gym:
             raise ValueError("forest training requires the NeMo-Gym rollout path")
 
@@ -2329,6 +2471,9 @@ class RolloutManager:
         self._tokenizer = tokenizer
         self._num_generations_per_prompt = num_generations_per_prompt
         self._rollout_recovery_config = rollout_recovery_config
+        # exclude_infra kinds for token-capture finalization and the zero-variance
+        # check (see rollouts.infra_failure_flags).
+        self._policy_failure_kinds = policy_failure_kinds
         self._tq_buffer = tq_buffer
         self._recovery_ledger = RolloutRecoveryLedger()
         self._data_plane_checkpoint_barrier: Optional[DataPlaneCheckpointBarrier] = None
@@ -2345,11 +2490,6 @@ class RolloutManager:
         # deliberately: the question it answers -- "is the fleet still answering
         # anyone?" -- is about the fleet, not about one prompt's history.
         self._consecutive_infra_drops: int = 0
-
-    @property
-    def execution_row_multiple(self) -> int:
-        """Return the resolved row divisibility used to publish forest groups."""
-        return self._execution_row_multiple
 
     @property
     def stats(self) -> RolloutStats:
@@ -2535,6 +2675,7 @@ class RolloutManager:
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
+        task_indices: Optional[Mapping[int, int]] = None,
     ) -> PromptGroupRecord:
         if rollout_ids is None:
             assert generation_indices is None
@@ -2542,8 +2683,14 @@ class RolloutManager:
             assert recovery_granularity is RecoveryGranularity.SIBLING
             assert environment_instance_id is None
             assert dispatch_recorder is None
+            assert task_indices is None
             # Legacy path: keep the impl call signature byte-identical.
             return await self._impl.run_rollout(input_sample)
+        # Only the Gym impl stamps task indices on its rows, so the native impl's
+        # signature stays as it was.
+        gym_task_indices = (
+            {} if task_indices is None else {"task_indices": task_indices}
+        )
         return await self._impl.run_rollout(
             input_sample,
             rollout_ids=rollout_ids,
@@ -2552,6 +2699,7 @@ class RolloutManager:
             recovery_granularity=recovery_granularity,
             environment_instance_id=environment_instance_id,
             dispatch_recorder=dispatch_recorder,
+            **gym_task_indices,
         )
 
     def _voting_rewards(self, record: PromptGroupRecord) -> list[float]:
@@ -2560,6 +2708,14 @@ class RolloutManager:
             record,
             masked_reward_policy=self._masked_reward_policy,
             overlong_filtering=self._overlong_filtering,
+            infra_failure=(
+                infra_failure_flags(
+                    (completion.env_extras for completion in record.completions),
+                    self._policy_failure_kinds,
+                ).tolist()
+                if self._policy_failure_kinds is not None
+                else None
+            ),
         )
 
     def _is_zero_variance_finalized(self, finalized: "FinalizedGroup") -> bool:
@@ -2798,6 +2954,8 @@ class RolloutManager:
                 # and would spend the rollout retry budget on the wrong subsystem.
                 if _contains_post_write_enrichment_error(error):
                     raise
+                if isinstance(error, UnsupportedOutputCap):
+                    raise
                 reason = type(error).__name__
 
                 if classify_rollout_failure(error) is FailureClass.INFRA:
@@ -2981,7 +3139,14 @@ class RolloutManager:
                     inflight_registry=inflight_registry,
                 )
             except Exception as error:
-                if isinstance(error, UnresolvedCaptureAcknowledgement):
+                if isinstance(
+                    error,
+                    (
+                        UnresolvedCaptureAcknowledgement,
+                        RestoredHarnessChanged,
+                        UnsupportedOutputCap,
+                    ),
+                ):
                     raise
                 reason = type(error).__name__
                 if classify_rollout_failure(error) is FailureClass.INFRA:
@@ -3042,6 +3207,70 @@ class RolloutManager:
         self._stats.skipped += 1
         return None
 
+    def multi_harness_routes_state(self) -> dict[str, Any] | None:
+        """Return the multi-harness routes this run resolved, as a checkpoint saves them."""
+        if not isinstance(self._impl, AsyncNemoGymRolloutImpl):
+            return None
+        routes = self._impl.multi_harness_routes()
+        return routes.to_state() if routes is not None else None
+
+    def require_unchanged_multi_harness(self, saved: dict[str, Any] | None) -> None:
+        """Refuse to restore rollouts saved under different multi-harness routes.
+
+        A restored group continues on the server its current routes pick, so
+        under changed routes a generation restored mid-episode would continue
+        its saved episode on a server that never ran it. Restore calls this
+        before it restores any group, whether its generations finished or not.
+        """
+        current = self.multi_harness_routes_state()
+        if saved != current:
+            raise RestoredHarnessChanged(
+                "env.nemo_gym.multi_harness differs from when the checkpoint was "
+                f"saved (saved routes {saved!r}, current routes {current!r}). To "
+                "resume, use the env.nemo_gym.multi_harness block and Gym agent "
+                "configs from when the checkpoint was saved."
+            )
+
+    def _require_unchanged_harness(
+        self, input_sample: DatumSpec, recovery_group: PromptGroupRecoveryRecord
+    ) -> None:
+        """Refuse to finish a restored group on a different agent.
+
+        A group's harness is recomputed from its ID, so it changes only when
+        ``env.nemo_gym.multi_harness`` or the Gym servers it lists changed
+        across a resume, which restore already refuses through the routes the
+        checkpoint saved. This second check compares the agent each sealed row
+        recorded in its reward log context: finishing the group on a different
+        one would train one GRPO group on two harnesses.
+        """
+        row = input_sample.get("extra_env_info")
+        if not isinstance(self._impl, AsyncNemoGymRolloutImpl) or not (
+            isinstance(row, Mapping) and is_nemo_gym_task(row)
+        ):
+            return
+        sealed = [
+            sibling.current_attempt
+            for sibling in recovery_group.siblings
+            if sibling.current_attempt.status == RolloutAttemptStatus.SEALED
+        ]
+        if not sealed:
+            return
+        expected = self._impl.metric_namespace_for_group(row, recovery_group.group_id)
+        for attempt in sealed:
+            context = attempt.reward_log_context
+            if context is None and expected == _nemo_gym_metric_namespace(row):
+                # A ledger without contexts; nothing to compare off multi-harness.
+                continue
+            recorded = context.agent_name if context is not None else None
+            if recorded != expected:
+                raise RestoredHarnessChanged(
+                    f"Restored prompt group {recovery_group.group_id!r} finished "
+                    f"generations on {recorded!r}, but the current configuration "
+                    f"runs the rest on {expected!r}. To resume, use the "
+                    "env.nemo_gym.multi_harness block and Gym agent configs from "
+                    "when the checkpoint was saved."
+                )
+
     async def _generate_for_finalization_attempt(
         self,
         input_sample: DatumSpec,
@@ -3053,6 +3282,9 @@ class RolloutManager:
         from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 
         assert self._tq_buffer is not None
+        self._require_unchanged_harness(
+            input_sample, self._recovery_ledger.get_group(recovery_group_id)
+        )
         async with self._recovery_mutation() as cut:
             recovery_group = self._recovery_ledger.get_group(recovery_group_id)
             if recovery_group.status == PromptGroupStatus.GENERATING:
@@ -3150,9 +3382,9 @@ class RolloutManager:
                 )
             # Read from the ledger: a row re-sent after a broken stream runs
             # under a fresh attempt, not the ID this dispatch started with.
-            expected_gate_rollout_id = self._recovery_ledger.get_group(
-                group_id
-            ).gate_rollout_id(generation_index)
+            expected_gate_rollout_id = self._recovery_ledger.current_gate_rollout_id(
+                group_id, generation_index
+            )
             if gate_rollout_id != expected_gate_rollout_id:
                 raise ValueError(
                     "streamed rollout identity mismatch: "
@@ -3166,6 +3398,9 @@ class RolloutManager:
                     f"expected={gate_rollout_id!r}"
                 )
             mask_sample = mask_sample_flagged(completion.env_extras)
+            failure_kind = (completion.env_extras or {}).get(FAILURE_KIND)
+            if not isinstance(failure_kind, str):
+                failure_kind = None
 
             if recovery_group.recovery_granularity is RecoveryGranularity.PROMPT_GROUP:
                 result = SiblingSealResult(
@@ -3177,6 +3412,7 @@ class RolloutManager:
                     attribution_key=attribution_key,
                     reward_checks=env_extras.get("ng_reward_checks"),
                     reward_log_context=env_extras.get("ng_reward_log_context"),
+                    failure_kind=failure_kind,
                     logical_selection=selection,
                 )
                 previous = pending_group_results.get(generation_index)
@@ -3211,6 +3447,7 @@ class RolloutManager:
                     attribution_key=attribution_key,
                     reward_checks=env_extras.get("ng_reward_checks"),
                     reward_log_context=env_extras.get("ng_reward_log_context"),
+                    failure_kind=failure_kind,
                     logical_selection=selection,
                 )
 
@@ -3222,12 +3459,17 @@ class RolloutManager:
             try:
                 if pending_indices:
                     dispatch_recorder: Optional[RolloutDispatchRecorder] = None
+                    task_indices: Optional[dict[int, int]] = None
                     if isinstance(self._impl, AsyncNemoGymRolloutImpl):
+                        task_indices = _nemo_gym_task_indices(
+                            recovery_group, pending_indices, self._impl
+                        )
                         # The Gym impl marks each submission once Ray accepts it.
                         dispatch_recorder = _LedgerDispatchRecorder(
                             manager=self,
                             group_id=group_id,
                             environment_instance_id=environment_instance_id,
+                            environment_task_indices=task_indices,
                         )
                     else:
                         async with self._recovery_mutation() as cut:
@@ -3245,6 +3487,7 @@ class RolloutManager:
                         recovery_granularity=recovery_group.recovery_granularity,
                         environment_instance_id=environment_instance_id,
                         dispatch_recorder=dispatch_recorder,
+                        task_indices=task_indices,
                     )
                     # A retry of only the unsealed siblings would under-report
                     # the group, so keep metrics only when every sibling ran.
@@ -3261,7 +3504,24 @@ class RolloutManager:
                 mask_sample,
                 reward_checks,
                 reward_log_contexts,
+                failure_kinds,
             ) = self._recovery_ledger.finalization_inputs(group_id)
+            infra_failure = (
+                tuple(
+                    infra_failure_flags(
+                        (
+                            {MASK_SAMPLE: masked, FAILURE_KIND: kind}
+                            for masked, kind in zip(mask_sample, failure_kinds)
+                        ),
+                        self._policy_failure_kinds,
+                    ).tolist()
+                )
+                if self._policy_failure_kinds is not None
+                else None
+            )
+            resolved_agent_name, attribution_key = (
+                self._recovery_ledger.finalization_routing(group_id)
+            )
             request = ReassemblyRequest(
                 group_id=group_id,
                 rollout_ids=tuple(physical_rollout_ids),
@@ -3273,6 +3533,7 @@ class RolloutManager:
                 fallback_weight_version=start_version,
                 prompt_idx=int(recovery_group.prompt_id),
                 mask_sample=tuple(mask_sample),
+                infra_failure=infra_failure,
                 loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
                 logical_selections=(
                     tuple(
@@ -3284,13 +3545,8 @@ class RolloutManager:
                     if self._forest_training
                     else None
                 ),
-                execution_row_multiple=self._execution_row_multiple,
-                resolved_agent_name=self._recovery_ledger.get_group(
-                    group_id
-                ).resolved_agent_name,
-                attribution_key=self._recovery_ledger.get_group(
-                    group_id
-                ).attribution_key,
+                resolved_agent_name=resolved_agent_name,
+                attribution_key=attribution_key,
             )
             assert_metadata_only(request)
             return request, rollout_metrics

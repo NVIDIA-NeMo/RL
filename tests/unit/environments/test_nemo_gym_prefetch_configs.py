@@ -40,6 +40,7 @@ Passing here does NOT mean the image build succeeds. Known gaps:
 import glob
 import importlib
 import os
+from collections.abc import Mapping
 
 import pytest
 from omegaconf import OmegaConf
@@ -163,18 +164,23 @@ def test_prefetch_config_composes_with_gym_parser(config_path):
     reference and ``_inherit_from`` source exists, no mandatory ``???`` value is
     left unset, and every agent has a declared environment server. ``offline``
     keeps the parse from probing ports or exporting environment variables.
+
+    The parser does not resolve a server's ``sandbox_provider`` name; Gym does
+    that only when the server starts. So this also resolves each one against
+    the merged config, the same way server startup does.
     """
     pytest.importorskip("nemo_gym")
     from nemo_gym.global_config import (
         GlobalConfigDictParser,
         GlobalConfigDictParserConfig,
     )
+    from nemo_gym.sandbox.config import resolve_provider_config
 
     nemo_gym_config = OmegaConf.to_container(load_config(config_path), resolve=True)[
         "env"
     ]["nemo_gym"]
     nemo_gym_config["error_on_agent_without_environment_server"] = True
-    GlobalConfigDictParser().parse(
+    merged = GlobalConfigDictParser().parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.create(nemo_gym_config),
             skip_load_from_cli=True,
@@ -182,6 +188,18 @@ def test_prefetch_config_composes_with_gym_parser(config_path):
             offline=True,
         )
     )
+    # Server blocks sit at <instance>.<server type>.<server name>.
+    for instance in merged.values():
+        if not isinstance(instance, Mapping):
+            continue
+        for servers in instance.values():
+            if not isinstance(servers, Mapping):
+                continue
+            for block in servers.values():
+                if isinstance(block, Mapping) and isinstance(
+                    block.get("sandbox_provider"), str
+                ):
+                    resolve_provider_config(block["sandbox_provider"], merged)
 
 
 @pytest.mark.parametrize(
