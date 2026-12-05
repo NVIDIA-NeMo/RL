@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise logical-owner GRPO and PPO through the actual SingleController stage."""
+"""Exercise Forest advantage estimators through the actual SingleController stage."""
 
 import asyncio
 import math
 from collections import defaultdict
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -28,7 +29,7 @@ from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
     GeneralizedAdvantageEstimator,
-    GRPOAdvantageEstimator,
+    create_advantage_estimator,
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
@@ -163,11 +164,19 @@ def _controller(
     ctrl._dp_client = _DataPlane(meta, data)
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._advantage_cfg = AdvantageConfig()
-    ctrl._advantage_estimator = GRPOAdvantageEstimator(
-        config.adv_estimator, ClippedPGLossConfig()
+    loss_cfg = ClippedPGLossConfig(**(loss or {}))
+    ctrl._advantage_estimator = create_advantage_estimator(
+        config.adv_estimator, loss_cfg
     )
     ctrl._algo_cfg = config
-    ctrl._master_config = SimpleNamespace(loss_fn=ClippedPGLossConfig(**(loss or {})))
+    ctrl._master_config = SimpleNamespace(
+        grpo=config,
+        loss_fn=loss_cfg,
+        policy={"generation": {"top_k": None, "top_p": 1.0}},
+        async_rl=SimpleNamespace(
+            log_full_train_data=False, debug_writer=DebugWriterConfig()
+        ),
+    )
     ctrl._policy_logprobs_required = policy_logprobs_required
     ctrl._reference_logprobs_required = False
     ctrl._teacher_logprobs_required = False
@@ -177,20 +186,12 @@ def _controller(
         or config.malformed_thinking_advantage is not None
     )
     ctrl._step_log_dict = defaultdict(list)
-    ctrl._advantage_stage_config = AdvantageStageConfig(
-        advantage=ctrl._advantage_cfg,
-        algo=config,
-        is_ppo=False,
+    # Use the controller/pool's actual estimator sharding and reduction settings.
+    # Only the optional forward-pass columns vary by fixture.
+    ctrl._advantage_stage_config = replace(
+        AdvantageStageConfig.from_master_config(ctrl._master_config),
         policy_logprobs_required=policy_logprobs_required,
         reference_logprobs_required=False,
-        teacher_logprobs_required=False,
-        opd_full_enabled=False,
-        message_level_advantage_penalties_enabled=ctrl._message_level_advantage_penalties_enabled,
-        shardable=True,
-        objective_reduction=make_objective_reduction(
-            ctrl._master_config.loss_fn.resolved_normalization
-        ),
-        train_data_dump_dir=None,
     )
     ctrl._advantage_computer = AdvantageComputer(
         ctrl._dp_client,
@@ -1246,3 +1247,143 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
     assert valid
     # Two prompt groups and two actors, yet one call over every row.
     assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
+
+
+def _forest_reinforce_pp_settings() -> tuple[dict, dict]:
+    return (
+        {
+            "adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": True},
+            "masked_reward_policy": "include",
+        },
+        {
+            "use_importance_sampling_correction": True,
+            "truncated_importance_sampling_type": "seq-mask-tis",
+            "truncated_importance_sampling_ratio_min": 0.999,
+            "truncated_importance_sampling_ratio": 1.002,
+            "force_on_policy_ratio": True,
+        },
+    )
+
+
+def test_forest_reinforce_plus_plus_matches_token_weighted_baseline_whitening() -> None:
+    """Reusing Reinforce++ with minus_baseline=True and owner action-token counts
+    produces exact parity with per-owner group-mean baseline followed by
+    eligible-token-weighted global whitening across multi-segment owners."""
+    grpo_cfg, loss_cfg = _forest_reinforce_pp_settings()
+    # Two prompt groups, 2 owners each, with unequal segment counts and token masks.
+    meta, data = _batch(
+        [("a", [(0.0, 3), (1.0, 1)]), ("b", [(0.0, 1), (3.0, 2)])], padding=True
+    )
+    # Vary per-row action tokens in token_mask[:, 1:] (2 columns: positions 1 and 2).
+    data["token_mask"] = torch.tensor(
+        [
+            [0.0, 1.0, 1.0],  # a/slot0 seg0 -> 2 tokens
+            [0.0, 1.0, 0.0],  # a/slot0 seg1 -> 1 token
+            [0.0, 1.0, 1.0],  # a/slot0 seg2 -> 2 tokens (owner total = 5)
+            [0.0, 1.0, 0.0],  # a/slot1 seg0 -> 1 token  (owner total = 1)
+            [0.0, 1.0, 1.0],  # b/slot0 seg0 -> 2 tokens (owner total = 2)
+            [0.0, 1.0, 1.0],  # b/slot1 seg0 -> 2 tokens
+            [0.0, 1.0, 0.0],  # b/slot1 seg1 -> 1 token  (owner total = 3)
+            [0.0, 1.0, 1.0],  # execution padding -> excluded
+        ]
+    )
+    # Mask owner b/slot0 (row 4): under masked_reward_policy="include" it still
+    # participates in group b's baseline ((0 + 3) / 2 = 1.5), has 0 eligible tokens
+    # for whitening, and receives advantage 0.
+    data["mask_sample"][4] = True
+
+    validate_forest_objective(GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg))
+    ctrl = _controller(meta, data, grpo=grpo_cfg, loss=loss_cfg)
+    assert not ctrl._advantage_stage_config.shardable
+
+    _, valid = asyncio.run(ctrl._advantage_stage(meta))
+    assert valid
+
+    # Reference token-expanded whitening over eligible tokens only:
+    # Owner deltas from group means:
+    #   a: mean=0.5 -> slot0=-0.5 (5 tokens), slot1=+0.5 (1 token)
+    #   b: mean=1.5 -> slot0=-1.5 (masked -> 0 tokens), slot1=+1.5 (3 tokens)
+    expanded = torch.tensor([-0.5] * 5 + [0.5] * 1 + [1.5] * 3, dtype=torch.float32)
+    ref_mean = expanded.mean()
+    ref_var = ((expanded - ref_mean) ** 2).mean()
+    ref_rstd = ref_var.clamp(min=1e-8).rsqrt()
+    expected_by_owner = {
+        ("a", 0): ((-0.5 - ref_mean) * ref_rstd).item(),
+        ("a", 1): ((0.5 - ref_mean) * ref_rstd).item(),
+        ("b", 0): 0.0,
+        ("b", 1): ((1.5 - ref_mean) * ref_rstd).item(),
+    }
+    for row, tag in enumerate(meta.tags):
+        exp = (
+            0.0
+            if tag["is_execution_padding"]
+            else expected_by_owner[(tag["dispatch_group_id"], tag["logical_slot"])]
+        )
+        torch.testing.assert_close(
+            data["advantages"][row], torch.full((3,), exp), rtol=1e-6, atol=1e-6
+        )
+
+
+def test_forest_reinforce_plus_plus_never_shards_across_actors() -> None:
+    grpo_cfg, loss_cfg = _forest_reinforce_pp_settings()
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)]), ("b", [(2.0, 1), (4.0, 2)])])
+    ctrl = _controller(meta, data, grpo=grpo_cfg, loss=loss_cfg)
+    assert not ctrl._advantage_stage_config.shardable
+    actors = [_InlineActor(ctrl._advantage_computer) for _ in range(2)]
+    ctrl._advantage_actors = actors
+    ctrl._available_advantage_actors = asyncio.Queue()
+    for actor in actors:
+        ctrl._available_advantage_actors.put_nowait(actor)
+    _, valid = asyncio.run(ctrl._advantage_stage(meta))
+    assert valid
+    assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
+
+
+@pytest.mark.parametrize(
+    "grpo_override,loss_override,expected_error",
+    [
+        (
+            {"adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": False}},
+            {},
+            "grpo.adv_estimator.minus_baseline",
+        ),
+        ({"masked_reward_policy": "exclude"}, {}, "grpo.masked_reward_policy"),
+        (
+            {},
+            {"use_importance_sampling_correction": False},
+            "loss_fn.use_importance_sampling_correction",
+        ),
+        (
+            {},
+            {"truncated_importance_sampling_type": "tis"},
+            "loss_fn.truncated_importance_sampling_type",
+        ),
+        (
+            {},
+            {
+                "truncated_importance_sampling_ratio_min": 2.0,
+                "truncated_importance_sampling_ratio": 1.0,
+            },
+            "loss_fn.truncated_importance_sampling_ratio_min/ratio",
+        ),
+        ({}, {"force_on_policy_ratio": False}, "loss_fn.force_on_policy_ratio"),
+        ({}, {"disable_ppo_ratio": True}, "loss_fn.disable_ppo_ratio"),
+        ({}, {"use_cispo": True}, "loss_fn.use_cispo"),
+        (
+            {},
+            {"use_on_policy_kl_approximation": True},
+            "loss_fn.use_on_policy_kl_approximation",
+        ),
+        ({}, {"use_kl_in_reward": True}, "loss_fn.use_kl_in_reward"),
+    ],
+)
+def test_forest_reinforce_plus_plus_objective_guards(
+    grpo_override, loss_override, expected_error
+) -> None:
+    grpo_cfg, loss_cfg = _forest_reinforce_pp_settings()
+    grpo_cfg = {**grpo_cfg, **grpo_override}
+    loss_cfg = {**loss_cfg, **loss_override}
+    with pytest.raises(ValueError, match=expected_error):
+        validate_forest_objective(
+            GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg)
+        )

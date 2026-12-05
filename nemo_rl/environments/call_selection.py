@@ -36,6 +36,10 @@ type SelectionPolicy = Callable[
 ]
 
 
+class NoAcceptedCapturedGenerationsError(ValueError):
+    """The returned trajectory accepted none of the captured calls."""
+
+
 def flatten_transition_snapshots(output: list[Any]) -> list[dict[str, Any]]:
     """Merge transition snapshots into one item list, keeping each item ID once."""
     items = []
@@ -268,7 +272,7 @@ def select_captured_calls(
     else:
         selected = referenced
     if not selected:
-        raise ValueError("No accepted captured generations")
+        raise NoAcceptedCapturedGenerationsError("No accepted captured generations")
     if len({record.model_call_id for record in selected}) != len(selected):
         raise ValueError("Accepted generations are duplicated")
     if terminal is not None and terminal not in selected:
