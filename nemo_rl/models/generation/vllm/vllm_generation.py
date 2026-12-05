@@ -218,6 +218,7 @@ class _TokenCaptureSetup:
     generation_cut_control_timeout_s: float | None
     prefix_write_max_rows: int
     prefix_write_max_tokens: int
+    prefix_writers: int
     prefix_read_max_rows: int
     invalidate_rewritten_history: bool
 
@@ -379,17 +380,15 @@ class VllmGeneration(GenerationInterface):
 
         assert_reload_refit_config_supported(self.cfg)
 
-        extension_fqn = self.cfg.get("worker_extension_cls_fqn")
-        if extension_fqn is not None and (
-            self.cfg.get("quant_cfg") is not None or self.cfg.get("real_quant")
-        ):
-            raise ValueError(
-                "worker_extension_cls_fqn cannot be combined with ModelOpt "
-                "quantization (quant_cfg or real_quant)"
+        if self.cfg["vllm_cfg"]["async_engine"]:
+            worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
+        else:
+            worker_cls = (
+                "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker"
             )
-        if extension_fqn is not None:
-            # Validate registration before allocating workers or placement groups.
-            get_actor_python_env(extension_fqn)
+        worker_cls = resolve_generation_worker_cls(worker_cls, self.cfg)
+        # Validate registration before allocating workers or placement groups.
+        get_actor_python_env(worker_cls)
 
         self.sharding_annotations = NamedSharding(
             layout=np.arange(cluster.world_size()).reshape(
@@ -414,16 +413,6 @@ class VllmGeneration(GenerationInterface):
             use_unified_pg=needs_cross_node_parallelism,
         )
 
-        # Create worker builder for VllmGenerationWorker
-        if self.cfg["vllm_cfg"]["async_engine"]:
-            worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
-        else:
-            worker_cls = (
-                "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker"
-            )
-        worker_cls = resolve_generation_worker_cls(worker_cls, self.cfg)
-        if extension_fqn is not None:
-            worker_cls = extension_fqn
         # The exposed HTTP server's per-job bearer token. Generated once here so
         # every worker checks the same key, and kept on the instance so setup can
         # hand it to the NeMo-Gym model server as policy_api_key. Only the copy of
@@ -487,6 +476,7 @@ class VllmGeneration(GenerationInterface):
                 bundle_indices_list=node_bundle_indices,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             # Use standard worker group creation for non-parallel case
@@ -497,6 +487,7 @@ class VllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # Number of data parallel groups is the number of tied worker groups
@@ -925,6 +916,7 @@ class VllmGeneration(GenerationInterface):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
         invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
@@ -952,6 +944,7 @@ class VllmGeneration(GenerationInterface):
             generation_cut_control_timeout_s,
             prefix_write_max_rows,
             prefix_write_max_tokens,
+            prefix_writers,
             prefix_read_max_rows,
             invalidate_rewritten_history,
         )

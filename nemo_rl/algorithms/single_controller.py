@@ -145,6 +145,10 @@ from nemo_rl.algorithms.single_controller_utils.setup import (
     _maybe_restore_native_data_plane_checkpoint,
     _register_single_controller_partitions,
 )
+from nemo_rl.algorithms.single_controller_utils.simulator import (
+    SimulatorConfig,
+    simulate_train_step,
+)
 from nemo_rl.algorithms.single_controller_utils.step_assembly import (
     ShortfallCredit,
     StepAssembler,
@@ -176,8 +180,10 @@ from nemo_rl.data_plane.observability import (
 )
 from nemo_rl.data_plane.schema import (
     DP_CALIB_INPUT_FIELDS,
+    DP_VALUE_TRAIN_FIELDS,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
+    ROUTER_EXCLUDED_ROWS,
     has_logical_owners,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -358,6 +364,11 @@ class SingleControllerActor:
     # rather than raising out of the training loop.
     _tracer: Any = None
 
+    # Same again: the train pump asks whether the run is simulated on every
+    # step, and ``None`` is the training-run answer, so a controller built
+    # without __init__ (the test stubs) trains rather than raises.
+    _simulator: Optional[SimulatorConfig] = None
+
     # Privileged value prefix cache, declared on the class for the same
     # reason: an instance built without __init__ runs with a blind critic.
     _privilege_store: Optional[PrivilegePrefixStore] = None
@@ -433,6 +444,13 @@ class SingleControllerActor:
         self._reference_logprobs_required = stage_cfg.reference_logprobs_required
         self._teacher_logprobs_required = stage_cfg.teacher_logprobs_required
         self._train_fields = stage_cfg.train_fields(master_config)
+        # Workers mask these rows out of expert-bias statistics only when fetched.
+        self._forest_train_fields: tuple[str, ...] = (
+            (ROUTER_EXCLUDED_ROWS,)
+            if master_config.token_capture.forest.enabled
+            else ()
+        )
+        self._train_fields += self._forest_train_fields
         self._forest_step_row_multiple = actor_args.forest_step_row_multiple
         self._dp_client = actor_args.dp_client
         self._dp_backend = master_config.data_plane["backend"]
@@ -506,6 +524,10 @@ class SingleControllerActor:
         self._value: Optional[TQValue] = getattr(actor_args, "value_handle", None)
         self._dataloader = actor_args.dataloader
         self._weight_synchronizer = actor_args.weight_synchronizer
+        # None selects the ordinary training path.
+        self._simulator: Optional[SimulatorConfig] = getattr(
+            actor_args, "simulator", None
+        )
         self._advantage_estimator = actor_args.advantage_estimator
         # Built driver-side so the actors attach their TQ clients before this
         # process configures checkpoint participants. Empty means the stage runs
@@ -851,6 +873,14 @@ class SingleControllerActor:
             f"weight_sync={type(self._weight_synchronizer).__name__}",
             flush=True,
         )
+        if self._simulator is not None:
+            print(
+                f"SingleControllerActor: simulator mode={self._simulator.mode} "
+                f"train_backend={self._simulator.train_backend} "
+                f"train_time_s={self._simulator.train_time_s} "
+                f"refit_time_s={self._simulator.refit_time_s}",
+                flush=True,
+            )
 
     # ── public API ─────────────────────────────────────────────────────────
     async def run(self) -> dict[str, Any]:
@@ -2826,11 +2856,18 @@ class SingleControllerActor:
         run. For the first N steps 5b still trains the critic every step, but policy
         training and refit are skipped. The trainer version still advances, and the
         sampler's lookahead is widened while the policy is frozen.
+
+        A simulator run with the no-op trainer consumes each selected chunk as it
+        is: 2b, 2c and 3 are skipped, and 5a is the simulated hold. Selection,
+        cleanup, the version advance and the refit are the same code.
         """
         policy_training_start_step = (
             self._algo_cfg.policy_training_start_step if self._is_ppo else 0
         )
         forest_training = self._master_config.token_capture.forest.enabled
+        no_op_trainer = (
+            self._simulator is not None and self._simulator.uses_no_op_trainer
+        )
         selection_kwargs = (
             {
                 "group_multiple": self._ppo_group_multiple,
@@ -2864,6 +2901,9 @@ class SingleControllerActor:
             step_has_valid_training_tokens = False
             early_refit_done = False
             aborted_stale_inflight_groups = 0
+            # Simulator runs only: the held train step and its idle-skipped part.
+            simulated_train_s = 0.0
+            simulated_idle_skipped_s = 0.0
             # Always True off the PPO path: the start step is pinned to 0 there.
             is_policy_training_step = self._train_steps >= policy_training_start_step
             policy_logprobs_required = self._policy_logprobs_required or (
@@ -3202,7 +3242,9 @@ class SingleControllerActor:
                                 )
 
                     # Compute prev_logprobs / ref_logprobs
-                    if policy_logprobs_required or self._reference_logprobs_required:
+                    if not no_op_trainer and (
+                        policy_logprobs_required or self._reference_logprobs_required
+                    ):
                         with (
                             self._timer.time("logprob_inference_prep"),
                             managed_span(
@@ -3239,21 +3281,25 @@ class SingleControllerActor:
                                     train_meta,
                                 )
                     # Compute advantages
-                    with (
-                        self._timer.time("advantage_calculation"),
-                        managed_span(
-                            RLSpanGroup.ADVANTAGE,
-                            "rl.sc.advantage_calculation",
-                            tracer=self._tracer,
-                        ),
-                    ):
-                        (
-                            train_meta,
-                            has_valid_training_tokens,
-                        ) = await self._advantage_stage(
-                            train_meta,
-                            policy_logprobs_required=policy_logprobs_required,
-                        )
+                    if no_op_trainer:
+                        # The stand-in consumes the selected groups without training on them.
+                        has_valid_training_tokens = False
+                    else:
+                        with (
+                            self._timer.time("advantage_calculation"),
+                            managed_span(
+                                RLSpanGroup.ADVANTAGE,
+                                "rl.sc.advantage_calculation",
+                                tracer=self._tracer,
+                            ),
+                        ):
+                            (
+                                train_meta,
+                                has_valid_training_tokens,
+                            ) = await self._advantage_stage(
+                                train_meta,
+                                policy_logprobs_required=policy_logprobs_required,
+                            )
                     if forest_training:
                         # The advantage stage has verified every owner/segment.
                         # Count those owners, not the physical rows or sampler tally.
@@ -3302,7 +3348,7 @@ class SingleControllerActor:
                     # policy resident until every actor epoch has completed.
                     # TODO(#2625): value_result, policy_result only record the last epoch's metrics.
                     # That matches ppo.py for the losses; total_flops is additive and undercounted.
-                    if is_policy_training_step:
+                    if is_policy_training_step and not no_op_trainer:
                         if (
                             self._is_ppo
                             and groups_dispatched == 0
@@ -3605,7 +3651,7 @@ class SingleControllerActor:
                             num_epochs=self._critic_ppo_epochs,
                         )
                 else:
-                    if not step_open:
+                    if not no_op_trainer and not step_open:
                         raise RuntimeError(
                             "SingleController has no valid response tokens after "
                             "filtering. Check seq_logprob_error_threshold, "
@@ -3621,9 +3667,22 @@ class SingleControllerActor:
                             tracer=self._tracer,
                         ),
                     ):
-                        policy_result = await asyncio.to_thread(
-                            self._trainer.finish_train_step
-                        )
+                        if no_op_trainer:
+                            assert self._simulator is not None
+                            (
+                                simulated_train_s,
+                                simulated_idle_skipped_s,
+                            ) = await simulate_train_step(
+                                self._simulator.train_time_s,
+                                lambda: (
+                                    self._inflight_rollouts == 0
+                                    and not self._dispatched_rollouts
+                                ),
+                            )
+                        else:
+                            policy_result = await asyncio.to_thread(
+                                self._trainer.finish_train_step
+                            )
                     await self._rollout_snapshots.begin_optimizer_commit(
                         drain_snapshot=False
                     )
@@ -3886,6 +3945,15 @@ class SingleControllerActor:
                         "promoted_prompt_groups": promoted_prompt_groups,
                     }
                 )
+                if no_op_trainer:
+                    # Where policy.train() would have run, and how much of that
+                    # hold was skipped because no rollout was left to overlap with.
+                    step_metrics.update(
+                        {
+                            "simulated_train_time_s": simulated_train_s,
+                            "simulated_train_idle_skipped_s": simulated_idle_skipped_s,
+                        }
+                    )
                 # Include pre-filter rewards so uniform-group filtering cannot hide policy progress.
                 reward_metrics = self._rollout_manager.drain_step_reward_metrics(
                     version_during_step
@@ -4308,6 +4376,8 @@ class SingleControllerActor:
         Only ever called for a CONFIRMED actor death. A frozen rank never produces one, so
         its deadline still fires and still ends the run attributably.
         """
+        if self._simulator is not None and self._simulator.uses_no_op_trainer:
+            return
         try:
             for worker in self._trainer.worker_group.workers:
                 worker.stand_down_refit_watchdog.remote()
@@ -5420,6 +5490,7 @@ class SingleControllerActor:
         # Forest steps carry a variable number of physical rows; the critic
         # takes all of them as one optimizer step, like the policy.
         gbs = sum(m.size for m in metas) if has_logical_owners(metas[0]) else None
+        train_fields = (*DP_VALUE_TRAIN_FIELDS, *self._forest_train_fields)
         result: dict[str, Any] | None = None
         if self._algo_cfg.value_training_mode == "whole_batch":
             full_meta = metas[0].concat(*metas[1:])
@@ -5434,6 +5505,7 @@ class SingleControllerActor:
                     full_meta,
                     value_loss_fn,
                     gbs=gbs,
+                    train_fields=train_fields,
                     privilege_prefixes=privilege_prefixes,
                 )
         else:
