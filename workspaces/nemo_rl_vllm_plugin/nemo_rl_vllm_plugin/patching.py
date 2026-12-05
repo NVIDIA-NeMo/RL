@@ -30,6 +30,8 @@ ORIGINAL_ATTR = "__nemo_rl_vllm_plugin_original__"
 _WRAPPER_ATTR = "__nemo_rl_vllm_plugin_wrapper__"
 # Set on every function rewrite() installs; holds its edited source.
 _SOURCE_ATTR = "__nemo_rl_vllm_plugin_source__"
+# Set on every function rewrite() installs; holds the edits it carries.
+_EDITS_ATTR = "__nemo_rl_vllm_plugin_edits__"
 # Appended to the file name of rewritten code, so a traceback shows it was rewritten.
 _FILENAME_SUFFIX = " (rewritten by nemo-rl-vllm-plugin)"
 
@@ -88,22 +90,17 @@ def rewritten_source(function: Callable[..., Any]) -> str:
     return source
 
 
-def _apply_edits(
-    source: str, edits: Sequence[tuple[str, str]], where: str
-) -> str | None:
-    """Return ``source`` with every edit applied, or None if all were already applied."""
-    changed = False
+def _apply_edits(source: str, edits: Sequence[tuple[str, str]], where: str) -> str:
+    """Return ``source`` with every edit applied; each ``old`` must appear exactly once."""
     for old, new in edits:
-        if source.count(old) == 1:
-            source = source.replace(old, new, 1)
-            changed = True
-        elif new not in source:
+        count = source.count(old)
+        if count != 1:
             raise RuntimeError(
-                f"The text to replace in {where} appears {source.count(old)} times, not "
-                "once; vLLM changed. Update or delete the nemo-rl-vllm-plugin rewrite:\n"
-                f"{old}"
+                f"The text to replace in {where} appears {count} times, not once; vLLM "
+                f"changed. Update or delete the nemo-rl-vllm-plugin rewrite:\n{old}"
             )
-    return source if changed else None
+        source = source.replace(old, new, 1)
+    return source
 
 
 def _compile_function(
@@ -176,7 +173,7 @@ def rewrite(owner: Any, name: str, edits: Sequence[tuple[str, str]]) -> bool:
     edit replaces text that must appear exactly once. Nothing on disk changes, and it
     works whatever was imported first: the live function on ``owner`` is replaced.
     Several rewrites of one function stack: each starts from the previous one's source.
-    An edit whose ``new`` text is already there is skipped, so a second call is a no-op.
+    The function remembers the edits it carries, so a second call is a no-op.
 
     Args:
         owner: The class or module that holds the function.
@@ -196,13 +193,16 @@ def rewrite(owner: Any, name: str, edits: Sequence[tuple[str, str]]) -> bool:
     ).__code__.co_filename.endswith(_FILENAME_SUFFIX):
         # A closure made by a function rewrite() already edited: it has the edits.
         return False
-    where = f"{getattr(owner, '__qualname__', owner.__name__)}.{name}"
-    source = _apply_edits(rewritten_source(current), edits, where)
-    if source is None:
+    applied = getattr(current, _EDITS_ATTR, ())
+    pending = [edit for edit in edits if edit not in applied]
+    if not pending:
         return False
+    where = f"{getattr(owner, '__qualname__', owner.__name__)}.{name}"
+    source = _apply_edits(rewritten_source(current), pending, where)
     original = getattr(current, ORIGINAL_ATTR, current)
     function = _compile_function(source, name=name, owner=owner, original=current)
     setattr(function, _SOURCE_ATTR, source)
+    setattr(function, _EDITS_ATTR, (*applied, *pending))
     setattr(function, ORIGINAL_ATTR, original)
     setattr(owner, name, function)
     return True

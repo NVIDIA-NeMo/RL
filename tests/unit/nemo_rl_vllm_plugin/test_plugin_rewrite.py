@@ -159,3 +159,12 @@ def test_traceback_points_at_vllms_line(sample):
         .index('        raise ValueError("boom")')
         + 1
     )
+
+
+def test_edit_that_keeps_its_old_text_applies_once(sample):
+    """An insertion whose new text starts with the old text (RADIO's native-name
+    loader) still finds the old text after it applies; it must not apply again."""
+    edits = [("return v * 2\n", "return v * 2\n\n\ndef helper():\n    return 0\n")]
+    assert rewrite(sample, "scale", edits) is True
+    assert rewrite(sample, "scale", edits) is False
+    assert sample.scale(3) == 6
