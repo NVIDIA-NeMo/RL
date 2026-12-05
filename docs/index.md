@@ -177,7 +177,7 @@ Parameter-efficient fine-tuning with LoRA: backend support, Automodel vs Megatro
 Extend a model's context window with YaRN RoPE scaling on the Megatron backend for SFT, GRPO, and other workflows.
 :::
 
-:::{grid-item-card} {octicon}`git-compare` Cross-Tokenizer Distillation
+:::{grid-item-card} {octicon}`git-compare` Cross-Tokenizer Off-Policy Distillation
 :link: guides/cross-tokenizer-distillation
 :link-type: doc
 

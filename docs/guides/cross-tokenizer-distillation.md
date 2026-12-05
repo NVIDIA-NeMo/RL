@@ -1,4 +1,4 @@
-# Cross-Tokenizer Distillation
+# Cross-Tokenizer Off-Policy Distillation
 
 NeMo RL supports off-policy distillation between a student and a teacher that **do not share a tokenizer** — for example, distilling a Qwen3-4B teacher into a Llama-3.2-1B student. The two models split the same text into different tokens, so their next-token distributions cover different vocabularies and cannot be compared directly.
 
@@ -13,7 +13,7 @@ Tokenizer vocabularies overlap only partially. The table below reports the pairw
 | OLMo2-8B-SuperBPE-t160k | 0.4215 | 0.4103 | 0.4980 | 0.4918 | 1.0000 | 0.3657 |
 | gpt-oss-20b | 0.7591 | 0.6462 | 0.7977 | 0.6545 | 0.3657 | 1.0000 |
 
-## X-Token
+## Projection-based distillation (X-Token)
 
 X-Token handles the vocabulary mismatch by routing student logits through a precomputed projection matrix. This section explains how to:
 
