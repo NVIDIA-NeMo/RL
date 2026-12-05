@@ -72,10 +72,10 @@ class IPCWeightSynchronizer(WeightSynchronizer):
         timer: Optional[Timer] = None,
         kv_scales: Optional[dict[str, float]] = None,
     ) -> None:
+        self._stale = True
         self._policy.offload_before_refit()
         self._generation.prepare_for_generation(tags=["weights"])
 
-        sync_succeeded = False
         try:
             timer_context = (
                 timer.time("prepare_for_generation/transfer_and_update_weights")
@@ -100,12 +100,15 @@ class IPCWeightSynchronizer(WeightSynchronizer):
                         "Weight transfer failed during IPC/ZMQ sync. "
                         "This often indicates an issue with cuda-ipc or the vLLM worker."
                     )
-            sync_succeeded = True
         finally:
             self._policy.offload_after_refit()
-            self._generation.prepare_for_generation(tags=["kv_cache"])
+            generation_ready = self._generation.prepare_for_generation(
+                tags=["kv_cache"]
+            )
 
-        self._stale = not sync_succeeded
+        if not generation_ready:
+            raise RuntimeError("Preparing the KV cache after weight refit failed")
+        self._stale = False
 
     @property
     def is_stale(self) -> bool:
