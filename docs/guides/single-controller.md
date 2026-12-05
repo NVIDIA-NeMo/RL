@@ -320,6 +320,42 @@ Native TQ save/load works with `data_plane.backend: "simple"`, `"mooncake_cpu"` 
 
 All SC async-RL runtime knobs live under `async_rl:` in the master config. The most important choice is the `sampler`, which sets the staleness policy shared by the rollout pump (how far it may run ahead) and the train pump (which groups it may consume).
 
+### Adaptive rollout concurrency
+
+With the `windowed` sampler, `async_rl.adaptive_inflight` adjusts the number of prompt groups generating concurrently after each policy optimizer update. The fixed `max_inflight_prompts` controls runs that omit this block.
+
+```yaml
+async_rl:
+  sampler:
+    name: windowed
+    max_staleness_versions: 12
+  max_buffered_rollouts: 128
+  adaptive_inflight:
+    min_groups: 8
+    initial_groups: 32
+    max_groups: 96
+    rolling_window_steps: 3
+    restart_ramp_seconds: 600
+    target_median_lag: 4
+    max_wait_fraction: 0.10
+```
+
+The controller estimates the generation slots needed per accepted group from occupied slot-seconds and trainer demand. A shortage of ready groups can increase concurrency even inside the trainer wait budget. Growth requires the latest and rolling median policy lag (nearest-rank p50 over consumed rows) to be below the cap. A ready surplus or an accumulating stale backlog can reduce concurrency. Already running groups finish normally. The initial wait for the first trainable chunk is excluded.
+
+Set `async_rl.adaptive_inflight.max_mean_kv_cache_usage` to a fraction from 0 to 1 to guard generation growth. The default `null` disables the guard. For example, `0.80` holds the group limit when mean policy-rollout KV cache occupancy reaches 80%. Growth becomes eligible again below 80% if lag and demand allow it.
+
+The guard uses the latest `rollout/throughput/vllm_kv_cache_usage_mean` snapshot and requires a valid reading from every rollout replica. Enable `rollout_checkpointing.telemetry_interval_s`, `policy.generation.vllm_cfg.async_engine`, and `policy.generation.vllm_cfg.enable_vllm_metrics_logger` with the vLLM backend. An incomplete poll holds growth until a complete reading arrives. Each poll also pauses or resumes the restart ramp independently of optimizer steps. The first restart slot can open to let generation make progress. In-flight sequences can continue consuming cache between polls.
+
+At each controller update, `adaptive_inflight/kv_cache_allows_growth` reports whether the occupancy check passed. `growth_vetoed_by_kv_cache` reports an actual blocked increase, and `restart_ramp_kv_cache_paused` reports a held ramp under the same prefix. Replay capacity and lag-driven reductions keep their existing rules.
+
+Each completed generation returns its generation slot. An accepted group keeps its replay reservation until training consumes it or the sampler evicts it. The replay budget must accommodate one optimizer batch. Data-plane checkpoints store the two limits separately and restore them within the configured bounds. With an older checkpoint, generation falls back to `restart_initial_groups` (or `initial_groups`). The `restart_replay_headroom_groups` option provides extra replay slots above one batch during startup. `restart_warmup_steps` counts completed policy updates before the first adjustment.
+
+Set `restart_ramp_seconds` to spread generation admissions over time after a checkpoint restart. The example opens the generation limit linearly from zero to the restored target over ten minutes, starting at the first generation-slot request. With a saved target of 120 groups, 60 slots are available after five minutes and 120 after ten. A lag veto pauses the ramp and extends the wall time until it finishes. One slot can always open so generation can make progress. Ready replay groups can train immediately. A checkpoint taken partway through the ramp saves the controller target. The default of zero restores the full limit immediately. Fresh starts use `initial_groups`.
+
+During recovery, compare `adaptive_inflight/effective_generation_limit` (current admission ceiling) with `adaptive_inflight/limit` (controller target). The `restart_ramp_fraction` and `restart_ramp_lag_paused` metrics under the same prefix report progress and lag holds.
+
+Step metrics under `adaptive_inflight/` include the applied `limit`, `proposed_limit`, `replay_capacity`, `window_median_lag`, `window_wait_fraction`, `ready_groups`, and `growth_vetoed_by_lag_gate`. Both lag and wait targets describe the feedback signals. Rollout duration and scheduler delays can cause either observation to exceed its target.
+
 ### Sampler modes
 
 Pick one of five modes with `sampler.name`. Each mode takes its own knobs, listed below — a knob from one mode has no effect under another:

@@ -33,6 +33,7 @@ from pydantic import (
 )
 
 from nemo_rl.algorithms import opd as opd_module
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflightConfig
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
@@ -551,6 +552,7 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: int = 32
+    adaptive_inflight: AdaptiveInflightConfig | None = None
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -2376,6 +2378,31 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "optimizer.step. Multi-mini-step inside a single RL step is not "
             "supported on the SC split path."
         )
+
+    adaptive = async_config.adaptive_inflight
+    if adaptive is not None and adaptive.enabled:
+        if adaptive.max_mean_kv_cache_usage is not None:
+            if master_config.rollout_checkpointing.telemetry_interval_s is None:
+                raise ValueError(
+                    "max_mean_kv_cache_usage requires rollout_checkpointing.telemetry_interval_s"
+                )
+            if generation_cfg["backend"] != "vllm":
+                raise ValueError(
+                    "max_mean_kv_cache_usage requires the vllm generation backend"
+                )
+            vllm_cfg = cast(VllmConfig, generation_cfg)["vllm_cfg"]
+            if not (
+                vllm_cfg.get("enable_vllm_metrics_logger") and vllm_cfg["async_engine"]
+            ):
+                raise ValueError(
+                    "max_mean_kv_cache_usage requires vllm_cfg.enable_vllm_metrics_logger=true and vllm_cfg.async_engine=true"
+                )
+        if async_config.sampler.name != "windowed":
+            raise ValueError("adaptive_inflight requires the windowed sampler")
+        if async_config.max_buffered_rollouts < algo_cfg.num_prompts_per_step:
+            raise ValueError(
+                "adaptive_inflight needs replay capacity for one optimizer batch"
+            )
 
     required_capacity = required_buffer_capacity_for_config(
         async_config.sampler,

@@ -390,6 +390,9 @@ def bootstrap_compatibility_identity(
 ) -> BootstrapCompatibilityIdentity:
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
+    # Admission budgets can change independently of the saved rollout contents.
+    if "async_rl" in dumped:
+        dumped["async_rl"].pop("adaptive_inflight", None)
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):

@@ -377,6 +377,10 @@ class RolloutSnapshotter(_UsesRolloutParts):
             )
             metadata["replay_manifest_digest"] = replay_metadata["manifest_digest"]
             metadata["replay_group_count"] = len(replay_metadata["groups"])
+            adaptive = self._rollout_runtime.adaptive_inflight
+            if adaptive is not None:
+                metadata["adaptive_generation_limit"] = adaptive.limit
+                metadata["adaptive_replay_capacity"] = adaptive.replay_capacity.limit
         if self._teacher_coordinator is not None:
             # The rows in this checkpoint are tagged with a teacher_index each;
             # record what those indices meant so a restore can reject a config

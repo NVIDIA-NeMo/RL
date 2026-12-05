@@ -58,6 +58,7 @@ async_rl:
   max_groups_for_streaming_train: null
   # Cap on in-flight generate_and_push calls in the rollout pump.
   max_inflight_prompts: ${ppo.num_prompts_per_step}
+  adaptive_inflight: null  # Optional windowed rollout admission control.
   # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
   max_buffered_rollouts: 64
   # Enable per-rollout diagnostic prints (prompt content / completion previews).

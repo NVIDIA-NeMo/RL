@@ -35,6 +35,7 @@ from pydantic import ValidationError
 
 import nemo_rl.algorithms.single_controller_utils.setup as sc_setup_mod
 import nemo_rl.algorithms.single_controller_utils.simulator as sc_simulator_mod
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflightConfig
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
@@ -1297,6 +1298,33 @@ class TestSetup:
         patched_factories["setup_response_data"].assert_not_called()
         patched_factories["_build_clusters"].assert_not_called()
         patched_factories["_build_trainer"].assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("backend", "interval", "logger", "async_engine", "error"),
+        [
+            ("vllm", None, True, True, "telemetry_interval_s"),
+            ("sglang", 10, True, True, "vllm generation backend"),
+            ("vllm", 10, False, True, "enable_vllm_metrics_logger"),
+            ("vllm", 10, True, False, "async_engine"),
+            ("vllm", 10, True, True, None),
+        ],
+    )
+    def test_kv_guard_requires_rollout_telemetry(
+        self, backend, interval, logger, async_engine, error
+    ):
+        mc = _make_master_config(backend=backend, sampler_cfg=WindowedSamplerConfig())
+        mc.async_rl.adaptive_inflight = AdaptiveInflightConfig(
+            enabled=True, max_mean_kv_cache_usage=0.8
+        )
+        mc.rollout_checkpointing.telemetry_interval_s = interval
+        mc.policy["generation"]["vllm_cfg"].update(
+            enable_vllm_metrics_logger=logger, async_engine=async_engine
+        )
+        if error is None:
+            validate_single_controller_config(mc)
+        else:
+            with pytest.raises(ValueError, match=error):
+                validate_single_controller_config(mc)
 
     def test_warns_when_rollout_telemetry_lacks_vllm_metrics(self, patched_factories):
         mc = _make_master_config()

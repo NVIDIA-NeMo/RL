@@ -147,6 +147,8 @@ class DataPlaneCheckpointMetadata(TypedDict):
     replay_metadata_schema_version: NotRequired[int]
     replay_manifest_digest: NotRequired[str]
     replay_group_count: NotRequired[int]
+    adaptive_generation_limit: NotRequired[int]
+    adaptive_replay_capacity: NotRequired[int]
     rollout_recovery_schema_version: NotRequired[int]
     rollout_recovery_payload_sha256: NotRequired[str]
     rollout_recovery_group_count: NotRequired[int]
