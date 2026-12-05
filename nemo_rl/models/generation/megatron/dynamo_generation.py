@@ -1302,6 +1302,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
     ) -> "Optional[MediaColumnSpec]":
         """Stage NeMo-Gym's captured calls on the engines, prefixes read in the frontend.

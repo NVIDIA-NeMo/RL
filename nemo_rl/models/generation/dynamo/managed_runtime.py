@@ -449,7 +449,8 @@ def wait_for_engine_registrations(
             and model_name in served
         ):
             print(
-                f"  [Dynamo] frontend {url} routes to {registered} engine(s) "
+                f"  [Dynamo] frontend {url} routes to "
+                f"{sum(registered.values())} engine(s) {registered} "
                 f"for {model_name!r}",
                 flush=True,
             )

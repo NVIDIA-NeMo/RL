@@ -1414,6 +1414,7 @@ def test_pickled_copy_awaits_the_frontend_over_http(env, monkeypatch):
 _PREFIX_LIMITS = {
     "prefix_write_max_rows": 1,
     "prefix_write_max_tokens": 1,
+    "prefix_writers": 1,
     "prefix_read_max_rows": 1,
 }
 
