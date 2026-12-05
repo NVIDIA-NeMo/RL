@@ -280,6 +280,7 @@ class TrtllmGeneration(GenerationInterface):
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
                 dp_leader_worker_indices=self._replica_owner_indices,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             self.worker_group = RayWorkerGroup(
@@ -289,6 +290,7 @@ class TrtllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # post-init on workers (starts HTTP server when expose_http_server=true,

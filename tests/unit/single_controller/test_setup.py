@@ -1791,6 +1791,37 @@ class TestSetup:
         assert setup_kwargs["media_family"] == "omni"
         assert setup_kwargs["generation_prefix_cuts_enabled"] is True
 
+    def test_setup_forwards_prefix_writers_to_the_workers(
+        self, tmp_path: Path, patched_factories
+    ):
+        mc = _make_master_config(colocated=False, backend="vllm")
+        mc.checkpointing.checkpoint_dir = str(tmp_path / "checkpoints")
+        mc.checkpointing.enabled = True
+        mc.checkpointing.save_data_plane = True
+        mc.checkpointing.save_period = 1
+        mc.policy["generation"].update(
+            {
+                "model_name": "test-model",
+                "stop_strings": None,
+                "stop_token_ids": None,
+                "top_k": None,
+                "vllm_cfg": {"async_engine": True},
+            }
+        )
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = RecoveryTargetLevel.PREFIX
+        mc.rollout_recovery.prefix_writers = 3
+        mc.rollout_checkpointing = RolloutCheckpointConfig(
+            snapshot_attempt_interval_s=1.0
+        )
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+
+        with _patched_gym_token_capture([MagicMock(name="finalizer")]):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        generation, _ = patched_factories["_build_generation"].return_value
+        assert generation.setup_token_capture.call_args.kwargs["prefix_writers"] == 3
+
     def test_disabled_periodic_checkpointing_ignores_existing_snapshots(
         self,
         tmp_path: Path,
@@ -2174,6 +2205,16 @@ class TestSetup:
                 "defer_routed_experts_to_policy requires",
             ),
             (
+                "prefix_writers_without_prefix_recovery",
+                ValueError,
+                "prefix_writers > 1 applies only",
+            ),
+            (
+                "prefix_writers_on_local_data_plane",
+                ValueError,
+                "prefix_writers > 1 applies only.*data_plane.impl='local'",
+            ),
+            (
                 "deferred_routes_on_automodel_policy",
                 NotImplementedError,
                 "only wired for the Megatron",
@@ -2202,7 +2243,11 @@ class TestSetup:
         match: str,
         patched_factories,
     ):
-        use_gym = invalid_case in ("megatron_deferred_routes", "gym_on_sglang")
+        use_gym = invalid_case in (
+            "megatron_deferred_routes",
+            "gym_on_sglang",
+            "prefix_writers_on_local_data_plane",
+        )
         if invalid_case == "min_groups":
             mc = _make_master_config()
             mc.async_rl.min_groups_for_streaming_train = 5
@@ -2215,6 +2260,22 @@ class TestSetup:
         elif invalid_case == "deferred_routes_without_capture":
             mc = _make_master_config()
             mc.token_capture.defer_routed_experts_to_policy = True
+        elif invalid_case == "prefix_writers_without_prefix_recovery":
+            mc = _make_master_config()
+            mc.rollout_recovery.prefix_writers = 2
+        elif invalid_case == "prefix_writers_on_local_data_plane":
+            mc = _make_master_config(env={"should_use_nemo_gym": True})
+            mc.policy["generation"]["vllm_cfg"] = {
+                "async_engine": True,
+                "expose_http_server": True,
+            }
+            mc.token_capture.enabled = True
+            mc.rollout_recovery.target_level = RecoveryTargetLevel.PREFIX
+            mc.rollout_checkpointing = RolloutCheckpointConfig(
+                snapshot_attempt_interval_s=1.0
+            )
+            mc.data_plane["impl"] = "local"
+            mc.rollout_recovery.prefix_writers = 2
         elif invalid_case == "deferred_routes_on_automodel_policy":
             mc = _make_master_config()
             mc.token_capture.enabled = True
@@ -3485,6 +3546,7 @@ class TestSetup:
         )
         assert setup_kwargs["prefix_write_max_rows"] == 17
         assert setup_kwargs["prefix_write_max_tokens"] == 4096
+        assert setup_kwargs["prefix_writers"] == 1
         assert setup_kwargs["prefix_read_max_rows"] == 5
 
     @pytest.mark.parametrize("with_overrides", [False, True])
@@ -4343,7 +4405,7 @@ def test_forest_router_is_validated_before_rollout_manager(
             ]
     if forest_training:
         trainer.worker_group.run_all_workers_single_data.assert_called_once_with(
-            "validate_forest_execution_padding"
+            "configure_forest_router_padding"
         )
     else:
         trainer.worker_group.run_all_workers_single_data.assert_not_called()
@@ -4426,7 +4488,7 @@ def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
     assert actor_args.forest_step_row_multiple == 3
     for consumer in (trainer, value):
         consumer.worker_group.run_all_workers_single_data.assert_called_once_with(
-            "validate_forest_execution_padding"
+            "configure_forest_router_padding"
         )
 
 
