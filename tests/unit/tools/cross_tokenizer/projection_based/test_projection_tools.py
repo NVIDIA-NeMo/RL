@@ -32,7 +32,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from nemo_rl.algorithms.cross_tokenizer.loss_utils import parse_projection_file
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import parse_projection_file
 from tools.cross_tokenizer.projection_based import (
     minimal_projection_generator,
     minimal_projection_via_multitoken,

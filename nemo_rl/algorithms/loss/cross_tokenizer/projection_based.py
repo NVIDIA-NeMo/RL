@@ -23,7 +23,7 @@ from typing import Any, NotRequired, Optional, TypedDict
 
 import torch
 
-from nemo_rl.algorithms.cross_tokenizer.loss_utils import (
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
     LocalizedAlignment,
     build_exact_token_map,
     ce_label_mask,
@@ -211,7 +211,7 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         teacher_full_logits_by_idx: ``dict[int, [B, T, V_t]]`` full-vocab teacher
             logits per teacher, rebuilt from the CUDA IPC handles by
             ``prepare_loss_input`` (see
-            :func:`nemo_rl.algorithms.cross_tokenizer.loss_utils.rebuild_teacher_full_logits_from_ipc`).
+            :func:`nemo_rl.algorithms.loss.cross_tokenizer.loss_utils.rebuild_teacher_full_logits_from_ipc`).
         aligns_by_idx: ``dict[int, LocalizedAlignment]`` per teacher (cross-tok:
             localized chunk alignment; same-tok: thin, student fields only).
 
@@ -310,7 +310,7 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         self.num_teachers = len(self.projection_matrix_paths)
         # The materialized projection matrix and the derived exact-map
         # partition both live in process-local caches in
-        # ``nemo_rl.algorithms.cross_tokenizer.loss_utils`` (see
+        # ``nemo_rl.algorithms.loss.cross_tokenizer.loss_utils`` (see
         # ``get_sparse_projection_matrix``, ``get_topk_projection``,
         # ``build_exact_token_map``), not on
         # this instance. That keeps the driver-side ``loss_fn`` free of

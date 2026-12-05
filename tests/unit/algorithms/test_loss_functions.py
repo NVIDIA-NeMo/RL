@@ -19,12 +19,6 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from nemo_rl.algorithms.cross_tokenizer.loss_utils import (
-    build_exact_token_map,
-    chunk_average_log_probs,
-    localize_alignment,
-    valid_chunk_mask,
-)
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss import (
     ClippedPGLossConfig,
@@ -37,6 +31,12 @@ from nemo_rl.algorithms.loss import (
     prepare_loss_input,
 )
 from nemo_rl.algorithms.loss.clipped_pg import clipped_pg_diagnostic_metrics
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
+    build_exact_token_map,
+    chunk_average_log_probs,
+    localize_alignment,
+    valid_chunk_mask,
+)
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )

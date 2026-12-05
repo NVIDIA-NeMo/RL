@@ -29,7 +29,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from nemo_rl.algorithms.cross_tokenizer.loss_utils import (
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
     chunk_average_log_probs,
     valid_chunk_mask,
 )

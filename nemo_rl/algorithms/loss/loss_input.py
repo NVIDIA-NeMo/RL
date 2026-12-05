@@ -18,13 +18,13 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from nemo_rl.algorithms.cross_tokenizer.loss_utils import (
-    prepare_xtoken_cross_tokenizer_loss_input,
-)
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
     need_top_k_or_top_p_filtering,
     replays_sampler_support,
+)
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
+    prepare_xtoken_cross_tokenizer_loss_input,
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
 from nemo_rl.algorithms.loss.utils import (
