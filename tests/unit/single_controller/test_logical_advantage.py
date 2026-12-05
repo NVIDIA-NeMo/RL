@@ -31,6 +31,7 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
@@ -42,12 +43,17 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
+    ForestConfig,
     TokenCaptureConfig,
     validate_forest_objective,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import GROUP_ID_TAG
+from nemo_rl.data_plane.schema import (
+    DP_VALUE_TRAIN_FIELDS,
+    GROUP_ID_TAG,
+    ROUTER_EXCLUDED_ROWS,
+)
 from tests.unit.single_controller.test_advantage_stage import _InlineActor, _RowStore
 
 
@@ -110,6 +116,9 @@ def _batch(
             "total_reward": torch.tensor(rewards),
             "token_mask": torch.tensor([[0.0, 1.0, 1.0]] * n),
             "sample_mask": torch.ones(n),
+            ROUTER_EXCLUDED_ROWS: torch.tensor(
+                [tag["is_execution_padding"] for tag in tags], dtype=torch.bool
+            ),
             "mask_sample": torch.zeros(n, dtype=torch.bool),
             "truncated": torch.zeros(n, dtype=torch.bool),
         },
@@ -125,11 +134,9 @@ def _batch(
 
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
 def test_forest_selection_config(policy):
-    TokenCaptureConfig(forest_training=True, selection_policy=policy)
-    with pytest.raises(ValueError, match="requires forest_training"):
-        TokenCaptureConfig(selection_policy="all_captured")
+    ForestConfig(enabled=True, selection_policy=policy)
     with pytest.raises(ValueError, match="selection_policy"):
-        TokenCaptureConfig(forest_training=True, selection_policy="guess")
+        ForestConfig(enabled=True, selection_policy="guess")
 
 
 def _controller(
@@ -1048,6 +1055,85 @@ def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
     torch.testing.assert_close(data["returns"], returns)
 
 
+class _UniqueIdRowStore(_RowStore):
+    """Rejects a data-plane call that repeats a sample ID, as the local backend does."""
+
+    def get_samples(self, *, sample_ids, **kwargs):
+        assert len(set(sample_ids)) == len(sample_ids), sample_ids
+        return super().get_samples(sample_ids=sample_ids, **kwargs)
+
+    def put_samples(self, *, sample_ids, **kwargs) -> None:
+        assert len(set(sample_ids)) == len(sample_ids), sample_ids
+        super().put_samples(sample_ids=sample_ids, **kwargs)
+
+
+def _step_padded(multiple: int = 4):
+    """Five real rows in two groups, padded once for the whole batch."""
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)]), ("b", [(2.0, 1), (3.0, 1)])])
+    data = _with_values(data, seed=2)
+    meta = KVBatchMeta(
+        "train", "train", meta.sample_ids, fields=list(data.keys()), tags=meta.tags
+    )
+    store = _UniqueIdRowStore(
+        {
+            sid: {name: data[name][row].clone() for name in data.keys()}
+            for row, sid in enumerate(meta.sample_ids)
+        }
+    )
+    padded, pad_meta = asyncio.run(
+        pad_forest_step_rows(store, DataPlaneCheckpointBarrier(), meta, multiple)
+    )
+    return meta, padded, pad_meta, store
+
+
+def test_forest_step_padding_copies_rows_once_per_batch() -> None:
+    meta, padded, pad_meta, store = _step_padded()
+    copied = [4, 4, 4]
+    assert padded.size == 8 and pad_meta.size == 3
+    assert padded.sample_ids == meta.sample_ids + pad_meta.sample_ids
+    # Copies of the last row extend the last group, so each group stays contiguous
+    # and the advantage stage can still split the batch by group.
+    assert [tag["dispatch_group_id"] for tag in padded.tags] == ["a"] * 3 + ["b"] * 5
+    for pad_id, row in zip(pad_meta.sample_ids, copied, strict=True):
+        pad, real = store.rows[pad_id], store.rows[meta.sample_ids[row]]
+        torch.testing.assert_close(pad["token_mask"], real["token_mask"])
+        torch.testing.assert_close(pad["values"], real["values"])
+        assert pad["sample_mask"] == 0
+    for tag, row in zip(pad_meta.tags, copied, strict=True):
+        assert tag["is_execution_padding"] and tag["uses_borrowed_input"]
+        assert tag["dispatch_group_id"] == meta.tags[row]["dispatch_group_id"]
+        assert tag["logical_rollout_id"] is None and tag["segment_count"] == 0
+    # A batch already at the multiple is left alone.
+    _, unpadded, none, _ = _step_padded(multiple=5)
+    assert none is None and unpadded.size == 5
+
+
+def test_forest_step_padding_copies_are_router_excluded() -> None:
+    meta, _, pad_meta, store = _step_padded()
+    for pad_id in pad_meta.sample_ids:
+        assert store.rows[pad_id][ROUTER_EXCLUDED_ROWS].all()
+    assert not store.rows[meta.sample_ids[-1]][ROUTER_EXCLUDED_ROWS].any()
+
+
+def test_forest_step_padding_whitening_excludes_padding_copies() -> None:
+    _, padded, _, store = _step_padded()
+    data = store.get_samples(sample_ids=padded.sample_ids, select_fields=padded.fields)
+    inputs = data.clone()
+    ctrl = _ppo_controller(padded, data)
+    _, valid = asyncio.run(ctrl._advantage_stage(padded))
+    assert valid
+    real = torch.tensor([1.0] * 5 + [0.0] * 3)
+    expected, _ = ctrl._advantage_estimator.compute_advantage(
+        prompt_ids=None,
+        rewards=inputs["total_reward"].float(),
+        mask=inputs["token_mask"] * real.unsqueeze(-1),
+        values=inputs["values"],
+    )
+    expected = expected * inputs["token_mask"] * real.unsqueeze(-1)
+    torch.testing.assert_close(data["advantages"], expected)
+    assert data["advantages"][5:].count_nonzero() == 0
+
+
 def test_forest_objective_accepts_ppo_gae_only() -> None:
     validate_forest_objective(PPOConfig(), ClippedPGLossConfig())
     with pytest.raises(ValueError, match="ppo.adv_estimator.name"):
@@ -1074,10 +1160,17 @@ def test_critic_takes_every_forest_row_as_one_step(forest: bool) -> None:
     ctrl._value.train_from_meta.return_value = {}
     ctrl._value_loss_fn = object()
     ctrl._algo_cfg = SimpleNamespace(value_training_mode="whole_batch")
+    ctrl._forest_train_fields = (ROUTER_EXCLUDED_ROWS,) if forest else ()
     asyncio.run(ctrl._value_train_epochs([meta], num_epochs=2))
     calls = ctrl._value.train_from_meta.call_args_list
     assert len(calls) == 2
     assert {call.kwargs["gbs"] for call in calls} == {meta.size if forest else None}
+    # Forest critics fetch the rows their routers must not count.
+    assert {call.kwargs["train_fields"] for call in calls} == {
+        (*DP_VALUE_TRAIN_FIELDS, ROUTER_EXCLUDED_ROWS)
+        if forest
+        else DP_VALUE_TRAIN_FIELDS
+    }
 
 
 @pytest.mark.parametrize("filtering", [False, True])
@@ -1138,7 +1231,7 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
-        token_capture=TokenCaptureConfig(forest_training=True),
+        token_capture=TokenCaptureConfig(forest=ForestConfig(enabled=True)),
     )
     stage_config = AdvantageStageConfig.from_master_config(master_config)
     assert stage_config.is_ppo and not stage_config.shardable
