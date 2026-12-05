@@ -445,6 +445,7 @@ def test_empty_teachers_list_rejected_at_config_load():
 
 def test_setup_injects_vocab_sizes_into_loss_config():
     cfg = _make_master_config()
+    cfg.teachers[0] = cfg.teachers[0].model_copy(update={"gold_loss": True})
     original_loss_cfg = deepcopy(cfg.loss_fn)
 
     _, mocks = _patched_setup_call(cfg, student_vocab=128, teacher_vocab=256)
@@ -456,6 +457,8 @@ def test_setup_injects_vocab_sizes_into_loss_config():
     assert injected_cfg["teacher_vocab_sizes"] == [256]
     assert injected_cfg["projection_matrix_paths"] == ["/tmp/dummy-projection.pt"]
     assert injected_cfg["teacher_weights"] == [1.0]
+    assert injected_cfg["teacher_gold_loss"] == [True]
+    assert injected_cfg["teacher_xtoken_loss"] == [False]
     assert mocks["collator"].call_args.kwargs[
         "drop_first_assistant_chunk_kl_by_teacher"
     ] == [False]
@@ -1725,10 +1728,74 @@ def test_teacher_scoring_on_cp2_matches_cp1(tmp_path, metric):
 # ---------------------------------------------------------------------------
 
 
-def test_teacher_gold_and_xtoken_loss_default_to_false():
-    teacher = TeacherConfig()
-    assert teacher.gold_loss is False
-    assert teacher.xtoken_loss is False
+@pytest.mark.parametrize(
+    "mode, best",
+    [
+        ("sum", None),
+        ("averaged_logits", None),
+        ("select_teacher", 0),
+        ("select_teacher", 1),
+        ("select_teacher", 2),
+    ],
+)
+def test_every_mode_uses_each_teachers_own_gold_and_xtoken_loss(mode, best):
+    """Each teacher takes the loss path its own gold_loss / xtoken_loss pick."""
+    settings = [(False, False), (True, False), (True, True)]
+    paths = [f"t{i}_proj.pt" for i in range(len(settings))]
+    fn = XTokenLossFn.__new__(XTokenLossFn)
+    fn.kd_loss_mode = mode
+    fn.num_teachers = len(settings)
+    fn.projection_matrix_paths = paths
+    fn.teacher_vocab_sizes = [8] * len(settings)
+    fn.teacher_weights = [1.0] * len(settings)
+    fn.sum_weights_metric = None
+    fn.normalize_teacher_by_vocab = False
+    fn.teacher_gold_loss = [gold for gold, _ in settings]
+    fn.teacher_xtoken_loss = [xtoken for _, xtoken in settings]
+
+    taken = {}
+    one = torch.tensor(1.0)
+
+    def _fake_gold(*args, projection_matrix_path, xtoken_loss, **kwargs):
+        taken[projection_matrix_path] = (True, xtoken_loss)
+        return one, one, one, one, one
+
+    def _fake_p_kl(*args, projection_matrix_path, **kwargs):
+        taken[projection_matrix_path] = (False, False)
+        return one, one, one
+
+    fn._compute_gold = _fake_gold
+    fn._compute_p_kl = _fake_p_kl
+
+    # select_teacher keeps the teacher with the lowest CE on its own next
+    # tokens: teacher `best` peaks on them and the others are uniform.
+    ids = torch.tensor([[1, 2, 3, 0]])
+    align = SimpleNamespace(teacher_input_ids=ids, teacher_token_mask=torch.ones(1, 4))
+    confident = torch.full((1, 4, 8), -10.0)
+    for t in range(3):
+        confident[0, t, ids[0, t + 1]] = 10.0
+    logits = {
+        i: confident if i == best else torch.zeros(1, 4, 8)
+        for i in range(len(settings))
+    }
+    aggregate = {
+        "sum": fn._sum_kd,
+        "averaged_logits": fn._averaged_logits_kd,
+        "select_teacher": fn._select_teacher_kd,
+    }[mode]
+
+    aggregate(
+        torch.zeros(1, 4, 8),
+        {"sample_mask": torch.ones(1)},
+        logits,
+        {i: align for i in range(len(settings))},
+        torch.tensor(3.0),
+        tp_group=None,
+        cp_group=None,
+    )
+
+    ran = range(len(settings)) if best is None else [best]
+    assert taken == {paths[i]: settings[i] for i in ran}
 
 
 def test_compute_teacher_kd_rejects_xtoken_without_gold():
