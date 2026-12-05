@@ -12,101 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise the patched vLLM model methods with CPU tensors and small towers."""
+"""Run the fixed vLLM Nemotron VL model methods with CPU tensors and small towers."""
 
 import ast
-import importlib.util
-import inspect
 import json
-import logging
-import sys
-from collections.abc import Iterable
-from pathlib import Path
+import textwrap
 from types import SimpleNamespace
 
 import pytest
 import torch
+from nemo_rl_vllm_plugin import models
+from nemo_rl_vllm_plugin.patching import rewrite, rewritten_source
 from torch import nn
-
-from nemo_rl.models.generation.vllm import patches
 
 pytestmark = pytest.mark.vllm
 
+_RADIO = f"{models.MODELS}.radio"
+_NANO_VL = f"{models.MODELS}.nano_nemotron_vl"
 
-@pytest.fixture
-def patched_model(tmp_path, monkeypatch):
-    source = patches._get_vllm_file("model_executor/models/nano_nemotron_vl.py")
-    with open(source) as file:
-        content = file.read()
-    tree = ast.parse(inspect.getsource(patches._patch_vllm_radio_final_layernorm))
-    pairs = next(
-        ast.literal_eval(node.value)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "replacements"
-            for target in node.targets
-        )
-    )
-    for old, new in reversed(pairs):
-        content = content.replace(new, old, 1)
-    target = tmp_path / "nano_nemotron_vl.py"
-    target.write_text(content)
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: str(target))
-    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
-    patched = target.read_text()
-    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
-    assert target.read_text() == patched
 
-    model_node = next(
-        node
-        for node in ast.parse(patched).body
-        if isinstance(node, ast.ClassDef) and node.name == "NemotronH_Nano_VL_V2"
-    )
-    names = {
-        "_apply_vision_final_layernorm",
-        "load_weights",
-        "get_mm_mapping",
-        "extract_feature",
-        "extract_feature_dynamic",
-    }
-    methods = [
-        node
-        for node in model_node.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    tree = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-            *methods,
-        ],
-        type_ignores=[],
-    )
+def _apply_nano_vl_fixes(model_cls) -> None:
+    """Apply the plugin's three NemotronH_Nano_VL_V2 fixes, in the plugin's order."""
+    rewrite(model_cls, "load_weights", models.NANO_VL_NATIVE_NAME_EDITS)
+    model_cls._apply_vision_final_layernorm = models._apply_vision_final_layernorm
+    for method, edits in models.NANO_VL_FINAL_LAYERNORM_EDITS.items():
+        rewrite(model_cls, method, edits)
+    rewrite(model_cls, "load_weights", models.NANO_VL_PROJECTOR_EDITS)
 
-    def load(param, weight):
-        param.copy_(weight)
 
-    namespace = dict(
-        torch=torch,
-        nn=nn,
-        Iterable=Iterable,
-        default_weight_loader=load,
-        logger=SimpleNamespace(info_once=lambda *args, **kwargs: None),
-        MultiModelKeys=SimpleNamespace(from_string_field=lambda **kwargs: kwargs),
-    )
-    exec(compile(ast.fix_missing_locations(tree), str(target), "exec"), namespace)
-    cls = type("PatchedModel", (), {name: namespace[name] for name in names})
-    model = cls()
-    constructor = next(
-        node
-        for node in model_node.body
-        if isinstance(node, ast.FunctionDef) and node.name == "__init__"
-    )
+def _final_norm_initialization(model_cls) -> ast.Module:
+    """The fixed constructor's lines that build the final LayerNorm, up to ``mlp1``."""
+    constructor = ast.parse(textwrap.dedent(rewritten_source(model_cls.__init__)))
     tower = next(
         node
-        for node in constructor.body
+        for node in constructor.body[0].body
         if isinstance(node, ast.With)
         and any(
             isinstance(stmt, ast.AnnAssign)
@@ -128,11 +67,23 @@ def patched_model(tmp_path, monkeypatch):
         and isinstance(node.targets[0], ast.Name)
         and node.targets[0].id == "mlp1"
     )
-    initialization = ast.Module(body=tower.body[start:end], type_ignores=[])
+    return ast.Module(body=tower.body[start:end], type_ignores=[])
+
+
+@pytest.fixture
+def patched_model(vllm_module_copy):
+    """A NemotronH_Nano_VL_V2 with the fixes, built without its heavy constructor."""
+    model_cls = vllm_module_copy(_NANO_VL).NemotronH_Nano_VL_V2
+    _apply_nano_vl_fixes(model_cls)
+    model = model_cls.__new__(model_cls)
+    nn.Module.__init__(model)
+    initialization = compile(
+        _final_norm_initialization(model_cls), "<NemotronH_Nano_VL_V2.__init__>", "exec"
+    )
 
     def initialize(mtp_layers):
         exec(
-            compile(initialization, str(target), "exec"),
+            initialization,
             dict(
                 self=model,
                 nn=nn,
@@ -155,7 +106,7 @@ def patched_model(tmp_path, monkeypatch):
     model.mlp1 = nn.Identity()
     model.vision_model = SimpleNamespace(load_weights=lambda weights: None)
     model.sound_encoder = None
-    return model, target
+    return model
 
 
 @pytest.mark.parametrize(
@@ -163,7 +114,7 @@ def patched_model(tmp_path, monkeypatch):
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_final_norm_load_forward_and_refit(patched_model, prefix, dtype):
-    model, _ = patched_model
+    model = patched_model
     inputs = torch.tensor([[[1.0, 2.0, 4.0, 8.0], [2.0, 3.0, 5.0, 9.0]]], dtype=dtype)
     assert model._apply_vision_final_layernorm(inputs) is inputs
     for scale in (1.0, 2.0):
@@ -177,11 +128,11 @@ def test_final_norm_load_forward_and_refit(patched_model, prefix, dtype):
             model._apply_vision_final_layernorm(inputs), expected, rtol=0, atol=0
         )
         assert model.vision_final_layernorm.weight.dtype == torch.float32
-    assert "vision_final_layernorm" in model.get_mm_mapping()["connector"]
+    assert "vision_final_layernorm" in model.get_mm_mapping().connector
 
 
 def test_final_norm_waits_for_both_parameters(patched_model):
-    model, _ = patched_model
+    model = patched_model
     model.load_weights([("vision_final_layernorm.weight", torch.ones(4))])
     assert not model._vision_final_layernorm_enabled
     model.load_weights(
@@ -191,7 +142,7 @@ def test_final_norm_waits_for_both_parameters(patched_model):
 
 
 def test_final_norm_refit_clones_reused_stream_buffers(patched_model):
-    model, _ = patched_model
+    model = patched_model
 
     def stream():
         buffer = torch.full((4,), 2.0)
@@ -207,7 +158,7 @@ def test_final_norm_refit_clones_reused_stream_buffers(patched_model):
 
 @pytest.mark.parametrize("frames", [None, 1])
 def test_final_norm_applied_before_projection_in_both_paths(patched_model, frames):
-    model, _ = patched_model
+    model = patched_model
     features = torch.tensor(
         [[[1.0, 2.0, 4.0, 8.0], [2.0, 3.0, 5.0, 9.0]]], dtype=torch.bfloat16
     )
@@ -245,7 +196,7 @@ def test_final_norm_applied_before_projection_in_both_paths(patched_model, frame
 
 
 def test_final_norm_disabled_multimodal_and_missing_module(patched_model):
-    model, _ = patched_model
+    model = patched_model
     model.vision_final_layernorm = None
     with pytest.raises(ValueError, match="did not construct"):
         model.load_weights([("vision_final_layernorm.weight", torch.ones(4))])
@@ -254,18 +205,9 @@ def test_final_norm_disabled_multimodal_and_missing_module(patched_model):
     assert not model._vision_final_layernorm_enabled
 
 
-def test_final_norm_patch_rejects_unknown_source_atomically(tmp_path, monkeypatch):
-    target = tmp_path / "nano_nemotron_vl.py"
-    target.write_text("class NemotronH_Nano_VL_V2: pass\n")
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: str(target))
-    with pytest.raises(RuntimeError, match="requires the vLLM 0.33"):
-        patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
-    assert target.read_text() == "class NemotronH_Nano_VL_V2: pass\n"
-
-
 @pytest.mark.parametrize("mtp_layers", [0, 1])
 def test_final_norm_constructor_keeps_startup_disabled(patched_model, mtp_layers):
-    model, _ = patched_model
+    model = patched_model
     model.initialize_final_norm(mtp_layers)
     assert (model.vision_final_layernorm is not None) == (mtp_layers > 0)
     assert not model._vision_final_layernorm_enabled
@@ -275,42 +217,15 @@ def test_final_norm_constructor_keeps_startup_disabled(patched_model, mtp_layers
 
 
 @pytest.fixture
-def composed_radio_modules(tmp_path, monkeypatch):
-    """Import complete model sources after the normal NeMo compatibility setup."""
-    sources = {}
-    for relative in (
-        "model_executor/models/radio.py",
-        "model_executor/models/nano_nemotron_vl.py",
-        "tool_parsers/utils.py",
-        "model_executor/models/deepseek_v2.py",
-    ):
-        source = Path(patches._get_vllm_file(relative))
-        target = tmp_path / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(source.read_text())
-        sources[relative] = target
-    monkeypatch.setattr(
-        patches, "_get_vllm_file", lambda relative: str(sources[relative])
-    )
-    patches.ensure_vllm_source_compat()
-    before = {name: path.read_text() for name, path in sources.items()}
-    patches.ensure_vllm_source_compat()
-    assert before == {name: path.read_text() for name, path in sources.items()}
-
-    modules = []
-    for name, relative in (
-        ("vllm.model_executor.models.radio", "model_executor/models/radio.py"),
-        (
-            "vllm.model_executor.models._nemo_radio_refit_test",
-            "model_executor/models/nano_nemotron_vl.py",
-        ),
-    ):
-        spec = importlib.util.spec_from_file_location(name, sources[relative])
-        module = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, name, module)
-        spec.loader.exec_module(module)
-        modules.append(module)
-    return modules, sources
+def composed_radio_modules(vllm_module_copy):
+    """Fresh copies of vLLM's RADIO and Nemotron VL modules with every plugin fix."""
+    radio_module = vllm_module_copy(_RADIO)
+    # The order the plugin applies them in.
+    rewrite(radio_module.RadioModel, "load_weights", models.RADIO_LAYERSCALE_EDITS)
+    rewrite(radio_module.RadioModel, "load_weights", models.RADIO_NATIVE_NAME_EDITS)
+    nano_module = vllm_module_copy(_NANO_VL)
+    _apply_nano_vl_fixes(nano_module.NemotronH_Nano_VL_V2)
+    return radio_module, nano_module
 
 
 @pytest.mark.skipif(
@@ -356,7 +271,7 @@ def test_composed_native_vision_refit(
     )
     from nemo_rl.models.generation.vllm import vllm_backend
 
-    (radio_module, nano_module), _ = composed_radio_modules
+    radio_module, nano_module = composed_radio_modules
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     config = SimpleNamespace(
