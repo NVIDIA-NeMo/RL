@@ -53,6 +53,7 @@ from nemo_rl.models.automodel.model_owned import (
     gather_model_owned_manifest,
     get_model_owned_grad_divisor,
     get_model_owned_process_group,
+    mark_owner_sharded_tables,
     replicate_model_owned_hf_tensors,
     restore_model_owned_markers,
     snapshot_model_owned_markers,
@@ -288,6 +289,7 @@ def _module_params_generator(
     module_map = {
         canonical_parameter_fqn(name): module for name, module in model.named_modules()
     }
+    mark_owner_sharded_tables(model)
     state_dict = model.state_dict()
     parameter_map = dict(model.named_parameters())
     _assert_lora_modules_reachable(module_map, state_dict)
@@ -1777,6 +1779,7 @@ class AutomodelPolicyWorkerImpl(
                 )
             }
         state_dict_info = {}
+        mark_owner_sharded_tables(self.model)
         parameter_map = dict(self.model.named_parameters())
         for name, tensor in self.model.state_dict().items():
             if _is_lora_adapter_tensor(name):

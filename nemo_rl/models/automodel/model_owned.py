@@ -53,6 +53,39 @@ def get_model_owned_grad_divisor(parameter: nn.Parameter | None) -> float | None
     return divisor
 
 
+def mark_owner_sharded_tables(model: nn.Module) -> int:
+    """Mark owner-sharded embedding tables that carry no model-owned marker.
+
+    Newer AutoModel (e.g. the Qwen4-35B-A3B support) converts each Engram
+    n-gram table to a ``Shard(0)`` DTensor in
+    ``_nemo_prepare_model_owned_dtensors`` and has FSDP ignore it, but sets no
+    ``_nemo_model_owned_grad_divisor``. Without the marker, refit treats the
+    table as an ordinary DTensor: the state-dict adapter exports only this
+    rank's checkpoint shards, so the manifest (from one rank) and the streamed
+    keys (from every rank) disagree. NeMo RL only uses the marker to select
+    the disjoint-view refit path, so a divisor of 1.0 is enough.
+
+    Idempotent; call it before building a refit manifest or stream, since
+    ``Module.to()`` may swap DTensor parameters and drop attributes.
+
+    Returns:
+        The number of parameters newly marked.
+    """
+    marked = 0
+    for module in model.modules():
+        if not callable(getattr(module, "parallelize_weight", None)):
+            continue
+        if getattr(module, "owner_group_pending", True) or getattr(
+            module, "process_group", None
+        ) is None:
+            continue
+        weight = getattr(module, "weight", None)
+        if isinstance(weight, DTensor) and get_model_owned_grad_divisor(weight) is None:
+            setattr(weight, MODEL_OWNED_GRAD_DIVISOR_ATTR, 1.0)
+            marked += 1
+    return marked
+
+
 def get_model_owned_process_group(
     parameter: nn.Parameter,
 ) -> torch.distributed.ProcessGroup:
