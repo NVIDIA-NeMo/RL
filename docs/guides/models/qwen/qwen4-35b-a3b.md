@@ -3,7 +3,7 @@
 This page describes NeMo RL support for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): how to build the environment, which recipe to start from, the settings specific to this model, and the results of the validation run.
 
 > [!IMPORTANT]
-> **Early access.** Validated scope: text-only GRPO for 100 steps with a 1,024-token prompt and 3,072-token response limit (4,096 total), on 4 nodes x 4 GB200 GPUs, with the 4n4g recipe below. Everything outside that scope is listed under [Known Issues](#known-issues).
+> **Early access.** Validated scope: text-only GRPO for 100 steps, plus a resume from the step-100 checkpoint, with a 1,024-token prompt and 3,072-token response limit (4,096 total), on 4 nodes x 4 GB200 GPUs, with the 4n4g recipe below. Everything outside that scope is listed under [Known Issues](#known-issues).
 
 ## Support Status
 
@@ -122,10 +122,11 @@ One 100-step run of the 4n4g recipe from the base checkpoint, on 4 nodes x 4 GB2
 - Loss stays between 0.02 and 0.16 and the gradient norm between 0.14 and 0.73; both are finite at every step.
 - The median step takes 85 seconds: 19 seconds of generation and 33 seconds of training. Steps that run validation take 141 to 162 seconds.
 
+A second job resumed from the step-100 checkpoint (weights, optimizer state and dataloader state) and ran step 101. Validation accuracy after step 101 was 69.5%, and reward, `gen_kl_error`, loss and generation length stayed within the range of steps 81 to 100. The first training step of a job takes about 2 minutes instead of 33 seconds, in a fresh run and after a resume alike.
+
 ## Known Issues
 
 - **Validated scope only.** The 2n8g recipe, longer sequence lengths, other parallel layouts and other GPU types have not been run.
-- **Resume on the full model.** Checkpoint save is validated on the full model; loading a checkpoint and continuing was validated only on a 4-layer proxy of the model.
 - **Dependencies are open pull requests.** AutoModel#5064 and vLLM#71659 can change before they merge; re-run a short proxy GRPO run when moving either pin.
 - **Startup time.** vLLM spends about 20 minutes compiling sparse-attention kernels before the first rollout of every job.
 - **Host memory.** Each vLLM engine keeps the N-gram embedding table (about 38 GiB in BF16) in host memory; the 4n4g recipe runs two engines per node.
