@@ -27,7 +27,6 @@ from nemo_rl.algorithms.cross_tokenizer.loss_utils import (
     LocalizedAlignment,
     same_tokenizer_topk_kl,
 )
-from nemo_rl.algorithms.cross_tokenizer.token_aligner import TokenAligner
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )
@@ -35,6 +34,7 @@ from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
     CrossTokenizerCollatorConfig,
 )
+from nemo_rl.data.cross_tokenizer.token_aligner import TokenAligner
 from nemo_rl.data.interfaces import TaskDataSpec
 from nemo_rl.data.processors import kd_data_processor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict

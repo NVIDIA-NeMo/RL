@@ -43,7 +43,6 @@ from pydantic import BaseModel, Field
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.cross_tokenizer import TokenAligner
 from nemo_rl.algorithms.cross_tokenizer.utils import (
     assert_teacher_student_batch_grid,
     assert_xtoken_ipc_node_local,
@@ -59,6 +58,7 @@ from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
     CrossTokenizerCollatorConfig,
 )
+from nemo_rl.data.cross_tokenizer.token_aligner import TokenAligner
 from nemo_rl.data.datasets import AllTaskProcessedDataset
 from nemo_rl.data.utils import load_dataloader_state, save_dataloader_state
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict

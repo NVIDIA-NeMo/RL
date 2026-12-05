@@ -317,7 +317,7 @@ if __name__ == "__main__":
 
         # Apply canonicalization if requested
         if args.use_canonicalization:
-            from nemo_rl.algorithms.cross_tokenizer.token_aligner import canonical_token
+            from nemo_rl.data.cross_tokenizer.token_aligner import canonical_token
 
             print("Applying token canonicalization before embedding generation...")
             decoded_tokens_student = [

@@ -21,7 +21,7 @@ import torch
 import tqdm
 from transformers import AutoConfig, AutoTokenizer
 
-from nemo_rl.algorithms.cross_tokenizer.token_aligner import canonical_token
+from nemo_rl.data.cross_tokenizer.token_aligner import canonical_token
 from tools.cross_tokenizer.projection_based.utils import (
     clean_model_name_for_filename,
     sinkhorn_one_dim,

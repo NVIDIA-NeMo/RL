@@ -34,13 +34,13 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from tokenizers.processors import TemplateProcessing
 from transformers import PreTrainedTokenizerFast
 
-from nemo_rl.algorithms.cross_tokenizer.token_aligner import (
-    AlignmentBatch,
-    TokenAligner,
-)
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
     CrossTokenizerCollatorConfig,
+)
+from nemo_rl.data.cross_tokenizer.token_aligner import (
+    AlignmentBatch,
+    TokenAligner,
 )
 
 # ---------------------------------------------------------------------------
