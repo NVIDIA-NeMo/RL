@@ -422,6 +422,9 @@ def _stub_gym_spinup(run_helper):
     cli.RunHelper = lambda: run_helper
     config = types.ModuleType("nemo_gym.config")
     config.MODEL_CALL_SAMPLING_BLOCK = "model_call_sampling"
+    # Gym keeps the head server on the port RL picked (5000 below).
+    global_config = types.ModuleType("nemo_gym.global_config")
+    global_config.get_global_config_dict = lambda: {"head_server": {"port": 5000}}
     rollout_collection = types.ModuleType("nemo_gym.rollout_collection")
     rollout_collection.RolloutCollectionHelper = MagicMock
     server_utils = types.ModuleType("nemo_gym.server_utils")
@@ -435,6 +438,7 @@ def _stub_gym_spinup(run_helper):
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
                 "nemo_gym.config": config,
+                "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,
                 "nemo_gym.server_utils": server_utils,
             },
@@ -628,6 +632,7 @@ def test_build_nemo_gym_config_router_replay_off_uses_default_dtype(
         {
             **token_capture,
             "capture_dir": "/capture/gym-instances/nemo_gym/replica-0",
+            "capture_root": "/capture",
         }
         if token_capture is not None
         else None
@@ -741,6 +746,7 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
     assert cfg["token_capture"] == {
         **token_capture,
         "capture_dir": "/tmp/cap/gym-instances/nemo_gym/replica-0",
+        "capture_root": "/tmp/cap",
     }
     assert token_capture == {"enabled": True, "capture_dir": "/tmp/cap"}
     assert cfg["checkpoint_instance"].instance_id == "nemo_gym/replica-0"
@@ -1492,6 +1498,8 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
         is True
     )
     assert token_capture["capture_dir"] == "/capture"
+    # The actor needs the run's root to clean up the layers above its own directory.
+    assert config["token_capture"]["capture_root"] == "/capture"
 
 
 @pytest.mark.nemo_gym
