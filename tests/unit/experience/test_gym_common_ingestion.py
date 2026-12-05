@@ -27,7 +27,10 @@ from nemo_gym.token_id_capture.staging.records import (
 
 from nemo_rl.environments.call_selection import select_captured_calls
 from nemo_rl.environments.nemo_gym import _normalize_gym_validity
-from tests.unit.experience.test_agent_output_compatibility import captured  # noqa: F401
+from tests.unit.experience.test_agent_output_compatibility import (
+    assert_training_rows,
+    captured,  # noqa: F401
+)
 from tests.unit.experience.test_common_output_comparison import message, record
 from tests.unit.experience.test_forest_dispatch import _env
 
@@ -210,6 +213,72 @@ def test_custom_tool_call_selects_its_call_and_validates_input() -> None:
     output[0] = tool_call | {"input": "print(2)"}
     with pytest.raises(ValueError, match="Missing or ambiguous"):
         select_captured_calls(records, result)[0]
+
+
+def _serve_custom_tool_call(captured: Any) -> dict:  # noqa: F811
+    """Serve one custom tool call through Gym's source-history capture route and return the response."""
+    captured.queue.append(
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "custom",
+                    "custom": {"name": "exec", "input": "print(1)"},
+                }
+            ],
+        }
+    )
+    response = captured.harness.client.post(
+        "/ng-rollout/owner/training-token-capture/v1/responses",
+        json={
+            "input": [{"role": "user", "content": "task"}],
+            "tools": [{"type": "custom", "name": "exec"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    served = response.json()
+    captured.served.append(served)
+    return served
+
+
+def test_served_custom_tool_call_becomes_a_training_row(
+    captured: Any,  # noqa: F811
+) -> None:
+    """Gym captures a served custom tool call, and returned-history selection trains it as one row."""
+    served = _serve_custom_tool_call(captured)
+    assert_training_rows(captured, served, owner="owner", rows=1)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"input": "  print(1)"},
+        {"input": "print(1)\n"},
+        {"type": "function_call", "arguments": "print(1)", "input": None},
+    ],
+    ids=["leading-space", "trailing-newline", "as-function-call"],
+)
+def test_edited_custom_tool_call_is_refused(
+    captured: Any,  # noqa: F811
+    edit: dict[str, Any],
+) -> None:
+    """A returned custom tool call must keep the exact input and item kind that Gym captured."""
+    served = _serve_custom_tool_call(captured)
+    edited = {
+        key: value
+        for key, value in (served["output"][0] | edit).items()
+        if value is not None
+    }
+    with pytest.raises(ValueError, match="Missing or ambiguous"):
+        asyncio.run(
+            _env(captured.harness)._postprocess_receipt_mode(
+                {"_ng_rollout_id": "owner"},
+                {"response": served | {"output": [edited]}, "reward": 0.75},
+            )
+        )
 
 
 def test_exact_ids_distinguish_equal_text_across_reset_and_ignore_old_contract() -> (
