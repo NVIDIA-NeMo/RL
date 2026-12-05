@@ -48,6 +48,7 @@ def _runtime(serves_chat: bool = False, **frontend_args) -> ManagedDynamoRuntime
         model_name="model",
         frontend_python="/venvs/vllm/bin/python",
         ray_address="10.0.0.1:6379",
+        chat_backend="vllm",
         serves_chat=serves_chat,
     )
 
@@ -446,6 +447,8 @@ def test_frontends_spread_over_the_nodes_with_the_extra_environment(
         assert started["ray_address"] == "10.0.0.1:6379"
         # It starts its render workers at launch.
         assert started["serves_chat"] is True
+        # Its chat engine serves the runtime's generation backend.
+        assert started["chat_backend"] == "vllm"
     # The two frontends on node_a pick their ports from separate slices.
     assert [started["port_range"] for started in hosts.started] == [
         (1313, 1356),
@@ -501,6 +504,7 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
         dynamo_cfg=DynamoCfg(frontend_args=DynamoFrontendArgs(render_workers=3)),
         env={"DYN_NAMESPACE": "nemo-rl-test"},
         ray_address="10.0.0.1:6379",
+        chat_backend="vllm",
         serves_chat=serves_chat,
         port_range=(1313, 1400),
     )
@@ -518,10 +522,11 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
     chat_options = ChatProcessorOptions(
         **json.loads(command[command.index("--dyn-chat-processor-config") + 1])
     )
-    assert (chat_options.render_workers, chat_options.ray_address) == (
-        3,
-        "10.0.0.1:6379",
-    )
+    assert (
+        chat_options.chat_backend,
+        chat_options.render_workers,
+        chat_options.ray_address,
+    ) == ("vllm", 3, "10.0.0.1:6379")
     # NeMo-Gym's checkpoint generation cuts are a route on the same port.
     assert (
         command[command.index("--frontend-route-extension") + 1]
@@ -579,6 +584,7 @@ def test_a_frontend_that_loses_its_port_is_launched_on_another(
         dynamo_cfg=DynamoCfg(),
         env={},
         ray_address="10.0.0.1:6379",
+        chat_backend="vllm",
         serves_chat=False,
         port_range=(1313, 1400),
     )
@@ -642,6 +648,7 @@ def _instance(component: str, instance_id: str, namespace: str = "ns") -> dict:
 
 
 _CHAT_OPTIONS = ChatProcessorOptions(
+    chat_backend="megatron",
     render_workers=8,
     ray_address="10.0.0.1:6379",
     capture_file="/tmp/capture.pkl",

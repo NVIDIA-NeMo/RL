@@ -34,11 +34,11 @@ from dynamo.llm.exceptions import (  # noqa: E402
     RoutedEngineError,
 )
 
+from nemo_rl.models.generation.dynamo import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.managed_runtime import (  # noqa: E402
     ChatProcessorOptions,
 )
-from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
-from nemo_rl.models.generation.dynamo.vllm.render_pool import (  # noqa: E402
+from nemo_rl.models.generation.dynamo.render_pool import (  # noqa: E402
     RenderedCall,
 )
 from nemo_rl.models.generation.gym_call import (  # noqa: E402
@@ -209,6 +209,7 @@ def _call(extras: dict | None = None, **fields) -> dict:
 def _options(chat_settings_file: str | None = None) -> dict:
     """The chat processor config Dynamo hands the provider, as parsed JSON."""
     return ChatProcessorOptions(
+        chat_backend="vllm",
         render_workers=3,
         ray_address="10.0.0.1:6379",
         capture_file="/chat/capture.pkl",
@@ -222,6 +223,7 @@ def _serve(pool, router, request, capture=None, context=None) -> list[dict]:
         routed_engine=router,
         spec={"generation": GENERATION},
         capture=capture or _Capture(),
+        backend=chat_engine.load_chat_backend("vllm"),
     )
 
     async def run():
@@ -542,7 +544,7 @@ def test_render_workers_start_at_registration_only_where_chat_is_served(
     started: list[int] = []
 
     class _StartedPool:
-        def __init__(self, *, workers: int) -> None:
+        def __init__(self, *, workers: int, renderer: str) -> None:
             self._workers = workers
 
         def build(self, spec: dict, model_dir: str) -> None:
@@ -588,7 +590,7 @@ def test_registration_keeps_render_workers_built_from_the_same_settings(
     pools: list = []
 
     class _Pool:
-        def __init__(self, *, workers: int) -> None:
+        def __init__(self, *, workers: int, renderer: str) -> None:
             self.built: list[tuple[dict, str]] = []
             self.shut_down = False
             pools.append(self)

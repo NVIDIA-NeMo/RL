@@ -62,7 +62,7 @@ from nemo_rl.models.generation.dynamo.engine_adapter import (
     RequestHandler,
     ServedRollout,
 )
-from nemo_rl.models.generation.dynamo.vllm.chat_engine import (
+from nemo_rl.models.generation.dynamo.chat_engine import (
     CALL_KEY,
     GYM_CALL_ANNOTATION,
     RUNTIME_DATA_KEY,
@@ -70,7 +70,7 @@ from nemo_rl.models.generation.dynamo.vllm.chat_engine import (
     ForwardedMedia,
     GymEngineReply,
 )
-from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
+from nemo_rl.models.generation.dynamo.generation_cut import (
     CUT_PREFIXES_KEY,
     DEADLINE_KEY,
     GENERATION_CUT_ANNOTATION,
@@ -80,7 +80,7 @@ from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
     extract_score_centering_samples,
 )
-from nemo_rl.models.generation.vllm.generation_cut_route import (
+from nemo_rl.models.generation.generation_cut_route import (
     held_acks,
     local_deadline,
 )
@@ -248,7 +248,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         """Cut the calls of a checkpoint's inventory that this engine holds.
 
         The frontend sends every engine the whole inventory
-        (:mod:`~nemo_rl.models.generation.dynamo.vllm.generation_cut`), so the
+        (:mod:`~nemo_rl.models.generation.dynamo.generation_cut`), so the
         answer names only the calls held here, cut or not.
         """
         del annotation, context

@@ -41,7 +41,7 @@ from nemo_rl.models.generation.dynamo.managed_runtime import (
     HTTP_BODY_LIMIT_MB,
     read_chat_capture,
 )
-from nemo_rl.models.generation.vllm.generation_cut_route import (
+from nemo_rl.models.generation.generation_cut_route import (
     GENERATION_CUT_ROUTE,
     answer_generation_cut,
     fan_out_cut,

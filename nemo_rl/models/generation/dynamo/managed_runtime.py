@@ -94,17 +94,25 @@ class ManagedDynamoCfg(Protocol):
 
 
 # NeMo RL's chat engine, as the custom chat processor Dynamo's frontend loads.
-CHAT_PROCESSOR = "nemo_rl.models.generation.dynamo.vllm.chat_engine:provider"
+CHAT_PROCESSOR = "nemo_rl.models.generation.dynamo.chat_engine:provider"
 # NeMo-Gym's generation-cut route, as the route extension the frontend loads.
-CUT_ROUTES = "nemo_rl.models.generation.dynamo.vllm.generation_cut:routes"
+CUT_ROUTES = "nemo_rl.models.generation.dynamo.generation_cut:routes"
 # The frontend's HTTP body limit. NeMo-Gym sends media inline, and a generation
 # cut lists every call in flight; Dynamo's default is 45 MB.
 HTTP_BODY_LIMIT_MB = 512
 
 
+# The key an engine's chat settings ride under in its registration's
+# runtime_data, and in what publish_chat_settings writes.
+RUNTIME_DATA_KEY = "nemo_rl_chat"
+
+
 class ChatProcessorOptions(NamedTuple):
     """What a frontend's chat engine starts with: Dynamo's chat processor config."""
 
+    # The generation backend the chat engine renders and replies for
+    # ("vllm" or "megatron").
+    chat_backend: str
     # Processes that render chat calls and build their replies.
     render_workers: int
     # The Ray cluster the chat engine's TQ reads go through.
@@ -310,7 +318,7 @@ class _ServiceProcess:
             os.close(self._lifeline)
 
 
-# Where the frontend's generation-cut route (dynamo/vllm/generation_cut.py) finds
+# Where the frontend's generation-cut route (dynamo/generation_cut.py) finds
 # the capture config, which holds a cut's bearer token and timeout. In the
 # frontend's environment because Dynamo passes a route extension no settings.
 CAPTURE_FILE_ENV = "NEMO_RL_DYNAMO_CAPTURE_FILE"
@@ -482,6 +490,7 @@ class FrontendHost:
         dynamo_cfg: ManagedDynamoCfg,
         env: dict[str, str],
         ray_address: str,
+        chat_backend: str,
         serves_chat: bool,
         port_range: tuple[int, int],
     ) -> str:
@@ -510,6 +519,7 @@ class FrontendHost:
                 namespace=namespace,
                 dynamo_cfg=dynamo_cfg,
                 chat_options=ChatProcessorOptions(
+                    chat_backend=chat_backend,
                     render_workers=dynamo_cfg.frontend_args.render_workers,
                     ray_address=ray_address,
                     capture_file=capture_file,
@@ -603,6 +613,7 @@ class ManagedDynamoRuntime:
         model_name: str,
         frontend_python: str,
         ray_address: str,
+        chat_backend: str,
         serves_chat: bool,
     ) -> None:
         """Describe the services; nothing starts until :meth:`start`.
@@ -615,14 +626,17 @@ class ManagedDynamoRuntime:
                 as every engine.
             ray_address: The Ray cluster's GCS address; the frontend's chat
                 engine reads token-capture prefixes from TQ through it.
-            serves_chat: Whether the engines expose chat
-                (``vllm_cfg.expose_http_server``, which NeMo-Gym requires). The
-                frontend then starts its render workers at launch.
+            chat_backend: The generation backend the frontend's chat engine
+                renders and replies for (``"vllm"`` or ``"megatron"``).
+            serves_chat: Whether the engines expose chat (the backend's
+                ``expose_http_server``, which NeMo-Gym requires). The frontend
+                then starts its render workers at launch.
         """
         self._dynamo_cfg = dynamo_cfg
         self._model_name = model_name
         self._frontend_python = frontend_python
         self._ray_address = ray_address
+        self._chat_backend = chat_backend
         self.serves_chat = serves_chat
         self._namespace = _managed_namespace()
         self._host = ""
@@ -832,6 +846,7 @@ class ManagedDynamoRuntime:
                     dynamo_cfg=self._dynamo_cfg,
                     env=env,
                     ray_address=self._ray_address,
+                    chat_backend=self._chat_backend,
                     serves_chat=self.serves_chat,
                     port_range=(
                         low + (index // len(node_ids)) * ports,
@@ -874,11 +889,13 @@ class ManagedDynamoRuntime:
         )
 
     def publish_chat_settings(self, settings: dict[str, Any]) -> None:
-        """Hand every frontend the chat settings an engine sent before it loaded.
+        """Hand every frontend the chat settings the engines register with.
 
-        ``settings`` is what the engine publishes at registration
-        (``chat_runtime_data``). Each frontend builds its render workers from
-        them while the engines load, and registration confirms them.
+        ``settings`` is what the engines publish at registration: vLLM's
+        ``chat_runtime_data``, which one engine sends before it loads, or
+        Megatron's ``megatron_chat_spec``, which the driver reads from the
+        config. Each frontend builds its render workers from them while the
+        engines load, and registration confirms them.
         """
         if not self._started:
             raise RuntimeError("Managed Dynamo runtime has not been started")
