@@ -6576,3 +6576,30 @@ def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache()
     worker.reset_prefix_cache()
 
     assert events == ["step", "reset with 0 queued"]
+
+
+def test_vllm_worker_forwards_extra_env_vars_to_ray_workers(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_worker
+
+    forwarded = []
+    monkeypatch.setattr(
+        vllm_worker, "forward_env_vars_to_ray_workers", forwarded.append
+    )
+
+    vllm_worker.BaseVllmGenerationWorker(
+        {
+            "model_name": "model",
+            "vllm_kwargs": {},
+            "vllm_cfg": {
+                "tensor_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+                "expert_parallel_size": 1,
+                "gpu_memory_utilization": 0.6,
+                "precision": "bfloat16",
+                "env_vars": {"USER_VAR": "value"},
+            },
+        },
+        extra_env_vars=["EXPLICIT_VAR"],
+    )
+
+    assert forwarded == [["EXPLICIT_VAR"]]

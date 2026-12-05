@@ -17,40 +17,28 @@
 
 from __future__ import annotations
 
-import runpy
 import sys
-from collections.abc import Callable
-from pathlib import Path
-from typing import cast
 
 import ray
+from nemo_rl_vllm_plugin import check_loaded_by_vllm
+from nemo_rl_vllm_plugin.actor import forward_env_vars_to_ray_workers
 
-
-def _load_apply_vllm_patches() -> Callable[[], None]:
-    """Load vLLM patches without importing NeMo RL's dependency stack."""
-    repo_root = Path(__file__).resolve().parents[2]
-    patches_path = repo_root / "nemo_rl/models/generation/vllm/patches.py"
-    if patches_path.is_file():
-        namespace = runpy.run_path(str(patches_path))
-        apply_vllm_patches = namespace.get("_apply_vllm_patches")
-        if not callable(apply_vllm_patches):
-            raise RuntimeError(f"_apply_vllm_patches is missing from {patches_path}")
-        return cast(Callable[[], None], apply_vllm_patches)
-
-    # Support installations that copy this tool without the source checkout.
-    from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
-
-    return _apply_vllm_patches
+# The serving image needs NeMo RL's vLLM plugin installed (not NeMo RL itself); vLLM
+# then applies NeMo RL's changes in every process it starts.
+INSTALL_PLUGIN = (
+    "Install it in this image: pip install --no-deps "
+    "<NeMo RL checkout>/workspaces/nemo_rl_vllm_plugin"
+)
 
 
 def main() -> None:
     """Connect to the private cluster and start the requested vLLM command."""
     worker_python = sys.executable
-    _load_apply_vllm_patches()()
+    check_loaded_by_vllm(fix=INSTALL_PLUGIN)
+    forward_env_vars_to_ray_workers(None)
     ray.init(address="auto", runtime_env={"py_executable": worker_python})
 
-    # vLLM is available only in the generation worker environment and must be
-    # imported after NeMo RL applies its runtime patches.
+    # vLLM is available only in the generation worker environment.
     from vllm.entrypoints.cli.main import main as vllm_main
 
     vllm_main()

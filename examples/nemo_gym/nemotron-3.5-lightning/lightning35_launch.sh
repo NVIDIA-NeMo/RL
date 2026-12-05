@@ -684,7 +684,7 @@ export RAY_SUB
 read -r -d '' SETUP_COMMAND <<SETUPEOF || true
 command -v zstd >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq zstd; } 2>/dev/null || true
 
-echo "[VLLM PATCH] Pre-applying NeMo RL patches to the generation-worker environment..."
+echo "[VLLM PATCH] Checking NeMo RL's vLLM plugin in the generation-worker environment..."
 NRL_VLLM_PY=/opt/ray_venvs/nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker/bin/python
 PATCH_FAILURE_DIR="${RUN_DIR}/setup_failures"
 PATCH_FAILURE_MARKER="\$PATCH_FAILURE_DIR/vllm_patch_\${SLURMD_NODENAME:-\$(hostname)}"
@@ -697,14 +697,15 @@ if [[ ! -x "\$NRL_VLLM_PY" ]]; then
   patch_status=1
 else
   PYTHONPATH=/opt/nemo-rl "\$NRL_VLLM_PY" - <<'PY' || patch_status=1
-from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
+# vLLM applies NeMo RL's fixes through its plugin in every process it starts.
+from nemo_rl_vllm_plugin import check_loaded_by_vllm
 
-_apply_vllm_patches()
+check_loaded_by_vllm(fix="Rebuild the worker venv with NRL_FORCE_REBUILD_VENVS=true.")
 
 # Verify the import that previously failed before Ray or Gym starts.
 import vllm.entrypoints.openai.api_server  # noqa: F401, E402
 
-print("[VLLM PATCH] NeMo RL vLLM patches applied and API import verified")
+print("[VLLM PATCH] NeMo RL's vLLM plugin is installed and the API import works")
 PY
 fi
 if (( patch_status != 0 )); then
