@@ -1,7 +1,7 @@
 defaults: ../../grpo_math_1B.yaml
 # Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B), text-only DAPO-style GRPO on DAPO-Math-17K
 # with AIME-2024 validation. AutoModel (FSDP2 + EP16) training, colocated vLLM
-# generation, 4 nodes x 4 GPUs (16 GPUs). EARLY ACCESS: not yet validated end to end.
+# generation, 4 nodes x 4 GPUs (16 GPUs). Validated for 100 steps on 4 x 4 GB200.
 # See docs/guides/models/qwen/qwen4-35b-a3b.md.
 grpo:
   num_prompts_per_step: 32
