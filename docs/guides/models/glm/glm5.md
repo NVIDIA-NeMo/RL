@@ -24,7 +24,7 @@ The key architecture difference is GLM-5.2's [IndexShare](https://huggingface.co
 - **DSA kernel backends**: cuDNN and TileLang for the Megatron Core backend.
   The reference GLM-5.2 recipes use cuDNN.
 - **Precision**: BF16 model training and generation.
-- **vLLM compatibility patch**: NeMo RL automatically applies a GLM-specific [vLLM compatibility patch](../../../../nemo_rl/models/generation/vllm/patches.py) that disables decoder-level sequence-parallel MoE for `glm_moe_dsa` while retaining MoE-local sequence parallelism. This restores correct iterative decoding for GLM-5.1 and GLM-5.2.
+- **vLLM compatibility patch**: NeMo RL automatically applies a GLM-specific [vLLM compatibility patch](../../../../workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin/models.py) (`keep_glm_moe_local_sequence_parallel`) that disables decoder-level sequence-parallel MoE for `glm_moe_dsa` while retaining MoE-local sequence parallelism. This restores correct iterative decoding for GLM-5.1 and GLM-5.2.
 
 Recipe YAML files under `examples/configs/recipes/` are the source of truth for resource, parallelism, dataset, and checkpointing settings.
 

@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for the MessageQueue remote-socket bind patch (RL-1111).
+"""Regression tests for the MessageQueue remote-socket bind fix (RL-1111).
 
-vLLM 0.28 binds port zero directly and ignores the engine's reserved band.
-The patch restores band selection with retries. Older versions picked a port with
+vLLM binds port zero directly and ignores the engine's reserved band. The fix
+restores band selection with retries. Older versions picked a port with
 ``get_open_port()``, which binds a probe socket, *releases it*, and returns the
 number; ZMQ only binds the port for real several statements later. Every
 ``RayWorkerProc`` on a non-driver node takes ``n_local_reader=0`` and so needs
@@ -32,23 +32,15 @@ cluster.gpus_per_node``). These tests reproduce the race with plain processes,
 so it is covered without a GPU or a second node.
 """
 
-import ast
-import logging
 import multiprocessing as mp
 import socket
-from pathlib import Path
 
 import pytest
-
-from nemo_rl.models.generation.vllm import patches
-from tests.unit.models.generation.vllm_patch_source_utils import (
-    write_unpatched_copy,
-)
+from nemo_rl_vllm_plugin import distributed
+from nemo_rl_vllm_plugin.patching import rewrite
 
 pytestmark = pytest.mark.vllm
 
-_VLLM_MQ_SOURCE = "distributed/device_communicators/shm_broadcast.py"
-_MARKER = "_nrl_bind_attempts"
 # Exercise concurrent binders sharing the same reserved port band.
 _RACERS = 8
 _LOOPBACK = "127.0.0.1"
@@ -75,23 +67,6 @@ def _find_free_port_band(width: int) -> int:
     pytest.skip("could not find a free port band for the test")
 
 
-def _load_message_queue(source_path: Path):
-    """Import `source_path` as a standalone module and return its MessageQueue.
-
-    Loaded from the file rather than from ``vllm`` so the test exercises the
-    exact bytes the worker patches on disk. Every import inside the file is
-    absolute, so it loads cleanly under a private module name.
-    """
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        f"nrl_test_shm_broadcast_{source_path.parent.name}", source_path
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.MessageQueue
-
-
 def _bind_racer(message_queue_cls, ready, hold, results, index: int) -> None:
     """One worker: build a remote-reader MessageQueue, then hold its port."""
     ready.wait(timeout=120)  # stands in for the init_device() collective
@@ -113,7 +88,7 @@ def _bind_racer(message_queue_cls, ready, hold, results, index: int) -> None:
 
 def _race(message_queue_cls, racers: int = _RACERS) -> list[str]:
     """Build `racers` MessageQueues at once; return each one's result string."""
-    # fork so the children inherit the already-loaded module object under test;
+    # fork so the children inherit the privately imported module under test;
     # spawn would re-import vLLM per child and cannot carry it across.
     ctx = mp.get_context("fork")
     ready, hold = ctx.Barrier(racers), ctx.Barrier(racers)
@@ -134,33 +109,17 @@ def _race(message_queue_cls, racers: int = _RACERS) -> list[str]:
 
 
 @pytest.fixture
-def pristine_source(tmp_path) -> Path:
-    """A copy of the installed vLLM shm_broadcast.py, unpatched.
-
-    The installed copy may already carry the patch: the vLLM lane rewrites
-    site-packages in place as soon as any earlier test builds a generation
-    worker. Reversing it keeps this fixture honest whatever the test order --
-    without that, the unpatched racer never loses and its negative-control
-    test skips itself as "the race did not materialize".
-    """
-    return write_unpatched_copy(
-        _VLLM_MQ_SOURCE,
-        "_patch_vllm_shm_broadcast_bind_retry",
-        tmp_path / "pristine" / "shm_broadcast.py",
-    )
+def pristine_message_queue(vllm_module_copy):
+    """vLLM's MessageQueue as installed, without the fix."""
+    return vllm_module_copy(distributed.SHM_BROADCAST).MessageQueue
 
 
 @pytest.fixture
-def patched_source(tmp_path, monkeypatch) -> Path:
-    """The same copy after the NeMo-RL MessageQueue bind patch is applied."""
-    copied = write_unpatched_copy(
-        _VLLM_MQ_SOURCE,
-        "_patch_vllm_shm_broadcast_bind_retry",
-        tmp_path / "patched" / "shm_broadcast.py",
-    )
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
-    patches._patch_vllm_shm_broadcast_bind_retry(logging.getLogger(__name__))
-    return copied
+def patched_message_queue(vllm_module_copy):
+    """The same MessageQueue with the plugin's bind fix applied in memory."""
+    message_queue_cls = vllm_module_copy(distributed.SHM_BROADCAST).MessageQueue
+    assert rewrite(message_queue_cls, "__init__", distributed.MESSAGE_QUEUE_BIND_EDITS)
+    return message_queue_cls
 
 
 @pytest.fixture
@@ -176,25 +135,6 @@ def reserved_band(monkeypatch) -> int:
     return base
 
 
-def test_patch_anchor_still_matches_installed_vllm(patched_source):
-    """The patch is a source edit, so an upstream rename makes it a silent no-op."""
-    assert _MARKER in patched_source.read_text(), (
-        "the MessageQueue bind-retry patch did not apply to the installed vLLM; "
-        "its anchor snippet has probably changed upstream"
-    )
-    ast.parse(patched_source.read_text())  # the edit must leave valid Python
-
-
-def test_patch_is_idempotent(patched_source, monkeypatch):
-    """Every worker on a node runs the patch against the same file."""
-    before = patched_source.read_text()
-    monkeypatch.setattr(
-        patches, "_get_vllm_file", lambda _relative: str(patched_source)
-    )
-    patches._patch_vllm_shm_broadcast_bind_retry(logging.getLogger(__name__))
-    assert patched_source.read_text() == before
-
-
 def test_probe_releases_the_port_it_returns(reserved_band):
     """The root cause, without a race: the probe does not hold what it hands out."""
     from vllm.utils.network_utils import get_open_port
@@ -204,11 +144,13 @@ def test_probe_releases_the_port_it_returns(reserved_band):
     assert get_open_port() == get_open_port() == reserved_band
 
 
-def test_unpatched_message_queue_ignores_reserved_band(pristine_source, reserved_band):
-    """vLLM 0.28 avoids bind races by asking the OS for ephemeral ports."""
+def test_unpatched_message_queue_ignores_reserved_band(
+    pristine_message_queue, reserved_band
+):
+    """vLLM avoids bind races by asking the OS for ephemeral ports."""
     from nemo_rl.distributed.virtual_cluster import DEFAULT_VLLM_PORTS_PER_ENGINE
 
-    outcomes = _race(_load_message_queue(pristine_source))
+    outcomes = _race(pristine_message_queue)
     assert not [outcome for outcome in outcomes if outcome.startswith("ERROR")]
     ports = [int(outcome.rsplit(":", 1)[1]) for outcome in outcomes]
     assert len(set(ports)) == _RACERS
@@ -218,11 +160,13 @@ def test_unpatched_message_queue_ignores_reserved_band(pristine_source, reserved
     ), f"all ephemeral ports unexpectedly landed in the reserved band: {ports}"
 
 
-def test_patched_message_queue_survives_the_port_race(patched_source, reserved_band):
+def test_patched_message_queue_survives_the_port_race(
+    patched_message_queue, reserved_band
+):
     """The fix: every worker binds, on its own port, inside the reserved band."""
     from nemo_rl.distributed.virtual_cluster import DEFAULT_VLLM_PORTS_PER_ENGINE
 
-    outcomes = _race(_load_message_queue(patched_source))
+    outcomes = _race(patched_message_queue)
 
     assert not [outcome for outcome in outcomes if outcome.startswith("ERROR")], (
         f"workers failed to bind their response queue: {outcomes}"
@@ -238,7 +182,7 @@ def test_patched_message_queue_survives_the_port_race(patched_source, reserved_b
 
 
 def test_patched_message_queue_still_works_without_vllm_port(
-    patched_source, monkeypatch
+    patched_message_queue, monkeypatch
 ):
     """Without VLLM_PORT there is no reserved band; keep vLLM's own behaviour."""
     import vllm.envs as envs
@@ -247,6 +191,5 @@ def test_patched_message_queue_still_works_without_vllm_port(
         envs.disable_envs_cache()
     monkeypatch.delenv("VLLM_PORT", raising=False)
 
-    message_queue_cls = _load_message_queue(patched_source)
-    queue = message_queue_cls(n_reader=1, n_local_reader=0, connect_ip=_LOOPBACK)
+    queue = patched_message_queue(n_reader=1, n_local_reader=0, connect_ip=_LOOPBACK)
     assert queue.handle.remote_subscribe_addr.startswith(f"tcp://{_LOOPBACK}:")

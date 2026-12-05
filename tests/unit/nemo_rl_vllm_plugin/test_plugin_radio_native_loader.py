@@ -12,99 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise the patched vLLM RADIO loader on legacy, native and hybrid names."""
-
-import ast
-import inspect
-import logging
-from pathlib import Path
+"""Run the fixed vLLM RADIO loader on legacy, native and hybrid names."""
 
 import pytest
 import torch
-
-from nemo_rl.models.generation.vllm import patches
+from nemo_rl_vllm_plugin import models
+from nemo_rl_vllm_plugin.patching import rewrite, rewritten_source
 
 pytestmark = pytest.mark.vllm
 
-_RADIO_SOURCE = "model_executor/models/radio.py"
-_VL_SOURCE = "model_executor/models/nano_nemotron_vl.py"
-_PATCH_FN = patches._patch_vllm_radio_native_loader
+_RADIO = f"{models.MODELS}.radio"
 
 
-def _replacements(name: str) -> list[tuple[str, str]]:
-    """Read a ``(old, new)`` tuple literal out of the patch function source."""
-    tree = ast.parse(inspect.getsource(_PATCH_FN))
-    return next(
-        ast.literal_eval(node.value)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
-    )
-
-
-def _unpatched_copy(relative: str, replacements, destination: Path) -> Path:
-    """Copy the installed vLLM file with this patch reversed (order-independent)."""
-    content = Path(patches._get_vllm_file(relative)).read_text()
-    for old, new in reversed(replacements):
-        content = content.replace(new, old, 1)
-    destination.write_text(content)
-    return destination
-
-
-@pytest.fixture
-def patched_sources(tmp_path, monkeypatch):
-    radio = _unpatched_copy(
-        _RADIO_SOURCE, _replacements("radio_replacements"), tmp_path / "radio.py"
-    )
-    vl = _unpatched_copy(
-        _VL_SOURCE, _replacements("vl_replacements"), tmp_path / "nano_nemotron_vl.py"
-    )
-    files = {_RADIO_SOURCE: str(radio), _VL_SOURCE: str(vl)}
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: files[relative])
-    _PATCH_FN(logging.getLogger(__name__))
-    return radio, vl
-
-
-def test_native_loader_patch_anchor_still_matches_installed_vllm(patched_sources):
-    radio, vl = patched_sources
-    assert "def native_to_vllm(sub: str)" in radio.read_text()
-    assert 'return name.startswith("vision_model.")' in vl.read_text()
-    assert 'startswith("vision_model.radio_model.")' not in vl.read_text()
-
-
-def test_native_loader_patch_is_idempotent(patched_sources):
-    radio, vl = patched_sources
-    before = (radio.read_text(), vl.read_text())
-    _PATCH_FN(logging.getLogger(__name__))
-    assert (radio.read_text(), vl.read_text()) == before
-
-
-def test_native_loader_patch_coexists_with_layerscale_patch(
-    patched_sources, monkeypatch
-):
-    """The LayerScale patch must still apply and stay idempotent on top."""
-    radio, _ = patched_sources
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(radio))
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-    after_both = radio.read_text()
-    assert "initializer_factor" in after_both
-    assert "def native_to_vllm(sub: str)" in after_both
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-    assert radio.read_text() == after_both
-
-
-def test_native_loader_patch_warns_on_unknown_source(monkeypatch, tmp_path, caplog):
-    radio = tmp_path / "radio.py"
-    radio.write_text("class RadioModel:\n    pass\n")
-    vl = tmp_path / "nano_nemotron_vl.py"
-    vl.write_text("class NemotronH_Nano_VL_V2:\n    pass\n")
-    files = {_RADIO_SOURCE: str(radio), _VL_SOURCE: str(vl)}
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: files[relative])
-    with caplog.at_level(logging.WARNING):
-        _PATCH_FN(logging.getLogger(__name__))
-    assert "Could not apply vLLM RADIO native-name loader patch" in caplog.text
-    assert radio.read_text() == "class RadioModel:\n    pass\n"
-    assert vl.read_text() == "class NemotronH_Nano_VL_V2:\n    pass\n"
+@pytest.mark.parametrize("native_first", [False, True])
+def test_native_names_and_layerscale_rewrites_stack(vllm_module_copy, native_first):
+    """Both RADIO fixes edit RadioModel.load_weights; each lands in either order."""
+    radio_model = vllm_module_copy(_RADIO).RadioModel
+    fixes = [models.RADIO_LAYERSCALE_EDITS, models.RADIO_NATIVE_NAME_EDITS]
+    if native_first:
+        fixes.reverse()
+    for edits in fixes:
+        assert rewrite(radio_model, "load_weights", edits)
+    rewritten = radio_model.load_weights
+    source = rewritten_source(rewritten)
+    for edits in fixes:
+        for _, new in edits:
+            assert new in source
+        assert not rewrite(radio_model, "load_weights", edits)
+    assert radio_model.load_weights is rewritten
 
 
 class _QKVParam(torch.nn.Parameter):
@@ -124,38 +59,13 @@ class _QKVParam(torch.nn.Parameter):
         param.data[offset : offset + hidden].copy_(weight)
 
 
-def _load_weights_fn(radio: Path):
-    """Extract the patched ``RadioModel.load_weights`` as a standalone function."""
-    tree = ast.parse(radio.read_text())
-    cls = next(
-        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RadioModel"
-    )
-    fn = next(
-        n
-        for n in cls.body
-        if isinstance(n, ast.FunctionDef) and n.name == "load_weights"
-    )
-    module = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-            fn,
-        ],
-        type_ignores=[],
-    )
-
-    def default_weight_loader(param, weight):
-        param.data.copy_(weight)
-
-    namespace = {"default_weight_loader": default_weight_loader, "torch": torch}
-    exec(compile(ast.fix_missing_locations(module), str(radio), "exec"), namespace)
-    return namespace["load_weights"]
-
-
 @pytest.fixture
-def radio_model(patched_sources):
-    radio, _ = patched_sources
+def radio_model(vllm_module_copy):
+    """A stand-in RADIO model loaded through RadioModel.load_weights with both fixes."""
+    radio_model_cls = vllm_module_copy(_RADIO).RadioModel
+    # The order the plugin applies them in.
+    rewrite(radio_model_cls, "load_weights", models.RADIO_LAYERSCALE_EDITS)
+    rewrite(radio_model_cls, "load_weights", models.RADIO_NATIVE_NAME_EDITS)
     hidden = 4
     params = {
         "model.patch_generator.embedder.weight": torch.nn.Parameter(
@@ -183,16 +93,19 @@ def radio_model(patched_sources):
             return params.items()
 
     model = Model()
-    load_weights = _load_weights_fn(radio)
-    return model, params, lambda weights: load_weights(model, weights), hidden
+    return (
+        model,
+        params,
+        lambda weights: radio_model_cls.load_weights(model, weights),
+        hidden,
+    )
 
 
 def _assert_loaded(loaded: set[str], expected: set[str]) -> None:
     """Check the keys this loader call wrote.
 
-    The LayerScale loader patch (applied to the same function by the installed
-    vLLM when a generation worker has started) backfills unloaded ``ls1``/``ls2``
-    into ``loaded_params``; tolerate those so the tests are order-independent.
+    The LayerScale fix also fills every ``ls1``/``ls2`` the call did not load and
+    adds it to ``loaded_params``; allow those.
     """
     assert expected <= loaded
     assert all(name.endswith((".ls1", ".ls2")) for name in loaded - expected)

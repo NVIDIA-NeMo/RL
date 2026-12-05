@@ -56,7 +56,9 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         """
         import sys
         import nemo_rl_vllm_plugin, nemo_rl_vllm_plugin.envs, nemo_rl_vllm_plugin.patching
-        import nemo_rl_vllm_plugin.nsight
+        import nemo_rl_vllm_plugin.nsight, nemo_rl_vllm_plugin.compile_cache
+        import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
+        import nemo_rl_vllm_plugin.moe
         bad = sorted(
             m for m in sys.modules
             if m.split(".")[0] in {"nemo_rl", "vllm", "torch", "ray"}
@@ -109,16 +111,41 @@ def test_vllm_loader_applies_every_change():
     import error vLLM would only log, and changes that break each other."""
     result = _run(
         """
+        import importlib
         from vllm.plugins import load_general_plugins
-        from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
         from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR
 
         load_general_plugins()
-        assert hasattr(RayExecutorV2._build_runtime_env, ORIGINAL_ATTR), "nsight"
+        # Most changes apply when vLLM imports their module, so import each one now.
+        targets = [
+            ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2", "_build_runtime_env"),
+            ("vllm.compilation.backends", "VllmBackend", "__call__"),
+            ("vllm.compilation.decorators", "", "_support_torch_compile"),
+            ("vllm.model_executor.models.llama_eagle3", "Eagle3LlamaForCausalLM", "__init__"),
+            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "load_weights"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "__init__"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature_dynamic"),
+            ("vllm.model_executor.models.deepseek_v2", "DeepseekV2DecoderLayer", "__init__"),
+            ("vllm.model_executor.layers.fused_moe.runner.moe_runner", "MoERunner", "_apply_quant_method"),
+            ("vllm.model_executor.layers.fused_moe.routed_experts_capturer", "", "bind_routed_experts_capturer"),
+            ("vllm.distributed.aux_output_connector.worker", "", "bind_routed_experts_capturer"),
+            ("vllm.distributed.device_communicators.shm_broadcast", "MessageQueue", "__init__"),
+        ]
+        missing = []
+        for module_name, owner, name in targets:
+            holder = importlib.import_module(module_name)
+            if owner:
+                holder = getattr(holder, owner)
+            if not hasattr(getattr(holder, name), ORIGINAL_ATTR):
+                missing.append(f"{module_name}:{owner}.{name}")
+        assert not missing, missing
         print("ok")
         """,
         VLLM_PLUGINS="nemo_rl",
         NRL_NSYS_WORKER_PATTERNS="*vllm*",
         NRL_NSYS_PROFILE_STEP_RANGE="1:2",
+        NRL_VLLM_COMPILE_CACHE_PER_DEVICE="1",
     )
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr
