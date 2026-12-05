@@ -1315,6 +1315,7 @@ class NemoGym(EnvironmentInterface):
 
         from nemo_gym.cli import GlobalConfigDictParserConfig, RunHelper
         from nemo_gym.config import MODEL_CALL_SAMPLING_BLOCK
+        from nemo_gym.global_config import get_global_config_dict
         from nemo_gym.rollout_collection import RolloutCollectionHelper
         from nemo_gym.server_utils import (
             HEAD_SERVER_KEY_NAME,
@@ -1529,6 +1530,9 @@ Depending on your data shape, you may want to change these values."""
             rh, self.rh = self.rh, None
             rh.shutdown()
             raise
+
+        # Gym moves the head server to a fresh port when its bind fails; follow it.
+        self.head_server_port = get_global_config_dict()[HEAD_SERVER_KEY_NAME]["port"]
 
         # Setup for rollout collection
         self.head_server_config = BaseServerConfig(
