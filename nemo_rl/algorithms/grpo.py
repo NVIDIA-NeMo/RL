@@ -2061,6 +2061,8 @@ def setup(
             # Lent engines queue a whole validation at once. Priority scheduling
             # lets the training requests the router sends them run first, or a
             # rollout waits out the validation and stalls the training step.
+            # These kwargs are shared, so every engine switches, not only the
+            # lent ones.
             vllm_kwargs["scheduling_policy"] = "priority"
 
         if enable_nemo_gym:

@@ -6926,6 +6926,104 @@ def test_async_grpo_skips_validation_while_engines_are_busy(mock_grpo_components
     ]
 
 
+def test_async_grpo_drives_a_real_pool_through_skip_and_final_validation(
+    mock_grpo_components,
+):
+    """A slow validation skips the next one, then is waited for before the last refit.
+
+    Runs the real pool and validator, so the loop's calls and the pool's state
+    machine are checked together: step 2 lends, step 4 is skipped because the
+    engines are still validating, and at the last step the trainer waits for
+    step 2's validation so the final one runs on the last step's weights.
+    """
+    from nemo_rl.algorithms.async_utils.background_validator import (
+        BackgroundValidator,
+    )
+    from nemo_rl.algorithms.async_utils.validation_engines import (
+        ValidationEnginePool,
+    )
+
+    # Three engines, the last one lent.
+    urls = [f"http://node:{port}/v1" for port in range(8000, 8003)]
+    pool = ValidationEnginePool(
+        generation=SimpleNamespace(
+            dp_openai_server_base_urls=urls, set_discard_refits=MagicMock()
+        ),
+        router=SimpleNamespace(
+            set_serving_backends=SimpleNamespace(remote=MagicMock())
+        ),
+        nemo_gym=object(),
+        num_engines=1,
+        serve_training_steps=0,
+    )
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 5
+    master_config.grpo.val_period = 2
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = True
+    master_config.grpo.async_grpo.validation_engines.num_engines = 1
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+
+    # Step 2's validation runs until the trainer waits for it.
+    trainer_is_waiting = Event()
+    original_wait_all = BackgroundValidator.wait_all
+
+    def wait_all(self):
+        trainer_is_waiting.set()
+        return original_wait_all(self)
+
+    def slow_validate(*_args, step, **_kwargs):
+        if step == 2:
+            assert trainer_is_waiting.wait(timeout=30)
+        return {"accuracy": step / 10}, {"total_validation_time": 1.0}
+
+    with (
+        mock_async_grpo_infrastructure(mock_batch, {"mean_gen_tokens_per_sample": 2.0}),
+        patch.object(BackgroundValidator, "wait_all", wait_all),
+        patch(
+            "nemo_rl.algorithms.grpo.validate", side_effect=slow_validate
+        ) as mock_validate,
+        pytest.warns(UserWarning, match="Skipping the validation at step 4"),
+    ):
+        async_grpo_train(
+            mock_grpo_components["policy"],
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+            validation_engine_pool=pool,
+        )
+
+    assert [call.kwargs["step"] for call in mock_validate.call_args_list] == [2, 5]
+    validation_logs = [
+        (call.args[0], call.args[1])
+        for call in mock_grpo_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "validation"
+    ]
+    assert validation_logs == [
+        ({"skipped": 1}, 4),
+        # Step 2's result, collected at the last step before its refit.
+        ({"accuracy": 0.2, "collected_step": 5}, 2),
+        ({"accuracy": 0.5, "collected_step": 5}, 5),
+    ]
+    # Frozen at step 2, released and refitted at step 5, frozen again for the
+    # final validation.
+    assert [
+        call.args for call in pool.generation.set_discard_refits.call_args_list
+    ] == [([2], True), ([2], False), ([2], True)]
+    assert [
+        call.args[0] for call in pool.router.set_serving_backends.remote.call_args_list
+    ] == [urls[:2], urls, urls[:2]]
+
+
 @pytest.mark.parametrize("num_engines, pool", [(0, object()), (1, None)])
 def test_async_grpo_requires_pool_exactly_with_validation_engines(
     mock_grpo_components, num_engines, pool

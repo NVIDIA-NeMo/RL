@@ -23,7 +23,7 @@ started at, so its score measures one policy version. With
 the policy is that many steps ahead; otherwise they serve only the validation.
 
 A validation is queued on the lent engines all at once, so training requests
-sent there would wait it out. The engines therefore run with vLLM priority
+sent there would wait it out. Every engine therefore runs with vLLM priority
 scheduling and the router sends training requests ahead of validation.
 
 Refit is a collective broadcast that every engine must join, so a validating
