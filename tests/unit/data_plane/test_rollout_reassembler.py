@@ -899,7 +899,7 @@ def _stage_minf_call(stager, admission, *, prompt, generated, routes):
     result = stager.stage(
         f"minf-{admission.model_call_id}",
         SimpleNamespace(
-            prompt_token_ids=prompt,
+            prompt_tokens=torch.tensor(prompt),
             generated_token_ids=generated,
             generated_log_probs=[-0.1] * len(generated),
             # MInf hands routes over as a numpy int16 array, not a torch tensor.
@@ -1608,7 +1608,7 @@ def test_megatron_capture_two_turn_media_finalizes_to_the_engine_pixels(
         result = stager.stage(
             f"minf-{call_id}",
             SimpleNamespace(
-                prompt_token_ids=prompt,
+                prompt_tokens=torch.tensor(prompt),
                 generated_token_ids=generated,
                 generated_log_probs=[-0.5] * len(generated),
                 media_tensors=media_tensors,
