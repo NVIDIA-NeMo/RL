@@ -21,6 +21,7 @@ it relies on.
 
 import asyncio
 import inspect
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -202,3 +203,31 @@ async def test_pinned_vllm_output_loops_match_the_patch() -> None:
     finally:
         socket.close(linger=0)
         context.term()
+
+
+@pytest.mark.parametrize(
+    "existing,extra,expected",
+    [
+        (None, None, "RAY_ENABLE_UV_RUN_RUNTIME_ENV"),
+        ("", ["MY_VAR"], "MY_VAR,RAY_ENABLE_UV_RUN_RUNTIME_ENV"),
+        # A value the caller already set must survive, not be clobbered.
+        ("PRESET", ["MY_VAR"], "MY_VAR,PRESET,RAY_ENABLE_UV_RUN_RUNTIME_ENV"),
+        # Duplicates collapse and surrounding whitespace is stripped.
+        (
+            " PRESET , MY_VAR ",
+            ["MY_VAR"],
+            "MY_VAR,PRESET,RAY_ENABLE_UV_RUN_RUNTIME_ENV",
+        ),
+    ],
+)
+def test_ray_extra_env_vars_merge_is_additive(monkeypatch, existing, extra, expected):
+    """It must add to whatever the caller already set rather than overwrite it, or
+    user ``extra_env_vars`` silently stop reaching vLLM's Ray workers."""
+    if existing is None:
+        monkeypatch.delenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", existing)
+
+    actor.forward_env_vars_to_ray_workers(extra)
+
+    assert os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] == expected

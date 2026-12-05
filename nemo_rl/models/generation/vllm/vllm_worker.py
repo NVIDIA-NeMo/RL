@@ -22,6 +22,7 @@ from typing import Any, Optional, cast
 
 import ray
 import torch
+from nemo_rl_vllm_plugin.actor import forward_env_vars_to_ray_workers
 from transformers import AutoConfig
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -54,7 +55,6 @@ from nemo_rl.models.generation.vllm.output_limits import (
     _context_capped_max_new_tokens,
     per_request_output_limits,
 )
-from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
 from nemo_rl.models.generation.vllm.utils import (
     FINISHED_REASON_LABEL,
     HISTOGRAM_COUNT_PART,
@@ -515,11 +515,8 @@ class BaseVllmGenerationWorker:
         self._extra_env_vars = extra_env_vars
         self._native_lora_request: Any = None
 
-        _apply_vllm_patches(
-            extra_env_vars=[
-                *(extra_env_vars or []),
-                *compile_cache.env_overrides("vllm"),
-            ],
+        forward_env_vars_to_ray_workers(
+            [*(extra_env_vars or []), *compile_cache.env_overrides("vllm")]
         )
 
         # Skip model loading if we're not the model owner
@@ -983,32 +980,11 @@ class BaseVllmGenerationWorker:
         points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then imports the
         plugin, since vLLM only logs a plugin that fails to import.
         """
-        from importlib.metadata import entry_points
+        from nemo_rl_vllm_plugin import check_loaded_by_vllm
 
-        name = "nemo_rl"
-        plugins = [
-            ep for ep in entry_points(group="vllm.general_plugins") if ep.name == name
-        ]
-        if not plugins:
-            raise RuntimeError(
-                f"NRL_NSYS_WORKER_PATTERNS is set but the vLLM plugin {name!r} is not "
-                "installed in this venv; rebuild it with NRL_FORCE_REBUILD_VENVS=true."
-            )
-        # Parsed as vllm.envs.VLLM_PLUGINS: unset loads every plugin.
-        allowed_plugins = os.environ.get("VLLM_PLUGINS")
-        if allowed_plugins is not None and name not in allowed_plugins.split(","):
-            raise RuntimeError(
-                f"VLLM_PLUGINS={allowed_plugins} excludes {name!r}; add it to profile "
-                "the inner TP workers."
-            )
-        try:
-            plugins[-1].load()  # vLLM keeps the last entry point of a name
-        except Exception as e:
-            raise RuntimeError(
-                f"The vLLM plugin {name!r} ({plugins[-1].value}) fails to import in this "
-                "venv, so vLLM would run without it; rebuild the venv with "
-                "NRL_FORCE_REBUILD_VENVS=true."
-            ) from e
+        check_loaded_by_vllm(
+            fix="Rebuild this worker's venv with NRL_FORCE_REBUILD_VENVS=true."
+        )
 
     def _get_raw_spec_counters(self) -> dict[str, float | list[float]]:
         """Get the vLLM engine's Prometheus counters.

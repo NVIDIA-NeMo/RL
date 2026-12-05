@@ -76,3 +76,44 @@ def register() -> None:
         from nemo_rl_vllm_plugin.nsight import install_inner_worker_nsight
 
         install_inner_worker_nsight()
+
+
+ENTRY_POINT = "nemo_rl"
+
+
+def check_loaded_by_vllm(*, fix: str) -> None:
+    """Raise unless vLLM will load this plugin in the processes it starts.
+
+    Reads the same installed entry points and ``VLLM_PLUGINS`` that vLLM's plugin loader
+    reads, then imports the plugin, because vLLM only logs a plugin that fails to import
+    and runs without it.
+
+    Args:
+        fix: What to do about a missing or broken install; ends those two errors.
+    """
+    from importlib.metadata import entry_points
+
+    plugins = [
+        ep
+        for ep in entry_points(group="vllm.general_plugins")
+        if ep.name == ENTRY_POINT
+    ]
+    if not plugins:
+        raise RuntimeError(
+            f"NeMo RL's vLLM plugin {ENTRY_POINT!r} is not installed in this "
+            f"environment. {fix}"
+        )
+    # Parsed as vllm.envs.VLLM_PLUGINS: unset loads every plugin.
+    allowed_plugins = os.environ.get("VLLM_PLUGINS")
+    if allowed_plugins is not None and ENTRY_POINT not in allowed_plugins.split(","):
+        raise RuntimeError(
+            f"VLLM_PLUGINS={allowed_plugins} excludes {ENTRY_POINT!r}; add it, or vLLM "
+            "runs without NeMo RL's changes."
+        )
+    try:
+        plugins[-1].load()  # vLLM keeps the last entry point of a name
+    except Exception as e:
+        raise RuntimeError(
+            f"NeMo RL's vLLM plugin ({plugins[-1].value}) fails to import, so vLLM "
+            f"would run without it. {fix}"
+        ) from e

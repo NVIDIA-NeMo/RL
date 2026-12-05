@@ -144,10 +144,19 @@ Each pool container must provide:
 
 - its configured `POOL_VLLM_PYTHON`;
 - importable `ray` and `vllm` packages in that environment;
-- access to the matching NeMo RL source checkout, or an importable `nemo_rl` package as a fallback; and
+- NeMo RL's vLLM plugin, `nemo-rl-vllm-plugin`, installed in that environment; and
 - the `ray` command on `PATH`.
 
-`serve_vllm_on_ray.py` loads NeMo RL's vLLM compatibility patch module directly from the matching source checkout and applies it before importing the vLLM API server. This avoids importing NeMo RL's policy modules and training dependency stack into a purpose-built serving container. If the source checkout is not available, the wrapper falls back to the installed `nemo_rl` package.
+vLLM loads NeMo RL's vLLM plugin in every process it starts, and the plugin applies NeMo RL's fixes to vLLM there (see [vLLM Patches and Plugins](../../docs/vllm-patches-and-plugins.md)). `serve_vllm_on_ray.py` checks at startup that vLLM will load it and fails otherwise. The NeMo RL image already has it. A stock vLLM image needs one extra layer, built from a NeMo RL checkout whose pinned vLLM matches the image:
+
+```dockerfile
+FROM vllm/vllm-openai:v0.33.0
+COPY workspaces/nemo_rl_vllm_plugin /opt/nemo_rl_vllm_plugin
+# --no-deps keeps pip away from the image's vLLM and torch.
+RUN pip install --no-deps /opt/nemo_rl_vllm_plugin
+```
+
+The plugin raises at startup if the image's vLLM is not the version it supports. The serving container never imports NeMo RL itself.
 `CONTAINER` must provide `EXTERNAL_VLLM_LB_PYTHON` with `aiohttp` installed.
 
 ### Persistent compile caches for NeMo RL workers

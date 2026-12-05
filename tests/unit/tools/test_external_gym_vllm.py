@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import ast
 import json
 import os
 import shutil
@@ -44,51 +43,51 @@ from tools.external_gym_vllm.vllm_pool_lb import (
 REPO_ROOT = Path(__file__).parents[3]
 
 
-def test_serve_wrapper_loads_patches_without_importing_nemo_rl_package():
+def _run_serve_wrapper_check(
+    entry_point_value: str | None,
+) -> subprocess.CompletedProcess:
+    """Start serve_vllm_on_ray.py's checks with a fake ray and fake installed plugins."""
     script = REPO_ROOT / "tools/external_gym_vllm/serve_vllm_on_ray.py"
     program = textwrap.dedent(
         f"""
+        import importlib.metadata
         import runpy
         import sys
         import types
 
-        sys.modules["ray"] = types.ModuleType("ray")
+        ray = types.ModuleType("ray")
+        ray.init = lambda **kwargs: sys.exit(0)  # the checks passed
+        sys.modules["ray"] = ray
+        value = {entry_point_value!r}
+        importlib.metadata.entry_points = lambda group: (
+            [] if value is None else
+            [types.SimpleNamespace(name="nemo_rl", value=value, load=lambda: None)]
+        )
         namespace = runpy.run_path({str(script)!r})
-        namespace["_load_apply_vllm_patches"]()
-        leaked = [m for m in sys.modules if m.partition(".")[0] == "nemo_rl"]
-        assert not leaked, leaked
+        try:
+            namespace["main"]()
+        finally:
+            leaked = [m for m in sys.modules if m.partition(".")[0] == "nemo_rl"]
+            assert not leaked, leaked
         """
     )
-
-    result = subprocess.run(
-        [sys.executable, "-c", program],
-        capture_output=True,
-        text=True,
+    env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "VLLM_PLUGINS")}
+    return subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, env=env
     )
 
+
+def test_serve_wrapper_checks_the_plugin_without_importing_nemo_rl():
+    """Serving images install NeMo RL's vLLM plugin, not NeMo RL."""
+    result = _run_serve_wrapper_check("nemo_rl_vllm_plugin:register")
     assert result.returncode == 0, result.stderr
 
 
-def test_vllm_patches_module_never_imports_nemo_rl():
-    """serve_vllm_on_ray.py runs patches.py by path, then calls _apply_vllm_patches.
-
-    Both happen in serving containers without NeMo RL, so an import of nemo_rl at
-    ANY level -- including lazily inside a patch function -- breaks them. Relative
-    imports break too: a module run by path has no parent package.
-    """
-    path = REPO_ROOT / "nemo_rl/models/generation/vllm/patches.py"
-    for node in ast.walk(ast.parse(path.read_text())):
-        if isinstance(node, ast.Import):
-            modules = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            modules = ["." * node.level + (node.module or "")]
-        else:
-            continue
-        for module in modules:
-            assert module.split(".")[0] not in ("", "nemo_rl"), (
-                f"patches.py:{node.lineno} imports {module!r}; serving containers "
-                "load this module by path without NeMo RL installed."
-            )
+def test_serve_wrapper_fails_without_the_plugin():
+    """Without the plugin vLLM would serve without NeMo RL's fixes, so fail first."""
+    result = _run_serve_wrapper_check(None)
+    assert result.returncode != 0
+    assert "pip install --no-deps" in result.stderr
 
 
 def test_shutdown_timeout_bounds_watchdog_restart_outage():
