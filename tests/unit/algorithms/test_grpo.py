@@ -6339,16 +6339,22 @@ def test_grpo_train_include_kl_in_reward_sees_real_logprobs_of_masked_rows(
     # The loss-masked row kept its real policy logprobs for the statistics.
     torch.testing.assert_close(train_data["prev_logprobs"], real_policy)
     torch.testing.assert_close(train_data["reference_policy_logprobs"], reference)
-    # Independent reference: group mean over both rows, k1 KL on the real
-    # logprobs, token-level normalization over both rows' response tokens.
+    # Independent reference: group mean over both rows, k1 KL return-to-go on
+    # the real logprobs, token-level normalization over both rows' response tokens.
     rewards = torch.tensor([1.0, 0.0])
-    token_adv = (rewards - rewards.mean())[:, None] - 0.2 * (real_policy - reference)
+
+    def kl_to_go(kl):
+        return (kl * token_mask).flip(-1).cumsum(-1).flip(-1)
+
+    token_adv = (rewards - rewards.mean())[:, None] - 0.2 * kl_to_go(
+        real_policy - reference
+    )
     stats = token_adv[token_mask.bool()]
     expected = (token_adv - stats.mean()) / stats.var(correction=0).sqrt()
     torch.testing.assert_close(train_data["advantages"][0, 3:], expected[0, 3:])
     # Zeroed policy logprobs for the masked row (the loss mask as the worker
     # filter) against its real reference would have shifted the unmasked row.
-    zeroed = (rewards - rewards.mean())[:, None] - 0.2 * (
+    zeroed = (rewards - rewards.mean())[:, None] - 0.2 * kl_to_go(
         real_policy * torch.tensor([[1.0], [0.0]]) - reference
     )
     zeroed_stats = zeroed[token_mask.bool()]
