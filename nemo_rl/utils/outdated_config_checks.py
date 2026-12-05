@@ -99,13 +99,14 @@ def reject_outdated_loss_fn_gold_loss(config: dict[str, Any]) -> None:
     """
     loss_fn = config.get("loss_fn")
     if isinstance(config.get("teachers"), (list, tuple)) and isinstance(loss_fn, dict):
-        for key in ("gold_loss", "xtoken_loss"):
-            if key in loss_fn:
-                raise ValueError(
-                    f"loss_fn.{key} is no longer supported; set {key} on each "
-                    f"cross-tokenizer teacher instead (teachers.<i>.{key}, "
-                    f"default false)."
-                )
+        problems = [
+            f"loss_fn.{key} is no longer supported; set {key} on each "
+            f"cross-tokenizer teacher instead (teachers.<i>.{key}, default false)."
+            for key in ("gold_loss", "xtoken_loss")
+            if key in loss_fn
+        ]
+        if problems:
+            raise ValueError(" ".join(problems))
     for path, teacher_config in _train_backend_configs(config):
         if not path.startswith("teachers."):
             continue
