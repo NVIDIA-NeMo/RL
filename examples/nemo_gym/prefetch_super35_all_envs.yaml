@@ -50,6 +50,9 @@ env:
     - resources_servers/scicode/configs/scicode.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
     - resources_servers/code_gen/configs/code_gen.yaml
+    # code_gen also needs the `sandbox` provider block it references. The dry run starts no
+    # sandbox, so the local provider, which needs no credentials, is enough.
+    - nemo_gym/sandbox/providers/local/configs/local.yaml
     - resources_servers/competitive_coding_challenges/configs/competitive_coding_challenges.yaml
     - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
     - resources_servers/finance_sec_search/configs/finance_sec_search.yaml

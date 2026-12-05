@@ -24,6 +24,7 @@ where vLLM is installed.
 import asyncio
 import copy
 import logging
+import secrets
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -65,7 +66,10 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_MODEL_SAMPLING_HEADER,
     NEMO_GYM_MODEL_SAMPLING_NULL,
 )
-from nemo_rl.models.generation.capture_context import resolve_capture_input
+from nemo_rl.models.generation.capture_context import (
+    SystemMessageReordered,
+    resolve_capture_input,
+)
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
 from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
 from nemo_rl.models.generation.prefix_recovery.restore import (
@@ -208,16 +212,82 @@ def reasoning_ended(
 class NeMoRLOpenAIServingMixin:
     """The chat preprocessing NeMo RL adds: prefix splice and token capture."""
 
+    async def _check_system_suffix(
+        self,
+        request: Any,
+        messages: list[dict[str, Any]],
+        render_kwargs: dict[str, Any],
+    ) -> None:
+        """Probe late system instructions without processing the request's media."""
+        last_assistant = next(
+            (
+                i
+                for i in reversed(range(len(messages)))
+                if messages[i]["role"] == "assistant"
+            ),
+            None,
+        )
+        if last_assistant is None:
+            return
+        system_indices = [
+            i
+            for i in range(last_assistant + 1, len(messages))
+            if messages[i]["role"] == "system"
+        ]
+        if not system_indices:
+            return
+        probe = deepcopy(messages)
+        for message in probe:
+            if isinstance(message.get("content"), list):
+                message["content"] = [
+                    part for part in message["content"] if part["type"] == "text"
+                ]
+        anchor = next(
+            (
+                i
+                for i in reversed(range(last_assistant))
+                if probe[i]["role"] in ("user", "tool")
+            ),
+            None,
+        )
+        indices = ([] if anchor is None else [anchor]) + system_indices
+        nonce = secrets.token_hex(16)
+        markers = [f"NRL{nonce}M{i}" for i in range(len(indices))]
+        for index, marker in zip(indices, markers):
+            probe[index]["content"] = (
+                [{"type": "text", "text": marker}]
+                if isinstance(probe[index].get("content"), list)
+                else marker
+            )
+        _, (prompt,) = await super().preprocess_chat(
+            request=request.model_copy(), messages=probe, **render_kwargs
+        )
+        text = prompt.get("prompt")
+        positions = (
+            [text.find(marker) for marker in markers] if isinstance(text, str) else []
+        )
+        if (
+            not positions
+            or any(position < 0 for position in positions)
+            or positions != sorted(positions)
+            or any(text.count(marker) != 1 for marker in markers)
+        ):
+            raise SystemMessageReordered(
+                "Cannot verify that the chat template preserves a system message "
+                "sent after the last assistant response: it drops or moves the "
+                "message, or provides no inspectable text prompt. Send the update "
+                "as a user message or use a template that preserves message order."
+            )
+
     async def _render_chat_call(
         self, request, messages, render_kwargs: dict[str, Any], *, admission
     ) -> "RenderedChat":
         """Render a chat call and decide how its capture prefix is served.
 
         The steps every host of the chat path shares, before any TQ read: the
-        render with the checkpoint's template and processor, the capture
-        decision for a Gym candidate, and, when a prefix will be
-        spliced, the render of the history up to the last assistant turn that
-        the splice cuts against. A chat request renders with an output budget
+        render with the checkpoint's template and processor, the historical
+        render used to verify and splice a candidate prefix, and the capture
+        decision. A chat request renders with an output budget
         of 1, so vLLM's pre-tokenization length check passes; start_capture sets the
         budget clamped to the final prompt.
         """
@@ -255,6 +325,11 @@ class NeMoRLOpenAIServingMixin:
             if single_tool_call:
                 request.parallel_tool_calls = False
 
+        if admission is not None:
+            await self._check_system_suffix(
+                request, messages_for_replace_prefix_tokens, render_kwargs
+            )
+
         ended = None
         if isinstance(request, ChatCompletionRequest):
             ended = reasoning_ended(
@@ -263,28 +338,16 @@ class NeMoRLOpenAIServingMixin:
                 engine_prompt["prompt_token_ids"],
             )
 
-        # Token capture: the admission is built once by the host and resolved
-        # here, before branching; the ``ng_capture`` dict is never mutated.
-        serving_admission = admission
-        verify_retained_media = False
-        if admission is not None and (
+        # Inline assistant token fields cannot override RL's decision.
+        managed_capture = admission is not None and (
             admission.mode == "candidate" or admission.request_replay is not None
-        ):
-            # Inline assistant token fields cannot override RL's decision.
+        )
+        if managed_capture:
             request.required_prefix_token_ids = None
-            decision = resolve_capture_input(
-                admission,
-                messages=messages_for_replace_prefix_tokens,
-                conversation=conversation,
-                renderer_is_hf=type(self.renderer) is HfRenderer,
-            )
-            admission = decision.storage
-            serving_admission = decision.serving
-            verify_retained_media = decision.verify_retained_media
 
         history_token_ids = None
         if getattr(request, "required_prefix_token_ids", None) is not None or (
-            serving_admission is not None and serving_admission.mode == "token_in"
+            admission is not None and admission.mode in ("candidate", "token_in")
         ):
             # The splice cuts the full render at the turn this history ends.
             last_assistant_message_idx = None
@@ -307,6 +370,25 @@ class NeMoRLOpenAIServingMixin:
                 **render_kwargs,
             )
             history_token_ids = history_prompt["prompt_token_ids"]
+
+        # Resolve before TQ reads without mutating the host's ng_capture dictionary.
+        serving_admission = admission
+        verify_retained_media = False
+        if managed_capture:
+            decision = resolve_capture_input(
+                admission,
+                messages=messages_for_replace_prefix_tokens,
+                conversation=conversation,
+                renderer_is_hf=type(self.renderer) is HfRenderer,
+                rendered_prefix_is_stable=(
+                    bool(history_token_ids)
+                    and engine_prompt["prompt_token_ids"][: len(history_token_ids)]
+                    == history_token_ids
+                ),
+            )
+            admission = decision.storage
+            serving_admission = decision.serving
+            verify_retained_media = decision.verify_retained_media
 
         return RenderedChat(
             template_token_ids=list(engine_prompt["prompt_token_ids"]),
