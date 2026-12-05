@@ -754,6 +754,80 @@ def test_replacement_weights_are_onloaded_once_after_recovery(generation_factory
     ]
 
 
+def test_restarts_reuse_the_runtime_env_built_at_construction(monkeypatch, fake_ray):
+    gen = _make_generation(None)
+    # A managed router starts empty, so the start does not read its listing.
+    gen._router_actor = SimpleNamespace(stop=_RemoteMethod(lambda: None))
+    gen.cluster = SimpleNamespace(max_colocated_worker_groups=1)
+    gen.pg = "placement-group"
+    gen.pg_reordered_bundle_indices = [0, 1]
+    gen.pg_reordered_gpu_ids = [0, 1]
+    gen.rank_offset = 0
+    gen.sglang_cfg = {}
+    gen.all_engines = [None, _FakeEngine()]
+    gen._engine_urls = [None, "http://10.0.0.1:3001"]
+    gen._serving_port_floor = {}
+    # Built as the constructor builds it, from the process that constructed it.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.delenv("SGLANG_JIT_DEEPGEMM_PRECOMPILE", raising=False)
+    gen._engine_runtime_env = {
+        "py_executable": "/venvs/sglang/bin/python",
+        "env_vars": {
+            "VIRTUAL_ENV": "/venvs/sglang",
+            **sglang_generation._engine_env_overrides(),
+        },
+    }
+    # Recovery may run in another process, with another environment.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5")
+    monkeypatch.setenv("SGLANG_JIT_DEEPGEMM_PRECOMPILE", "true")
+    monkeypatch.setattr(
+        sglang_generation,
+        "make_actor_runtime_env",
+        MagicMock(side_effect=AssertionError("the venv was resolved again")),
+    )
+    monkeypatch.setattr(
+        sglang_generation, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
+    )
+    monkeypatch.setattr(
+        sglang_generation,
+        "_allocate_rollout_engine_addr_and_ports_normal",
+        lambda **kwargs: {
+            0: {
+                "host": "10.0.0.1",
+                "port": 3007,
+                "nccl_port": 3000,
+                "dist_init_addr": "10.0.0.1:3002",
+            }
+        },
+    )
+    actor_options = []
+
+    def _replacement(*args, **kwargs):
+        engine = _FakeEngine()
+        engine.init = _RemoteMethod(lambda **addr: None)
+        return engine
+
+    monkeypatch.setattr(
+        sglang_generation,
+        "SGLangGenerationWorker",
+        SimpleNamespace(
+            options=lambda **options: actor_options.append(options)
+            or SimpleNamespace(remote=_replacement)
+        ),
+    )
+
+    assert len(gen._start_engines()) == 1
+
+    runtime_env = actor_options[0]["runtime_env"]
+    assert runtime_env["py_executable"] == "/venvs/sglang/bin/python"
+    assert runtime_env["env_vars"]["VIRTUAL_ENV"] == "/venvs/sglang"
+    assert runtime_env["env_vars"]["NCCL_CUMEM_ENABLE"] == "0"
+    assert runtime_env["env_vars"]["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert runtime_env["env_vars"]["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "false"
+    assert gen._engine_urls == ["http://10.0.0.1:3007", "http://10.0.0.1:3001"]
+    gen.shutdown()
+
+
 @pytest.mark.parametrize("max_restarts", [0, 2])
 def test_restart_budget_aborts_before_boot(
     monitor_factory, generation_factory, max_restarts
@@ -1035,13 +1109,8 @@ def _startable_generation(monkeypatch, fake_ray, bound):
     gen.all_engines = [None]
     gen._engine_urls = [None]
     gen._serving_port_floor = {}
+    gen._engine_runtime_env = {"env_vars": {}}
     monkeypatch.setattr(ip_port_utils, "ray", fake_ray)
-    monkeypatch.setattr(
-        sglang_generation, "make_actor_runtime_env", lambda name: {"env_vars": {}}
-    )
-    monkeypatch.setattr(
-        sglang_generation, "get_nsight_config_if_pattern_matches", lambda name: {}
-    )
     monkeypatch.setattr(
         sglang_generation, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
     )
