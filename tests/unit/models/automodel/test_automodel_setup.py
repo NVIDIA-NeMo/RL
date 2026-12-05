@@ -1254,6 +1254,90 @@ class TestSetupModelAndOptimizer:
         # Verify config= is NOT passed (avoids duplicate arg for custom models)
         assert "config" not in call_kwargs
 
+    @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
+    @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
+    @patch("nemo_rl.models.automodel.setup.get_class")
+    def test_setup_model_freezes_parameter_patterns(
+        self,
+        mock_get_class,
+        mock_get_rank,
+        mock_lambda_lr,
+        mock_config,
+        mock_runtime_config,
+        mock_distributed_context,
+        mock_checkpoint_manager,
+        mock_tokenizer,
+    ):
+        """Parameters whose names contain a freeze pattern get no optimizer state."""
+        mock_get_rank.return_value = 0
+        model = torch.nn.Module()
+        model.mtp = torch.nn.Linear(2, 2)
+        model.layer0 = torch.nn.Linear(2, 2)
+        model.config = SimpleNamespace(pad_token_id=0)
+        mock_runtime_config.model_class.from_pretrained.return_value = model
+        mock_runtime_config.model_config.architectures = ["GPT2LMHeadModel"]
+        # A real optimizer consumes the parameter generator when it is built, so a
+        # freeze that ran after construction would leave the mtp parameters in it.
+        mock_get_class.return_value = torch.optim.AdamW
+        mock_config["freeze_parameter_patterns"] = ["mtp", "layer[0]"]
+
+        result = setup_model_and_optimizer(
+            config=mock_config,
+            tokenizer=mock_tokenizer,
+            runtime_config=mock_runtime_config,
+            distributed_context=mock_distributed_context,
+            checkpoint_manager=mock_checkpoint_manager,
+            is_vlm=False,
+            init_optimizer=True,
+        )
+
+        assert not any(param.requires_grad for param in model.mtp.parameters())
+        # Patterns are literal substrings, not regular expressions.
+        assert all(param.requires_grad for param in model.layer0.parameters())
+        optimizer_params = result.optimizer.param_groups[0]["params"]
+        assert {id(param) for param in optimizer_params} == {
+            id(param) for param in model.layer0.parameters()
+        }
+
+    @pytest.mark.parametrize("force_hf", [True, False])
+    @patch("nemo_rl.models.automodel.setup.ModelRegistry")
+    @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
+    def test_force_hf_moe_model_keeps_autocast(
+        self,
+        mock_get_rank,
+        mock_registry,
+        mock_config,
+        mock_runtime_config,
+        mock_distributed_context,
+        mock_checkpoint_manager,
+        mock_tokenizer,
+        force_hf,
+    ):
+        """force_hf loads the HF implementation of a custom-registered MoE arch."""
+        mock_get_rank.return_value = 0
+        mock_registry.model_arch_name_to_cls = {"CustomMoeForCausalLM": torch.nn.Module}
+        mock_model = MagicMock()
+        mock_model.state_dict.return_value = {"mlp.experts.0.weight": torch.zeros(1)}
+        mock_model.config.pad_token_id = 0
+        mock_runtime_config.model_class.from_pretrained.return_value = mock_model
+        mock_runtime_config.model_config.architectures = ["CustomMoeForCausalLM"]
+        mock_config["automodel_cfg"]["automodel_kwargs"] = {"force_hf": force_hf}
+
+        result = setup_model_and_optimizer(
+            config=mock_config,
+            tokenizer=mock_tokenizer,
+            runtime_config=mock_runtime_config,
+            distributed_context=mock_distributed_context,
+            checkpoint_manager=mock_checkpoint_manager,
+            is_vlm=False,
+            init_optimizer=False,
+        )
+
+        assert result.is_moe_model is True
+        assert result.is_hf_model is force_hf
+        # Autocast stays off only for the custom (non-HF) MoE implementation.
+        assert result.autocast_enabled is force_hf
+
     @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
     def test_restore_from_without_lora_enabled_raises(
         self,
