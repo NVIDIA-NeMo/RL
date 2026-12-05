@@ -1081,6 +1081,21 @@ class TestTQReplayBufferSize:
         assert buf.count_for_target_step(6) == 1
         assert buf.count_for_target_step(7) == 0
 
+    def test_ready_count_for_target_step_counts_only_ready_slots(self):
+        # The exit drain waits on this, so a slot whose rollout is still running
+        # must not count toward the batch being complete.
+        dp = FakeDataPlaneClient()
+        buf = _make_buffer(dp)
+        _add_group(buf, weight=0, target_step=5)
+        _add_group(buf, weight=0, target_step=5)
+        buf.reserve(weight_version=0, target_step=5)
+        _add_group(buf, weight=0, target_step=6)
+
+        assert buf.ready_count_for_target_step(5) == 2
+        assert buf.ready_count_for_target_step(6) == 1
+        assert buf.ready_count_for_target_step(7) == 0
+        assert buf.count_for_target_step(5) == 3
+
 
 class TestTQReplayBufferPromote:
     """Borrowing inside on_dropped_prompt="replace".

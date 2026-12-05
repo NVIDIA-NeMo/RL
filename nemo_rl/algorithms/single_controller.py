@@ -264,6 +264,9 @@ log = logging.getLogger(__name__)
 # cleaner exit. Not configurable for the same reason.
 _SUPERVISOR_DRAIN_TIMEOUT_S = 30.0
 
+# How often the exit drain re-reads the next batch's readiness while it holds the save.
+_EXIT_DRAIN_POLL_S = 5.0
+
 
 def _latest_generation_values(
     metrics: dict[str, Any], metric_name: str
@@ -2812,6 +2815,87 @@ class SingleControllerActor:
             )
         return target
 
+    def _next_batch_readiness(self) -> tuple[int, int]:
+        """Return the next step's batch as (ready groups, groups it needs).
+
+        The in_order sampler stamps that batch ``target_step == trainer_version``:
+        the version was already bumped for the step that just trained, so the next
+        batch is not ``+ 1``.
+        """
+        target_step = self._trainer_version
+        target = self._target_groups_for_step(target_step)
+        return self._buffer.ready_count_for_target_step(target_step), target
+
+    async def _hold_save_for_next_batch(self) -> tuple[float, str, int, int]:
+        """Hold the time-guard checkpoint until the next step's batch is complete.
+
+        Runs once the guard has fired and the just-finished step is about to be saved
+        as the job's last checkpoint. The next job restores the replay buffer from that
+        save, so a batch that completes before it is written resumes as a whole step
+        instead of being regenerated.
+
+        The hold ends at the first of: the batch is complete, rollout is exhausted (so
+        it never will be), ``checkpointing.exit_drain_max_s`` elapses, or
+        ``checkpoint_must_save_by`` is reached. It must never prevent the save, so an
+        error ends the hold rather than propagating. Cancellation does propagate: a job
+        killed mid-hold resumes from the previous checkpoint, the bounded cost of
+        keeping this step in memory only for the length of the hold.
+
+        Returns:
+            (seconds held, reason the hold ended, ready groups, target groups).
+        """
+        step = self._train_steps
+        target_step = self._trainer_version
+        start = time.monotonic()
+        ready = target = 0
+        reason = "error"
+        try:
+            cap_s = self._master_config.checkpointing.exit_drain_max_s
+            assert cap_s is not None
+            remaining_s = self._timeout.remaining_s()
+            # The nearer bound ends the hold, and names the reason when it does.
+            deadline_binds = remaining_s < cap_s
+            end = start + max(0.0, min(cap_s, remaining_s))
+            announced = False
+            while True:
+                ready, target = self._next_batch_readiness()
+                if ready >= target:
+                    reason = "batch_complete"
+                    break
+                if self._rollout_exhausted.is_set():
+                    # Every rollout has settled, so the batch can no longer complete.
+                    reason = "rollout_exhausted"
+                    break
+                now = time.monotonic()
+                if now >= end:
+                    reason = "must_save_by" if deadline_binds else "max_drain"
+                    break
+                if not announced:
+                    print(
+                        f"time_guard: holding step {step} checkpoint until the batch "
+                        f"for step {step + 1} (target_step={target_step}) is complete: "
+                        f"ready {ready}/{target}, {self._timeout.remaining_s():.0f}s "
+                        f"to checkpoint_must_save_by, exit_drain_max_s={cap_s:.0f}",
+                        flush=True,
+                    )
+                    announced = True
+                await asyncio.sleep(min(_EXIT_DRAIN_POLL_S, end - now))
+        # CancelledError is a BaseException, so cancellation is not swallowed here.
+        except Exception as error:
+            reason = "error"
+            print(
+                f"time_guard: exit drain failed, saving step {step} now: "
+                f"{type(error).__name__}: {error}",
+                flush=True,
+            )
+        duration_s = time.monotonic() - start
+        print(
+            f"time_guard: exit drain ended after {duration_s:.0f}s (reason={reason}): "
+            f"ready {ready}/{target}; saving step {step}",
+            flush=True,
+        )
+        return duration_s, reason, ready, target
+
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
 
@@ -2917,6 +3001,8 @@ class SingleControllerActor:
             logical_owners: set[str] = set()
             step_finalizer_rewards: list[FinalizedReward] = []
             step_finalizer_group_ids: set[str] = set()
+            # Seconds the time-guard save was held for the next batch; None if it wasn't.
+            exit_drain_seconds: Optional[float] = None
 
             with (
                 # Pinned here rather than read per span: _train_steps is
@@ -3875,8 +3961,45 @@ class SingleControllerActor:
                         and self._train_steps % ft_save_period == 0
                     )
                 )
+                exit_drain_max_s = self._master_config.checkpointing.exit_drain_max_s
+                guard_enabled = self._timeout.last_save_time != math.inf
+                # The next step's batch as (ready groups, groups it needs), read once
+                # for the guard line. The last step has no next batch.
+                read_next_batch = (
+                    exit_drain_max_s is not None and not is_last_step and guard_enabled
+                )
+                next_batch: Optional[tuple[int, int]] = None
+                next_batch_error: Optional[str] = None
+                if read_next_batch:
+                    try:
+                        next_batch = self._next_batch_readiness()
+                    # A log line may not fail a step.
+                    except Exception as error:
+                        next_batch_error = type(error).__name__
                 # Call once per step and reuse the bool.
                 should_save_by_timeout = self._timeout.check_save()
+                if guard_enabled:
+                    # The inputs of the guard's decision, so a job that stopped early
+                    # (or late) can be audited from its log alone.
+                    iteration_times = self._timeout.iteration_times
+                    mean_iteration_s = (
+                        statistics.fmean(iteration_times) if iteration_times else 0.0
+                    )
+                    elapsed_s = self._timeout.elapsed_s()
+                    guard_line = (
+                        f"time_guard: step={self._train_steps} "
+                        f"elapsed={elapsed_s:.0f}s mean_iter={mean_iteration_s:.0f}s "
+                        f"projected_end={elapsed_s + mean_iteration_s:.0f}s "
+                        f"budget={self._timeout.last_save_time:.0f}s "
+                        f"fire={should_save_by_timeout}"
+                    )
+                    if read_next_batch:
+                        guard_line += (
+                            f" next_batch_ready={next_batch[0]}/{next_batch[1]}"
+                            if next_batch is not None
+                            else f" next_batch_ready=unavailable ({next_batch_error})"
+                        )
+                    print(guard_line, flush=True)
                 will_save_checkpoint = self._master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 )
@@ -3960,6 +4083,26 @@ class SingleControllerActor:
                 )
                 step_metrics.update(reward_metrics)
 
+                # Exit drain: the guard fired, so this save is the job's last. Hold it
+                # until the next step's batch is complete, so the next job restores that
+                # batch from the replay-buffer checkpoint instead of regenerating it.
+                # Only with an engine that serves alongside training: a colocated
+                # engine is stood down around the save, so nothing would complete.
+                if (
+                    exit_drain_max_s is not None
+                    and should_save_by_timeout
+                    and will_save_checkpoint
+                    and not is_last_step
+                    and not defer_refit_for_save
+                    and not self._gen.blocks_training()
+                ):
+                    drain_s, drain_reason, _, _ = await self._hold_save_for_next_batch()
+                    exit_drain_seconds = drain_s
+                    step_metrics["exit_drain_seconds"] = drain_s
+                    step_metrics["exit_drain_complete"] = float(
+                        drain_reason == "batch_complete"
+                    )
+
                 # Checkpointing (mirrors async_grpo_train's save block).
                 if will_save_checkpoint:
                     with (
@@ -3995,6 +4138,14 @@ class SingleControllerActor:
             timing_metrics: dict[str, float] = self._timer.get_timing_metrics(
                 reduction_op="sum"
             )  # type: ignore
+            if exit_drain_seconds is not None:
+                # The hold is idle wall-clock, not step work: keep it out of
+                # total_step_time so that and the per-GPU throughput stay comparable.
+                timing_metrics["total_step_time"] = max(
+                    0.0,
+                    timing_metrics.get("total_step_time", 0.0) - exit_drain_seconds,
+                )
+                timing_metrics["exit_drain"] = exit_drain_seconds
 
             total_time = timing_metrics.get("total_step_time", 0.0)
             total_num_gpus = int(ray.cluster_resources().get("GPU", 0))

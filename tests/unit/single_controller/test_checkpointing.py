@@ -864,9 +864,17 @@ class _FakeTQBuffer:
         self,
         metadata_state: Optional[dict[str, Any]] = None,
         load_return: int = 0,
+        *,
+        ready_counts: Optional[list[int]] = None,
+        events: Optional[list[str]] = None,
     ) -> None:
         # Empty like a drained buffer; the pump's exhaustion checks len() it.
         self._num_groups = 0
+        # Scripted ready_count_for_target_step answers, one per call; the last one
+        # repeats once the script runs out.
+        self._ready_counts = list(ready_counts or [0])
+        self.ready_count_calls: list[int] = []
+        self._events = events
         self._metadata_state = metadata_state or {
             "schema_version": REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
             "storage": REPLAY_BUFFER_METADATA_STORAGE,
@@ -939,6 +947,15 @@ class _FakeTQBuffer:
         assert len(group_ids) == len(set(group_ids))
         assert set(group_ids) == claimed
         self.training_claims = []
+
+    def ready_count_for_target_step(self, target_step: int) -> int:
+        """Return the next scripted ready count, recording the step asked about."""
+        self.ready_count_calls.append(target_step)
+        if self._events is not None:
+            self._events.append("poll")
+        if len(self._ready_counts) > 1:
+            return self._ready_counts.pop(0)
+        return self._ready_counts[0]
 
     def count_for_target_step(self, target_step: int) -> int:
         """Return the number of ready fake groups owned by one gated step."""
@@ -1026,11 +1043,13 @@ def _actor_master_config(
     token_capture_enabled: bool = False,
     load_replay_buffer: bool = True,
     defer_finalize: bool = False,
+    **checkpointing_overrides: Any,
 ) -> MasterConfig:
     """MasterConfig for in-process SingleControllerActor tests.
 
     All fields are populated (init_tmp_checkpoint dumps the whole config to
-    config.yaml); values satisfy validate_single_controller_config.
+    config.yaml); values satisfy validate_single_controller_config. Any other
+    keyword is passed to CheckpointingConfig.
     """
     sampler_cfg = (
         WindowedSamplerConfig(max_staleness_versions=1)
@@ -1073,6 +1092,7 @@ def _actor_master_config(
             load_replay_buffer=load_replay_buffer,
             checkpoint_must_save_by=checkpoint_must_save_by,
             ft_save_period=ft_save_period,
+            **checkpointing_overrides,
         ),
         data_plane={
             "enabled": True,

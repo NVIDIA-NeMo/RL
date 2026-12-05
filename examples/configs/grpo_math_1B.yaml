@@ -160,6 +160,10 @@ checkpointing:
   # index. Required for recovery-capable samplers to preserve completed,
   # unconsumed rollouts.
   save_data_plane: false
+  # SingleController only: when checkpoint_must_save_by fires, hold that last
+  # save up to this many seconds until the next step's batch is complete, so the
+  # next job restores it instead of regenerating it. null disables the hold.
+  exit_drain_max_s: null
 
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"

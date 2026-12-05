@@ -2075,6 +2075,14 @@ class TQReplayBuffer:
         """Return how many slots are stamped with ``target_step``."""
         return sum(1 for target in self.target_step_list if target == target_step)
 
+    def ready_count_for_target_step(self, target_step: int) -> int:
+        """Return how many committed (ready) slots are stamped with ``target_step``."""
+        return sum(
+            1
+            for target, ready in zip(self.target_step_list, self.ready_list)
+            if target == target_step and ready
+        )
+
     def promote_ready_group(self, *, to_target_step: int) -> Optional[int]:
         """Re-stamp a finished group from a later step so it lands in this one.
 
