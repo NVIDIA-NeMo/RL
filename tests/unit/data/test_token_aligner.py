@@ -325,6 +325,46 @@ def test_align_pair_valid_drops_padding_pairs():
     ]
 
 
+def test_align_pair_valid_drops_eos_paired_with_padding():
+    """A real student end-of-text token that alignment pairs with teacher
+    padding (``eos`` and ``pad`` match by role) gives a pair whose teacher
+    tokens are all padding, so the pair is invalid.
+    """
+    vocab = {0: "<pad>", 9: "<eos>", 1: "Hello", 2: "Ġworld", 3: "!"}
+    aligner = _make_aligner(vocab, vocab, eos_token_id=9, pad_token_id=0)
+
+    # Only the student appends <eos>. Row 1 is longer, so row 0 is padded on
+    # both sides and its <eos> meets the first teacher padding token.
+    student_ids = torch.tensor(
+        [[1, 2, 3, 9, 0, 0], [1, 2, 3, 2, 3, 9]], dtype=torch.long
+    )
+    teacher_ids = torch.tensor([[1, 2, 3, 0, 0], [1, 2, 3, 2, 3]], dtype=torch.long)
+    content = [[0, 5], [5, 11], [11, 12], [12, 18], [18, 19]]
+    student_offsets = torch.tensor(
+        [content[:3] + [[0, 0]] * 3, content + [[0, 0]]], dtype=torch.long
+    )
+    teacher_offsets = torch.tensor(
+        [content[:3] + [[0, 0]] * 2, content], dtype=torch.long
+    )
+
+    batch = aligner.align(
+        student_ids,
+        teacher_ids,
+        student_offsets=student_offsets,
+        teacher_offsets=teacher_offsets,
+        student_attention_mask=student_ids.ne(0),
+        teacher_attention_mask=teacher_ids.ne(0),
+    )
+
+    # Row 0: pair 3 is <eos> with teacher padding, pair 4 padding with padding.
+    assert batch.student_chunk_id[0].tolist() == [0, 1, 2, 3, -1, -1]
+    assert batch.teacher_chunk_id[0].tolist() == [0, 1, 2, -1, -1]
+    assert batch.pair_valid.tolist() == [
+        [True, True, True, False, False],
+        [True, True, True, True, True],
+    ]
+
+
 def test_module_exposes_alignment_kernel():
     """The offset kernel is reachable from the package namespace (callers use
     it directly instead of poking at name-mangled internals).
