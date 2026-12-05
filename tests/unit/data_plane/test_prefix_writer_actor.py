@@ -721,11 +721,14 @@ def test_pool_fails_every_cut_once_every_writer_is_dead() -> None:
     assert events == []
 
 
+@pytest.mark.parametrize("batch_size", [1, 2], ids=["lone_row", "batch"])
 def test_cut_survives_a_dead_writer_on_the_remaining_one(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, batch_size: int
 ) -> None:
     """With one writer of two dead, the batch is cleared and written again on the other."""
-    recovery, _, states, inventory = _batch_worker_fixture([2, 3], batch_size=2)
+    recovery, _, states, inventory = _batch_worker_fixture(
+        [2, 3], batch_size=batch_size
+    )
 
     def client() -> SimpleNamespace:
         return SimpleNamespace(
@@ -740,7 +743,7 @@ def test_cut_survives_a_dead_writer_on_the_remaining_one(
     )
     sink = TQTokenSink(local, staging_partition="staging")
     sink.set_prefix_writer(
-        PrefixWriterPool([_in_process_client(written, monkeypatch), dead])
+        PrefixWriterPool([dead, _in_process_client(written, monkeypatch)])
     )
     recovery = PrefixRecovery(replace(recovery._parts, sink=sink))
     try:
