@@ -296,10 +296,15 @@ def setup(
     # Refuse before any cluster, logger or data side effect.
     reject_megatron_dynamo_outside_single_controller(generation_config)
     if generation_config["backend"] == "vllm":
+        vllm_config = cast(VllmConfig, generation_config)
+        if vllm_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
+            raise ValueError(
+                "vllm_cfg.discard_weights_on_sleep is not supported by distillation. "
+                "It requires legacy synchronous GRPO."
+            )
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
         )
-        vllm_config = cast(VllmConfig, generation_config)
         normalize_vllm_refit_config(vllm_config)
         if real_quant:
             from nemo_rl.modelopt.utils import validate_real_quant_policy_config
