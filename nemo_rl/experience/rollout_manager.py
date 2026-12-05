@@ -2304,7 +2304,11 @@ class AsyncNemoGymRolloutImpl:
             }
             for result in agent_results
         ]
-        for key in agent_extras[0].keys():
+        # Take keys from every rollout, not just the first: a failed or
+        # timed-out first rollout may omit an optional metric the rest report.
+        # dict.fromkeys keeps the first-seen order deterministic.
+        agent_extra_keys = dict.fromkeys(key for r in agent_extras for key in r)
+        for key in agent_extra_keys:
             if key in _SHARED_GENRM_METRICS:
                 continue
             values = [

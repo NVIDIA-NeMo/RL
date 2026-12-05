@@ -1933,6 +1933,41 @@ def test_nemo_gym_rollout_metrics_include_per_agent_live_metrics():
     assert "agent/reward_score_raw/mean" not in metrics
 
 
+def test_nemo_gym_rollout_metrics_discover_keys_missing_from_first_rollout():
+    def _completion(env_extras):
+        return Completion(
+            message_log=[
+                {"role": "user", "token_ids": [1]},
+                {"role": "assistant", "token_ids": [2]},
+            ],
+            env_extras={"reward": 0.0, **env_extras},
+            truncated=False,
+            reward=0.0,
+        )
+
+    # A failed first rollout reports none of the optional metrics.
+    completions = [
+        _completion({}),
+        _completion({"optional_score": 2.0, "tool_error": True}),
+        _completion({"optional_score": 4.0, "tool_error": False}),
+        _completion({"late_score": 3.0}),
+    ]
+
+    metrics = _nemo_gym_impl(True)._compute_rollout_metrics(completions, "agent")
+
+    # The mean keeps the group size as denominator, so a rollout without the
+    # key counts as 0 (the indicator rate of tool_error is 1 of 4).
+    assert metrics["agent/optional_score/mean"] == pytest.approx(6.0 / 4)
+    assert metrics["agent/optional_score/max"] == 4.0
+    assert metrics["agent/optional_score/min"] == 2.0
+    assert metrics["agent/optional_score/histogram"] == [2.0, 4.0]
+    assert metrics["agent/tool_error/mean"] == pytest.approx(1 / 4)
+    assert metrics["agent/tool_error/histogram"] == [1.0, 0.0]
+    # A key only the last rollout reports is still logged.
+    assert metrics["agent/late_score/mean"] == pytest.approx(3.0 / 4)
+    assert metrics["agent/late_score/histogram"] == [3.0]
+
+
 @pytest.mark.parametrize("forest_training", [False, True])
 def test_nemo_gym_receipt_rollout_metrics_leave_token_metrics_to_finalizer(
     forest_training,
