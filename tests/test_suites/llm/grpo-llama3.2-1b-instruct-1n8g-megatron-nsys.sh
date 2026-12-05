@@ -126,7 +126,7 @@ print_reports
 
 if [[ -n $(list_reports -name 'worker_process_*') ]]; then
     echo "[ERROR] Found worker_process_*.nsys-rep: the inner vLLM workers used vLLM's stock nsight" \
-        "config, so the vllm.general_plugins entry point nemo_rl_nsight_inner did not load in the" \
+        "config, so NeMo RL's vLLM plugin (vllm.general_plugins entry point nemo_rl) did not load in the" \
         "vLLM environment (reinstall nemo-rl there; keep it in VLLM_PLUGINS if that is set)"
     exit 1
 fi

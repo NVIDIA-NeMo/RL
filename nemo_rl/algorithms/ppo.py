@@ -102,6 +102,7 @@ from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -406,6 +407,11 @@ def setup(
     )
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
+        if generation_config.get("real_quant"):
+            raise ValueError(
+                "ModelOpt real-quant rollout is not supported by PPO: setup "
+                "requires policy-first initialization. Use GRPO or distillation."
+            )
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         vllm_config = cast(VllmConfig, generation_config)
         normalize_vllm_refit_config(vllm_config)
@@ -970,9 +976,8 @@ def setup(
                 "Currently when using FP8 KV cache in generation, then in megatron we only support pipeline_model_parallel_size=1. We will add more support in future."
             )
 
-        ## make vllm hf overrides match the training policy
-        generation_config["vllm_kwargs"]["hf_overrides"] = policy_config.get(
-            "hf_config_overrides", {}
+        merge_vllm_hf_overrides(
+            generation_config.setdefault("vllm_kwargs", {}), policy_config
         )
 
         policy_generation, policy, value_model = initialize_generation_with_policy(

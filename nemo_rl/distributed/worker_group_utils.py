@@ -17,12 +17,13 @@ import logging
 from copy import deepcopy
 from typing import Any
 
-from nemo_rl.utils.nsys import (
+from nemo_rl_vllm_plugin.nsight import (
     NRL_NSYS_EXTRA_OPTIONS,
     NRL_NSYS_PROFILE_STEP_RANGE,
-    NRL_NSYS_WORKER_PATTERNS,
     apply_nsys_extra_options,
 )
+
+from nemo_rl.utils.nsys import NRL_NSYS_WORKER_PATTERNS
 
 
 def get_nsight_config_if_pattern_matches(worker_name: str) -> dict[str, Any]:
@@ -79,22 +80,6 @@ def get_nsight_config_if_pattern_matches(worker_name: str) -> dict[str, Any]:
             return {"nsight": nsight_config}
 
     return {}
-
-
-def samples_own_gpu_metrics(worker_class: Any, num_gpus: float) -> bool:
-    """Whether a worker may sample the nsys GPU metrics of the GPU it runs on.
-
-    Only one process can sample a GPU. A worker without a GPU (e.g. the outer vLLM
-    actor at TP>1, whose inner workers run on the GPUs) does not sample. A worker that
-    shares its GPU with a colocated worker group (fractional ``num_gpus``) samples
-    unless its class leaves shared GPUs to the other group
-    (``_nsys_gpu_metrics_on_shared_gpu = False``, as the vLLM workers do).
-    """
-    if num_gpus <= 0:
-        return False
-    return num_gpus >= 1 or getattr(
-        worker_class, "_nsys_gpu_metrics_on_shared_gpu", True
-    )
 
 
 def recursive_merge_options(

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import logging
 import os
 import random
 import re
@@ -24,6 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import ray
+from nemo_rl_vllm_plugin.nsight import get_bundle_gpu_id
 from ray._common.utils import load_class
 
 from nemo_rl.distributed import virtual_cluster
@@ -57,7 +59,6 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_node_ip_and_free_port,
     _init_ray,
     _reserve_data_plane_ports,
-    get_bundle_gpu_id,
     get_reordered_bundle,
 )
 from nemo_rl.utils.venvs import create_local_venv
@@ -414,6 +415,37 @@ def test_get_bundle_gpu_id_matches_bundle_probe():
         assert len(set(expected.values())) == 2
     finally:
         cluster.shutdown()
+
+
+def test_claim_gpu_metrics_one_group_per_cluster(caplog):
+    """Only one process can sample a GPU: the first group on a cluster samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=2, name="shared"
+    )
+    assert cluster.claim_gpu_metrics("a") is True
+    assert cluster.claim_gpu_metrics("a") is True  # the same group again, e.g. rebuilt
+    with caplog.at_level(logging.INFO, logger="nemo_rl.distributed.virtual_cluster"):
+        assert cluster.claim_gpu_metrics("b") is False
+    assert "in a's reports; b's reports have none" in caplog.text
+
+
+@pytest.mark.parametrize("max_colocated,expected", [(2, False), (1, True)])
+def test_claim_gpu_metrics_generation_yields_only_shared_gpus(max_colocated, expected):
+    """Colocated generation leaves the GPUs to training; on its own GPUs it samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=max_colocated
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is expected
+
+
+def test_claim_gpu_metrics_yielding_group_created_first_leaves_the_claim_open():
+    """PPO builds vLLM before the policy and the critic: the policy still samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=3
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is False
+    assert cluster.claim_gpu_metrics("lm_policy") is True
+    assert cluster.claim_gpu_metrics("lm_value") is False
 
 
 def test_node_ids_name_each_node_of_the_cluster_once():
