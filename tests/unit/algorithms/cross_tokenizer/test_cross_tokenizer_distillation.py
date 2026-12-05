@@ -680,6 +680,41 @@ def test_validate_collects_only_aggregate_metrics(mock_xtoken_components):
     assert "kl_loss" not in metrics
 
 
+def test_validate_pads_ragged_batch_to_both_grids(mock_xtoken_components):
+    # Student grid 4 (DP 2 x MBS 2) and teacher grid 9 (DP 3 x MBS 3) tile together
+    # first at 36; one grid alone, or one dropped DP or MBS, pads to another size.
+    c = mock_xtoken_components
+    c.student_policy.data_parallel_size = 2
+    c.master_config.policy["train_micro_batch_size"] = 2
+    c.teacher_policy.data_parallel_size = 3
+    c.master_config.teachers[0].train_micro_batch_size = 3
+    batch = _make_batch(batch_size=5)
+    batch["input_ids"] = torch.arange(5).unsqueeze(1).repeat(1, 4)
+    val_dataloader = MagicMock(spec=StatefulDataLoader)
+    val_dataloader.__iter__ = lambda self: iter([batch])
+    exported = []
+
+    def _export(teacher_policies, loss_fn, padded, teacher_mbs, *, timer):
+        exported.append(padded)
+        return padded
+
+    with patch.object(xt_mod, "export_teacher_logits_and_pack", side_effect=_export):
+        validate(
+            c.student_policy,
+            [c.teacher_policy],
+            val_dataloader,
+            c.loss_fn,
+            c.master_config,
+            skip_keys=xtoken_non_student_seq_keys(c.loss_fn),
+        )
+
+    (padded,) = exported
+    assert padded.size == 36
+    assert padded["sample_mask"].tolist() == [1] * 5 + [0] * 31
+    assert torch.equal(padded["input_ids"][35], padded["input_ids"][4])
+    assert all(v.shape[0] == 36 for v in padded.values() if torch.is_tensor(v))
+
+
 # ---------------------------------------------------------------------------
 # IPC buffer release-on-failure
 # ---------------------------------------------------------------------------

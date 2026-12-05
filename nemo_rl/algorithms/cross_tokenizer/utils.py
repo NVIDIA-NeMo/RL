@@ -16,17 +16,10 @@
 Teacher and student may run at different data-parallel degrees / microbatch
 sizes while consuming the same global batch. These helpers validate that the
 global batch tiles cleanly across both grids
-(:func:`assert_teacher_student_batch_grid`) and pad an uneven validation batch
-up to a tileable size (:func:`pad_distillation_val_batch`).
+(:func:`assert_teacher_student_batch_grid`).
 """
 
 from __future__ import annotations
-
-from typing import Any
-
-import torch
-
-from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
 def assert_teacher_student_batch_grid(
@@ -121,35 +114,3 @@ def assert_xtoken_ipc_node_local(
         f"to be a multiple of the model-parallel group tp*cp ({student_group}) "
         "so DP groups are node-aligned and never straddle a node boundary."
     )
-
-
-def pad_distillation_val_batch(
-    batch: BatchedDataDict[Any], target_size: int
-) -> BatchedDataDict[Any]:
-    """Pad every key of a validation batch up to ``target_size`` (batch axis).
-
-    Validation uses ``drop_last=False``, so the final batch can be smaller
-    than ``num_prompts_per_step`` and may not tile evenly across the teacher
-    and student DP/MBS grids. Padding the whole batch symmetrically (student,
-    teacher and alignment keys together) lets both sides run the existing
-    even-split path with zero shared-code changes. The padded rows carry
-    ``sample_mask == 0``, so they are excluded from the valid-sample counts in
-    ``process_global_batch`` and contribute nothing to the loss or gradients.
-    """
-    current_size = batch.size
-    if target_size == current_size:
-        return batch
-    assert target_size > current_size, (
-        f"target_size ({target_size}) must be >= batch size ({current_size})."
-    )
-    pad = target_size - current_size
-
-    padded: BatchedDataDict[Any] = BatchedDataDict()
-    for key, value in batch.items():
-        if isinstance(value, torch.Tensor):
-            pad_rows = value[-1:].repeat(pad, *([1] * (value.dim() - 1)))
-            padded[key] = torch.cat([value, pad_rows], dim=0)
-        else:
-            padded[key] = list(value) + [value[-1]] * pad
-    padded["sample_mask"][current_size:] = 0
-    return padded

@@ -46,13 +46,12 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 from nemo_rl.algorithms.cross_tokenizer.utils import (
     assert_teacher_student_batch_grid,
     assert_xtoken_ipc_node_local,
-    pad_distillation_val_batch,
 )
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )
-from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.algorithms.utils import maybe_pad_last_batch, set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
@@ -990,8 +989,8 @@ def validate(
 
     with timer.time("validation_total"):
         for batch in val_dataloader:
-            target_size = math.ceil(batch.size / pad_quantum) * pad_quantum
-            batch = pad_distillation_val_batch(batch, target_size)
+            # pad_quantum already folds in every DP size, hence dp_size=1.
+            batch = maybe_pad_last_batch(batch, dp_size=1, mbs=pad_quantum)
 
             train_data = export_teacher_logits_and_pack(
                 teacher_policies, loss_fn, batch, teacher_mbs, timer=timer
