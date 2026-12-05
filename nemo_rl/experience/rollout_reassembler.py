@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
@@ -380,6 +380,54 @@ def _empty_trainer_media(
     }
 
 
+def _masked_segment(
+    row: FinalizedRollout, reason: str, *, reward: float
+) -> FinalizedRollout:
+    """A segment row that keeps its owner's reward but carries no training data."""
+    return replace(
+        row,
+        valid=False,
+        rejection_reason=reason,
+        token_ids=[],
+        token_mask=[],
+        logprobs=[],
+        prompt_len=0,
+        model_call_ids=(),
+        routed_experts=None,
+        route_plan=None,
+        media=None,
+        output_masks={},
+        reward=reward,
+        penalty_counts={},
+    )
+
+
+def _retried_root_rows(
+    rows: list[FinalizedRollout], rows_ok: list[bool], scored_call: str
+) -> set[int]:
+    """Rows of uncontinued roots whose prompt also started a continued root.
+
+    A retried first request leaves an abandoned root beside the attempt the
+    session went on with; both carry the same prompt tokens. A root is
+    continued when its row spans several calls or holds the scored call.
+    """
+
+    def continued(row: FinalizedRollout) -> bool:
+        return len(row.model_call_ids) > 1 or scored_call in row.model_call_ids
+
+    pools: dict[tuple[int, ...], list[int]] = defaultdict(list)
+    for index, (row, ok) in enumerate(zip(rows, rows_ok, strict=True)):
+        if ok and row.prompt_len:
+            pools[tuple(row.token_ids[: row.prompt_len])].append(index)
+    return {
+        index
+        for pool in pools.values()
+        if any(continued(rows[index]) for index in pool)
+        for index in pool
+        if not continued(rows[index])
+    }
+
+
 def _media_fields_for_group(rows: list[FinalizedRollout]) -> dict[str, PackedTensor]:
     """Stack per-rollout media into group-level PackedTensors, one logical row each.
 
@@ -426,9 +474,14 @@ class RolloutReassembler:
         top_logprobs: int = 0,
         stamp_agent_names: bool = False,
         forest_penalty_scope: Literal["scored_segment", "all_segments"] | None = None,
+        owner_failure_scope: Literal["owner", "row"] = "owner",
+        mask_retried_roots: bool = False,
     ) -> None:
         self._reward_penalty_config = reward_penalty_config
         self._forest_penalty_scope = forest_penalty_scope
+        # token_capture.forest.owner_failure_scope and mask_retried_roots.
+        self._owner_failure_scope = owner_failure_scope
+        self._mask_retried_roots = mask_retried_roots
         # grpo.agent_overrides: stamp each published row's tag with its group's
         # NeMo-Gym agent so the advantage stage can apply per-agent settings.
         self._stamp_agent_names = bool(stamp_agent_names)
@@ -1757,7 +1810,7 @@ class RolloutReassembler:
         reward_checks: tuple[RewardChecks | None, ...],
         dropped_segments: list[list[SegmentReceipt]],
     ) -> _LogicalRows:
-        """Verify ordinary segments, then keep all or none of each owner's rows.
+        """Verify ordinary segments, then mask each owner's rows per the failure scope.
 
         Rows a row cap dropped are not published; under ``all_segments`` token
         penalties they are still finalized, checked and must verify.
@@ -1806,7 +1859,7 @@ class RolloutReassembler:
             ).terminal_model_call_id
             reward_row: FinalizedRollout | None = None
             parsed_receipts = []
-            owner_valid = True
+            rows_ok: list[bool] = []
             owner_records = {}
             owner_flags = {}
             owner_responses: set[str] = set()
@@ -1892,11 +1945,11 @@ class RolloutReassembler:
                         (call_id, record_by_call[call_id])
                         for call_id in row.model_call_ids
                     )
-                owner_valid = owner_valid and row.valid and selection_valid
+                rows_ok.append(row.valid and selection_valid)
                 rebuilt.append(row)
                 parsed_receipts.append(parsed)
             prepared.dropped_by_cap += len(dropped_segments[slot])
-            checked = list(rebuilt)
+            dropped_checked: list[FinalizedRollout] = []
             if check_dropped:
                 for segment in dropped_segments[slot]:
                     row = self.finalize_rollout(
@@ -1908,9 +1961,18 @@ class RolloutReassembler:
                         loss_excluded_call_ids=frozenset(owner_records),
                         reward_checks=reward_checks[slot],
                     )
-                    owner_valid = owner_valid and row.valid
-                    checked.append(row)
+                    dropped_checked.append(row)
             seen_responses.update(owner_responses)
+            if self._owner_failure_scope == "row":
+                # Only the scored segment decides the owner; others drop alone.
+                owner_valid = any(
+                    ok and row is reward_row
+                    for ok, row in zip(rows_ok, rebuilt, strict=True)
+                )
+            else:
+                owner_valid = all(rows_ok)
+            # A dropped row that fails verification masks the owner either way.
+            owner_valid = owner_valid and all(row.valid for row in dropped_checked)
 
             first = rebuilt[0]
             parsed = parsed_receipts[0]
@@ -1965,6 +2027,19 @@ class RolloutReassembler:
             if owner_valid:
                 if reward_row is None:
                     raise ValueError(f"{owner_id}: missing scored-call reward evidence")
+                # Rows masked inside a valid owner: failed segments (row scope)
+                # and, when configured, retried roots.
+                masked = {
+                    index: "logical_segment_invalid"
+                    for index, ok in enumerate(rows_ok)
+                    if not ok
+                }
+                if self._mask_retried_roots:
+                    for index in _retried_root_rows(rebuilt, rows_ok, scored_call):
+                        masked.setdefault(index, "retried_root")
+                checked = [
+                    row for index, row in enumerate(rebuilt) if index not in masked
+                ] + dropped_checked
                 owner_reward, owner_counts = (
                     reward_row.reward,
                     reward_row.penalty_counts,
@@ -1980,12 +2055,14 @@ class RolloutReassembler:
                         owner_reward = 0.0
                 # Counts ride the scored row so metrics count each owner once.
                 rebuilt = [
-                    replace(
+                    _masked_segment(row, masked[index], reward=owner_reward)
+                    if index in masked
+                    else replace(
                         row,
                         reward=owner_reward,
                         penalty_counts=owner_counts if row is reward_row else {},
                     )
-                    for row in rebuilt
+                    for index, row in enumerate(rebuilt)
                 ]
                 prepared.valid_owner_count += 1
             else:
