@@ -1491,6 +1491,8 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
     assert checkpoint["control_auth_token"] not in {"", "secret"}
     # A lost resume reopens Gym after three control timeouts, not Gym's 600s.
     assert checkpoint["lease_grace_seconds"] == 180.0
+    # No state root was given, so Gym keeps its own default.
+    assert "state_dir" not in checkpoint
     assert (
         config["initial_global_config_dict"]["policy_model"]["responses_api_models"][
             "vllm_model"
@@ -1528,6 +1530,35 @@ def test_checkpoint_lease_grace_follows_the_control_timeout(detected_uv_dirs):
     checkpoint = cluster.actor_configs[0]["initial_global_config_dict"]["checkpoint"]
     assert checkpoint["lease_grace_seconds"] == 60.0
     assert CheckpointSettings.model_validate(checkpoint).lease_grace_seconds == 60.0
+
+
+@pytest.mark.nemo_gym
+def test_gym_accepts_the_checkpoint_state_dir(detected_uv_dirs):
+    """Gym servers that checkpoint sandboxes refuse to start without it."""
+    from nemo_gym._checkpoint.settings import CheckpointSettings
+
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        nemo_gym_mod.build_nemo_gym_actors(
+            _env_configs(),
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=True,
+            token_capture={
+                "enabled": True,
+                "capture_dir": "/capture",
+                "control_auth_token": "secret",
+            },
+            checkpoint_state_root="/run/checkpoints/gym_checkpoint_state",
+        )
+
+    checkpoint = cluster.actor_configs[0]["initial_global_config_dict"]["checkpoint"]
+    assert CheckpointSettings.model_validate(checkpoint).state_dir == (
+        "/run/checkpoints/gym_checkpoint_state/gym-instances/nemo_gym/replica-0"
+    )
 
 
 def test_checkpointing_leaves_the_callers_policy_model_untouched(detected_uv_dirs):
@@ -1884,6 +1915,7 @@ def test_shards_get_stable_isolated_checkpoint_namespaces(detected_uv_dirs):
             use_fastokens=False,
             turn_checkpointing_enabled=True,
             token_capture=token_capture,
+            checkpoint_state_root="/run/gym_state",
         )
 
     assert [
@@ -1895,6 +1927,16 @@ def test_shards_get_stable_isolated_checkpoint_namespaces(detected_uv_dirs):
         "/capture/gym-instances/judged/replica-0",
         "/capture/gym-instances/tools/replica-0",
         "/capture/gym-instances/tools/replica-1",
+    ]
+    # Each instance is its own Gym deployment, with its own record of the
+    # sandbox snapshots its releases delete.
+    assert [
+        config["initial_global_config_dict"]["checkpoint"]["state_dir"]
+        for config in cluster.actor_configs
+    ] == [
+        "/run/gym_state/gym-instances/judged/replica-0",
+        "/run/gym_state/gym-instances/tools/replica-0",
+        "/run/gym_state/gym-instances/tools/replica-1",
     ]
     for actor in cluster.actors:
         actor.initialize_checkpoint_adapter.remote.assert_called_once_with()
