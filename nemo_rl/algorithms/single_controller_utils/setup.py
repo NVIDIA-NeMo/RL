@@ -48,6 +48,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    InOrderSamplerConfig,
     sampler_supports_buffer_checkpoint,
     sampler_supports_training_claims,
     sampler_supports_transactional_admission,
@@ -1598,6 +1599,23 @@ def setup_single_controller(
                 "cursor is restored while buffered prompt groups are discarded.",
                 UserWarning,
                 stacklevel=2,
+            )
+    # The time-guard options read the next step's batch: exit drain waits for it to
+    # complete, and the projections key on whether it already has. Only in_order
+    # stamps that batch as target_step == trainer_version. The checkpointing
+    # prerequisites are checked by CheckpointingConfig itself.
+    checkpointing_cfg = master_config.checkpointing
+    for option, enabled in (
+        ("exit_drain_max_s", checkpointing_cfg.exit_drain_max_s is not None),
+        ("ready_batch_projection", checkpointing_cfg.ready_batch_projection),
+        ("fresh_batch_projection", checkpointing_cfg.fresh_batch_projection),
+    ):
+        if enabled and not isinstance(
+            master_config.async_rl.sampler, InOrderSamplerConfig
+        ):
+            raise ValueError(
+                f"checkpointing.{option} requires async_rl.sampler.name="
+                f"'in_order', got {master_config.async_rl.sampler.name!r}"
             )
 
     assert generation_config is not None, (

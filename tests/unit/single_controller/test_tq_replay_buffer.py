@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -1081,6 +1082,50 @@ class TestTQReplayBufferSize:
         assert buf.count_for_target_step(6) == 1
         assert buf.count_for_target_step(7) == 0
 
+    def test_ready_count_for_target_step_counts_only_ready_slots(self):
+        # The exit drain waits on this, so a slot whose rollout is still running
+        # must not count toward the batch being complete.
+        dp = FakeDataPlaneClient()
+        buf = _make_buffer(dp)
+        _add_group(buf, weight=0, target_step=5)
+        _add_group(buf, weight=0, target_step=5)
+        buf.reserve(weight_version=0, target_step=5)
+        _add_group(buf, weight=0, target_step=6)
+
+        assert buf.ready_count_for_target_step(5) == 2
+        assert buf.ready_count_for_target_step(6) == 1
+        assert buf.ready_count_for_target_step(7) == 0
+        assert buf.count_for_target_step(5) == 3
+
+    def test_unready_reserved_at_for_target_step_reports_dispatch_times(self):
+        # The time guard's fresh-batch projection measures what is left of the next
+        # batch's rollout wave from these, so only slots still in flight count.
+        dp = FakeDataPlaneClient()
+        buf = _make_buffer(dp)
+        before = time.monotonic()
+        committed, in_flight, aborted = (
+            buf.reserve(weight_version=0, target_step=5) for _ in range(3)
+        )
+        after = time.monotonic()
+        buf.reserve(weight_version=0, target_step=6)
+        _run(
+            buf.commit(
+                committed,
+                _make_record(),
+                start_weight_version=0,
+                end_weight_version=0,
+            )
+        )
+        assert buf.abort(aborted)
+
+        (reserved_at,) = buf.unready_reserved_at_for_target_step(5)
+        assert before <= reserved_at <= after
+        assert buf.reserved_at_list[buf._group_ids.index(in_flight)] == reserved_at
+        assert len(buf.unready_reserved_at_for_target_step(6)) == 1
+        assert buf.unready_reserved_at_for_target_step(7) == []
+        # Kept parallel to the other per-slot lists through the abort.
+        assert len(buf.reserved_at_list) == len(buf._group_ids) == 3
+
 
 class TestTQReplayBufferPromote:
     """Borrowing inside on_dropped_prompt="replace".
@@ -1664,6 +1709,8 @@ class TestTQReplayBufferStateDict:
             list(meta.sample_ids) for meta in metas
         ]
         assert restored_buf._staging_keys_list == [None, None]
+        # Dispatched by an earlier process, so no time of this one.
+        assert restored_buf.reserved_at_list == [None, None]
         assert restored_dp.put_calls == []
 
     def test_checkpoint_serialization_preserves_full_result_table(self):
