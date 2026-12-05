@@ -229,7 +229,7 @@ class _CaptureSource:
         client = build_data_plane_client(
             capture["data_plane"], bootstrap=False, segment_size=0
         )
-        cache = ChainPrefixCache()
+        cache = ChainPrefixCache(max_entries=self._options.prefix_cache_max_entries)
         cache.install(
             TQTokenSource(
                 client,

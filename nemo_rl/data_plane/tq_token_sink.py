@@ -939,7 +939,12 @@ class StagedPrefix:
 class ChainPrefixCache:
     """Worker-local cache of resolved ``staging_chain`` prefixes."""
 
-    def __init__(self, source: TQTokenSource | None = None) -> None:
+    def __init__(
+        self, source: TQTokenSource | None = None, *, max_entries: int = 256
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("prefix cache max_entries must be positive")
+        self._max_entries = max_entries
         self._source: TQTokenSource | None = source
         self._cache: dict[str, StagedPrefix] = {}
         self._lock = threading.Lock()
@@ -962,7 +967,7 @@ class ChainPrefixCache:
     def fetch_chains(self, staging_chain: list[str]) -> StagedPrefix:
         """Assemble the prefix and its media count from staging_chain.
 
-        Resolves through a worker-local FIFO (256-entry) cache.
+        Resolves through a bounded worker-local FIFO cache.
         """
         cache = self._cache
         with self._lock:
@@ -988,7 +993,7 @@ class ChainPrefixCache:
         last_key = staging_chain[-1]
         with self._lock:
             cache[last_key] = result
-            if len(cache) > 256:
+            if len(cache) > self._max_entries:
                 del cache[next(iter(cache))]
         return StagedPrefix(
             list(result.expanded), result.media_count, result.media_sizes
