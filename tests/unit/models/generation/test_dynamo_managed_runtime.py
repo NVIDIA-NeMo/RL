@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -683,7 +684,7 @@ def test_frontend_argv_rejects_repeated_options() -> None:
         _argv(cfg)
 
 
-def test_wait_counts_every_component_then_the_model(monkeypatch) -> None:
+def test_wait_counts_every_component_then_the_model(monkeypatch, capsys) -> None:
     """Both roles must register and the model must be routable before success."""
     prefill_only = {"instances": [_instance("prefill", "p0")]}
     both = {
@@ -733,6 +734,10 @@ def test_wait_counts_every_component_then_the_model(monkeypatch) -> None:
         * 3
     )
     assert len(probes) == 3
+    # tests/functional/check_dynamo_overlay.sh greps for this line.
+    assert re.search(
+        r"\[Dynamo\] frontend .* routes to 3 engine\(s\) ", capsys.readouterr().out
+    )
 
 
 def test_wait_fails_at_once_when_an_engine_died(monkeypatch) -> None:
