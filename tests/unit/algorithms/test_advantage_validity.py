@@ -27,6 +27,11 @@ from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 
 
+def _kl_to_go(kl: torch.Tensor, response_tokens: torch.Tensor) -> torch.Tensor:
+    """REINFORCE++ KL return: sum of the KL of this and every later response token."""
+    return (kl * response_tokens.bool()).flip(-1).cumsum(-1).flip(-1)
+
+
 def _estimator(**overrides) -> GRPOAdvantageEstimator:
     config = AdvEstimatorConfig.model_construct(
         use_leave_one_out_baseline=False, normalize_rewards=False, **overrides
@@ -299,7 +304,7 @@ def test_reinforce_pp_uses_independent_token_statistics(
             raw[members] -= rewards[members & valid.bool()].mean()
     raw = raw[:, None].expand_as(loss_mask)
     if use_kl:
-        raw = raw - 0.2 * policy_logprobs
+        raw = raw - 0.2 * _kl_to_go(policy_logprobs, loss_mask + stats_mask)
     participants = raw[stats_mask.bool()]
     expected = (raw - participants.mean()) / participants.var(correction=0).clamp(
         min=1e-8
@@ -321,6 +326,42 @@ def test_reinforce_pp_uses_independent_token_statistics(
     changed_logprobs[~response_mask.bool()] += 1000
     torch.testing.assert_close(
         actual[loss_mask.bool()], compute(rewards, changed_logprobs)[loss_mask.bool()]
+    )
+
+
+def test_reinforce_pp_kl_in_reward_uses_kl_return_to_go():
+    """Each token's return carries the KL of every later response token.
+
+    REINFORCE++ puts -beta * KL_i in the reward of every response token i, so
+    A_t = r - beta * sum_{i >= t} KL_i. The multi-turn mask has a gap (an
+    environment turn) whose KL must not enter the sum.
+    """
+    token_mask = torch.tensor([[0.0, 1.0, 1.0, 0.0, 1.0, 0.0]])
+    policy = torch.tensor([[0.0, -0.1, -0.2, -5.0, -0.3, -7.0]])
+    reference = torch.zeros_like(policy)
+    estimator = ReinforcePlusPlusAdvantageEstimator(
+        AdvEstimatorConfig(minus_baseline=False),
+        ClippedPGLossConfig(
+            use_kl_in_reward=True,
+            reference_policy_kl_penalty=1.0,
+            reference_policy_kl_type="k1",
+        ),
+    )
+    # Two rows with one reward each make batch normalization an affine map
+    # that keeps the per-token differences comparable.
+    adv = estimator.compute_advantage(
+        torch.zeros(2, 1, dtype=torch.long),
+        torch.tensor([1.0, 1.0]),
+        token_mask.expand(2, -1),
+        logprobs_policy=policy.expand(2, -1),
+        logprobs_reference=reference.expand(2, -1),
+    )[0]
+    # k1 KL is policy - reference: -0.1, -0.2 and -0.3 on response tokens.
+    expected_return = torch.tensor([1.6, 1.6, 1.5, 1.3, 1.3, 1.0])
+    expected = expected_return - expected_return[token_mask[0].bool()].mean()
+    expected = expected / expected[token_mask[0].bool()].pow(2).mean().sqrt()
+    torch.testing.assert_close(
+        adv[token_mask[0].bool()], expected[token_mask[0].bool()]
     )
 
 
@@ -432,7 +473,7 @@ def test_reinforce_pp_include_policy_needs_real_logprobs_through_worker_filterin
     # k1 KL (policy - reference) with the -inf token excluded, token-level
     # normalization over every response token.
     kl = torch.where(torch.isneginf(real_policy), 0.0, real_policy - reference)
-    token_adv = (rewards - rewards.mean())[:, None] - 0.2 * kl
+    token_adv = (rewards - rewards.mean())[:, None] - 0.2 * _kl_to_go(kl, token_mask)
     stats = token_adv[token_mask.bool()]
     expected = (token_adv - stats.mean()) / stats.var(correction=0).sqrt()
 
