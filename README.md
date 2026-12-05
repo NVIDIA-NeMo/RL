@@ -489,7 +489,7 @@ You can read about the details of the x-token distillation implementation [here]
 Before launching a run, build the projection matrix for your (student, teacher) tokenizer pair:
 
 ```sh
-./tools/cross_tokenizer/x_token/build_projection_matrix.sh \
+./tools/cross_tokenizer/projection_based/build_projection_matrix.sh \
   --student-model meta-llama/Llama-3.2-1B \
   --teacher-model Qwen/Qwen3-4B \
   --runtime-top-k 4 \

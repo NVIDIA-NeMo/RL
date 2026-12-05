@@ -31,7 +31,7 @@ cd $PROJECT_ROOT
 # constructs a usable matrix from tokenizer surface forms directly.
 STUDENT_MODEL=meta-llama/Llama-3.2-1B
 TEACHER_MODEL=Qwen/Qwen3-1.7B
-uv run python -m tools.cross_tokenizer.x_token.minimal_projection_via_multitoken \
+uv run python -m tools.cross_tokenizer.projection_based.minimal_projection_via_multitoken \
     --student-model $STUDENT_MODEL \
     --teacher-model $TEACHER_MODEL \
     --top-k 4 \

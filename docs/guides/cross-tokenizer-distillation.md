@@ -63,16 +63,16 @@ Each row of the matrix holds the weights `W_{s,t}` that distribute a student tok
 
 ### Quickstart — single command
 
-For the typical case, `tools/cross_tokenizer/x_token/build_projection_matrix.sh` chains the prep steps with auto-derived intermediate paths:
+For the typical case, `tools/cross_tokenizer/projection_based/build_projection_matrix.sh` chains the prep steps with auto-derived intermediate paths:
 
 ```bash
-./tools/cross_tokenizer/x_token/build_projection_matrix.sh \
+./tools/cross_tokenizer/projection_based/build_projection_matrix.sh \
     --student-model meta-llama/Llama-3.2-1B \
     --teacher-model Qwen/Qwen3-4B \
     --runtime-top-k 4
 ```
 
-The wrapper writes the final matrix to `cross_tokenizer_data/projection_matrix_<student>_<teacher>_top<N>.pt` (override with `--final-output`). Further tweaks to step 1 defaults can be configured using `--no-{scale-trick,reverse-pass,special-token-mapping}`. Run `./tools/cross_tokenizer/x_token/build_projection_matrix.sh --help` for the full list of options.
+The wrapper writes the final matrix to `cross_tokenizer_data/projection_matrix_<student>_<teacher>_top<N>.pt` (override with `--final-output`). Further tweaks to step 1 defaults can be configured using `--no-{scale-trick,reverse-pass,special-token-mapping}`. Run `./tools/cross_tokenizer/projection_based/build_projection_matrix.sh --help` for the full list of options.
 
 The per-step recipes below are for advanced customization (non-default weight thresholds, hand-picked intermediate filenames, etc.).
 
@@ -109,7 +109,7 @@ Future work will ease these requirements — we are actively working on improvin
 Many student tokens (e.g., `"12"`) tokenize into multiple teacher tokens (e.g., `"1"`, `"2"`). `minimal_projection_via_multitoken.py` walks the student vocab, re-tokenizes each token with the teacher tokenizer, and adds weighted entries to the projection. With `--enable-reverse-pass` it also does the symmetric teacher → student walk.
 
 ```bash
-uv run python -m tools.cross_tokenizer.x_token.minimal_projection_via_multitoken \
+uv run python -m tools.cross_tokenizer.projection_based.minimal_projection_via_multitoken \
     --student-model "meta-llama/Llama-3.2-1B" \
     --teacher-model "Qwen/Qwen3-4B" \
     --top-k 32 \
@@ -127,7 +127,7 @@ Pass `--num-examples 50` to print a sample of student→teacher mappings after t
 Tokenizers built with a similar algorithm (for example, BPE) typically share a sizable set of identical tokens — common punctuation, single ASCII characters, and frequent subwords. `reapply_exact_map.py` pins those overlapping tokens to 1-to-1 mappings with weight 1.0, overwriting whatever Step 1 produced for them.
 
 ```bash
-uv run python -m tools.cross_tokenizer.x_token.reapply_exact_map \
+uv run python -m tools.cross_tokenizer.projection_based.reapply_exact_map \
     --student-model "meta-llama/Llama-3.2-1B" \
     --teacher-model "Qwen/Qwen3-4B" \
     --initial-projection-path cross_tokenizer_data/projection_map_Llama-3.2_to_Qwen3_multitoken_top_32_double_special.pt
@@ -140,7 +140,7 @@ Output is written next to the input as `<basename>_exact_map_remapped.pt`.
 We observe the projection map is very sparse — each student token maps to at most 4–5 teacher tokens. This step sorts each row by weight, trims to the chosen runtime `top_k`, and stores the result as a sparse `[V_student, top_k]` representation (per-row indices plus weights). That sparse format avoids materializing a computationally expensive dense projection matrix of size `[student_vocab, teacher_vocab]` during distillation.
 
 ```bash
-uv run python -m tools.cross_tokenizer.x_token.sort_and_cut_projection_matrix \
+uv run python -m tools.cross_tokenizer.projection_based.sort_and_cut_projection_matrix \
     --initial-projection-path cross_tokenizer_data/projection_map_Llama-3.2_to_Qwen3_multitoken_top_32_double_special_exact_map_remapped.pt \
     --top_k 4 \
     --output_path cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt
@@ -290,9 +290,9 @@ Each teacher's full-vocab logits stay on-node: the producer publishes a rank-lev
 
 | Stage | Tool | Default output |
 |---|---|---|
-| Build multi-token | `tools/cross_tokenizer/x_token/minimal_projection_via_multitoken.py` | `<output_dir>/projection_map_<student>_to_<teacher>_multitoken_top_<N>_double[_special].pt` |
-| Reapply exact map | `tools/cross_tokenizer/x_token/reapply_exact_map.py` | `<input>_exact_map_remapped.pt` |
-| Sort and trim | `tools/cross_tokenizer/x_token/sort_and_cut_projection_matrix.py` | `<input_dir>/<basename>_top_<N>_sorted[_preservelast].pt` (or `--output_path`) |
+| Build multi-token | `tools/cross_tokenizer/projection_based/minimal_projection_via_multitoken.py` | `<output_dir>/projection_map_<student>_to_<teacher>_multitoken_top_<N>_double[_special].pt` |
+| Reapply exact map | `tools/cross_tokenizer/projection_based/reapply_exact_map.py` | `<input>_exact_map_remapped.pt` |
+| Sort and trim | `tools/cross_tokenizer/projection_based/sort_and_cut_projection_matrix.py` | `<input_dir>/<basename>_top_<N>_sorted[_preservelast].pt` (or `--output_path`) |
 | Train | `examples/run_cross_tokenizer_distillation.py` | per the run's `logger.log_dir` and `checkpointing.checkpoint_dir` |
 
 ## Related

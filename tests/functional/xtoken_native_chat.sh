@@ -24,7 +24,7 @@ cd "$PROJECT_ROOT"
 # Step 1: build the projection for the distinct SmolLM2 student vocabulary.
 # Qwen3-1.7B uses the same vocabulary as the pinned Qwen3-4B tokenizer in the
 # chat config. SmolLM2 has its own, substantially smaller vocabulary.
-uv run python -m tools.cross_tokenizer.x_token.minimal_projection_via_multitoken \
+uv run python -m tools.cross_tokenizer.projection_based.minimal_projection_via_multitoken \
     --student-model HuggingFaceTB/SmolLM2-135M-Instruct \
     --teacher-model Qwen/Qwen3-4B \
     --top-k 4 \

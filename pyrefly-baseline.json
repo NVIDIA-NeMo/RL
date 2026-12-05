@@ -8655,49 +8655,49 @@
     },
     {
       "column": 17,
-      "path": "tools/cross_tokenizer/x_token/minimal_projection_generator.py",
+      "path": "tools/cross_tokenizer/projection_based/minimal_projection_generator.py",
       "name": "unsupported-delete",
       "concise_description": "Invalid target for `del`",
       "severity": "error"
     },
     {
       "column": 47,
-      "path": "tools/cross_tokenizer/x_token/minimal_projection_via_multitoken.py",
+      "path": "tools/cross_tokenizer/projection_based/minimal_projection_via_multitoken.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `defaultdict[tuple[int, Unknown], float]`",
       "severity": "error"
     },
     {
       "column": 43,
-      "path": "tools/cross_tokenizer/x_token/minimal_projection_via_multitoken.py",
+      "path": "tools/cross_tokenizer/projection_based/minimal_projection_via_multitoken.py",
       "name": "bad-index",
       "concise_description": "Cannot index into `Tensor`",
       "severity": "error"
     },
     {
       "column": 47,
-      "path": "tools/cross_tokenizer/x_token/minimal_projection_via_multitoken.py",
+      "path": "tools/cross_tokenizer/projection_based/minimal_projection_via_multitoken.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `defaultdict[tuple[int, Unknown], float]`",
       "severity": "error"
     },
     {
       "column": 35,
-      "path": "tools/cross_tokenizer/x_token/minimal_projection_via_multitoken.py",
+      "path": "tools/cross_tokenizer/projection_based/minimal_projection_via_multitoken.py",
       "name": "bad-index",
       "concise_description": "Cannot index into `defaultdict[tuple[int, Unknown], float]`",
       "severity": "error"
     },
     {
       "column": 35,
-      "path": "tools/cross_tokenizer/x_token/minimal_projection_via_multitoken.py",
+      "path": "tools/cross_tokenizer/projection_based/minimal_projection_via_multitoken.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `defaultdict[tuple[int, Unknown], float]`",
       "severity": "error"
     },
     {
       "column": 28,
-      "path": "tools/cross_tokenizer/x_token/minimal_projection_via_multitoken.py",
+      "path": "tools/cross_tokenizer/projection_based/minimal_projection_via_multitoken.py",
       "name": "unbound-name",
       "concise_description": "`match_indices_student` may be uninitialized",
       "severity": "error"

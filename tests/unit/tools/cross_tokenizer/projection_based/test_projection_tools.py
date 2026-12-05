@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the projection-prep CLI helpers under ``tools/cross_tokenizer/x_token``.
+"""Unit tests for the projection-prep CLI helpers under ``tools/cross_tokenizer/projection_based``.
 
 Scoped to saver / parser / sort-cut / reapply math. Real HuggingFace
 tokenizer / model loads are stubbed via ``monkeypatch`` — these tests
@@ -33,15 +33,15 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.cross_tokenizer.loss_utils import parse_projection_file
-from tools.cross_tokenizer.x_token import (
+from tools.cross_tokenizer.projection_based import (
     minimal_projection_generator,
     minimal_projection_via_multitoken,
     utils,
 )
-from tools.cross_tokenizer.x_token import (
+from tools.cross_tokenizer.projection_based import (
     reapply_exact_map as reapply_mod,
 )
-from tools.cross_tokenizer.x_token import (
+from tools.cross_tokenizer.projection_based import (
     sort_and_cut_projection_matrix as sort_cut_mod,
 )
 
@@ -514,7 +514,7 @@ class TestBuildProjectionMatrixShDryRun:
         REPO_ROOT
         / "tools"
         / "cross_tokenizer"
-        / "x_token"
+        / "projection_based"
         / "build_projection_matrix.sh"
     )
 
@@ -546,7 +546,7 @@ class TestBuildProjectionMatrixShDryRun:
         assert result.returncode != 0
 
     def test_runs_every_step_from_the_repo_root(self, tmp_path):
-        """Each step runs ``python -m tools.cross_tokenizer.x_token...`` from the
+        """Each step runs ``python -m tools.cross_tokenizer.projection_based...`` from the
         repo root, whatever directory the wrapper is started from."""
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
@@ -579,7 +579,9 @@ class TestBuildProjectionMatrixShDryRun:
         for line in lines:
             cwd, command = line.split("|", 1)
             assert Path(cwd).resolve() == REPO_ROOT
-            assert command.startswith("run python -m tools.cross_tokenizer.x_token.")
+            assert command.startswith(
+                "run python -m tools.cross_tokenizer.projection_based."
+            )
             # `python -m` resolves the module from the cwd, so it must exist there.
             module = command.removeprefix("run python -m ").split()[0]
             assert (REPO_ROOT / f"{module.replace('.', '/')}.py").is_file(), module

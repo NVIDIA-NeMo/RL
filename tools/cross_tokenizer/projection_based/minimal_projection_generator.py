@@ -18,7 +18,7 @@ import torch
 from tqdm.auto import tqdm
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-from tools.cross_tokenizer.x_token.utils import (
+from tools.cross_tokenizer.projection_based.utils import (
     clean_model_name_for_filename,
     project_token_likelihoods,
     sinkhorn_one_dim,

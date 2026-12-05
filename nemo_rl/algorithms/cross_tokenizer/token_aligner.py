@@ -1050,7 +1050,7 @@ class TokenAligner:
 
 # =====================================================================
 # Module-level helpers: canonicalization + flexible string comparison.
-# These are reused by ``tools/cross_tokenizer/x_token/`` projection-prep CLIs, so they
+# These are reused by ``tools/cross_tokenizer/projection_based/`` projection-prep CLIs, so they
 # stay at module scope rather than living on ``TokenAligner``.
 # =====================================================================
 
@@ -1059,7 +1059,7 @@ def canonical_token(token: str, *, enabled: bool = True) -> str:
     """Return a canonical representation of a tokenizer token.
 
     Public helper consumed by the alignment pipeline AND by the
-    projection-prep CLIs in ``tools/cross_tokenizer/x_token/``. The ``enabled`` flag is
+    projection-prep CLIs in ``tools/cross_tokenizer/projection_based/``. The ``enabled`` flag is
     a passthrough toggle: when ``False`` the input is returned unchanged
     (lets CLI call sites gate canonicalization via a single flag without
     branching at every site).

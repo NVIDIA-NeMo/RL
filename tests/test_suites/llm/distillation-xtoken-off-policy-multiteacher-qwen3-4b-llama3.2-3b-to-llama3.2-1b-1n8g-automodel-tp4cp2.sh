@@ -27,7 +27,7 @@ PROJ_DIR=$EXP_DIR/projection
 mkdir -p $PROJ_DIR
 PROJ_PATH=$PROJ_DIR/xtoken_nightly_special.pt
 if [[ ! -f $PROJ_PATH ]]; then
-  uv run python -m tools.cross_tokenizer.x_token.minimal_projection_via_multitoken \
+  uv run python -m tools.cross_tokenizer.projection_based.minimal_projection_via_multitoken \
       --student-model $STUDENT_MODEL \
       --teacher-model $TEACHER0_MODEL \
       --top-k 4 \
