@@ -885,13 +885,13 @@ def test_vllm_nsight_plugin_check_loads_the_plugin(monkeypatch):
     imports it: a stale entry point (moved module) fails at engine startup."""
 
     def load():
-        raise ModuleNotFoundError("No module named 'nemo_rl.utils.vllm_plugin'")
+        raise ModuleNotFoundError("No module named 'nemo_rl_vllm_plugin'")
 
     monkeypatch.setattr(
         "importlib.metadata.entry_points",
         lambda group: [
             types.SimpleNamespace(
-                name="nemo_rl", value="nemo_rl.utils.vllm_plugin:register", load=load
+                name="nemo_rl", value="nemo_rl_vllm_plugin:register", load=load
             )
         ],
     )

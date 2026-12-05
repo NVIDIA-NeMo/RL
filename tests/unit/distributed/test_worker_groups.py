@@ -1298,19 +1298,18 @@ def test_get_nsight_config_extra_options_null_removes_default():
 
 
 def test_nrl_nsys_extra_options_parsing():
-    """_parse_extra_options accepts an empty string, rejects non-JSON and non-dict payloads."""
+    """parse_extra_options accepts an empty string, rejects non-JSON and non-dict payloads."""
     import pytest
+    from nemo_rl_vllm_plugin.nsight import parse_extra_options
 
-    from nemo_rl.utils.nsys import _parse_extra_options
-
-    assert _parse_extra_options("") == {}
-    assert _parse_extra_options('{"gpu-metrics-device": "all"}') == {
+    assert parse_extra_options("") == {}
+    assert parse_extra_options('{"gpu-metrics-device": "all"}') == {
         "gpu-metrics-device": "all"
     }
     with pytest.raises(ValueError, match="Failed to parse NRL_NSYS_EXTRA_OPTIONS"):
-        _parse_extra_options("not-json")
+        parse_extra_options("not-json")
     with pytest.raises(ValueError, match="must be a JSON object"):
-        _parse_extra_options('["a", "b"]')
+        parse_extra_options('["a", "b"]')
 
 
 def test_get_nsight_config_output_format():
@@ -1455,12 +1454,11 @@ def test_create_worker_resolves_worker_gpu_metrics(
     worker_cls = _RecordingWorker
     initializer = initializer_cls(f"{worker_cls.__module__}.{worker_cls.__name__}")
     monkeypatch.setattr(
-        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+        "nemo_rl_vllm_plugin.nsight.NRL_NSYS_EXTRA_OPTIONS",
+        {"gpu-metrics-devices": "worker"},
     )
     pg = object()
-    with patch(
-        "nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id", return_value=5
-    ) as probe:
+    with patch("nemo_rl_vllm_plugin.nsight.get_bundle_gpu_id", return_value=5) as probe:
         options = initializer.create_worker(
             placement_group=pg,
             placement_group_bundle_index=3,
@@ -1487,9 +1485,10 @@ def test_create_worker_samples_no_gpu_metrics_unless_its_group_was_chosen(monkey
     worker_cls = _RecordingWorker
     initializer = initializer_cls(f"{worker_cls.__module__}.{worker_cls.__name__}")
     monkeypatch.setattr(
-        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+        "nemo_rl_vllm_plugin.nsight.NRL_NSYS_EXTRA_OPTIONS",
+        {"gpu-metrics-devices": "worker"},
     )
-    with patch("nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id") as probe:
+    with patch("nemo_rl_vllm_plugin.nsight.get_bundle_gpu_id") as probe:
         options = initializer.create_worker(
             placement_group=object(),
             placement_group_bundle_index=3,
@@ -1519,9 +1518,10 @@ def test_create_worker_gpu_metrics_follow_configure_worker_num_gpus(monkeypatch)
     worker_cls = _OuterVllmWorkerAtTpAbove1
     initializer = initializer_cls(f"{worker_cls.__module__}.{worker_cls.__name__}")
     monkeypatch.setattr(
-        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+        "nemo_rl_vllm_plugin.nsight.NRL_NSYS_EXTRA_OPTIONS",
+        {"gpu-metrics-devices": "worker"},
     )
-    with patch("nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id") as probe:
+    with patch("nemo_rl_vllm_plugin.nsight.get_bundle_gpu_id") as probe:
         options = initializer.create_worker(
             placement_group=object(),
             placement_group_bundle_index=3,
@@ -1550,7 +1550,8 @@ def test_only_the_first_group_on_a_cluster_samples_gpu_metrics(monkeypatch, capl
     fqn = f"{__name__}._ProfiledWorkerOnSharedGpu"
     monkeypatch.setitem(ACTOR_ENVIRONMENT_REGISTRY, fqn, PY_EXECUTABLES.SYSTEM)
     monkeypatch.setattr(
-        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+        "nemo_rl_vllm_plugin.nsight.NRL_NSYS_EXTRA_OPTIONS",
+        {"gpu-metrics-devices": "worker"},
     )
     initializer_cls = (
         RayWorkerBuilder.IsolatedWorkerInitializer.__ray_metadata__.modified_class
@@ -1581,9 +1582,7 @@ def test_only_the_first_group_on_a_cluster_samples_gpu_metrics(monkeypatch, capl
     groups = []
     try:
         with (
-            patch(
-                "nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id", return_value=5
-            ),
+            patch("nemo_rl_vllm_plugin.nsight.get_bundle_gpu_id", return_value=5),
             caplog.at_level(logging.INFO, logger="nemo_rl.distributed.virtual_cluster"),
         ):
             for name in ("teacher", "student"):

@@ -318,16 +318,18 @@ Instructions:
   string-replacement patch critical to the VLM path **silently failed to apply** when its anchor stopped
   matching, and two separate places patching vLLM **conflicted, with the second silently overwriting the
   first**. Both were invisible until a downstream symptom appeared. Check all five:
-    1. **One home.** It lives in `nemo_rl/models/generation/vllm/patches.py`. A runtime workaround tucked into
-       a quantization backend or a worker is the same hazard with less visibility — flag it and name the file.
-    2. **One executor.** Exactly one function *applies* patches; everything else *registers*. If a patch runs
-       from two entry points, say so — that is the overwrite bug's shape, and idempotency is a weaker defence
-       than not doing it twice.
+    1. **One home.** It lives in NeMo RL's vLLM plugin package, `workspaces/nemo_rl_vllm_plugin/`, following
+       `docs/vllm-patches-and-plugins.md`. A new patch in `nemo_rl/`, or a runtime workaround tucked into a
+       quantization backend or a worker, is the same hazard with less visibility — flag it and name the file.
+    2. **One executor.** The plugin's `register()` applies changes that run in vLLM's processes; NeMo RL calls
+       actor-only ones as package functions. If a patch runs from two entry points, say so — that is the
+       overwrite bug's shape, and idempotency is a weaker defence than not doing it twice.
     3. **Loud on drift, at build AND run time.** A missing anchor must raise, not `logger.warning` and
        continue. A warning in a worker log is not a signal anyone acts on.
-    4. **A version check.** The patch records which vLLM version it was written against, so a bump reports
-       which patches to re-check instead of failing mid-run on a GPU node. Messages that merely *say* "the
-       vLLM version may have changed" do not count — grep for an actual comparison before crediting one.
+    4. **A test that fails on the bump.** Each change has a `vllm`-marked test in
+       `tests/unit/nemo_rl_vllm_plugin/` against the installed vLLM (a rewrite's pins the original function's
+       sha256), and is in the load-through-vLLM test. Messages that merely *say* "the vLLM version may have
+       changed" do not count — grep for an actual check before crediting one.
     5. **Safe to apply twice**, with a test proving it.
   Also ask whether the patch is needed at all: every one is a standing cost at each upgrade, so prefer
   upstreaming or a supported extension point, and expect the docstring to say why no supported hook exists.

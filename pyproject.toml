@@ -25,6 +25,9 @@ dependencies = [
   "setuptools",
   "pip",        # Required for frozen environments; uv venv --seed may not reliably install pip
   "ninja",      # for flash-attn parallel build
+  # NeMo RL's vLLM plugin (workspaces/nemo_rl_vllm_plugin): every change NeMo RL makes to
+  # vLLM, loaded by vLLM in every process it starts. nemo_rl.utils.nsys imports it too.
+  "nemo-rl-vllm-plugin",
   # Deliberately a range, not an exact pin: each backend extra pins the torch its
   # wheels were built against (vllm: 2.14.0; mcore/automodel/trtllm: 2.13.0;
   # sglang: 2.11.0) and resolves in its own uv conflict fork, so the base spec must
@@ -138,13 +141,6 @@ dependencies = [
   # when a newer release ships.
   "mooncake-transfer-engine-cuda13==0.3.13.post1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
-
-# NeMo RL's vLLM plugin. vLLM calls register() in every process it starts, including the
-# EngineCore process the async engine spawns, which NeMo RL cannot patch from outside.
-# Keep the name: users who set VLLM_PLUGINS list plugins by it.
-[project.entry-points."vllm.general_plugins"]
-nemo_rl = "nemo_rl.utils.vllm_plugin:register"
-
 
 [project.optional-dependencies]
 # Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; other backends retain 1.25.
@@ -403,6 +399,7 @@ megatron-bridge = { path = "3rdparty/Megatron-Bridge-workspace/Megatron-Bridge",
 # uv applies a requested extra name to every selected workspace member, which
 # makes the RL vLLM + base Gym worker environment impossible to select.
 nemo_gym = { path = "3rdparty/Gym-workspace/Gym", editable = true }
+nemo-rl-vllm-plugin = { workspace = true }
 nemo_run = { git = "https://github.com/NVIDIA-NeMo/Run", rev = "414f0077c648fde2c71bb1186e97ccbf96d6844c" }
 # Deliberately ahead of the v0.2.0 rev megatron-core pins: this rev carries the
 # SpanRegistry that `span_groups` registers into and the metric registry the
@@ -457,6 +454,8 @@ members = [
   # globally we must choose 1.X otherwise we run into pickle issues from ray.
   "research/template_project",
   "research/flow_grpo",
+  # First-party packages that also install on their own; see workspaces/README.md.
+  "workspaces/nemo_rl_vllm_plugin",
 ]
 
 [[tool.uv.index]]
