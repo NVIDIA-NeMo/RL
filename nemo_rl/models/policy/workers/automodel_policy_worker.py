@@ -26,6 +26,9 @@ from nemo_automodel.components.distributed.tensor_utils import (
     get_cpu_state_dict,
     to_local_if_dtensor,
 )
+from nemo_automodel.components.distributed.tp_replicas import (
+    synchronize_tp_replica_gradients,
+)
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
@@ -770,11 +773,12 @@ class AutomodelPolicyWorkerImpl(
         )
 
     def _clip_policy_grad_norm(self) -> torch.Tensor:
-        """Clip the policy's gradients and return the pre-clip norm on CPU.
+        """Sync TP-replicated gradients, clip, and return the pre-clip norm on CPU.
 
-        num_label_tokens=None avoids rescaling gradients already normalized by
-        the loss.
+        Call once per optimizer update. num_label_tokens=None avoids rescaling
+        gradients already normalized by the loss.
         """
+        synchronize_tp_replica_gradients([self.model], self.device_mesh)
         grad_norm = scale_grads_and_clip_grad_norm(
             self.max_grad_norm,
             [self.model],
@@ -954,6 +958,9 @@ class AutomodelPolicyWorkerImpl(
                     # Independent draft clip with the same max norm; the
                     # returned pre-clip norm doubles as the reported metric.
                     if draft_runtime is not None:
+                        synchronize_tp_replica_gradients(
+                            [self.draft_model], self.device_mesh
+                        )
                         draft_grad_norm = float(
                             scale_grads_and_clip_grad_norm(
                                 self.max_grad_norm,
