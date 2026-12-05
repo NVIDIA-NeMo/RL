@@ -40,8 +40,9 @@ class CrossTokenizerDistillationLossFn(LossFunction):
     """Shared multi-teacher logic of the cross-tokenizer distillation losses.
 
     Each teacher contributes a KD term from the subclass hook
-    :meth:`_compute_teacher_kd`; this class aggregates the terms by
-    ``kd_loss_mode`` (``sum`` / ``averaged_logits`` / ``select_teacher``),
+    :meth:`_compute_teacher_kd`; this class aggregates the terms for each
+    ``kd_loss_mode`` (``sum`` / ``averaged_logits`` / ``select_teacher``; the
+    subclass's ``__call__`` picks one),
     computes static or dynamic (``sum_weights_metric``) teacher weights, scores
     teachers on their own tokens, and provides the student next-token CE term
     and the direct KL of a teacher that shares the student's tokenizer. Whether
@@ -89,7 +90,7 @@ class CrossTokenizerDistillationLossFn(LossFunction):
 
     @staticmethod
     def _student_kd_mask(align: LocalizedAlignment) -> torch.Tensor:
-        """Return the semantic KD mask, with legacy text-batch fallback."""
+        """Return ``student_kd_token_mask``, or ``student_token_mask`` when it is unset."""
         mask = align.student_kd_token_mask
         if mask is None:
             mask = align.student_token_mask
@@ -498,7 +499,7 @@ class CrossTokenizerDistillationLossFn(LossFunction):
 
         The Automodel CP path supplies sequence-local target log-probabilities,
         avoiding full-tensor gathers. DTensor logits otherwise carry their own
-        device mesh, so the vocab-parallel log-prob helper resolves TP/CP from
+        device mesh, so the vocab-parallel log-prob helper resolves TP from
         it.
         """
         if student_next_token_logprobs is not None:
