@@ -646,7 +646,7 @@ class VllmAsyncGenerationWorkerImpl(
             "output_loop_yield_budget_ms"
         )
         if output_loop_yield_budget_ms is not None:
-            from nemo_rl.models.generation.vllm.patches import (
+            from nemo_rl_vllm_plugin.actor import (
                 install_output_loop_yield,
             )
 

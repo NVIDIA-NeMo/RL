@@ -260,7 +260,7 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
                 "nemo_rl.models.generation.vllm.video_utils": SimpleNamespace(
                     register_torchcodec_vllm_video_loader=register_video_loader
                 ),
-                "nemo_rl.models.generation.vllm.patches": SimpleNamespace(
+                "nemo_rl_vllm_plugin.actor": SimpleNamespace(
                     install_output_loop_yield=install_yield
                 ),
                 "vllm.v1.engine.async_llm": SimpleNamespace(

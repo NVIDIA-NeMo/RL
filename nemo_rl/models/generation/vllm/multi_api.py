@@ -362,7 +362,7 @@ class MultiAPIServerPool:
             budget_ms = host.cfg["vllm_cfg"].get("output_loop_yield_budget_ms")
             if budget_ms is not None:
                 # Keep the optional output-loop patch local to generation workers.
-                from nemo_rl.models.generation.vllm.patches import (
+                from nemo_rl_vllm_plugin.actor import (
                     install_output_loop_yield,
                 )
 
