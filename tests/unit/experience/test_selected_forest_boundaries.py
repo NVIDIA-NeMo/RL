@@ -75,8 +75,9 @@ class ForestCapture:
         return records, replies
 
 
-@pytest.fixture
-def forest(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> ForestCapture:
+def _forest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, **harness_kwargs: Any
+) -> ForestCapture:
     plane = PublicationDataPlane()
     source = TQTokenSource(plane, staging_partition="staged")
     harness = gym.make_capture_harness(
@@ -85,6 +86,7 @@ def forest(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> ForestCapture:
         sink=TQTokenSink(plane, staging_partition="staged"),
         fetch_prefix=lambda keys: source.fetch_prefix_chains(keys).expanded,
         decide_input=decide_capture_input,
+        **harness_kwargs,
     )
     return ForestCapture(
         harness,
@@ -97,6 +99,11 @@ def forest(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> ForestCapture:
             max_seq_len=1024,
         ),
     )
+
+
+@pytest.fixture
+def forest(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> ForestCapture:
+    return _forest(monkeypatch, tmp_path)
 
 
 def ordinary(replies: list[dict], *, terminal: str | None = None) -> dict:
@@ -1764,6 +1771,138 @@ def test_capture_lengths_count_unique_generations(
     assert metrics["max_gen_tokens_per_turn/max"] == 1
     assert metrics["total_tokens_per_sample/max"] == max(r.cum_len for r in selected)
     assert result.canonical_output_tokens == len(selected)
+
+
+def _publish_with_broken_segment(forest, monkeypatch, *, broken: int):
+    """Two roots, scored first; the finalizer rejects the segment holding ``broken``."""
+    records, _ = forest.capture([None, 0, None])
+    finalize = forest.finalizer.finalize_rollout
+
+    def reject_one(*args: Any, **kwargs: Any) -> Any:
+        row = finalize(*args, **kwargs)
+        if records[broken].model_call_id in row.model_call_ids:
+            return replace(row, valid=False, rejection_reason="corrupt")
+        return row
+
+    monkeypatch.setattr(forest.finalizer, "finalize_rollout", reject_one)
+    return forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt(records, terminal=records[1])],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[selection(records)],
+    )
+
+
+@pytest.mark.parametrize("scope", ["owner", "row"])
+@pytest.mark.parametrize("broken", [1, 2])
+def test_owner_failure_scope(forest, monkeypatch, scope, broken):
+    forest.finalizer._owner_failure_scope = scope
+    result = _publish_with_broken_segment(forest, monkeypatch, broken=broken)
+    # Row scope keeps the owner unless the scored segment broke.
+    owner_kept = scope == "row" and broken == 2
+    assert result.valid_row_count == (1 if owner_kept else 0)
+    assert len(result.reward_observations) == int(owner_kept)
+    if not owner_kept:
+        # The group's only owner failed, so the group is dropped.
+        assert result.meta is None
+        return
+    rows = [forest.plane.rows["canonical", key] for key in result.meta.sample_ids]
+    assert [row["sample_mask"].item() for row in rows] == [1.0, 0.0]
+    # The masked segment still shares its owner's reward.
+    assert [row["total_reward"].item() for row in rows] == [1.0, 1.0]
+
+
+def test_retried_root_rows_mask_only_uncontinued_duplicates():
+    from nemo_rl.experience.rollout_reassembler import (
+        FinalizedRollout,
+        _retried_root_rows,
+    )
+
+    def row(prompt, calls):
+        return FinalizedRollout(
+            rollout_id="r",
+            valid=True,
+            rejection_reason=None,
+            token_ids=[*prompt, 99],
+            token_mask=[0.0] * len(prompt) + [1.0],
+            logprobs=[0.0] * (len(prompt) + 1),
+            prompt_len=len(prompt),
+            reward=1.0,
+            staging_keys=[],
+            model_call_ids=tuple(calls),
+        )
+
+    rows = [
+        row([1, 2], ["scored"]),  # Scored single call: continued by definition.
+        row([1, 2], ["retry"]),  # Same prompt, never continued: masked.
+        row([3], ["a", "b"]),  # Continued subagent.
+        row([3], ["c"]),  # Its abandoned first attempt: masked.
+        row([4], ["d"]),  # A genuine single-call subagent: kept.
+        row([5], ["e"]),  # Duplicates without a continued member: kept.
+        row([5], ["f"]),
+    ]
+    assert _retried_root_rows(rows, [True] * len(rows), "scored") == {1, 3}
+    # An already-failed row neither masks nor gets masked.
+    assert _retried_root_rows(rows, [True, False, *[True] * 5], "scored") == {3}
+
+
+@pytest.mark.parametrize("mask_retried", [False, True])
+def test_retried_root_is_masked_and_skips_all_segments_penalties(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, mask_retried: bool
+) -> None:
+    # Root A is retried as A' with the same prompt; the session continues A -> B.
+    # Only the abandoned retry A' (the second completion) emits an unwanted token.
+    # The fake engine mints distinct root prompt tokens unless root_prompt is set.
+    forest = _forest(monkeypatch, tmp_path, root_prompt=[7, 8])
+    complete = gym.RolloutTokenCapture.complete_call
+    completed: list[None] = []
+
+    def tagged_completion(capture: Any, active: Any, **kwargs: Any) -> Any:
+        completed.append(None)
+        if len(completed) == 2:
+            kwargs["generated_token_ids"] = [_UNWANTED] * len(
+                kwargs["generated_token_ids"]
+            )
+        return complete(capture, active, **kwargs)
+
+    monkeypatch.setattr(gym.RolloutTokenCapture, "complete_call", tagged_completion)
+    prompt = [{"role": "user", "content": "retried request"}]
+    first = gym.assert_clean(forest.harness.post("attempt", prompt))
+    gym.assert_clean(forest.harness.post("attempt", prompt))
+    gym.assert_clean(
+        forest.harness.post(
+            "attempt",
+            prompt + first["output"] + [{"role": "user", "content": "observation"}],
+        )
+    )
+    records = list(forest.harness.manifest("attempt").records)
+    assert [r.parent_call_id for r in records] == [None, None, records[0].model_call_id]
+    forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [_UNWANTED]}
+    )
+    forest.finalizer._forest_penalty_scope = "all_segments"
+    forest.finalizer._mask_retried_roots = mask_retried
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt(records, terminal=records[2])],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[selection(records)],
+    )
+    # A masked retry neither trains nor zeroes the owner's reward.
+    assert result.valid_row_count == (1 if mask_retried else 2)
+    assert [obs.reward for obs in result.reward_observations] == [
+        1.0 if mask_retried else 0.0
+    ]
 
 
 def test_forest_rows_take_their_rollouts_infra_failure_flag(forest):
