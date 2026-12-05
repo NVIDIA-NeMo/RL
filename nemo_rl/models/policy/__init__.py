@@ -761,6 +761,16 @@ class PolicyConfig(TypedDict):
     tokenizer: TokenizerConfig
     train_global_batch_size: int
     train_micro_batch_size: int
+    # Bound the physical data-plane rows one split training dispatch
+    # materializes. Must be a multiple of DP world size (and of
+    # DP * train_micro_batch_size under static batching) so every partition
+    # remains aligned for sharding. The optimizer step and its normalization
+    # still span the whole batch, since dispatches accumulate into one open
+    # train step.
+    train_max_physical_rows_per_dispatch: NotRequired[int | None]
+    # Bound for one logprob dispatch; defaults to the training bound. Must
+    # satisfy the same DP (and static logprob_batch_size) alignment.
+    logprob_max_physical_rows_per_dispatch: NotRequired[int | None]
     offload_optimizer_for_logprob: bool
     logprob_batch_size: NotRequired[int]
     # If set, log probability computation is chunked along the sequence dimension to avoid GPU OOM (especially during backward pass).

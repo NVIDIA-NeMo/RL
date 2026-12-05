@@ -37,6 +37,7 @@ import torch
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    GLOBAL_FORWARD_PAD_SEQLEN,
     OPD_FULL_HIDDEN_STATES_FIELD,
     OPD_FULL_TEACHER_INDEX_FIELD,
     ROUTED_EXPERTS_FIELD,
@@ -231,6 +232,203 @@ class TestTQPolicySplitFanout:
         # sharded dispatch returns a MultiWorkerFuture → waited via
         # get_all_worker_results (unlike the single-data fan-outs)
         wg.get_all_worker_results.assert_called_once()
+
+    def test_train_microbatches_bound_physical_rows_per_dispatch(self):
+        p, wg = _make_tq_policy()
+        # Static batching: dp_world=2, train_micro_batch_size=2 -> alignment=4.
+        p.cfg["train_max_physical_rows_per_dispatch"] = 8
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(12)],
+            sequence_lengths=[10 + i for i in range(12)],
+        )
+        with (
+            patch.object(TQPolicy, "_stamp_pad_seqlen"),
+            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
+        ):
+            assert p.train_microbatches_from_meta(meta) is None
+
+        # Exercises the real shard_meta_for_dp: partitions of 8 and 4 split into
+        # (4, 4) and (2, 2) rows per DP rank, preserving microbatch divisibility.
+        assert wg.run_all_workers_sharded_data.call_count == 2
+        assert wg.get_all_worker_results.call_count == 2
+        dispatched = [
+            call.kwargs["meta"]
+            for call in wg.run_all_workers_sharded_data.call_args_list
+        ]
+        assert [[m.sample_ids for m in dp_metas] for dp_metas in dispatched] == [
+            [["s0", "s1", "s2", "s3"], ["s4", "s5", "s6", "s7"]],
+            [["s8", "s9"], ["s10", "s11"]],
+        ]
+        assert [[m.sequence_lengths for m in dp_metas] for dp_metas in dispatched] == [
+            [[10, 11, 12, 13], [14, 15, 16, 17]],
+            [[18, 19], [20, 21]],
+        ]
+        # Partitions accumulate into one open step; begin/finish stay with the caller.
+        wg.run_all_workers_single_data.assert_not_called()
+
+    def test_train_microbatches_bound_physical_rows_with_packing_real_sharder(self):
+        p, wg = _make_tq_policy()
+        p.sharding_annotations.get_axis_size.return_value = 8
+        p.cfg["train_max_physical_rows_per_dispatch"] = 16
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(40)],
+            sequence_lengths=[16 + (i % 7) * 4 for i in range(40)],
+        )
+        spa = {
+            "max_tokens_per_microbatch": 128,
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "algorithm": "modified_first_fit_decreasing",
+            "sequence_length_pad_multiple": 1,
+        }
+        with (
+            patch.object(TQPolicy, "_stamp_pad_seqlen"),
+            patch.object(TQPolicy, "_packing_args", return_value=(spa, None)),
+        ):
+            assert p.train_microbatches_from_meta(meta) is None
+
+        # 40 rows partitioned by 16 -> 16 + 16 + 8; every partition stays DP=8 aligned.
+        assert wg.run_all_workers_sharded_data.call_count == 3
+        dispatched = [
+            call.kwargs["meta"]
+            for call in wg.run_all_workers_sharded_data.call_args_list
+        ]
+        assert [sum(m.size for m in dp_metas) for dp_metas in dispatched] == [16, 16, 8]
+        assert all(len(dp_metas) == 8 for dp_metas in dispatched)
+        flattened = [
+            sid for dp_metas in dispatched for m in dp_metas for sid in m.sample_ids
+        ]
+        assert sorted(flattened) == sorted(meta.sample_ids)
+
+    @pytest.mark.parametrize(
+        "method",
+        ["get_logprobs_from_meta", "get_reference_policy_logprobs_from_meta"],
+    )
+    def test_logprob_dispatch_bound_defaults_to_the_training_bound(self, method):
+        p, wg = _make_tq_policy()
+        # Static logprob with dp_world=2 and default logprob_batch_size=1 -> alignment=2.
+        p.cfg["train_max_physical_rows_per_dispatch"] = 4
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(6)],
+            sequence_lengths=[10, 11, 12, 13, 14, 15],
+            extra_info={GLOBAL_FORWARD_PAD_SEQLEN: 128},
+            tags=[{"row": i} for i in range(6)],
+        )
+        with patch.object(TQPolicy, "_packing_args", return_value=(None, None)):
+            getattr(p, method)(meta)
+
+        assert wg.run_all_workers_sharded_data.call_count == 2
+        dispatched = [
+            call.kwargs["meta"]
+            for call in wg.run_all_workers_sharded_data.call_args_list
+        ]
+        assert [[m.sample_ids for m in dp_metas] for dp_metas in dispatched] == [
+            [["s0", "s1"], ["s2", "s3"]],
+            [["s4"], ["s5"]],
+        ]
+        # Each dispatch re-mints its own pad target, without mutating the
+        # controller's metadata or detaching the per-row tags from their IDs.
+        assert [
+            [m.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] for m in dp_metas]
+            for dp_metas in dispatched
+        ] == [[13, 13], [15, 15]]
+        assert [tag for dp_metas in dispatched for m in dp_metas for tag in m.tags] == (
+            meta.tags
+        )
+        assert meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] == 128
+        assert wg.get_all_worker_results.call_count == 2
+
+        p.cfg["logprob_max_physical_rows_per_dispatch"] = None
+        wg.reset_mock()
+        with patch.object(TQPolicy, "_packing_args", return_value=(None, None)):
+            getattr(p, method)(meta)
+        assert wg.run_all_workers_sharded_data.call_count == 1
+
+    @pytest.mark.parametrize("limit", [0, -1, 1.5, True, "2"])
+    def test_physical_row_bound_must_be_a_positive_integer(self, limit):
+        p, _ = _make_tq_policy()
+        p.cfg["train_max_physical_rows_per_dispatch"] = limit
+        with (
+            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
+            pytest.raises(ValueError, match="train_max_physical_rows_per_dispatch"),
+        ):
+            p.train_microbatches_from_meta(_meta())
+
+    def test_physical_row_bound_rejects_dp_misalignment(self):
+        p, _ = _make_tq_policy()
+        # DP=8 with sequence packing -> alignment=8; 40 rows works unsplit,
+        # but limit=30 would split into 30+10 and fail DP divisibility.
+        p.sharding_annotations.get_axis_size.return_value = 8
+        p.cfg["train_max_physical_rows_per_dispatch"] = 30
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(40)],
+            sequence_lengths=[16] * 40,
+        )
+        spa = {
+            "max_tokens_per_microbatch": 128,
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "algorithm": "modified_first_fit_decreasing",
+            "sequence_length_pad_multiple": 1,
+        }
+        with (
+            patch.object(TQPolicy, "_packing_args", return_value=(spa, None)),
+            pytest.raises(
+                ValueError,
+                match="train_max_physical_rows_per_dispatch=30 must be divisible by the dispatch alignment 8",
+            ),
+        ):
+            p.train_microbatches_from_meta(meta)
+
+    def test_physical_row_bound_rejects_static_microbatch_misalignment(self):
+        p, _ = _make_tq_policy()
+        # Static batching with DP=4, train_micro_batch_size=2 -> alignment=8;
+        # limit=12 gives 3 rows per rank, which is not divisible by mbs=2.
+        p.sharding_annotations.get_axis_size.return_value = 4
+        p.cfg["train_micro_batch_size"] = 2
+        p.cfg["train_max_physical_rows_per_dispatch"] = 12
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(24)],
+            sequence_lengths=[16] * 24,
+        )
+        with (
+            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
+            pytest.raises(
+                ValueError,
+                match="train_max_physical_rows_per_dispatch=12 must be divisible by the dispatch alignment 8",
+            ),
+        ):
+            p.train_microbatches_from_meta(meta)
+
+    def test_logprob_row_bound_rejects_static_logprob_batch_size_misalignment(self):
+        p, _ = _make_tq_policy()
+        p.sharding_annotations.get_axis_size.return_value = 4
+        p.cfg["logprob_batch_size"] = 2
+        p.cfg["logprob_max_physical_rows_per_dispatch"] = 12
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(24)],
+            sequence_lengths=[16] * 24,
+        )
+        with (
+            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
+            pytest.raises(
+                ValueError,
+                match="logprob_max_physical_rows_per_dispatch=12 must be divisible by the dispatch alignment 8",
+            ),
+        ):
+            p.get_reference_policy_logprobs_from_meta(meta)
 
     def test_train_microbatches_fetches_only_requested_fields(self):
         p, _ = _make_tq_policy()
