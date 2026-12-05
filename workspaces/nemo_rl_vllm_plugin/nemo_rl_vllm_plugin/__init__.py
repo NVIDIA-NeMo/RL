@@ -68,6 +68,10 @@ def register() -> None:
         from nemo_rl_vllm_plugin import compile_cache
 
         compile_cache.apply()
+    if os.environ.get(envs.DRAFT_DISABLE_MODULE_SHARING) == "1":
+        from nemo_rl_vllm_plugin import speculative
+
+        speculative.apply()
     if os.environ.get(envs.NSYS_WORKER_PATTERNS):
         from nemo_rl_vllm_plugin.nsight import install_inner_worker_nsight
 

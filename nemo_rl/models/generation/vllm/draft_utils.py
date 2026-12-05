@@ -16,18 +16,14 @@
 import os
 from typing import Any, Optional
 
+from nemo_rl_vllm_plugin.envs import DRAFT_DISABLE_MODULE_SHARING
+
 from nemo_rl.models.generation.vllm.speculator_runtime import SPECULATOR_TYPES
 
 # Speculative methods whose drafter is co-trained by the trainer and refit
 # through the ``draft.*`` weight stream (dspark/dflash block drafters and the
 # eagle3 TTT drafter). MTP is co-trained too but streams without the prefix.
 COTRAINED_SPECULATIVE_METHODS = SPECULATOR_TYPES
-
-# Env flag that requests disable_draft_module_sharing() at import time in
-# every process that resolves vllm_backend.py (the driver actor and any
-# spawned vLLM executor workers, which import it for worker_extension_cls
-# before loading the model).
-DRAFT_DISABLE_MODULE_SHARING_ENV = "NRL_DRAFT_DISABLE_MODULE_SHARING"
 
 
 def draft_module_sharing_disable_required(config: dict[str, Any]) -> bool:
@@ -52,54 +48,6 @@ def draft_module_sharing_disable_required(config: dict[str, Any]) -> bool:
     return method in COTRAINED_SPECULATIVE_METHODS and bool(
         config.get("_draft_full_refit")
     )
-
-
-def disable_draft_module_sharing() -> None:
-    """Keep the drafter's embed_tokens/lm_head separate from the target's.
-
-    The pinned vLLM's ``load_dspark_model`` / ``load_dflash_model`` /
-    ``load_eagle_model`` alias the drafter's embed_tokens and lm_head modules
-    to the target model's whenever the drafter's ``load_weights`` has not
-    marked them as owned -- which is always the case under
-    ``load_format="dummy"``, where no checkpoint weights are read at startup.
-    With draft co-training the refit stream carries trained
-    ``draft.embed_tokens`` / ``draft.lm_head`` weights, and loading them through
-    the aliased modules silently replaces the POLICY model's serving embed and
-    lm_head with the draft's. Forcing ``_should_share`` to False makes the
-    drafter keep the modules it built in ``__init__``; refit fills them before
-    the first generation, and CUDA graphs capture drafter-owned storage.
-
-    ``_should_share`` is defined in the eagle utils module and imported by
-    value into the dspark/dflash utils modules, so each module's global must
-    be rebound individually.
-
-    A second, independent embed_tokens-sharing decision lives in
-    ``SpecDecodeBaseProposer._maybe_share_embeddings`` (used by the eagle3
-    proposer): it shares whenever ``self.model.has_own_embed_tokens`` is
-    falsy, a flag only ever set (to True) by ``process_eagle_weight`` when a
-    weight literally named "embed_tokens" is loaded -- which never happens
-    under ``load_format="dummy"``. This is not reachable through
-    ``_should_share`` at all, so it needs its own no-op patch; skipping it
-    entirely leaves each drafter holding the embed_tokens it built in
-    ``__init__``, matching the ``_should_share`` override above.
-
-    Must run before engine creation (drafter load and CUDA-graph capture).
-    """
-    from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
-    from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
-    from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
-    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
-
-    def _never_share(*args: Any, **kwargs: Any) -> bool:
-        return False
-
-    def _never_share_embeddings(self: Any, target_language_model: Any) -> None:
-        return None
-
-    eagle_utils._should_share = _never_share
-    dspark_utils._should_share = _never_share
-    dflash_utils._should_share = _never_share
-    SpecDecodeBaseProposer._maybe_share_embeddings = _never_share_embeddings
 
 
 # Incoming draft stream keys each drafter's loader intentionally skips. They
@@ -209,7 +157,7 @@ def _validate_draft_refit_info(
         return
     provided = {k for k in state_dict_info if k.startswith("draft.")}
     if not provided:
-        if os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "1":
+        if os.environ.get(DRAFT_DISABLE_MODULE_SHARING) == "1":
             # The generation worker sets this env exactly when full-draft
             # co-training refit is enabled (dummy-loaded drafter waiting
             # for streamed weights). An empty draft manifest here means the
@@ -217,7 +165,7 @@ def _validate_draft_refit_info(
             # run a stale (dummy-initialized) drafter forever.
             raise RuntimeError(
                 f"[draft] {method} co-training refit is enabled "
-                f"({DRAFT_DISABLE_MODULE_SHARING_ENV}=1) but the refit "
+                f"({DRAFT_DISABLE_MODULE_SHARING}=1) but the refit "
                 "manifest carries no draft.* keys; the trainer-side draft "
                 "export is missing or misconfigured."
             )
@@ -273,7 +221,7 @@ def _assert_drafter_owns_modules(
     lm_head to the target model's modules as a weight-sharing optimization;
     loading refit draft weights through such an alias would overwrite the
     policy's serving weights with the draft's (see
-    ``disable_draft_module_sharing``). Guard every refit so any path
+    ``nemo_rl_vllm_plugin.speculative``). Guard every refit so any path
     that reintroduces the sharing fails loudly instead of silently
     corrupting generation.
     """
@@ -310,7 +258,6 @@ def _assert_drafter_owns_modules(
             + "/".join(shared)
             + " share storage with the target model; loading refit draft "
             "weights through the alias would overwrite the policy's serving "
-            "weights. Ensure disable_draft_module_sharing() ran "
-            "before engine creation "
-            f"({DRAFT_DISABLE_MODULE_SHARING_ENV}=1)."
+            "weights. Ensure NeMo RL's vLLM plugin (nemo_rl_vllm_plugin) loads "
+            f"in this vLLM process with {DRAFT_DISABLE_MODULE_SHARING}=1."
         )
