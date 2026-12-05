@@ -1966,7 +1966,9 @@ def setup(
             real_quant_policy, policy_time = init_policy()
             setup_timing_metrics.policy_init_time_s = policy_time
             setup_timing_metrics.parallel_init_enabled = 0.0
-            prepare_real_quant_generation_config(real_quant_policy, generation_config)
+            prepare_real_quant_generation_config(
+                generation_config, real_quant_policy.get_real_quantization_config()
+            )
             if colocated_inference:
                 real_quant_policy.offload_after_refit()
 
