@@ -49,6 +49,8 @@ ppo:
     overlong_buffer_penalty: 1
     max_response_length: 14336
     stop_properly_penalty_coef: null
+    clamp_overlong_penalty: false
+    combine_stop_properly_and_overlong: false
 
   adv_estimator:
     name: "gae"
