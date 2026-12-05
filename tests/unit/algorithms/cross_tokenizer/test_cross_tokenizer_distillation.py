@@ -677,6 +677,41 @@ def test_resumed_run_first_teacher_forward_finds_optimizer_offloaded(
     assert ("student.offload_before_refit" in names[:first_forward]) is offload
 
 
+@pytest.mark.parametrize("offload", [True, False], ids=["offload", "resident"])
+def test_teacher_forwards_run_with_student_optimizer_offloaded(
+    mock_xtoken_components, tmp_path, offload
+):
+    """Train steps and checkpoint saves each bring the student optimizer back
+    to the GPU; with ``offload_optimizer_for_logprob`` every teacher forward,
+    in training and in validation, still finds it offloaded."""
+    c = mock_xtoken_components
+    c.master_config.distillation["max_num_steps"] = 2
+    c.master_config.distillation["val_period"] = 1
+    c.master_config.policy["offload_optimizer_for_logprob"] = offload
+    c.master_config.checkpointing.enabled = True
+    c.master_config.checkpointing.save_period = 1
+    c.checkpointer.init_tmp_checkpoint.return_value = str(tmp_path / "tmp_step")
+    calls = MagicMock()
+    calls.attach_mock(c.student_policy, "student")
+    calls.attach_mock(c.teacher_policy, "teacher")
+
+    with patch.object(xt_mod, "save_dataloader_state"):
+        _run_train(c)
+
+    optimizer_on_gpu = False
+    on_gpu_at_teacher_forward = []
+    for name, _, _ in calls.mock_calls:
+        if name == "student.prepare_for_training":
+            optimizer_on_gpu = True
+        elif name == "student.offload_before_refit":
+            optimizer_on_gpu = False
+        elif name == "teacher.get_full_logits_ipc":
+            on_gpu_at_teacher_forward.append(optimizer_on_gpu)
+    # Per step: one train forward and two validation forwards.
+    expected = [False] * 6 if offload else [False] + [True] * 5
+    assert on_gpu_at_teacher_forward == expected
+
+
 @pytest.mark.parametrize(
     "key,expected",
     [
