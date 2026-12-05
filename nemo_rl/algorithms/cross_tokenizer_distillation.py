@@ -40,7 +40,7 @@ import re
 from typing import Any, NotRequired, Optional, TypedDict, cast
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
@@ -243,6 +243,15 @@ class TeacherConfig(BaseModel, extra="allow"):
     weight: float = 1.0
     gold_loss: bool = False
     xtoken_loss: bool = False
+
+    @model_validator(mode="after")
+    def validate_loss_mode(self) -> "TeacherConfig":
+        """Reject ``xtoken_loss`` without ``gold_loss``, which it modifies."""
+        if self.xtoken_loss and not self.gold_loss:
+            raise ValueError(
+                "xtoken_loss=true requires gold_loss=true on the same teacher."
+            )
+        return self
 
     def policy_config(self) -> PolicyConfig:
         """Recover the plain ``PolicyConfig`` dict (cross-tokenizer knobs stripped)."""

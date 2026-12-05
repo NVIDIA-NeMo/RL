@@ -1753,3 +1753,9 @@ def test_compute_teacher_kd_rejects_xtoken_without_gold():
             tp_group=None,
             cp_group=None,
         )
+
+
+def test_teacher_config_rejects_xtoken_loss_without_gold_loss():
+    TeacherConfig(gold_loss=True, xtoken_loss=True)
+    with pytest.raises(ValueError, match="xtoken_loss=true requires gold_loss=true"):
+        TeacherConfig(xtoken_loss=True)
