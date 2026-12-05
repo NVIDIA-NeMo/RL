@@ -259,6 +259,7 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         bootstrap_identity=None,
         rollout_checkpoint_load_metrics=None,
         restored_from_rollout_snapshot=False,
+        automodel_grpo_group_multiple=1,
         ppo_group_multiple=1,
         ppo_min_remaining_groups=0,
         forest_step_row_multiple=1,
@@ -2749,6 +2750,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._trainer_warmup_task = None
     ctrl._is_ppo = False
     ctrl._streaming_ppo = False
+    ctrl._automodel_grpo_group_multiple = 1
     ctrl._value_dedicated = False
     ctrl._ppo_epochs = 1
     ctrl._critic_ppo_epochs = 1
