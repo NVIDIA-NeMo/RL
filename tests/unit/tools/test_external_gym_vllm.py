@@ -32,6 +32,9 @@ from nemo_rl.environments.nemo_gym import (
     ExternalServiceReadinessTargetConfig,
     _probe_external_service,
 )
+from tests.unit.models.generation.vllm_patch_source_utils import (
+    NANO_VL_VLLM_0_27_1_EXCERPT,
+)
 from tools.external_gym_vllm.vllm_pool_lb import (
     SHUTDOWN_TIMEOUT_SECONDS,
     Backend,
@@ -67,6 +70,51 @@ def test_serve_wrapper_loads_patches_without_importing_nemo_rl_package():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_serve_wrapper_starts_vllm_whose_source_the_vision_patches_reject(tmp_path):
+    """A judge image on vLLM 0.27.1 starts, and its model files stay as they are.
+
+    On this source the final vision LayerNorm patch raises (see
+    test_vision_refit_patches_run_only_on_the_policy_path), so the wrapper must
+    skip the vision refit patches.
+    """
+    script = REPO_ROOT / "tools/external_gym_vllm/serve_vllm_on_ray.py"
+    vllm_dir = tmp_path / "vllm"
+    model_file = vllm_dir / "model_executor/models/nano_nemotron_vl.py"
+    model_file.parent.mkdir(parents=True)
+    model_file.write_text(NANO_VL_VLLM_0_27_1_EXCERPT)
+    cli_dir = vllm_dir / "entrypoints/cli"
+    cli_dir.mkdir(parents=True)
+    for package in (vllm_dir, vllm_dir / "entrypoints", cli_dir):
+        (package / "__init__.py").write_text("")
+    (vllm_dir / "logger.py").write_text(
+        "import logging\n\ninit_logger = logging.getLogger\n"
+    )
+    (cli_dir / "main.py").write_text("def main():\n    print('vllm cli started')\n")
+    program = textwrap.dedent(
+        f"""
+        import runpy
+        import sys
+        import types
+
+        sys.path.insert(0, {str(tmp_path)!r})
+        ray = types.ModuleType("ray")
+        ray.init = lambda **kwargs: None
+        sys.modules["ray"] = ray
+        runpy.run_path({str(script)!r})["main"]()
+        """
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "vllm cli started" in result.stdout
+    assert model_file.read_text() == NANO_VL_VLLM_0_27_1_EXCERPT
 
 
 def test_vllm_patches_module_never_imports_nemo_rl():

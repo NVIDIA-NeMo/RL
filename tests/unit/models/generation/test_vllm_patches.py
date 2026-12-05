@@ -907,6 +907,38 @@ def test_apply_vllm_patches_threads_routed_experts_capture_requirement(
     assert captured_extra_env_vars == [["USER_VAR"]]
 
 
+_VISION_REFIT_PATCHES = {
+    "_patch_vllm_radio_layerscale_loader",
+    "_patch_vllm_radio_native_loader",
+    "_patch_vllm_radio_final_layernorm",
+    "_patch_vllm_nano_vl_projector_loader",
+}
+
+
+def test_apply_vllm_patches_skips_only_the_vision_refit_patches(monkeypatch):
+    """serve_vllm_on_ray.py turns off the vision refit patches; every other patch still runs."""
+    _install_fake_vllm_modules(monkeypatch)
+    _stub_vllm_patches(monkeypatch, [])
+    called = []
+    for name in dir(patches):
+        if name.startswith("_patch_vllm_") and name != "_patch_vllm_vision_refit":
+            monkeypatch.setattr(
+                patches,
+                name,
+                lambda *args, _name=name, _patch=getattr(patches, name), **kwargs: (
+                    called.append(_name) or _patch(*args, **kwargs)
+                ),
+            )
+
+    patches._apply_vllm_patches()
+    policy_path = list(called)
+    called.clear()
+    patches._apply_vllm_patches(vision_refit_patches=False)
+
+    assert _VISION_REFIT_PATCHES <= set(policy_path)
+    assert called == [name for name in policy_path if name not in _VISION_REFIT_PATCHES]
+
+
 @pytest.mark.parametrize("require_capture", [False, True])
 def test_vllm_worker_threads_routed_experts_capture_into_source_patches(
     monkeypatch,
