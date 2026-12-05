@@ -21,7 +21,8 @@
 set -euo pipefail
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
-# Move to repo root so `uv run python -m tools.cross_tokenizer.projection_based.*` resolves.
+# Move to repo root so `uv run python -m tools.cross_tokenizer.projection_based.*`
+# resolves.
 cd "${SCRIPT_DIR}/../../.."
 
 STUDENT=""
@@ -99,8 +100,8 @@ if [[ -z "$STUDENT" || -z "$TEACHER" ]]; then
   exit 2
 fi
 
-# Mirror tools/cross_tokenizer/projection_based/utils.py::clean_model_name_for_filename so the
-# wrapper can predict intermediate filenames without spawning Python.
+# Mirror tools/cross_tokenizer/projection_based/utils.py::clean_model_name_for_filename
+# so the wrapper can predict intermediate filenames without spawning Python.
 clean_name() {
   local name="$1" cleaned
   cleaned="$(echo "$name" | sed -E 's/-?[0-9.]+[bBmM]//g; s/-(Base|it|Instruct)//g; s/^[-_]+|[-_]+$//g')"

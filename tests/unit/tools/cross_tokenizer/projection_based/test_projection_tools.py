@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the projection-prep CLI helpers under ``tools/cross_tokenizer/projection_based``.
+"""Unit tests for the CLI helpers under ``tools/cross_tokenizer/projection_based``.
 
 Scoped to saver / parser / sort-cut / reapply math. Real HuggingFace
 tokenizer / model loads are stubbed via ``monkeypatch`` — these tests
@@ -546,8 +546,8 @@ class TestBuildProjectionMatrixShDryRun:
         assert result.returncode != 0
 
     def test_runs_every_step_from_the_repo_root(self, tmp_path):
-        """Each step runs ``python -m tools.cross_tokenizer.projection_based...`` from the
-        repo root, whatever directory the wrapper is started from."""
+        """Each step runs ``python -m tools.cross_tokenizer.projection_based...``
+        from the repo root, whatever directory the wrapper is started from."""
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         calls = tmp_path / "uv_calls.txt"

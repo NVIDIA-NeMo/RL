@@ -11,4 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""X-Token tools that build the (student, teacher) projection matrix for projection-based distillation."""
+"""X-Token tools that build the (student, teacher) projection matrix."""
