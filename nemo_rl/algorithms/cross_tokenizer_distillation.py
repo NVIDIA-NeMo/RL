@@ -53,6 +53,7 @@ from nemo_rl.algorithms.loss.cross_tokenizer.x_token import (
     CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )
+from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
@@ -114,6 +115,33 @@ def xtoken_non_student_seq_keys(
             keys.add(f"alignment_{i}_pair_is_correct")
             keys.add(f"alignment_{i}_teacher_chunk_id")
     return frozenset(keys)
+
+
+# Reductions of the metrics the worker and the training loop add. Global-batch
+# constants replicated onto every microbatch take the mean; ``grad_norm`` is one
+# value per step. With a draft model, the worker's loss wrapper also adds
+# ``total_loss`` and the draft model's ``draft_*`` loss shares and counts, which
+# are summed. Every other metric comes from the loss fn, which declares its
+# reduction in ``CrossTokenizerDistillationLossFn.METRIC_REDUCTIONS``.
+_WORKER_METRIC_REDUCTIONS = {
+    LEARNING_RATE_KEY: "mean",
+    "draft_lr": "mean",
+    "wd": "mean",
+    "global_valid_seqs": "mean",
+    "global_valid_toks": "mean",
+    "grad_norm": "sum",
+}
+
+
+def reduce_mb_metric(
+    key: str, values: Any, loss_fn: CrossTokenizerDistillationLossFn
+) -> float:
+    """Reduce one metric's per-(microbatch, DP rank) list to its per-step scalar."""
+    rule = _WORKER_METRIC_REDUCTIONS.get(key)
+    if rule is None:
+        is_draft_metric = key == "total_loss" or key.startswith("draft_")
+        rule = "sum" if is_draft_metric else loss_fn.metric_reduction(key)
+    return float(np.mean(values) if rule == "mean" else np.sum(values))
 
 
 # ===============================================================================
@@ -625,6 +653,18 @@ def export_teacher_logits_and_pack(
     return BatchedDataDict(train_data)
 
 
+def _restore_student_between_teacher_state(
+    student_policy: Policy,
+    master_config: MasterConfig,
+) -> None:
+    """Move the student optimizer state to CPU if the config asks for it.
+
+    Does nothing unless ``policy.offload_optimizer_for_logprob`` is true.
+    """
+    if master_config.policy["offload_optimizer_for_logprob"]:
+        student_policy.offload_before_refit()
+
+
 def xtoken_off_policy_distillation_train(
     student_policy: Policy,
     teacher_policies: list[Policy],
@@ -655,6 +695,18 @@ def xtoken_off_policy_distillation_train(
     val_at_end = distill_cfg["val_at_end"]
     max_epochs = distill_cfg["max_num_epochs"]
     max_steps = distill_cfg["max_num_steps"]
+    offload_student_optimizer_after_step = bool(
+        master_config.policy["offload_optimizer_for_logprob"]
+    )
+    if offload_student_optimizer_after_step:
+        print(
+            "Student post-step optimizer offload enabled: optimizer state is "
+            "offloaded before the next teacher pass while model shards remain resident.",
+            flush=True,
+        )
+    # A resumed run loads the optimizer state onto the GPU; offload it before
+    # the first teacher forward too.
+    _restore_student_between_teacher_state(student_policy, master_config)
     # Per-teacher export MBS (each teacher's own train MBS) and the
     # non-student-seq keys the worker's check_sequence_dim must skip
     # (teacher-count-dependent, so built from the loss fn).
@@ -723,6 +775,12 @@ def xtoken_off_policy_distillation_train(
                             teacher_policy.release_ipc_buffer()
                         raise
 
+                if offload_student_optimizer_after_step:
+                    with timer.time("student_optimizer_offload"):
+                        _restore_student_between_teacher_state(
+                            student_policy, master_config
+                        )
+
                 is_last_step = (total_steps + 1 >= max_steps) or (
                     (current_epoch + 1 == max_epochs)
                     and (current_step + 1 == len(dataloader))
@@ -759,20 +817,7 @@ def xtoken_off_policy_distillation_train(
                 # the gold-loss path emits kl_common/l1_uncommon. Either set
                 # may be present — reduce both via the same rules.
                 for k, v in metrics.items():
-                    if k in {
-                        "lr",
-                        "wd",
-                        "global_valid_seqs",
-                        "global_valid_toks",
-                        "accuracy",
-                        "proj_accuracy",
-                        "kl_loss_scale",
-                        "kl_common",
-                        "l1_uncommon",
-                    }:
-                        metrics[k] = float(np.mean(v))
-                    else:
-                        metrics[k] = float(np.sum(v))
+                    metrics[k] = reduce_mb_metric(k, v, loss_fn)
                 if "global_valid_toks" in metrics:
                     total_valid_tokens += int(metrics["global_valid_toks"])
 
@@ -839,6 +884,9 @@ def xtoken_off_policy_distillation_train(
                             ckpt_path,
                             wait_fn=student_policy.finalize_async_save,
                         )
+                    _restore_student_between_teacher_state(
+                        student_policy, master_config
+                    )
 
             # ===== Logging =====
             timing_metrics: dict[str, float] = timer.get_timing_metrics(
@@ -996,7 +1044,7 @@ def validate(
             train_data = export_teacher_logits_and_pack(
                 teacher_policies, loss_fn, batch, teacher_mbs, timer=timer
             )
-            student_policy.prepare_for_training()
+            student_policy.prepare_for_lp_inference()
             try:
                 results = student_policy.train(
                     train_data,

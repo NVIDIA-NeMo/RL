@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Any, NotRequired, Optional, TypedDict
+import re
+from typing import Any, ClassVar, Literal, NotRequired, Optional, TypedDict
 
 import torch
 
@@ -33,6 +34,7 @@ from nemo_rl.algorithms.cross_tokenizer.loss_utils import (
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType, LossType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
+    cp_shift_next,
     group_all_reduce_sum,
     group_all_reduce_sum_with_grad,
     to_local_if_dtensor,
@@ -215,11 +217,42 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         aggregated KD term), ``ce_loss``, ``kl_loss_scale``, ``accuracy``,
         ``num_valid_samples``. Per-teacher metrics are suffixed ``_t{i}`` (e.g.
         ``kl_loss_t0``, ``proj_accuracy_t0``, ``weight_t0``); ``select_teacher``
-        additionally reports ``selected_teacher``.
+        additionally reports ``selected_teacher`` and, per teacher, ``selected_t{i}``
+        (1.0 if teacher ``i`` was chosen, else 0.0).
     """
 
     loss_type = LossType.TOKEN_LEVEL
     input_type = LossInputType.DISTILLATION_CROSS_TOKENIZER
+
+    # How the trainer reduces each returned metric over its flat
+    # per-(microbatch, DP rank) list; a per-teacher copy ``<name>_t{i}`` reduces
+    # like ``<name>``. *Intensive* metrics (rates, ratios, per-chunk averages)
+    # take the mean; *extensive* per-microbatch contributions (loss shares
+    # normalized by a global denominator, counts) take the sum.
+    METRIC_REDUCTIONS: ClassVar[dict[str, Literal["mean", "sum"]]] = {
+        "loss": "sum",
+        "kl_loss": "sum",
+        "ce_loss": "sum",
+        "num_valid_samples": "sum",
+        "num_valid_chunks": "sum",
+        "num_valid_pairs": "sum",
+        "kl_loss_scale": "mean",
+        "accuracy": "mean",
+        "proj_accuracy": "mean",
+        # Gold-loss path: per-mb local chunk average.
+        "kl_common": "mean",
+        "l1_uncommon": "mean",
+        # Per-microbatch teacher weights, selected-teacher index and 0/1
+        # selection flags.
+        "weight": "mean",
+        "selected_teacher": "mean",
+        "selected": "mean",
+    }
+
+    @classmethod
+    def metric_reduction(cls, key: str) -> Literal["mean", "sum"]:
+        """Reduction of returned metric ``key``; ``KeyError`` if it is undeclared."""
+        return cls.METRIC_REDUCTIONS[re.sub(r"_t\d+$", "", key)]
 
     def __init__(self, cfg: CrossTokenizerDistillationLossConfig):
         if cfg["xtoken_loss"] and not cfg["gold_loss"]:
@@ -577,7 +610,7 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         device = student_logits_contig.device
         if self.sum_weights_metric is not None:
             weights = self._compute_dynamic_weights(
-                data, teacher_full_logits_by_idx, aligns_by_idx
+                data, teacher_full_logits_by_idx, aligns_by_idx, cp_group=cp_group
             )
         else:
             weights = [
@@ -737,18 +770,16 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         with torch.no_grad():
             ces: list[float] = []
             for i in range(self.num_teachers):
-                t_logits, t_ids, t_mask = self._teacher_score_inputs(
-                    i, data, teacher_full_logits_by_idx, aligns_by_idx
+                t_logits, next_ids, next_mask, _ = self._teacher_score_inputs(
+                    i, teacher_full_logits_by_idx, aligns_by_idx, cp_group=cp_group
                 )
-                ce_pos = torch.nn.functional.cross_entropy(
-                    t_logits[:, :-1].reshape(-1, t_logits.shape[-1]).float(),
-                    t_ids[:, 1:].reshape(-1),
-                    reduction="none",
+                ce = self._teacher_next_token_ce(
+                    t_logits,
+                    next_ids=next_ids,
+                    next_mask=next_mask,
+                    sample_mask=data["sample_mask"],
                 )
-                mask = (
-                    t_mask[:, 1:].float() * data["sample_mask"].unsqueeze(-1).float()
-                ).reshape(-1)
-                ces.append(self._dp_global_masked_mean(ce_pos, mask).item())
+                ces.append(ce.item())
             best = int(min(range(self.num_teachers), key=lambda j: ces[j]))
 
         kd, m = self._compute_teacher_kd(
@@ -764,36 +795,70 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         )
         per_metrics: dict[str, Any] = {f"{k}_t{best}": v for k, v in m.items()}
         per_metrics["selected_teacher"] = best
+        for i in range(self.num_teachers):
+            per_metrics[f"selected_t{i}"] = float(i == best)
         return kd, per_metrics
 
     def _teacher_score_inputs(
         self,
         i: int,
-        data: BatchedDataDict[CrossTokenizerDistillationLossDataDict],
         teacher_full_logits_by_idx: dict[int, torch.Tensor],
         aligns_by_idx: dict[int, LocalizedAlignment],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(logits, input_ids, token_mask)`` for teacher ``i``'s CE / weight-metric scores.
+        *,
+        cp_group: Optional[torch.distributed.ProcessGroup],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(logits, next_ids, next_mask, token_mask)`` for teacher ``i``'s scores.
 
-        The token mask is over the tokenization the score is computed on: the
-        shared student tokens (CP-relaid) for a same-vocab teacher, teacher ``i``'s
-        own otherwise. Every teacher ships full logits, so the full distribution
-        is always available.
+        All four cover this CP rank's contiguous window of the tokenization the
+        score is computed on: the shared student tokens for a same-vocab teacher,
+        teacher ``i``'s own otherwise. ``next_ids`` / ``next_mask`` hold each
+        position's next token: the window's last position takes the first token
+        of the next CP rank's window, and the sequence's last position has none
+        (``next_mask`` is 0). Every teacher ships full logits, so the full
+        distribution is always available.
         """
+        align = aligns_by_idx[i]
         if self._teacher_is_same_vocab(i):
-            align = aligns_by_idx[i]
             ids = to_local_if_dtensor(align.student_input_ids)
             token_mask = to_local_if_dtensor(align.student_token_mask)
         else:
-            ids = to_local_if_dtensor(data[f"teacher_{i}_input_ids"])
-            token_mask = to_local_if_dtensor(data[f"teacher_{i}_token_mask"])
-        return teacher_full_logits_by_idx[i], ids, token_mask
+            if align.teacher_input_ids is None or align.teacher_token_mask is None:
+                raise ValueError(
+                    f"localized alignment for teacher {i} is missing the teacher "
+                    "input ids or token mask"
+                )
+            ids = to_local_if_dtensor(align.teacher_input_ids)
+            token_mask = to_local_if_dtensor(align.teacher_token_mask)
+        token_mask = token_mask.float()
+        next_ids = cp_shift_next(ids, cp_group, fill=0)
+        next_mask = cp_shift_next(token_mask, cp_group, fill=0.0)
+        return teacher_full_logits_by_idx[i], next_ids, next_mask, token_mask
+
+    def _teacher_next_token_ce(
+        self,
+        t_logits: torch.Tensor,
+        *,
+        next_ids: torch.Tensor,
+        next_mask: torch.Tensor,
+        sample_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Teacher's next-token CE on its own tokens, averaged over every rank's window."""
+        ce_pos = torch.nn.functional.cross_entropy(
+            t_logits.reshape(-1, t_logits.shape[-1]).float(),
+            next_ids.reshape(-1),
+            reduction="none",
+        )
+        samp = to_local_if_dtensor(sample_mask).unsqueeze(-1).float()
+        mask = (next_mask * samp).reshape(-1)
+        return self._dp_global_masked_mean(ce_pos, mask)
 
     def _compute_dynamic_weights(
         self,
         data: BatchedDataDict[CrossTokenizerDistillationLossDataDict],
         teacher_full_logits_by_idx: dict[int, torch.Tensor],
         aligns_by_idx: dict[int, LocalizedAlignment],
+        *,
+        cp_group: Optional[torch.distributed.ProcessGroup],
     ) -> list[torch.Tensor]:
         """Sequence-level dynamic teacher weights via ``sum_weights_metric``.
 
@@ -809,11 +874,15 @@ class CrossTokenizerDistillationLossFn(LossFunction):
             )
         scores: list[torch.Tensor] = []
         for i in range(self.num_teachers):
-            t_logits, t_ids, t_mask = self._teacher_score_inputs(
-                i, data, teacher_full_logits_by_idx, aligns_by_idx
+            t_logits, next_ids, next_mask, token_mask = self._teacher_score_inputs(
+                i, teacher_full_logits_by_idx, aligns_by_idx, cp_group=cp_group
             )
             score = self._teacher_weight_score(
-                t_logits, t_ids, t_mask, data["sample_mask"]
+                t_logits,
+                next_ids=next_ids,
+                next_mask=next_mask,
+                token_mask=token_mask,
+                sample_mask=data["sample_mask"],
             )
             if self.normalize_teacher_by_vocab:
                 v_log = torch.log(
@@ -827,8 +896,10 @@ class CrossTokenizerDistillationLossFn(LossFunction):
     def _teacher_weight_score(
         self,
         t_logits: torch.Tensor,
-        t_ids: torch.Tensor,
-        t_mask: torch.Tensor,
+        *,
+        next_ids: torch.Tensor,
+        next_mask: torch.Tensor,
+        token_mask: torch.Tensor,
         sample_mask: torch.Tensor,
     ) -> torch.Tensor:
         """Scalar weight-metric score for one teacher (higher = more trusted).
@@ -836,16 +907,15 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         Padded positions and masked-out samples are excluded, so long-padded
         batches don't let near-uniform padding logits dominate the score.
         """
-        samp = to_local_if_dtensor(sample_mask).unsqueeze(-1).float()
         if self.sum_weights_metric == "ce":
-            ce_pos = torch.nn.functional.cross_entropy(
-                t_logits[:, :-1].reshape(-1, t_logits.shape[-1]).float(),
-                t_ids[:, 1:].reshape(-1),
-                reduction="none",
+            return -self._teacher_next_token_ce(
+                t_logits,
+                next_ids=next_ids,
+                next_mask=next_mask,
+                sample_mask=sample_mask,
             )
-            mask = (t_mask[:, 1:].float() * samp).reshape(-1)
-            return -self._dp_global_masked_mean(ce_pos, mask)
-        mask = t_mask.float() * samp
+        samp = to_local_if_dtensor(sample_mask).unsqueeze(-1).float()
+        mask = token_mask * samp
         if self.sum_weights_metric == "entropy":
             probs = torch.softmax(t_logits.float(), dim=-1)
             entropy = -(probs * torch.log(probs + 1e-10)).sum(dim=-1)
@@ -1054,19 +1124,22 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         3. ``log_softmax`` on full vocab both sides; chunk-average via the
            shared helper using the precomputed next-token-shifted chunk ids.
         4. Slice each chunk-averaged tensor to ``common_*`` indices and
-           compute (forward or reverse) KL, reduced as
-           ``sum / valid_chunk.sum()`` where ``valid_chunk`` is the
-           geometric chunk mask AND'd with ``sample_mask`` (mirrors the
-           P-KL path).
+           compute (forward or reverse) KL, summed over the valid chunks and
+           divided by the valid-chunk count summed over every rank, where
+           ``valid_chunk`` is the geometric chunk mask AND'd with
+           ``sample_mask`` (mirrors the P-KL path).
         5. Slice to ``uncommon_*`` indices, ``.exp()`` to probs, sort/topk
            descending (capped at ``self.uncommon_topk``), truncate to
            ``min(student_len, teacher_len)``, L1 with ``reduction="none"``
-           summed over vocab and meaned across valid chunks.
+           summed over vocab and the valid chunks and divided by the same
+           all-rank count.
         6. Combine: ``loss = (kl_common + l1_uncommon) * T**2``.
         7. Top-1 accuracy on the common slice over valid chunks.
 
         Returns ``(loss, kl_common, l1_uncommon, num_valid_chunks, top1_acc)``.
-        Components other than ``loss`` are detached.
+        The returned ``kl_common`` and ``l1_uncommon`` are this rank's
+        per-chunk means, so ``loss == (kl_common + l1_uncommon) * T**2`` holds
+        only in one process. Components other than ``loss`` are detached.
         """
         T = self.temperature
         device = student_logits.device
@@ -1237,10 +1310,13 @@ class CrossTokenizerDistillationLossFn(LossFunction):
                 top1_acc = torch.zeros((), device=device, dtype=zero_dtype)
 
         loss = (kl_common + l1_uncommon) * (T * T)
+        # Report this rank's per-chunk means; the loss terms are shares of the
+        # WORLD valid-chunk count.
+        to_local = global_valid_chunks.clamp(min=1.0) / valid_chunk.sum().clamp(min=1)
         return (
             loss,
-            kl_common.detach(),
-            l1_uncommon.detach(),
+            (kl_common * to_local).detach(),
+            (l1_uncommon * to_local).detach(),
             valid_chunk.sum().detach(),
             top1_acc.detach(),
         )
