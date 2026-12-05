@@ -2179,6 +2179,35 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         )
 
 
+def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
+    """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
+    gym = master_config.env.get("nemo_gym")
+    if gym is None:
+        return
+    for entry_name, entry in gym.items():
+        if not isinstance(entry, Mapping):
+            continue
+        agents = entry.get("responses_api_agents")
+        if agents is None:
+            continue
+        for agent_name, agent in agents.items():
+            path = f"env.nemo_gym.{entry_name}.responses_api_agents.{agent_name}"
+            conflicts = []
+            if agent_name == "browsecomp_agent":
+                keep_rounds = agent.get("keep_rounds")
+                if keep_rounds is not None:
+                    conflicts.append(f"{path}.keep_rounds")
+            history = agent.get("context_history")
+            if history is not None and history.get("enabled"):
+                conflicts.append(f"{path}.context_history.enabled")
+            if conflicts:
+                raise ValueError(
+                    "token_capture.forest.invalidate_rewritten_history conflicts "
+                    f"with explicitly enabled context compaction: {', '.join(conflicts)}. "
+                    "Disable the rewrite guard or context compaction."
+                )
+
+
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
     generation_config = master_config.policy.get("generation")
@@ -2194,6 +2223,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "https://github.com/NVIDIA-NeMo/RL/issues/5415."
         )
     forest = master_config.token_capture.forest
+    if forest.enabled and forest.invalidate_rewritten_history:
+        _validate_rewritten_history_compaction(master_config)
     if (
         forest.enabled
         and forest.invalidate_rewritten_history

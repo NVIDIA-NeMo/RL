@@ -63,7 +63,6 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.experience.route_assembly import boundary_route_rows
-from nemo_rl.models.generation.capture_context import rewrites_history
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -1200,6 +1199,7 @@ class VllmAsyncGenerationWorkerImpl(
         generation_cut_routed_experts: torch.Tensor | None = None,
         generation_cut_sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         resumed_generation_token_ids: list[int] | None = None,
+        rewritten_history: bool = False,
     ) -> None:
         """Admit one ledger-forwarded call into the capture layer.
 
@@ -1255,7 +1255,7 @@ class VllmAsyncGenerationWorkerImpl(
             restored_routed_experts=generation_cut_routed_experts,
             restored_sampler_topk=generation_cut_sampler_topk,
             rewritten_history=(
-                self._invalidate_rewritten_history and rewrites_history(admission)
+                self._invalidate_rewritten_history and rewritten_history
             ),
         )
         self._capture_registry.add(request, state)
