@@ -230,11 +230,11 @@ DP alignment, native student-only SFT, sequence packing, and backend/loss change
 
 #### Loss-mode knobs
 
-`loss_fn` has two flags that pick between three behaviors:
+Each teacher has two settings, `teachers[i].gold_loss` and `teachers[i].xtoken_loss`, that pick between three behaviors for that teacher in every `kd_loss_mode`. Both default to `false`, and same-tokenizer teachers ignore them (direct KL):
 
 | `gold_loss` | `xtoken_loss` | Behavior |
 |---|---|---|
-| `false` | (inert) | **P-KL** — full-vocab teacher logits; the loss derives a microbatch-global top-k inside, projects the student into teacher vocab via the projection matrix, and chunk-averages KL on the top-k subset. CE term is added. |
+| `false` | `false` (`true` is rejected) | **P-KL** — full-vocab teacher logits; the loss derives a microbatch-global top-k inside, projects the student into teacher vocab via the projection matrix, and chunk-averages KL on the top-k subset. CE term is added. |
 | `true` | `false` | **Gold loss** — split the vocab into an *exact-token-mapped* common set (KL) and an *uncommon* tail (sorted L1). |
 | `true` | `true`  | **H-KL (gold + xtoken)** — same as gold, but relax the exact-map threshold to `>= 0.6` and allow multi-token projections to count as exact maps via a collision-replacement rule. |
 
