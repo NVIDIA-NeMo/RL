@@ -139,6 +139,12 @@ dependencies = [
   "mooncake-transfer-engine-cuda13==0.3.13.post1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
+# NeMo RL's vLLM plugin. vLLM calls register() in every process it starts, including the
+# EngineCore process the async engine spawns, which NeMo RL cannot patch from outside.
+# Keep the name: users who set VLLM_PLUGINS list plugins by it.
+[project.entry-points."vllm.general_plugins"]
+nemo_rl = "nemo_rl.utils.vllm_plugin:register"
+
 
 [project.optional-dependencies]
 # Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; other backends retain 1.25.

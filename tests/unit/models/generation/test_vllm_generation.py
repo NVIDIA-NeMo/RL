@@ -374,6 +374,39 @@ def test_vllm_generation_selects_worker_extension(
     )
 
 
+class _StopAtWorkerGroup(Exception):
+    pass
+
+
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+def test_vllm_generation_leaves_shared_gpu_metrics_to_training_workers(
+    tensor_parallel_size,
+):
+    """Both RayWorkerGroup constructions (TP=1, TP>1) yield the GPU-metrics claim."""
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["tensor_parallel_size"] = tensor_parallel_size
+    cluster = MagicMock()
+    cluster.world_size.return_value = tensor_parallel_size
+    cluster.num_gpus_per_node = tensor_parallel_size
+
+    with (
+        patch("nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder"),
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup",
+            side_effect=_StopAtWorkerGroup,
+        ) as worker_group,
+        patch.object(
+            VllmGeneration,
+            "_get_tied_worker_bundle_indices",
+            return_value=[(0, list(range(tensor_parallel_size)))],
+        ),
+        pytest.raises(_StopAtWorkerGroup),
+    ):
+        VllmGeneration(cluster, config)
+
+    assert worker_group.call_args.kwargs["nsys_gpu_metrics_on_shared_gpu"] is False
+
+
 _VLLM_QUANT_WORKERS = {
     False: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantGenerationWorker",
     True: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantAsyncGenerationWorker",
@@ -781,6 +814,120 @@ async def test_async_vllm_generate_async_budget(
         ((_, sampling),) = llm.calls
         assert sampling["max_tokens"] == expected_max_tokens
         assert output["truncated"].tolist() == [True]
+
+
+@pytest.mark.asyncio
+async def test_async_vllm_worker_gpu_profiling_leaves_outer_profiler_alone(
+    monkeypatch,
+) -> None:
+    """The outer async actor never opens its own capture (no near-empty outer report);
+    a non-owner worker (llm is None) is a no-op."""
+    start, stop = MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.cuda.profiler, "start", start)
+    monkeypatch.setattr(torch.cuda.profiler, "stop", stop)
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    worker.llm = MagicMock(collective_rpc=AsyncMock())
+
+    await worker.start_gpu_profiling()
+    await worker.stop_gpu_profiling()
+    start.assert_not_called()
+    stop.assert_not_called()
+
+    worker.llm = None
+    await worker.start_gpu_profiling()
+    await worker.stop_gpu_profiling()
+    start.assert_not_called()
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "installed,vllm_plugins,error",
+    [
+        (["nemo_rl"], None, None),
+        (["other_plugin"], None, "is not installed"),
+        (["nemo_rl"], "other_plugin", "excludes"),
+        (["nemo_rl"], "other_plugin,nemo_rl", None),
+        (["nemo_rl"], "", "excludes"),  # vLLM loads no plugin with VLLM_PLUGINS=""
+    ],
+)
+def test_vllm_nsight_plugin_check(installed, vllm_plugins, error, monkeypatch):
+    """Profiling the inner TP workers fails at engine startup unless vLLM will load
+    NeMo RL's vLLM plugin: installed, not excluded by VLLM_PLUGINS, and importable."""
+    loaded = []
+
+    def fake_entry_points(group):
+        assert group == "vllm.general_plugins"
+        return [
+            types.SimpleNamespace(
+                name=name,
+                value=f"{name}:register",
+                load=lambda n=name: loaded.append(n),
+            )
+            for name in installed
+        ]
+
+    monkeypatch.setattr("importlib.metadata.entry_points", fake_entry_points)
+    if vllm_plugins is None:
+        monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PLUGINS", vllm_plugins)
+    if error is None:
+        VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+        assert loaded == ["nemo_rl"]
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+        assert loaded == []
+
+
+def test_vllm_nsight_plugin_check_loads_the_plugin(monkeypatch):
+    """vLLM only logs a plugin that fails to import and runs without it, so the check
+    imports it: a stale entry point (moved module) fails at engine startup."""
+
+    def load():
+        raise ModuleNotFoundError("No module named 'nemo_rl.utils.vllm_plugin'")
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group: [
+            types.SimpleNamespace(
+                name="nemo_rl", value="nemo_rl.utils.vllm_plugin:register", load=load
+            )
+        ],
+    )
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    with pytest.raises(RuntimeError, match="fails to import") as excinfo:
+        VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+    assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
+
+
+def test_vllm_nsight_plugin_check_loads_the_last_entry_point_of_the_name(monkeypatch):
+    """vLLM keeps the last entry point of a name, so the check imports that one."""
+    loaded = []
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group: [
+            types.SimpleNamespace(
+                name="nemo_rl", value=value, load=lambda v=value: loaded.append(v)
+            )
+            for value in ("first:register", "last:register")
+        ],
+    )
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+    assert loaded == ["last:register"]
+
+
+@pytest.mark.parametrize(
+    "worker_cls", [VllmGenerationWorkerImpl, VllmAsyncGenerationWorkerImpl]
+)
+@pytest.mark.parametrize("value", [True, False])
+def test_vllm_kwargs_ray_workers_use_nsight_is_rejected(worker_cls, value):
+    """NeMo RL sets ray_workers_use_nsight from NRL_NSYS_WORKER_PATTERNS; config may not."""
+    worker = worker_cls.__new__(worker_cls)
+    worker.cfg = {"vllm_kwargs": {"ray_workers_use_nsight": value}}
+    with pytest.raises(ValueError, match="ray_workers_use_nsight is not supported"):
+        worker_cls._load_model.__wrapped__(worker, None, 0)
 
 
 @pytest.mark.asyncio
