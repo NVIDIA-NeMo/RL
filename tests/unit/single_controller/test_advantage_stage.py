@@ -1481,13 +1481,54 @@ class TestAgentOverrides:
         sample_mask = torch.stack([store.rows[sid]["sample_mask"] for sid in ids])
         return outcome, advantages, sample_mask
 
-    def _algo(self, *, overlong: bool, normalize: bool, overrides=None) -> GRPOConfig:
+    def _algo(
+        self,
+        *,
+        overlong: bool,
+        normalize: bool,
+        overrides=None,
+        reward_std_floor: float | None = None,
+    ) -> GRPOConfig:
         return GRPOConfig(
             num_generations_per_prompt=GROUP_SIZE,
             overlong_filtering=overlong,
-            adv_estimator=AdvEstimatorConfig(name="grpo", normalize_rewards=normalize),
+            adv_estimator=AdvEstimatorConfig(
+                name="grpo",
+                normalize_rewards=normalize,
+                reward_std_floor=reward_std_floor,
+            ),
             agent_overrides=overrides,
         )
+
+    def test_reward_std_floor_applies_only_to_normalized_agents(self) -> None:
+        """The run does not normalize; the graded agent does, with the floor."""
+        half = NUM_GROUPS // 2 * GROUP_SIZE
+        floor = 0.1
+        _, mixed_adv, _ = self._run(
+            self._algo(
+                overlong=False,
+                normalize=False,
+                overrides={self.GRADED: {"normalize_rewards": True}},
+                reward_std_floor=floor,
+            ),
+            self._meta(),
+        )
+        _, floored_adv, _ = self._run(
+            self._algo(overlong=False, normalize=True, reward_std_floor=floor),
+            self._meta(),
+        )
+        _, unfloored_adv, _ = self._run(
+            self._algo(overlong=False, normalize=True), self._meta()
+        )
+        _, raw_adv, _ = self._run(
+            self._algo(overlong=False, normalize=False), self._meta()
+        )
+        torch.testing.assert_close(mixed_adv[:half], floored_adv[:half])
+        torch.testing.assert_close(mixed_adv[half:], raw_adv[half:])
+        # The graded spread (0.05 steps) is below the floor, so it is what changed.
+        assert not torch.allclose(floored_adv[:half], unfloored_adv[:half])
+        reward_range = 0.05 * (GROUP_SIZE - 1)
+        assert mixed_adv.abs().max().item() <= reward_range / floor + 1e-5
 
     def test_each_agent_gets_its_own_settings(self) -> None:
         half = NUM_GROUPS // 2 * GROUP_SIZE
