@@ -141,6 +141,15 @@ def _owner(module_name: str, owner: str):
     return getattr(module, owner) if owner else module
 
 
+def _start_from_vllm(monkeypatch, holder, name: str) -> None:
+    """Put vLLM's own function back, in case an earlier test loaded the plugin.
+
+    The restore fixture sets the current function back after the test.
+    """
+    current = getattr(holder, name)
+    monkeypatch.setattr(holder, name, getattr(current, ORIGINAL_ATTR, current))
+
+
 @pytest.fixture(autouse=True)
 def restore(monkeypatch):
     """Undo every function the fixes replace, after each test, by setting it back.
@@ -185,8 +194,9 @@ def test_vllm_function_is_unchanged(module_name, owner, name, fix, sha256):
 
 
 @pytest.mark.parametrize("module_name,owner,name,fix,sha256", REWRITES, ids=IDS)
-def test_fix_applies_once(module_name, owner, name, fix, sha256):
+def test_fix_applies_once(monkeypatch, module_name, owner, name, fix, sha256):
     holder = _owner(module_name, owner)
+    _start_from_vllm(monkeypatch, holder, name)
     before = getattr(holder, name)
     fix()
     applied = getattr(holder, name)
@@ -196,10 +206,11 @@ def test_fix_applies_once(module_name, owner, name, fix, sha256):
     assert getattr(holder, name) is applied
 
 
-def test_eagle3_draft_keeps_its_own_lm_head():
+def test_eagle3_draft_keeps_its_own_lm_head(monkeypatch):
     """A2 is a wrapper: vLLM's __init__ still runs, then the attribute is set."""
     from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 
+    _start_from_vllm(monkeypatch, Eagle3LlamaForCausalLM, "__init__")
     original = Eagle3LlamaForCausalLM.__init__
     assert list(inspect.signature(original).parameters) == [
         "self",
