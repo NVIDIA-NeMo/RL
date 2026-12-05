@@ -64,6 +64,7 @@ from nemo_rl.environments.nemo_gym_task import (
 from nemo_rl.experience.dynamic_sampling import (
     StepRewardStats,
     drain_step_reward_metrics,
+    inconclusive_judgment,
     mask_sample_flagged,
     record_group_rewards,
     rewards_carry_no_signal,
@@ -241,8 +242,8 @@ class RolloutOutcome(str, enum.Enum):
     # releasing its backpressure permit and atomically replacing the ledger owner or
     # crediting the step's shortfall.
     SKIPPED = "skipped"
-    # Dynamic sampling dropped the group before commit: every generation scored the
-    # same, so it carries no advantage signal. The rollout itself was healthy, which is
+    # Dynamic sampling dropped the group before commit because of zero reward
+    # variance or an excluded Gym judgment. The rollout itself finished, which is
     # why this is not SKIPPED -- the caller must replace it out of the dynamic-sampling
     # budget rather than the rollout fault-tolerance budget, and credits the step short
     # only when the spare pool is dry.
@@ -329,6 +330,7 @@ class RolloutStats:
     # Kept apart from the failure counts: the rollout was healthy, so counting it as a
     # failure would make the fleet look sick.
     zero_variance_groups: int = 0
+    failed_judge_groups: int = 0
     # Infra re-dispatches: the fleet is degrading. Kept apart from data retries because
     # conflating them defeats the whole point of the two-budget split -- an operator
     # watching redispatch_total climb needs to know whether the cluster is sick or the
@@ -392,6 +394,7 @@ class RolloutStats:
             "rollout/committed_total": float(self.committed),
             "rollout/skipped_total": float(self.skipped),
             "rollout/zero_variance_groups_total": float(self.zero_variance_groups),
+            "rollout/failed_judge_groups_total": float(self.failed_judge_groups),
             "rollout/redispatch_total": float(
                 sum(self.redispatches_by_reason.values())
             ),
@@ -2407,12 +2410,14 @@ class RolloutManager:
         masked_reward_policy: Optional[str] = None,
         overlong_filtering: bool = False,
         length_penalty_config: LengthPenaltyConfig | None = None,
+        exclude_failed_judge_groups: bool = False,
     ) -> None:
         assert num_generations_per_prompt >= 1, (
             "num_generations_per_prompt must be >= 1"
         )
         # DAPO: drop a group whose voting generations all scored the same.
         self._filter_zero_variance_groups = filter_zero_variance_groups
+        self._exclude_failed_judge_groups = exclude_failed_judge_groups
         self._masked_reward_policy = masked_reward_policy
         self._overlong_filtering = overlong_filtering
         # Resolved before the impl is built: the NeMo-Gym impl reads its row-retry
@@ -2731,12 +2736,14 @@ class RolloutManager:
     def record_group_rewards(
         self,
         target_step: Optional[int],
-        rewards: Sequence[float],
+        rewards: Sequence[float] | None,
         *,
         replacement_index: int,
         zero_variance: bool,
     ) -> None:
         """Record group rewards under its stamp or the supplied tally step."""
+        if rewards is None:
+            self._stats.failed_judge_groups += 1
         if target_step is None and self._tally_step_provider is not None:
             target_step = self._tally_step_provider()
         record_group_rewards(
@@ -2797,7 +2804,7 @@ class RolloutManager:
             or the shortfall for the training step it is charged to.
 
             ``FILTERED`` when dynamic sampling dropped the group before commit because
-            every generation scored the same reward. It carries the same two caller
+            of zero reward variance or an excluded Gym judgment. It carries the same two caller
             obligations as ``SKIPPED`` -- the backpressure permit and the ledger
             transition -- but the rollout itself succeeded, so its replacement is paid
             for out of ``grpo.dynamic_sampling_max_gen_batches`` rather than
@@ -2886,6 +2893,18 @@ class RolloutManager:
                 finally:
                     if inflight_registry is not None:
                         inflight_registry.pop(tq_group_id, None)
+                if self._exclude_failed_judge_groups and any(
+                    inconclusive_judgment(c.env_extras) for c in record.completions
+                ):
+                    await self._tq_buffer.remove_group(tq_group_id)
+                    self.record_group_rewards(
+                        target_step,
+                        None,
+                        replacement_index=replacement_index,
+                        zero_variance=False,
+                    )
+                    self._consecutive_infra_drops = 0
+                    return RolloutOutcome.FILTERED
                 voting = self._voting_rewards(record)
                 is_zero_variance = rewards_carry_no_signal(voting)
                 if self._filter_zero_variance_groups and is_zero_variance:
@@ -3397,8 +3416,13 @@ class RolloutManager:
                     f"receipt={receipt.get('capture_key')!r}, "
                     f"expected={gate_rollout_id!r}"
                 )
-            mask_sample = mask_sample_flagged(completion.env_extras)
-            failure_kind = (completion.env_extras or {}).get(FAILURE_KIND)
+            # Sealing the verdict with its sibling also covers all-sealed checkpoint recovery.
+            mask_sample = (
+                inconclusive_judgment(env_extras)
+                if self._exclude_failed_judge_groups
+                else mask_sample_flagged(env_extras)
+            )
+            failure_kind = env_extras.get(FAILURE_KIND)
             if not isinstance(failure_kind, str):
                 failure_kind = None
 

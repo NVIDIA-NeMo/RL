@@ -518,6 +518,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # Teardown after a controller-side failure still publishes it. Cannot be combined
     # with rollout snapshots (rollout_checkpointing.snapshot_attempt_interval_s).
     defer_async_checkpoint_finalize: bool = False
+    # Drop a Gym prompt group when any sibling has a missing verdict or an honored environment mask.
+    exclude_failed_judge_groups: bool = False
     # Staleness policy shared by the rollout and train pumps.
     sampler: SamplerConfig = Field(
         default_factory=InOrderSamplerConfig,
@@ -1735,6 +1737,14 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "and this run has no `ppo` block, so nothing ever widens the window -- "
             "but max_buffered_rollouts is still validated against the wider one. "
             "Remove it, or add a `ppo` block with policy_training_start_step > 0."
+        )
+
+    if async_config.exclude_failed_judge_groups and (
+        not algo_cfg.use_dynamic_sampling
+        or not master_config.env.get("should_use_nemo_gym")
+    ):
+        raise ValueError(
+            "async_rl.exclude_failed_judge_groups requires NeMo Gym and grpo.use_dynamic_sampling=true"
         )
 
     # Dynamic sampling uses a replacement budget separate from rollout failures.

@@ -369,11 +369,13 @@ Field definitions:
 
 ## Dynamic sampling
 
+With NeMo Gym and GRPO dynamic sampling enabled, set `async_rl.exclude_failed_judge_groups: true` to replace the whole prompt group if a sibling reports `evaluation_completed: false`, `verdict: unresolved`, or `_ng_failure_class: judge_failed`. An environment `mask_sample` flag (top-level or in `instance_config`) also excludes the group when `env.should_mask_flagged_samples` is enabled. This includes masks from environments that exclude rows for other reasons. Valid zero rewards and a policy completion reaching its own length limit are eligible. The filter runs before replay admission. Token capture seals the exclusion in the sibling’s sample mask so a restored group gets the same decision. Changing the setting at restart uses the masks already saved for sealed siblings.
+
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](dapo.md). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
 
 - `grpo.dynamic_sampling_max_gen_batches >= 1` (default `10`). A step may consume this many generation batches in total, the batch it was admitted with included, counted in prompts. Past that the run raises, as v1 does: a step that cannot be filled within its allowance means the filter is rejecting faster than the data can refill it. This is a separate budget from `async_rl.rollout_failure.max_replacement_attempts`, which covers rollout failures only; neither drop spends the other's allowance.
 
-  Size it from the drop rate the run reports. At drop rate `p` a step needs about `1 / (1 - p)` prompts per committed group, so `grpo.dynamic_sampling_max_gen_batches` has to exceed `1 / (1 - p)` with room for the variance around it. Read `p` off `zero_variance_fraction`.
+  Size it from the drop rate the run reports. At drop rate `p` a step needs about `1 / (1 - p)` prompts per committed group, so `grpo.dynamic_sampling_max_gen_batches` has to exceed `1 / (1 - p)` with room for the variance around it. Use `zero_variance_fraction` for the variance filter alone. When failed-judge exclusion is enabled, add `failed_judge_prompt_groups / generated_prompt_groups` for the total drop rate.
 - `async_rl.sampler.name`: `in_order`, `ready_first`, or `windowed`. `in_order` charges filtered replacements to the stamped step; `ready_first` charges the step currently being assembled. `windowed` uses later ordinary dispatches instead of a filtering spare pool and closes its final step on the groups left, subject to the train-or-skip batch floor. A `custom` sampler must declare the boolean class attribute `requires_single_weight_batch = False` and implement `TransactionalAdmissionSampler` so the pump can refill prompts during admission waits. It must declare the drop-accounting members (`uses_pooled_replacements`, `closes_short_at_exhaustion`, `requires_shortfall_reconciliation`, `charge_step_for_lost_group`); setup rejects a custom sampler that omits any. Setup rejects policies requiring a complete single-weight batch, including `weight_fifo` loaded through a custom class path or subclass: a replacement may land in a newer weight-version bucket and leave the oldest bucket permanently short. Nonzero rollout-failure drop budgets use the same selection requirement check.
 - `grpo.num_generations_per_prompt >= 2`.
 
@@ -393,11 +395,12 @@ Expect fewer training steps than `grpo.max_num_steps`. `in_order` and `ready_fir
 
 | Metric | Meaning |
 | --- | --- |
-| `unfiltered_reward` | Mean reward over every generated group, kept or dropped; the progress signal to watch under dynamic sampling. |
+| `unfiltered_reward` | Mean reward over generated groups with usable judgments, including zero-variance groups; the progress signal to watch under dynamic sampling. |
 | `first_attempt_reward` | Mean reward over each slot's first attempt only (replacements excluded). |
 | `generated_prompt_groups` | Groups generated for the step, including dropped ones. |
 | `zero_variance_prompt_groups` / `zero_variance_fraction` | Count and fraction of generated groups whose participating rewards carry no signal: zero or one participating reward, or all participating rewards equal. |
-| `rollout/zero_variance_groups_total` | Running total of dropped groups. |
+| `rollout/zero_variance_groups_total` | Running total of groups dropped for zero variance. |
+| `failed_judge_prompt_groups` / `rollout/failed_judge_groups_total` | Step and running counts of groups rejected for a missing judgment or environment mask. These groups count toward generated groups but do not contribute placeholder scores to the reward means. |
 
 The reward totals are kept in memory only, so after a checkpoint resume the in-flight step's reward metrics cover just the groups generated after the resume.
 

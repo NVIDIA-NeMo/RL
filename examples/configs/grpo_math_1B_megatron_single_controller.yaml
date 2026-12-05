@@ -72,6 +72,9 @@ async_rl:
     # microbatch token budget.
     seqlens: null
 
+  # GRPO dynamic sampling with Gym: replace a group with any ungraded or masked sibling.
+  exclude_failed_judge_groups: false
+
   # ── Resiliency ─────────────────────────────────────────────────────────────
   # What happens to a prompt whose rollout fails. Infrastructure failures are
   # re-dispatched (the retry re-enters shard selection, so it lands elsewhere);

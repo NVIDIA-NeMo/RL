@@ -34,6 +34,18 @@ def mask_sample_flagged(extra: dict[str, Any] | None) -> bool:
     )
 
 
+def inconclusive_judgment(extra: dict[str, Any] | None) -> bool:
+    """Read Gym's explicit validity signals, including an honored environment mask."""
+    if extra is None:
+        return False
+    return (
+        extra.get("evaluation_completed") is False
+        or extra.get("verdict") == "unresolved"
+        or extra.get("_ng_failure_class") == "judge_failed"
+        or mask_sample_flagged(extra)
+    )
+
+
 def rewards_carry_no_signal(rewards: Sequence[float]) -> bool:
     """Whether a group's voting rewards leave every row zero advantage.
 
@@ -167,6 +179,7 @@ class StepRewardStats:
 
     groups: int = 0
     zero_variance_groups: int = 0
+    failed_judge_groups: int = 0
     reward_sum: float = 0.0
     samples: int = 0
     # First attempts only: the prompts originally scheduled, not their replacements.
@@ -177,7 +190,7 @@ class StepRewardStats:
 def record_group_rewards(
     step_rewards: dict[int, StepRewardStats],
     target_step: Optional[int],
-    rewards: Sequence[float],
+    rewards: Sequence[float] | None,
     *,
     replacement_index: int,
     zero_variance: bool,
@@ -187,19 +200,22 @@ def record_group_rewards(
     Args:
         target_step: Step the group was stamped for. ``None`` (sampler does not
             stamp steps) means there is nothing to report against, so skip.
-        rewards: Every row's reward, voting or not. ``unfiltered_reward`` is the
-            pre-filter progress signal, so it averages the whole group.
+        rewards: All rows' rewards, including non-voters. A rejected judgment
+            has no measured rewards (None) but still counts as a generated group.
         replacement_index: 0 for the originally scheduled prompt, N for its N-th
             replacement.
         zero_variance: Whether the group's *voting* rewards carry no signal.
             Passed in rather than recomputed here, so the count cannot disagree
             with the decision the filter actually made on the same group.
     """
-    if target_step is None or not rewards:
+    if target_step is None or (rewards is not None and not rewards):
         return
     tally = step_rewards.setdefault(target_step, StepRewardStats())
-    total = float(sum(rewards))
     tally.groups += 1
+    if rewards is None:
+        tally.failed_judge_groups += 1
+        return
+    total = float(sum(rewards))
     tally.zero_variance_groups += int(zero_variance)
     tally.reward_sum += total
     tally.samples += len(rewards)
@@ -218,7 +234,7 @@ def drain_step_reward_metrics(
     differ from the step that trained on them.
 
     Returns:
-        ``unfiltered_reward`` (mean over every generated group, kept or dropped),
+        ``unfiltered_reward`` (mean over groups with usable judgments, including zero-variance groups),
         ``first_attempt_reward`` (same, but first attempts only),
         ``generated_prompt_groups``, ``zero_variance_prompt_groups`` and
         ``zero_variance_fraction``. Empty if nothing was generated for the step.
@@ -230,11 +246,13 @@ def drain_step_reward_metrics(
     if tally is None or not tally.groups:
         return {}
     metrics = {
-        "unfiltered_reward": tally.reward_sum / tally.samples,
+        "failed_judge_prompt_groups": float(tally.failed_judge_groups),
         "generated_prompt_groups": float(tally.groups),
         "zero_variance_prompt_groups": float(tally.zero_variance_groups),
         "zero_variance_fraction": tally.zero_variance_groups / tally.groups,
     }
+    if tally.samples:
+        metrics["unfiltered_reward"] = tally.reward_sum / tally.samples
     if tally.first_attempt_samples:
         metrics["first_attempt_reward"] = (
             tally.first_attempt_reward_sum / tally.first_attempt_samples
