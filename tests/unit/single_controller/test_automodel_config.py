@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from omegaconf import OmegaConf
 
+from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     _validate_automodel_single_controller_config,
@@ -90,9 +91,8 @@ def test_unsupported(config, path, value):
 
 
 def test_ppo_unsupported(config):
-    config["ppo"] = config.pop("grpo")
-    # PPO estimators are gae/raw_reward; the GRPO exemplar's estimator does not parse.
-    config["ppo"].pop("adv_estimator")
+    config.pop("grpo")
+    config["ppo"] = PPOConfig()
     with pytest.raises(ValueError, match="Unsupported: ppo"):
         _validate_automodel_single_controller_config(MasterConfig(**config))
 
