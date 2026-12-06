@@ -1031,34 +1031,6 @@ def test_forest_ppo_whitening_excludes_masked_rows_and_execution_padding() -> No
     assert data["advantages"][2:].count_nonzero() == 0
 
 
-def test_forest_ppo_normalize_over_all_rows_excludes_execution_padding() -> None:
-    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
-    data = _with_values(data, seed=1)
-    data["mask_sample"][2] = True  # slot 1 trains nothing but still whitens.
-    # Live padding tokens and a huge reward would dominate any statistic.
-    data["token_mask"][-1] = torch.tensor([0.0, 1.0, 1.0])
-    inputs = data.clone()
-    results = {}
-    for normalize_over in ("kept_rows", "all_rows"):
-        data = inputs.clone()
-        ctrl = _ppo_controller(meta, data, normalize_over=normalize_over)
-        asyncio.run(ctrl._advantage_stage(meta))
-        results[normalize_over] = data["advantages"].clone()
-    keep = torch.tensor([1.0, 1.0, 0.0, 0.0])
-    real = torch.tensor([1.0, 1.0, 1.0, 0.0]).unsqueeze(-1)
-    estimator = ctrl._advantage_estimator
-    expected, _ = estimator.compute_advantage(
-        prompt_ids=None,
-        rewards=inputs["total_reward"].float(),
-        mask=inputs["token_mask"] * real,
-        values=inputs["values"],
-    )
-    expected = expected * inputs["token_mask"] * keep.unsqueeze(-1)
-    torch.testing.assert_close(results["all_rows"], expected)
-    assert not torch.allclose(results["all_rows"], results["kept_rows"])
-    assert results["all_rows"][2:].count_nonzero() == 0
-
-
 def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
     """Dataset loss weights reach GAE through the mask; the stage must not reapply them."""
     data = TensorDict(
@@ -1288,11 +1260,11 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
     assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
 
 
-def _with_failure_scope(ctrl, scope: str, *, retried_roots: bool = False):
+def _with_failure_scope(ctrl, scope: str, *, uncontinued_roots: bool = False):
     ctrl._advantage_stage_config = replace(
         ctrl._advantage_stage_config,
         owner_failure_scope=scope,
-        finalizer_masks_rows=scope == "row" or retried_roots,
+        finalizer_masks_rows=scope == "row" or uncontinued_roots,
     )
     ctrl._advantage_computer = AdvantageComputer(
         ctrl._dp_client,
@@ -1322,7 +1294,7 @@ def test_overlong_filter_flag_is_respected_for_all_owner_segments(filtering, sco
 def test_finalizer_masked_rows_stay_masked_without_failing_their_owner(scope):
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
     data["sample_mask"][1] = 0  # A retried root the finalizer masked.
-    ctrl = _with_failure_scope(_controller(meta, data), scope, retried_roots=True)
+    ctrl = _with_failure_scope(_controller(meta, data), scope, uncontinued_roots=True)
     asyncio.run(ctrl._advantage_stage(meta))
     assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0]
     expected = torch.tensor([-0.5, 0.0, 0.5])

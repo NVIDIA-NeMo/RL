@@ -1792,7 +1792,7 @@ class TestAgentOverrides:
     [
         ({}, False),
         ({"owner_failure_scope": "row"}, True),
-        ({"mask_retried_roots": True}, True),
+        ({"mask_uncontinued_roots": True}, True),
     ],
 )
 def test_finalizer_masks_rows_follows_row_masking_options(

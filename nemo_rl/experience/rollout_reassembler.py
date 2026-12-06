@@ -71,6 +71,7 @@ from nemo_rl.data_plane.tq_token_sink import (
     TQTokenSink,
     TQTokenSource,
 )
+from nemo_rl.environments.call_selection import LENGTH_FINISH_REASONS
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.payload import pack_payload
 from nemo_rl.experience.reward_penalties import (
@@ -148,6 +149,7 @@ class FinalizedRollout:
     # ``incomplete_reason`` is ``max_output_tokens``), whether or not the row
     # fills max_seq_len.
     stopped_at_output_cap: bool = False
+    loss_masked: bool = False
 
 
 @dataclass(frozen=True)
@@ -196,6 +198,7 @@ class _LogicalRows:
     truncated: list[bool]
     valid_owner_count: int
     dropped_by_cap: int = 0
+    owner_truncated: dict[int, bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -402,7 +405,7 @@ def _masked_segment(
     )
 
 
-def _retried_root_rows(
+def _uncontinued_root_rows(
     rows: list[FinalizedRollout], rows_ok: list[bool], scored_call: str
 ) -> set[int]:
     """Rows of uncontinued roots whose prompt also started a continued root.
@@ -475,13 +478,13 @@ class RolloutReassembler:
         stamp_agent_names: bool = False,
         forest_penalty_scope: Literal["scored_segment", "all_segments"] | None = None,
         owner_failure_scope: Literal["owner", "row"] = "owner",
-        mask_retried_roots: bool = False,
+        mask_uncontinued_roots: bool = False,
     ) -> None:
         self._reward_penalty_config = reward_penalty_config
         self._forest_penalty_scope = forest_penalty_scope
-        # token_capture.forest.owner_failure_scope and mask_retried_roots.
+        # token_capture.forest.owner_failure_scope and mask_uncontinued_roots.
         self._owner_failure_scope = owner_failure_scope
-        self._mask_retried_roots = mask_retried_roots
+        self._mask_uncontinued_roots = mask_uncontinued_roots
         # grpo.agent_overrides: stamp each published row's tag with its group's
         # NeMo-Gym agent so the advantage stage can apply per-agent settings.
         self._stamp_agent_names = bool(stamp_agent_names)
@@ -1203,11 +1206,14 @@ class RolloutReassembler:
         if logical is None:
             reward_rows = [(index, index, row) for index, row in enumerate(rows)]
         else:
-            reward_rows = [
-                (index, tag["logical_slot"], row)
-                for index, (tag, row) in enumerate(zip(logical.tags, rows, strict=True))
-                if tag["segment_index"] == 0
-            ]
+            reward_rows = []
+            seen_slots: set[int] = set()
+            for index, (tag, row) in enumerate(zip(logical.tags, rows, strict=True)):
+                slot = tag["logical_slot"]
+                if not row.valid or row.loss_masked or slot in seen_slots:
+                    continue
+                reward_rows.append((index, slot, row))
+                seen_slots.add(slot)
         reward_observations = [
             FinalizedReward(
                 canonical_sample_ids[slot],
@@ -1224,6 +1230,10 @@ class RolloutReassembler:
         # termination rates like the penalty counts; receipt-side rates only
         # saw a placeholder truncated=False.
         truncated_flags = self._truncated_flags(rows, logical)
+        if logical is not None:
+            truncated_flags = [
+                logical.owner_truncated[tag["logical_slot"]] for tag in logical.tags
+            ]
         reward_mask_sample = [
             mask_sample[index] for index, _, row in reward_rows if row.valid
         ]
@@ -1447,7 +1457,7 @@ class RolloutReassembler:
             logprobs[i, :length] = torch.tensor(row.logprobs, dtype=torch.float32)
             sample_mask[i] = (
                 0.0
-                if infra_failure is not None and infra_failure[i]
+                if row.loss_masked or (infra_failure is not None and infra_failure[i])
                 else float(loss_multiplier)
             )
             if sampler_topk_token_ids is not None:
@@ -1774,7 +1784,10 @@ class RolloutReassembler:
                         action_flags=tuple(
                             flags_by_call[record.model_call_id] for record in chain
                         ),
-                        truncated=selection.truncated,
+                        truncated=any(
+                            record.finish_reason in LENGTH_FINISH_REASONS
+                            for record in chain
+                        ),
                     )
                 )
             max_rows = selection.max_rows_per_rollout
@@ -1953,7 +1966,7 @@ class RolloutReassembler:
                 parsed_receipts.append(parsed)
             prepared.dropped_by_cap += len(dropped_segments[slot])
             dropped_checked: list[FinalizedRollout] = []
-            if check_dropped:
+            if check_dropped or self._mask_uncontinued_roots:
                 for segment in dropped_segments[slot]:
                     row = self.finalize_rollout(
                         rollout_ids[slot],
@@ -1973,9 +1986,7 @@ class RolloutReassembler:
                     for ok, row in zip(rows_ok, rebuilt, strict=True)
                 )
             else:
-                owner_valid = all(rows_ok)
-            # A dropped row that fails verification masks the owner either way.
-            owner_valid = owner_valid and all(row.valid for row in dropped_checked)
+                owner_valid = all(rows_ok) and all(row.valid for row in dropped_checked)
 
             first = rebuilt[0]
             parsed = parsed_receipts[0]
@@ -2037,12 +2048,20 @@ class RolloutReassembler:
                     for index, ok in enumerate(rows_ok)
                     if not ok
                 }
-                if self._mask_retried_roots:
-                    for index in _retried_root_rows(rebuilt, rows_ok, scored_call):
-                        masked.setdefault(index, "retried_root")
+                uncontinued = (
+                    _uncontinued_root_rows(
+                        rebuilt + dropped_checked,
+                        rows_ok + [row.valid for row in dropped_checked],
+                        scored_call,
+                    )
+                    if self._mask_uncontinued_roots
+                    else set()
+                )
                 checked = [
-                    row for index, row in enumerate(rebuilt) if index not in masked
-                ] + dropped_checked
+                    row
+                    for index, row in enumerate(rebuilt + dropped_checked)
+                    if row.valid and index not in masked and index not in uncontinued
+                ]
                 owner_reward, owner_counts = (
                     reward_row.reward,
                     reward_row.penalty_counts,
@@ -2064,6 +2083,7 @@ class RolloutReassembler:
                         row,
                         reward=owner_reward,
                         penalty_counts=owner_counts if row is reward_row else {},
+                        loss_masked=index in uncontinued,
                     )
                     for index, row in enumerate(rebuilt)
                 ]
@@ -2102,7 +2122,16 @@ class RolloutReassembler:
                 prepared.prompt_ids.append(original_prompt)
                 prepared.mask_sample.append(owner_mask)
                 prepared.truncated.append(
-                    any(segment.truncated for segment in segments)
+                    segment.truncated
+                    if self._owner_failure_scope == "row"
+                    else any(
+                        candidate.truncated
+                        for candidate in segments + dropped_segments[slot]
+                    )
+                )
+                prepared.owner_truncated[slot] = any(
+                    candidate.truncated
+                    for candidate in segments + dropped_segments[slot]
                 )
                 prepared.tags.append(
                     asdict(

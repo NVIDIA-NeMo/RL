@@ -331,7 +331,7 @@ token_capture:
     # unless it holds the scored call).
     owner_failure_scope: owner
     # Mask an uncontinued root when a continued root started from the same prompt.
-    mask_retried_roots: false
+    mask_uncontinued_roots: false
   staging_partition: rollout_staging
 
 # Target recovery boundary for unfinished token-capture groups. "prefix" also

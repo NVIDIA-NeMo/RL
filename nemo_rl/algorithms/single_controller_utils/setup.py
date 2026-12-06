@@ -2859,9 +2859,9 @@ def setup_single_controller(
                         if token_capture_cfg.forest.enabled
                         else "owner"
                     ),
-                    mask_retried_roots=(
+                    mask_uncontinued_roots=(
                         token_capture_cfg.forest.enabled
-                        and token_capture_cfg.forest.mask_retried_roots
+                        and token_capture_cfg.forest.mask_uncontinued_roots
                     ),
                     effort_config=_get_effort_config(
                         cast(GRPOMasterConfig, master_config)

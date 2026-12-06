@@ -111,21 +111,6 @@ class GAEConfig(BaseModel, extra="allow"):
     gae_lambda_policy: Optional[float] = None
     # Length-adaptive λ_policy = 1 - 1/(α·l). 0 = disabled.
     length_adaptive_alpha: float = 0.0
-    # Rows whose response tokens GAE runs and whitens over. "kept_rows": only
-    # rows that train. "all_rows": also real rows excluded from the loss by
-    # sample_mask, which still never train; Forest execution padding is excluded.
-    normalize_over: Literal["kept_rows", "all_rows"] = "kept_rows"
-
-    @model_validator(mode="after")
-    def validate_whitening_population(self) -> "GAEConfig":
-        if self.normalize_over == "all_rows" and self.name != "gae":
-            raise ValueError("normalize_over=all_rows requires name=gae")
-        # normalize_over only picks the whitening population.
-        if self.normalize_over == "all_rows" and not self.normalize_advantages:
-            raise ValueError(
-                "normalize_over=all_rows requires normalize_advantages=true"
-            )
-        return self
 
 
 class AdvantageEstimator(ABC):

@@ -751,7 +751,7 @@ class ForestConfig(BaseModel, extra="allow"):
     owner_failure_scope: Literal["owner", "row"] = "owner"
     # Mask a root segment that was never continued when another root started
     # from the same prompt tokens and was continued (a retried first request).
-    mask_retried_roots: bool = False
+    mask_uncontinued_roots: bool = False
 
     @field_validator("selection_policy")
     @classmethod

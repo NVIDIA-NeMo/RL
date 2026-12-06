@@ -39,7 +39,6 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 import torch
 
 from nemo_rl.algorithms.advantage_estimator import (
-    GAEConfig,
     GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
     create_advantage_estimator,
@@ -210,7 +209,7 @@ class AdvantageStageConfig:
     # token_capture.forest.owner_failure_scope; only Forest batches read it.
     owner_failure_scope: Literal["owner", "row"] = "owner"
     # Whether the finalizer may mask single rows of a valid owner (row scope or
-    # token_capture.forest.mask_retried_roots); otherwise any masked row voids
+    # token_capture.forest.mask_uncontinued_roots); otherwise any masked row voids
     # its owner.
     finalizer_masks_rows: bool = False
 
@@ -272,7 +271,7 @@ class AdvantageStageConfig:
             debug_writer=master_config.async_rl.debug_writer,
             owner_failure_scope=owner_failure_scope,
             finalizer_masks_rows=forest.enabled
-            and (owner_failure_scope == "row" or forest.mask_retried_roots),
+            and (owner_failure_scope == "row" or forest.mask_uncontinued_roots),
         )
 
     def input_fields(self) -> list[str]:
@@ -741,21 +740,6 @@ class AdvantageComputer:
         if cfg.is_ppo:
             kwargs["values"] = tensor_field(data, adv_cfg.values_field)
 
-        # Tokens GAE runs and whitens over; advantages are zeroed outside mask.
-        gae_mask = mask
-        if (
-            cfg.is_ppo
-            and isinstance(cfg.algo.adv_estimator, GAEConfig)
-            and cfg.algo.adv_estimator.normalize_over == "all_rows"
-        ):
-            # Every real row's response tokens, including rows the loss masks;
-            # Forest execution padding has no owner and stays out.
-            real_rows = (
-                (owner_batch.row_owner >= 0).to(token_mask.dtype)
-                if owner_batch is not None
-                else torch.ones_like(final_sample_mask)
-            )
-            gae_mask = token_mask * real_rows.unsqueeze(-1)
         # Training predicts token t from position t - 1, so token_mask[:, 1:]
         # is the exact mask used when global_valid_toks and the loss are built.
         has_valid_training_tokens = bool(mask[:, 1:].bool().any().item())
@@ -805,7 +789,7 @@ class AdvantageComputer:
             result = self._advantage_estimator.compute_advantage(
                 prompt_ids=prompt_ids,
                 rewards=rewards,
-                mask=gae_mask,
+                mask=mask,
                 repeated_batch=repeated_batch,
                 valid_mask=advantage_valid_mask,
                 normalization_mask=token_mask * advantage_valid_mask.unsqueeze(-1),
@@ -813,9 +797,6 @@ class AdvantageComputer:
             )
             if cfg.is_ppo:
                 advantages, returns = result
-                # GAE may run over more rows than train (normalize_over); only
-                # the tokens inside mask keep an advantage.
-                advantages = torch.where(mask.bool(), advantages, 0.0)
             else:
                 advantages = result
         else:

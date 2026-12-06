@@ -4483,7 +4483,7 @@ def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None
             enabled=True,
             penalty_scope="all_segments",
             owner_failure_scope="row",
-            mask_retried_roots=True,
+            mask_uncontinued_roots=True,
         ),
     )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
@@ -4507,7 +4507,7 @@ def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None
     finalizer_config = create_finalizers.call_args.args[1]
     assert finalizer_config.forest_penalty_scope == "all_segments"
     assert finalizer_config.owner_failure_scope == "row"
-    assert finalizer_config.mask_retried_roots
+    assert finalizer_config.mask_uncontinued_roots
 
 
 def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
