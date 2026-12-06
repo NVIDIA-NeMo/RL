@@ -1662,6 +1662,50 @@ class TestAsyncTrajectoryCollector:
         )
         assert collector._prepared_rollout is None
 
+    @pytest.mark.parametrize(
+        ("use_nemo_gym", "deduplicate", "prepares"),
+        [
+            (False, False, True),
+            (False, True, True),
+            (True, False, True),
+            (True, True, False),
+        ],
+    )
+    def test_prepare_next_batch_leaves_deduplicated_nemo_gym_media_to_dispatch(
+        self, monkeypatch, use_nemo_gym, deduplicate, prepares
+    ):
+        """Rows of a NeMo-Gym batch with deduplicated media are built at dispatch.
+
+        _process_batch attaches their image payloads before it repeats them, so
+        rows prepared earlier would go out without images.
+        """
+        monkeypatch.setattr(
+            trajectory_collector_mod, "should_use_nemo_gym", lambda cfg: use_nemo_gym
+        )
+        collector = self.create_local_collector()
+        collector._deduplicate_multimodal_data = deduplicate
+        batch = self.create_mock_batch(size=2)
+        collector._pending_batch = batch
+        repeat_calls = []
+        real_repeat = BatchedDataDict.repeat_interleave
+
+        def _recording_repeat(self, num_repeats, **kwargs):
+            repeat_calls.append(kwargs)
+            return real_repeat(self, num_repeats, **kwargs)
+
+        monkeypatch.setattr(BatchedDataDict, "repeat_interleave", _recording_repeat)
+
+        assert collector._prepare_next_batch(iter([])) is True
+
+        if prepares:
+            source, rows = collector._prepared_rollout
+            assert source is batch
+            assert rows.size == batch.size * collector._num_generations_per_prompt
+            assert repeat_calls == [{"share_immutable_media": deduplicate}]
+        else:
+            assert collector._prepared_rollout is None
+            assert repeat_calls == []
+
     def test_process_batch_returns_whole_batch_when_no_target_free(self):
         """No reservable target: the untouched batch comes back for retry."""
         collector = self.create_local_collector()
