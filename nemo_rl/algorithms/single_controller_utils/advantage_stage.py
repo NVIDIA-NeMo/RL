@@ -715,6 +715,15 @@ class AdvantageComputer:
         if cfg.is_ppo:
             kwargs["values"] = tensor_field(data, adv_cfg.values_field)
 
+        gae_mask = mask
+        if cfg.is_ppo and cfg.algo.masked_reward_policy == "include":
+            real_rows = (
+                (owner_batch.row_owner >= 0).to(token_mask.dtype)
+                if owner_batch is not None
+                else torch.ones_like(final_sample_mask)
+            )
+            gae_mask = token_mask * real_rows.unsqueeze(-1)
+
         # Training predicts token t from position t - 1, so token_mask[:, 1:]
         # is the exact mask used when global_valid_toks and the loss are built.
         has_valid_training_tokens = bool(mask[:, 1:].bool().any().item())
@@ -764,7 +773,7 @@ class AdvantageComputer:
             result = self._advantage_estimator.compute_advantage(
                 prompt_ids=prompt_ids,
                 rewards=rewards,
-                mask=mask,
+                mask=gae_mask,
                 repeated_batch=repeated_batch,
                 valid_mask=advantage_valid_mask,
                 normalization_mask=token_mask * advantage_valid_mask.unsqueeze(-1),
@@ -772,6 +781,7 @@ class AdvantageComputer:
             )
             if cfg.is_ppo:
                 advantages, returns = result
+                advantages = torch.where(mask.bool(), advantages, 0.0)
             else:
                 advantages = result
         else:

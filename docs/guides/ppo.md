@@ -178,6 +178,14 @@ While GAE is the default for PPO, the implementation also supports running witho
 
 - **`"raw_reward"`**: Raw reward as advantage (no value model, no baselines)
 
+### Masked Rows in SingleController Whitening
+
+| Key | Values | Behavior |
+| --- | --- | --- |
+| `ppo.masked_reward_policy` | `exclude` (default), `include` | `exclude` retains existing GAE and whitening over loss-bearing rows. `include` also computes GAE and whitening over verified response tokens in real, loss-masked rows; execution padding stays excluded. |
+
+Loss masks are unchanged: included rows still contribute no policy or critic loss. `include` requires GAE with advantage normalization and the SingleController PPO entrypoint. This uses GRPO's `masked_reward_policy` naming, but PPO computes per-token GAE statistics rather than a group reward baseline. PPO does not support `exclude_infra` in this version.
+
 ## PPO Training Loop
 
 The PPO training loop, [ppo_train](../../nemo_rl/algorithms/ppo.py), follows this sequence each step:
