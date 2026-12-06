@@ -236,6 +236,10 @@ For AGA training, retain `"stop_job"`, `kv_lease_verification=true`, and
 disabled verification in stop-job mode. Increasing the lease does not replace
 validity checking. The check does not wait for NaN logprobs or garbled output.
 
+Stop-job mode also rejects `kv_connector_extra_config.bidirectional_kv_xfer=true` at startup; omitted bidirectional mode remains false.
+Nonce verification covers prefill-to-decode pulls only. Turn-2 decode-to-prefill readback retains its existing timestamp guard and is available only under the explicit request-level diagnostic policy.
+This avoids treating normal expiry of a decoder's optional retained cache as a fatal handoff failure.
+
 Every actual P/D worker, including TP processes inside containers and frozen
 Ray environments, must inherit the current numeric `SLURM_JOB_ID` and have a
 working Slurm `scancel` client in `PATH`, with access to the cluster controller
@@ -264,6 +268,9 @@ current Slurm job, not only a request or worker. If the cancellation command
 fails or times out after ten seconds, the worker still raises and explicitly
 instructs the operator to terminate the allocation manually; cancellation is
 not reported as successful. No automatic retry or resubmission is performed.
+
+Failures logged in asynchronous handshake callbacks are queued for worker polling, where the node report, cancellation request, and exception run on the polling thread.
+The callback can still mark its request failed; a Future cannot swallow the fatal polling exception if cancellation fails or times out.
 
 For controlled request-level recovery experiments only, set
 `kv_connector_extra_config.kv_failure_action="fail_request"`. Then the decode

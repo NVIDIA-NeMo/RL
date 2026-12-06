@@ -2,18 +2,18 @@
   "upstream_pr": "https://github.com/vllm-project/vllm/pull/62065",
   "upstream_head": "03b2648165d24128611cd15818f4ecf51c0a0205",
   "qualified_version": "0.30.0+g116da885561b.cu132",
-  "patch_sha256": "afb1077af21483929b968d70676d6ec1cb06dcd9adbd9c53adab53b84f9ed4f5",
+  "patch_sha256": "26af88e47e524ecf0c20c859f5b3edb89e9432ca2b1e326a42cc63e8b8c085e3",
   "backport_wire_version": 15062066,
   "files": [
     {
       "path": "distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py",
       "original_sha256": "84298fe8617a72fc538847e344f145d222fa6fabc4a8d4a87b6337582a665be3",
-      "patched_sha256": "aa5fd0542915ef8f317b799420e1564dc20ebc53c29ce895ff372e996c18d9e1"
+      "patched_sha256": "61ca458e42c56ba532c760c585f228e42407276d98df1787e950d52b627f89aa"
     },
     {
       "path": "distributed/kv_transfer/kv_connector/v1/nixl/job_failure.py",
       "original_sha256": null,
-      "patched_sha256": "13c0e093a2ad01dd757c3023b98385b3558b7cdb90c61f75bdd863a2cbd14609"
+      "patched_sha256": "f0a5aed690585a00d3cf878cb46517c8d8513509924802b1859d156f22035375"
     },
     {
       "path": "distributed/kv_transfer/kv_connector/v1/nixl/lease_slots.py",

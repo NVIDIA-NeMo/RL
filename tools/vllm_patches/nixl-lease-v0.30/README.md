@@ -31,6 +31,9 @@ KV transfer errors and lease failures log node/engine/rank/request context,
 request cancellation of the current Slurm job, and raise before request-level
 recovery. Startup requires a numeric current `SLURM_JOB_ID`, an available
 `scancel` client, lease verification, and `kv_load_failure_policy="fail"`.
+Stop-job mode rejects `bidirectional_kv_xfer=true` at initialization, after the existing mode flag is read.
+Nonce verification covers prefill-to-decode only; turn-2 readback uses its existing timestamp guard under the explicit request-level diagnostic policy.
+Asynchronous handshake errors reach worker polling through a thread-safe queue so fatal errors are raised outside Future callbacks, including when cancellation fails.
 The log asks operators to "please report to AGA support team"; no Slack
 messages are sent. Explicit `kv_failure_action="fail_request"` retains the
 historically qualified fail/recompute path for controlled diagnostics.

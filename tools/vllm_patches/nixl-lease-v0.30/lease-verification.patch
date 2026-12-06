@@ -1,5 +1,5 @@
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
-index 0f13a26..1501df1 100644
+index 0f13a26..5de4bcd 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
 @@ -22,7 +22,6 @@ import numpy as np
@@ -42,22 +42,30 @@ index 0f13a26..1501df1 100644
      def _compute_desc_ids(
          self,
          block_ids: BlockIds,
-@@ -527,6 +544,14 @@ class NixlBaseConnectorWorker:
+@@ -527,6 +544,7 @@ class NixlBaseConnectorWorker:
          if vllm_config.kv_transfer_config is None:
              raise ValueError("kv_transfer_config must be set for NixlConnector")
          self.kv_transfer_config = vllm_config.kv_transfer_config
++        self._remote_node_names: dict[EngineId, dict[int, str]] = defaultdict(dict)
+ 
+         self.nixl_backends = vllm_config.kv_transfer_config.get_from_extra_config(
+             "backends", ["UCX"]
+@@ -542,6 +560,14 @@ class NixlBaseConnectorWorker:
+                 "bidirectional_kv_xfer", False
+             )
+         )
 +        self._kv_failure_policy = KVFailurePolicy.create(
 +            self.kv_transfer_config.get_from_extra_config(
 +                "kv_failure_action", DEFAULT_KV_FAILURE_ACTION
 +            ),
 +            load_failure_policy=self.kv_transfer_config.kv_load_failure_policy,
 +            lease_verification=lease_verification_enabled(vllm_config),
++            bidirectional=self._bidirectional_kv_xfer_enabled,
 +        )
-+        self._remote_node_names: dict[EngineId, dict[int, str]] = defaultdict(dict)
  
-         self.nixl_backends = vllm_config.kv_transfer_config.get_from_extra_config(
-             "backends", ["UCX"]
-@@ -818,6 +843,7 @@ class NixlBaseConnectorWorker:
+         self.kv_cache_config = kv_cache_config
+         transfer_block_sizes = [
+@@ -818,6 +844,7 @@ class NixlBaseConnectorWorker:
          self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
          self._recv_failures: set[ReqId] = set()
          self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
@@ -65,15 +73,24 @@ index 0f13a26..1501df1 100644
  
          # Handshake metadata of this worker for NIXL transfers.
          self.xfer_handshake_metadata: NixlHandshakePayload | None = None
-@@ -1251,6 +1277,7 @@ class NixlBaseConnectorWorker:
+@@ -1251,6 +1278,16 @@ class NixlBaseConnectorWorker:
              exc_info=error is not None,
              stacklevel=2,
          )
-+        self._stop_on_kv_failure(req_id, reason=failure_type, meta=meta)
++        self._kv_failure_policy.defer_failure(
++            reason=failure_type,
++            context={
++                **context,
++                "tp_rank": self.tp_rank,
++                "remote_nodes_by_tp_rank": self._remote_node_names.get(
++                    context.get("remote_engine_id"), {}
++                ).copy(),
++            },
++        )
  
      def _ensure_handshake(
          self,
-@@ -1742,6 +1769,8 @@ class NixlBaseConnectorWorker:
+@@ -1742,6 +1779,8 @@ class NixlBaseConnectorWorker:
              descs = self.nixl_wrapper.get_reg_descs(ranges_for_mem_type, mem_type)
              self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
              self._registered_descs.append(descs)
@@ -82,7 +99,7 @@ index 0f13a26..1501df1 100644
  
          self.device_kv_caches = kv_caches
          self.dst_num_blocks[self.engine_id] = self.num_blocks
-@@ -1770,6 +1799,7 @@ class NixlBaseConnectorWorker:
+@@ -1770,6 +1809,7 @@ class NixlBaseConnectorWorker:
          self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
              self.register_local_xfer_handler(self.block_size)
          )
@@ -90,7 +107,7 @@ index 0f13a26..1501df1 100644
  
          # After KV Caches registered, listen for new connections.
          agent_metadata = NixlAgentMetadata(
-@@ -1796,6 +1826,11 @@ class NixlBaseConnectorWorker:
+@@ -1796,6 +1836,11 @@ class NixlBaseConnectorWorker:
              dcp_size=self.dcp_size,
              pcp_size=self.pcp_size,
              region_members=self.region_members,
@@ -102,7 +119,7 @@ index 0f13a26..1501df1 100644
          )
          # Wrap metadata in payload with hash for defensive decoding
          assert self.compat_hash is not None
-@@ -1805,6 +1840,41 @@ class NixlBaseConnectorWorker:
+@@ -1805,6 +1850,41 @@ class NixlBaseConnectorWorker:
              agent_metadata_bytes=encoder.encode(agent_metadata),
          )
  
@@ -144,7 +161,7 @@ index 0f13a26..1501df1 100644
      def _build_mamba_local(self, base_addresses: list[int]) -> np.ndarray:
          """Build desc regions (conv sub-projections + ssm) per layer for
          local mamba blocks with DS conv layout, as an Nx3 uint64 array.
-@@ -2384,7 +2454,22 @@ class NixlBaseConnectorWorker:
+@@ -2384,7 +2464,22 @@ class NixlBaseConnectorWorker:
          self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
              self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
          )
@@ -167,7 +184,13 @@ index 0f13a26..1501df1 100644
          return remote_agent_name
  
      def _validate_remote_agent_handshake(
-@@ -2822,6 +2907,7 @@ class NixlBaseConnectorWorker:
+@@ -2817,11 +2912,13 @@ class NixlBaseConnectorWorker:
+         The scheduler process (via the MultiprocExecutor) will use this output
+         to track which workers are done.
+         """
++        self._kv_failure_policy.raise_pending_failure()
+         assert self.transfer_topo is not None
+         done_sending = self._get_new_notifs()
          done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
          if newly_failed:
              self._recv_failures.update(newly_failed)
@@ -175,7 +198,7 @@ index 0f13a26..1501df1 100644
  
          done_sending.update(self._replicated_pcp_done_sending)
          self._replicated_pcp_done_sending.clear()
-@@ -2870,6 +2956,8 @@ class NixlBaseConnectorWorker:
+@@ -2870,6 +2967,8 @@ class NixlBaseConnectorWorker:
              # Skip KV sync and post-processing for failed requests
              if req_id in failed_recv_reqs:
                  self._pending_recv_notifs.pop(req_id, None)
@@ -184,7 +207,7 @@ index 0f13a26..1501df1 100644
                  # TODO (NickLucche) handle failed transfer for HMA.
                  if not self._is_hma_required:
                      self._invalid_block_ids.put(set(meta.local_block_ids[0]))
-@@ -2958,9 +3046,13 @@ class NixlBaseConnectorWorker:
+@@ -2958,9 +3057,13 @@ class NixlBaseConnectorWorker:
                  req_id,
                  count,
              )
@@ -198,7 +221,7 @@ index 0f13a26..1501df1 100644
  
          return KVConnectorTransferResults(
              finished_sending=done_sending,
-@@ -2988,6 +3080,60 @@ class NixlBaseConnectorWorker:
+@@ -2988,6 +3091,60 @@ class NixlBaseConnectorWorker:
          """
          raise NotImplementedError
  
@@ -259,7 +282,7 @@ index 0f13a26..1501df1 100644
      def _handle_heartbeat(self, payload: str) -> None:
          """Extend leases for requests referenced in a heartbeat.
  
-@@ -3097,6 +3243,7 @@ class NixlBaseConnectorWorker:
+@@ -3097,6 +3254,7 @@ class NixlBaseConnectorWorker:
                  transport failures) pass False.
  
          """
@@ -267,7 +290,7 @@ index 0f13a26..1501df1 100644
          if record_failed_transfer:
              self.xfer_stats.record_failed_transfer()
          if failed_req_ids is not None:
-@@ -3515,12 +3662,15 @@ class NixlBaseConnectorWorker:
+@@ -3515,12 +3673,15 @@ class NixlBaseConnectorWorker:
          it runs, so a transfer that outlives the TTL leaves its engine looking
          idle. A peer that has lost its NIC holds one indefinitely.
          """
@@ -284,7 +307,7 @@ index 0f13a26..1501df1 100644
  
      def _cleanup_remote_engine(
          self, engine_id: EngineId, *, log_eviction: bool = True
-@@ -3536,6 +3686,8 @@ class NixlBaseConnectorWorker:
+@@ -3536,6 +3697,8 @@ class NixlBaseConnectorWorker:
          # Notif-only engines (push-mode D side) have no descriptor state.
          for handle in self.dst_xfer_side_handles.pop(engine_id, {}).values():
              self.nixl_wrapper.release_dlist_handle(handle)
@@ -293,7 +316,7 @@ index 0f13a26..1501df1 100644
          # Pop under the handshake lock; NIXL teardown stays outside it.
          with self._handshake_lock:
              agents = self._remote_agents.pop(engine_id)
-@@ -3543,6 +3695,7 @@ class NixlBaseConnectorWorker:
+@@ -3543,6 +3706,7 @@ class NixlBaseConnectorWorker:
              self.nixl_wrapper.remove_remote_agent(agent_name)
  
          self.kv_caches_base_addr.pop(engine_id, None)
@@ -301,7 +324,7 @@ index 0f13a26..1501df1 100644
          self.dst_num_blocks.pop(engine_id, None)
          self.dst_region_num_blocks.pop(engine_id, None)
          self.dst_region_group_ids.pop(engine_id, None)
-@@ -3612,4 +3765,6 @@ class NixlBaseConnectorWorker:
+@@ -3612,4 +3776,6 @@ class NixlBaseConnectorWorker:
              for handle in handles:
                  self.nixl_wrapper.release_xfer_handle(handle)
          self._recving_transfers.clear()
@@ -310,10 +333,10 @@ index 0f13a26..1501df1 100644
          self._finish_shutdown()
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/job_failure.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/job_failure.py
 new file mode 100644
-index 0000000..dadb554
+index 0000000..937eb80
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/job_failure.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,136 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -333,10 +356,11 @@ index 0000000..dadb554
 +import json
 +import logging
 +import os
++import queue
 +import shutil
 +import socket
 +import subprocess
-+from dataclasses import dataclass
++from dataclasses import dataclass, field
 +from datetime import UTC, datetime
 +from typing import Any
 +
@@ -356,6 +380,9 @@ index 0000000..dadb554
 +    action: str
 +    job_id: str | None = None
 +    cancel_command: str | None = None
++    _pending_failures: queue.SimpleQueue[tuple[str, dict[str, Any]]] = field(
++        default_factory=queue.SimpleQueue, repr=False, compare=False
++    )
 +
 +    @classmethod
 +    def create(
@@ -364,12 +391,18 @@ index 0000000..dadb554
 +        *,
 +        load_failure_policy: str,
 +        lease_verification: bool,
++        bidirectional: bool = False,
 +    ) -> "KVFailurePolicy":
 +        """Reject an unusable fail-stop deployment before registering KV."""
 +        if action not in ("stop_job", "fail_request"):
 +            raise ValueError("kv_failure_action must be stop_job or fail_request")
 +        if action == "fail_request":
 +            return cls(action)
++        if bidirectional:
++            raise ValueError(
++                "stop_job does not support bidirectional_kv_xfer; nonce "
++                "verification covers prefill-to-decode only"
++            )
 +        if load_failure_policy != "fail" or not lease_verification:
 +            raise ValueError(
 +                "stop_job requires kv_load_failure_policy=fail and "
@@ -386,6 +419,19 @@ index 0000000..dadb554
 +                "make the Slurm client available before starting workers"
 +            )
 +        return cls(action, job_id, cancel_command)
++
++    def defer_failure(self, *, reason: str, context: dict[str, Any]) -> None:
++        """Pass callback failures to worker polling without raising in a Future."""
++        if self.action == "stop_job":
++            self._pending_failures.put((reason, context.copy()))
++
++    def raise_pending_failure(self) -> None:
++        """Report and raise a callback failure on the polling thread."""
++        try:
++            reason, context = self._pending_failures.get_nowait()
++        except queue.Empty:
++            return
++        self.on_failure(reason=reason, context=context)
 +
 +    def on_failure(self, *, reason: str, context: dict[str, Any]) -> None:
 +        """Flush a node report before cancelling this allocation and raising."""

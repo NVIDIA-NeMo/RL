@@ -20,7 +20,9 @@ import json
 import logging
 import subprocess
 import sys
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -119,6 +121,113 @@ def test_request_diagnostics_do_not_cancel(job_module, monkeypatch):
         "fail_request", load_failure_policy="recompute", lease_verification=True
     )
     subject.on_failure(reason="expired", context={})
+    cancel.assert_not_called()
+
+
+def test_bidirectional_fail_stop_rejected_before_slurm_setup(job_module, monkeypatch):
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    with pytest.raises(ValueError, match="bidirectional_kv_xfer"):
+        job_module.KVFailurePolicy.create(
+            "stop_job",
+            load_failure_policy="fail",
+            lease_verification=True,
+            bidirectional=True,
+        )
+    diagnostic = job_module.KVFailurePolicy.create(
+        "fail_request",
+        load_failure_policy="recompute",
+        lease_verification=True,
+        bidirectional=True,
+    )
+    diagnostic.defer_failure(reason="handshake_failed", context={})
+    diagnostic.raise_pending_failure()
+
+
+@pytest.mark.parametrize("action", ["stop_job", "fail_request"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        None,
+        subprocess.CalledProcessError(1, "scancel"),
+        subprocess.TimeoutExpired("scancel", 10),
+    ],
+)
+def test_future_failure_reaches_worker_polling(
+    job_module, policy, monkeypatch, action, error
+):
+    """Run the distributed callback and polling hooks across a Future boundary."""
+    if action == "fail_request":
+        policy = job_module.KVFailurePolicy.create(
+            action, load_failure_policy="fail", lease_verification=True
+        )
+    cancel = Mock(side_effect=error)
+    monkeypatch.setattr(job_module.subprocess, "run", cancel)
+    patch = (BUNDLE / "lease-verification.patch").read_text()
+    hook = patch.split("+        self._kv_failure_policy.defer_failure(", 1)[1]
+    hook = (
+        "+        self._kv_failure_policy.defer_failure("
+        + hook.split("\n+        )", 1)[0]
+        + "\n+        )\n"
+    )
+    namespace = {}
+    exec(
+        "def report(self, failure_type, context):\n"
+        + "".join(line[1:] for line in hook.splitlines(keepends=True)),
+        namespace,
+    )
+    poll_line = next(
+        line[1:]
+        for line in patch.splitlines()
+        if line.startswith("+")
+        and "self._kv_failure_policy.raise_pending_failure()" in line
+    )
+    exec("def poll(self):\n" + poll_line + "\n", namespace)
+    worker = SimpleNamespace(
+        _kv_failure_policy=policy,
+        tp_rank=1,
+        _remote_node_names={"prefill": {0: "node-1"}},
+    )
+    callback_done = Event()
+    failed_requests = []
+    future = Future()
+
+    def callback(completed):
+        try:
+            completed.result()
+        except OSError:
+            namespace["report"](
+                worker,
+                "handshake_failed",
+                {"request_id": "request-1", "remote_engine_id": "prefill"},
+            )
+            failed_requests.append("request-1")
+        finally:
+            callback_done.set()
+
+    future.add_done_callback(callback)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(future.set_exception, OSError("handshake failed")).result(
+            timeout=2
+        )
+        assert callback_done.wait(timeout=2)
+    assert failed_requests == ["request-1"]
+    cancel.assert_not_called()
+    if action == "fail_request":
+        namespace["poll"](worker)
+        cancel.assert_not_called()
+    else:
+        expected = (
+            "requested" if error is None else "terminate this allocation manually"
+        )
+        with pytest.raises(RuntimeError, match=expected):
+            namespace["poll"](worker)
+        cancel.assert_called_once()
+
+
+def test_normal_poll_does_not_cancel(job_module, policy, monkeypatch):
+    cancel = Mock()
+    monkeypatch.setattr(job_module.subprocess, "run", cancel)
+    policy.raise_pending_failure()
     cancel.assert_not_called()
 
 
