@@ -3583,6 +3583,7 @@ class TestSetup:
         assert setup_kwargs["prefix_write_max_tokens"] == 4096
         assert setup_kwargs["prefix_writers"] == 1
         assert setup_kwargs["prefix_read_max_rows"] == 5
+        assert setup_kwargs["invalidate_rewritten_history"] is False
 
     @pytest.mark.parametrize("with_overrides", [False, True])
     def test_finalizers_stamp_agent_names_only_with_agent_overrides(
@@ -5777,6 +5778,84 @@ def test_setup_and_advantage_share_logprob_requirements(
 def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
     forest_config.async_rl.rollout_failure.min_step_batch_fraction = fraction
     validate_single_controller_config(forest_config)
+
+
+@pytest.mark.parametrize("guard", [False, True])
+@pytest.mark.parametrize(
+    "agent,settings,conflict",
+    [
+        ("browsecomp_agent", {"keep_rounds": 1, "max_steps": 6}, "keep_rounds"),
+        ("browsecomp_agent", {"keep_rounds": 0, "max_steps": 6}, "keep_rounds"),
+        ("browsecomp_agent", {"keep_rounds": 1}, "keep_rounds"),
+        ("browsecomp_agent", {"keep_rounds": 1, "max_steps": 1}, "keep_rounds"),
+        ("browsecomp_agent", {"max_steps": 6}, None),
+        (
+            "simple_agent_with_compaction",
+            {"context_history": {"enabled": True}},
+            "context_history.enabled",
+        ),
+        (
+            "simple_agent_with_compaction",
+            {"context_history": {"enabled": False}},
+            None,
+        ),
+        (
+            "simple_agent_with_compaction",
+            {"context_history": {"enabled": True, "policy": {"type": "identity"}}},
+            None,
+        ),
+    ],
+)
+def test_rewritten_history_guard_rejects_explicit_compaction(
+    forest_config, guard, agent, settings, conflict
+):
+    forest_config.token_capture.forest.invalidate_rewritten_history = guard
+    forest_config.policy["generation"]["backend"] = "vllm"
+    forest_config.env["nemo_gym"] = {
+        "config_paths": ["agent.yaml"],
+        "custom_agent": {"responses_api_agents": {agent: settings}},
+    }
+    if guard and conflict is not None:
+        with pytest.raises(
+            ValueError, match=f"invalidate_rewritten_history.*{conflict}"
+        ):
+            validate_single_controller_config(forest_config)
+    else:
+        validate_single_controller_config(forest_config)
+
+
+def test_rewritten_history_defers_sharded_overrides_to_actor_builder(forest_config):
+    forest_config.token_capture.forest.invalidate_rewritten_history = True
+    forest_config.policy["generation"]["backend"] = "vllm"
+    forest_config.env["nemo_gym"] = {
+        "agent": {"responses_api_agents": {"browsecomp_agent": {"keep_rounds": 1}}},
+        "shards": [
+            {
+                "name": "tools",
+                "config_paths": ["agent.yaml"],
+                "inherited_overlays": ["agent"],
+                "overrides": {
+                    "agent": {
+                        "responses_api_agents": {
+                            "browsecomp_agent": {"keep_rounds": None}
+                        }
+                    }
+                },
+            }
+        ],
+    }
+    validate_single_controller_config(forest_config)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "megatron"])
+def test_forest_rewritten_history_invalidation_requires_vllm(forest_config, backend):
+    forest_config.token_capture.forest.invalidate_rewritten_history = True
+    forest_config.policy["generation"]["backend"] = backend
+    if backend == "vllm":
+        validate_single_controller_config(forest_config)
+        return
+    with pytest.raises(ValueError, match="requires the vllm generation backend"):
+        validate_single_controller_config(forest_config)
 
 
 @pytest.mark.parametrize(
