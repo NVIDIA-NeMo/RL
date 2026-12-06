@@ -67,7 +67,7 @@ def _group_meta(group_id: str, prompt_idx: int) -> KVBatchMeta:
 
 def _captured(privilege_state: dict[str, Any] | None) -> CapturedRolloutState:
     state: dict[str, Any] = {field.name: None for field in fields(CapturedRolloutState)}
-    state.update(dataloader_state={}, privilege_state=privilege_state)
+    state.update(dataloader_states_by_suffix={"": {}}, privilege_state=privilege_state)
     return CapturedRolloutState(**state)
 
 
