@@ -129,7 +129,7 @@ from nemo_rl.experience.rollouts import (
     _tensorize_by_key,
     apply_reward_penalties,
     attach_static_multimodal_payload,
-    calculate_rewards,
+    calculate_rewards_async,
     compute_reward_penalty_metrics,
     infra_failure_flags,
     nemo_gym_rollout_hit_max_tokens,
@@ -826,20 +826,13 @@ class AsyncRolloutImpl:
                     "task_name": [task_name],
                 }
             )
-            # Get environment feedback.
-            # calculate_rewards uses blocking ray.get internally. Running it
-            # directly on the asyncio event loop (which this coroutine runs on)
-            # blocks every other in-flight rollout coroutine for the entire env
-            # step. In this case, need to wrap with asyncio.to_thread to make
-            # this function yieldable.
-            #
-            # The deadline frees this rollout, not the thread: Python cannot kill a
-            # running thread, so a hung env call keeps occupying a thread-pool slot
-            # until its own ray.get returns. Unblocking the rollout is still what
-            # matters -- otherwise it holds a max_inflight_prompts permit forever.
+            # Get environment feedback without holding a thread or blocking the
+            # event loop that the other rollouts run on. The deadline cancels the
+            # await, which frees this rollout's max_inflight_prompts permit; the
+            # environment actor's own call is not interrupted.
             async with _Deadline(self._timeouts.env_s, "environment step"):
-                env_output = await asyncio.to_thread(
-                    calculate_rewards, sample_batch, self._task_to_env
+                env_output = await calculate_rewards_async(
+                    sample_batch, self._task_to_env
                 )
 
             # Update reward and termination statistics
