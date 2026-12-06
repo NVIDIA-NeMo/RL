@@ -2347,6 +2347,7 @@ Depending on your data shape, you may want to change these values."""
 
         from nemo_rl.environments.call_selection import (
             LENGTH_FINISH_REASONS,
+            NoAcceptedCapturedGenerationsError,
             TerminalNotIdentified,
             resolve_scored_terminal,
             resolve_selection_policy,
@@ -2381,6 +2382,7 @@ Depending on your data shape, you may want to change these values."""
                 for f in parsed.failures
             )
         )
+        capture_failure_reason = "capture_incomplete"
         selected = []
         terminal_response_id = None
         terminal_failure = None
@@ -2407,6 +2409,14 @@ Depending on your data shape, you may want to change these values."""
                 # Mask the owner rather than fail the run; reported per step.
                 print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
                 terminal_failure = str(error)
+            except NoAcceptedCapturedGenerationsError as error:
+                # The agent ended before accepting any model call, e.g. every
+                # attempt of its first turn failed. Nothing here is trainable.
+                capture_failed = True
+                capture_failure_reason = "capture_no_accepted_generations"
+                selected = []
+                terminal_response_id = None
+                print(f"Rollout {owner!r} masked: {error}", flush=True)
             except ValueError as error:
                 raise ValueError(f"Rollout {owner!r}: {error}") from error
         if any(r.response_status is None for r in selected):
@@ -2451,7 +2461,7 @@ Depending on your data shape, you may want to change these values."""
                         terminal_attribution_reason=attribution_reason or None,
                     )
         if capture_failed:
-            receipt.update(capture_poisoned=True, failure_reason="capture_incomplete")
+            receipt.update(capture_poisoned=True, failure_reason=capture_failure_reason)
         elif terminal_failure is not None:
             receipt.update(
                 capture_poisoned=True,
