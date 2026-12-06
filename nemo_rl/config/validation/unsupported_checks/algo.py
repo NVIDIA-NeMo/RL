@@ -293,6 +293,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # automodel training
     if automodel_enabled:
+        train_cap = policy.get("train_max_physical_rows_per_dispatch")
+        batch_size = policy["train_global_batch_size"]
+        if not streaming and train_cap is not None and train_cap < batch_size:
+            raise_unsupported_feature(
+                feature=f"policy.train_max_physical_rows_per_dispatch={train_cap}",
+                condition="using non-streaming AutoModel SingleController training",
+                suggestion=f"unset the cap or set it to at least policy.train_global_batch_size ({batch_size}).",
+            )
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
