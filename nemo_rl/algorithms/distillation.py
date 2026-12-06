@@ -607,7 +607,8 @@ def setup(
 
         student_policy = init_student_policy()
         prepare_real_quant_generation_config(
-            student_policy, cast(VllmConfig, generation_config)
+            cast(VllmConfig, generation_config),
+            student_policy.get_real_quantization_config(),
         )
         if colocated_inference:
             student_policy.offload_after_refit()

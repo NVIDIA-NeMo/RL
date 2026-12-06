@@ -1,0 +1,53 @@
+# SingleController, non-colocated sibling of
+# grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16: vLLM runs on its own node and
+# receives the GPU-resident real-quant export over collective refit
+# (real_quant_export_cpu_offload: false, inherited).
+# Launch with:
+#   uv run examples/run_grpo_single_controller.py \
+#     --config examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller.yaml
+defaults: grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml
+grpo:
+  # SC does not support validation yet.
+  val_period: 0
+  # SC reads async_rl instead of the legacy async_grpo block.
+  async_grpo: null
+  # SC samples replacement groups itself.
+  batch_multiplier: 1
+policy:
+  generation:
+    vllm_cfg:
+      async_engine: true
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 8
+        num_nodes: 1
+checkpointing:
+  checkpoint_dir: checkpoints/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller
+  metric_name: null
+  save_data_plane: true
+# TransferQueue is mandatory for SingleController.
+data_plane:
+  enabled: true
+token_capture:
+  enabled: false
+async_rl:
+  # Synchronous, like the legacy run, so gen_kl_error measures only quantization error.
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  # In-order with zero lookahead requires one prompt batch of capacity.
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+  rollout_failure:
+    on_dropped_prompt: replace
+    max_replacement_attempts: 1
+    replacement_reserve_prompts: ${grpo.num_prompts_per_step}
+logger:
+  log_dir: logs/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller
+  wandb:
+    name: grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller
+  tensorboard:
+    log_dir: tb_logs-grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller

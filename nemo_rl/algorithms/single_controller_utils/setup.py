@@ -148,6 +148,7 @@ from nemo_rl.experience.rollouts import (
     resolve_reward_penalty_config,
     should_mask_flagged_samples,
 )
+from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
 from nemo_rl.models.generation import resolve_generation_class
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.fleet_health import (
@@ -831,6 +832,7 @@ def _build_generation(
     reserved_http_server_ports: Optional[dict[int, int]] = None,
     tokenizer: Optional[PreTrainedTokenizerBase] = None,
     processor: Optional[AutoProcessor] = None,
+    quantization_config: Optional[dict[str, Any]] = None,
 ) -> tuple[Any, float]:
     """Spin up the generation backend (vLLM, SGLang, or Megatron).
 
@@ -842,6 +844,8 @@ def _build_generation(
             keyed by the distributed rank that adopts each one (Megatron only).
         tokenizer: Tokenizer for the dedicated Megatron inference policy (Megatron only).
         processor: Optional AutoProcessor for VLM paths (Megatron only).
+        quantization_config: Trainer-produced ModelOpt config for real-quant
+            rollout (vLLM only).
 
     Returns:
         A tuple of (generation object, wall time spent in this call). The
@@ -856,6 +860,9 @@ def _build_generation(
     if backend == "vllm":
         _apply_vllm_generation_config(master_config)
         vllm_config = cast(VllmConfig, generation_config)
+        if quantization_config is not None:
+            # After the merge above, so policy hf_config_overrides cannot replace it.
+            prepare_real_quant_generation_config(vllm_config, quantization_config)
         gen = VllmGeneration(
             cluster=inference_cluster,
             config=vllm_config,
@@ -2052,9 +2059,15 @@ def setup_single_controller(
     # its data holds. So on that path the trainer is built with the unclamped value,
     # the dataset loads while all three build, and the trainer is rebuilt if the
     # clamp changed train_iters (unless the load beats _TRAINER_BUILD_DATASET_WAIT_S).
-    # Every other path, and every resume, keeps the original order.
+    # Every other path and every resume keeps the original order, except real quant:
+    # its vLLM is built from the trainer's ModelOpt export config, so the trainer
+    # builds first and the dataset loads up front, as in grpo.py.
+    real_quant = generation_config["backend"] == "vllm" and bool(
+        generation_config.get("real_quant")
+    )
     overlap_dataset_load = (
         use_nemo_gym
+        and not real_quant
         and generation_config["backend"] == "vllm"
         and not generation_config["colocated"]["enabled"]
         # A resume restores Megatron's LR scheduler, which asserts that its saved
@@ -2348,6 +2361,16 @@ def setup_single_controller(
         )
         early_trainer_future = early_trainer_executor.submit(trainer_factory)
 
+    real_quant_config: Optional[dict[str, Any]] = None
+    if real_quant:
+        # The trainer reads this config, so write it first, as for the early build.
+        _apply_vllm_generation_config(master_config)
+        trainer_result = _build_trainer_and_value()
+        real_quant_config = trainer_result[0].get_real_quantization_config()
+        # Consumed below like an early trainer build.
+        early_trainer_future = Future()
+        early_trainer_future.set_result(trainer_result)
+
     if use_nemo_gym:
         # Before the Gym build task below reads master_config.env.
         set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
@@ -2376,6 +2399,7 @@ def setup_single_controller(
                 inference_cluster,
                 master_config=master_config,
                 defer_model_load=True,
+                quantization_config=real_quant_config,
             )
             defer_generation_model_load = True
             gym_base_urls = generation.client_base_urls
@@ -2433,6 +2457,7 @@ def setup_single_controller(
                 reserved_http_server_ports=reserved_http_server_ports,
                 tokenizer=tokenizer,
                 processor=processor,
+                quantization_config=real_quant_config,
             )
         if early_trainer_future is None:
             build_tasks["trainer"] = trainer_factory
