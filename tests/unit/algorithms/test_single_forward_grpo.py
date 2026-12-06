@@ -545,3 +545,153 @@ def test_in_loss_keep_mask_reproduces_the_separate_pass_sample_mask():
     keep = torch.tensor(metrics[SEQ_LOGPROB_KEEP_MASK_KEY], dtype=torch.float64)
     torch.testing.assert_close(data["sample_mask"] * keep, separate["sample_mask"])
     assert separate["sample_mask"].tolist() == [1.0, 0.0, 1.0, 0.0]
+
+
+def _weighted_error_rows(weights: list[float]) -> BatchedDataDict:
+    """Two rows judged at threshold 1.5: row 0 errs 2.0 (fails), row 1 errs 1.3 (passes)."""
+    delta = torch.tensor([[math.log(2), math.log(2)], [math.log(1.3), math.log(1.3)]])
+    policy = torch.full((2, 2), -1.0)
+    return BatchedDataDict(
+        {
+            "token_mask": torch.ones(2, 3),
+            "sample_mask": torch.tensor(weights),
+            "prev_logprobs": torch.cat([torch.zeros(2, 1), policy], dim=1),
+            "generation_logprobs": torch.cat(
+                [torch.zeros(2, 1), policy - delta], dim=1
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize("weight", [0.5, 2.0])
+def test_sequence_error_ignores_the_sample_weight(weight: float) -> None:
+    """A dataset loss_multiplier must not turn exp(|delta|) into exp(w * |delta|)."""
+    data = _weighted_error_rows([weight, weight])
+    errors, valid = compute_seq_logprob_errors(
+        policy_logprobs=data["prev_logprobs"][:, 1:],
+        generation_logprobs=data["generation_logprobs"][:, 1:],
+        token_mask=data["token_mask"][:, 1:],
+        sample_mask=data["sample_mask"],
+    )
+    torch.testing.assert_close(errors, torch.tensor([2.0, 1.3]))
+    assert valid.tolist() == [True, True]
+
+
+@pytest.mark.parametrize("weight", [0.5, 2.0])
+def test_separate_pass_judges_weighted_rows_by_their_unweighted_error(
+    weight: float,
+) -> None:
+    # Weighted, w=0.5 would keep row 0 (exp(0.5 * log 2) = 1.41) and w=2.0
+    # would reject row 1 (exp(2 * log 1.3) = 1.69).
+    data = _weighted_error_rows([weight, weight])
+    metrics = compute_and_apply_seq_logprob_error_masking(
+        data, rewards=torch.tensor([1.0, 0.0]), seq_logprob_error_threshold=1.5
+    )
+    # The rejected row leaves the loss; the kept one keeps its weight.
+    assert data["sample_mask"].tolist() == [0.0, weight]
+    assert metrics["num_masked_seqs"] == 1
+    assert metrics["masked_correct_pct"] == 1.0
+    assert metrics["max_seq_mult_prob_error"] == pytest.approx(2.0)
+    assert metrics["max_seq_mult_prob_error_after_mask"] == pytest.approx(1.3)
+
+
+def test_owner_pooling_counts_each_token_once_whatever_the_row_weight() -> None:
+    # One owner: row 0 (weight 2.0) errs 2.0, row 1 (weight 0.5) errs 1.0, one
+    # token each. Unweighted, the owner errs 1.5; weighting the token counts
+    # would give (2 * 2.0 + 0.5 * 1.0) / 2.5 = 1.8 and reject it.
+    policy = torch.full((2, 1), -1.0)
+    delta = torch.tensor([[math.log(2)], [0.0]])
+    data = BatchedDataDict(
+        {
+            "token_mask": torch.ones(2, 2),
+            "sample_mask": torch.tensor([2.0, 0.5]),
+            "prev_logprobs": torch.cat([torch.zeros(2, 1), policy], dim=1),
+            "generation_logprobs": torch.cat(
+                [torch.zeros(2, 1), policy - delta], dim=1
+            ),
+        }
+    )
+    metrics = compute_and_apply_seq_logprob_error_masking(
+        data,
+        rewards=torch.zeros(2),
+        seq_logprob_error_threshold=1.6,
+        row_owner=torch.tensor([0, 0]),
+    )
+    assert metrics["num_masked_seqs"] == 0
+    assert data["sample_mask"].tolist() == [2.0, 0.5]
+
+
+@pytest.mark.parametrize(("weight", "threshold"), [(0.5, 2.0), (2.0, 1.5)])
+def test_in_loss_guard_and_token_mult_prob_error_ignore_the_sample_weight(
+    weight: float, threshold: float
+) -> None:
+    """Rows 0-2 err 1.0, 4.0 and 1.3 unweighted. Weighted, w=0.5 would keep row 1
+    at threshold 2.0 (exp(0.5 * log 4) = 2) and w=2.0 would reject row 2 at 1.5."""
+    data, current = _batch()
+    data["sample_mask"] = data["sample_mask"] * weight
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            seq_logprob_error_in_loss=True,
+            force_on_policy_ratio=True,
+            reference_policy_kl_penalty=0,
+        ),
+        seq_logprob_error_threshold=threshold,
+    )
+    _, metrics = loss_fn(
+        next_token_logprobs=current,
+        data=data,
+        global_valid_seqs=torch.tensor(3.0 * weight),
+        global_valid_toks=torch.tensor(6.0 * weight),
+    )
+    assert metrics[SEQ_LOGPROB_KEEP_MASK_KEY][:3] == [1.0, 0.0, 1.0]
+
+    # Without the guard every row is measured: mean exp(|delta|) over the
+    # weighted tokens, (3 * 1 + 2 * 4 + 1.3) / 6, for any uniform weight.
+    _, metrics = ClippedPGLossFn(
+        ClippedPGLossConfig(force_on_policy_ratio=True, reference_policy_kl_penalty=0)
+    )(
+        next_token_logprobs=current,
+        data=data,
+        global_valid_seqs=torch.tensor(3.0 * weight),
+        global_valid_toks=torch.tensor(6.0 * weight),
+    )
+    assert metrics["token_mult_prob_error"] == pytest.approx((3 + 8 + 1.3) / 6)
+
+
+@pytest.mark.parametrize("seq_logprob_error_in_loss", [False, True])
+def test_token_mult_prob_error_ignores_overflowing_masked_out_tokens(
+    seq_logprob_error_in_loss: bool,
+) -> None:
+    """exp(|delta|) on a padding, previously masked or rejected token overflows to
+    inf; it must not reach masked_mean, where inf * 0 would make the metric NaN."""
+
+    def run(poison: bool) -> dict:
+        data, current = _batch()
+        if poison:
+            generation = data["generation_logprobs"].clone()
+            generation[1, 3] = -float("inf")  # padding: token_mask is 0
+            generation[3, 1:] = -1e4  # row masked before training
+            if seq_logprob_error_in_loss:
+                # Row 1 is rejected by the in-loss guard (error > 2.0).
+                generation[1, 1] = generation[1, 1] - 1e4
+            data["generation_logprobs"] = generation
+        _, metrics = ClippedPGLossFn(
+            ClippedPGLossConfig(
+                seq_logprob_error_in_loss=seq_logprob_error_in_loss,
+                force_on_policy_ratio=True,
+                reference_policy_kl_penalty=0,
+            ),
+            seq_logprob_error_threshold=2.0 if seq_logprob_error_in_loss else None,
+        )(
+            next_token_logprobs=current,
+            data=data,
+            global_valid_seqs=torch.tensor(3.0),
+            global_valid_toks=torch.tensor(6.0),
+        )
+        return metrics
+
+    clean = run(poison=False)
+    poisoned = run(poison=True)
+    # Every poisoned token is outside the trained mask, so nothing changes.
+    assert math.isfinite(poisoned["token_mult_prob_error"])
+    assert poisoned["token_mult_prob_error"] == clean["token_mult_prob_error"]
