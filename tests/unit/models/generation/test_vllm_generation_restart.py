@@ -102,6 +102,7 @@ class TestRestartShardTokenCapture:
         "prefix_write_max_tokens": 4_194_304,
         "prefix_writers": 1,
         "prefix_read_max_rows": 256,
+        "invalidate_rewritten_history": True,
     }
 
     @staticmethod

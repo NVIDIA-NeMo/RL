@@ -832,6 +832,40 @@ def _reject_queued_environment_servers(global_config: Mapping[str, Any]) -> None
         )
 
 
+def validate_rewritten_history_compaction(
+    gym: Mapping[str, Any], *, config_path: str = "env.nemo_gym"
+) -> None:
+    """Reject explicit compaction overrides incompatible with the rewrite guard."""
+    for entry_name, entry in gym.items():
+        if not isinstance(entry, Mapping):
+            continue
+        agents = entry.get("responses_api_agents")
+        if agents is None:
+            continue
+        for agent_name, agent in agents.items():
+            path = f"{config_path}.{entry_name}.responses_api_agents.{agent_name}"
+            conflicts = []
+            if (
+                agent_name == "browsecomp_agent"
+                and agent.get("keep_rounds") is not None
+            ):
+                conflicts.append(f"{path}.keep_rounds")
+            history = agent.get("context_history")
+            if (
+                history is not None
+                and history.get("enabled")
+                and (history.get("policy") or {}).get("type") != "identity"
+            ):
+                conflicts.append(f"{path}.context_history.enabled")
+            if conflicts:
+                raise ValueError(
+                    "token_capture.forest.invalidate_rewritten_history conflicts "
+                    f"with explicitly enabled context compaction: {', '.join(conflicts)}. "
+                    "Disable context compaction, or explicitly set "
+                    "context_history.policy.type=identity."
+                )
+
+
 def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
     """Map the setup-derived generation backend to Gym's capture backend."""
     generation_backend = token_capture.get("generation_backend")
@@ -4013,6 +4047,16 @@ def _build_sharded_gym_actors(
         shard.name: apply_shard_overlay(base_gym_dict, plan, shard)
         for shard in plan.shards
     }
+    forest = token_capture.get("forest") if token_capture is not None else None
+    if (
+        forest is not None
+        and forest["enabled"]
+        and forest["invalidate_rewritten_history"]
+    ):
+        for shard_name, merged in merged_by_shard.items():
+            validate_rewritten_history_compaction(
+                merged, config_path=f"env.nemo_gym.shards[{shard_name!r}]"
+            )
     # The driver resolves one set of multi-harness routes for all shards, so a
     # shard's override of the block would be ignored. Refuse it instead.
     for shard_name, merged in merged_by_shard.items():

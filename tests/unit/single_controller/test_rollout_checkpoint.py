@@ -1091,6 +1091,37 @@ def test_capture_bootstrap_compares_forest_penalty_scope_only_with_token_penalty
     ) is token_penalty
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_old_forest_bootstrap_anchor_checks_rewritten_history(
+    tmp_path: Path, enabled: bool
+) -> None:
+    original = {
+        "token_capture": {
+            "enabled": True,
+            "forest": {"enabled": True, "penalty_scope": "scored_segment"},
+        },
+        "reward_penalties": {},
+        "env": {},
+    }
+    anchor = ensure_bootstrap_anchor(
+        tmp_path,
+        identity=bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig(deepcopy(original)))
+        ),
+    )
+    manifest_path = anchor / BOOTSTRAP_MANIFEST_FILENAME
+    saved = manifest_path.read_bytes()
+    resumed = deepcopy(original)
+    resumed["token_capture"]["forest"]["invalidate_rewritten_history"] = enabled
+    identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
+    if enabled:
+        with pytest.raises(ValueError, match="invalidate_rewritten_history"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+    assert manifest_path.read_bytes() == saved
+
+
 @pytest.mark.parametrize("counter", [None, 0, 123])
 def test_manifest_round_trips_optional_gym_counter(counter: int | None) -> None:
     manifest = RolloutSnapshotManifest(
