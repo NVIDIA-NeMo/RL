@@ -414,6 +414,47 @@ def test_every_emitted_span_name_is_documented():
     assert emitted, "found no span names -- has the matcher gone stale?"
 
 
+def _emitted_detail_phases() -> dict[str, str]:
+    """Literal phase names passed to ``checkpoint_phase`` / ``checkpoint_timed``."""
+    phases: dict[str, str] = {}
+    for source in sorted((_REPO / "nemo_rl").rglob("*.py")):
+        for node in ast.walk(ast.parse(source.read_text())):
+            if not isinstance(node, ast.Call):
+                continue
+            called = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if called not in {"checkpoint_phase", "checkpoint_timed"} or not node.args:
+                continue
+            arg = node.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                phases[arg.value] = f"{source.relative_to(_REPO)}:{node.lineno}"
+    return phases
+
+
+def _documented_detail_phases() -> set[str]:
+    """Phases in span-groups.md's detail table, with ``a.b/c`` cells expanded."""
+    text = (_REPO / "docs" / "observability" / "span-groups.md").read_text()
+    section = text.split("### Checkpoint detail (opt-in)", 1)[1].split("\n## ", 1)[0]
+    documented: set[str] = set()
+    for cell in re.findall(r"^\| `([a-z_./]+)` \|", section, flags=re.MULTILINE):
+        head, _, tail = cell.partition(".")
+        documented |= {f"{head}.{leaf}" for leaf in tail.split("/")}
+    return documented
+
+
+def test_every_detail_phase_is_documented():
+    """``rl.checkpoint.detail.<phase>`` is built at runtime, so the span-name check misses it."""
+    emitted = _emitted_detail_phases()
+    assert len(emitted) > 10, "matcher went stale"
+    documented = _documented_detail_phases()
+    undocumented = {
+        phase: where for phase, where in emitted.items() if phase not in documented
+    }
+    assert not undocumented, (
+        "rl.checkpoint.detail.<phase> spans missing from "
+        f"docs/observability/span-groups.md: {undocumented}"
+    )
+
+
 def test_every_registered_group_has_an_emitter():
     """Direction is ``registered <= emitted`` -- the reverse of the docs guard.
 
@@ -433,6 +474,8 @@ def test_every_registered_group_has_an_emitter():
         "setup_span": RLSpanGroup.SETUP,
         "evaluate_span": RLSpanGroup.U_EVALUATE,
         "checkpoint_finalize_span": RLSpanGroup.CHECKPOINT,
+        "checkpoint_phase": RLSpanGroup.CHECKPOINT_DETAIL,
+        "checkpoint_timed": RLSpanGroup.CHECKPOINT_DETAIL,
         "efficiency_span": RLSpanGroup.EFFICIENCY,
         "traced_worker_init": RLSpanGroup.MODEL_INIT,
     }

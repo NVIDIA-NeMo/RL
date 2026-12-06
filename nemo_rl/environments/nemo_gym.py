@@ -155,6 +155,7 @@ from nemo_rl.models.generation.score_centering import (
     build_score_centering_request_overrides,
 )
 from nemo_rl.models.policy import PolicyConfig, TokenizerConfig
+from nemo_rl.telemetry.checkpoint import checkpoint_timed
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
     is_span_group_enabled,
@@ -1650,6 +1651,8 @@ Depending on your data shape, you may want to change these values."""
             raise RuntimeError("Gym checkpoint adapter has not been initialized")
         return self._checkpoint_adapter
 
+    @accepts_trace_context
+    @checkpoint_timed("gym.prepare")
     async def checkpoint_prepare(
         self,
         checkpoint_id: str,
@@ -1667,6 +1670,8 @@ Depending on your data shape, you may want to change these values."""
         """Return this actor's Gym participants whose rollouts start over after a crash."""
         return await self._require_checkpoint_adapter().restart_only_servers()
 
+    @accepts_trace_context
+    @checkpoint_timed("gym.renew")
     async def checkpoint_renew(
         self,
         checkpoint_id: str,
@@ -1679,6 +1684,8 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @checkpoint_timed("gym.retire")
     async def checkpoint_retire(
         self,
         checkpoint_id: str,
@@ -1693,6 +1700,8 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @checkpoint_timed("gym.forget")
     async def checkpoint_forget(
         self,
         checkpoint_id: str,
@@ -1707,6 +1716,8 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @checkpoint_timed("gym.commit")
     async def checkpoint_commit(
         self,
         checkpoint_id: str,
@@ -1723,6 +1734,8 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @checkpoint_timed("gym.restore")
     async def checkpoint_restore(
         self,
         checkpoint_id: str,
@@ -1743,6 +1756,8 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @checkpoint_timed("gym.resume")
     async def checkpoint_resume(
         self,
         checkpoint_id: str,

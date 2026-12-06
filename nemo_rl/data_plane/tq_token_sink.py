@@ -86,6 +86,7 @@ from nemo_rl.data_plane.schema import (
     SAMPLER_TOPK_TOKEN_IDS_FIELD,
 )
 from nemo_rl.experience.route_assembly import RouteFragment, boundary_route_rows
+from nemo_rl.telemetry.checkpoint import checkpoint_phase
 
 # These names come from nemo_gym.token_id_capture.staging.records.StagedCallRecord,
 # transformed by stage() below. Adding a field means editing both this list and
@@ -834,12 +835,14 @@ class TQTokenSink:
             )
             for record, sequence in zip(records, chunk_sequences, strict=True)
         ]
-        encoded = self._encode_prefix_batch(records, attachments)
+        with checkpoint_phase("prefix.encode", thread_cpu=True):
+            encoded = self._encode_prefix_batch(records, attachments)
         try:
             for indices, fields, tags in encoded:
-                self._store.put_many(
-                    [keys[index] for index in indices], fields, tags=tags
-                )
+                with checkpoint_phase("prefix.put", thread_cpu=True):
+                    self._store.put_many(
+                        [keys[index] for index in indices], fields, tags=tags
+                    )
         except Exception:
             self._discard_failed_writes(keys)
             raise
