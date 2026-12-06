@@ -381,9 +381,11 @@ def test_setup_packed_capture_installs_on_engine_loop(
 
     def install_hook(output_processor, is_captured, *, history_factory):
         assert output_processor is processor
-        assert not is_captured()
-        token = _CAPTURED_MODEL_CALL.set("captured-call")
+        # Set both values here: an earlier test in the session may leave one set.
+        token = _CAPTURED_MODEL_CALL.set(None)
         try:
+            assert not is_captured()
+            _CAPTURED_MODEL_CALL.set("captured-call")
             assert is_captured()
         finally:
             _CAPTURED_MODEL_CALL.reset(token)
@@ -4537,7 +4539,7 @@ def test_omni_capture_setup_rejects_video_pruning(
         worker._http_engine_client = MagicMock(name="http_engine_client")
         worker._progress_reader = MagicMock(name="progress_reader")
         # Setup checks whether cuts stage router-replay routes; this call has none.
-        worker.cfg = {}
+        worker.cfg = {"vllm_cfg": {}}
     if pruning_rate:
         with pytest.raises(ValueError, match="video token pruning"):
             asyncio.run(
