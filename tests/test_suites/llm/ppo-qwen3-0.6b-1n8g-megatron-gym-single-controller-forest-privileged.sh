@@ -26,7 +26,7 @@ NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
 # Both training runs (2 steps, then resume to 4) happen inside one job; each
 # pays model load plus nemo_gym server startup.
 NUM_MINUTES=60
-# ===== END CONFIG
+# ===== END CONFIG =====
 
 # Run the existing checkpoint/resume suite with this recipe and output directory.
 bash "$SCRIPT_DIR/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest.sh" "$@"
