@@ -32,6 +32,7 @@ import logging
 import os
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import numpy as np
@@ -84,6 +85,11 @@ FetchPolicy = Literal["auto", "independent", "leader_broadcast"]
 
 _ROUTE_BLOB = "_route_fragment_blob"
 _ROUTE_INDEX = "_route_fragment_index"
+# Set beside a route table by the rank that assembled it: no row fell back.
+_ROUTE_TABLE_CLEAN = "_route_table_clean"
+# Rows of a route table are assembled side by side: hashing and copying a row's
+# fragments release the GIL.
+_ROUTE_ASSEMBLY_THREADS = 8
 
 # Per-token columns a privileged-value prefix shifts along with input_ids.
 _PRIVILEGE_SHIFT_FIELDS = tuple(sorted(PER_TOKEN_MULTIMODAL_FIELDS))
@@ -398,6 +404,8 @@ class TQWorkerMixin:
 
     _dp_client: Optional[DataPlaneClient] = None
     _route_fallback_counts: Counter[str] = Counter()
+    # The route table a fetch kept, under its key; see _take_route_table.
+    _route_table: Optional[tuple[Any, torch.Tensor]] = None
 
     def setup_data_plane(self, cfg: DataPlaneRuntimeConfig) -> None:
         """Create this worker process's configured data-plane client.
@@ -506,6 +514,7 @@ class TQWorkerMixin:
         fetch_policy: FetchPolicy = "auto",
         preprocess: Optional[Any] = None,
         dp_aligned_seq_len: bool = True,
+        keep_routes: bool = False,
     ) -> BatchedDataDict[Any]:
         """Fetch this rank's slice from TQ and return a BatchedDataDict.
 
@@ -525,6 +534,8 @@ class TQWorkerMixin:
             dp_aligned_seq_len: When True (default), right-pad the seq
                 dim for the forward pass. Disabled in tests that want
                 to observe per-rank local-pad behavior.
+            keep_routes: Keep this fetch's route table for a later fetch of
+                the same rows in the same step; see :meth:`_take_route_table`.
 
         Returns:
             ``BatchedDataDict`` of this rank's slice.
@@ -548,15 +559,14 @@ class TQWorkerMixin:
 
         pad_to_seqlen = self._forward_pad_seqlen(meta) if dp_aligned_seq_len else 0
         local_batch = is_local_batch_meta(meta)
+        route_passthrough = bool((meta.extra_info or {}).get(ROUTE_PASSTHROUGH_FLAG))
+        held_routes = self._take_route_table(meta) if route_passthrough else None
 
         if replica_group is not None and replica_group.size() > 1:
             is_leader = self._is_replica_leader()
             leader = torch.distributed.get_global_rank(replica_group, 0)
             # Ship route fragments (~valid tokens) instead of the padded table
             # and let every rank assemble locally; see _pack_route_fragments.
-            route_passthrough = bool(
-                (meta.extra_info or {}).get(ROUTE_PASSTHROUGH_FLAG)
-            )
             ship_fragments = (
                 route_passthrough
                 and os.environ.get("NRL_ROUTE_BCAST", "fragments") != "dense"
@@ -582,7 +592,10 @@ class TQWorkerMixin:
                     pad_to_seqlen=pad_to_seqlen,
                     tags=meta.tags,
                 )
-                if ship_fragments:
+                if held_routes is not None:
+                    # Every rank holds this table: read and send no routes.
+                    pass
+                elif ship_fragments:
                     fragments_by_row, _, _ = self._route_fragments_by_row(plans)
                     data[_ROUTE_BLOB], data[_ROUTE_INDEX] = _pack_route_fragments(
                         plans, fragments_by_row
@@ -601,13 +614,15 @@ class TQWorkerMixin:
                 data = pad_batch(
                     data, pad_value_dict, pad_to_seqlen, skip=MICROBATCH_PADDED_FIELDS
                 )
-            if ship_fragments:
+            if _ROUTE_BLOB in data:
                 fragments_by_row = _unpack_route_fragments(
                     data.pop(_ROUTE_BLOB), data.pop(_ROUTE_INDEX)
                 )
                 data = self._assemble_routed_experts(
                     meta, data, plans, fragments_by_row, record_fallbacks=is_leader
                 )
+            if route_passthrough:
+                self._settle_route_table(meta, data, held_routes, keep_routes)
             trace_tq_fetch_payload(
                 stage=meta.task_name or "unknown",
                 keys=meta.sample_ids,
@@ -633,7 +648,10 @@ class TQWorkerMixin:
             pad_to_seqlen=pad_to_seqlen,
             tags=meta.tags,
         )
-        data = self._maybe_assemble_routed_experts(meta, data)
+        if held_routes is None:
+            data = self._maybe_assemble_routed_experts(meta, data)
+        if route_passthrough:
+            self._settle_route_table(meta, data, held_routes, keep_routes)
         trace_tq_fetch_payload(
             stage=meta.task_name or "unknown",
             keys=meta.sample_ids,
@@ -669,6 +687,14 @@ class TQWorkerMixin:
         metadata_column = rows.get(ROUTED_EXTRAS_METADATA_FIELD)
         if route_column is None or encoding_column is None or metadata_column is None:
             raise KeyError("deferred route row is missing integrity metadata")
+        # Indexing a nested tensor walks all its rows, which made this loop
+        # quadratic in the number of fragments: unbind such a column once.
+        route_column, metadata_column = (
+            column.unbind()
+            if isinstance(column, torch.Tensor) and column.is_nested
+            else column
+            for column in (route_column, metadata_column)
+        )
         return {
             key: RouteFragment(
                 routes=route_column[index],
@@ -753,6 +779,58 @@ class TQWorkerMixin:
             meta, data, plans, fragments_by_row, record_fallbacks=True
         )
 
+    @staticmethod
+    def _route_table_key(meta: "KVBatchMeta") -> Any:
+        """What a route table is built from: its rows, in order, and their plans."""
+        return (
+            list(meta.sample_ids),
+            [tag.get(ROUTE_PLAN_TAG) for tag in meta.tags or []],
+        )
+
+    def _take_route_table(self, meta: "KVBatchMeta") -> Optional[torch.Tensor]:
+        """Release the kept route table; return it if it was kept for exactly this request.
+
+        A fetch keeps its table only where another fetch of the same rows can
+        follow in the same step: the logprob pass, for the training pass, and
+        a training fetch of an open train step, for the step's later epochs.
+        The later fetch then reads, checks and assembles no fragments. Every
+        route fetch takes the table, so one for other rows, another order or
+        other plans drops it before its own is built. The end of the train
+        step drops it too, as does a failure of the pass that kept it. No
+        rank keeps a table in which a row fell back: the next fetch reads
+        those fragments again.
+
+        Reuse assumes the step's staged fragments and row lengths do not
+        change between its passes, and that no consumer writes into the
+        table: both passes are handed the same tensor.
+        """
+        kept, self._route_table = self._route_table, None
+        if kept is not None and kept[0] == self._route_table_key(meta):
+            return kept[1]
+        return None
+
+    def _settle_route_table(
+        self,
+        meta: "KVBatchMeta",
+        data: BatchedDataDict[Any],
+        held_routes: Optional[torch.Tensor],
+        keep: bool,
+    ) -> None:
+        """Hand ``data`` the taken table when no routes arrived, then keep the table if asked."""
+        clean = data.pop(_ROUTE_TABLE_CLEAN, True)
+        if ROUTED_EXPERTS_FIELD not in data:
+            if held_routes is None:
+                raise RuntimeError(
+                    "the replica leader sent no routes because it reuses the "
+                    "table it kept, but this rank kept no table for the same rows"
+                )
+            data[ROUTED_EXPERTS_FIELD] = held_routes
+        if keep and clean:
+            self._route_table = (
+                self._route_table_key(meta),
+                data[ROUTED_EXPERTS_FIELD],
+            )
+
     def _route_plans(self, meta: "KVBatchMeta") -> list[Any]:
         from nemo_rl.experience.route_plan import decode_route_plan
 
@@ -790,27 +868,35 @@ class TQWorkerMixin:
         num_moe_layers, top_k = layout.dims
         input_lengths = data["input_lengths"].reshape(-1).cpu().long()
         offsets = torch.nn.functional.pad(input_lengths.cumsum(0), (1, 0))
-        values = torch.full(
-            (int(offsets[-1]), num_moe_layers, top_k),
-            ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL,
-            dtype=torch.int16,
+        values = torch.empty(
+            (int(offsets[-1]), num_moe_layers, top_k), dtype=torch.int16
         )
-        request_fallbacks: Counter[str] = Counter()
-        for row_index, (plan, fragments) in enumerate(zip(plans, fragments_by_row)):
-            canonical_len = int(input_lengths[row_index])
+        rows = list(zip(plans, fragments_by_row))
+
+        def assemble_row(row_index: int) -> Optional[str]:
+            """Assemble one row in its slice of the table; the reason it failed, if it did."""
+            plan, fragments = rows[row_index]
+            row = values[int(offsets[row_index]) : int(offsets[row_index + 1])]
             tensor, reason = execute_route_plan(
                 plan,
                 fragments,
                 layout=layout,
-                canonical_len=canonical_len,
+                canonical_len=int(input_lengths[row_index]),
+                out=row,
             )
             if tensor is None:
                 # The row stays all-sentinel: the model falls back to its own
                 # router for exactly these positions (counted, not fatal).
-                request_fallbacks[reason or "unknown"] += 1
-            else:
-                start = int(offsets[row_index])
-                values[start : start + canonical_len] = tensor
+                row.fill_(ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL)
+                return reason or "unknown"
+            return None
+
+        with ThreadPoolExecutor(_ROUTE_ASSEMBLY_THREADS) as pool:
+            reasons = list(pool.map(assemble_row, range(len(rows))))
+        values[int(offsets[len(rows)]) :].fill_(ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL)
+        request_fallbacks: Counter[str] = Counter(
+            reason for reason in reasons if reason is not None
+        )
 
         if record_fallbacks:
             self._route_fallback_counts.update(request_fallbacks)
@@ -824,6 +910,8 @@ class TQWorkerMixin:
         data[ROUTED_EXPERTS_FIELD] = torch.nested.nested_tensor_from_jagged(
             values, offsets
         )
+        # Travels with the table to every rank; see _settle_route_table.
+        data[_ROUTE_TABLE_CLEAN] = not request_fallbacks
         return data
 
     def _apply_packing_prep(self, data: BatchedDataDict[Any]) -> BatchedDataDict[Any]:
@@ -1115,18 +1203,24 @@ class TQWorkerMixin:
         ``del result`` drops the local reference before returning so the
         worker doesn't carry the tensor into the next dispatch.
         """
-        data = self._fetch(meta)
+        # The step's training pass fetches these rows again.
+        data = self._fetch(meta, keep_routes=True)
         data = self._attach_or_repack_pack_metadata(data, meta)
-        result: BatchedDataDict[Any] = self.get_logprobs(  # type: ignore[attr-defined]
-            data=data,
-            micro_batch_size=micro_batch_size,
-        )
-        self._write_back_result_field(
-            meta,
-            result,
-            result_key="logprobs",
-            tq_field="prev_logprobs",
-        )
+        try:
+            result: BatchedDataDict[Any] = self.get_logprobs(  # type: ignore[attr-defined]
+                data=data,
+                micro_batch_size=micro_batch_size,
+            )
+            self._write_back_result_field(
+                meta,
+                result,
+                result_key="logprobs",
+                tq_field="prev_logprobs",
+            )
+        except BaseException:
+            # No training pass follows a logprob pass that failed.
+            self._route_table = None
+            raise
         del result
 
     @accepts_trace_context
@@ -1370,13 +1464,19 @@ class TQWorkerMixin:
         accumulate in the backend's open-step state and surface once via
         ``finish_train_step_presharded``.
         """
-        data = self._fetch(meta)
+        # A later epoch of the open train step fetches these rows again.
+        data = self._fetch(meta, keep_routes=True)
         data, row_order = self._attach_or_repack_with_order(data, meta)
-        keep_mask = self.train_microbatch(  # type: ignore[attr-defined]
-            data=data,
-        )
-        if keep_mask is not None:
-            self._write_back_in_loss_keep_mask(meta, data, keep_mask, row_order)
+        try:
+            keep_mask = self.train_microbatch(  # type: ignore[attr-defined]
+                data=data,
+            )
+            if keep_mask is not None:
+                self._write_back_in_loss_keep_mask(meta, data, keep_mask, row_order)
+        except BaseException:
+            # No later epoch follows a training pass that failed.
+            self._route_table = None
+            raise
 
     def _write_back_in_loss_keep_mask(
         self,
@@ -1430,6 +1530,7 @@ class TQWorkerMixin:
         they report a per-step rate instead of accumulating silently for
         the worker's lifetime.
         """
+        self._route_table = None
         result = self.finish_train_step()  # type: ignore[attr-defined]
         result["is_replica_leader"] = bool(self._is_replica_leader())
         result["route_fallback_counts"] = dict(self._route_fallback_counts)
@@ -1445,4 +1546,5 @@ class TQWorkerMixin:
         weight-sync triggered mid-step). Backend drops accumulators and
         zeros gradients.
         """
+        self._route_table = None
         self.abort_train_step()  # type: ignore[attr-defined]

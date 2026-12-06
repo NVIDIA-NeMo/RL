@@ -51,6 +51,8 @@ every rank  per microbatch (bins = driver's micro_batch_indices):
 
 Only the replica-group leader reads from TQ; it broadcasts the batch unpadded, one field at a time, and every rank pads it afterwards to `GLOBAL_FORWARD_PAD_SEQLEN`. Fields in `schema.MICROBATCH_PADDED_FIELDS` (today: routes) stay per-row and are padded one microbatch at a time, right before the move to GPU; `NRL_ROUTE_BCAST=dense` instead builds and broadcasts the padded routes table on the leader.
 
+The fetch of a logprob pass (`get_logprobs_presharded`) and a training fetch of an open train step (`train_microbatch_presharded`) keep their routes table on every rank; no other fetch does. The next route fetch takes the table. If it asks for the same rows and plans in the same order (a step's training pass after its logprob pass, or a later epoch) it uses it: the leader then reads and broadcasts no routes, and a rank without the table raises. Otherwise the table is dropped before a new one is built. The table is also dropped when the train step finishes or is aborted and when the pass that kept it fails, and no rank keeps one in which a row fell back to the model's own routing. Reuse assumes that the step's staged fragments and row lengths do not change between its passes and that no consumer writes into the table, which both passes share.
+
 ---
 
 ## `KVBatchMeta`
