@@ -85,7 +85,9 @@ policy:
   make_sequence_length_divisible_by: 1
   precision: "bfloat16"
   logprob_chunk_size: null
-  offload_optimizer_for_logprob: true
+  # true: move the student's optimizer state to the CPU while the teachers run
+  # (frees GPU memory; costs two copies per train step).
+  offload_optimizer_for_logprob: false
   offload_policy_before_refit: false
   offload_optimizer_for_refit: true
   automodel_cfg:

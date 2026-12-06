@@ -27,6 +27,8 @@ from nemo_rl.algorithms.loss import (
     DistillationLossFn,
     DPOLossConfig,
     DPOLossFn,
+    MseValueLossConfig,
+    MseValueLossFn,
     NLLLossFn,
     prepare_loss_input,
 )
@@ -2740,7 +2742,7 @@ _CT_TEMPERATURE = 2.0
 def _write_ct_projection(tmp_path):
     """Dense top-k projection with two strict exact maps (s0->t0, s5->t4).
 
-    Strict exact-map rule: slot-0 weight 1.0 and a ``-1`` sentinel in slot 1.
+    Strict exact-map rule: slot-0 weight 1.0 and 0 in every other slot.
     The four middle rows are fuzzy (0.7/0.3, both slots real) so they fall in
     the uncommon partition. Result: common student {0, 5} / teacher {0, 4};
     uncommon teacher {1, 2, 3}.
@@ -2910,6 +2912,50 @@ def test_cross_tokenizer_gold_loss_all_samples_masked_is_zero(tmp_path):
     )
     assert n_valid.item() == 0
     assert torch.equal(loss.detach(), torch.zeros(()))
+
+
+def test_cross_tokenizer_gold_metrics_are_local_chunk_means(tmp_path, monkeypatch):
+    """kl_common / l1_uncommon are this rank's per-chunk means; the loss divides
+    by the WORLD valid-chunk count.
+
+    Doubling the all-reduced chunk count stands in for a second rank with as
+    many valid chunks: the loss halves, the reported metrics do not change.
+    """
+    torch.manual_seed(0)
+    path = _write_ct_projection(tmp_path)
+    loss_fn = CrossTokenizerDistillationLossFn(_ct_loss_cfg(path, gold_loss=True))
+    chunk_id = torch.tensor([[0, 0, 1]], dtype=torch.long)
+    data = _ct_gold_data(
+        chunk_id, chunk_id.clone(), torch.ones((1, 2), dtype=torch.bool), torch.ones(1)
+    )
+    logits = torch.randn(1, 3, _CT_V_STUDENT)
+    teacher_logits = torch.randn(1, 3, _CT_V_TEACHER)
+
+    def gold():
+        student_logits, align = _ct_gold_prep(logits, teacher_logits, data)
+        return loss_fn._compute_gold(
+            student_logits,
+            teacher_logits,
+            align,
+            projection_matrix_path=loss_fn.projection_matrix_paths[0],
+            teacher_vocab_size=loss_fn.teacher_vocab_sizes[0],
+            xtoken_loss=loss_fn.xtoken_loss,
+        )
+
+    # One process: the WORLD chunk count is this rank's count.
+    _, kl_local, l1_local, n_local, _ = gold()
+    monkeypatch.setattr(
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.group_all_reduce_sum",
+        lambda x, group: 2 * x,
+    )
+    loss, kl_common, l1_uncommon, n_valid, _ = gold()
+
+    assert n_valid.item() == n_local.item() == 2
+    assert kl_local.item() > 0.0 and l1_local.item() > 0.0
+    torch.testing.assert_close(kl_common, kl_local)
+    torch.testing.assert_close(l1_uncommon, l1_local)
+    T = _CT_TEMPERATURE
+    torch.testing.assert_close(loss, (kl_local + l1_local) / 2 * (T * T))
 
 
 def test_cross_tokenizer_mismatched_per_teacher_lists_raises(tmp_path):
@@ -3806,3 +3852,58 @@ def test_score_centering_rejects_unsupported_importance_sampling(overrides):
                 reference_policy_kl_penalty=0.0, score_centering=True, **overrides
             )
         )
+
+
+def test_distillation_loss_num_valid_samples_respects_sample_mask():
+    """The metric counts participating rows, not padded microbatch capacity."""
+    torch.manual_seed(0)
+    student_log_probs = torch.log_softmax(torch.randn(2, 3, 4), dim=-1)
+    teacher_log_probs = torch.log_softmax(torch.randn(2, 3, 4), dim=-1)
+    sample_mask = torch.tensor([1.0, 0.0])
+    data = {
+        "input_ids": torch.zeros(2, 4, dtype=torch.long),
+        "input_lengths": torch.full((2,), 4, dtype=torch.long),
+        "token_mask": torch.ones(2, 4),
+        "sample_mask": sample_mask,
+        "teacher_topk_logits": torch.empty(0),
+        "teacher_topk_indices": torch.empty(0, dtype=torch.long),
+    }
+    loss_fn = DistillationLossFn(
+        DistillationLossConfig(
+            kl_type="forward",
+            mixed_kl_weight=0.5,
+            zero_outside_topk=False,
+        )
+    )
+
+    _, metrics = loss_fn(
+        student_log_probs,
+        teacher_log_probs,
+        None,
+        data,
+        global_valid_seqs=sample_mask.sum(),
+        global_valid_toks=torch.tensor(3.0),
+    )
+
+    assert metrics["num_valid_samples"] == 1
+
+
+def test_mse_value_loss_num_valid_samples_respects_sample_mask():
+    loss_fn = MseValueLossFn(MseValueLossConfig())
+    sample_mask = torch.tensor([1.0, 0.0])
+    data = BatchedDataDict(
+        {
+            "token_mask": torch.ones(2, 3),
+            "sample_mask": sample_mask,
+            "returns": torch.zeros(2, 3),
+        }
+    )
+
+    _, metrics = loss_fn(
+        torch.zeros(2, 3),
+        data,
+        global_valid_seqs=sample_mask.sum(),
+        global_valid_toks=torch.tensor(3.0),
+    )
+
+    assert metrics["num_valid_samples"] == 1

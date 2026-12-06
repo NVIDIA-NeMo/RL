@@ -80,7 +80,7 @@ The per-step recipes below are for advanced customization (non-default weight th
 
 - **Automodel only.** Set `policy.automodel_cfg.enabled=true`. The Megatron policy worker is not wired for cross-tokenizer distillation.
 - **Teacher logits travel via CUDA IPC**, so student and teacher policies must be colocated on the same node. No remote-Ray transport for x-token logits.
-- **One colocated GPU pool, serial execution.** All teachers and the student share a single `RayVirtualCluster` (`max_colocated_worker_groups = len(teachers) + 1`). There is no separate generation worker (off-policy distillation trains on a fixed dataset) and no colocation toggle. Each step time-slices the shared GPUs: one teacher at a time is onloaded, runs its forward pass, ships its logits to the student over CUDA IPC, then offloads; the student trains last, reading and releasing each teacher's IPC buffer. GPU memory therefore holds exactly one teacher's params *or* the student's at any instant, plus the teachers' resident IPC logit buffers.
+- **One colocated GPU pool, serial execution.** All teachers and the student share a single `RayVirtualCluster` (`max_colocated_worker_groups = len(teachers) + 1`). There is no separate generation worker (off-policy distillation trains on a fixed dataset) and no colocation toggle. Each step time-slices the shared GPUs: one teacher at a time is onloaded, runs its forward pass, ships its logits to the student over CUDA IPC, then offloads; the student trains last, reading and releasing each teacher's IPC buffer. By default the student's params and optimizer state stay on the GPU, so during a teacher's forward pass GPU memory holds that teacher's params, the student's params and optimizer state, and the teachers' resident IPC logit buffers. With `policy.offload_optimizer_for_logprob: true`, the student's optimizer state waits on the CPU while the teachers run: the trainer moves it there after each train step and back before the next, which frees GPU memory at the cost of step time.
 
 ```
    RayVirtualCluster — one GPU pool, shared by every worker group
@@ -97,9 +97,12 @@ The per-step recipes below are for advanced customization (non-default weight th
        ⋮
      teacher_{N-1}  : onload → forward → ship logits (CUDA IPC) → offload
      student        : train → read each teacher's IPC buffer → release
+                      → optimizer state to CPU (only with
+                        policy.offload_optimizer_for_logprob: true)
 
-   At any instant: exactly ONE teacher's params OR the student's resident,
-   plus the teachers' IPC logit buffers (node-local).
+   Resident at any instant: the student's params (and optimizer state,
+   unless offloaded), at most ONE teacher's params, and the teachers'
+   IPC logit buffers (node-local).
 ```
 
 Future work will ease these requirements — we are actively working on improving cross-tokenizer distillation support.
