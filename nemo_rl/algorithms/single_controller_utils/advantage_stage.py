@@ -41,6 +41,7 @@ import torch
 from nemo_rl.algorithms.advantage_estimator import (
     GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
+    ReinforcePlusPlusAdvantageEstimator,
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.forest_utils.logical_advantage import (
@@ -112,14 +113,17 @@ if TYPE_CHECKING:
 
 
 def validate_forest_estimator(estimator: Any, *, is_ppo: bool) -> None:
-    """Forest owners support the standard GRPO estimator and PPO's GAE."""
+    """Forest owners support GRPO, Reinforce++ with baseline, and PPO's GAE."""
     if is_ppo:
         supported = isinstance(estimator, GeneralizedAdvantageEstimator)
+    elif isinstance(estimator, ReinforcePlusPlusAdvantageEstimator):
+        supported = bool(estimator.minus_baseline and not estimator.use_kl_in_reward)
     else:
         supported = isinstance(estimator, GRPOAdvantageEstimator)
     if not supported:
         raise ValueError(
-            "Forest logical owners require the standard GRPO estimator or PPO's GAE"
+            "Forest logical owners require GRPO, Reinforce++ with "
+            "minus_baseline=True and use_kl_in_reward=False, or PPO's GAE"
         )
 
 
@@ -721,8 +725,8 @@ class AdvantageComputer:
         # Value-model estimators (GAE) hand back the regression target alongside
         # the advantages; the group-relative ones return a bare tensor.
         returns: Optional[torch.Tensor] = None
-        # PPO runs GAE per physical row with its own values (below); GRPO
-        # computes one advantage per logical owner and fans it out.
+        # PPO runs GAE per physical row with its own values (below); the
+        # group-relative estimators compute one advantage per logical owner.
         if has_valid_training_tokens and owner_batch is not None and not cfg.is_ppo:
             rows = owner_batch.representative_rows
             owner_participation = torch.zeros_like(
@@ -736,6 +740,14 @@ class AdvantageComputer:
             owner_kwargs: dict[str, torch.Tensor] = {}
             if normalize_rows is not None:
                 owner_kwargs["normalize_rows"] = normalize_rows[rows]
+            if isinstance(
+                self._advantage_estimator, ReinforcePlusPlusAdvantageEstimator
+            ):
+                # A loss-masked owner can still vote in its group's baseline,
+                # but only surviving next-token targets weight global whitening.
+                owner_kwargs["normalization_mask"] = owner_batch.action_token_counts(
+                    mask[:, 1:]
+                ).unsqueeze(-1)
             owner_advantages = self._advantage_estimator.compute_advantage(
                 prompt_ids=owner_batch.group_ids,
                 rewards=rewards[rows],
@@ -748,7 +760,7 @@ class AdvantageComputer:
                 or not torch.isfinite(owner_advantages).all()
             ):
                 raise ValueError(
-                    "GRPO must return one finite advantage per Forest owner"
+                    "The estimator must return one finite advantage per Forest owner"
                 )
             # Clip one value per rollout before fanout, preserving zero values
             # for filtered owners and ownerless execution padding.
