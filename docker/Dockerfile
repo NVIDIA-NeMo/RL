@@ -295,6 +295,10 @@ COPY --from=nemo-rl docker/install_mooncake.sh /usr/local/libexec/install_moonca
 # Part of this recipe, not of the selected source: an older NRL_GIT_REF has no such script.
 COPY docker/prune_uv_cache.py /usr/local/bin/prune_uv_cache.py
 COPY --from=nemo-rl --link research/ ./research/
+# NeMo RL's vLLM plugin is a workspace member, so the syncs below install it (editable).
+# Only its metadata comes in here, so editing the plugin does not rebuild this hour-long
+# layer; its source arrives with the rest of the tree in the release stage.
+COPY --from=nemo-rl workspaces/nemo_rl_vllm_plugin/pyproject.toml ./workspaces/nemo_rl_vllm_plugin/
 COPY --from=nemo-rl --link \
     --exclude=TensorRT-LLM-workspace \
     --exclude=TensorRT-LLM-workspace/** \
@@ -351,6 +355,9 @@ fi
 # to warm the uv cache, then at the end just sync the default dependencies.
 # Do everything in one layer to prevent large layers.
 
+# An empty package for the plugin's editable install; the release stage copies the real one.
+mkdir -p workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin
+touch workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin/__init__.py
 apt-get update
 # DeepEP's multinode link needs the exact filename libnvidia-ml.so.1; the CUDA base
 # only ships stubs/libnvidia-ml.so. Purged again after the syncs below.

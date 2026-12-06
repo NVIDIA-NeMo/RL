@@ -980,7 +980,7 @@ class BaseVllmGenerationWorker:
 
         vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
         (no capture-range, cuda-graph-trace=node). The ``vllm.general_plugins`` entry
-        point ``nemo_rl`` (``nemo_rl.utils.vllm_plugin.register``) installs NeMo RL's
+        point ``nemo_rl`` (``nemo_rl_vllm_plugin.register``) installs NeMo RL's
         config, which uses capture-range=cudaProfilerApi so tracing waits until
         start_gpu_profiling() triggers cudaProfilerStart() on each internal worker via
         collective_rpc. vLLM loads the plugin in every process it starts, including a

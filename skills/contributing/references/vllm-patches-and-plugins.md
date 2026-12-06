@@ -1,0 +1,12 @@
+# vLLM patches and plugins
+
+How a change makes vLLM behave differently. The explanation, examples and tables are in [docs/vllm-patches-and-plugins.md](../../../docs/vllm-patches-and-plugins.md); read it before changing vLLM's behavior. Each rule below links its section.
+
+- **Every change to vLLM's behavior lives in NeMo RL's vLLM plugin, `workspaces/nemo_rl_vllm_plugin/`, never in `nemo_rl/` and never as an edit to vLLM's files on disk.** `register()` applies the changes that must run in vLLM's processes; a change only NeMo RL's actor needs is a package function NeMo RL calls. Contributing Details: [The Plugin](../../../docs/vllm-patches-and-plugins.md#the-plugin).
+- **The package never imports `nemo_rl`, and its modules import only the standard library at the top.** It also installs into a stock vLLM image. Contributing Details: [The Plugin](../../../docs/vllm-patches-and-plugins.md#the-plugin).
+- **Fixes are always applied; a feature is applied only when its env var, named in `nemo_rl_vllm_plugin/envs.py`, is set.** Contributing Details: [The Plugin](../../../docs/vllm-patches-and-plugins.md#the-plugin).
+- **Pick the first that works: a supported hook, then a patch (`patching.wrap`, a wrapper that calls vLLM's function), then an in-memory rewrite.** Contributing Details: [Which One to Use](../../../docs/vllm-patches-and-plugins.md#which-one-to-use).
+- **An in-memory rewrite comes with a vLLM PR, links it in its docstring, and is deleted when that PR is in the pinned vLLM.** Contributing Details: [In-Memory Rewrite](../../../docs/vllm-patches-and-plugins.md#in-memory-rewrite).
+- **Every change raises at startup when it cannot apply, is safe to run twice, and calls the function it replaces; never warn and continue.** Contributing Details: [Rules for Every Change](../../../docs/vllm-patches-and-plugins.md#rules-for-every-change).
+- **Every change has a test in `tests/unit/nemo_rl_vllm_plugin/` that fails on the vLLM bump that breaks it; a rewrite's test pins the sha256 of the original function, and every change is added to the load-through-vLLM test.** Contributing Details: [How Each Change Is Tested](../../../docs/vllm-patches-and-plugins.md#how-each-change-is-tested).
+- **Register only names NeMo RL owns, and keep the plugin working next to other packages' vLLM plugins.** Contributing Details: [Next to Other Packages' Plugins](../../../docs/vllm-patches-and-plugins.md#next-to-other-packages-plugins).

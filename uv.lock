@@ -57,6 +57,7 @@ conflicts = [[
 members = [
     "flow-grpo",
     "nemo-rl",
+    "nemo-rl-vllm-plugin",
     "template-project",
 ]
 constraints = [
@@ -4057,6 +4058,7 @@ dependencies = [
     { name = "nccl4py", version = "0.3.1.post1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-7-nemo-rl-trtllm' or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-mcore') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-vllm')" },
     { name = "nccl4py", version = "0.5.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
     { name = "nemo-lens", extra = ["aiohttp", "fastapi", "sdk"] },
+    { name = "nemo-rl-vllm-plugin" },
     { name = "ninja" },
     { name = "nixl" },
     { name = "num2words" },
@@ -4260,6 +4262,11 @@ test = [
     { name = "pytest-testmon" },
     { name = "pytest-timeout" },
 ]
+
+[[package]]
+name = "nemo-rl-vllm-plugin"
+version = "0.8.0+vllm0.33.0"
+source = { editable = "workspaces/nemo_rl_vllm_plugin" }
 
 [[package]]
 name = "networkx"
