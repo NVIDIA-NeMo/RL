@@ -76,7 +76,8 @@ from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_model_config
-from transformers import PreTrainedTokenizerBase
+from megatron.training.models.base import ModelConfig as BuilderModelConfig
+from transformers import AutoConfig, PreTrainedTokenizerBase
 
 from nemo_rl.distributed.model_utils import patch_gpt_model_forward_for_linear_ce_fusion
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
@@ -1003,6 +1004,17 @@ def validate_megatron_config(megatron_cfg: Any, config: Mapping[str, Any]) -> No
         megatron_cfg.model.moe_hybridep_pad_uneven_dispatch_inputs = False
 
 
+def _build_provider_from_hf(hf_model_name: str, config: PolicyConfig) -> Any:
+    """Build a weightless Megatron Bridge model provider from a HuggingFace config."""
+    hf_config_overrides = cast(
+        Mapping[str, Any], config.get("hf_config_overrides") or {}
+    )
+    hf_cfg = AutoConfig.from_pretrained(
+        hf_model_name, trust_remote_code=True, **hf_config_overrides
+    )
+    return AutoBridge.from_hf_config(hf_cfg).to_megatron_provider(load_weights=False)
+
+
 def setup_model_config(
     config: PolicyConfig,
     rank,
@@ -1035,14 +1047,7 @@ def setup_model_config(
     )
 
     if derive_provider_from_hf:
-        from transformers import AutoConfig
-
-        hf_config_overrides = config.get("hf_config_overrides", {}) or {}
-        hf_cfg = AutoConfig.from_pretrained(
-            hf_model_name, trust_remote_code=True, **hf_config_overrides
-        )
-        bridge_obj = AutoBridge.from_hf_config(hf_cfg)
-        model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
+        model_cfg = _build_provider_from_hf(hf_model_name, config)
     else:
         # Locate the run_config.yaml.
         # - megatron_bridge: pretrained_path IS the iter dir, so run_config.yaml
@@ -1050,15 +1055,6 @@ def setup_model_config(
         # - HF (converted): pretrained_path is the cache root; the conversion
         #   always writes to iter_0000000/.
         if fmt == "megatron_bridge":
-            hf_config_overrides = config.get("hf_config_overrides", {}) or {}
-            if hf_config_overrides:
-                warnings.warn(
-                    "hf_config_overrides is set but will be ignored for megatron_bridge "
-                    "format. The model architecture is read directly from the checkpoint's "
-                    "run_config.yaml and cannot be overridden at load time.",
-                    UserWarning,
-                    stacklevel=2,
-                )
             pretrained_run_config = os.path.join(pretrained_path, "run_config.yaml")
         else:
             pretrained_run_config = os.path.join(
@@ -1091,6 +1087,27 @@ def setup_model_config(
                 f"{'=' * 80}"
             )
             raise
+
+        if isinstance(model_cfg, ModelProviderMixin):
+            if fmt == "megatron_bridge" and (config.get("hf_config_overrides") or {}):
+                warnings.warn(
+                    "hf_config_overrides is set but will be ignored because this "
+                    "megatron_bridge checkpoint contains a model provider. The model "
+                    "architecture is read directly from run_config.yaml and cannot be "
+                    "overridden at load time.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        elif isinstance(model_cfg, BuilderModelConfig):
+            # Builder-format checkpoints load as a ModelConfig lacking provide(); rebuild from HF.
+            model_cfg = _build_provider_from_hf(hf_model_name, config)
+            derive_provider_from_hf = True
+        else:
+            raise TypeError(
+                f"Unsupported model config loaded from {pretrained_run_config}: "
+                "expected ModelProviderMixin or ModelConfig, "
+                f"got {type(model_cfg).__name__}."
+            )
 
     # Construct the final provider with model-only overrides before applying
     # NeMo-RL's first-class Megatron settings. Conflicts are rejected so the

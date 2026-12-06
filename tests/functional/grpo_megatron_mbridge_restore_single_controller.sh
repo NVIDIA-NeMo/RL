@@ -18,9 +18,11 @@
 #
 # Phase 1: run SC on DONOR_MODEL to force its HF->megatron-bridge conversion.
 # Phase 2: run SC on MODEL_NAME with pretrained_checkpoint pointing at that
-#          bridge checkpoint (format=megatron_bridge).
+#          bridge checkpoint (provider format, format=megatron_bridge).
 # Phase 3: convert the bridge iter dir to MLM format and re-run with
 #          format=megatron_lm.
+# Phase 4: import DONOR_MODEL through Megatron-Bridge's builder path
+#          (run_config.yaml with _builder_) and re-run with format=megatron_bridge.
 #
 # Unlike the legacy test, the checkpoint does not hold the policy model's own
 # weights: DONOR_MODEL has MODEL_NAME's architecture but different weights, and
@@ -33,6 +35,7 @@
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 PROJECT_ROOT=$(realpath $SCRIPT_DIR/../..)
+source "$SCRIPT_DIR/_mbridge_restore_helpers.sh"
 git config --global --add safe.directory $PROJECT_ROOT
 
 set -eou pipefail
@@ -60,8 +63,6 @@ else
     MEGATRON_CKPT_BASE="$HOME/.cache/huggingface/nemo_rl"
 fi
 BRIDGE_CKPT="${MEGATRON_CKPT_BASE}/${DONOR_MODEL}/iter_0000000"
-# MODEL_NAME's own conversion: the restore phases must never load it.
-POLICY_OWN_CKPT="${MEGATRON_CKPT_BASE}/${MODEL_NAME}"
 
 cd $PROJECT_ROOT
 
@@ -137,18 +138,7 @@ YAML
         "${EXTRA_OVERRIDES[@]}" \
         2>&1 | tee $phase_log | tee -a $RUN_LOG
 
-    # Megatron-Bridge prints one load line per model it restores (policy and
-    # reference). Each must come from the pretrained checkpoint.
-    if ! grep -i 'loading .*checkpoint' "$phase_log" | grep -qF "$pretrained_path"; then
-        echo "[ERROR] ${fmt}: no checkpoint load from ${pretrained_path} in ${phase_log}."
-        exit 1
-    fi
-    if grep -i 'loading .*checkpoint' "$phase_log" | grep -qF "$POLICY_OWN_CKPT"; then
-        echo "[ERROR] ${fmt}: loaded ${MODEL_NAME}'s own conversion instead of" \
-             "the pretrained checkpoint."
-        exit 1
-    fi
-    echo "[INFO] ${fmt}: trainer loaded ${pretrained_path}"
+    assert_policy_and_ref_loaded_checkpoint "$phase_log" "$fmt" "$pretrained_path"
 
     uv run --no-sync tests/json_dump_tb_logs.py $log_subdir --output_path $metrics_json
 
@@ -178,7 +168,9 @@ run_restore_phase \
 # ---------------------------------------------------------------------------
 echo "[INFO] Phase 3: convert bridge → MLM and restore"
 MLM_CKPT="$EXP_DIR/mlm_ckpt/iter_0000000"
-trap "rm -rf $EXP_DIR/mlm_ckpt" EXIT
+BUILDER_CKPT_ROOT="$EXP_DIR/mbridge_builder_ckpt"
+BUILDER_CKPT="$BUILDER_CKPT_ROOT/iter_0000000"
+trap 'rm -rf "$EXP_DIR/mlm_ckpt" "$BUILDER_CKPT_ROOT"' EXIT
 # Current torch_dist checkpoints store common state through MCore, so the
 # converter needs the checked-out Megatron-LM package on its import path.
 MEGATRON_LM_SRC="$PROJECT_ROOT/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
@@ -201,3 +193,15 @@ run_restore_phase \
     "$EXP_DIR/metrics_phase3_mlm.json" \
     "$MLM_CKPT" \
     "megatron_lm"
+
+# ---------------------------------------------------------------------------
+# Phase 4: import DONOR_MODEL via Bridge's builder path and restore via format=megatron_bridge.
+# ---------------------------------------------------------------------------
+echo "[INFO] Phase 4: import builder-format bridge checkpoint and restore"
+import_mbridge_builder_checkpoint "$DONOR_MODEL" "$BUILDER_CKPT_ROOT"
+
+run_restore_phase \
+    "$LOG_DIR/phase4_mbridge_builder" \
+    "$EXP_DIR/metrics_phase4_mbridge_builder.json" \
+    "$BUILDER_CKPT" \
+    "megatron_bridge"

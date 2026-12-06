@@ -4241,10 +4241,52 @@ class TestSetupModelConfig:
 
     @staticmethod
     def _make_model_cfg_mock() -> MagicMock:
-        """Mock megatron provider that tolerates __post_init__()."""
-        model_cfg = MagicMock()
+        """Mock megatron provider that satisfies ModelProviderMixin and tolerates __post_init__()."""
+        from megatron.bridge.models.gpt_provider import GPTModelProvider
+
+        model_cfg = MagicMock(spec=GPTModelProvider)
         model_cfg.__post_init__ = MagicMock()
         return model_cfg
+
+    @staticmethod
+    def _make_serializable_provider_config() -> Any:
+        """Build a dataclass-backed ModelProviderMixin instance for override/serialization tests."""
+        from megatron.bridge.models.model_provider import ModelProviderMixin
+
+        @dataclass
+        class _SerializableProviderConfig(_SerializableModelConfig, ModelProviderMixin):
+            def provide(self, pre_process=None, post_process=None, vp_stage=None):
+                return None
+
+        return _SerializableProviderConfig()
+
+    @staticmethod
+    def _write_builder_run_config(iter_dir: Path) -> None:
+        """Write a serialized builder-format BridgeGPTModelConfig run_config.yaml."""
+        from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+        from megatron.bridge.models.transformer_config import (
+            TransformerConfig as BridgeTransformerConfig,
+        )
+        from megatron.bridge.training.config import ConfigContainer
+
+        builder_cfg = BridgeGPTModelConfig(
+            transformer=BridgeTransformerConfig(
+                num_layers=2,
+                hidden_size=16,
+                num_attention_heads=2,
+            ),
+            vocab_size=128,
+        )
+        ConfigContainer(
+            model=builder_cfg,
+            train=None,
+            optimizer=None,
+            scheduler=None,
+            dataset=None,
+            logger=None,
+            tokenizer=None,
+            checkpoint=None,
+        ).to_yaml(str(iter_dir / "run_config.yaml"))
 
     @pytest.mark.parametrize(
         ("pretrained_checkpoint", "skip_weight_load"),
@@ -4436,7 +4478,7 @@ class TestSetupModelConfig:
         iteration_dir = tmp_path / "iter_0000000"
         iteration_dir.mkdir()
         (iteration_dir / "run_config.yaml").touch()
-        model_cfg = _SerializableModelConfig()
+        model_cfg = self._make_serializable_provider_config()
         config = {
             "pretrained_checkpoint": None,
             "megatron_cfg": {
@@ -4616,6 +4658,211 @@ class TestSetupModelConfig:
             )
 
         mock_load_model_config.assert_called_once_with(str(iteration_dir))
+
+    def test_megatron_bridge_builder_checkpoint_rebuilds_provider_from_hf(
+        self, tmp_path, request
+    ):
+        """Builder-format megatron_bridge checkpoints rebuild the provider from HF while loading checkpoint weights."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        mocks = self._apply_patches(request)
+        self._write_builder_run_config(tmp_path)
+
+        rebuilt_provider = self._make_model_cfg_mock()
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.return_value = rebuilt_provider
+
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {},
+        }
+
+        with (
+            patch(
+                "nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"
+            ) as mock_ac,
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", UserWarning)
+            mock_ab.from_hf_config.return_value = mock_bridge
+            _, returned_model_cfg = setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        mock_ac.assert_called_once_with("test-model", trust_remote_code=True)
+        mock_ab.from_hf_config.assert_called_once_with(mock_ac.return_value)
+        mock_bridge.to_megatron_provider.assert_called_once_with(load_weights=False)
+        rebuilt_provider.finalize.assert_called_once()
+        rebuilt_provider.__post_init__.assert_called_once()
+        assert returned_model_cfg is rebuilt_provider
+        assert mocks["_create_megatron_config"].call_args.args[0] is rebuilt_provider
+        assert mocks["_create_checkpoint_config"].call_args.args[0] == str(tmp_path)
+
+    def test_megatron_bridge_builder_checkpoint_forwards_hf_config_overrides_without_warning(
+        self, tmp_path, request
+    ):
+        """Builder-format megatron_bridge checkpoints forward hf_config_overrides to AutoConfig without warning."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        self._write_builder_run_config(tmp_path)
+
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.return_value = self._make_model_cfg_mock()
+        overrides = {"rms_norm_eps": 1e-5}
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "hf_config_overrides": overrides,
+            "megatron_cfg": {},
+        }
+
+        with (
+            patch(
+                "nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"
+            ) as mock_ac,
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", UserWarning)
+            mock_ab.from_hf_config.return_value = mock_bridge
+            setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        mock_ac.assert_called_once_with(
+            "test-model",
+            trust_remote_code=True,
+            rms_norm_eps=1e-5,
+        )
+
+    def test_megatron_bridge_builder_checkpoint_with_skip_weight_load_drops_ckpt_path(
+        self, tmp_path, request
+    ):
+        """Refit-fed policies with a builder-format megatron_bridge checkpoint rebuild from HF and omit ckpt load."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        mocks = self._apply_patches(request)
+        self._write_builder_run_config(tmp_path)
+
+        rebuilt_provider = self._make_model_cfg_mock()
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.return_value = rebuilt_provider
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {"checkpoint": {"async_save": True}},
+        }
+
+        with (
+            patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+        ):
+            mock_ab.from_hf_config.return_value = mock_bridge
+            _, returned_model_cfg = setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+                skip_weight_load=True,
+            )
+
+        assert returned_model_cfg is rebuilt_provider
+        rebuilt_provider.finalize.assert_called_once()
+        ckpt_call = mocks["_create_checkpoint_config"].call_args
+        assert ckpt_call.args[0] is None
+        assert ckpt_call.kwargs["ckpt_cfg"] is None
+
+    def test_megatron_bridge_builder_checkpoint_applies_model_overrides_to_rebuilt_provider(
+        self, tmp_path, request
+    ):
+        """model_overrides merge onto the HF-rebuilt provider when loading a builder-format checkpoint."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        self._write_builder_run_config(tmp_path)
+
+        rebuilt_provider = self._make_serializable_provider_config()
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.return_value = rebuilt_provider
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {
+                "model_overrides": {
+                    "masked_softmax_fusion": False,
+                    "nested_config": {"enabled": True},
+                }
+            },
+        }
+
+        with (
+            patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+        ):
+            mock_ab.from_hf_config.return_value = mock_bridge
+            _, merged_model_cfg = setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        assert merged_model_cfg is not rebuilt_provider
+        assert merged_model_cfg.masked_softmax_fusion is False
+        assert merged_model_cfg.nested_config.enabled is True
+        assert merged_model_cfg.finalized is True
+
+    def test_megatron_bridge_unrecognized_model_config_raises_type_error(
+        self, tmp_path, request
+    ):
+        """Unrecognized model config in run_config.yaml raises TypeError."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        run_config_path = tmp_path / "run_config.yaml"
+        run_config_path.write_text("model: {}\n")
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {},
+        }
+
+        with pytest.raises(
+            TypeError,
+            match="expected ModelProviderMixin or ModelConfig, got dict",
+        ) as exc_info:
+            setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        assert str(run_config_path) in str(exc_info.value)
 
 
 @pytest.mark.mcore
