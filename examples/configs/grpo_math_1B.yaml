@@ -160,6 +160,21 @@ checkpointing:
   # index. Required for recovery-capable samplers to preserve completed,
   # unconsumed rollouts.
   save_data_plane: false
+  # SingleController only: when checkpoint_must_save_by fires, hold that last
+  # save up to this many seconds until the next step's batch is complete, so the
+  # next job restores it instead of regenerating it. null disables the hold.
+  exit_drain_max_s: null
+  # SingleController only: when the next step's batch is already complete, project
+  # it as ready_batch_projection_margin x this job's mean step time less rollout
+  # wait, instead of the mean step time.
+  ready_batch_projection: false
+  ready_batch_projection_margin: 1.25
+  # SingleController only: when the next step's batch is incomplete, project it as
+  # what is left of its rollout wave (fresh_batch_wave_s, the longest a dispatched
+  # group takes to become ready, less the newest in-flight group's age) plus the
+  # ready-batch estimate. With exit_drain_max_s, also skip a hold the wave outlasts.
+  fresh_batch_projection: false
+  fresh_batch_wave_s: null
 
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"

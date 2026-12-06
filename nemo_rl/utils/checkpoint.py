@@ -26,6 +26,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import (
+    Annotated,
     Any,
     Callable,
     Iterator,
@@ -39,7 +40,7 @@ from typing import (
 import numpy as np
 import torch
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from nemo_rl.telemetry.instrumentation import (
     checkpoint_finalize_span,
@@ -230,6 +231,28 @@ class CheckpointingConfig(BaseModel, extra="allow"):
             frontier-aligned async resume or a SingleController native TQ resume
             regenerates the buffered prompt groups on the current policy instead
             of reusing completed groups.
+        exit_drain_max_s (Optional[float]): SingleController only. When the
+            ``checkpoint_must_save_by`` guard fires, hold its checkpoint for up to
+            this many seconds until the next step's batch is complete, so the next
+            job restores that batch from the replay-buffer checkpoint instead of
+            regenerating it. The hold also ends at the deadline itself. None
+            disables it. Requires ``checkpoint_must_save_by``,
+            ``save_data_plane=true`` and the in_order sampler.
+        ready_batch_projection (bool): SingleController only. When the next step's
+            batch is already complete, the ``checkpoint_must_save_by`` guard projects
+            that step as ``ready_batch_projection_margin`` times this job's mean step
+            time less its rollout wait, instead of the mean step time. Requires
+            ``checkpoint_must_save_by`` and the in_order sampler.
+        ready_batch_projection_margin (float): Margin (> 1) on that projection.
+        fresh_batch_projection (bool): SingleController only. When the next step's
+            batch is incomplete, the guard projects that step as what is left of the
+            batch's rollout wave (``fresh_batch_wave_s`` less the age of its newest
+            in-flight group) plus the ready-batch estimate, never less than the mean
+            step time. With ``exit_drain_max_s``, the drain also skips a hold that
+            would end before that wave can. Requires ``fresh_batch_wave_s``,
+            ``checkpoint_must_save_by`` and the in_order sampler.
+        fresh_batch_wave_s (Optional[float]): The longest a dispatched rollout group
+            takes to become ready, in seconds (the agent timeout plus grading slack).
     """
 
     enabled: bool
@@ -246,6 +269,51 @@ class CheckpointingConfig(BaseModel, extra="allow"):
     save_optimizer: bool = True
     save_data_plane: bool = False
     load_replay_buffer: bool = True
+    exit_drain_max_s: Optional[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = (
+        None
+    )
+    ready_batch_projection: bool = False
+    ready_batch_projection_margin: Annotated[
+        float, Field(gt=1.0, allow_inf_nan=False)
+    ] = 1.25
+    fresh_batch_projection: bool = False
+    fresh_batch_wave_s: Optional[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = (
+        None
+    )
+
+    @model_validator(mode="after")
+    def _validate_time_guard_options(self) -> "CheckpointingConfig":
+        if self.exit_drain_max_s is not None:
+            if not self.enabled:
+                raise ValueError(
+                    "checkpointing.exit_drain_max_s requires checkpointing.enabled=true"
+                )
+            if not self.save_data_plane:
+                raise ValueError(
+                    "checkpointing.exit_drain_max_s requires "
+                    "checkpointing.save_data_plane=true: the drained batch reaches "
+                    "the next job only through the replay-buffer checkpoint"
+                )
+            if self.checkpoint_must_save_by is None:
+                raise ValueError(
+                    "checkpointing.exit_drain_max_s requires "
+                    "checkpointing.checkpoint_must_save_by: the drain only runs when "
+                    "that time guard fires, and the deadline also bounds the hold"
+                )
+        for option in ("ready_batch_projection", "fresh_batch_projection"):
+            if getattr(self, option) and self.checkpoint_must_save_by is None:
+                raise ValueError(
+                    f"checkpointing.{option} requires "
+                    "checkpointing.checkpoint_must_save_by: it only changes how that "
+                    "time guard projects the next step"
+                )
+        if self.fresh_batch_projection and self.fresh_batch_wave_s is None:
+            raise ValueError(
+                "checkpointing.fresh_batch_projection requires "
+                "checkpointing.fresh_batch_wave_s: the longest a dispatched rollout "
+                "group takes to become ready (agent timeout plus grading slack)"
+            )
+        return self
 
 
 _AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(
