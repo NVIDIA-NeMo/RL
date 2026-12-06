@@ -2945,7 +2945,7 @@ def test_cross_tokenizer_gold_metrics_are_local_chunk_means(tmp_path, monkeypatc
     # One process: the WORLD chunk count is this rank's count.
     _, kl_local, l1_local, n_local, _ = gold()
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.cross_tokenizer.x_token.group_all_reduce_sum",
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.group_all_reduce_sum",
         lambda x, group: 2 * x,
     )
     loss, kl_common, l1_uncommon, n_valid, _ = gold()

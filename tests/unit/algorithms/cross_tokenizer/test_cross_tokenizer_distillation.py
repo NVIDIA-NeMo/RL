@@ -44,7 +44,6 @@ from pydantic import ValidationError
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 import nemo_rl.algorithms.cross_tokenizer_distillation as xt_mod
-from nemo_rl.algorithms.cross_tokenizer.loss_utils import LocalizedAlignment
 from nemo_rl.algorithms.cross_tokenizer_distillation import (
     MasterConfig,
     TeacherConfig,
@@ -56,6 +55,7 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
     xtoken_non_student_seq_keys,
     xtoken_off_policy_distillation_train,
 )
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import LocalizedAlignment
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )
