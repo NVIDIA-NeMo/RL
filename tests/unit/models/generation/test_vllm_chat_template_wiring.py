@@ -1050,12 +1050,13 @@ def test_restored_call_reaches_the_engine_with_the_remaining_budget(
         # Answered from the saved prefix, without decoding a token.
         assert outputs == ["finished output"]
         assert [finished.reason for finished in built] == [terminal]
-        # The engine never ran, so the answer carries the saved routes: the
-        # turn before the delta and the final token have none.
+        # The engine never ran, so the answer carries the saved routes from
+        # the boundary row on, as an engine's would: the parent's last token
+        # and the final token have none.
         terminal_routes = built[0].routed_experts
-        assert terminal_routes.shape[0] == len(conversation) + len(delta)
-        assert torch.equal(terminal_routes[len(conversation) : -1], routes[:-1])
-        assert (terminal_routes[: len(conversation)] < 0).all()
+        assert terminal_routes.shape[0] == 1 + len(delta)
+        assert torch.equal(terminal_routes[1:-1], routes[:-1])
+        assert (terminal_routes[0] < 0).all()
         assert (terminal_routes[-1] < 0).all()
 
 

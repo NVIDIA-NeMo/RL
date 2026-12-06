@@ -479,7 +479,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         if captured:
             result = await self._stage(chat, final_output)
         else:
-            result = self._call_result(final_output)
+            result = self._call_result(chat, final_output)
             if chat.logprobs:
                 output["logprobs"] = _wire_logprobs(completion.logprobs)
         reply: GymEngineReply = {
@@ -560,7 +560,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             raise RuntimeError(f"No output received for request {context.id()}")
         return final_output
 
-    def _routes(self, final_output: Any, *, encode_for_wire: bool) -> Any:
+    def _routes(self, chat: Any, final_output: Any, *, encode_for_wire: bool) -> Any:
         """The call's routes, as the native endpoint attaches them; None if off.
 
         With router replay on, a call vLLM returned no routes for fails
@@ -577,9 +577,10 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             logger=LOGGER,
             routed_experts_dtype=self._host.routed_experts_dtype,
             encode_for_wire=encode_for_wire,
+            routed_experts_prompt_start=chat.routed_experts_prompt_start,
         )
 
-    def _call_result(self, final_output: Any) -> GymCallResult:
+    def _call_result(self, chat: Any, final_output: Any) -> GymCallResult:
         """An uncaptured call's tokens and routes, as the native message carries them."""
         completion = final_output.outputs[0]
         generation_log_probs = None
@@ -597,7 +598,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             prompt_token_ids=list(final_output.prompt_token_ids),
             generation_token_ids=list(completion.token_ids),
             generation_log_probs=generation_log_probs,
-            routed_experts=self._routes(final_output, encode_for_wire=True),
+            routed_experts=self._routes(chat, final_output, encode_for_wire=True),
         )
 
     async def _stage(self, chat: Any, final_output: Any) -> GymCallResult:
@@ -608,19 +609,21 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         if self._host._capture_top_logprobs:
             # Off the loop, as natively: the sampler top-k scales with the
             # completion's length and K.
-            content = await asyncio.to_thread(self._response_to_stage, final_output)
+            content = await asyncio.to_thread(
+                self._response_to_stage, chat, final_output
+            )
         else:
-            content = self._response_to_stage(final_output)
+            content = self._response_to_stage(chat, final_output)
         content = await save_capture(self._host, chat, content)
         return GymCallResult(ng_commit_coords=content[NG_COMMIT_COORDS_FIELD])
 
-    def _response_to_stage(self, final_output: Any) -> dict[str, Any]:
+    def _response_to_stage(self, chat: Any, final_output: Any) -> dict[str, Any]:
         """A captured call's response, with the fields the native endpoint stages."""
         completion = final_output.outputs[0]
         message: dict[str, Any] = {"generation_token_ids": list(completion.token_ids)}
         if completion.logprobs is not None:
             _, message["generation_log_probs"] = chat_generation_tokens(completion)
-        routes = self._routes(final_output, encode_for_wire=False)
+        routes = self._routes(chat, final_output, encode_for_wire=False)
         if routes is not None:
             message["routed_experts"] = routes
         if self._host._capture_top_logprobs:

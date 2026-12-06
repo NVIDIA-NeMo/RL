@@ -601,6 +601,53 @@ def test_attach_routed_experts_to_chat_response_choices_warns_on_missing_routes(
     ]
 
 
+def _chat_routes_from(prompt_start: int, engine_start: int) -> list:
+    """One choice's attached routes when the engine returns them from ``engine_start`` on."""
+    # Three prompt tokens and two generated: vLLM routes all but the last.
+    routes = torch.tensor(
+        [[[10]], [[11]], [[12]], [[13]]], dtype=ROUTED_EXPERTS_FALLBACK_DTYPE
+    )
+    final_res = SimpleNamespace(
+        prompt_token_ids=[101, 102, 103],
+        outputs=[
+            SimpleNamespace(
+                index=0, token_ids=[200, 201], routed_experts=routes[engine_start:]
+            )
+        ],
+    )
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(index=0, message=SimpleNamespace())]
+    )
+    attach_routed_experts_to_chat_response_choices(
+        response,
+        final_res,
+        device=torch.device("cpu"),
+        logger=MagicMock(),
+        routed_experts_prompt_start=prompt_start,
+    )
+    return _decoded_routes(response.choices[0].message.routed_experts)
+
+
+@pytest.mark.parametrize("prompt_start", [0, 2, 3])
+def test_attach_routed_experts_to_chat_response_choices_from_the_prompt_start(
+    prompt_start,
+):
+    # The routes of a request that set routed_experts_prompt_start are the
+    # whole sequence's from that token on, the final sentinel row included.
+    whole_sequence = _chat_routes_from(0, 0)
+    assert whole_sequence[-1] == [[R3_MISSING_ROUTE_SENTINEL]]
+    assert (
+        _chat_routes_from(prompt_start, prompt_start) == whole_sequence[prompt_start:]
+    )
+
+
+def test_attach_routed_experts_to_chat_response_choices_refuses_routes_before_the_prompt_start():
+    # An engine that ignored the request's routed_experts_prompt_start returns
+    # more rows than the request asked for.
+    with pytest.raises(ValueError, match="too many routed_experts routes"):
+        _chat_routes_from(2, 0)
+
+
 def test_attach_routed_experts_to_chat_response_choices_raises_for_unmatched_choice():
     final_res = SimpleNamespace(
         prompt_token_ids=[101, 102],

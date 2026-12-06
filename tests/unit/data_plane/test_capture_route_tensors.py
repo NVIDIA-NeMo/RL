@@ -135,12 +135,16 @@ def test_served_capture_bypasses_codec_through_route_consumers(
         ng_capture=admission, stream=False, logprobs=True, top_logprobs=2
     )
     VllmAsyncGenerationWorkerImpl._begin_request_capture(worker, request, prompt)
+    # The call asks the engine for its routes from the boundary row on.
+    boundary_rows = 1 if prev_len else 0
+    start = prev_len - boundary_rows
+    assert request.routed_experts_prompt_start == start
     prompt_routes = torch.arange((len(prompt) - 1) * 2, dtype=dtype).reshape(-1, 1, 2)
     prompt_routes[0, 0, 0] = -1
     generated_routes = torch.tensor([[[8, 9]]], dtype=dtype)
     output = SimpleNamespace(
         prompt_token_ids=prompt,
-        prompt_routed_experts=prompt_routes,
+        prompt_routed_experts=prompt_routes[start:],
         outputs=[
             SimpleNamespace(
                 index=0,
@@ -159,6 +163,7 @@ def test_served_capture_bypasses_codec_through_route_consumers(
             device=torch.device("cpu"),
             routed_experts_dtype=dtype,
             encode_for_wire=request not in worker._capture_registry,
+            routed_experts_prompt_start=request.routed_experts_prompt_start,
         )
     if has_sampler_topk:
         sampler_ids = torch.tensor([[22, 23]], dtype=torch.int32)
@@ -201,16 +206,15 @@ def test_served_capture_bypasses_codec_through_route_consumers(
     full_routes = torch.cat(
         (prompt_routes, generated_routes, torch.tensor([[[-1, -1]]], dtype=dtype))
     )
-    boundary_rows = 1 if prev_len else 0
-    start = prev_len - boundary_rows
+    # The staged rows are the whole sequence's from the boundary row on.
     expected = full_routes[start:]
     fragment = direct.fragment
     assert fragment.routes.dtype == dtype
     assert torch.equal(fragment.routes, expected)
-    # The sink receives the native slice, without a second route-buffer copy.
+    # The sink receives the native tensor, without a second route-buffer copy.
     assert (
         fragment.routes.data_ptr()
-        == response.choices[0].message.routed_experts[start:].data_ptr()
+        == response.choices[0].message.routed_experts.data_ptr()
     )
     length = len(prompt) + 1
     spans = []

@@ -31,6 +31,7 @@ from typing import Any, Literal, Optional
 
 import torch
 
+from nemo_rl.experience.route_assembly import boundary_route_rows
 from nemo_rl.models.generation.prefix_recovery.routes import _final_route_placeholder
 
 
@@ -110,7 +111,7 @@ class _RestoredPrefixTerminal:
     reason: str
     finish_reason: Literal["stop", "length"]
     stop_reason: str | int | None = None
-    # Full-sequence routes for router replay; see _restored_prefix_terminal_routes.
+    # Routes for router replay; see _restored_prefix_terminal_routes.
     routed_experts: torch.Tensor | None = field(default=None, compare=False)
 
     @property
@@ -218,16 +219,19 @@ def _classify_restored_prefix_terminal(
 def _restored_prefix_terminal_routes(
     restored: torch.Tensor, *, prev_len: int
 ) -> torch.Tensor:
-    """Full-sequence routes for a restored prefix that needs no more decoding.
+    """Routes for a restored prefix that needs no more decoding.
 
-    The engine never runs, so nothing routes the positions before the restored
-    delta (the parent's last token included) or the final token: those rows
-    are missing-route placeholders.
+    From the boundary row on, as the engine returns a captured call's (its
+    ``routed_experts_prompt_start``). The engine never runs, so nothing routes
+    the parent's last token or the final token: those rows are missing-route
+    placeholders.
     """
     layers, topk = int(restored.shape[1]), int(restored.shape[2])
     return torch.cat(
         (
-            _final_route_placeholder(layers, topk, restored.dtype, rows=prev_len),
+            _final_route_placeholder(
+                layers, topk, restored.dtype, rows=boundary_route_rows(prev_len)
+            ),
             restored[:-1],
             _final_route_placeholder(layers, topk, restored.dtype),
         ),

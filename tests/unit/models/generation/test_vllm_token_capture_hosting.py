@@ -3160,7 +3160,7 @@ def _finish_with_routes(
     generated_token_ids: list[int],
     routes: torch.Tensor | None,
 ) -> tuple[StagedCallRecord, dict[str, torch.Tensor] | None]:
-    """Finish a call with vLLM's full-sequence routes; return its staged row."""
+    """Finish a call with vLLM's routes from its boundary row on; return its staged row."""
     content = _served_content(generated_token_ids, [-0.4] * len(generated_token_ids))
     if routes is not None:
         content["choices"][0]["message"]["routed_experts"] = routes
@@ -3557,13 +3557,15 @@ def test_router_replay_prefix_resume_keeps_the_parent_boundary_route() -> None:
     worker, request, engine_routes = _router_replay_call(
         sink, ng_capture=ng_capture, prompt=(10, 11, 12, 20, 21)
     )
-    # Engine rows cover positions 0..5; the parent's last token (position 2)
-    # is routed by this call's prefill, but the delta starts at position 3.
+    # Engine rows cover positions 2..5: they start at the parent's last token
+    # (position 2), which this call's prefill routes, but the delta starts at
+    # position 3.
+    assert request.routed_experts_prompt_start == 2
     _observe(worker, request, [22, 23])
-    engine_routes.by_call["c2"] = _routes(1, 2, 3, 4, 5, 6)
+    engine_routes.by_call["c2"] = _routes(3, 4, 5, 6)
     _cut(worker, "checkpoint-1", model_call_id="c2")
     _observe(worker, request, [22, 23, 24])
-    engine_routes.by_call["c2"] = _routes(1, 2, 3, 4, 5, 6, 7)
+    engine_routes.by_call["c2"] = _routes(3, 4, 5, 6, 7)
     ack = _cut(worker, "checkpoint-2", model_call_id="c2")
     cut_records = [record for _, record in sink.generation_prefix_records]
     assert [record.prev_len for record in cut_records] == [3, 3]
@@ -3587,12 +3589,13 @@ def test_router_replay_prefix_resume_keeps_the_parent_boundary_route() -> None:
     )
     assert resolved.routed_experts.flatten().tolist() == [4, 5, 6, 7, -1]
 
-    # Current-policy routes for positions 0..7 plus the unrouted final token.
+    # Current-policy routes for positions 2..7 plus the unrouted final token.
+    assert resumed_request.routed_experts_prompt_start == 2
     staged, attachments = _finish_with_routes(
         resumed,
         resumed_request,
         [25],
-        _routes(90, 91, 92, 93, 94, 95, 96, 97, 0),
+        _routes(92, 93, 94, 95, 96, 97, 0),
     )
     # Parent boundary (position 2) and the generated tail come from this
     # call; the restored prefix keeps the routes it was sampled under.
@@ -3690,8 +3693,12 @@ def test_request_capture_token_in_prev_len_chains_without_codec(monkeypatch, dty
         worker, request, spliced_prompt
     )
     content = _served_content([22], [-0.5])
+    # The whole sequence's routes; the engine returns them from the call's
+    # routed_experts_prompt_start, the previous turn's last token, on.
     routes = torch.arange(12, dtype=dtype).reshape(6, 1, 2)
-    content["choices"][0]["message"]["routed_experts"] = routes
+    assert request.routed_experts_prompt_start == 2
+    engine_routes = routes[2:]
+    content["choices"][0]["message"]["routed_experts"] = engine_routes
     content = VllmAsyncGenerationWorkerImpl._finish_request_capture(
         worker, request, content
     )
@@ -3702,8 +3709,8 @@ def test_request_capture_token_in_prev_len_chains_without_codec(monkeypatch, dty
     staged_routes = sink.attachments[0]["routed_experts"]
     # Include the previous turn's last token, now routed by this call's prefill.
     torch.testing.assert_close(staged_routes, routes[2:])
-    # Staging reuses the slice, preserving the compact dtype without a copy.
-    assert staged_routes.data_ptr() == routes[2:].data_ptr()
+    # Staging reuses the engine's rows, preserving the compact dtype without a copy.
+    assert staged_routes.data_ptr() == engine_routes.data_ptr()
     assert sink.records[0].extras["routed_experts"]["shape"] == [4, 1, 2]
     assert "routed_experts" not in content["choices"][0]["message"]
 
@@ -4654,16 +4661,83 @@ def test_request_capture_text_call_in_media_run_stages_without_attachments():
     assert sink.attachments == [None]
 
 
+@pytest.mark.parametrize(
+    ("prev_len", "prompt", "start"),
+    [
+        # A rollout's first call has no parent rows to skip.
+        (0, [10, 11], 0),
+        # A later call starts at its boundary row: the previous call's last token.
+        (3, [10, 11, 12, 20, 21], 2),
+        # Never past the prompt's end, which vLLM refuses; capture fails such
+        # a call when it stages.
+        (3, [10], 1),
+    ],
+    ids=["first call", "later call", "prompt shorter than the prefix"],
+)
+def test_captured_call_asks_the_engine_for_routes_from_its_boundary_row(
+    prev_len, prompt, start
+):
+    worker = _worker_with_capture(_MemorySink())
+    ng_capture = {"capture_key": "r0", "model_call_id": "c1", "mode": "text"}
+    if prev_len:
+        ng_capture.update(
+            model_call_id="c2",
+            parent_call_id="c1",
+            prev_len=prev_len,
+            mode="token_in",
+            required_prefix_token_ids=[10, 11, 12],
+            parent_chain_hash="1" * 64,
+        )
+    request = _FakeRequest(ng_capture=ng_capture, stream=False)
+
+    VllmAsyncGenerationWorkerImpl._begin_request_capture(worker, request, prompt)
+
+    assert request.routed_experts_prompt_start == start
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"ng_capture": None}, {"ng_measure_only": True}],
+    ids=["no capture", "measure only"],
+)
+def test_call_that_is_not_captured_keeps_the_whole_sequences_routes(fields):
+    worker = _worker_with_capture(_MemorySink())
+    ng_capture = {"capture_key": "r0", "model_call_id": "c1", "mode": "text"}
+    request = _FakeRequest(**{"ng_capture": ng_capture, "stream": False, **fields})
+
+    VllmAsyncGenerationWorkerImpl._begin_request_capture(worker, request, [10, 11])
+
+    assert not hasattr(request, "routed_experts_prompt_start")
+    assert len(worker._capture_registry) == 0
+
+
+def test_route_delta_drops_routes_that_do_not_start_at_the_boundary_row(caplog):
+    # The whole sequence's routes, as an engine that ignored the call's
+    # routed_experts_prompt_start would return them.
+    routes = torch.arange(7, dtype=torch.int16).reshape(7, 1, 1)
+    payload = {"choices": [{"message": {"routed_experts": routes}}]}
+
+    staged_routes = VllmAsyncGenerationWorkerImpl._delta_align_routed_experts(
+        payload, prev_len=3, prompt_len=5, generated_len=2
+    )
+
+    assert staged_routes is None
+    assert "routed_experts" not in payload["choices"][0]["message"]
+    assert "does not match the 5 rows from the capture boundary" in caplog.text
+
+
 @pytest.mark.parametrize("prev_len", [0, 3])
 def test_route_delta_preserves_actual_predecessor_tail(prev_len):
     from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter
 
+    # The engine returns the whole sequence's routes from the boundary row on.
     routes = torch.arange(7, dtype=torch.int16).reshape(7, 1, 1)
+    engine_routes = routes[max(0, prev_len - 1) :]
     payload = {
         "choices": [
             {
                 "message": {
-                    "routed_experts": routes,
+                    "routed_experts": engine_routes,
                 }
             }
         ]
@@ -4675,7 +4749,7 @@ def test_route_delta_preserves_actual_predecessor_tail(prev_len):
         generated_len=2,
     )
     extras = VLLMCaptureAdapter().extract_extras(payload)
-    torch.testing.assert_close(staged_routes, routes[max(0, prev_len - 1) :])
+    torch.testing.assert_close(staged_routes, engine_routes)
     assert extras["routed_experts"] == routed_experts_tensor_metadata(staged_routes)
     assert "predecessor_tail_route" not in extras
 
