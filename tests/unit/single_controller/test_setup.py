@@ -5799,6 +5799,11 @@ def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
             {"context_history": {"enabled": False}},
             None,
         ),
+        (
+            "simple_agent_with_compaction",
+            {"context_history": {"enabled": True, "policy": {"type": "identity"}}},
+            None,
+        ),
     ],
 )
 def test_rewritten_history_guard_rejects_explicit_compaction(
@@ -5817,6 +5822,29 @@ def test_rewritten_history_guard_rejects_explicit_compaction(
             validate_single_controller_config(forest_config)
     else:
         validate_single_controller_config(forest_config)
+
+
+def test_rewritten_history_defers_sharded_overrides_to_actor_builder(forest_config):
+    forest_config.token_capture.forest.invalidate_rewritten_history = True
+    forest_config.policy["generation"]["backend"] = "vllm"
+    forest_config.env["nemo_gym"] = {
+        "agent": {"responses_api_agents": {"browsecomp_agent": {"keep_rounds": 1}}},
+        "shards": [
+            {
+                "name": "tools",
+                "config_paths": ["agent.yaml"],
+                "inherited_overlays": ["agent"],
+                "overrides": {
+                    "agent": {
+                        "responses_api_agents": {
+                            "browsecomp_agent": {"keep_rounds": None}
+                        }
+                    }
+                },
+            }
+        ],
+    }
+    validate_single_controller_config(forest_config)
 
 
 @pytest.mark.parametrize("backend", ["vllm", "megatron"])

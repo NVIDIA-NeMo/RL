@@ -76,7 +76,10 @@ from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    should_use_nemo_gym,
+    validate_rewritten_history_compaction,
+)
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
@@ -2182,30 +2185,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
 def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
     """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
     gym = master_config.env.get("nemo_gym")
-    if gym is None:
+    if gym is None or gym.get("shards"):
         return
-    for entry_name, entry in gym.items():
-        if not isinstance(entry, Mapping):
-            continue
-        agents = entry.get("responses_api_agents")
-        if agents is None:
-            continue
-        for agent_name, agent in agents.items():
-            path = f"env.nemo_gym.{entry_name}.responses_api_agents.{agent_name}"
-            conflicts = []
-            if agent_name == "browsecomp_agent":
-                keep_rounds = agent.get("keep_rounds")
-                if keep_rounds is not None:
-                    conflicts.append(f"{path}.keep_rounds")
-            history = agent.get("context_history")
-            if history is not None and history.get("enabled"):
-                conflicts.append(f"{path}.context_history.enabled")
-            if conflicts:
-                raise ValueError(
-                    "token_capture.forest.invalidate_rewritten_history conflicts "
-                    f"with explicitly enabled context compaction: {', '.join(conflicts)}. "
-                    "Disable the rewrite guard or context compaction."
-                )
+    validate_rewritten_history_compaction(gym)
 
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
