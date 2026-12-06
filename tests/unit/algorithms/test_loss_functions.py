@@ -1978,6 +1978,47 @@ def test_seq_mask_tis_finite_gate_is_independent_per_physical_row():
     assert torch.isfinite(loss)
 
 
+@pytest.mark.parametrize(
+    ("prev_logprobs", "generation_logprobs"),
+    [
+        pytest.param([-1.0, -36.0], [-41.0, -1.0], id="above-upper-bound"),
+        pytest.param([-1.0, -81.0], [-61.0, -1.0], id="below-lower-bound"),
+    ],
+)
+def test_seq_mask_tis_does_not_clip_finite_log_ratios(
+    prev_logprobs, generation_logprobs
+):
+    data, _, _, _ = _setup_clipped_pg_test_data(seq_len=3, device="cpu")
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            truncated_importance_sampling_ratio_min=0.999,
+            truncated_importance_sampling_ratio=1.002,
+            force_on_policy_ratio=True,
+        )
+    )
+    curr_logprobs = torch.tensor([prev_logprobs], requires_grad=True)
+    data["prev_logprobs"][:, 1:] = curr_logprobs.detach()
+    data["generation_logprobs"][:, 1:] = torch.tensor(generation_logprobs)
+    data["advantages"][:, 1:] = 1.0
+
+    loss, metrics = loss_fn(
+        next_token_logprobs=curr_logprobs,
+        data=data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(2.0),
+    )
+    loss.backward()
+
+    # Clipping both differences to +/-30 makes the gate accept the row and
+    # leaves the large, unclipped token weight in the loss.
+    assert metrics["is_oob_ratio"] == pytest.approx(1.0)
+    torch.testing.assert_close(loss, torch.zeros_like(loss))
+    torch.testing.assert_close(curr_logprobs.grad, torch.zeros_like(curr_logprobs))
+
+
 def test_masked_mean_all_zeros():
     """Test masked_mean function with all zeros mask."""
     values = torch.tensor([1.0, 2.0, 3.0, 4.0])
