@@ -106,7 +106,11 @@ from nemo_rl.data.multimodal_utils import (
     WIRE_MULTIMODAL_FIELDS,
     per_token_multimodal_schema,
 )
-from nemo_rl.data.utils import load_dataloader_state, setup_response_data
+from nemo_rl.data.utils import (
+    extract_necessary_env_names,
+    load_dataloader_state,
+    setup_response_data,
+)
 from nemo_rl.data_plane import (
     DATA_PLANE_CHECKPOINT_SCHEMA_VERSION,
     DataPlaneClient,
@@ -619,6 +623,24 @@ def _build_inference_only_cluster(
     return inference_cluster
 
 
+def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
+    """Return the (whole nodes, GPUs on the shared node) the reward-model env claims.
+
+    ``RewardModelEnvironment`` builds its own ``RayVirtualCluster`` from
+    ``env.reward_model.resources``, and on the native path ``setup_response_data``
+    constructs it before the student clusters exist. The student clusters must
+    leave those GPUs free, or each side waits on a placement group the other
+    holds. Same split as legacy GRPO setup: on one node the reward model shares
+    the node with the student; on more, it takes whole nodes.
+    """
+    if "reward_model" not in extract_necessary_env_names(master_config.data):
+        return 0, 0
+    resources = master_config.env["reward_model"]["resources"]
+    if master_config.cluster.num_nodes == 1:
+        return 0, resources["gpus_per_node"]
+    return resources["num_nodes"], 0
+
+
 def _build_clusters(
     master_config: MasterConfig,
 ) -> tuple[
@@ -631,7 +653,8 @@ def _build_clusters(
 
     Colocated (Megatron generation only) shares one cluster for policy and generation;
     other backends split nodes into training and inference clusters. Dedicated value
-    resources reserve a third cluster.
+    resources reserve a third cluster. A reward-model environment's GPUs are left
+    out; see ``_reward_model_reservation``.
     """
     cluster_config = master_config.cluster
     generation_config = master_config.policy["generation"]
@@ -647,12 +670,22 @@ def _build_clusters(
     value_nodes = (
         cast(int, master_config.value["resources"].num_nodes) if dedicated_value else 0
     )
-    policy_nodes = num_nodes - teacher_nodes - value_nodes
+    rm_nodes, rm_gpus_per_node = _reward_model_reservation(master_config)
+    policy_nodes = num_nodes - teacher_nodes - value_nodes - rm_nodes
     if policy_nodes <= 0:
         raise ValueError(
             "cluster.num_nodes must leave at least one node for the student after "
-            f"reserving {teacher_nodes} non-colocated teacher node(s); got "
-            f"cluster.num_nodes={num_nodes}."
+            f"reserving {teacher_nodes} non-colocated teacher node(s), "
+            f"{value_nodes} value node(s) and {rm_nodes} reward-model node(s); "
+            f"got cluster.num_nodes={num_nodes}."
+        )
+    # GPUs of the shared node left to the student (only nonzero with one node).
+    student_gpus_per_node = gpus_per_node - rm_gpus_per_node
+    if student_gpus_per_node <= 0:
+        raise ValueError(
+            f"cluster.gpus_per_node={gpus_per_node} leaves no GPU for the student "
+            f"after reserving env.reward_model.resources.gpus_per_node="
+            f"{rm_gpus_per_node} on the same node."
         )
 
     # Worker groups sharing the training GPUs: the policy, plus the critic on
@@ -673,9 +706,9 @@ def _build_clusters(
         )
         cluster = RayVirtualCluster(
             name="sc_policy_cluster",
-            bundle_ct_per_node_list=[gpus_per_node] * policy_nodes,
+            bundle_ct_per_node_list=[student_gpus_per_node] * policy_nodes,
             use_gpus=True,
-            num_gpus_per_node=gpus_per_node,
+            num_gpus_per_node=student_gpus_per_node,
             max_colocated_worker_groups=(
                 train_worker_groups
                 if backend == "megatron"
@@ -698,10 +731,10 @@ def _build_clusters(
         )
     inference_nodes = inference_resources["num_nodes"] or 1
     if policy_nodes == 1:
-        train_gpus_per_node = gpus_per_node - inference_gpus_per_node
+        train_gpus_per_node = student_gpus_per_node - inference_gpus_per_node
         train_nodes = 1
         assert train_gpus_per_node > 0, (
-            f"Not enough GPUs for training: {gpus_per_node} - {inference_gpus_per_node} = {train_gpus_per_node}"
+            f"Not enough GPUs for training: {student_gpus_per_node} - {inference_gpus_per_node} = {train_gpus_per_node}"
         )
     else:
         train_gpus_per_node = gpus_per_node
