@@ -76,7 +76,10 @@ from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    should_use_nemo_gym,
+    validate_rewritten_history_compaction,
+)
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
@@ -734,12 +737,20 @@ class ForestConfig(BaseModel, extra="allow"):
     # all_captured includes every captured call, including abandoned attempts.
     # Custom policies use an importable package.module:function path.
     selection_policy: str = "returned_history"
+    # Cap physical rows, retaining a scored-call row in plan order; None keeps all.
+    max_rows_per_rollout: Optional[PositiveInt] = None
     # Which segments the token-level reward penalties (unwanted tokens,
     # malformed think tags) check.
     # scored_segment: the scored segment up to the scored call, inclusive (default).
-    # all_segments: also every other segment in full; any hit zeroes the owner's reward.
+    # all_segments: also every other segment in full, including rows
+    # max_rows_per_rollout drops; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+    # vLLM generation only. Mask the whole rollout when a later call carries
+    # assistant history that matches no captured call (rewritten history),
+    # instead of rooting it as a new segment, so earlier generations never
+    # train as prompt. A subagent's first call carries no assistant history.
+    invalidate_rewritten_history: bool = False
 
     @field_validator("selection_policy")
     @classmethod
@@ -770,10 +781,18 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # Hard deadline per control-plane call (S5 finding: control-plane death must
     # surface as a failed dispatch, not a silent retry stall).
     control_timeout_s: float = 60.0
-    # Root for Gym's per-rollout capture ledgers and base capture layer. None =
-    # derived at setup
-    # under the run's log dir.
+    # Root for Gym's per-rollout capture ledgers and base capture layer.
+    # None = derived at setup as a fresh directory under /tmp/nemo_rl-<user>/token_capture on each Gym node's local disk.
+    # Ledger traffic is many small-file metadata operations, which must stay off shared filesystems.
+    # Each Gym actor runs all of its servers on its own node,
+    # and a checkpoint copies the ledger rows it needs into the checkpoint directory,
+    # so nothing reads the ledgers from another node or after the run.
     capture_dir: Optional[str] = None
+    # Delete this run's ledgers when each Gym actor shuts down.
+    # Set False to keep them for debugging,
+    # or to skip the delete when the Slurm or Kubernetes epilogue already wipes node-local disk,
+    # which saves shutdown time on long runs.
+    capture_dir_cleanup: bool = True
     # How NeMo-Gym reaches the capture host; derived during setup, users should not
     # set it. "dynamo" = vLLM served through the Dynamo frontend
     # (policy.generation.dynamo): same workers and capture code, but Gym's
@@ -834,15 +853,21 @@ class RolloutRecoveryConfig(BaseModel, extra="allow"):
     # Seconds Gym gets to park its in-flight steps; see the exemplar YAML.
     gym_prepare_timeout_s: Annotated[float, Field(gt=0)] = 300.0
     # With target_level='turn' or 'prefix', a Gym server whose checkpoint mode
-    # is restart_only (the default for agents and resources servers) starts
-    # every in-flight rollout over after a crash. False fails setup and names such
-    # servers; true accepts them with a warning.
+    # is restart_only (the default for agents, resources servers and environment
+    # servers) starts every in-flight rollout over after a crash. False fails
+    # setup and names such servers; true accepts them with a warning.
     allow_restart_only_gym_servers: bool = False
     # Per-generation-owner TQ I/O limits for saved partial responses
     # (target_level: prefix). Rows per TQ write at a checkpoint cut.
     prefix_write_max_rows: Annotated[int, Field(gt=0)] = 256
     # Tokens per TQ write at a checkpoint cut; a larger row is written alone.
     prefix_write_max_tokens: Annotated[int, Field(gt=0)] = 4_194_304
+    # Writer actors per engine, or per HTTP frontend on native vLLM, that build
+    # and write a cut's rows in parallel, each needing one free CPU on its
+    # generation node. Only with target_level: prefix on a TransferQueue data
+    # plane, where the rows are built in writer actors rather than in the
+    # generation worker.
+    prefix_writers: Annotated[int, Field(gt=0)] = 1
     # Rows per TQ read at restore. 1 = each restore reads on its own.
     prefix_read_max_rows: Annotated[int, Field(gt=0)] = 256
 
@@ -2157,6 +2182,14 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         )
 
 
+def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
+    """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
+    gym = master_config.env.get("nemo_gym")
+    if gym is None or gym.get("shards"):
+        return
+    validate_rewritten_history_compaction(gym)
+
+
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
     generation_config = master_config.policy.get("generation")
@@ -2170,6 +2203,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "setup requires policy-first initialization. Use the non-streaming "
             "GRPO or distillation entrypoint. Tracked in "
             "https://github.com/NVIDIA-NeMo/RL/issues/5415."
+        )
+    forest = master_config.token_capture.forest
+    if forest.enabled and forest.invalidate_rewritten_history:
+        _validate_rewritten_history_compaction(master_config)
+    if (
+        forest.enabled
+        and forest.invalidate_rewritten_history
+        and master_config.policy["generation"]["backend"] != "vllm"
+    ):
+        raise ValueError(
+            "token_capture.forest.invalidate_rewritten_history requires the vllm "
+            "generation backend"
         )
     if master_config.loss_fn.seq_logprob_error_in_loss:
         _validate_seq_logprob_error_in_loss(master_config)

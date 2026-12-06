@@ -190,6 +190,7 @@ def record_to_train_batch(
         "generation_logprobs": flat["generation_logprobs"],
         "token_mask": flat["token_loss_mask"],
         "sample_mask": sample_mask,
+        "is_placeholder": torch.zeros(n, dtype=torch.bool),
         "prompt_ids_for_adv": prompt_flat["token_ids"],
         MASK_SAMPLE: mask_sample,
         TRUNCATED: truncated,

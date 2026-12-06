@@ -136,6 +136,7 @@ from nemo_rl.environments.nemo_gym import (
     validate_dataset_agent_coverage,
     validate_policy_failure_kinds,
 )
+from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
 from nemo_rl.experience.rollout_manager import (
     RolloutManager,
     RolloutRetryPolicy,
@@ -285,6 +286,33 @@ def _validate_checkpoint_loss_normalization(
         f"{saved_description}, but this run uses {loss_normalization!r}. "
         "Resume with the original normalization, or start a new run in a new "
         "checkpoint_dir that initializes from this checkpoint's weights."
+    )
+
+
+def _default_token_capture_dir() -> str:
+    """Return a fresh node-local capture directory for this run.
+
+    The path is resolved here on the driver.
+    Gym creates it on each node that hosts a Gym actor.
+    The parent is per user because it outlives the run,
+    and another user could not create a directory in it.
+    The random suffix keeps two runs on one node apart, even within one Slurm job,
+    because their rollout IDs can repeat.
+    """
+    import getpass
+    import secrets
+
+    try:
+        user = getpass.getuser()
+    except OSError:
+        # A container running as an arbitrary uid may have no user name at all.
+        user = str(os.getuid())
+    run_name = os.environ.get("SLURM_JOB_ID") or "local"
+    return os.path.join(
+        "/tmp",
+        f"nemo_rl-{user}",
+        "token_capture",
+        f"{run_name}-{secrets.token_hex(4)}",
     )
 
 
@@ -1676,6 +1704,19 @@ def setup_single_controller(
             "token_capture.defer_routed_experts_to_policy requires "
             "policy.router_replay.enabled=true"
         )
+    if master_config.rollout_recovery.prefix_writers > 1 and not (
+        generation_prefix_cuts_enabled
+        and dp_config is not None
+        and dp_config["impl"] == "transfer_queue"
+    ):
+        raise ValueError(
+            "rollout_recovery.prefix_writers > 1 applies only to "
+            "rollout_recovery.target_level='prefix' with "
+            "data_plane.impl='transfer_queue'; elsewhere no writer actor runs. Got "
+            f"prefix_writers={master_config.rollout_recovery.prefix_writers}, "
+            f"target_level={master_config.rollout_recovery.target_level.value!r}, "
+            f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
+        )
     if snapshots_enabled:
         if not master_config.checkpointing.enabled:
             raise ValueError(
@@ -1760,9 +1801,10 @@ def setup_single_controller(
                     "routing indices are aligned in the canonical stager"
                 )
 
-        # Fill the derived ledger-hosting fields (see TokenCaptureConfig): a
-        # per-run control-plane bearer token, the process-shared capture
-        # directory used by every Gym worker, and the capture-host backend.
+        # Fill the derived ledger-hosting fields (see TokenCaptureConfig):
+        # a per-run control-plane bearer token,
+        # the capture directory each Gym actor's servers share on its node,
+        # and the capture-host backend.
         token_capture_cfg.generation_backend = (
             "dynamo"
             if dynamo_enabled(generation_config)
@@ -1774,12 +1816,7 @@ def setup_single_controller(
 
             token_capture_cfg.control_auth_token = secrets.token_hex(32)
         if token_capture_cfg.capture_dir is None:
-            token_capture_cfg.capture_dir = os.path.abspath(
-                os.path.join(
-                    master_config.logger.log_dir or "logs",
-                    "gym_token_capture",
-                )
-            )
+            token_capture_cfg.capture_dir = _default_token_capture_dir()
 
     # Resolved once here so the student workers and the teacher worker group
     # (which deep-copies this config) read the same settings. Absent means the
@@ -1933,6 +1970,14 @@ def setup_single_controller(
     # ==========================
     # TODO: add validate dataset wiring.
     use_nemo_gym = should_use_nemo_gym(master_config)
+    mask_sample_rules = parse_mask_sample_rules(master_config.env)
+    if mask_sample_rules and not use_nemo_gym:
+        # The rules read fields of the NeMo-Gym response; the native rollout
+        # path has none, so they would silently mask nothing.
+        raise ValueError(
+            "env.mask_sample_rules requires the NeMo-Gym rollout path "
+            "(env.should_use_nemo_gym=true)."
+        )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
     if use_nemo_gym and generation_config["backend"] not in ("vllm", "megatron"):
@@ -2734,7 +2779,13 @@ def setup_single_controller(
             prefix_write_max_tokens=(
                 master_config.rollout_recovery.prefix_write_max_tokens
             ),
+            prefix_writers=master_config.rollout_recovery.prefix_writers,
             prefix_read_max_rows=master_config.rollout_recovery.prefix_read_max_rows,
+            invalidate_rewritten_history=(
+                token_capture_cfg.forest.invalidate_rewritten_history
+                if token_capture_cfg.forest.enabled
+                else False
+            ),
         )
         if capture_media and media_columns is None:
             raise RuntimeError(
@@ -2890,13 +2941,13 @@ def setup_single_controller(
         # models before admitting rollouts, even if the first batch needs neither.
         ray.get(
             trainer.worker_group.run_all_workers_single_data(
-                "validate_forest_execution_padding"
+                "configure_forest_router_padding"
             )
         )
         if value is not None:
             ray.get(
                 value.worker_group.run_all_workers_single_data(
-                    "validate_forest_execution_padding"
+                    "configure_forest_router_padding"
                 )
             )
     forest_row_multiple = (
@@ -2924,6 +2975,7 @@ def setup_single_controller(
         generation_config=generation_config,
         use_nemo_gym=use_nemo_gym,
         mask_env_flagged_samples=should_mask_flagged_samples(master_config.env),
+        mask_sample_rules=mask_sample_rules,
         policy_failure_kinds=policy_failure_kinds,
         log_full_result_tables=should_log_nemo_gym_full_result_tables(
             wandb_enabled=master_config.logger.wandb_enabled,
