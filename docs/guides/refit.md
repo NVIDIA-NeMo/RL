@@ -52,6 +52,7 @@ These options are optional. Enable one only after you measure its effect on your
 |---|---|---|
 | `policy.generation.vllm_cfg.refit_prequantize` | Megatron policy with MXFP8 vLLM rollout | Quantizes supported weights before transfer. See [Optional trainer-side MXFP8 refit](../fp8.md#optional-trainer-side-mxfp8-refit) for requirements and exclusions. |
 | `policy.refit_buffer_size_gb` | Refit paths that stage weights in buffers | Sets a fixed buffer size in GiB. NCCL broadcast uses the same size on both sides to keep chunk boundaries equal. |
+| `policy.generation.vllm_cfg.refit_per_tensor_sources` | Megatron policy with non-colocated vLLM and `refit_transport: null` | The policy names the rank that sends each tensor of the NCCL broadcast, so a tensor that one policy rank holds whole goes out from that rank instead of reaching rank 0 first. The Megatron export gathers every tensor onto every rank, so the in-tree worker names rank 0 for all of them; a worker extension (`policy.worker_extension_cls_fqn`) whose export leaves tensors on other ranks overrides `MegatronPolicyWorkerImpl._collective_refit_sources`. Not supported with `refit_prequantize`. |
 
 ### TensorRT-LLM Routed-Expert FP8
 

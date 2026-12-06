@@ -65,6 +65,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
+    validate_vllm_refit_per_tensor_sources,
 )
 from nemo_rl.models.generation.vllm.draft_utils import (
     DRAFT_DISABLE_MODULE_SHARING_ENV,
@@ -311,6 +312,7 @@ class VllmGeneration(GenerationInterface):
         """
         validate_vllm_quantization_config(config)
         validate_vllm_async_actor_settings(config)
+        validate_vllm_refit_per_tensor_sources(config)
 
         # Store config
         self.cfg = config

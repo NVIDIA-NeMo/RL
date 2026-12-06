@@ -2184,7 +2184,11 @@ class VllmAsyncGenerationWorkerImpl(
 
             result_or_coro = await self.llm.collective_rpc(
                 "update_weights_from_collective",
-                args=(refit_timeout_s, self._refit_with_reload_api_enabled()),
+                args=(
+                    refit_timeout_s,
+                    self._refit_with_reload_api_enabled(),
+                    self._refit_per_tensor_sources_enabled(),
+                ),
             )
 
             if asyncio.iscoroutine(result_or_coro):

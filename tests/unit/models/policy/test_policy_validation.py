@@ -314,6 +314,23 @@ def test_policy_accepts_vllm_fp32_lm_head_disabled_with_automodel_trainer():
     assert policy.worker_group is not None
 
 
+def test_policy_rejects_refit_per_tensor_sources_with_automodel_trainer():
+    config = create_automodel_config("test-model", tp=1)
+    set_vllm_generation(config, {"refit_per_tensor_sources": True})
+
+    with (
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
+        pytest.raises(ValueError, match="refit_per_tensor_sources requires the"),
+    ):
+        Policy(
+            cluster=create_mock_cluster(world_size=1),
+            config=config,
+            tokenizer=create_mock_tokenizer(),
+        )
+
+    worker_group.assert_not_called()
+
+
 def test_policy_rejects_legacy_fp32_lm_head_env_var():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}})

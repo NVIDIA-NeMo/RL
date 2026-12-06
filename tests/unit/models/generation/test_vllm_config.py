@@ -26,6 +26,7 @@ from nemo_rl.models.generation.vllm.config import (
     resolve_vllm_kv_cache_dtype,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
+    validate_vllm_refit_per_tensor_sources,
 )
 
 
@@ -231,6 +232,44 @@ def test_configure_generation_config_validates_refit_prequantize() -> None:
 
     with pytest.raises(ValueError, match="requires precision='fp8' and is_mx=true"):
         configure_generation_config(generation_config, tokenizer)
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        ({"colocated": {"enabled": True}}, "non-colocated NCCL refit"),
+        ({"refit_transport": "nccl_reshard"}, "refit_transport='nccl_reshard'"),
+        (
+            {"vllm_cfg": {"refit_per_tensor_sources": True, "refit_prequantize": True}},
+            "not supported with refit_prequantize",
+        ),
+    ],
+)
+def test_refit_per_tensor_sources_rejects_refits_that_ignore_it(
+    settings: dict, match: str
+) -> None:
+    generation_config = {
+        "colocated": {"enabled": False},
+        "refit_transport": None,
+        "vllm_cfg": {"refit_per_tensor_sources": True},
+        **settings,
+    }
+
+    with pytest.raises(ValueError, match=match):
+        validate_vllm_refit_per_tensor_sources(cast(VllmConfig, generation_config))
+
+
+def test_refit_per_tensor_sources_accepts_the_non_colocated_nccl_refit() -> None:
+    validate_vllm_refit_per_tensor_sources(
+        cast(
+            VllmConfig,
+            {
+                "colocated": {"enabled": False},
+                "refit_transport": None,
+                "vllm_cfg": {"refit_per_tensor_sources": True},
+            },
+        )
+    )
 
 
 @pytest.mark.parametrize(

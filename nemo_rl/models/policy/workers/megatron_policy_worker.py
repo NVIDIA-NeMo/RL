@@ -4210,6 +4210,12 @@ class MegatronPolicyWorkerImpl(
         num_buffers: Optional[int] = None,
         use_legacy_packing: bool = False,
     ) -> None:
+        per_tensor_sources = (
+            "generation" in self.cfg
+            and self.cfg["generation"] is not None
+            and self.cfg["generation"]["backend"] == "vllm"
+            and bool(self.cfg["generation"]["vllm_cfg"].get("refit_per_tensor_sources"))
+        )
         # param_iterator will return (name, tensor), we only need tensor.
         packed_broadcast_producer(
             iterator=self._iter_params_with_optional_kv_scales(kv_scales=kv_scales),
@@ -4219,7 +4225,25 @@ class MegatronPolicyWorkerImpl(
             buffer_size_bytes=buffer_size_bytes,
             num_buffers=num_buffers,
             use_legacy_packing=use_legacy_packing,
+            sources=self._collective_refit_sources() if per_tensor_sources else None,
         )
+
+    def _collective_refit_sources(self) -> list[int]:
+        """The refit-group rank that sends each tensor of the collective refit.
+
+        One rank per tensor of ``prepare_refit_info``, in its order, read under
+        ``policy.generation.vllm_cfg.refit_per_tensor_sources``. The export
+        gathers every tensor onto every rank, so rank 0 sends all of them. A
+        worker extension whose export leaves a tensor whole on one rank names
+        that rank here; its export may yield a meta tensor of the tensor's
+        shape and dtype on the ranks that do not send it.
+        """
+        if self._refit_param_info_hf is None:
+            raise RuntimeError(
+                "The collective refit sources follow the metadata of "
+                "prepare_refit_info, which has not run"
+            )
+        return [0] * len(self._refit_param_info_hf)
 
     def _build_layer_to_pp_stage(
         self, pp_size: int, layer_prefix: str

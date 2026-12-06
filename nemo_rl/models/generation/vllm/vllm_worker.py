@@ -543,6 +543,9 @@ class BaseVllmGenerationWorker:
     def _refit_with_reload_api_enabled(self) -> bool:
         return bool(self.cfg["vllm_cfg"].get("refit_with_reload_api"))
 
+    def _refit_per_tensor_sources_enabled(self) -> bool:
+        return bool(self.cfg["vllm_cfg"].get("refit_per_tensor_sources"))
+
     @umbrella_trace_fn(RLSpanGroup.U_MODEL_INIT, "rl.vllm.load_model")
     def _load_model(self, bundle_indices, seed):
         """Perform the heavy model loading and engine creation.
@@ -1567,7 +1570,11 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
 
             result_or_coro = self.llm.collective_rpc(
                 "update_weights_from_collective",
-                args=(refit_timeout_s, self._refit_with_reload_api_enabled()),
+                args=(
+                    refit_timeout_s,
+                    self._refit_with_reload_api_enabled(),
+                    self._refit_per_tensor_sources_enabled(),
+                ),
             )
             worker_results = cast(list[bool], result_or_coro)
 
