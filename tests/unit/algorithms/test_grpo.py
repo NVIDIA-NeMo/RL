@@ -26,6 +26,7 @@ import pytest
 import ray
 import torch
 from omegaconf import OmegaConf
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.algorithms import grpo as grpo_mod
@@ -74,6 +75,7 @@ from nemo_rl.algorithms.grpo import (
     aggregate_rollout_metrics,
     async_grpo_train,
     compute_and_apply_seq_logprob_error_masking,
+    create_async_replay_buffer,
     dynamic_sampling,
     grpo_train,
     refit_policy_generation,
@@ -141,6 +143,33 @@ def _mock_policy_generation() -> MagicMock:
     policy_generation.weight_synchronizer.is_stale = True
     policy_generation.weight_synchronizer.sync_weights.return_value = {}
     return policy_generation
+
+
+def test_create_async_replay_buffer_runs_on_the_driver_node():
+    """The buffer saves into and restores from checkpoint dirs on the driver's node."""
+    buffer_cls = MagicMock()
+    with (
+        patch("nemo_rl.algorithms.async_utils.ReplayBuffer", buffer_cls),
+        patch(
+            "nemo_rl.algorithms.grpo.make_actor_runtime_env",
+            return_value={"py_executable": "/fake/python", "env_vars": {}},
+        ),
+    ):
+        replay_buffer = create_async_replay_buffer(
+            8, drop_incomplete_targets_on_restore=True
+        )
+
+    options = buffer_cls.options.call_args.kwargs
+    strategy = options["scheduling_strategy"]
+    assert isinstance(strategy, NodeAffinitySchedulingStrategy)
+    assert strategy.node_id == ray.get_runtime_context().get_node_id()
+    assert strategy.soft is False
+    assert options["num_cpus"] == 0
+    assert options["runtime_env"] == {"py_executable": "/fake/python", "env_vars": {}}
+    buffer_cls.options.return_value.remote.assert_called_once_with(
+        max_size=8, drop_incomplete_targets_on_restore=True
+    )
+    assert replay_buffer is buffer_cls.options.return_value.remote.return_value
 
 
 def test_save_async_replay_buffer_checkpoint(tmp_path):
