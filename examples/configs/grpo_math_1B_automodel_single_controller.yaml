@@ -47,6 +47,7 @@ async_rl:
   # Wait for the entire prompt batch; partial/streaming dispatch is unsupported.
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: ${grpo.num_prompts_per_step}
+  adaptive_inflight: null  # Optional windowed rollout admission control.
   max_buffered_rollouts: ${grpo.num_prompts_per_step}
 
 checkpointing:

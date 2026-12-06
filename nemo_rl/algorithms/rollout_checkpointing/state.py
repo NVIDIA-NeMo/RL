@@ -46,6 +46,7 @@ from nemo_rl.experience.reward_penalties import (
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflight
     from nemo_rl.algorithms.async_utils.replay_buffer import TQReplayBuffer
     from nemo_rl.algorithms.async_utils.staleness_sampler import PromptGroupSampler
     from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
@@ -90,6 +91,8 @@ class RolloutRuntimeState:
     finalizer_rewards_by_group: dict[str, list[FinalizedReward]] = field(
         default_factory=dict
     )
+    # Generation and replay budgets shared by the pumps and checkpoint reader.
+    adaptive_inflight: AdaptiveInflight | None = None
 
 
 # Trainer checkpoints save model state and refuse rows a streamed step still

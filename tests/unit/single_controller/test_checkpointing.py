@@ -55,6 +55,7 @@ import yaml
 from pydantic import ValidationError
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflightConfig
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DATA_PLANE_CHECKPOINT_DIR,
     REPLAY_BUFFER_METADATA_FILENAME,
@@ -137,7 +138,7 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     GymCheckpointNotReady,
     GymCheckpointOperationError,
 )
-from nemo_rl.experience.rollout_manager import RolloutManager
+from nemo_rl.experience.rollout_manager import RolloutManager, RolloutStats
 from nemo_rl.experience.rollout_recovery import (
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
     ROLLOUT_RECOVERY_STATE_FILENAME,
@@ -778,6 +779,7 @@ class _RefitRecordingTrainer(_FakeTrainer):
 class _FakeRolloutManager:
     def __init__(self, events: Optional[list[str]] = None) -> None:
         self.weight_versions: list[int] = []
+        self.stats = RolloutStats()
         self.next_nemo_gym_task_index = 0
         self._tq_buffer = None
         self.recovery_ledger = RolloutRecoveryLedger()
@@ -1542,6 +1544,40 @@ class TestCounterRestore:
         assert actor._current_epoch == 2
         assert actor._total_valid_tokens == 1234
         assert actor._rollout_manager.get_next_nemo_gym_task_index() == 321
+
+    @pytest.mark.parametrize(("ramp_seconds", "opening_limit"), [(0, 2), (600, 0)])
+    def test_adaptive_admission_checkpoint_round_trip(
+        self, tmp_path, ramp_seconds, opening_limit
+    ):
+        cfg = _actor_master_config(
+            tmp_path, max_num_steps=1, save_period=1, buffer_checkpoint=True
+        )
+        cfg.async_rl.adaptive_inflight = AdaptiveInflightConfig(
+            initial_groups=2, min_groups=1, max_groups=5
+        )
+        cfg.async_rl.max_buffered_rollouts = 12
+        dp_client = _FakeDPClient()
+        _run_train_pump(cfg, _make_actor_args(dp_client=dp_client))
+
+        metadata = dp_client.save_calls[0]["metadata"]
+        assert metadata["adaptive_generation_limit"] == 2
+        assert metadata["adaptive_replay_capacity"] == 4
+        cfg.async_rl.adaptive_inflight.initial_groups = 5
+        cfg.async_rl.adaptive_inflight.restart_ramp_seconds = ramp_seconds
+        resumed = _ACTOR_CLS(
+            cfg,
+            _make_actor_args(
+                last_checkpoint_path=str(tmp_path / "checkpoints" / "step_1"),
+                data_plane_checkpoint_metadata=metadata,
+            ),
+            SetupTimingMetrics(),
+        )
+        try:
+            assert resumed._rollout_capacity() == opening_limit
+            assert resumed._rollout_runtime.adaptive_inflight.limit == 2
+            assert resumed._buffer_capacity.limit == 4
+        finally:
+            resumed._checkpointer.shutdown()
 
     def test_restores_trainer_version_independently_from_train_step(self, tmp_path):
         save_state = _initial_grpo_save_state()
@@ -3227,6 +3263,34 @@ class TestPeriodicRolloutCheckpoint:
         assert actor._logger.log_metrics.call_args.kwargs["prefix"] == (
             "timing/rollout_recovery"
         )
+
+    def test_kv_guard_receives_the_logged_mean_only_for_complete_valid_polls(
+        self, tmp_path: Path
+    ) -> None:
+        actor = self._actor(tmp_path)
+        actor._rollout_runtime.adaptive_inflight = MagicMock(
+            config=AdaptiveInflightConfig(max_mean_kv_cache_usage=0.80)
+        )
+        valid = dict.fromkeys(range(8), [0.8])
+        poll = MagicMock()
+        actor._gen = SimpleNamespace(dp_size=8, drain_latest_logger_metrics=poll)
+        try:
+            for samples, expected in [
+                ({rank: [0.1, 0.6 if rank % 2 else 0.8] for rank in range(8)}, 0.7),
+                (valid, 0.8),
+                ({0: [0.1]}, None),
+                ({}, None),
+                ({**valid, 0: [-0.1]}, None),
+                ({**valid, 0: [float("nan")]}, None),
+                (dict.fromkeys(range(8), [0.0]), 0.0),
+            ]:
+                poll.return_value = {"kv_cache_usage_perc": samples}
+                asyncio.run(actor._log_rollout_throughput_metrics(emit=False))
+                actor._rollout_runtime.adaptive_inflight.observe_kv_cache_usage.assert_called_with(
+                    expected
+                )
+        finally:
+            actor._checkpointer.shutdown()
 
     def test_logs_raw_and_canonical_rollout_throughput(
         self,

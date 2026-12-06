@@ -43,6 +43,7 @@ from typing import (
 
 import torch
 
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveReplayCapacity
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLACEMENT_RESERVE_FILENAME,
     REPLAY_BUFFER_METADATA_FILENAME,
@@ -379,8 +380,11 @@ class RolloutRestorer(_UsesRolloutParts):
         # Each buffered group holds one _buffer_capacity permit. Restore fails
         # above if the saved group count exceeds current capacity.
         assert restored <= self._async_cfg.max_buffered_rollouts
-        for _ in range(restored):
-            await self._buffer_capacity.acquire()
+        if isinstance(self._buffer_capacity, AdaptiveReplayCapacity):
+            await self._buffer_capacity.reserve_restored(restored)
+        else:
+            for _ in range(restored):
+                await self._buffer_capacity.acquire()
         return restored
 
     async def _restore_recovery_ledger(

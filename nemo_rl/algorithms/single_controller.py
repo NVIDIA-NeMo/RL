@@ -70,6 +70,7 @@ from ray.exceptions import RayActorError
 from wandb import Table
 
 from nemo_rl.algorithms import opd as opd_module
+from nemo_rl.algorithms.adaptive_inflight import AdaptiveInflight
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     CHECKPOINT_MUTATION_KINDS,
     CheckpointMutationKind,
@@ -815,9 +816,24 @@ class SingleControllerActor:
         # Backpressure valve: max unconsumed rollout groups allowed in DataPlane.
         # Acquired before each rollout dispatch; released when the buffer
         # drops a group (sampler.evict or post-train buffer.remove).
-        self._buffer_capacity: asyncio.Semaphore = asyncio.Semaphore(
-            self._async_cfg.max_buffered_rollouts
-        )
+        self._buffer_capacity: asyncio.Semaphore
+        adaptive_cfg = self._async_cfg.adaptive_inflight
+        if adaptive_cfg is not None and adaptive_cfg.enabled:
+            metadata = data_plane_checkpoint_metadata or {}
+            adaptive = AdaptiveInflight(
+                adaptive_cfg,
+                restarting=actor_args.last_checkpoint_path is not None,
+                batch_groups=self._algo_cfg.num_prompts_per_step,
+                max_replay_groups=self._async_cfg.max_buffered_rollouts,
+                saved_generation_limit=metadata.get("adaptive_generation_limit"),
+                saved_replay_capacity=metadata.get("adaptive_replay_capacity"),
+            )
+            self._rollout_runtime.adaptive_inflight = adaptive
+            self._buffer_capacity = adaptive.replay_capacity
+        else:
+            self._buffer_capacity = asyncio.Semaphore(
+                self._async_cfg.max_buffered_rollouts
+            )
 
         # Where running captured calls switched weights, for batch age.
         self._refit_cuts = RefitCuts()
@@ -889,7 +905,7 @@ class SingleControllerActor:
             f"SingleControllerActor: "
             f"sampler={self._async_cfg.sampler.name} "
             f"buffer={self._async_cfg.max_buffered_rollouts} "
-            f"inflight={self._async_cfg.max_inflight_prompts} "
+            f"inflight={self._rollout_capacity()} "
             f"weight_sync={type(self._weight_synchronizer).__name__}",
             flush=True,
         )
@@ -1883,6 +1899,12 @@ class SingleControllerActor:
         log_step_metrics(self._logger, metrics, self._train_steps, scope)
 
     # ── the three pumps + the inline advantage stage ───────────────────────
+    def _rollout_capacity(self) -> int:
+        adaptive = self._rollout_runtime.adaptive_inflight
+        if adaptive is not None:
+            return adaptive.effective_limit
+        return self._async_cfg.max_inflight_prompts
+
     async def _rollout_pump(self) -> None:
         """Continuously dispatch rollout tasks until cancellation.
 
@@ -1912,7 +1934,9 @@ class SingleControllerActor:
         Once every epoch is done, whatever is left in the spare pool is dispatched as
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
-        sem = asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
+        sem = self._rollout_runtime.adaptive_inflight or asyncio.Semaphore(
+            self._async_cfg.max_inflight_prompts
+        )
         self._rollout_exhausted.clear()
         print("rollout_pump: starting", flush=True)
 
@@ -2258,8 +2282,11 @@ class SingleControllerActor:
                     )
                     self._rollout_runtime.filtered_reserve.append(prompt)
 
-        async def wait_with_maybe_refill(lock: asyncio.Semaphore) -> None:
-            if self._dynamic_sampling_enabled:
+        async def wait_with_maybe_refill(
+            lock: asyncio.Semaphore | AdaptiveInflight,
+        ) -> None:
+            # The adaptive generation gate waits for its own limit changes and deadlines.
+            if self._dynamic_sampling_enabled and isinstance(lock, asyncio.Semaphore):
                 while lock.locked():
                     await maybe_refill()
                     await asyncio.sleep(0.1)
@@ -2300,12 +2327,19 @@ class SingleControllerActor:
             self._rollout_slot_waiters += 1
             try:
                 await wait_with_maybe_refill(sem)
+            except BaseException:
+                self._buffer_capacity.release()
+                raise
             finally:
                 self._rollout_slot_waiters -= 1
             # wait for rollout to be permitted
             self._rollout_permitted_waiters += 1
             try:
                 await self._rollout_permitted.wait()
+            except BaseException:
+                sem.release()
+                self._buffer_capacity.release()
+                raise
             finally:
                 self._rollout_permitted_waiters -= 1
             dispatch_started = time.monotonic()
@@ -2897,6 +2931,7 @@ class SingleControllerActor:
             else {}
         )
 
+        cold_fill = True
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
@@ -2926,6 +2961,11 @@ class SingleControllerActor:
             simulated_idle_skipped_s = 0.0
             # Always True off the PPO path: the start step is pinned to 0 there.
             is_policy_training_step = self._train_steps >= policy_training_start_step
+            adaptive = (
+                self._rollout_runtime.adaptive_inflight
+                if is_policy_training_step
+                else None
+            )
             policy_logprobs_required = self._policy_logprobs_required or (
                 self._warmup_policy_logprobs_required and not is_policy_training_step
             )
@@ -2963,6 +3003,13 @@ class SingleControllerActor:
                 # One span per starvation episode, not per 5ms poll.
                 starvation_span: Optional[Any] = None
                 starvation_polls = 0
+                wait_started: float | None = None
+                wait_seconds = 0.0
+                if adaptive is not None and not cold_fill:
+                    adaptive.start_window(
+                        sum(self._buffer.ready_list),
+                        stats=self._rollout_manager.stats,
+                    )
                 # Re-read on every iteration rather than once: a prompt stamped for this
                 # step can be dropped while the pump is already waiting for it, which is
                 # precisely the case that would otherwise wait forever.
@@ -3130,6 +3177,12 @@ class SingleControllerActor:
                             # Safe to span the select: a starved poll never
                             # reaches the data plane, so nothing below is
                             # counted twice.
+                            if (
+                                adaptive is not None
+                                and not cold_fill
+                                and wait_started is None
+                            ):
+                                wait_started = time.monotonic()
                             if starvation_span is None:
                                 starvation_span = start_efficiency_span(
                                     "idle/buffer_starvation", tracer=self._tracer
@@ -3143,6 +3196,16 @@ class SingleControllerActor:
                         # here rather than after the loop keeps the span on the
                         # stall itself; the loop can go around again for the next
                         # chunk, which opens a fresh episode.
+                        if adaptive is not None and cold_fill:
+                            # The first available chunk ends the initial fill after startup or restore.
+                            adaptive.start_window(
+                                sum(self._buffer.ready_list),
+                                self._rollout_manager.stats,
+                            )
+                            cold_fill = False
+                        if wait_started is not None:
+                            wait_seconds += time.monotonic() - wait_started
+                            wait_started = None
                         if starvation_span is not None:
                             safe_set_span_attributes(
                                 starvation_span,
@@ -3519,6 +3582,8 @@ class SingleControllerActor:
                 # the run, where an unended span would stay open over the
                 # training that follows and never be exported. The other
                 # exits all end the run, so they are not covered.
+                if wait_started is not None:
+                    wait_seconds += time.monotonic() - wait_started
                 if starvation_span is not None:
                     safe_set_span_attributes(
                         starvation_span, {RL_IDLE_POLLS_ATTR: starvation_polls}
@@ -3856,6 +3921,17 @@ class SingleControllerActor:
                     trained_version=version_during_step,
                     group_ids=sorted(step_finalizer_group_ids),
                 )
+                if adaptive is not None and not cold_fill and not skipped_step:
+                    step_metrics.update(
+                        adaptive.observe_step(
+                            wait_seconds=wait_seconds,
+                            sample_lags=sample_lags,
+                            ready_groups=sum(self._buffer.ready_list),
+                            chunk_groups=self._async_cfg.min_groups_for_streaming_train,
+                            stats=self._rollout_manager.stats,
+                            trained_groups=groups_dispatched,
+                        )
+                    )
                 self._rollout_snapshots.end_optimizer_commit()
                 dropped_prompt_groups = self._rollout_runtime.batch_shortfall.get(
                     version_during_step, 0
@@ -4804,9 +4880,7 @@ class SingleControllerActor:
             {
                 "controller_dispatched_tasks": float(len(self._dispatched_rollouts)),
                 "controller_inflight_rollouts": float(self._inflight_rollouts),
-                "controller_rollout_capacity": float(
-                    self._async_cfg.max_inflight_prompts
-                ),
+                "controller_rollout_capacity": float(self._rollout_capacity()),
                 "controller_rollout_slot_waiters": float(self._rollout_slot_waiters),
                 "controller_rollout_permitted_waiters": float(
                     self._rollout_permitted_waiters
@@ -4849,7 +4923,16 @@ class SingleControllerActor:
         if waiting:
             metrics["vllm_requests_waiting"] = sum(waiting.values())
         if kv_usage:
-            metrics["vllm_kv_cache_usage_mean"] = sum(kv_usage.values()) / len(kv_usage)
+            metrics["vllm_kv_cache_usage_mean"] = statistics.mean(kv_usage.values())
+        adaptive = self._rollout_runtime.adaptive_inflight
+        if adaptive is not None and adaptive.config.max_mean_kv_cache_usage is not None:
+            # A missing or invalid replica can make a partial fleet look artificially idle.
+            complete = len(kv_usage) == cast(VllmGeneration, self._gen).dp_size and all(
+                0 <= usage <= 1 for usage in kv_usage.values()
+            )
+            adaptive.observe_kv_cache_usage(
+                metrics.get("vllm_kv_cache_usage_mean") if complete else None
+            )
         for state in ("queued", "inflight"):
             frontend_calls = _latest_generation_values(
                 generation_metrics, f"dynamo_frontend_{state}_requests"
