@@ -106,23 +106,58 @@ Expect about 20 minutes from job start to the first rollout: each vLLM engine co
 
 ## Reference Results
 
-One 100-step run of the 4n4g recipe from the base checkpoint, on 4 nodes x 4 GB200 GPUs, in one 4-hour job (2 hours 56 minutes, including startup).
+The 4n4g recipe ran from the base checkpoint on 4 nodes x 4 GB200 GPUs. Steps 1–100 ran in one 4-hour job (2 hours 56 minutes, including startup). A second job resumed from the step-100 checkpoint (weights, optimizer state and dataloader state) and ran step 101. Both jobs are in the W&B project `nvidia/qwen4-35b-grpo`:
 
-![Qwen4-35B-A3B GRPO training curves](../../../assets/qwen4-35b-a3b/qwen4-35b-a3b-grpo-curves.png)
+| Job | W&B run |
+| --- | --- |
+| Steps 0–100, from the base checkpoint | [`2xyiuwqx`](https://wandb.ai/nvidia/qwen4-35b-grpo/runs/2xyiuwqx) |
+| Step 101, resumed from the step-100 checkpoint | [`omkjgq80`](https://wandb.ai/nvidia/qwen4-35b-grpo/runs/omkjgq80) |
 
-| Metric | Start | End |
-| --- | --- | --- |
-| Validation accuracy, AIME 2024 | 52.2% (step 0) | 69.6% (step 100); 69.7% at step 90 |
-| Average reward, 10-step mean | 0.08 (steps 1-10) | 0.38 (steps 91-100) |
-| Mean generation length, 10-step mean | 1,771 tokens (steps 1-10) | 1,331 tokens (steps 91-100) |
-| Token entropy, 10-step mean | 0.30 (steps 1-10) | 0.26 (steps 91-100) |
-| `gen_kl_error`, mean | 3.7e-4 (steps 1-50) | 3.5e-4 (steps 51-100) |
+The figure shows the same nine metrics used for other model guides. **Blue, solid: steps 0–100. Orange square: the resumed step 101.**
 
-- `gen_kl_error` stays between 2.6e-4 and 4.4e-4 for all 100 steps, with no upward trend over the last 50 steps.
-- Loss stays between 0.02 and 0.16 and the gradient norm between 0.14 and 0.73; both are finite at every step.
-- The median step takes 85 seconds: 19 seconds of generation and 33 seconds of training. Steps that run validation take 141 to 162 seconds.
+![Nine panels for the Qwen4-35B-A3B reference run and the resumed step 101: AIME evaluation and length, generation KL, policy KL, approximate entropy, training response length, loss, reward, and truncation.](results/qwen4-35b-a3b-nine-panels.png)
 
-A second job resumed from the step-100 checkpoint (weights, optimizer state and dataloader state) and ran step 101. Validation accuracy after step 101 was 69.5%, and reward, `gen_kl_error`, loss and generation length stayed within the range of steps 81 to 100. The first training step of a job takes about 2 minutes instead of 33 seconds, in a fresh run and after a resume alike.
+| Measurement | Value |
+| --- | --- |
+| AIME 2024 accuracy, step 0 (base model) | 52.19% |
+| AIME 2024 accuracy, step 50 | 65.00% |
+| AIME 2024 accuracy, step 100 | **69.58%** |
+| AIME 2024 accuracy, step 101 (resumed job) | 69.48% |
+| AIME mean response length, step 0 → step 100 | 2,249 → 1,683 tokens |
+| Training reward, mean of steps 1–10 → mean of last 10 steps | 0.076 → 0.380 |
+| Training response length, mean of steps 1–10 → mean of last 10 steps | 1,771 → 1,331 tokens |
+| Training truncation, mean of steps 1–10 → mean of last 10 steps | 27.7% → 14.4% |
+| Generation KL, median (range) | 3.6e-4 (2.6e-4 to 4.4e-4) |
+| Step time, median (including validation steps) | 85 s on 16 GPUs |
+
+AIME accuracy rises from 52% at step 0 to 65% at step 50 and levels off near 70% from step 80. AIME and training response lengths fall steadily over the run. The training reward is scaled to the range -1 to 1 and penalizes responses that reach the last 512 tokens of the 3,072-token limit, so it can be negative and is not the training accuracy.
+
+How to read the figure:
+
+- **Step 0 is the base model**, evaluated before the first training step.
+- **Generation KL** is the logged generation/training log-probability discrepancy, not a reference-policy KL loss. It stays between 2.6e-4 and 4.4e-4 for all 100 steps, with no upward trend over the last 50 steps.
+- **Policy KL** uses a logarithmic axis and keeps its outliers: a spike to 0.048 at step 64 and a smaller one at step 30. Both runs back to about 4e-4 at the next step.
+- **Loss** stays between 0.02 and 0.16 and the gradient norm between 0.14 and 0.73; both are finite at every step.
+- **Step 101** (orange) loaded the step-100 checkpoint. Its reward, generation KL, loss and response length stay within the range of steps 81–100, and the learning rate continued at 1e-6, so the scheduler was not reset.
+
+### Step Timing
+
+![Two panels: per-step wall time with validation and checkpoint steps marked, and AIME validation time at each evaluation.](results/qwen4-35b-a3b-step-time.png)
+
+| Median step time | Seconds |
+| --- | --- |
+| Steps without validation | 84 s |
+| Steps with AIME validation and a checkpoint save (every 10th) | 154 s (141–162 s) |
+| AIME validation alone | 33 s (31–36 s) |
+| Checkpoint save alone | 11 s |
+
+A step without validation spends about 19 seconds generating, 21 seconds preparing vLLM for generation (including the weight refit), and 33 seconds training. Every 10th step also runs AIME validation and saves a checkpoint, which together add about 70 seconds; validation and the checkpoint timer account for about 44 of them. The first training step of a job takes about 2 minutes instead of 33 seconds, in a fresh run and after a resume alike, which is why steps 1 and 101 are slow; step 101 also ran validation and saved a checkpoint.
+
+All values are raw and unsmoothed, indexed by `nemo_rl/step`. Download the [SVG](results/qwen4-35b-a3b-nine-panels.svg), the [step-timing SVG](results/qwen4-35b-a3b-step-time.svg), or the [selected metric data](results/qwen4-35b-a3b.json). Rebuild both figures with:
+
+```bash
+uv run --python 3.11 docs/guides/models/qwen/results/plot_qwen4_35b_a3b.py
+```
 
 ## Known Issues
 
