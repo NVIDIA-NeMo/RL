@@ -6459,7 +6459,7 @@
       "column": 41,
       "path": "nemo_rl/models/policy/workers/megatron_policy_worker.py",
       "name": "bad-argument-type",
-      "concise_description": "Argument `bool | object` is not assignable to parameter `allow_unmasked_chunkwise_cp` with type `bool` in function `_model_needs_router_padding_mask`",
+      "concise_description": "Argument `bool | object` is not assignable to parameter `allow_unmasked_chunkwise_cp` with type `bool` in function `model_needs_router_padding_mask`",
       "severity": "error"
     },
     {

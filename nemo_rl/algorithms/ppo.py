@@ -32,6 +32,7 @@ from nemo_rl.algorithms.advantage_estimator import (
 )
 from nemo_rl.algorithms.grpo import (
     RewardScalingConfig,
+    _raise_if_single_controller_masking_options_set,
     aggregate_rollout_metrics,
     compute_and_apply_seq_logprob_error_masking,
     extract_initial_prompt_messages,
@@ -379,6 +380,7 @@ def setup(
         )
     generation_config = master_config.policy["generation"]
     env_configs = master_config.env
+    _raise_if_single_controller_masking_options_set(env_configs)
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     if loss_config.score_centering or sampler_replay_enabled(generation_config):
         raise ValueError(
