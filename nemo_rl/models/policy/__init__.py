@@ -610,6 +610,14 @@ class MegatronConfig(TypedDict):
     # Number of tokens per chunk when computing fused linear logprobs.
     # Smaller values reduce peak memory further but may decrease throughput.
     fused_linear_logprobs_chunk_size: NotRequired[int]
+    # When True, a batch without sequence packing reaches the model with
+    # attention_mask=None instead of the dense [1, 1, S, S] causal mask, which
+    # holds S*S bytes (11.9 GiB at 113k tokens) and is built from two float32
+    # [S, S] temporaries. Setup rejects it unless every attention layer of the
+    # language model (and draft model) uses the causal mask type, which masks
+    # future tokens without the mask. No effect on packed batches, which carry no
+    # dense mask. Default false.
+    skip_dense_causal_attention_mask: NotRequired[bool]
     # Emit fp32 logits from Megatron-LM's LM head. Set the matching
     # generation.vllm_cfg.fp32_lm_head flag for vLLM generation: applying this
     # to only one engine makes the generation/training logprob mismatch worse.
