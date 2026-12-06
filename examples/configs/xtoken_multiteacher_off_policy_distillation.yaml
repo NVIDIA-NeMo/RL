@@ -139,7 +139,7 @@ teachers:
       # alignment. The CE token mask is unaffected.
       drop_first_assistant_chunk_kl: false
     weight: 1.0                  # static loss weight in kd_loss_mode=sum
-    # This teacher's loss mode (same-tokenizer teachers ignore it: direct KL):
+    # This teacher's loss mode (same-tokenizer teachers always use direct KL):
     #   gold_loss=false                    -> P-KL: full-vocab teacher logits
     #     transported via IPC; the loss derives a microbatch-global top-k
     #     (size `loss_fn.vocab_topk`) inside, projects student to teacher vocab

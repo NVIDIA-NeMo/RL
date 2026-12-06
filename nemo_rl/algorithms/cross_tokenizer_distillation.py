@@ -232,8 +232,8 @@ class TeacherConfig(BaseModel, extra="allow"):
             mix). Single-teacher runs leave it at ``1.0``.
         gold_loss: Whether this cross-tokenizer teacher uses the gold loss (KL
             on the exact-token-mapped common vocab plus a sorted-L1 term on the
-            uncommon tail) instead of P-KL. Same-tokenizer teachers ignore it
-            (direct KL).
+            uncommon tail) instead of P-KL. Same-tokenizer teachers always use
+            direct KL.
         xtoken_loss: Whether this teacher's gold loss is relaxed: an exact-map
             threshold of ``>= 0.6`` plus collision replacement. Requires
             ``gold_loss=True``.
