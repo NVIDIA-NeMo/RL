@@ -1875,6 +1875,137 @@ def test_teacher_scoring_on_cp2_matches_cp1(tmp_path, metric):
 
 
 # ---------------------------------------------------------------------------
+# same-vocab KD with the student at CP>1 matches the unsharded batch
+# ---------------------------------------------------------------------------
+
+
+def _same_vocab_kd_loss_fn(
+    kd_loss_mode: str, num_teachers: int
+) -> CrossTokenizerDistillationLossFn:
+    """Same-vocab teachers only, with the KD term scaled to CE every step."""
+    return CrossTokenizerDistillationLossFn(
+        {
+            "gold_loss": False,
+            "xtoken_loss": False,
+            "temperature": 2.0,
+            "vocab_topk": 4,
+            "uncommon_topk": 8192,
+            "reverse_kl": False,
+            "exact_token_match_only": False,
+            "kl_loss_weight": 1.0,
+            "ce_loss_scale": 1.0,
+            "dynamic_loss_scaling": True,
+            "kd_loss_mode": kd_loss_mode,
+            "normalize_teacher_by_vocab": False,
+            "alpha": 1.0,
+            "student_vocab_size": 16,
+            "projection_matrix_paths": [None] * num_teachers,
+            "teacher_vocab_sizes": [16] * num_teachers,
+            "teacher_weights": [1.0, 3.0][:num_teachers],
+            "teacher_gold_loss": [None] * num_teachers,
+            "teacher_xtoken_loss": [None] * num_teachers,
+        }
+    )
+
+
+def _same_vocab_kd_on_window(
+    kd_loss_mode: str,
+    num_teachers: int,
+    window: slice,
+    cp_group: dist.ProcessGroup | None,
+) -> tuple[dict[str, float], torch.Tensor]:
+    """Loss metrics and student-logit gradient for one contiguous window.
+
+    The CE inputs are cut to the window as ``prepare_loss_input`` cuts them on
+    the Automodel CP path.
+    """
+    generator = torch.Generator().manual_seed(0)
+    student = torch.randn(2, 8, 16, generator=generator).requires_grad_(True)
+    teachers = 3 * torch.randn(2, 2, 8, 16, generator=generator)
+    ids = torch.randint(16, (2, 8), generator=generator)
+    token_mask = torch.tensor([[1.0] * 6 + [0.0] * 2, [1.0] * 8])
+    sample_mask = torch.ones(2)
+    next_logprobs = torch.log_softmax(student[:, :-1], dim=-1)
+    next_logprobs = next_logprobs.gather(-1, ids[:, 1:, None])[..., 0]
+    next_logprobs = torch.cat([next_logprobs, torch.zeros(2, 1)], dim=1)
+    next_mask = token_mask.roll(shifts=-1, dims=1)
+    next_mask[:, -1] = 0
+    align = LocalizedAlignment(
+        sample_mask=sample_mask,
+        student_input_ids=ids[:, window],
+        student_token_mask=token_mask[:, window],
+    )
+    loss, metrics = _same_vocab_kd_loss_fn(kd_loss_mode, num_teachers)(
+        {"input_ids": ids, "token_mask": token_mask, "sample_mask": sample_mask},
+        global_valid_seqs=torch.tensor(2.0),
+        global_valid_toks=next_mask.sum(),
+        logits=student[:, window],
+        student_logits_contig=student[:, window],
+        teacher_full_logits_by_idx={
+            i: teachers[i][:, window] for i in range(num_teachers)
+        },
+        aligns_by_idx={i: align for i in range(num_teachers)},
+        student_next_token_logprobs=next_logprobs[:, window],
+        student_next_token_mask=next_mask[:, window],
+        cp_group=cp_group,
+    )
+    loss.backward()
+    return metrics, student.grad
+
+
+def _run_same_vocab_kd_cp(
+    rank: int, world_size: int, init_file: str, kd_loss_mode: str, num_teachers: int
+) -> None:
+    torch.set_num_threads(1)
+    # CP=1 reference: the whole sequence, before any process group exists.
+    expected, expected_grad = _same_vocab_kd_on_window(
+        kd_loss_mode, num_teachers, slice(None), None
+    )
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        cp_group = dist.new_group(ranks=list(range(world_size)))
+        width = expected_grad.shape[1] // world_size
+        window = slice(rank * width, (rank + 1) * width)
+        metrics, grad = _same_vocab_kd_on_window(
+            kd_loss_mode, num_teachers, window, cp_group
+        )
+        # Every metric matches, kl_loss (the KD term) and kl_loss_scale (ce / kd)
+        # included.
+        assert metrics == pytest.approx(expected, rel=1e-5), (rank, metrics, expected)
+        # Each rank's gradient covers its own window; summed, they give CP=1's.
+        dist.all_reduce(grad, group=cp_group)
+        torch.testing.assert_close(grad, expected_grad, rtol=1e-5, atol=1e-7)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not has_gloo(), reason="gloo backend unavailable")
+@pytest.mark.parametrize(
+    "kd_loss_mode,num_teachers",
+    [("sum", 1), ("averaged_logits", 2)],
+    ids=["one_teacher", "averaged_logits"],
+)
+def test_same_vocab_kd_on_cp2_matches_cp1(tmp_path, kd_loss_mode, num_teachers):
+    """Same-vocab KD, its dynamic scale and the student gradient on CP=2 match CP=1.
+
+    Each CP rank holds its window of the student and teacher logits. One teacher
+    reaches ``_compute_same_vocab_kl``; two in averaged_logits take the direct
+    full-vocab fast path.
+    """
+    mp.spawn(
+        _run_same_vocab_kd_cp,
+        args=(2, str(tmp_path / "gloo_init"), kd_loss_mode, num_teachers),
+        nprocs=2,
+        join=True,
+    )
+
+
+# ---------------------------------------------------------------------------
 # per-teacher gold/xtoken overrides + the xtoken-requires-gold guard
 # ---------------------------------------------------------------------------
 

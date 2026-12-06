@@ -596,6 +596,11 @@ class CrossTokenizerDistillationLossFn(LossFunction):
             tp_group=tp_group,
             cp_group=cp_group,
         )
+        # The helper returns this CP rank's share. Forward SUM gives every CP
+        # rank the full-sequence KD, as ``_compute_ce`` does for CE, so every
+        # rank computes the same dynamic KD scale. Identity backward keeps the
+        # disjoint rank-local windows at a single gradient fanout.
+        kd = group_all_reduce_sum_with_grad(kd, cp_group)
         return kd, {"kl_loss": kd.item()}
 
     def _sum_kd(
@@ -739,6 +744,8 @@ class CrossTokenizerDistillationLossFn(LossFunction):
             tp_group=tp_group,
             cp_group=cp_group,
         )
+        # Sum the CP ranks' shares, as ``_compute_same_vocab_kl`` does.
+        kd = group_all_reduce_sum_with_grad(kd, cp_group)
         return kd, {"kl_loss": kd.item()}
 
     def _dp_global_masked_mean(
