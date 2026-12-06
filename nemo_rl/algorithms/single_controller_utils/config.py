@@ -737,6 +737,10 @@ class ForestConfig(BaseModel, extra="allow"):
     # all_captured includes every captured call, including abandoned attempts.
     # Custom policies use an importable package.module:function path.
     selection_policy: str = "returned_history"
+    unserved_call_failure: Literal["poison", "ignore"] = Field(
+        default="poison",
+        description="Whether settled unserved calls without capture mask the rollout.",
+    )
     # Cap physical rows, retaining a scored-call row in plan order; None keeps all.
     max_rows_per_rollout: Optional[PositiveInt] = None
     # Which segments the token-level reward penalties (unwanted tokens,

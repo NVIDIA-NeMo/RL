@@ -335,6 +335,7 @@ def test_real_collector_streams_episode_and_flat_http_results(
                         "forest": {
                             "enabled": forest_training,
                             "selection_policy": "returned_history",
+                            "unserved_call_failure": "poison",
                             "max_rows_per_rollout": None,
                         },
                     }
