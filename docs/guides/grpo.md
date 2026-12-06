@@ -577,6 +577,12 @@ By multiplying the first term of the loss function by the importance weights $\f
 
 To enable the importance sampling correction, set the config `use_importance_sampling_correction=True` in the `ClippedPGLossConfig`. By default, we set this config to False to align with standard GRPO.
 
+##### Sequence masking and actor importance weights
+
+With `truncated_importance_sampling_type: seq-mask-tis`, the gate keeps or masks an entire physical row (a segment for Forest training). `is_correction_gating: ratio` (the default) compares the geometric mean of the valid-token importance ratios with the configured lower and upper ratio bounds. `binary_kl` instead compares the mean Bernoulli KL from rollout to training probabilities, and `tv` compares the mean absolute difference of those probabilities. For these divergence gates, set `truncated_importance_sampling_ratio` to the upper divergence threshold and use a nonpositive `truncated_importance_sampling_ratio_min`.
+
+Passing the gate does not cap individual token weights. To bound the actor weights separately, set `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max`. The defaults (`0.0` and `null`) leave finite importance weights unchanged; nonfinite weights are replaced with zero.
+
 ##### Adaptive PPO clip
 
 `truncated_importance_sampling_type: adaptive-ppo-clip` filters tokens by importance weight $w$ according to the sign of their advantage, with an upper bound that adapts to policy entropy. It is intended for async RL and requires `force_on_policy_ratio: true`. It also requires `metrics_level: full` (the default), because the trainer reads `approx_entropy` to update the bound:

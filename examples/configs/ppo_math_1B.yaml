@@ -86,6 +86,9 @@ loss_fn:
   truncated_importance_sampling_type: null
   truncated_importance_sampling_ratio: null
   truncated_importance_sampling_ratio_min: null
+  is_correction_gating: ratio  # seq-mask-tis only: ratio, binary_kl, or tv
+  actor_importance_sampling_ratio_min: 0.0
+  actor_importance_sampling_ratio_max: null
   # Only used by adaptive-ppo-clip.
   truncated_importance_sampling_adaptive_target_entropy: 0.3
   truncated_importance_sampling_adaptive_k_step: 0.25

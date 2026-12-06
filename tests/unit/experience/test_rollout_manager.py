@@ -55,6 +55,7 @@ from nemo_rl.experience.failures import (
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
+    NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
@@ -1668,6 +1669,12 @@ def test_nemo_gym_attempt_ids_are_fresh_and_resume_from_counter(
     assert [row[NEMO_GYM_TASK_INDEX_KEY] for row in dispatched[-1]] == [2, 2]
     assert [row[NEMO_GYM_ROLLOUT_INDEX_KEY] for row in dispatched[-1]] == [1, 2]
     assert [row["_ng_rollout_id"] for row in dispatched[-1]] == ["r1", "r2"]
+    assert [row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for row in dispatched[0]] == [
+        [0, 1, 2]
+    ] * 3
+    assert [row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for row in dispatched[-1]] == [
+        [1, 2]
+    ] * 2
     assert all(
         row[NEMO_GYM_GROUP_ID_KEY] == "stable-group"
         and row[NEMO_GYM_GROUP_ATTEMPT_KEY] == 2
@@ -2885,6 +2892,92 @@ class TestGenerateForFinalizationFlow:
         assert second_ids[0] != first_ids[0]
         assert second_ids[1] != first_ids[1]
         assert request.rollout_ids == (second_ids[0], second_ids[1])
+
+    def test_prompt_group_recovery_stamps_full_fork_cohort_and_fresh_attempt(self):
+        """A failure after sibling completion retries every sibling with a fresh attempt.
+
+        Under PROMPT_GROUP recovery, Gym receives a new ``_ng_group_attempt`` and
+        the full ``_ng_group_rollout_indices`` cohort so all siblings fork from
+        one fresh snapshot instead of mixing a fresh guest with an earlier cohort.
+        """
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            recovery_config=RolloutRecoveryConfig(
+                target_level=RecoveryTargetLevel.PROMPT_GROUP
+            ),
+        )
+        mgr._retry_policy = RolloutRetryPolicy.single_attempt(
+            max_infra_attempts=2,
+            backoff_base_s=0.0,
+        )
+        gym_impl = _nemo_gym_impl(True)
+        gym_impl._num_generations_per_prompt = 2
+        dispatched_rows: list[list[dict]] = []
+
+        async def _fake_run_rollouts(
+            inputs,
+            _timer,
+            _timer_prefix,
+            *,
+            on_completion=None,
+            recovery_granularity=RecoveryGranularity.SIBLING,
+            gym_instance_id=None,
+            dispatch_recorder=None,
+        ):
+            dispatched_rows.append([dict(row) for row in inputs])
+            if dispatch_recorder is not None:
+                async with dispatch_recorder.submitting(
+                    sorted(row["_rowidx"] for row in inputs)
+                ) as mark_dispatched:
+                    mark_dispatched()
+            completions = []
+            for row in inputs:
+                generation_index = row["_rowidx"]
+                rollout_id = row["_ng_rollout_id"]
+                receipt = {
+                    "capture_key": rollout_id,
+                    "manifest": [{"staging_key": f"{rollout_id}/call"}],
+                }
+                completion = _receipt_record([rollout_id], [receipt]).completions[0]
+                completions.append(completion)
+                await on_completion(generation_index, completion)
+                if len(dispatched_rows) == 1:
+                    raise GenerationUnavailable("sibling failed after fork claim")
+            return completions, [], {}
+
+        gym_impl._run_rollouts = _fake_run_rollouts
+        mgr._impl = gym_impl
+
+        prompt = {
+            "prompt": "p",
+            "idx": 11,
+            "extra_env_info": {
+                "agent_ref": {"name": "osworld_nano_omni_agent"},
+                "verifier_metadata": {"osworld_task": {"id": "task-7"}},
+            },
+        }
+        request, _ = _run(mgr.generate_for_finalization(prompt))
+
+        assert request.prompt_idx == 11
+        assert len(dispatched_rows) == 2
+        first_dispatch, second_dispatch = dispatched_rows
+        assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in first_dispatch] == [0, 1]
+        assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in second_dispatch] == [0, 1]
+        assert [r[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for r in first_dispatch] == [
+            [0, 1],
+            [0, 1],
+        ]
+        assert [r[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for r in second_dispatch] == [
+            [0, 1],
+            [0, 1],
+        ]
+        assert [r[NEMO_GYM_GROUP_ATTEMPT_KEY] for r in first_dispatch] == [0, 0]
+        assert [r[NEMO_GYM_GROUP_ATTEMPT_KEY] for r in second_dispatch] == [1, 1]
+        assert (
+            first_dispatch[0][NEMO_GYM_GROUP_ID_KEY]
+            == second_dispatch[0][NEMO_GYM_GROUP_ID_KEY]
+        )
 
     def test_partial_sibling_retry_drops_the_groups_rollout_metrics(self):
         buf = _FakeCaptureBuffer()

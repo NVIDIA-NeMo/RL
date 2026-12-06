@@ -115,6 +115,9 @@ loss_fn:
   truncated_importance_sampling_ratio: null
   # TIS lower bound; null means 0 for TIS. Set explicitly for ICE-POP / adaptive-ppo-clip / seq-mask-tis.
   truncated_importance_sampling_ratio_min: null
+  is_correction_gating: ratio  # seq-mask-tis only: ratio, binary_kl, or tv
+  actor_importance_sampling_ratio_min: 0.0
+  actor_importance_sampling_ratio_max: null
   # adaptive-ppo-clip only; ignored otherwise. The A > 0 upper bound is truncated_importance_sampling_ratio + k.
   # After each step, k rises by k_step if approx_entropy is below the target and falls by k_step if above,
   # clamped to [0, k_max]. Tokens with IS weight above outer_bound are dropped.
