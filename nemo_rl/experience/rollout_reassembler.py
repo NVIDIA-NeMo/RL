@@ -1340,10 +1340,11 @@ class RolloutReassembler:
     def _truncated_flags(
         self, rows: Sequence[FinalizedRollout], logical: Optional[_LogicalRows]
     ) -> list[bool]:
-        """Per-row truncation, shared by the TRUNCATED column and termination rates.
+        """Return truncation flags for the published TRUNCATED column.
 
-        Forest rows carry their rollout's Gym-reported truncation. Ordinary rows
-        count as truncated when they fill ``max_seq_len`` or when the scored
+        Forest uses per-path flags under row scope and rollout-wide flags under
+        owner scope. Forest termination rates separately use owner aggregates.
+        Ordinary rows count as truncated when they fill ``max_seq_len`` or the scored
         generation stopped at its output-token cap, as the non-capture NeMo-Gym
         path (``nemo_gym_rollout_hit_max_tokens``) counts them: an answer cut at
         ``max_new_tokens`` usually ends well short of ``max_seq_len``.
