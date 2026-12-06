@@ -68,13 +68,13 @@ from nemo_rl.utils.timer import Timer
 
 @pytest.fixture
 def terminating_env(monkeypatch):
-    """Make calculate_rewards return a terminated, zero-reward step.
+    """Make calculate_rewards_async return a terminated, zero-reward step.
 
     Lets the success-path tests exercise a whole rollout turn without standing up a
     real environment actor.
     """
 
-    def _fake(sample_batch, task_to_env):
+    async def _fake(sample_batch, task_to_env):
         del sample_batch, task_to_env
         return EnvironmentReturn(
             observations=[{"role": "environment", "content": ""}],
@@ -86,7 +86,9 @@ def terminating_env(monkeypatch):
         )
 
     monkeypatch.setattr(
-        "nemo_rl.experience.rollout_manager.calculate_rewards", _fake, raising=True
+        "nemo_rl.experience.rollout_manager.calculate_rewards_async",
+        _fake,
+        raising=True,
     )
     return _fake
 
@@ -437,21 +439,19 @@ class TestGenerationDeadline:
     def test_the_environment_step_has_its_own_deadline(self, monkeypatch):
         """A hung env actor leaks a rollout permit exactly like a hung generation.
 
-        The sleep is deliberately short. calculate_rewards runs under asyncio.to_thread
-        and Python cannot kill a running thread, so the deadline frees the rollout while
-        the thread keeps its pool slot -- and asyncio.run waits for the default executor
-        on the way out. A long sleep here would stall the test for exactly that reason,
-        which is itself the documented caveat.
+        The deadline cancels the awaited step, so even a step that never returns
+        releases the rollout at once: no thread is left behind for asyncio.run to
+        wait for on the way out.
         """
 
-        def _hang(sample_batch, task_to_env):
+        async def _hang(sample_batch, task_to_env):
             del sample_batch, task_to_env
-            import time
-
-            time.sleep(1.0)
+            await asyncio.sleep(3600)
 
         monkeypatch.setattr(
-            "nemo_rl.experience.rollout_manager.calculate_rewards", _hang, raising=True
+            "nemo_rl.experience.rollout_manager.calculate_rewards_async",
+            _hang,
+            raising=True,
         )
         impl = _make_impl(_FakeGeneration(["ok"]), timeouts=RolloutTimeouts(env_s=0.05))
         with pytest.raises(RolloutTimeout, match="environment step"):
