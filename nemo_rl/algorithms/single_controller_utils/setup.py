@@ -1032,13 +1032,20 @@ def _spinup_gym(
     generation_config = policy_config["generation"]
     enable_router_replay = router_replay_enabled(policy_config)
     checkpoint_dir = master_config.checkpointing.checkpoint_dir
+    turn_checkpointing = master_config.rollout_recovery.turn_checkpointing_enabled
+    if turn_checkpointing and is_msc_path(checkpoint_dir):
+        # Setup rejects this earlier; abspath of an msc:// URL would silently
+        # name a local folder that other nodes and restarts never see.
+        raise ValueError(
+            "Gym's checkpoint.state_dir needs checkpointing.checkpoint_dir on a "
+            f"local or shared filesystem, got {checkpoint_dir!r}"
+        )
     # Gym keeps its record of sandbox snapshots in the run's own checkpoint
     # directory: one per run, the same across restarts, and outside the step_N
     # directories that checkpoint pruning deletes.
     checkpoint_state_root = (
         os.path.join(os.path.abspath(checkpoint_dir), "gym_checkpoint_state")
-        if master_config.rollout_recovery.turn_checkpointing_enabled
-        and not is_msc_path(checkpoint_dir)
+        if turn_checkpointing
         else None
     )
     shard_set = build_nemo_gym_actors(
@@ -1049,9 +1056,7 @@ def _spinup_gym(
         enable_router_replay=enable_router_replay,
         use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
         policy_api_key=policy_api_key,
-        turn_checkpointing_enabled=(
-            master_config.rollout_recovery.turn_checkpointing_enabled
-        ),
+        turn_checkpointing_enabled=turn_checkpointing,
         generation_prefix_cuts_enabled=(
             master_config.rollout_recovery.generation_prefix_cuts_enabled
         ),
@@ -1728,6 +1733,26 @@ def setup_single_controller(
             f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
         )
     if snapshots_enabled:
+        checkpoint_dir = master_config.checkpointing.checkpoint_dir
+        if is_msc_path(checkpoint_dir):
+            # Checked first: the save_data_plane checks below would each ask
+            # for the setting the other one forbids.
+            cause = (
+                "rollout_recovery.target_level="
+                f"{master_config.rollout_recovery.target_level.value!r}"
+                if master_config.rollout_recovery.turn_checkpointing_enabled
+                else "rollout_checkpointing.snapshot_attempt_interval_s"
+            )
+            raise ValueError(
+                f"{cause} needs rollout snapshots, which an msc:// "
+                f"checkpointing.checkpoint_dir ({checkpoint_dir!r}) does not "
+                "support yet. Use a local or shared-filesystem "
+                "checkpointing.checkpoint_dir, or turn rollout snapshots off with "
+                "rollout_recovery.target_level='sibling' and "
+                "rollout_checkpointing.snapshot_attempt_interval_s=null; a resume "
+                "then restores the dataloader position but drops buffered prompt "
+                "groups."
+            )
         if not master_config.checkpointing.enabled:
             raise ValueError(
                 "rollout checkpointing requires checkpointing.enabled=true"
