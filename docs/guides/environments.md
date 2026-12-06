@@ -286,3 +286,18 @@ env:
 data:
   env_name: code_gen  # Use your registered environment name
 ```
+
+### Reporting the Load of a Service the Environment Drives
+
+An environment whose rewards come from a service, such as a judge model, can report that service's load through `EnvironmentInterface.service_metrics()`. Async GRPO asks every training environment once before collection starts. Environments that return a non-empty dict are asked again after every step, and their answers are logged under `environment/`. The default returns `{}`, and such an environment is not asked again.
+
+The trainer waits for the answer, so an environment actor that reports should serve this call on a thread its environment steps cannot hold, for example a Ray concurrency group of its own:
+
+```python
+@ray.remote(concurrency_groups={"metrics": 1})
+class JudgedEnvironmentActor(EnvironmentInterface):
+    @ray.method(concurrency_group="metrics")
+    def service_metrics(self) -> dict[str, float]:
+        # Values since the previous call.
+        return {"judge/requests_in_flight": float(self._requests_in_flight)}
+```
