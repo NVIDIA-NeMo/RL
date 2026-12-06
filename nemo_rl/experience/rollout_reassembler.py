@@ -1040,6 +1040,12 @@ class RolloutReassembler:
                 reward_checks=checks_by_rollout,
                 dropped_segments=dropped_segments,
             )
+            for slot, selection in enumerate(logical_selections):
+                logical.owner_truncated[slot] |= selection.truncated
+            if self._owner_failure_scope == "owner":
+                logical.truncated = [
+                    logical.owner_truncated[tag["logical_slot"]] for tag in logical.tags
+                ]
             rows = logical.rows
             # Keep every captured call cleanup-owned, including unselected roots.
             logical.staging_keys = list(

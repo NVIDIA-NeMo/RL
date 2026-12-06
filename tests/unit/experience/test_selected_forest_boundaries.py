@@ -1917,6 +1917,28 @@ def test_length_stops_are_per_path_but_metrics_are_per_owner(forest, scope, reas
     assert result.metrics["finalize/truncated_count"] == 1
 
 
+@pytest.mark.parametrize("scope", ["owner", "row"])
+def test_aggregate_truncation_does_not_override_path_flags(forest, scope):
+    records, _ = forest.capture([None, 0, None])
+    forest.finalizer._owner_failure_scope = scope
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt(records, terminal=records[1])],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[replace(selection(records), truncated=True)],
+    )
+    assert result.meta is not None
+    rows = [forest.plane.rows["canonical", key] for key in result.meta.sample_ids]
+    assert [row["truncated"].item() for row in rows] == [scope == "owner"] * 2
+    assert result.reward_truncated == [True]
+    assert result.metrics["finalize/truncated_count"] == 1
+
+
 def test_uncontinued_root_rows_mask_only_uncontinued_duplicates():
     from nemo_rl.experience.rollout_reassembler import (
         FinalizedRollout,
