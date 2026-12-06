@@ -155,6 +155,26 @@ def publish_megatron_conversion(
         ).start()
 
 
+# Provider fields _apply_precision_config sets, apart from pipeline_dtype.
+_PRECISION_FIELDS = (
+    "bf16",
+    "fp16",
+    "params_dtype",
+    "logit_dtype",
+    "quant_recipe",
+    "fp8",
+    "fp8_recipe",
+    "fp8_param",
+    "fp8_quantizer_factory",
+    "fp4",
+    "fp4_recipe",
+    "fp4_param",
+    "first_last_layers_bf16",
+    "num_layers_at_start_in_bf16",
+    "num_layers_at_end_in_bf16",
+)
+
+
 def import_model_from_hf_name(
     hf_model_name: str,
     output_path: str,
@@ -171,7 +191,11 @@ def import_model_from_hf_name(
     Args:
         hf_model_name: Hugging Face model ID or local path (e.g., 'meta-llama/Llama-3.1-8B-Instruct').
         output_path: Directory to write the Megatron checkpoint (e.g., /tmp/megatron_ckpt).
-        megatron_config: Optional megatron config with parallelism settings for distributed megatron model import.
+        megatron_config: Optional megatron config. Its parallelism settings,
+            ``model_overrides`` and precision (``fp8_cfg``, ``fp4_cfg``) apply to the
+            import build, without FP8 or FP4 parameters. The saved config keeps the
+            provider's own values of those fields, since every recipe of the model
+            shares the conversion.
         model_post_wrap_hook: Optional callable invoked on each Megatron model
             chunk after it is built (and before DDP wrapping). Forwarded to
             ``provide_distributed_model(post_wrap_hook=...)``.
@@ -190,6 +214,43 @@ def import_model_from_hf_name(
     )
 
     model_provider = bridge.to_megatron_provider(load_weights=True)
+
+    model_overrides = (
+        megatron_config.get("model_overrides") if megatron_config is not None else None
+    ) or {}
+    # Every recipe of the model shares this conversion, so it saves the provider's own
+    # values of the fields the recipe's overrides and precision set for this build.
+    saved_fields = {
+        name: getattr(model_provider, name)
+        for name in (*model_overrides, *_PRECISION_FIELDS)
+        if hasattr(model_provider, name)
+    }
+    orig_pipeline_dtype = model_provider.pipeline_dtype
+    if megatron_config is not None:
+        # Deferred: setup.py imports this module.
+        from nemo_rl.models.megatron.setup import (
+            _apply_precision_config,
+            _merge_model_overrides,
+            _validate_model_override_conflicts,
+        )
+
+        if model_overrides:
+            _validate_model_override_conflicts(megatron_config, model_overrides)
+            # The merged copy lacks the weight-loading hook registered above.
+            merged_provider = _merge_model_overrides(model_provider, model_overrides)
+            for name in model_overrides:
+                setattr(model_provider, name, getattr(merged_provider, name))
+        # finalize() can require the recipe's precision, for example with
+        # moe_router_padding_for_quantization.
+        _apply_precision_config(
+            model_provider,
+            {"megatron_cfg": megatron_config},
+            model_provider.params_dtype,
+        )
+        # FP8 or FP4 parameters would round the weights this conversion saves.
+        for name in ("fp8_param", "fp4_param"):
+            if hasattr(model_provider, name):
+                setattr(model_provider, name, False)
 
     if megatron_config is not None:
         for key, value in iter_vlm_config_overrides(megatron_config):
@@ -218,7 +279,6 @@ def import_model_from_hf_name(
     orig_num_layers_in_last_pipeline_stage = (
         model_provider.num_layers_in_last_pipeline_stage
     )
-    orig_pipeline_dtype = model_provider.pipeline_dtype
 
     if megatron_config is not None:
         model_provider.tensor_model_parallel_size = megatron_config[
@@ -285,6 +345,8 @@ def import_model_from_hf_name(
     config.num_layers_in_first_pipeline_stage = orig_num_layers_in_first_pipeline_stage
     config.num_layers_in_last_pipeline_stage = orig_num_layers_in_last_pipeline_stage
     config.pipeline_dtype = orig_pipeline_dtype
+    for name, value in saved_fields.items():
+        setattr(config, name, value)
 
     # Stage the save next to the final path, then atomically rename into place
     # so concurrent readers of the shared cache never see a partial checkpoint.

@@ -4738,6 +4738,158 @@ class TestHandleModelImport:
         mock_ps.destroy_model_parallel.assert_not_called()
 
 
+@dataclass
+class _ImportProvider:
+    """Provider stand-in whose finalize() needs FP8 for padded routing, as Megatron's does."""
+
+    tensor_model_parallel_size: int = 1
+    pipeline_model_parallel_size: int = 1
+    context_parallel_size: int = 1
+    expert_model_parallel_size: int = 1
+    expert_tensor_parallel_size: int = 1
+    num_layers_in_first_pipeline_stage: Any = None
+    num_layers_in_last_pipeline_stage: Any = None
+    sequence_parallel: bool = False
+    gradient_accumulation_fusion: bool = False
+    pipeline_dtype: Any = None
+    bf16: bool = True
+    fp16: bool = False
+    params_dtype: Any = torch.bfloat16
+    fp8: Any = None
+    fp8_recipe: str = "delayed"
+    fp8_param: bool = False
+    fp8_quantizer_factory: Any = None
+    moe_router_padding_for_quantization: bool = False
+
+    def finalize(self):
+        if self.moe_router_padding_for_quantization and self.fp8 is None:
+            raise ValueError(
+                "fp8/fp4 must be specified when moe_router_padding_for_quantization is True"
+            )
+        self.built_with = {
+            "fp8": self.fp8,
+            "fp8_param": self.fp8_param,
+            "padding": self.moe_router_padding_for_quantization,
+        }
+
+    def initialize_model_parallel(self, seed):
+        pass
+
+    def provide_distributed_model(self, wrap_with_ddp, post_wrap_hook):
+        return [SimpleNamespace(config=self)]
+
+
+@pytest.mark.mcore
+class TestImportModelFromHfName:
+    """Tests for the model build of import_model_from_hf_name."""
+
+    def test_build_takes_recipe_overrides_and_precision_but_saves_provider_values(
+        self, monkeypatch, tmp_path
+    ):
+        """The conversion builds like the recipe and saves what every recipe can load."""
+        import megatron.core.parallel_state
+
+        from nemo_rl.models.megatron import community_import
+
+        provider = _ImportProvider()
+        saved = {}
+
+        class FakeBridge:
+            def to_megatron_provider(self, load_weights):
+                return provider
+
+            def save_megatron_model(self, model, path):
+                saved.update(
+                    {f.name: getattr(model[0].config, f.name) for f in fields(provider)}
+                )
+
+        monkeypatch.setattr(
+            community_import,
+            "AutoBridge",
+            SimpleNamespace(from_hf_pretrained=lambda *args, **kwargs: FakeBridge()),
+        )
+        monkeypatch.setattr(
+            community_import, "publish_megatron_conversion", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            megatron.core.parallel_state, "model_parallel_is_initialized", lambda: False
+        )
+        megatron_config = {
+            "tensor_model_parallel_size": 2,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "expert_model_parallel_size": 4,
+            "expert_tensor_parallel_size": 1,
+            "num_layers_in_first_pipeline_stage": None,
+            "num_layers_in_last_pipeline_stage": None,
+            "pipeline_dtype": "bfloat16",
+            "sequence_parallel": False,
+            "gradient_accumulation_fusion": False,
+            "fp8_cfg": {
+                "enabled": True,
+                "fp8": "e4m3",
+                "fp8_recipe": "blockwise",
+                "fp8_param": True,
+            },
+            "model_overrides": {"moe_router_padding_for_quantization": True},
+        }
+
+        community_import.import_model_from_hf_name(
+            "fake/hf-model", str(tmp_path / "out"), megatron_config
+        )
+
+        assert provider.built_with == {
+            "fp8": "e4m3",
+            "fp8_param": False,
+            "padding": True,
+        }
+        assert saved == {
+            f.name: getattr(_ImportProvider(), f.name) for f in fields(provider)
+        }
+
+    def test_restored_fields_cover_the_precision_config(self):
+        """Every provider field the recipe's precision sets is restored before the save."""
+        from nemo_rl.models.megatron.community_import import _PRECISION_FIELDS
+        from nemo_rl.models.megatron.setup import _apply_precision_config
+
+        class Recorder:
+            logit_dtype = None
+
+            def __init__(self):
+                object.__setattr__(self, "set_fields", set())
+
+            def __setattr__(self, name, value):
+                self.set_fields.add(name)
+                object.__setattr__(self, name, value)
+
+        base = {
+            "pipeline_dtype": "bfloat16",
+            "fp32_lm_head": True,
+            "first_last_layers_bf16": True,
+            "num_layers_at_start_in_bf16": 1,
+            "num_layers_at_end_in_bf16": 1,
+        }
+        set_fields = set()
+        for precision in (
+            {
+                "fp8_cfg": {
+                    "enabled": True,
+                    "fp8": "e4m3",
+                    "fp8_recipe": "blockwise",
+                    "fp8_param": True,
+                }
+            },
+            {"fp4_cfg": {"enabled": True, "fp4": "e2m1", "fp4_recipe": "nvfp4"}},
+        ):
+            recorder = Recorder()
+            _apply_precision_config(
+                recorder, {"megatron_cfg": {**base, **precision}}, torch.bfloat16
+            )
+            set_fields |= recorder.set_fields
+
+        assert set_fields - {"pipeline_dtype"} <= set(_PRECISION_FIELDS)
+
+
 @pytest.mark.mcore
 class TestSetupModelAndOptimizer:
     """Tests for setup_model_and_optimizer function."""
