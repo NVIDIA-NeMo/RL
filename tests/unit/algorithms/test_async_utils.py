@@ -2794,6 +2794,36 @@ class TestAsyncTrajectoryCollector:
         assert collector.policy_generation.pause_generation_for_refit_calls == []
         collector.wait_for_pending_generations.assert_called_once_with()
 
+    def test_prepare_for_refit_waits_for_a_worker_that_has_not_started(self) -> None:
+        """A batch worker registered before the pause runs before the refit.
+
+        ``_process_batch`` registers a worker under the lock and starts it just
+        after, so ``is_alive()`` is briefly false for a worker that is about to
+        generate. Treating it as finished would let the refit start while that
+        batch still has its generation ahead of it.
+        """
+        collector = self.create_local_collector()
+        collector.master_config.grpo.async_grpo.in_flight_weight_updates = False
+        batch_ran = threading.Event()
+
+        def run_batch() -> None:
+            batch_ran.set()
+            # A batch worker leaves the in-flight set when its batch is done.
+            with collector._threads_lock:
+                collector._inflight_threads.discard(threading.current_thread())
+
+        unstarted = threading.Thread(target=run_batch, daemon=True)
+        collector._inflight_threads.add(unstarted)
+        assert not unstarted.is_alive()
+
+        threading.Timer(0.2, unstarted.start).start()
+        collector.prepare_for_refit()
+
+        # The refit waited for the late start and for the batch itself, rather
+        # than treating "not alive yet" as "already done".
+        assert batch_ran.is_set()
+        assert collector._inflight_threads == set()
+
     def test_non_vllm_async_backend_uses_pause_contract_and_legacy_fallback(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
