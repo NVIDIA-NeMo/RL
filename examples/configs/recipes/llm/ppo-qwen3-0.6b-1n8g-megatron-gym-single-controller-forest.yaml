@@ -84,6 +84,10 @@ policy:
         gpus_per_node: 4
 value:
   train_micro_batch_size: 2
+  max_total_sequence_length: ${add:${policy.max_total_sequence_length}, 384}
+  privileged_value:
+    enabled: true
+    max_total_tokens: 128
   megatron_cfg:
     scheduler:
       override_opt_param_scheduler: true

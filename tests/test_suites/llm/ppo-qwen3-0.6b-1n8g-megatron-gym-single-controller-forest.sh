@@ -100,6 +100,8 @@ for run_spec in "run1 1" "run2 2"; do
     uv run tests/check_metrics.py $metrics \
         'max(data["train/finalize/total_ms"]) > 0' \
         'len(data["train/critic/loss"]) == 2' \
+        'len(data["train/critic/privilege_prefix_tokens"]) == 2' \
+        'min(data["train/critic/privilege_prefix_tokens"]) > 0' \
         "len(data[\"train/loss\"]) == ${expected_policy_steps}" \
         'max(data["train/critic/loss"]) < 1.5' \
         'min(data["train/critic/loss"]) >= 0' \

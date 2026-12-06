@@ -19,9 +19,16 @@ pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 
 from responses_api_models.vllm_model.tests import test_framework_context as gym
 
+from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+from nemo_rl.data_plane.privilege_prefix import (
+    prepend_privilege_prefix,
+    values_to_policy_layout,
+)
 from nemo_rl.data_plane.schema import ROLLOUT_METRICS, ROUTER_EXCLUDED_ROWS
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.call_selection import select_captured_calls
 from nemo_rl.experience.reward_penalties import (
     RewardChecks,
@@ -40,6 +47,7 @@ from nemo_rl.experience.rollout_reassembler_actor import (
 )
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.capture_context import decide_capture_input
+from tests.unit.algorithms.test_privileged_value import _store
 from tests.unit.experience.test_forest_dispatch import _env
 from tests.unit.experience.test_logical_owner_finalization import PublicationDataPlane
 
@@ -149,6 +157,77 @@ def assert_loss_once(forest: ForestCapture, selected: list, all_records: list) -
             )
     expected = Counter(1001 + all_records.index(r) for r in selected)
     assert counts == expected
+
+
+def test_privileged_forest_rows_preserve_loss_ownership_and_padding(
+    forest: ForestCapture,
+) -> None:
+    records, _ = forest.capture([None, 0, 0])
+    finalized = publish(forest, records, records)
+    assert finalized.meta is not None
+    assert finalized.meta.size == 2
+    assert_loss_once(forest, records, records)
+    store = _store()
+    meta = asyncio.run(store.enrich(finalized.meta, {"answer": "reference"}))
+    padded, pad_meta = asyncio.run(
+        pad_forest_step_rows(forest.plane, DataPlaneCheckpointBarrier(), meta, 4)
+    )
+    assert pad_meta is not None and pad_meta.size == 2
+    restored = _store()
+    restored.restore(store.state_dict(), [meta])
+    prefixes = restored.prefixes_for(padded)
+    assert len(prefixes) == 1
+    prefix = next(iter(prefixes.values()))
+    active_tokens = Counter()
+    for row_index, sample_id in enumerate(padded.sample_ids):
+        row_meta = padded.subset([row_index])
+        original = forest.plane.rows["canonical", sample_id]
+        fields = {name: value.clone() for name, value in original.items()}
+        policy_ids = fields["input_ids"].clone()
+        policy_mask = fields["token_mask"].clone()
+        length = int(fields["input_lengths"][0])
+        for name in ("input_ids", "token_mask"):
+            fields[name] = torch.nn.functional.pad(fields[name], (0, prefix.numel()))
+        fields["values"] = (
+            torch.arange(fields["input_ids"].shape[1]).float().unsqueeze(0)
+        )
+        fields["returns"] = fields["values"] + 1
+        old_values = fields["values"].clone()
+        old_returns = fields["returns"].clone()
+        data = prepend_privilege_prefix(
+            BatchedDataDict(fields),
+            row_meta,
+            prefixes,
+            shift_fields=("values", "returns"),
+        )
+        prefix_len = prefix.numel()
+        torch.testing.assert_close(
+            data["input_ids"][0, :prefix_len], prefix.to(policy_ids.dtype)
+        )
+        torch.testing.assert_close(
+            data["input_ids"][:, prefix_len : prefix_len + length],
+            policy_ids[:, :length],
+        )
+        torch.testing.assert_close(
+            data["token_mask"][:, prefix_len : prefix_len + length],
+            policy_mask[:, :length],
+        )
+        assert data["token_mask"][:, :prefix_len].count_nonzero() == 0
+        for name, expected in (("values", old_values), ("returns", old_returns)):
+            unshifted = values_to_policy_layout(
+                data[name], row_meta, torch.tensor([length])
+            )
+            torch.testing.assert_close(unshifted[:, :length], expected[:, :length])
+        if data["sample_mask"].item():
+            active_tokens.update(data["input_ids"][data["token_mask"].bool()].tolist())
+        else:
+            assert sample_id in pad_meta.sample_ids
+            assert data[ROUTER_EXCLUDED_ROWS].item()
+        torch.testing.assert_close(original["input_ids"], policy_ids)
+        torch.testing.assert_close(original["token_mask"], policy_mask)
+    assert active_tokens == Counter(1001 + index for index in range(len(records)))
+    restored.release([padded])
+    assert restored.state_dict()["prefixes"] == {}
 
 
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
