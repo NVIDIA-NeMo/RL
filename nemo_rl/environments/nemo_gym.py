@@ -861,7 +861,8 @@ def validate_rewritten_history_compaction(
                 raise ValueError(
                     "token_capture.forest.invalidate_rewritten_history conflicts "
                     f"with explicitly enabled context compaction: {', '.join(conflicts)}. "
-                    "Disable the rewrite guard or context compaction."
+                    "Disable context compaction, or explicitly set "
+                    "context_history.policy.type=identity."
                 )
 
 
