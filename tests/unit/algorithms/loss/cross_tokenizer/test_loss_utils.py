@@ -157,7 +157,7 @@ def test_cp1_layout_keeps_the_teacher_logit_window():
     with (
         patch("torch.cuda.current_device", return_value=0),
         patch(
-            "nemo_rl.algorithms.cross_tokenizer.loss_utils."
+            "nemo_rl.algorithms.loss.cross_tokenizer.loss_utils."
             "rebuild_teacher_full_logits_from_ipc",
             return_value=teacher_logits,
         ),
