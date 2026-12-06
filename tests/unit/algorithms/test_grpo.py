@@ -2825,11 +2825,13 @@ class MockEnvironment(EnvironmentInterface):
     def __init__(self, rewards: list[float]):
         self.rewards = rewards
         self._calls = 0
+        self._last_messages = None
 
     def step(
         self, messages: list[LLMMessageLogType], env_info: list[dict]
     ) -> EnvironmentReturn:
         self._calls += 1
+        self._last_messages = messages
         return (
             [{"role": "environment", "content": "observation"}] * len(messages),
             [{}] * len(messages),
@@ -2841,6 +2843,9 @@ class MockEnvironment(EnvironmentInterface):
 
     def get_calls(self):
         return self._calls
+
+    def get_last_messages(self):
+        return self._last_messages
 
     def reset_calls(self):
         self._calls = 0
@@ -2886,8 +2891,14 @@ def test_calculate_rewards_single_task(mock_env):
     # Create test data
     task_names = ["math", "math"]
     message_logs = [
-        [{"role": "user", "content": "1+1"}, {"role": "assistant", "content": "2"}],
-        [{"role": "user", "content": "2+2"}, {"role": "assistant", "content": "4"}],
+        [
+            {"role": "user", "content": "1+1"},
+            {"role": "assistant", "content": "2", "token_ids": torch.tensor([17])},
+        ],
+        [
+            {"role": "user", "content": "2+2"},
+            {"role": "assistant", "content": "4", "token_ids": torch.tensor([19])},
+        ],
     ]
     batch = create_mock_batch(2, task_names, message_logs)
 
@@ -2914,15 +2925,29 @@ def test_calculate_rewards_multiple_tasks(mock_envs):
     # Create test data
     task_names = ["math", "math", "code", "code"]
     message_logs = [
-        [{"role": "user", "content": "1+1"}, {"role": "assistant", "content": "2"}],
-        [{"role": "user", "content": "2+2"}, {"role": "assistant", "content": "4"}],
+        [
+            {"role": "user", "content": "1+1"},
+            {"role": "assistant", "content": "2", "token_ids": torch.tensor([17])},
+        ],
+        [
+            {"role": "user", "content": "2+2"},
+            {"role": "assistant", "content": "4", "token_ids": torch.tensor([19])},
+        ],
         [
             {"role": "user", "content": "print('hello')"},
-            {"role": "assistant", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": "hello",
+                "token_ids": torch.tensor([14990]),
+            },
         ],
         [
             {"role": "user", "content": "print('world')"},
-            {"role": "assistant", "content": "world"},
+            {
+                "role": "assistant",
+                "content": "world",
+                "token_ids": torch.tensor([14615]),
+            },
         ],
     ]
     batch = create_mock_batch(4, task_names, message_logs)
@@ -2946,6 +2971,33 @@ def test_calculate_rewards_multiple_tasks(mock_envs):
     assert (
         ray.get(mock_envs["code"].get_calls.remote()) == 1
     )  # One call for all code samples
+
+
+def test_calculate_rewards_sends_response_token_ids(mock_env):
+    """The environment gets each response's token ids, and only the response's."""
+    # Responses are views of one generation output, as generate_responses slices them.
+    output_ids = torch.arange(20).reshape(2, 10)
+    message_logs = [
+        [
+            {"role": "user", "content": "1+1", "token_ids": output_ids[i, :4]},
+            {"role": "assistant", "content": "2", "token_ids": output_ids[i, 4:7]},
+        ]
+        for i in range(2)
+    ]
+    batch = create_mock_batch(2, ["math", "math"], message_logs)
+
+    calculate_rewards(batch, {"math": mock_env})
+
+    sent = ray.get(mock_env.get_last_messages.remote())
+    for i, (user, assistant) in enumerate(sent):
+        assert user == {"role": "user", "content": "1+1"}
+        assert assistant.keys() == {"role", "content", "token_ids"}
+        assert torch.equal(assistant["token_ids"], output_ids[i, 4:7])
+        # A view would carry the storage of the whole output with it.
+        token_ids = assistant["token_ids"]
+        assert token_ids.untyped_storage().nbytes() == (
+            token_ids.numel() * token_ids.element_size()
+        )
 
 
 def test_calculate_rewards_empty_batch(mock_env):
