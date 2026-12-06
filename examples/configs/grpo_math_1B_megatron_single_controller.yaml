@@ -137,6 +137,7 @@ async_rl:
     stall_timeout_s: 600.0
     stall_action: warn                # warn | abort
     gym_subprocess_check: true        # polls NeMo-Gym's RunHelper for dead servers
+    gym_unhealthy_threshold: 1        # consecutive ticks with a failed check before abort ends the run
 
   # Per-shard liveness for the generation fleet. Off by default, in which case shard
   # selection keeps its historical health-blind round-robin. On, a shard that fails
