@@ -595,6 +595,18 @@ class MegatronConfig(TypedDict):
     optimizer: MegatronOptimizerConfig
     scheduler: MegatronSchedulerConfig
     distributed_data_parallel_config: MegatronDDPConfig
+    # Import path of the Megatron Bridge OptimizerConfig subclass that `optimizer` fills,
+    # for an optimizer with fields of its own (for example one registered with Megatron's
+    # emerging-optimizer registry). null builds Bridge's OptimizerConfig.
+    optimizer_config_class: NotRequired[str | None]
+    # Import path of a Megatron Bridge OptimizerConfigOverrideProvider subclass, built
+    # without arguments, that sets the per-parameter optimizer overrides. null keeps
+    # Bridge's default provider, or the draft model's when policy.draft.optimizer is set;
+    # the two cannot be combined.
+    optimizer_config_override_provider: NotRequired[str | None]
+    # Import paths of functions run on the trained model chunks before DDP wraps them,
+    # after NeMo RL's own pre-wrap hooks. Each takes and returns the list of chunks.
+    model_pre_wrap_hooks: NotRequired[list[str]]
     # Megatron-specific checkpointing knobs (async save, parallel I/O, etc.)
     checkpoint: NotRequired[MegatronCheckpointConfig]
     gradient_accumulation_fusion: NotRequired[bool]
