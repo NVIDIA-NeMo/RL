@@ -48,6 +48,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    InOrderSamplerConfig,
     sampler_supports_buffer_checkpoint,
     sampler_supports_training_claims,
     sampler_supports_transactional_admission,
@@ -1600,6 +1601,18 @@ def setup_single_controller(
                 UserWarning,
                 stacklevel=2,
             )
+    # Exit drain holds the time-guard checkpoint until the next step's batch is
+    # complete, so that batch reaches the next job through the replay-buffer
+    # checkpoint. Only in_order stamps the next batch as target_step ==
+    # trainer_version, which is the readiness the drain waits on. The checkpointing
+    # prerequisites are checked by CheckpointingConfig itself.
+    if master_config.checkpointing.exit_drain_max_s is not None and not isinstance(
+        master_config.async_rl.sampler, InOrderSamplerConfig
+    ):
+        raise ValueError(
+            "checkpointing.exit_drain_max_s requires async_rl.sampler.name="
+            f"'in_order', got {master_config.async_rl.sampler.name!r}"
+        )
 
     assert generation_config is not None, (
         "single_controller_utils.setup requires policy.generation in master_config"

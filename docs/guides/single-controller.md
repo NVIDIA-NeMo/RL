@@ -232,6 +232,29 @@ Restart does not resume a Gym tool call that was in progress, and it does not gu
 
 Every Megatron training resume (all algorithms, not only forest training) loads the saved RNG when the parallel layout supports it, and preserves it through reference-model and wrapper setup. Changing `seed` before a resume no longer reseeds the restored Megatron RNG. Fresh runs and PEFT warm starts are unchanged.
 
+### Time-guard checkpoint
+
+`checkpointing.checkpoint_must_save_by` saves a last checkpoint and stops training once the elapsed job time plus the mean step time would pass the deadline. With a deadline set, every step logs the guard's inputs on one line, so an early or late stop can be audited from the log:
+
+```
+time_guard: step=12 elapsed=9120s mean_iter=760s projected_end=9880s budget=12600s fire=False
+```
+
+The batch for the step after the guard fires is usually already partly generated. Without help, its completed groups are restored by the next job but the groups still in flight are regenerated. `checkpointing.exit_drain_max_s` holds that last save until the next step's batch is complete, so the next job restores it whole:
+
+```yaml
+checkpointing:
+  checkpoint_must_save_by: "00:03:30:00"
+  save_data_plane: true
+  exit_drain_max_s: 1800
+```
+
+- The hold ends at the first of: the batch is complete, rollout is exhausted, `exit_drain_max_s` elapses, or the `checkpoint_must_save_by` deadline itself is reached. The checkpoint is then saved in every case, including when reading the batch fails.
+- It runs only with generation that serves alongside training; a colocated engine is stood down for the save. It is skipped on the last step.
+- The held step lives only in memory: a job killed mid-hold resumes from the checkpoint before it.
+- Requires `checkpointing.enabled: true`, `save_data_plane: true`, `checkpoint_must_save_by`, and the `in_order` sampler, which stamps the next batch with the step it trains.
+- The guard line gains `next_batch_ready=<ready>/<needed>`. The step logs `train/exit_drain_seconds` and `train/exit_drain_complete`, and `timing/train/exit_drain`; the hold is excluded from `timing/train/total_step_time`.
+
 ### Periodic rollout snapshots
 
 Normal trainer checkpoints are written at step boundaries. Periodic rollout snapshots preserve newer rollout progress between those trainer checkpoints, including while the train pump is accumulating a streamed step:

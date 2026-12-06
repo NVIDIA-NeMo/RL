@@ -115,6 +115,7 @@ checkpointing:
   ft_save_period: null
   pretrained_checkpoint: null
   save_data_plane: false
+  exit_drain_max_s: null
   load_replay_buffer: true
 
 policy:
