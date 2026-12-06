@@ -921,15 +921,10 @@ class VllmAsyncGenerationWorkerImpl(
                 "Token capture with a prefix writer is already installed"
             )
         packed_logprobs = self.cfg["vllm_cfg"].get("packed_capture_logprobs")
-        if packed_logprobs:
-            if capture_media or top_logprobs != 0:
-                raise ValueError(
-                    "Packed captured logprobs require text-only selected-token capture"
-                )
-            if self._http_engine_client is None:
-                raise ValueError(
-                    "Packed captured logprobs require an async HTTP API server"
-                )
+        if packed_logprobs and self._http_engine_client is None:
+            raise ValueError(
+                "Packed captured logprobs require an async HTTP API server"
+            )
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter
         from nemo_gym.token_id_capture.staging import install_capture

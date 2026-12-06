@@ -315,21 +315,12 @@ def test_async_actor_settings_allow_omitted_vllm_cfg() -> None:
     validate_vllm_async_actor_settings(cast(VllmConfig, {}))
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"flat_logprobs": False},
-        {"async_engine": False, "flat_logprobs": False},
-        {"expose_http_server": False, "flat_logprobs": False},
-    ],
-)
-def test_packed_capture_rejects_unsupported_actor_settings(overrides: dict) -> None:
+def test_packed_capture_requires_flat_logprobs() -> None:
     settings = {
         "packed_capture_logprobs": True,
-        "flat_logprobs": True,
+        "flat_logprobs": False,
         "async_engine": True,
         "expose_http_server": True,
-        **overrides,
     }
     with pytest.raises(ValueError, match="packed_capture_logprobs requires"):
         validate_vllm_async_actor_settings(cast(VllmConfig, {"vllm_cfg": settings}))

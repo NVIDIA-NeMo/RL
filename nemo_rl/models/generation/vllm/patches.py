@@ -41,7 +41,7 @@ _PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
 
 
 class PackedCaptureLogprobs:
-    """Install packed histories for captured, selected-token FINAL_ONLY requests."""
+    """Install packed histories for captured FINAL_ONLY requests, with or without top-k."""
 
     def __init__(
         self,
@@ -76,14 +76,16 @@ class PackedCaptureLogprobs:
             if (
                 lp is None
                 or not isinstance(lp.logprobs, FlatLogprobs)
-                or lp.num_logprobs != 0
+                # -1 asks for every vocabulary entry; packing keeps fixed-width rows.
+                or lp.num_logprobs < 0
                 or lp.num_prompt_logprobs is not None
                 or state.output_kind != RequestOutputKind.FINAL_ONLY
             ):
                 return result
             if len(lp.logprobs):
                 raise RuntimeError("Install packed capture before the first token")
-            history = history_factory(Logprob)
+            width = lp.num_logprobs + 1
+            history = history_factory(Logprob, width=width)
             lp.logprobs = history
             reference = weakref.ref(lp)
 
@@ -93,7 +95,9 @@ class PackedCaptureLogprobs:
                     raise RuntimeError("Captured logprob processor was released")
                 token_ids, values, ranks, _ = lists
                 before = len(history)
-                history.append_arrays(token_ids, values, ranks)
+                # vLLM pads every row to the step's widest top-k; native vLLM keeps
+                # the sampled token and this request's own top-k, the first columns.
+                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
                 current.cumulative_logprob = history.cumulative_after(
                     current.cumulative_logprob, start=before
                 )

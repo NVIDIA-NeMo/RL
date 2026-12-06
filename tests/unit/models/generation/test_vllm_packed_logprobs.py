@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 
+from nemo_rl.models.generation.score_centering import VLLM_LOGPROB_FLOOR
 from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
 from nemo_rl.models.generation.vllm.utils import extract_generation_logprobs
 
@@ -90,8 +91,50 @@ def test_owned_buffers_and_special_floats() -> None:
     assert math.isnan(history[3][4].logprob)
     assert math.isnan(history.cumulative_after(0.0, start=0))
     assert history[3][4].rank == 3
-    with pytest.raises(RuntimeError, match="selected token"):
-        extract_generation_logprobs([9], history, start=0)
+    with pytest.raises(
+        RuntimeError,
+        match="selected token: call c1: position=1, token_id=9, stored_token_id=2",
+    ):
+        extract_generation_logprobs([9], history, start=1, where="call c1: ")
+
+
+def test_packed_extract_floors_like_native() -> None:
+    ids = [1, 2, 3]
+    values = [-math.inf, -1e5, -0.5]
+    history = PackedSelectedLogprobs(Logprob)
+    history.append_arrays(np.array([ids]).T, np.array([values]).T, np.arange(3))
+    native = [
+        {token_id: Logprob(value, rank, None)}
+        for rank, (token_id, value) in enumerate(zip(ids, values))
+    ]
+    expected = [VLLM_LOGPROB_FLOOR, VLLM_LOGPROB_FLOOR, -0.5]
+    assert extract_generation_logprobs(ids, history, start=0) == expected
+    assert extract_generation_logprobs(ids, native, start=0) == expected
+    assert extract_generation_logprobs(ids[2:], history, start=2) == [-0.5]
+
+
+def test_topk_rows_read_like_native_flat_logprobs() -> None:
+    history = PackedSelectedLogprobs(Logprob, width=3)
+    ids = np.array([[5, 5, 8], [9, 2, 4]])
+    values = np.array([[-0.5, -0.5, -1.5], [-3.0, -0.25, -1.0]])
+    history.append_arrays(ids, values, np.array([1, 7]))
+    # The sampled token is ranked by vLLM, the top-k by column; a sampled token
+    # that is also the top-1 keeps one entry with the top-1 rank.
+    assert history[0] == {5: Logprob(-0.5, 1, None), 8: Logprob(-1.5, 2, None)}
+    assert history[1] == {
+        9: Logprob(-3.0, 7, None),
+        2: Logprob(-0.25, 1, None),
+        4: Logprob(-1.0, 2, None),
+    }
+    assert extract_generation_logprobs([5, 9], history, start=0) == [-0.5, -3.0]
+    assert history.cumulative_after(0.0, start=0) == -3.5
+    row_ids, row_values = history.rows(1, 2)
+    assert row_ids.tolist() == [[9, 2, 4]]
+    assert row_values.tolist() == [[-3.0, -0.25, -1.0]]
+    assert list(history[1:]) == [history[1]]
+    with pytest.raises(ValueError, match="3 logprob columns"):
+        history.append_arrays(ids[:, :1], values[:, :1], np.array([1, 7]))
+    assert len(history) == 2
 
 
 @pytest.mark.parametrize("bad", ["shape", "ids", "ranks", "overflow"])

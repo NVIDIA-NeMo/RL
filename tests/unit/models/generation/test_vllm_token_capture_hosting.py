@@ -343,26 +343,17 @@ def test_setup_token_capture_installs_capture_with_vllm_adapter(monkeypatch):
     assert payload["required_prefix_token_ids"] == [1, 2]
 
 
-@pytest.mark.parametrize("unsupported", ["media", "topk", "no_http"])
-def test_setup_packed_capture_rejects_unsupported_mode(unsupported: str) -> None:
+def test_setup_packed_capture_requires_an_http_server() -> None:
     worker = _fake_worker()
     worker.cfg["vllm_cfg"]["packed_capture_logprobs"] = True
-    worker._http_engine_client = None if unsupported == "no_http" else MagicMock()
     with pytest.raises(ValueError, match="Packed captured logprobs require"):
-        asyncio.run(
-            worker.setup_token_capture(
-                {},
-                "staging",
-                capture_media=unsupported == "media",
-                top_logprobs=1 if unsupported == "topk" else 0,
-                **_PREFIX_BATCH_LIMITS,
-            )
-        )
+        asyncio.run(worker.setup_token_capture({}, "staging", **_PREFIX_BATCH_LIMITS))
 
 
+@pytest.mark.parametrize("top_logprobs", [0, 4])
 @pytest.mark.parametrize("child_frontends", [False, True])
 def test_setup_packed_capture_installs_on_engine_loop(
-    monkeypatch: pytest.MonkeyPatch, child_frontends: bool
+    monkeypatch: pytest.MonkeyPatch, child_frontends: bool, top_logprobs: int
 ) -> None:
     worker = _fake_worker()
     worker.cfg["vllm_cfg"]["packed_capture_logprobs"] = True
@@ -405,7 +396,11 @@ def test_setup_packed_capture_installs_on_engine_loop(
             command=AsyncMock(side_effect=lambda name, *args: installs.append(name))
         )
     assert (
-        asyncio.run(worker.setup_token_capture({}, "staging", **_PREFIX_BATCH_LIMITS))
+        asyncio.run(
+            worker.setup_token_capture(
+                {}, "staging", top_logprobs=top_logprobs, **_PREFIX_BATCH_LIMITS
+            )
+        )
         is None
     )
     assert installs[:2] == ["engine_loop", PackedSelectedLogprobs]
