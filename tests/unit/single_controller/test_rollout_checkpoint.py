@@ -280,6 +280,14 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     )
 
 
+def test_failed_judge_filter_keeps_legacy_bootstrap_identity_when_disabled() -> None:
+    def fingerprint(async_rl: dict[str, Any]) -> str:
+        return bootstrap_fingerprint(cast(Any, _DumpedConfig({"async_rl": async_rl})))
+
+    assert fingerprint({}) == fingerprint({"exclude_failed_judge_groups": False})
+    assert fingerprint({}) != fingerprint({"exclude_failed_judge_groups": True})
+
+
 def test_bootstrap_fingerprint_includes_unknown_config_by_default() -> None:
     base = {"custom_algo": {"semantic_setting": "one"}}
     changed = {"custom_algo": {"semantic_setting": "two"}}

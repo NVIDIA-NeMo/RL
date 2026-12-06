@@ -991,6 +991,17 @@ class TestDynamicSamplingValidation:
         mc.grpo.malformed_thinking_advantage = value
         validate_single_controller_config(mc)
 
+    @pytest.mark.parametrize("gym,dynamic_sampling", [(False, True), (True, False)])
+    def test_failed_judge_filter_requires_gym_dynamic_sampling(
+        self, gym, dynamic_sampling
+    ):
+        mc = _dynamic_sampling_config()
+        mc.async_rl.exclude_failed_judge_groups = True
+        mc.env["should_use_nemo_gym"] = gym
+        mc.grpo.use_dynamic_sampling = dynamic_sampling
+        with pytest.raises(ValueError, match="exclude_failed_judge_groups requires"):
+            validate_single_controller_config(mc)
+
     def test_accepts_replace_with_a_stamping_sampler(self):
         validate_single_controller_config(_dynamic_sampling_config())
 

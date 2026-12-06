@@ -56,6 +56,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import SingleControllerActorArgs
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
+    FailedJudgeGroup,
     ZeroVarianceGroup,
 )
 from nemo_rl.data.interfaces import DatumSpec
@@ -1882,18 +1883,20 @@ def test_below_valid_fraction_outcome_substitutes_or_closes_short(
 
 
 @pytest.mark.parametrize("has_spare", [False, True])
-def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_short(
-    has_spare: bool, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("failed_judge", [False, True])
+def test_filtered_outcome_substitutes_from_the_filtered_pool_or_closes_short(
+    has_spare: bool, failed_judge: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A filtered group draws only the dynamic-sampling budget, never a failure retry."""
     spare = {"message_log": [[{"role": "user", "content": "spare"}]], "idx": 1}
     # Step 1 lent the finished group that filled step 0, so the spare repays step 1.
-    rejected = ZeroVarianceGroup(
+    group_type = FailedJudgeGroup if failed_judge else ZeroVarianceGroup
+    rejected = group_type(
         replacement=spare if has_spare else None,
         lineage_group_id="spare-group" if has_spare else None,
         target_step=1,
         reward_observations=[],
-        zero_variance=True,
+        zero_variance=not failed_judge,
     )
     committed = FinalizedGroup(
         meta=None, group_min_wv=0, group_max_wv=0, staging_keys=[]
@@ -1943,7 +1946,9 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
         assert [call.kwargs for call in ctrl._finalize_with_actor.await_args_list] == [
             {"target_step": 0, "replacements_used": 0}
         ] + ([{"target_step": 1, "replacements_used": 0}] if has_spare else [])
-        assert ctrl._rollout_manager.stats.zero_variance_groups == 1
+        tallies = ctrl._rollout_manager.record_group_rewards.call_args_list
+        assert tallies[0].args == (0, None if failed_judge else [])
+        assert ctrl._rollout_manager.stats.zero_variance_groups == int(not failed_judge)
         assert ctrl._rollout_manager.stats.committed == int(has_spare)
         assert ctrl._buffer_capacity._value == int(not has_spare)
         assert ctrl._inflight_rollouts == 0
@@ -1956,13 +1961,17 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
             assert generate.await_args.kwargs["lineage_group_id"] == "spare-group"
             # Counted against the step that was repaid.
             assert ctrl._batch_replacements == {1: 1}
-            tallies = ctrl._rollout_manager.record_group_rewards.call_args_list
             assert [call.kwargs["replacement_index"] for call in tallies] == [0, 1]
         else:
             assert generate.await_count == 1
 
     asyncio.run(run())
-    assert "its voting rewards carry no signal" in capsys.readouterr().out
+    reason = (
+        "a sibling lacks a usable judgment"
+        if failed_judge
+        else "its voting rewards carry no signal"
+    )
+    assert reason in capsys.readouterr().out
 
 
 def test_a_group_rejected_for_both_reasons_tallies_each_attempt_once(

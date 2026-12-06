@@ -390,6 +390,10 @@ def bootstrap_compatibility_identity(
 ) -> BootstrapCompatibilityIdentity:
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
+    # Older bootstrap snapshots predate the optional judge filter.
+    async_rl = dumped.get("async_rl")
+    if async_rl is not None and async_rl.get("exclude_failed_judge_groups") is False:
+        del async_rl["exclude_failed_judge_groups"]
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
