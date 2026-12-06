@@ -49,7 +49,11 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
 )
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
 from nemo_rl.data_plane.observability import MetricsDataPlaneClient
-from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.checkpoint import (
+    CheckpointingConfig,
+    CheckpointLoadConfig,
+    CheckpointSaveConfig,
+)
 
 _PARTITION = "rollout_data"
 _DP_CFG: dict[str, Any] = {
@@ -184,8 +188,10 @@ def _master_config(
     return MasterConfig.model_construct(
         policy={"generation": generation, **(policy_extra or {})},
         checkpointing=CheckpointingConfig.model_construct(
-            enabled=checkpointing_enabled,
-            pretrained_checkpoint=pretrained_checkpoint,
+            save=CheckpointSaveConfig.model_construct(enabled=checkpointing_enabled),
+            load=CheckpointLoadConfig.model_construct(
+                pretrained_checkpoint=pretrained_checkpoint
+            ),
         ),
         async_rl=async_rl or AsyncRLConfig(),
         grpo=None if ppo else GRPOConfig(async_grpo=None),
@@ -233,7 +239,7 @@ def test_validate_rejects_dummy_load_format() -> None:
 
 
 def test_validate_rejects_checkpointing() -> None:
-    with pytest.raises(ValueError, match="checkpointing.enabled=false"):
+    with pytest.raises(ValueError, match="checkpointing.save.enabled=false"):
         validate_simulator_config(
             _master_config(checkpointing_enabled=True), SimulatorConfig()
         )
