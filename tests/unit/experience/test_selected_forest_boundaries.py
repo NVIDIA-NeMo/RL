@@ -20,7 +20,7 @@ pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 from responses_api_models.vllm_model.tests import test_framework_context as gym
 
 from nemo_rl.algorithms.grpo import RewardPenaltyConfig
-from nemo_rl.data_plane.schema import ROLLOUT_METRICS
+from nemo_rl.data_plane.schema import ROLLOUT_METRICS, ROUTER_EXCLUDED_ROWS
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
 from nemo_rl.environments.call_selection import select_captured_calls
 from nemo_rl.experience.reward_penalties import (
@@ -1398,6 +1398,43 @@ def test_forest_shaping_and_observations_are_per_owner(
         assert forest.plane.rows["canonical", key][
             "total_reward"
         ].item() == pytest.approx(2.0 - (scored_index + 1) / 10)
+
+
+def test_forest_rows_flag_borrowed_inputs_for_router_statistics(
+    forest: ForestCapture,
+) -> None:
+    records, _ = forest.capture([None, 0, None])
+    failed, _ = forest.capture([None], owner="failed")
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt", "failed"],
+        [
+            receipt(records, terminal=records[1]),
+            {
+                **receipt(failed, terminal=failed[-1]),
+                "capture_key": "failed",
+                "capture_poisoned": True,
+                "failure_reason": "logical_execution_failure",
+            },
+        ],
+        [1.0, 0.0],
+        mask_sample=[False, False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0", "group_g1"],
+        logical_selections=[selection(records), RolloutSelection((), ())],
+    )
+    # The failed owner's row borrows a verified row's input; routers skip it.
+    assert [tag["uses_borrowed_input"] for tag in result.meta.tags] == [
+        False,
+        False,
+        True,
+    ]
+    flags = [
+        forest.plane.rows["canonical", key][ROUTER_EXCLUDED_ROWS].item()
+        for key in result.meta.sample_ids
+    ]
+    assert flags == [False, False, True]
 
 
 def test_ordinary_finalize_carries_nondefault_voting_fields(

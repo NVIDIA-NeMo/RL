@@ -19,7 +19,7 @@ import math
 from collections import defaultdict
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -49,8 +49,18 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_forest_objective,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    new_rollout_stats_accumulator,
+)
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import GROUP_ID_TAG
+from nemo_rl.data_plane.schema import (
+    DP_VALUE_TRAIN_FIELDS,
+    GROUP_ID_TAG,
+    ROUTER_EXCLUDED_ROWS,
+)
 from tests.unit.single_controller.test_advantage_stage import _InlineActor, _RowStore
 
 
@@ -112,7 +122,11 @@ def _batch(
             "prompt_ids_for_adv": torch.tensor([[17, 42]] * n),
             "total_reward": torch.tensor(rewards),
             "token_mask": torch.tensor([[0.0, 1.0, 1.0]] * n),
+            "input_lengths": torch.full((n,), 3),
             "sample_mask": torch.ones(n),
+            ROUTER_EXCLUDED_ROWS: torch.tensor(
+                [tag["is_execution_padding"] for tag in tags], dtype=torch.bool
+            ),
             "mask_sample": torch.zeros(n, dtype=torch.bool),
             "truncated": torch.zeros(n, dtype=torch.bool),
         },
@@ -196,6 +210,8 @@ def _controller(
     ctrl._train_data_dump_rows = 0
     ctrl._opd_stat_sum = ctrl._opd_stat_sumsq = ctrl._opd_gap_sum = 0.0
     ctrl._opd_stat_count = 0
+    ctrl._masking_stats_acc = new_masking_stats_accumulator()
+    ctrl._rollout_stats_acc = new_rollout_stats_accumulator()
     return ctrl
 
 
@@ -466,7 +482,17 @@ def test_filter_metric_counts_owners_not_segments_or_padding(
         # Match the finalizer's environment-mask field on execution padding.
         data["mask_sample"][-1] = True
     ctrl = _controller(meta, data)
-    asyncio.run(ctrl._advantage_stage(meta))
+    with (
+        patch(
+            "nemo_rl.algorithms.single_controller_utils.advantage_stage.accumulate_masking_stats"
+        ) as masking,
+        patch(
+            "nemo_rl.algorithms.single_controller_utils.advantage_stage.accumulate_rollout_stats"
+        ) as rollouts,
+    ):
+        asyncio.run(ctrl._advantage_stage(meta))
+    masking.assert_not_called()
+    rollouts.assert_not_called()
     assert ctrl._step_log_dict["num_mask_sample_filtered"] == [expected_count]
     # Per-row reason counts would count segments and padding, so none are kept.
     assert ctrl._step_log_dict["sample_mask_metrics"] == []
@@ -1025,6 +1051,7 @@ def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
             "mask_sample": torch.zeros(2, dtype=torch.bool),
             "truncated": torch.zeros(2, dtype=torch.bool),
             "values": torch.zeros(2, 3),
+            "input_lengths": torch.full((2,), 3),
         },
         batch_size=[2],
     )
@@ -1102,6 +1129,13 @@ def test_forest_step_padding_copies_rows_once_per_batch() -> None:
     assert none is None and unpadded.size == 5
 
 
+def test_forest_step_padding_copies_are_router_excluded() -> None:
+    meta, _, pad_meta, store = _step_padded()
+    for pad_id in pad_meta.sample_ids:
+        assert store.rows[pad_id][ROUTER_EXCLUDED_ROWS].all()
+    assert not store.rows[meta.sample_ids[-1]][ROUTER_EXCLUDED_ROWS].any()
+
+
 def test_forest_step_padding_whitening_excludes_padding_copies() -> None:
     _, padded, _, store = _step_padded()
     data = store.get_samples(sample_ids=padded.sample_ids, select_fields=padded.fields)
@@ -1147,10 +1181,17 @@ def test_critic_takes_every_forest_row_as_one_step(forest: bool) -> None:
     ctrl._value.train_from_meta.return_value = {}
     ctrl._value_loss_fn = object()
     ctrl._algo_cfg = SimpleNamespace(value_training_mode="whole_batch")
+    ctrl._forest_train_fields = (ROUTER_EXCLUDED_ROWS,) if forest else ()
     asyncio.run(ctrl._value_train_epochs([meta], num_epochs=2))
     calls = ctrl._value.train_from_meta.call_args_list
     assert len(calls) == 2
     assert {call.kwargs["gbs"] for call in calls} == {meta.size if forest else None}
+    # Forest critics fetch the rows their routers must not count.
+    assert {call.kwargs["train_fields"] for call in calls} == {
+        (*DP_VALUE_TRAIN_FIELDS, ROUTER_EXCLUDED_ROWS)
+        if forest
+        else DP_VALUE_TRAIN_FIELDS
+    }
 
 
 @pytest.mark.parametrize("filtering", [False, True])

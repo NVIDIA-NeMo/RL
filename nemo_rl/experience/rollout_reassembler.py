@@ -57,6 +57,7 @@ from nemo_rl.data_plane.schema import (
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
     ROUTE_PLAN_TAG,
+    ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_LOGPROBS_FIELD,
     SAMPLER_TOPK_TOKEN_IDS_FIELD,
     TRUNCATED,
@@ -1409,6 +1410,9 @@ class RolloutReassembler:
             "generation_logprobs": logprobs,
             "token_mask": token_mask,
             "sample_mask": sample_mask,
+            "is_placeholder": torch.tensor(
+                [not row.valid for row in rows], dtype=torch.bool
+            ),
             "prompt_ids_for_adv": prompt_ids_for_adv,
             "total_reward": rewards_t,
             MASK_SAMPLE: torch.tensor(mask_sample, dtype=torch.bool),
@@ -1420,6 +1424,10 @@ class RolloutReassembler:
             train_batch[SAMPLER_TOPK_TOKEN_IDS_FIELD] = sampler_topk_token_ids
             train_batch[SAMPLER_TOPK_LOGPROBS_FIELD] = sampler_topk_logprobs
         if logical is not None:
+            # Failed owners borrow another row's input; their tokens are not data.
+            train_batch[ROUTER_EXCLUDED_ROWS] = torch.tensor(
+                [not row.valid for row in rows], dtype=torch.bool
+            )
             for key in (INVALID_TOOL_CALL_MASK, MALFORMED_THINKING_MASK):
                 values = torch.zeros((n, max_len), dtype=torch.bool)
                 for index, row in enumerate(rows):
