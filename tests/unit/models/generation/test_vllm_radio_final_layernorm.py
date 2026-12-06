@@ -534,12 +534,18 @@ def test_composed_native_vision_refit(
                 if scale_source == "unverified":
                     if real_quant:
                         with pytest.raises(ValueError, match="LayerScale"):
-                            ext._update_weights_from_collective(reload_api)
+                            ext._update_weights_from_collective(
+                                reload_api, refit_per_tensor_sources=False
+                            )
                     else:
-                        assert not ext._update_weights_from_collective(reload_api)
+                        assert not ext._update_weights_from_collective(
+                            reload_api, refit_per_tensor_sources=False
+                        )
                     assert "load_weights" not in vars(model)
                     return
-                assert ext._update_weights_from_collective(reload_api)
+                assert ext._update_weights_from_collective(
+                    reload_api, refit_per_tensor_sources=False
+                )
             for name, param in model.named_parameters():
                 torch.testing.assert_close(param, expected[name], rtol=0, atol=0)
                 assert param.data_ptr() == pointers[name]
