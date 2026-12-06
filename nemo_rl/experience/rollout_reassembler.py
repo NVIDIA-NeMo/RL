@@ -977,13 +977,12 @@ class RolloutReassembler:
         environment masking reads the same field on both paths (placeholder
         rows already train nothing through ``sample_mask`` 0).
         ``loss_multiplier`` supplies the dataset-level weight for every valid
-        row, matching the ordinary ``record_to_train_batch`` path, except the
-        rows ``infra_failure`` flags (``grpo.masked_reward_policy:
-        exclude_infra``), which get 0 there too. ``truncated``
-        is not carried from the dispatcher -- the receipt path has no real
-        tokens to measure it from at dispatch time -- so it is computed here
-        instead, by ``_truncated_flags``: the row fills ``max_seq_len``, or its
-        scored terminal call stopped at its output-token cap.
+        row, except loss-masked uncontinued roots and rows flagged by
+        ``infra_failure`` under ``grpo.masked_reward_policy: exclude_infra``,
+        which get zero weight. Ordinary capture computes truncation from the
+        sequence length and scored terminal output-token cap. Forest row scope
+        keeps per-path truncation flags; owner scope broadcasts rollout-wide
+        truncation, including the dispatcher's selection length-stop flag.
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
@@ -1835,8 +1834,11 @@ class RolloutReassembler:
     ) -> _LogicalRows:
         """Verify ordinary segments, then mask each owner's rows per the failure scope.
 
-        Rows a row cap dropped are not published; under ``all_segments`` token
-        penalties they are still finalized, checked and must verify.
+        Capped rows are not published, but are verified for ``all_segments``
+        token penalties or uncontinued-root masking. Verification failures
+        invalidate the owner only under owner scope. Under row scope, failed
+        capped rows are excluded from penalties and a verified scored row
+        can still train.
 
         A missing initial prompt is a structural group failure: a sibling's
         possibly different post-agent prompt is not evidence for a failed owner.
@@ -2114,6 +2116,9 @@ class RolloutReassembler:
                     )
                     for _ in segments
                 ]
+            prepared.owner_truncated[slot] = any(
+                candidate.truncated for candidate in segments + dropped_segments[slot]
+            )
             for ordinal, row in enumerate(rebuilt):
                 segment = segments[ordinal]
                 flags = tuple(
@@ -2128,18 +2133,7 @@ class RolloutReassembler:
                 )
                 prepared.prompt_ids.append(original_prompt)
                 prepared.mask_sample.append(owner_mask)
-                prepared.truncated.append(
-                    segment.truncated
-                    if self._owner_failure_scope == "row"
-                    else any(
-                        candidate.truncated
-                        for candidate in segments + dropped_segments[slot]
-                    )
-                )
-                prepared.owner_truncated[slot] = any(
-                    candidate.truncated
-                    for candidate in segments + dropped_segments[slot]
-                )
+                prepared.truncated.append(segment.truncated)
                 prepared.tags.append(
                     asdict(
                         LogicalRowTag(

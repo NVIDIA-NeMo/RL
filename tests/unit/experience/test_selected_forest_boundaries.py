@@ -1858,6 +1858,9 @@ def test_capped_segment_verification_and_penalties(
         assert result.meta is None
     else:
         assert result.meta is not None
+        if scope == "row" and broken:
+            scored = forest.plane.rows["canonical", result.meta.sample_ids[0]]
+            assert scored["sample_mask"].item() == 1.0
         assert [observation.reward for observation in result.reward_observations] == [
             1.0 if broken else 0.0
         ]
@@ -1973,10 +1976,13 @@ def test_uncontinued_root_rows_mask_only_uncontinued_duplicates():
     assert _uncontinued_root_rows(rows, [True, False, *[True] * 5], "scored") == {3}
 
 
-@pytest.mark.parametrize("mask_retried", [False, True])
+@pytest.mark.parametrize("mask_uncontinued_roots", [False, True])
 @pytest.mark.parametrize("cap", [None, 1])
 def test_uncontinued_root_is_masked_and_skips_all_segments_penalties(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, mask_retried: bool, cap: int | None
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    mask_uncontinued_roots: bool,
+    cap: int | None,
 ) -> None:
     # Root A is retried as A' with the same prompt; the session continues A -> B.
     # Only the abandoned retry A' (the second completion) emits an unwanted token.
@@ -2009,7 +2015,7 @@ def test_uncontinued_root_is_masked_and_skips_all_segments_penalties(
         penalize_unwanted_tokens=True, token_ids={"unwanted": [_UNWANTED]}
     )
     forest.finalizer._forest_penalty_scope = "all_segments"
-    forest.finalizer._mask_uncontinued_roots = mask_retried
+    forest.finalizer._mask_uncontinued_roots = mask_uncontinued_roots
     original = forest.finalizer.finalize_rollout(
         "attempt",
         receipt([records[1]], terminal=records[1]),
@@ -2030,7 +2036,7 @@ def test_uncontinued_root_is_masked_and_skips_all_segments_penalties(
     # A masked retry neither trains nor zeroes the owner's reward.
     assert result.valid_row_count == (2 if cap is None else 1)
     assert [obs.reward for obs in result.reward_observations] == [
-        1.0 if mask_retried else 0.0
+        1.0 if mask_uncontinued_roots else 0.0
     ]
     assert result.meta is not None
     rows = [forest.plane.rows["canonical", key] for key in result.meta.sample_ids]
@@ -2043,7 +2049,9 @@ def test_uncontinued_root_is_masked_and_skips_all_segments_penalties(
             abandoned["generation_logprobs"][0, :length],
             torch.tensor(original.logprobs),
         )
-        assert abandoned["sample_mask"].item() == (0.0 if mask_retried else 1.0)
+        assert abandoned["sample_mask"].item() == (
+            0.0 if mask_uncontinued_roots else 1.0
+        )
         assert not abandoned["is_placeholder"].item()
 
 
