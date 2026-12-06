@@ -2594,6 +2594,85 @@ def test_initial_refit_completes_before_async_collection_starts(
     assert events[:3] == ["refit", "set_weight_version", "start_collection"]
 
 
+@pytest.mark.parametrize("colocated", [False, True])
+def test_async_grpo_reads_step_metrics_at_each_refit(
+    mock_grpo_components, monkeypatch, colocated
+) -> None:
+    """The engine counters get one baseline and are read at each refit.
+
+    A snapshot after sampling each step's batch waited behind the async
+    generation workers taking in the batch the collector had just dispatched,
+    and training waited for it. The read happens after prepare_for_refit and
+    before resume_after_refit, so no batch is dispatched meanwhile.
+    """
+    master_config = mock_grpo_components["master_config"]
+    master_config.policy["generation"]["colocated"]["enabled"] = colocated
+    master_config.grpo.max_num_steps = 2
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    events = []
+    monkeypatch.setattr(
+        StubAsyncTrajectoryCollector,
+        "prepare_for_refit",
+        property(lambda self: self._remote_method("prepare_for_refit")),
+    )
+    policy_generation = _mock_policy_generation()
+    policy_generation.blocks_training.return_value = colocated
+    policy_generation.snapshot_step_metrics.side_effect = lambda: events.append(
+        "snapshot_step_metrics"
+    )
+    step_metrics = iter(
+        [{"vllm/spec_num_draft_tokens": 100.0 * (i + 1)} for i in range(2)]
+    )
+
+    def get_step_metrics(*, keep_snapshot=False):
+        events.append(("get_step_metrics", keep_snapshot))
+        return next(step_metrics)
+
+    policy_generation.get_step_metrics.side_effect = get_step_metrics
+
+    with mock_async_grpo_infrastructure(
+        mock_batch,
+        {"mean_gen_tokens_per_sample": 2.0},
+        collector_events=events,
+    ):
+        async_grpo_train(
+            mock_grpo_components["policy"],
+            policy_generation,
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+        )
+
+    assert events.count("snapshot_step_metrics") == 1
+    assert events.index("snapshot_step_metrics") < events.index("start_collection")
+    reads = [i for i, event in enumerate(events) if event[0] == "get_step_metrics"]
+    assert [events[i] for i in reads] == [("get_step_metrics", True)] * 2
+    for read in reads:
+        refit_events = [
+            event
+            for event in events[:read]
+            if event in ("prepare_for_refit", "resume_after_refit")
+        ]
+        assert refit_events[-1] == "prepare_for_refit"
+    logged = [
+        call.args[0]["vllm/spec_num_draft_tokens"]
+        for call in mock_grpo_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "train"
+        and "vllm/spec_num_draft_tokens" in call.args[0]
+    ]
+    assert logged == [100.0, 200.0]
+
+
 def test_async_grpo_logs_per_reason_sample_mask_metrics(
     mock_grpo_components,
 ) -> None:
