@@ -3,6 +3,10 @@ ppo:
   max_num_steps: 8
 checkpointing:
   enabled: false
+value:
+  max_total_sequence_length: ${policy.max_total_sequence_length}
+  privileged_value:
+    enabled: false
 token_capture:
   forest:
     selection_policy: all_captured
