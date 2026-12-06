@@ -945,7 +945,7 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
         input_length = sum(len(message["token_ids"]) for message in sample_message_log)
         return updated, torch.tensor([9]), torch.tensor(input_length), {}
 
-    def fake_rewards(batch, task_to_env):
+    async def fake_rewards(batch, task_to_env):
         terminated = len(calls) >= 2
         return EnvironmentReturn(
             observations=[{"role": "user", "content": "next"}],
@@ -961,7 +961,7 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
         fake_generate,
     )
     monkeypatch.setattr(
-        "nemo_rl.experience.rollouts.calculate_rewards",
+        "nemo_rl.experience.rollouts.calculate_rewards_async",
         fake_rewards,
     )
 
@@ -1005,17 +1005,109 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
     assert [call["dedup"] for call in calls] == [deduplicate_multimodal_data] * 2
 
 
-def _run_capped_async_rollout(monkeypatch, generation):
+class _EnvAnsweringOnceAllStepsArePending:
+    """An environment whose steps return only once ``expected`` of them are pending together."""
+
+    def __init__(self, expected: int) -> None:
+        self.expected = expected
+        self.pending: list[asyncio.Future] = []
+        self.step = SimpleNamespace(remote=self._step)
+
+    def _step(self, messages, env_info):
+        future = asyncio.get_running_loop().create_future()
+        self.pending.append(future)
+        if len(self.pending) == self.expected:
+            for pending in self.pending:
+                pending.set_result(
+                    EnvironmentReturn(
+                        observations=[{"role": "environment", "content": "done"}],
+                        metadata=[None],
+                        next_stop_strings=[None],
+                        rewards=torch.tensor([1.0]),
+                        terminateds=torch.tensor([True]),
+                        answers=[None],
+                    )
+                )
+        return future
+
+
+def test_async_rollout_awaits_more_environment_steps_than_executor_threads(
+    monkeypatch,
+):
+    """Every sample's environment step is in flight together, not at most 32 of them.
+
+    The default executor of an event loop has at most 32 threads, so environment steps run
+    through ``asyncio.to_thread`` would never have more than 32 pending, and this
+    environment would never answer.
+    """
+    num_samples = 64
+
+    async def fake_generate(policy_generation, sample_message_log, *args, **kwargs):
+        updated = deepcopy(sample_message_log)
+        updated.append(
+            {
+                "role": "assistant",
+                "content": "ok",
+                "token_ids": torch.tensor([9]),
+                "generation_logprobs": torch.tensor([0.0]),
+            }
+        )
+        return updated, torch.tensor([9]), torch.tensor(1), {}
+
     monkeypatch.setattr(
-        "nemo_rl.experience.rollouts.calculate_rewards",
-        lambda batch, task_to_env: EnvironmentReturn(
+        "nemo_rl.experience.rollouts.async_generate_response_for_sample_turn",
+        fake_generate,
+    )
+    env = _EnvAnsweringOnceAllStepsArePending(expected=num_samples)
+
+    async def roll_out_all():
+        return await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    run_sample_multi_turn_rollout(
+                        sample_idx=i,
+                        initial_sample_state={
+                            "message_log": [
+                                {
+                                    "role": "user",
+                                    "content": "",
+                                    "token_ids": torch.tensor([1]),
+                                }
+                            ],
+                            "extra_env_info": None,
+                            "task_name": "test",
+                        },
+                        policy_generation=object(),
+                        tokenizer=_DummyTokenizer(),
+                        task_to_env={"test": env},
+                        max_seq_len=32,
+                        max_rollout_turns=1,
+                    )
+                    for i in range(num_samples)
+                )
+            ),
+            timeout=60.0,
+        )
+
+    results = asyncio.run(roll_out_all())
+
+    assert len(env.pending) == num_samples
+    assert [float(state["total_reward"]) for state, _ in results] == [1.0] * num_samples
+
+
+def _run_capped_async_rollout(monkeypatch, generation):
+    async def fake_rewards(batch, task_to_env):
+        return EnvironmentReturn(
             observations=[{"role": "user", "content": "done"}],
             metadata=[{"max_new_tokens_for_sample": 4}],
             next_stop_strings=[None],
             rewards=torch.tensor([0.0]),
             terminateds=torch.tensor([True]),
             answers=[None],
-        ),
+        )
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards_async", fake_rewards
     )
     run_async_multi_turn_rollout(
         policy_generation=generation,
@@ -1086,6 +1178,151 @@ def test_async_rollout_rejects_output_caps_on_non_vllm_backends(monkeypatch):
     with pytest.raises(ValueError, match="only supported by the vLLM"):
         _run_capped_async_rollout(monkeypatch, generation)
     assert generation.generation_input is None
+
+
+@pytest.mark.parametrize(
+    ("max_rollout_turns", "terminate_after_turn", "truncate_turn", "expected_events"),
+    [
+        # The last allowed turn reports before its reward is computed.
+        (1, None, None, ["generate", "generation_done", "reward"]),
+        (
+            2,
+            None,
+            None,
+            ["generate", "reward", "generate", "generation_done", "reward"],
+        ),
+        # So does a truncated response, which ends the rollout after its reward.
+        (3, None, 1, ["generate", "generation_done", "reward"]),
+        # A turn that may be followed by another reports only once the
+        # environment has ended the episode.
+        (2, 1, None, ["generate", "reward", "generation_done"]),
+    ],
+)
+def test_sample_rollout_reports_generation_done_only_after_its_last_generation(
+    monkeypatch, max_rollout_turns, terminate_after_turn, truncate_turn, expected_events
+):
+    """A refit that waits for this signal must never cut off a later generation."""
+    events = []
+
+    async def fake_generate(policy_generation, sample_message_log, *args, **kwargs):
+        events.append("generate")
+        updated = deepcopy(sample_message_log)
+        updated.append(
+            {
+                "role": "assistant",
+                "content": "ok",
+                "token_ids": torch.tensor([9]),
+                "generation_logprobs": torch.tensor([0.0]),
+            }
+        )
+        input_length = sum(len(message["token_ids"]) for message in sample_message_log)
+        truncated = events.count("generate") == truncate_turn
+        return (
+            updated,
+            torch.tensor([9]),
+            torch.tensor(input_length),
+            {"_response_truncated": [truncated]},
+        )
+
+    async def fake_rewards(batch, task_to_env):
+        events.append("reward")
+        turns = events.count("generate")
+        return EnvironmentReturn(
+            observations=[{"role": "user", "content": "next"}],
+            metadata=[None],
+            next_stop_strings=[None],
+            rewards=torch.tensor([1.0]),
+            terminateds=torch.tensor([turns == terminate_after_turn]),
+            answers=[None],
+        )
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.async_generate_response_for_sample_turn",
+        fake_generate,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards_async", fake_rewards
+    )
+
+    asyncio.run(
+        run_sample_multi_turn_rollout(
+            sample_idx=0,
+            initial_sample_state={
+                "message_log": [
+                    {"role": "user", "content": "", "token_ids": torch.tensor([1])}
+                ],
+                "extra_env_info": None,
+                "task_name": "test",
+            },
+            policy_generation=object(),
+            tokenizer=_DummyTokenizer(),
+            task_to_env={},
+            max_seq_len=32,
+            max_rollout_turns=max_rollout_turns,
+            on_generation_done=lambda: events.append("generation_done"),
+        )
+    )
+
+    assert events == expected_events
+
+
+def test_sample_rollout_times_its_environment_steps_but_not_its_generation(
+    monkeypatch,
+):
+    """``env_step_seconds`` covers the waits on the environment and nothing else."""
+
+    async def slow_generate(policy_generation, sample_message_log, *args, **kwargs):
+        await asyncio.sleep(0.3)
+        updated = deepcopy(sample_message_log)
+        updated.append(
+            {
+                "role": "assistant",
+                "content": "ok",
+                "token_ids": torch.tensor([9]),
+                "generation_logprobs": torch.tensor([0.0]),
+            }
+        )
+        input_length = sum(len(message["token_ids"]) for message in sample_message_log)
+        return updated, torch.tensor([9]), torch.tensor(input_length), {}
+
+    async def slow_rewards(batch, task_to_env):
+        await asyncio.sleep(0.05)
+        return EnvironmentReturn(
+            observations=[{"role": "user", "content": "next"}],
+            metadata=[None],
+            next_stop_strings=[None],
+            rewards=torch.tensor([1.0]),
+            terminateds=torch.tensor([False]),
+            answers=[None],
+        )
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.async_generate_response_for_sample_turn",
+        slow_generate,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards_async", slow_rewards
+    )
+
+    _, metrics = asyncio.run(
+        run_sample_multi_turn_rollout(
+            sample_idx=0,
+            initial_sample_state={
+                "message_log": [
+                    {"role": "user", "content": "", "token_ids": torch.tensor([1])}
+                ],
+                "extra_env_info": None,
+                "task_name": "test",
+            },
+            policy_generation=object(),
+            tokenizer=_DummyTokenizer(),
+            task_to_env={},
+            max_seq_len=64,
+            max_rollout_turns=2,
+        )
+    )
+
+    assert 0.1 <= metrics["env_step_seconds"] < 0.3
 
 
 def test_generate_responses_async_requires_sglang_opt_in():
@@ -1832,6 +2069,86 @@ def test_run_async_nemo_gym_rollout_warns_when_max_seq_len_exceeds_engine():
             asyncio.run(_consume_rollout())
 
 
+def test_native_rollout_groups_stream_without_waiting_for_the_batch(monkeypatch):
+    """A prompt group is yielded once its own samples finish, while another still runs."""
+    release_group_0 = asyncio.Event()
+    generation_done = []
+
+    async def fake_sample_rollout(
+        sample_idx, initial_sample_state, on_generation_done, **kwargs
+    ):
+        on_generation_done()
+        if sample_idx < 2:
+            await release_group_0.wait()
+        final_state = {
+            "message_log": initial_sample_state["message_log"],
+            "extra_env_info": initial_sample_state["extra_env_info"],
+            "task_name": initial_sample_state["task_name"],
+            "total_reward": torch.tensor(float(sample_idx)),
+            "idx": initial_sample_state["idx"],
+        }
+        return final_state, {
+            "turn_count": 1,
+            "total_tokens": 1,
+            "assistant_tokens": 1,
+            "env_tokens": 0,
+            "terminated": True,
+            "truncated": False,
+            "max_turns_reached": False,
+            "total_reward": float(sample_idx),
+            "turn_gen_tokens": [1],
+            "turn_input_tokens": [1],
+            "turn_total_tokens": [1],
+            "max_gen_tokens_per_turn": 1,
+            "env_step_seconds": 0.0,
+            "per_worker_token_counts": {},
+        }
+
+    monkeypatch.setattr(
+        rollouts_mod, "run_sample_multi_turn_rollout", fake_sample_rollout
+    )
+    input_batch = BatchedDataDict(
+        {
+            "message_log": [
+                [{"role": "user", "content": f"prompt-{i}"}] for i in range(4)
+            ],
+            "extra_env_info": [{"sample": i} for i in range(4)],
+            "task_name": ["test"] * 4,
+            "idx": [100, 101, 102, 103],
+            "loss_multiplier": torch.arange(4),
+        }
+    )
+
+    async def collect():
+        groups = run_async_multi_turn_rollout_groups(
+            policy_generation=None,
+            input_batch=input_batch,
+            tokenizer=None,
+            task_to_env={},
+            max_seq_len=128,
+            num_generations=2,
+            on_sample_generation_done=lambda: generation_done.append(True),
+        )
+        first = await asyncio.wait_for(anext(groups), timeout=5.0)
+        release_group_0.set()
+        return [first] + [group async for group in groups]
+
+    groups = asyncio.run(collect())
+
+    assert generation_done == [True] * 4
+    assert [group.group_index for group in groups] == [1, 0]
+    for group in groups:
+        start = 2 * group.group_index
+        assert group.final_batch["idx"] == [100 + start, 101 + start]
+        assert torch.equal(
+            group.final_batch["total_reward"],
+            torch.tensor([float(start), float(start + 1)]),
+        )
+        assert torch.equal(
+            group.final_batch["loss_multiplier"], torch.arange(start, start + 2)
+        )
+
+
 def test_native_rollout_groups_match_whole_batch(monkeypatch):
     """One native batch can be split without changing data or metric semantics."""
 
@@ -1862,6 +2179,7 @@ def test_native_rollout_groups_match_whole_batch(monkeypatch):
             "turn_input_tokens": [sample_idx + 10],
             "turn_total_tokens": [sample_idx + 12],
             "max_gen_tokens_per_turn": sample_idx + 2,
+            "env_step_seconds": float(sample_idx),
             "per_worker_token_counts": {f"worker-{sample_idx % 2}": sample_idx + 1},
         }
         return final_state, sample_metrics
@@ -1939,6 +2257,7 @@ def test_native_rollout_groups_match_whole_batch(monkeypatch):
         "mean_total_tokens_per_sample",
         "mean_gen_tokens_per_sample",
         "mean_env_tokens_per_sample",
+        "mean_env_step_seconds_per_sample",
         "mean_total_reward",
     ):
         assert (
@@ -1975,6 +2294,10 @@ def test_native_rollout_groups_match_whole_batch(monkeypatch):
     assert (
         max(metrics["max_gen_tokens_per_sample"] for metrics in group_metrics)
         == (whole_metrics["max_gen_tokens_per_sample"])
+    )
+    assert (
+        max(metrics["max_env_step_seconds_per_sample"] for metrics in group_metrics)
+        == (whole_metrics["max_env_step_seconds_per_sample"])
     )
 
 
