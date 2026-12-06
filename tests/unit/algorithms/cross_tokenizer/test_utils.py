@@ -11,19 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for ``nemo_rl/algorithms/x_token/utils.py`` (CPU-only)."""
+"""Unit tests for the setup checks in the cross-tokenizer trainer (CPU-only)."""
 
 from __future__ import annotations
 
 import pytest
-import torch
 
-from nemo_rl.algorithms.x_token.utils import (
+from nemo_rl.algorithms.cross_tokenizer_distillation import (
     assert_teacher_student_batch_grid,
     assert_xtoken_ipc_node_local,
-    pad_distillation_val_batch,
 )
-from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
 class TestAssertTeacherStudentBatchGrid:
@@ -97,23 +94,3 @@ class TestAssertXtokenIpcNodeLocal:
             self._check(
                 gpus_per_node=6, student_tp=2, student_cp=2, teacher_tp=2, teacher_cp=2
             )  # 6 % 4 != 0
-
-
-class TestPadDistillationValBatch:
-    def test_pads_tensors_lists_and_zeros_mask(self):
-        batch = BatchedDataDict(
-            {
-                "x": torch.arange(2 * 3).reshape(2, 3),
-                "sample_mask": torch.ones(2),
-                "meta": ["a", "b"],
-            }
-        )
-        out = pad_distillation_val_batch(batch, 4)
-        assert out["x"].shape == (4, 3)
-        assert torch.equal(out["x"][:2], batch["x"])
-        assert out["meta"] == ["a", "b", "b", "b"]
-        assert out["sample_mask"].tolist() == [1, 1, 0, 0]
-
-    def test_noop_when_target_equals_size(self):
-        batch = BatchedDataDict({"sample_mask": torch.ones(2)})
-        assert pad_distillation_val_batch(batch, 2) is batch

@@ -43,22 +43,17 @@ from pydantic import BaseModel, Field
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.loss.loss_functions import (
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )
-from nemo_rl.algorithms.utils import set_seed
-from nemo_rl.algorithms.x_token import TokenAligner
-from nemo_rl.algorithms.x_token.utils import (
-    assert_teacher_student_batch_grid,
-    assert_xtoken_ipc_node_local,
-    pad_distillation_val_batch,
-)
+from nemo_rl.algorithms.utils import maybe_pad_last_batch, set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
     CrossTokenizerCollatorConfig,
 )
+from nemo_rl.data.cross_tokenizer.token_aligner import TokenAligner
 from nemo_rl.data.datasets import AllTaskProcessedDataset
 from nemo_rl.data.utils import load_dataloader_state, save_dataloader_state
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -229,6 +224,100 @@ class MasterConfig(BaseModel, extra="allow"):
 # ===============================================================================
 # Setup
 # ===============================================================================
+
+
+def assert_teacher_student_batch_grid(
+    *,
+    global_batch_size: int,
+    student_gbs: int,
+    teacher_gbs: int,
+    student_dp: int,
+    teacher_dp: int,
+    student_mbs: int,
+    teacher_mbs: int,
+) -> None:
+    """Fail fast unless teacher and student share one global batch and both tile it.
+
+    A cross-tokenizer teacher and student may run at different data-parallel
+    degrees and microbatch sizes, but they consume the SAME global batch in the
+    SAME global order (the teacher exports a global-batch-ordered per-sample
+    logits list and the student slices it by its own DP/MBS). That requires both
+    sides' ``train_global_batch_size`` to agree with the step's
+    ``global_batch_size``, and each side to split that batch into whole
+    per-DP-rank chunks and whole microbatches. Not specific to distillation —
+    any xtoken teacher/student pairing needs it.
+    """
+    assert student_gbs == teacher_gbs == global_batch_size, (
+        "student/teacher train_global_batch_size and the step global_batch_size "
+        f"must all match, got student={student_gbs}, teacher={teacher_gbs}, "
+        f"global_batch_size={global_batch_size}."
+    )
+    gbs = global_batch_size
+    assert gbs % student_dp == 0, (
+        f"global batch size ({gbs}) must be divisible by student "
+        f"data_parallel size ({student_dp})."
+    )
+    assert gbs % teacher_dp == 0, (
+        f"global batch size ({gbs}) must be divisible by teacher "
+        f"data_parallel size ({teacher_dp})."
+    )
+    assert (gbs // student_dp) % student_mbs == 0, (
+        f"student local batch (gbs/student_dp = {gbs // student_dp}) must be "
+        f"divisible by student micro batch size ({student_mbs})."
+    )
+    assert (gbs // teacher_dp) % teacher_mbs == 0, (
+        f"teacher local batch (gbs/teacher_dp = {gbs // teacher_dp}) must be "
+        f"divisible by teacher micro batch size ({teacher_mbs})."
+    )
+
+
+def assert_xtoken_ipc_node_local(
+    *,
+    num_nodes: int,
+    gpus_per_node: int,
+    student_tp: int,
+    student_cp: int,
+    teacher_tp: int,
+    teacher_cp: int,
+    student_dp: int,
+    teacher_dp: int,
+) -> None:
+    """Fail fast if the teacher->student logit transport would cross a node.
+
+    Teacher logits reach the student via CUDA IPC (``cudaIpcOpenMemHandle``),
+    which can only map a buffer created by a process on the SAME physical node.
+    A single-node job is therefore always safe; a multi-node job is only safe
+    when every student rank's required teacher shards live on its own node.
+
+    """
+    if num_nodes <= 1:
+        return
+
+    student_group = student_tp * student_cp
+    teacher_group = teacher_tp * teacher_cp
+    assert teacher_dp == student_dp, (
+        "Multi-node xtoken distillation uses node-local CUDA IPC for the teacher "
+        "logits, which requires teacher and student to share a data_parallel "
+        f"degree (got teacher_dp={teacher_dp}, student_dp={student_dp}); "
+        "otherwise a student rank must read teacher shards from another node. "
+        "Use a single node, or matching DP, or a cross-node transport."
+    )
+    assert teacher_group == student_group, (
+        "Multi-node xtoken distillation requires teacher and student to share "
+        f"the same model-parallel group size tp*cp (got teacher={teacher_group}, "
+        f"student={student_group}); differing sizes imply a non-colocated grid "
+        "whose teacher shards are not node-local."
+    )
+    assert student_group <= gpus_per_node, (
+        f"Multi-node xtoken distillation needs the model-parallel group tp*cp "
+        f"({student_group}) to fit within one node ({gpus_per_node} GPUs); a "
+        "group spanning nodes makes the teacher-logit IPC cross-node."
+    )
+    assert gpus_per_node % student_group == 0, (
+        f"Multi-node xtoken distillation needs gpus_per_node ({gpus_per_node}) "
+        f"to be a multiple of the model-parallel group tp*cp ({student_group}) "
+        "so DP groups are node-aligned and never straddle a node boundary."
+    )
 
 
 def setup(
@@ -990,8 +1079,8 @@ def validate(
 
     with timer.time("validation_total"):
         for batch in val_dataloader:
-            target_size = math.ceil(batch.size / pad_quantum) * pad_quantum
-            batch = pad_distillation_val_batch(batch, target_size)
+            # pad_quantum already folds in every DP size, hence dp_size=1.
+            batch = maybe_pad_last_batch(batch, dp_size=1, mbs=pad_quantum)
 
             train_data = export_teacher_logits_and_pack(
                 teacher_policies, loss_fn, batch, teacher_mbs, timer=timer
