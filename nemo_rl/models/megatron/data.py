@@ -232,6 +232,7 @@ def make_processed_microbatch_iterator(
     prepad_packed_seq_for_hybridep: bool = False,
     mtp_enabled: bool = False,
     create_nonpacked_router_padding_mask: bool = False,
+    skip_dense_causal_attention_mask: bool = False,
 ) -> Iterator[ProcessedMicrobatch]:
     """Wrap a raw microbatch iterator to yield processed microbatches.
 
@@ -252,6 +253,8 @@ def make_processed_microbatch_iterator(
         mtp_enabled: Whether the model uses multi-token prediction layers.
         create_nonpacked_router_padding_mask: Use input lengths to exclude dense
             right padding from expert-bias statistics on supported MoE models.
+        skip_dense_causal_attention_mask: Hand unpacked batches to the model
+            with ``attention_mask=None`` instead of the dense causal mask.
 
     Yields:
         ProcessedMicrobatch objects containing processed tensors ready for model forward
@@ -292,6 +295,7 @@ def make_processed_microbatch_iterator(
             create_nonpacked_router_padding_mask=create_nonpacked_router_padding_mask,
             prepad_packed_seq_for_hybridep=prepad_packed_seq_for_hybridep,
             mtp_enabled=mtp_enabled,
+            skip_dense_causal_attention_mask=skip_dense_causal_attention_mask,
         )
 
         yield ProcessedMicrobatch(
@@ -509,6 +513,9 @@ def get_microbatch_iterator(
         delegate_mtp_loss_mask_to_model=delegate_mtp_loss_mask_to_model,
         model_slices_context_parallel_inputs=model_slices_context_parallel_inputs,
         mtp_enabled=mtp_enabled,
+        skip_dense_causal_attention_mask=bool(
+            cfg["megatron_cfg"].get("skip_dense_causal_attention_mask")
+        ),
     )
 
     # Compute padded sequence length for pipeline parallelism
@@ -776,11 +783,16 @@ def process_microbatch(
     prepad_packed_seq_for_hybridep: bool = False,
     mtp_enabled: bool = False,
     create_nonpacked_router_padding_mask: bool = False,
+    skip_dense_causal_attention_mask: bool = False,
 ) -> ProcessedInputs:
     """Process a microbatch for Megatron model forward pass.
 
     ``create_nonpacked_router_padding_mask`` opts supported MoE models into
     right-padding exclusion using input lengths, independent of the loss mask.
+
+    ``skip_dense_causal_attention_mask`` hands an unpacked batch to the model
+    with ``attention_mask=None`` instead of the ``[1, 1, S, S]`` causal mask;
+    setup checks that every attention layer of the model is causal without it.
     """
     prepacked = "cu_seqlens" in data_dict
     if (
@@ -1316,6 +1328,7 @@ def process_microbatch(
                 reset_attention_mask=False,
                 eod_mask_loss=False,
                 pad_mask_loss=False,
+                create_attention_mask=not skip_dense_causal_attention_mask,
             )
             if "mtp_loss_mask" in data_dict:
                 mtp_loss_mask = data_dict["mtp_loss_mask"]

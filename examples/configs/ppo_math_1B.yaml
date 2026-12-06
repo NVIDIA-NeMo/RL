@@ -193,6 +193,9 @@ policy:
     pipeline_dtype: ${policy.precision}
     sequence_parallel: false
     freeze_moe_router: true
+    # Pass attention_mask=None for batches without sequence packing instead of the dense
+    # [1, 1, S, S] causal mask; requires every attention layer to use the causal mask type.
+    skip_dense_causal_attention_mask: false
     moe_router_dtype: "fp64"
     moe_router_load_balancing_type: "none"
     moe_router_bias_update_rate: 0.0
@@ -449,6 +452,9 @@ value:
     pipeline_dtype: ${value.precision}
     sequence_parallel: false
     freeze_moe_router: true
+    # Pass attention_mask=None for batches without sequence packing instead of the dense
+    # [1, 1, S, S] causal mask; requires every attention layer to use the causal mask type.
+    skip_dense_causal_attention_mask: false
     moe_router_dtype: "fp64"
     moe_router_load_balancing_type: "none"
     moe_router_bias_update_rate: 0.0
