@@ -486,10 +486,17 @@ def message_log_shape(message_log: LLMMessageLogType) -> list[dict[str, torch.Si
 
 def get_first_index_that_differs(str1: str, str2: str) -> int:
     """Get the first index that differs between two strings."""
-    for i, (c1, c2) in enumerate(zip(str1, str2)):
-        if c1 != c2:
-            return i
-    return min(len(str1), len(str2))
+    # Bisect on slices that str.startswith compares in C. A loop over characters costs
+    # seconds per conversation: get_formatted_message_log compares each turn's rendering
+    # with the whole conversation before it.
+    low, high = 0, min(len(str1), len(str2))
+    while low < high:
+        mid = (low + high + 1) // 2
+        if str1.startswith(str2[low:mid], low):
+            low = mid
+        else:
+            high = mid - 1
+    return low
 
 
 def _tokenize_preformatted_message_log(
