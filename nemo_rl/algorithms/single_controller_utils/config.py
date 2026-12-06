@@ -76,7 +76,10 @@ from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    should_use_nemo_gym,
+    validate_rewritten_history_compaction,
+)
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
@@ -752,6 +755,11 @@ class ForestConfig(BaseModel, extra="allow"):
     # Mask a root segment that was never continued when another root started
     # from the same prompt tokens and was continued (a retried first request).
     mask_uncontinued_roots: bool = False
+    # vLLM generation only. Mask the whole rollout when a later call carries
+    # assistant history that matches no captured call (rewritten history),
+    # instead of rooting it as a new segment, so earlier generations never
+    # train as prompt. A subagent's first call carries no assistant history.
+    invalidate_rewritten_history: bool = False
 
     @field_validator("selection_policy")
     @classmethod
@@ -2183,6 +2191,14 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         )
 
 
+def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
+    """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
+    gym = master_config.env.get("nemo_gym")
+    if gym is None or gym.get("shards"):
+        return
+    validate_rewritten_history_compaction(gym)
+
+
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
     generation_config = master_config.policy.get("generation")
@@ -2196,6 +2212,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "setup requires policy-first initialization. Use the non-streaming "
             "GRPO or distillation entrypoint. Tracked in "
             "https://github.com/NVIDIA-NeMo/RL/issues/5415."
+        )
+    forest = master_config.token_capture.forest
+    if forest.enabled and forest.invalidate_rewritten_history:
+        _validate_rewritten_history_compaction(master_config)
+    if (
+        forest.enabled
+        and forest.invalidate_rewritten_history
+        and master_config.policy["generation"]["backend"] != "vllm"
+    ):
+        raise ValueError(
+            "token_capture.forest.invalidate_rewritten_history requires the vllm "
+            "generation backend"
         )
     if master_config.loss_fn.seq_logprob_error_in_loss:
         _validate_seq_logprob_error_in_loss(master_config)
