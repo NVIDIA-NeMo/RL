@@ -2380,27 +2380,23 @@ Depending on your data shape, you may want to change these values."""
         if parsed.capture_key != owner:
             raise ValueError("Capture manifest belongs to another dispatched attempt")
         by_call = {r.model_call_id: r for r in parsed.records}
-        ignored_unserved = {
-            failure.model_call_id
-            for failure in parsed.failures
-            if self._unserved_call_failure == "ignore"
-            and failure.reason in UNSERVED_CALL_FAILURE_REASONS
-            and failure.model_call_id not in by_call
-        }
-        capture_failed = bool(
-            parsed.pending_call_ids
-            or any(
-                not (
-                    f.reason in UNSERVED_CALL_FAILURE_REASONS
-                    and f.model_call_id in ignored_unserved
-                )
-                and (
-                    f.reason != UNCOMMITTED_CALL_REASON
-                    or f.model_call_id not in by_call
-                )
-                for f in parsed.failures
-            )
-        )
+        ignored_unserved = False
+        capture_failed = bool(parsed.pending_call_ids)
+        for failure in parsed.failures:
+            if (
+                self._unserved_call_failure == "ignore"
+                and failure.reason in UNSERVED_CALL_FAILURE_REASONS
+                and failure.model_call_id not in by_call
+            ):
+                ignored_unserved = True
+                continue
+            if (
+                failure.reason == UNCOMMITTED_CALL_REASON
+                and failure.model_call_id in by_call
+            ):
+                continue
+            capture_failed = True
+            break
         selected = []
         terminal_response_id = None
         terminal_failure = None
