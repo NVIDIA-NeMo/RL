@@ -15,7 +15,7 @@
 import asyncio
 import logging
 import os
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Literal, Optional, cast
 
 import ray
 import torch
@@ -71,6 +71,19 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+# When a booted engine's server joins the router; see ``SGLangGeneration.__init__``.
+Admission = Literal["after_refit", "on_boot"]
+
+
+class RefitCommitError(RuntimeError):
+    """A refit committed, but resuming or admitting at least one engine failed.
+
+    Every engine already has the weights, so the transfer is not replayed.
+    Every outcome is recorded before this is raised, and
+    ``SGLangGeneration.shutdown`` still tries to retire every receipt and reap
+    the engines.
+    """
+
 
 class SGLangGeneration(GenerationInterface):
     """The class to run rollout and convert rollout data to training data.
@@ -124,7 +137,20 @@ class SGLangGeneration(GenerationInterface):
         self,
         cluster: RayVirtualCluster,
         sglang_cfg: SGLangConfig,
+        *,
+        admission: Admission,
     ):
+        """Start the router, the engines and, with fault tolerance, the health monitor.
+
+        Args:
+            cluster: Virtual cluster whose placement group hosts the engines.
+            sglang_cfg: SGLang generation config.
+            admission: When a booted engine joins the router.
+                ``"after_refit"`` admits it only after the refit that gives it
+                the trainer's weights; use it whenever a weight synchronizer is
+                attached. ``"on_boot"`` admits it at boot, on checkpoint
+                weights, for generation without a trainer.
+        """
         # __del__ also runs when validation or resource allocation fails.
         # Establish inert cleanup state before either can raise.
         self._health_monitor: RolloutHealthMonitor | None = None
@@ -138,7 +164,15 @@ class SGLangGeneration(GenerationInterface):
         # URL -> last error, for dead engines the router may still list;
         # ``_recover`` retries them.
         self._unretired: dict[str, str] = {}
+        # Logical engines the next refit commit admits (``after_refit``).
+        self._pending_admission: set[int] = set()
         self.rollout_engine_lock: ray.actor.ActorHandle | None = None
+
+        if admission not in ("after_refit", "on_boot"):
+            raise ValueError(
+                f"admission must be 'after_refit' or 'on_boot', got {admission!r}"
+            )
+        self._admission: Admission = admission
 
         fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
             sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
@@ -207,7 +241,7 @@ class SGLangGeneration(GenerationInterface):
         init_handles = self._start_engines()
         if init_handles:
             ray.get(init_handles)
-        self._admit(list(range(len(self.engines))))
+        self._admit_or_defer(list(range(len(self.engines))))
 
         # Serializes weight-update broadcasts. Acquired per bucket by trainer
         # rank 0 in policy/utils.py; nothing on the generation side takes it.
@@ -433,7 +467,7 @@ class SGLangGeneration(GenerationInterface):
         assert self.num_new_engines == len(dead_indices), (
             "num_new_engines does not match dead_indices length"
         )
-        self._admit(sorted({i // self.nodes_per_engine for i in dead_indices}))
+        self._admit_or_defer(sorted({i // self.nodes_per_engine for i in dead_indices}))
 
         # Replacement engines are freshly booted and still loading weights, so
         # give them the configured grace period before the monitor probes them.
@@ -472,6 +506,13 @@ class SGLangGeneration(GenerationInterface):
         self._health_monitor.pause()
 
         self._recover()
+
+    def _admit_or_defer(self, engine_ids: list[int]) -> None:
+        """Admit booted engines now (``on_boot``) or at the next refit commit."""
+        if self._admission == "on_boot":
+            self._admit(engine_ids)
+        else:
+            self._pending_admission.update(engine_ids)
 
     def _admit(self, engine_ids: list[int]) -> None:
         """Admit logical engines' servers to the router through ``RouterMembership``."""
@@ -1106,15 +1147,68 @@ class SGLangGeneration(GenerationInterface):
         reject_unenforceable_refit_deadline("SGLang", refit_timeout_s)
         return []
 
+    def _resume_memory(self, tags: list[str] | None) -> None:
+        """Re-allocate the memory ``finish_generation`` released, if it did."""
+        if not self.needs_offload:
+            return
+        engines = [e for e in self.engines if e is not None]
+        if engines:
+            ray.get([e.resume_memory_occupation.remote(tags=tags) for e in engines])
+
     def prepare_for_generation(self, *args: Any, **kwargs: Any) -> bool:
         """Wake workers up for colocated inference."""
         tags = kwargs.get("tags", None)
-        if self.needs_offload:
-            engines = [e for e in self.engines if e is not None]
-            if engines:
-                ray.get([e.resume_memory_occupation.remote(tags=tags) for e in engines])
+        self._resume_memory(tags)
         # The weights-only stage is mid-refit; only kv_cache can serve a probe.
         if self._health_monitor and (tags is None or "kv_cache" in tags):
+            self._health_monitor.resume()
+
+    def restore_kv_cache(self) -> None:
+        """Re-allocate the KV cache during a refit, before its commit.
+
+        Unlike ``prepare_for_generation(tags=["kv_cache"])`` this leaves the
+        health monitor paused: ``commit_refit`` resumes it.
+        """
+        self._resume_memory(["kv_cache"])
+
+    def commit_refit(self) -> None:
+        """Resume serving, admit waiting engines, then resume the health monitor.
+
+        The SGLang weight synchronizer calls this once every engine has the new
+        weights and its KV cache. Each engine's resume is awaited on its own, so
+        one failure cannot hide another, and a waiting engine is admitted only
+        if it resumed.
+
+        Raises:
+            RefitCommitError: An engine failed to resume or to join the router.
+                The monitor then stays paused.
+        """
+        live = [(i, e) for i, e in enumerate(self.engines) if e is not None]
+        refs = [engine.continue_generation.remote() for _, engine in live]
+        failures: list[str] = []
+        resumed: set[int] = set()
+        for (engine_id, _), ref in zip(live, refs):
+            try:
+                ray.get(ref)
+            except RayError as exc:
+                failures.append(f"engine {engine_id} did not resume: {exc}")
+            else:
+                resumed.add(engine_id)
+
+        admit = sorted(self._pending_admission & resumed)
+        # Never posted twice, whatever the outcome (see RouterMembership.admit).
+        self._pending_admission -= set(admit)
+        if admit:
+            try:
+                self._admit(admit)
+            except (RouterMembershipError, RayError) as exc:
+                failures.append(f"admitting engines {admit} failed: {exc}")
+
+        if failures:
+            raise RefitCommitError(
+                "SGLang refit committed, but: " + "; ".join(failures)
+            )
+        if self._health_monitor is not None:
             self._health_monitor.resume()
 
     def finish_generation(self, *args: Any, **kwargs: Any) -> bool:

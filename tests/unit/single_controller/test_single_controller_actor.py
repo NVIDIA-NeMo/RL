@@ -1361,6 +1361,7 @@ def test_sync_weights_sglang_flushes_only_while_paused(
     gen.pause_generation_mode = "retract"
     gen.needs_offload = False
     gen._health_monitor = None
+    gen._pending_admission = set()
     gen.rollout_engine_lock = None
     gen.sglang_cfg = {
         "sglang_cfg": {

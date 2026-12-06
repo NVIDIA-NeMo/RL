@@ -153,7 +153,8 @@ def sglang_gen(request, ray_cluster, tokenizer):
         tp_size=tp_size,
     )
 
-    gen = SGLangGeneration(cluster, sglang_cfg)
+    # These tests generate on checkpoint weights without a refit.
+    gen = SGLangGeneration(cluster, sglang_cfg, admission="on_boot")
     yield gen
     try:
         gen.shutdown()

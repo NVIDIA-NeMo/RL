@@ -37,10 +37,14 @@ from nemo_rl.models.generation.sglang import (
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
 from nemo_rl.models.generation.sglang.router_membership import (
+    AdmissionUnknownError,
     RouterMembership,
     RouterMembershipError,
 )
-from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.sglang.sglang_generation import (
+    RefitCommitError,
+    SGLangGeneration,
+)
 from nemo_rl.models.generation.sglang.utils import ip_port_utils
 from tests.unit.models.generation.sglang.test_router_membership import _FakeRouter
 
@@ -81,12 +85,15 @@ class _FakeRay:
 
 
 class _FakeEngine:
-    def __init__(self, health_fn=None, shutdown_fn=None, alive_fn=None):
+    def __init__(
+        self, health_fn=None, shutdown_fn=None, alive_fn=None, continue_fn=None
+    ):
         self.health_check_count = 0
         self.shutdown_count = 0
         self.health_generate = _RemoteMethod(health_fn or self._health_generate)
         self.shutdown = _RemoteMethod(shutdown_fn or self._shutdown)
         self.is_alive = _RemoteMethod(alive_fn or (lambda: True))
+        self.continue_generation = _RemoteMethod(continue_fn or (lambda: None))
 
     def _health_generate(self, timeout=None):
         self.health_check_count += 1
@@ -503,6 +510,8 @@ def _make_generation(monitor):
     gen._router_actor = None
     gen._membership = None
     gen._unretired = {}
+    gen._admission = "after_refit"
+    gen._pending_admission = set()
     gen._engine_urls = []
     gen._http_client = None
     gen._async_loop = None
@@ -564,7 +573,9 @@ def test_monitoring_survives_a_full_offload_recover_onload_cycle():
     gen.finish_generation()
     gen.recover_updatable_engines()
     gen.prepare_for_generation(tags=["weights"])
-    gen.prepare_for_generation(tags=["kv_cache"])
+    gen.restore_kv_cache()
+    assert monitor.events == ["pause", "pause"]
+    gen.commit_refit()
 
     assert monitor.events == ["pause", "pause", "resume"]
 
@@ -734,7 +745,7 @@ def test_replacement_weights_are_onloaded_once_after_recovery(generation_factory
     gen._start_engines = restart
     SGLangGeneration._recover(gen)
     gen.prepare_for_generation(tags=["weights"])
-    gen.prepare_for_generation(tags=["kv_cache"])
+    gen.restore_kv_cache()
     assert events == [
         ("release", ["weights"]),
         ("release", ["kv_cache"]),
@@ -828,14 +839,15 @@ def test_router_failure_is_recorded_reaped_and_retried_at_the_next_refit(
     assert fake_ray.killed == [dead]
     assert gen.all_engines == [None, survivor]
     assert gen._unretired == {"http://dead:3001": "reply lost"}
-    # The next refit confirms the removal before it boots the replacement.
+    # The next refit confirms the removal before it boots the replacement,
+    # which waits for that refit's commit to join the router.
     SGLangGeneration._recover(gen)
     assert gen._membership.events == [
         ("retire", "http://dead:3001"),
         ("retire", "http://dead:3001"),
-        ("admit", ["http://replacement:3003"]),
     ]
     assert gen._unretired == {}
+    assert gen._pending_admission == {0}
 
 
 def test_a_dead_engine_still_in_the_router_aborts_the_next_refit(
@@ -859,10 +871,12 @@ def test_a_dead_engine_still_in_the_router_aborts_the_next_refit(
     gen._start_engines.assert_not_called()
 
 
+@pytest.mark.parametrize("admission", ["after_refit", "on_boot"])
 def test_recovery_admits_only_the_restarted_engines(
-    monitor_factory, generation_factory
+    monitor_factory, generation_factory, admission
 ):
     gen = generation_factory()
+    gen._admission = admission
     gen.all_engines = [_FakeEngine(), _FakeEngine(), None, None]
     gen._engine_urls = [f"http://engine:{port}" for port in (3001, 3002, 3003, 3004)]
     gen.num_gpus_per_engine = 2
@@ -878,7 +892,105 @@ def test_recovery_admits_only_the_restarted_engines(
     gen._start_engines = restart
     SGLangGeneration._recover(gen)
 
-    assert gen._membership.events == [("admit", ["http://engine:3003"])]
+    if admission == "on_boot":
+        assert gen._membership.events == [("admit", ["http://engine:3003"])]
+        assert gen._pending_admission == set()
+    else:
+        # The replacement waits for the refit that gives it the current weights.
+        assert gen._membership.events == []
+        assert gen._pending_admission == {1}
+
+
+def test_restore_kv_cache_leaves_the_monitor_paused(fake_ray):
+    monitor = _RecordingMonitor()
+    gen = _make_generation(monitor)
+    resumed = []
+    engine = _FakeEngine()
+    engine.resume_memory_occupation = _RemoteMethod(lambda tags: resumed.append(tags))
+    gen.all_engines = [engine]
+
+    gen.restore_kv_cache()
+
+    assert resumed == [["kv_cache"]]
+    assert monitor.events == []
+
+
+def test_commit_resumes_engines_then_admits_then_resumes_the_monitor(
+    generation_factory,
+):
+    events = []
+    monitor = _RecordingMonitor()
+    monitor.events = events
+    gen = generation_factory(monitor)
+    gen._membership = _FakeMembership(events)
+    gen.all_engines = [
+        _FakeEngine(continue_fn=lambda: events.append(("continue", 0))),
+        _FakeEngine(continue_fn=lambda: events.append(("continue", 1))),
+    ]
+    gen._engine_urls = ["http://e0:3001", "http://e1:3002"]
+    gen._pending_admission = {1}
+
+    gen.commit_refit()
+
+    assert events == [
+        ("continue", 0),
+        ("continue", 1),
+        ("admit", ["http://e1:3002"]),
+        "resume",
+    ]
+    assert gen._pending_admission == set()
+
+
+def test_second_continue_failure_is_recorded_raised_and_cleaned_up(
+    generation_factory,
+):
+    monitor = _RecordingMonitor()
+    gen = generation_factory(monitor)
+    events = gen._membership.events
+
+    def _dead():
+        raise RayActorError()
+
+    first = _FakeEngine(continue_fn=lambda: events.append("continue 0"))
+    second = _FakeEngine(continue_fn=_dead)
+    gen.all_engines = [first, second]
+    gen._engine_urls = ["http://e0:3001", "http://e1:3002"]
+    gen._pending_admission = {0, 1}
+
+    with pytest.raises(RefitCommitError, match="engine 1 did not resume"):
+        gen.commit_refit()
+
+    # The first engine resumed and was admitted; the second stays out.
+    assert events == ["continue 0", ("admit", ["http://e0:3001"])]
+    assert gen._pending_admission == {1}
+    assert monitor.events == []
+
+    # Terminal cleanup retires every receipt, then reaps both engines.
+    assert gen.shutdown() is True
+    assert events[-2:] == ["close_admission", "retire_all"]
+    assert first.shutdown_count == second.shutdown_count == 1
+
+
+def test_admission_failure_after_commit_is_raised_without_a_retry(
+    generation_factory,
+):
+    monitor = _RecordingMonitor()
+    gen = generation_factory(monitor)
+
+    def _lost(urls):
+        raise AdmissionUnknownError("reply lost")
+
+    gen._membership.admit = _RemoteMethod(_lost)
+    gen.all_engines = [_FakeEngine()]
+    gen._engine_urls = ["http://e0:3001"]
+    gen._pending_admission = {0}
+
+    with pytest.raises(RefitCommitError, match="reply lost"):
+        gen.commit_refit()
+
+    # Not pending any more: a URL is never posted twice.
+    assert gen._pending_admission == set()
+    assert monitor.events == []
 
 
 class _HostEngine(_FakeEngine):
@@ -967,6 +1079,7 @@ def test_recovered_engines_never_reuse_a_url(monkeypatch, fake_ray):
         bound.discard(gen.all_engines[0].port)
         gen.all_engines[0] = None
         SGLangGeneration._recover(gen)
+        gen.commit_refit()
         urls.append(gen._engine_urls[0])
 
     assert len(set(urls)) == 3

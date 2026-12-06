@@ -99,7 +99,7 @@ def test_missing_fault_tolerance_block_fails_before_cluster_allocation(monkeypat
         loop_factory,
     )
     with pytest.raises(KeyError, match="sglang_fault_tolerance_config"):
-        SGLangGeneration(cluster, {"sglang_cfg": {}})
+        SGLangGeneration(cluster, {"sglang_cfg": {}}, admission="after_refit")
     cluster._init_placement_groups.assert_not_called()
     loop_factory.assert_not_called()
 
@@ -144,7 +144,21 @@ def test_invalid_fault_tolerance_fails_before_cluster_allocation(monkeypatch):
                     }
                 }
             },
+            admission="after_refit",
         )
+    cluster._init_placement_groups.assert_not_called()
+    loop_factory.assert_not_called()
+
+
+def test_unknown_admission_fails_before_cluster_allocation(monkeypatch):
+    cluster = MagicMock()
+    loop_factory = MagicMock()
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.sglang.sglang_generation.AsyncLoopThread",
+        loop_factory,
+    )
+    with pytest.raises(ValueError, match="admission"):
+        SGLangGeneration(cluster, {"sglang_cfg": {}}, admission="on_refit")
     cluster._init_placement_groups.assert_not_called()
     loop_factory.assert_not_called()
 
@@ -195,7 +209,7 @@ def test_failed_constructor_cleanup_is_repeatable_and_destructor_safe(
     # then let real garbage collection invoke its actual destructor too.
     generation = object.__new__(SGLangGeneration)
     with pytest.raises(expected_error, match=expected_message):
-        generation.__init__(cluster, config)
+        generation.__init__(cluster, config, admission="after_refit")
 
     assert generation.shutdown()
     assert generation.shutdown()

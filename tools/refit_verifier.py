@@ -604,6 +604,8 @@ def init_sglang(inference_cluster, generation_config):
     pg = SGLangGeneration(
         cluster=inference_cluster,
         sglang_cfg=generation_config,
+        # A weight synchronizer refits the engines before they serve.
+        admission="after_refit",
     )
     pg.check_weights(action="snapshot")
     pg.check_weights(action="reset")

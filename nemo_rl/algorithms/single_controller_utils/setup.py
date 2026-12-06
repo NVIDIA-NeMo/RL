@@ -873,6 +873,8 @@ def _build_generation(
         gen = SGLangGeneration(
             cluster=inference_cluster,
             sglang_cfg=sglang_config,
+            # A weight synchronizer refits the engines before they serve.
+            admission="after_refit",
         )
 
     elif backend == "megatron":

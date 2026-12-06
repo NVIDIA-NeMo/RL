@@ -383,6 +383,7 @@ def test_build_generation_passes_sglang_config():
     mock_sglang.assert_called_once_with(
         cluster=inference_cluster,
         sglang_cfg=master_config.policy["generation"],
+        admission="after_refit",
     )
     assert master_config.policy["generation"]["sglang_cfg"]["model_path"] == (
         "Qwen/Qwen3-0.6B"

@@ -130,7 +130,12 @@ def ft_gen(ray_cluster, tokenizer):
         num_gpus_per_node=2,
         name="fault-tolerance-test",
     )
-    gen = SGLangGeneration(cluster, _make_fault_tolerant_cfg(tokenizer.pad_token_id))
+    # No trainer here: replacements serve checkpoint weights as soon as they boot.
+    gen = SGLangGeneration(
+        cluster,
+        _make_fault_tolerant_cfg(tokenizer.pad_token_id),
+        admission="on_boot",
+    )
     gen.finish_generation()
     yield gen
     try:
