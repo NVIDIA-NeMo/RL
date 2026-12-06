@@ -1616,6 +1616,52 @@ class TestAsyncTrajectoryCollector:
         # 2 prompts x 3 generations reached the rollout worker.
         assert worker_calls[0]["repeated_batch"].size == 6
 
+    @pytest.mark.parametrize(
+        ("trajectories_needed", "prepared_for_batch", "uses_prepared"),
+        [(4, True, True), (2, True, False), (4, False, False)],
+    )
+    def test_process_batch_dispatches_prepared_rows_of_its_whole_batch(
+        self, monkeypatch, trajectories_needed, prepared_for_batch, uses_prepared
+    ):
+        """Rows prepared ahead of dispatch are used only for the whole batch they came from.
+
+        A gap-fill slice repeats its own rows, and the prepared rows are dropped
+        either way so they never reach a later batch.
+        """
+        replay_buffer = mock.MagicMock()
+        replay_buffer.get_trajectories_needed.remote.return_value = trajectories_needed
+        collector = self.create_local_collector(replay_buffer=replay_buffer)
+        collector._refit_pause_cleared.set()
+        collector._get_next_target_for_generation = lambda version: 1
+        monkeypatch.setattr(
+            "nemo_rl.algorithms.async_utils.trajectory_collector.ray",
+            mock.MagicMock(get=lambda ref: ref),
+        )
+        worker_calls = []
+
+        async def _fake_worker(**kwargs):
+            worker_calls.append(kwargs)
+
+        collector._run_rollout_batch_worker = _fake_worker
+
+        batch = self.create_mock_batch(size=4)
+        source = batch if prepared_for_batch else self.create_mock_batch(size=4)
+        prepared = source.repeat_interleave(3)
+        collector._prepared_rollout = (source, prepared)
+
+        collector._process_batch(batch)
+        collector.wait_for_pending_generations()
+
+        repeated_batch = worker_calls[0]["repeated_batch"]
+        assert (repeated_batch is prepared) is uses_prepared
+        expected_prompts = [
+            f"Test prompt {i}" for i in range(trajectories_needed) for _ in range(3)
+        ]
+        assert [log[0]["content"] for log in repeated_batch["message_log"]] == (
+            expected_prompts
+        )
+        assert collector._prepared_rollout is None
+
     def test_process_batch_returns_whole_batch_when_no_target_free(self):
         """No reservable target: the untouched batch comes back for retry."""
         collector = self.create_local_collector()
@@ -1671,6 +1717,51 @@ class TestAsyncTrajectoryCollector:
             (base, state["pos"]) for base, state in collector._dataloader_snapshots
         ] == [(0, 0), (2, 1)]
         assert collector._next_nemo_gym_task_index == 4
+
+    def test_collection_loop_prepares_next_batch_while_waiting_for_weights(
+        self, monkeypatch
+    ):
+        """The next batch is pulled and repeated while the loop waits for a weight update.
+
+        It waits whole in the pending slot, where the dataloader state reports
+        the cursor from before the pull, so a caller that saves only that state
+        re-yields the batch on resume. After the wait the loop dispatches that
+        batch instead of pulling another.
+        """
+        collector = self.create_local_collector()
+        batches = [self.create_mock_batch(2), self.create_mock_batch(2)]
+        collector.dataloader = self._FakeStatefulLoader(batches)
+        collector.running = True
+        pauses = iter([True])
+        monkeypatch.setattr(
+            collector,
+            "_should_pause_for_generation_limits",
+            lambda: next(pauses, False),
+        )
+        processed = []
+        monkeypatch.setattr(collector, "_process_batch", processed.append)
+
+        collection_thread = threading.Thread(target=collector._collection_loop)
+        collection_thread.start()
+        deadline = time.monotonic() + 5
+        while collector._prepared_rollout is None:
+            assert time.monotonic() < deadline, "the loop did not prepare a batch"
+            time.sleep(0.01)
+
+        pending = collector._pending_batch
+        assert pending is batches[0]
+        assert collector._prepared_rollout[0] is pending
+        assert collector._prepared_rollout[1].size == 2 * 3
+        assert collector.get_dataloader_state() == {"pos": 0}
+        assert collector._live_dataloader_state() == {"pos": 1}
+        assert processed == []
+
+        collector._generation_limit_cleared.set()
+        collection_thread.join(timeout=5)
+
+        assert not collection_thread.is_alive()
+        assert processed == batches
+        assert collector.get_dataloader_state() == {"pos": 2}
 
     def test_get_checkpoint_dataloader_state_selects_frontier_snapshot(self):
         """The snapshot just at/below the frontier wins; misaligned falls back."""
@@ -3661,7 +3752,8 @@ class TestAsyncTrajectoryCollector:
         collector.master_config.grpo.async_grpo.max_trajectory_age_steps = 1
         collector.current_weight_version = 4
         collector.running = True
-        collector.dataloader = [{"batch": 0}]
+        # A real batch: the loop pulls and repeats it while it waits.
+        collector.dataloader = [self.create_mock_batch(size=1)]
         target_weight = 5
         collector._generating_targets.add(target_weight)
         collector._last_limit_warning_version = collector.current_weight_version
