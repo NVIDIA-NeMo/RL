@@ -58,7 +58,11 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     row_group_ids,
     split_meta_by_prompt_group,
 )
-from nemo_rl.algorithms.single_controller_utils.config import AdvantageConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AdvantageConfig,
+    ForestConfig,
+    TokenCaptureConfig,
+)
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     DebugWriterConfig,
     JsonDebugWriter,
@@ -125,6 +129,7 @@ def test_from_master_config_uses_typed_logger(
             log_full_train_data=log_full_train_data,
             debug_writer=DebugWriterConfig(target="json"),
         ),
+        token_capture=TokenCaptureConfig(),
     )
 
     config = AdvantageStageConfig.from_master_config(master_config)
@@ -812,6 +817,7 @@ def test_opd_global_baseline_pool_matches_full_batch() -> None:
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
+        token_capture=TokenCaptureConfig(),
     )
     config = AdvantageStageConfig.from_master_config(master_config)
     gaps = torch.tensor([1.0, 3.0, 5.0, 9.0, 11.0, 13.0]).repeat_interleave(GROUP_SIZE)
@@ -849,6 +855,7 @@ def test_ppo_pool_preserves_advantages_and_returns(normalize_advantages: bool) -
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
+        token_capture=TokenCaptureConfig(),
     )
     config = AdvantageStageConfig.from_master_config(master_config)
     rewards = torch.arange(NUM_GROUPS * GROUP_SIZE, dtype=torch.float32)
@@ -1778,3 +1785,36 @@ class TestAgentOverrides:
         metrics = outcome.sample_mask_metrics
         assert metrics["num_rows_without_agent_tag"] == NUM_GROUPS * GROUP_SIZE
         assert metrics[f"num_masked_seqs_by_overlong_filtering/{self.GRADED}"] == 0
+
+
+@pytest.mark.parametrize(
+    "forest,expected",
+    [
+        ({}, False),
+        ({"owner_failure_scope": "row"}, True),
+        ({"mask_uncontinued_roots": True}, True),
+    ],
+)
+def test_finalizer_masks_rows_follows_row_masking_options(
+    tmp_path: Path, forest: dict, expected: bool
+) -> None:
+    # Every Forest option that lets the finalizer mask single rows of a valid
+    # owner must set this flag, or those owners are voided whole.
+    master_config = SimpleNamespace(
+        grpo=GRPOConfig(num_generations_per_prompt=2),
+        ppo=None,
+        loss_fn=ClippedPGLossConfig(),
+        on_policy_distillation=None,
+        policy={"generation": {"top_k": None, "top_p": 1.0}},
+        logger=LoggerConfig(log_dir=str(tmp_path)),
+        token_capture=TokenCaptureConfig(
+            enabled=True, forest=ForestConfig(enabled=True, **forest)
+        ),
+        async_rl=SimpleNamespace(
+            log_full_train_data=False, debug_writer=DebugWriterConfig()
+        ),
+    )
+
+    config = AdvantageStageConfig.from_master_config(master_config)
+
+    assert config.finalizer_masks_rows is expected
