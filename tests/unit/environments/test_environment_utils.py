@@ -14,6 +14,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hydra.utils import get_object
 
 from nemo_rl.environments.utils import (
     ENV_REGISTRY,
@@ -56,6 +57,15 @@ def test_register_env_duplicate_raises_error():
         # Restore original registry state
         ENV_REGISTRY.clear()
         ENV_REGISTRY.update(original_registry)
+
+
+@pytest.mark.parametrize("env_name", sorted(ENV_REGISTRY))
+def test_registered_environment_actors_have_bounded_restarts(env_name):
+    """No environment actor restarts, or replays calls, without limit (-1)."""
+    actor_class = get_object(ENV_REGISTRY[env_name]["actor_class_fqn"])
+    metadata = actor_class.__ray_metadata__
+    assert metadata.max_restarts >= 0
+    assert metadata.max_task_retries >= 0
 
 
 class _FakeActorHandle:
