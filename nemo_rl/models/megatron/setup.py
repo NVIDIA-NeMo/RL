@@ -60,6 +60,7 @@ from megatron.bridge.training.setup import (
 )
 from megatron.bridge.training.state import GlobalState, TrainState
 from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
+from megatron.bridge.training.utils.checkpoint_utils import is_hf_checkpoint_dir
 from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
@@ -884,6 +885,14 @@ def _create_peft_warm_start_hook(
     return peft_warm_start_hook
 
 
+def _pretrained_checkpoint_exists(path: Optional[str]) -> bool:
+    """Whether ``path`` holds a Megatron checkpoint or a HuggingFace model directory.
+
+    Megatron-Bridge's ``load_checkpoint`` initializes the model from either.
+    """
+    return checkpoint_exists(path) or is_hf_checkpoint_dir(path)
+
+
 def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
     """Validate and setup model paths.
 
@@ -898,7 +907,8 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
           ``run_config.yaml``.  For ``megatron_lm`` format this is resolved to
           the specific iteration directory (via ``latest_checkpointed_iteration.txt``
           or by scanning ``iter_*`` subdirs if a root dir is provided, since the
-          bridge does not resolve iterations itself).  For the default HF path
+          bridge does not resolve iterations itself).  For ``hf`` format this
+          is the HuggingFace model directory itself.  For the default HF path
           this is the Megatron-Bridge cache directory.
         * ``pt_checkpoint_exists`` is ``True`` when the checkpoint at
           ``pretrained_path`` is already present and does not need to be
@@ -968,10 +978,20 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
                 )
             return hf_model_name, resolved, True
 
+        elif fmt == "hf":
+            path = pretrained_ckpt["path"]
+            if not is_hf_checkpoint_dir(path):
+                raise FileNotFoundError(
+                    f"pretrained_checkpoint.path={path!r} is not a HuggingFace model "
+                    "directory. For hf format, path must hold config.json and the "
+                    "model's safetensors or bin weights."
+                )
+            return hf_model_name, path, True
+
         else:
             raise ValueError(
                 f"Unknown pretrained_checkpoint format: {fmt!r}. "
-                "Expected 'megatron_bridge' or 'megatron_lm'."
+                "Expected 'megatron_bridge', 'megatron_lm' or 'hf'."
             )
 
     # Existing HF path: cfg["model_name"] is an HF model name or local HF checkpoint.
@@ -1021,7 +1041,8 @@ def setup_model_config(
         rank: Global rank (used in error messages).
         dtype: Training dtype.
         hf_model_name: HF model id (or local path).
-        pretrained_path: Path to the pretrained Megatron checkpoint.
+        pretrained_path: Path to the pretrained checkpoint (the HuggingFace
+            model directory for ``hf`` format).
         weights_path: Path to save/load training weights.
         optimizer_path: Path to the optimizer state (None if not resuming).
         skip_weight_load: This policy never loads the checkpoint (weights arrive via refit).
@@ -1030,7 +1051,7 @@ def setup_model_config(
     fmt = pretrained_ckpt["format"] if pretrained_ckpt is not None else None
     validate_router_replay_config(config)
 
-    derive_provider_from_hf = fmt == "megatron_lm" or (
+    derive_provider_from_hf = fmt in ("megatron_lm", "hf") or (
         skip_weight_load and fmt != "megatron_bridge"
     )
 
@@ -1038,10 +1059,17 @@ def setup_model_config(
         from transformers import AutoConfig
 
         hf_config_overrides = config.get("hf_config_overrides", {}) or {}
-        hf_cfg = AutoConfig.from_pretrained(
-            hf_model_name, trust_remote_code=True, **hf_config_overrides
-        )
-        bridge_obj = AutoBridge.from_hf_config(hf_cfg)
+        if fmt == "hf":
+            # Opened with its weights, as the HF -> Megatron conversion opens it: a
+            # model bridge may read the checkpoint's tensor names to build the provider.
+            bridge_obj = AutoBridge.from_hf_pretrained(
+                pretrained_path, trust_remote_code=True, **hf_config_overrides
+            )
+        else:
+            hf_cfg = AutoConfig.from_pretrained(
+                hf_model_name, trust_remote_code=True, **hf_config_overrides
+            )
+            bridge_obj = AutoBridge.from_hf_config(hf_cfg)
         model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
     else:
         # Locate the run_config.yaml.
@@ -1174,6 +1202,12 @@ def setup_model_config(
         and weights_path is None
         and optimizer_path is None
     )
+    if fmt == "hf" and load_main_params_from_ckpt:
+        raise ValueError(
+            "pretrained_checkpoint.format='hf' cannot start fp8_param training: the "
+            "optimizer main params would be read from a Megatron checkpoint's state "
+            "dict, which an HF directory does not have. Use the default HF conversion."
+        )
 
     # Create checkpoint configs. A refit-fed policy neither saves nor loads checkpoints.
     checkpoint_config = _create_checkpoint_config(
@@ -1183,6 +1217,9 @@ def setup_model_config(
         load_main_params_from_ckpt,
         ckpt_cfg=None if skip_weight_load else config["megatron_cfg"].get("checkpoint"),
     )
+    if fmt == "hf":
+        # The HF -> Megatron conversion opens the checkpoint with remote code too.
+        checkpoint_config.hf_trust_remote_code = True
 
     # Validate training configuration
     _validate_training_config(config, model_cfg)
@@ -2361,9 +2398,7 @@ def _create_draft_pre_wrap_hook(
         # policy weights before attaching the nested draft module.
         if preload_policy_from_pretrained:
             pretrained_checkpoint = megatron_cfg.checkpoint.pretrained_checkpoint
-            if pretrained_checkpoint is None or not checkpoint_exists(
-                pretrained_checkpoint
-            ):
+            if not _pretrained_checkpoint_exists(pretrained_checkpoint):
                 raise ValueError(
                     f"Invalid pretrained checkpoint directory found: {pretrained_checkpoint}"
                 )
@@ -2615,9 +2650,8 @@ def setup_model_and_optimizer(
         megatron_cfg.checkpoint.load is not None
         and checkpoint_exists(megatron_cfg.checkpoint.load)
     )
-    pretrained_checkpoint_exists = (
-        megatron_cfg.checkpoint.pretrained_checkpoint is not None
-        and checkpoint_exists(megatron_cfg.checkpoint.pretrained_checkpoint)
+    pretrained_checkpoint_exists = _pretrained_checkpoint_exists(
+        megatron_cfg.checkpoint.pretrained_checkpoint
     )
     preload_policy_from_pretrained_for_draft = (
         draft_enabled
@@ -2921,6 +2955,8 @@ def handle_model_import(
     * ``"megatron_lm"``: Megatron-Bridge can load torch_dist MLM checkpoints
       directly (the bridge falls back to extracting config from the state dict
       when ``run_config.yaml`` is absent), so no conversion is performed.
+    * ``"hf"``: Megatron-Bridge loads the HF weights into the training model;
+      no conversion is performed. Import hooks and spec overrides are rejected.
     * No ``pretrained_checkpoint`` (default): The HuggingFace model identified
       by ``hf_model_name`` is converted to Megatron-Bridge format (existing
       behaviour).
@@ -2948,12 +2984,22 @@ def handle_model_import(
             providers.
     """
     pretrained_ckpt = config.get("pretrained_checkpoint")
-    fmt = pretrained_ckpt["format"] if pretrained_ckpt is not None else "hf"
 
-    if fmt in ("megatron_bridge", "megatron_lm"):
-        # megatron_bridge: user-supplied checkpoint is already in bridge format.
-        # megatron_lm: bridge loads the checkpoint directly (no conversion needed).
-        # validate_model_paths() already confirmed both exist, so nothing to do.
+    if pretrained_ckpt is not None:
+        if pretrained_ckpt["format"] == "hf" and not (
+            model_post_wrap_hook is None
+            and transformer_layer_spec is None
+            and mamba_stack_spec is None
+        ):
+            # Only the conversion's model receives these; the training model
+            # would silently lack them (for example ModelOpt quantizers).
+            raise ValueError(
+                "pretrained_checkpoint.format='hf' cannot apply a model import "
+                "post-wrap hook or a layer/stack spec override. Remove "
+                "pretrained_checkpoint to convert the HF model with them."
+            )
+        # Megatron-Bridge loads each of these formats itself, and
+        # validate_model_paths() already confirmed the checkpoint exists.
         return
 
     force_reconvert = config["megatron_cfg"].get("force_reconvert_from_hf", False)
@@ -2962,7 +3008,7 @@ def handle_model_import(
         print(f"Checkpoint already exists at {pretrained_path}. Skipping import.")
         return
 
-    # fmt == "hf": convert from HuggingFace
+    # No pretrained_checkpoint: convert from HuggingFace.
     hf_config_overrides = config.get("hf_config_overrides", {}) or {}
     import_model_from_hf_name(
         hf_model_name,
@@ -2994,6 +3040,8 @@ def setup_reference_model_state(
         load=None,
         fully_parallel_load=True,
         load_rng=False,
+        # An HF pretrained directory opens as the policy's does.
+        hf_trust_remote_code=megatron_cfg.checkpoint.hf_trust_remote_code,
     )
 
     ref_ckpt_context = init_checkpointing_context(ref_checkpoint_config)
@@ -3094,10 +3142,8 @@ def setup_reference_model_state(
 
         # If use_peft, the pretrained checkpoint weights are already loaded inside of the pre_wrap_hook
         # so they only need to be loaded here if use_peft is False
-        should_load_checkpoint = (
-            not use_peft
-            and ref_checkpoint_config.pretrained_checkpoint is not None
-            and checkpoint_exists(ref_checkpoint_config.pretrained_checkpoint)
+        should_load_checkpoint = not use_peft and _pretrained_checkpoint_exists(
+            ref_checkpoint_config.pretrained_checkpoint
         )
 
         print("Loading the Reference Model")

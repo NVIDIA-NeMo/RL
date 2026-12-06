@@ -188,15 +188,20 @@ class PretrainedCheckpointConfig(TypedDict):
               The checkpoint must use the ``torch_dist`` format (i.e. contain a
               ``metadata.json`` file); the legacy ``torch`` format is not
               supported.
+            * For ``"hf"`` format: a local HuggingFace model directory
+              (``config.json`` and safetensors or ``.bin`` weights).
 
         format: Checkpoint format.  Use ``"megatron_bridge"`` for checkpoints
-            saved by megatron-bridge (e.g. produced by a prior NeMo-RL run) and
-            ``"megatron_lm"`` for checkpoints saved by upstream Megatron-LM.
+            saved by megatron-bridge (e.g. produced by a prior NeMo-RL run),
+            ``"megatron_lm"`` for checkpoints saved by upstream Megatron-LM, and
+            ``"hf"`` to load HuggingFace weights straight into the training model
+            through Megatron-Bridge's HF pretrained load, without converting them
+            to a Megatron checkpoint first.
 
     """
 
     path: str
-    format: Literal["megatron_bridge", "megatron_lm"]
+    format: Literal["megatron_bridge", "megatron_lm", "hf"]
 
 
 class CheckpointingConfig(BaseModel, extra="allow"):
