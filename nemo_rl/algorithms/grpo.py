@@ -182,6 +182,7 @@ from nemo_rl.telemetry.vocabulary import INIT_TOTAL_CATEGORY, WORKER_GROUP_ENV
 from nemo_rl.utils.checkpoint import (
     CheckpointingConfig,
     CheckpointManager,
+    PathLike,
 )
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import (
@@ -343,6 +344,16 @@ class AsyncGRPOConfig(BaseModel, extra="allow"):
     in_flight_weight_updates: bool = False
     # Recomputes the KV cache after weight updates.
     recompute_kv_cache_after_weight_updates: bool = True
+    # With policy.megatron_cfg.checkpoint.async_save only. Instead of a background
+    # thread whose blocking finalize holds the policy workers until an async
+    # checkpoint's write lands, finalize it at a later step boundary once every
+    # rank's write is done, so the write overlaps training. tmp_step_N is renamed
+    # to step_N after that finalize; the next save and training exit still finalize
+    # blocking. Cost: until the finalize, only tmp_step_N exists and resume ignores
+    # it, so a crash in that window resumes from the previous checkpoint, and so
+    # does a run that fails while the save is pending. Requires non-colocated
+    # generation.
+    defer_async_checkpoint_finalize: bool = False
 
 
 class RewardPenaltyTokenIdsConfig(BaseModel, extra="allow"):
@@ -847,6 +858,40 @@ def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
         )
 
 
+def _validate_deferred_async_checkpoint_finalize(master_config: MasterConfig) -> None:
+    """Reject grpo.async_grpo.defer_async_checkpoint_finalize where it cannot apply.
+
+    It defers the finalize of a Megatron async policy save, and the step boundary
+    that finalizes it runs collectives on the policy workers, which colocated
+    generation shares.
+    """
+    async_grpo_config = master_config.grpo.async_grpo
+    if not (
+        async_grpo_config is not None
+        and async_grpo_config.enabled
+        and async_grpo_config.defer_async_checkpoint_finalize
+    ):
+        return
+    megatron_cfg = master_config.policy.get("megatron_cfg")
+    megatron_checkpoint_cfg = (
+        megatron_cfg.get("checkpoint")
+        if megatron_cfg is not None and megatron_cfg["enabled"]
+        else None
+    )
+    if megatron_checkpoint_cfg is None or not megatron_checkpoint_cfg.get("async_save"):
+        raise ValueError(
+            "grpo.async_grpo.defer_async_checkpoint_finalize requires the Megatron "
+            "policy backend with policy.megatron_cfg.checkpoint.async_save=true."
+        )
+    if master_config.policy["generation"]["colocated"]["enabled"]:
+        raise ValueError(
+            "grpo.async_grpo.defer_async_checkpoint_finalize requires non-colocated "
+            "generation (policy.generation.colocated.enabled=false): the step "
+            "boundary finalizes the save with collectives on the policy workers, "
+            "which colocated generation shares."
+        )
+
+
 def _validate_multimodal_dedup_capability(master_config: MasterConfig) -> None:
     """Reject configurations whose media transfer path is not qualified."""
     if not master_config.grpo.deduplicate_multimodal_data:
@@ -997,6 +1042,7 @@ def setup(
 
     _validate_multimodal_dedup_capability(master_config)
     _validate_seq_logprob_error_in_loss(master_config)
+    _validate_deferred_async_checkpoint_finalize(master_config)
     enable_nemo_gym = should_use_nemo_gym(master_config)
 
     _validate_val_sampling(master_config)
@@ -3274,6 +3320,76 @@ def _write_latest_checkpoint_status(
         json.dump(status, f)
 
 
+class _DeferredAsyncSave:
+    """The async policy save grpo.async_grpo.defer_async_checkpoint_finalize keeps pending.
+
+    A Megatron policy worker is an async Ray actor, which runs its synchronous
+    finalize_async_save on the actor's event loop: called right after the save, as
+    begin_finalization's wait_fn, it holds back the next step's policy calls until
+    the write lands. A deferred save is finalized between steps instead, where no
+    policy-worker call is open: at each step boundary once every rank's write is
+    done, at the next save, and when the loop ends. Finalization runs collectives on
+    the training communicator, so it stays on the step boundaries rather than in a
+    background thread. tmp_step_N becomes step_N only after it.
+    """
+
+    def __init__(
+        self, policy: ColocatablePolicyInterface, checkpointer: CheckpointManager
+    ) -> None:
+        self._policy = policy
+        self._checkpointer = checkpointer
+        self._pending: Optional[tuple[PathLike, int]] = None
+
+    @property
+    def pending(self) -> bool:
+        """Whether a save is waiting to be finalized and published."""
+        return self._pending is not None
+
+    def defer(self, checkpoint_path: PathLike, step: int) -> None:
+        """Keep the save of ``step``, still being written, pending."""
+        self._pending = (checkpoint_path, step)
+
+    def finish(self, *, blocking: bool) -> None:
+        """Finalize the pending save on every policy worker and publish it.
+
+        With ``blocking`` this waits for the write. Without it, a poll finalizes the
+        save only once every rank's write is done and otherwise leaves it pending,
+        so the write overlaps training. The save is taken off before the finalize:
+        a finalize or poll that raises leaves it unpublished, and no later call
+        finalizes it again, since a failed finalize leaves no write to wait for and
+        a second one would publish the failed write.
+        """
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        if blocking:
+            self._policy.finalize_async_save()
+        elif not self._policy.poll_async_save():
+            self._pending = pending
+            return
+        checkpoint_path, step = pending
+        self._checkpointer.begin_finalization(checkpoint_path)
+        _write_latest_checkpoint_status(self._checkpointer, last_checkpoint_step=step)
+
+    def discard_after_failure(self) -> None:
+        """Leave the pending save of a failed loop unpublished.
+
+        The failure may come from a finalize elsewhere (a refit, an offload) that
+        already took the write's error; a finalize here would then find no write
+        and publish the failed one. A failure inside a policy call can also leave
+        the other policy ranks in that call's collectives, where a finalize would
+        wait for the collective timeout. tmp_step_N stays, and a resume starts from
+        the previous published checkpoint.
+        """
+        if self._pending is not None:
+            print(
+                f"Async checkpoint of step {self._pending[1]} left unpublished: "
+                "training failed while it was pending.",
+                flush=True,
+            )
+        self._pending = None
+
+
 def _get_effort_config(master_config: MasterConfig) -> Optional[EffortLevelsConfig]:
     """Return the effort-levels reward-shaping config from env.nemo_gym, if set."""
     return get_effort_config(master_config.env)
@@ -5521,6 +5637,10 @@ def async_grpo_train(
         "Importance sampling correction must be enabled for async GRPO for good convergence due to off-policy samples!"
     )
     max_generation_failures = master_config.grpo.async_grpo.max_generation_failures
+    defer_checkpoint_finalize = (
+        master_config.grpo.async_grpo.defer_async_checkpoint_finalize
+    )
+    deferred_save = _DeferredAsyncSave(policy, checkpointer)
 
     if master_config.grpo.async_grpo.max_trajectory_age_steps > 1:
         if not master_config.grpo.async_grpo.in_flight_weight_updates:
@@ -5978,6 +6098,11 @@ def async_grpo_train(
                     tracer=_tracer,
                 ),
             ):
+                if deferred_save.pending:
+                    # Before this step's first policy-worker call, so the finalize
+                    # collectives run at the same point on every rank.
+                    with timer.time("checkpoint_finalize"):
+                        deferred_save.finish(blocking=False)
                 num_mask_sample_filtered = 0
                 sample_mask_metrics: dict[str, int] = {}
 
@@ -6746,6 +6871,7 @@ def async_grpo_train(
                     ):
                         # Finalize the previous (possibly async) checkpoint before
                         # starting a new one. No-op with sync save / nothing pending.
+                        deferred_save.finish(blocking=True)
                         checkpointer.finalize_pending()
 
                         print(f"Saving checkpoint for step {step + 1}...")
@@ -6813,18 +6939,24 @@ def async_grpo_train(
                             os.path.join(checkpoint_path, "rollouts.pt"),
                         )
 
-                        # Defer the directory rename until any async write
-                        # completes; flushed at the next save or on training exit.
-                        checkpointer.begin_finalization(
-                            checkpoint_path,
-                            wait_fn=policy.finalize_async_save,
-                        )
+                        if defer_checkpoint_finalize:
+                            # Keep last: published at a later step boundary once
+                            # every rank's write is done, and a later write into
+                            # checkpoint_path would race the rename.
+                            deferred_save.defer(checkpoint_path, step + 1)
+                        else:
+                            # Defer the directory rename until any async write
+                            # completes; flushed at the next save or on training exit.
+                            checkpointer.begin_finalization(
+                                checkpoint_path,
+                                wait_fn=policy.finalize_async_save,
+                            )
 
-                        # Record last-successful-checkpoint time/step for external
-                        # monitoring (see _write_latest_checkpoint_status).
-                        _write_latest_checkpoint_status(
-                            checkpointer, last_checkpoint_step=step + 1
-                        )
+                            # Record last-successful-checkpoint time/step for external
+                            # monitoring (see _write_latest_checkpoint_status).
+                            _write_latest_checkpoint_status(
+                                checkpointer, last_checkpoint_step=step + 1
+                            )
 
                     # On save-bound steps, engine stayed asleep after training;
                     # wake it unless the loop exits right below (last step, timeout, early stop),
@@ -6991,13 +7123,16 @@ def async_grpo_train(
             timer.reset()
             step += 1
             if early_stop_message is not None:
+                deferred_save.finish(blocking=True)
                 checkpointer.shutdown()
                 return
             if should_save_by_timeout:
+                deferred_save.finish(blocking=True)
                 checkpointer.shutdown()
                 print("Timeout has been reached, stopping training early", flush=True)
                 return
             if step >= max_num_steps:
+                deferred_save.finish(blocking=True)
                 checkpointer.shutdown()
                 print(
                     "Effective max number of steps has been reached, stopping training",
@@ -7010,6 +7145,7 @@ def async_grpo_train(
         import traceback
 
         traceback.print_exc()
+        deferred_save.discard_after_failure()
         raise
 
     finally:
