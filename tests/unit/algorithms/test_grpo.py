@@ -2439,12 +2439,20 @@ def test_async_checkpoint_persists_lowered_cut_not_trained_frontier(
 
 
 def _run_async_grpo_recording_checkpoint_events(
-    mock_grpo_components, tmp_path, *, defer, poll_results, train_side_effect=None
+    mock_grpo_components,
+    tmp_path,
+    *,
+    defer,
+    poll_results,
+    train_side_effect=None,
+    early_exit=None,
 ):
     """Run three async GRPO steps that each save; record saves and finalizes in order.
 
-    Returns the events: ``("save", N)``, ``"poll"``, ``"finalize"`` (blocking) and
-    ``("publish", N, wait_fn)`` for each ``begin_finalization``.
+    ``early_exit`` ("timeout" or "early_stop") ends the run at step 2 instead, with
+    the save that exit makes. Returns the events: ``("save", N)``, ``"poll"``,
+    ``"finalize"`` (blocking) and ``("publish", N, wait_fn)`` for each
+    ``begin_finalization``.
     """
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.max_num_steps = 3
@@ -2457,6 +2465,10 @@ def _run_async_grpo_recording_checkpoint_events(
     master_config.checkpointing.enabled = True
     master_config.checkpointing.save_period = 1
     master_config.checkpointing.metric_name = None
+    if early_exit == "early_stop":
+        master_config.grpo.val_period = 2
+        master_config.grpo.stop_at_validation_metric = "accuracy"
+        master_config.grpo.stop_at_validation_threshold = 0.5
     policy = mock_grpo_components["policy"]
     checkpointer = mock_grpo_components["checkpointer"]
     checkpointer.checkpoint_dir = tmp_path
@@ -2485,11 +2497,26 @@ def _run_async_grpo_recording_checkpoint_events(
         policy.train.side_effect = train_side_effect
 
     mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
-    with (
-        mock_async_grpo_infrastructure(mock_batch, {"mean_gen_tokens_per_sample": 2.0}),
-        _patched_logprob_phase(policy),
-        patch("nemo_rl.algorithms.grpo.torch.save"),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(
+            mock_async_grpo_infrastructure(
+                mock_batch, {"mean_gen_tokens_per_sample": 2.0}
+            )
+        )
+        stack.enter_context(_patched_logprob_phase(policy))
+        stack.enter_context(patch("nemo_rl.algorithms.grpo.torch.save"))
+        if early_exit == "timeout":
+            timeout_class = stack.enter_context(
+                patch("nemo_rl.algorithms.grpo.TimeoutChecker")
+            )
+            timeout_class.return_value.check_save.side_effect = [False, True]
+        elif early_exit == "early_stop":
+            stack.enter_context(
+                patch(
+                    "nemo_rl.algorithms.grpo.validate",
+                    return_value=({"accuracy": 0.75}, {}),
+                )
+            )
         async_grpo_train(
             policy,
             _mock_policy_generation(),
@@ -2538,6 +2565,35 @@ def test_async_grpo_deferred_finalize_publishes_at_step_boundaries(
         ("publish", 3, None),
     ]
     assert _last_checkpoint_status_step(tmp_path) == 3
+
+
+@pytest.mark.parametrize("early_exit", ["timeout", "early_stop"])
+def test_async_grpo_early_exit_publishes_the_deferred_save(
+    mock_grpo_components, tmp_path, early_exit
+):
+    """A timeout or early stop finalizes the save it just made, blocking, before it returns.
+
+    The finally block's checkpointer.shutdown() never sees a deferred save, so a
+    missing finalize here would leave the exit's checkpoint as tmp_step_N.
+    """
+    events = _run_async_grpo_recording_checkpoint_events(
+        mock_grpo_components,
+        tmp_path,
+        defer=True,
+        poll_results=[False],
+        early_exit=early_exit,
+    )
+
+    assert events == [
+        ("save", 1),
+        "poll",
+        "finalize",
+        ("publish", 1, None),
+        ("save", 2),
+        "finalize",
+        ("publish", 2, None),
+    ]
+    assert _last_checkpoint_status_step(tmp_path) == 2
 
 
 def test_async_grpo_without_deferral_finalizes_each_save_right_away(
