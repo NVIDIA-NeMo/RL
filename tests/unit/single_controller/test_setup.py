@@ -111,6 +111,7 @@ from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
+from nemo_rl.experience.mask_sample_rules import MaskSampleRule
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
@@ -1791,6 +1792,37 @@ class TestSetup:
         assert setup_kwargs["media_family"] == "omni"
         assert setup_kwargs["generation_prefix_cuts_enabled"] is True
 
+    def test_setup_forwards_prefix_writers_to_the_workers(
+        self, tmp_path: Path, patched_factories
+    ):
+        mc = _make_master_config(colocated=False, backend="vllm")
+        mc.checkpointing.checkpoint_dir = str(tmp_path / "checkpoints")
+        mc.checkpointing.enabled = True
+        mc.checkpointing.save_data_plane = True
+        mc.checkpointing.save_period = 1
+        mc.policy["generation"].update(
+            {
+                "model_name": "test-model",
+                "stop_strings": None,
+                "stop_token_ids": None,
+                "top_k": None,
+                "vllm_cfg": {"async_engine": True},
+            }
+        )
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = RecoveryTargetLevel.PREFIX
+        mc.rollout_recovery.prefix_writers = 3
+        mc.rollout_checkpointing = RolloutCheckpointConfig(
+            snapshot_attempt_interval_s=1.0
+        )
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+
+        with _patched_gym_token_capture([MagicMock(name="finalizer")]):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        generation, _ = patched_factories["_build_generation"].return_value
+        assert generation.setup_token_capture.call_args.kwargs["prefix_writers"] == 3
+
     def test_disabled_periodic_checkpointing_ignores_existing_snapshots(
         self,
         tmp_path: Path,
@@ -2174,6 +2206,16 @@ class TestSetup:
                 "defer_routed_experts_to_policy requires",
             ),
             (
+                "prefix_writers_without_prefix_recovery",
+                ValueError,
+                "prefix_writers > 1 applies only",
+            ),
+            (
+                "prefix_writers_on_local_data_plane",
+                ValueError,
+                "prefix_writers > 1 applies only.*data_plane.impl='local'",
+            ),
+            (
                 "deferred_routes_on_automodel_policy",
                 NotImplementedError,
                 "only wired for the Megatron",
@@ -2202,7 +2244,11 @@ class TestSetup:
         match: str,
         patched_factories,
     ):
-        use_gym = invalid_case in ("megatron_deferred_routes", "gym_on_sglang")
+        use_gym = invalid_case in (
+            "megatron_deferred_routes",
+            "gym_on_sglang",
+            "prefix_writers_on_local_data_plane",
+        )
         if invalid_case == "min_groups":
             mc = _make_master_config()
             mc.async_rl.min_groups_for_streaming_train = 5
@@ -2215,6 +2261,22 @@ class TestSetup:
         elif invalid_case == "deferred_routes_without_capture":
             mc = _make_master_config()
             mc.token_capture.defer_routed_experts_to_policy = True
+        elif invalid_case == "prefix_writers_without_prefix_recovery":
+            mc = _make_master_config()
+            mc.rollout_recovery.prefix_writers = 2
+        elif invalid_case == "prefix_writers_on_local_data_plane":
+            mc = _make_master_config(env={"should_use_nemo_gym": True})
+            mc.policy["generation"]["vllm_cfg"] = {
+                "async_engine": True,
+                "expose_http_server": True,
+            }
+            mc.token_capture.enabled = True
+            mc.rollout_recovery.target_level = RecoveryTargetLevel.PREFIX
+            mc.rollout_checkpointing = RolloutCheckpointConfig(
+                snapshot_attempt_interval_s=1.0
+            )
+            mc.data_plane["impl"] = "local"
+            mc.rollout_recovery.prefix_writers = 2
         elif invalid_case == "deferred_routes_on_automodel_policy":
             mc = _make_master_config()
             mc.token_capture.enabled = True
@@ -2424,6 +2486,40 @@ class TestSetup:
         _, call_kwargs = mock_rollout_manager.call_args
         assert call_kwargs["effort_config"] == EffortLevelsConfig(
             low_weight=1.0, low_penalty=2.0, low_ub=500, low_string="<budget>"
+        )
+
+    def test_mask_sample_rules_reach_the_rollout_manager(self, patched_factories):
+        """env.mask_sample_rules is parsed into RolloutManager's kwarg."""
+        mc = _make_master_config(
+            env={
+                "mask_sample_rules": [
+                    {"field": "evaluation_completed", "equals": False}
+                ]
+            }
+        )
+
+        mc.policy["generation"]["model_name"] = "test-model"
+        patched_factories["setup_response_data"].return_value = (
+            list(range(8)),
+            None,
+        )
+
+        with (
+            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
+            patch.object(
+                sc_setup_mod, "build_nemo_gym_actors", return_value=MagicMock()
+            ),
+            patch.object(sc_setup_mod, "RolloutManager") as mock_rollout_manager,
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        _, call_kwargs = mock_rollout_manager.call_args
+        assert call_kwargs["mask_sample_rules"] == (
+            MaskSampleRule(
+                name="evaluation_completed",
+                field="evaluation_completed",
+                equals=False,
+            ),
         )
 
     @pytest.mark.parametrize("policy", ["exclude_infra", "include", "exclude"])
@@ -3485,6 +3581,7 @@ class TestSetup:
         )
         assert setup_kwargs["prefix_write_max_rows"] == 17
         assert setup_kwargs["prefix_write_max_tokens"] == 4096
+        assert setup_kwargs["prefix_writers"] == 1
         assert setup_kwargs["prefix_read_max_rows"] == 5
 
     @pytest.mark.parametrize("with_overrides", [False, True])
@@ -4175,6 +4272,22 @@ class TestSetup:
         assert finalizer_config.router_replay_enabled is True
         assert finalizer_config.defer_routed_experts_to_policy is False
         assert actor_args.tq_buffer._require_routed_experts is True
+
+    def test_mask_sample_rules_require_nemo_gym(self, patched_factories):
+        """env.mask_sample_rules read Gym response fields; the native path must refuse them."""
+        mc = _make_master_config(
+            env={
+                "mask_sample_rules": [
+                    {"field": "evaluation_completed", "equals": False}
+                ]
+            }
+        )
+        with (
+            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=False),
+            pytest.raises(ValueError, match="mask_sample_rules"),
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        patched_factories["_build_clusters"].assert_not_called()
 
     @pytest.mark.parametrize("backend", ["sglang"])
     def test_nemo_gym_rejects_non_vllm_backend(self, patched_factories, backend):

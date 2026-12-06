@@ -136,6 +136,7 @@ from nemo_rl.environments.nemo_gym import (
     validate_dataset_agent_coverage,
     validate_policy_failure_kinds,
 )
+from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
 from nemo_rl.experience.rollout_manager import (
     RolloutManager,
     RolloutRetryPolicy,
@@ -1703,6 +1704,19 @@ def setup_single_controller(
             "token_capture.defer_routed_experts_to_policy requires "
             "policy.router_replay.enabled=true"
         )
+    if master_config.rollout_recovery.prefix_writers > 1 and not (
+        generation_prefix_cuts_enabled
+        and dp_config is not None
+        and dp_config["impl"] == "transfer_queue"
+    ):
+        raise ValueError(
+            "rollout_recovery.prefix_writers > 1 applies only to "
+            "rollout_recovery.target_level='prefix' with "
+            "data_plane.impl='transfer_queue'; elsewhere no writer actor runs. Got "
+            f"prefix_writers={master_config.rollout_recovery.prefix_writers}, "
+            f"target_level={master_config.rollout_recovery.target_level.value!r}, "
+            f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
+        )
     if snapshots_enabled:
         if not master_config.checkpointing.enabled:
             raise ValueError(
@@ -1956,6 +1970,14 @@ def setup_single_controller(
     # ==========================
     # TODO: add validate dataset wiring.
     use_nemo_gym = should_use_nemo_gym(master_config)
+    mask_sample_rules = parse_mask_sample_rules(master_config.env)
+    if mask_sample_rules and not use_nemo_gym:
+        # The rules read fields of the NeMo-Gym response; the native rollout
+        # path has none, so they would silently mask nothing.
+        raise ValueError(
+            "env.mask_sample_rules requires the NeMo-Gym rollout path "
+            "(env.should_use_nemo_gym=true)."
+        )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
     if use_nemo_gym and generation_config["backend"] not in ("vllm", "megatron"):
@@ -2757,6 +2779,7 @@ def setup_single_controller(
             prefix_write_max_tokens=(
                 master_config.rollout_recovery.prefix_write_max_tokens
             ),
+            prefix_writers=master_config.rollout_recovery.prefix_writers,
             prefix_read_max_rows=master_config.rollout_recovery.prefix_read_max_rows,
         )
         if capture_media and media_columns is None:
@@ -2947,6 +2970,7 @@ def setup_single_controller(
         generation_config=generation_config,
         use_nemo_gym=use_nemo_gym,
         mask_env_flagged_samples=should_mask_flagged_samples(master_config.env),
+        mask_sample_rules=mask_sample_rules,
         policy_failure_kinds=policy_failure_kinds,
         log_full_result_tables=should_log_nemo_gym_full_result_tables(
             wandb_enabled=master_config.logger.wandb_enabled,

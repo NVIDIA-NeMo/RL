@@ -333,6 +333,35 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
 
 
 @pytest.mark.parametrize(
+    ("rules", "expected"),
+    [
+        (None, ()),
+        (
+            [{"field": "response.metadata.ng_termination_reason", "equals": "x"}],
+            ("response.metadata.ng_termination_reason",),
+        ),
+    ],
+)
+def test_build_nemo_gym_config_carries_the_mask_rule_fields(
+    detected_uv_dirs, rules, expected
+):
+    env_configs = _env_configs()
+    if rules is not None:
+        env_configs["mask_sample_rules"] = rules
+
+    cfg = build_nemo_gym_config(
+        env_configs,
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+    assert cfg["mask_sample_rule_fields"] == expected
+
+
+@pytest.mark.parametrize(
     ("configured", "expected"),
     [
         ({}, ("/opt/nemo-gym/.uv-cache", "/opt/nemo-gym/venvs")),
@@ -422,6 +451,9 @@ def _stub_gym_spinup(run_helper):
     cli.RunHelper = lambda: run_helper
     config = types.ModuleType("nemo_gym.config")
     config.MODEL_CALL_SAMPLING_BLOCK = "model_call_sampling"
+    # Gym keeps the head server on the port RL picked (5000 below).
+    global_config = types.ModuleType("nemo_gym.global_config")
+    global_config.get_global_config_dict = lambda: {"head_server": {"port": 5000}}
     rollout_collection = types.ModuleType("nemo_gym.rollout_collection")
     rollout_collection.RolloutCollectionHelper = MagicMock
     server_utils = types.ModuleType("nemo_gym.server_utils")
@@ -435,6 +467,7 @@ def _stub_gym_spinup(run_helper):
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
                 "nemo_gym.config": config,
+                "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,
                 "nemo_gym.server_utils": server_utils,
             },
