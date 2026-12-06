@@ -1,0 +1,10 @@
+defaults: ./ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest.yaml
+value:
+  max_total_sequence_length: ${add:${policy.max_total_sequence_length}, 384}
+  privileged_value:
+    enabled: true
+    max_total_tokens: 128
+logger:
+  log_dir: logs/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged
+  wandb:
+    name: ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged
