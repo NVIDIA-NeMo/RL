@@ -51,8 +51,9 @@ import_mbridge_builder_checkpoint() {
     if [[ "${NEMO_RL_PY_EXECUTABLES_SYSTEM:-0}" == "1" ]]; then
         mcore_python=(uv run --no-sync python)
     else
-        local mcore_venv_root="${NEMO_RL_VENV_DIR:-${PROJECT_ROOT}/venvs}"
-        local mcore_python_bin="${mcore_venv_root}/nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker/bin/python"
+        # Match the creator: unset uses the default; empty means the current directory.
+        local mcore_venv_root="${NEMO_RL_VENV_DIR-${PROJECT_ROOT}/venvs}"
+        local mcore_python_bin="${mcore_venv_root:-.}/nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker/bin/python"
         if [[ ! -x "${mcore_python_bin}" ]]; then
             uv run --no-sync nemo_rl/utils/prefetch_venvs.py MegatronPolicyWorker
         fi
