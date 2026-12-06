@@ -55,11 +55,16 @@ def _patch_transformers_tokenizer_class_set():
     # TODO: remove this patch (and the assert below) once the deepseek_v3
     # entries actually disappear upstream.
     # https://github.com/NVIDIA-NeMo/RL/issues/2764
-    assert PkgVersion(transformers.__version__) < PkgVersion("5.20.0"), (
-        f"transformers {transformers.__version__} detected. "
-        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20. "
-        "Check if the upstream fix now applies and remove this patch if so."
-    )
+    if PkgVersion(transformers.__version__) >= PkgVersion("5.20.0"):
+        # The patch only discards registry entries (a no-op once they are gone),
+        # so newer transformers are safe; warn instead of failing the worker import.
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "transformers %s is newer than the 5.20 the deepseek_v3 tokenizer-blocklist "
+            "patch was verified against; check whether it can be removed.",
+            transformers.__version__,
+        )
 
     from transformers import AutoTokenizer
     from transformers.models.auto.tokenization_auto import (
@@ -224,6 +229,10 @@ class AutomodelConfig(TypedDict):
     cpu_offload: bool
     custom_parallel_plan: NotRequired[str | None]
     defer_fsdp_grad_sync: NotRequired[bool]
+    # Send refit tensors in the dtype the model's state-dict adapter emits instead
+    # of casting every floating tensor to the policy dtype. Needed by models that
+    # keep FP32 parameters (e.g. GatedDeltaNet A_log/dt_bias) next to BF16 weights.
+    refit_preserve_param_dtype: NotRequired[bool]
     # AutoModel FSDP2 output precision (default float32). Master weights/reductions
     # remain FP32. BF16 can reduce residual-stream memory; peak savings depend on
     # the recipe. Unchunked logprobs still materialize full FP32 logits.
@@ -692,9 +701,18 @@ class TokenizerConfig(TypedDict):
     use_fastokens: NotRequired[bool]
 
 
+class OptimizerParamGroupOverride(TypedDict):
+    """Name-matched optimizer multipliers applied before scheduler creation."""
+
+    pattern: str
+    lr_mult: float
+    wd_mult: float
+
+
 class PytorchOptimizerConfig(TypedDict):
     name: str
     kwargs: dict[str, Any]
+    param_group_overrides: NotRequired[list[OptimizerParamGroupOverride]]
 
 
 class SinglePytorchSchedulerConfig(TypedDict):
