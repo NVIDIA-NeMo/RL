@@ -54,7 +54,12 @@ fi
 export OSWORLD_RECIPE="${OSWORLD_RECIPE:-molt-b8k8-checkpoint}"
 export OSWORLD_SANDBOX_PROVIDER="${OSWORLD_SANDBOX_PROVIDER:-opensandbox}"
 case "$OSWORLD_RECIPE" in
-  molt-b8k8-checkpoint) ;;
+  molt-b8k8-checkpoint)
+    if [[ "$OSWORLD_DRIVER_SCRIPT" == "driver.sh" && "$OSWORLD_SANDBOX_PROVIDER" != "opensandbox" ]]; then
+      echo "$OSWORLD_RECIPE requires OSWORLD_SANDBOX_PROVIDER=opensandbox for training" >&2
+      exit 2
+    fi
+    ;;
   flashreinforce-b32n4)
     if [[ "$OSWORLD_SANDBOX_PROVIDER" != "agentenv" ]]; then
       echo "$OSWORLD_RECIPE requires OSWORLD_SANDBOX_PROVIDER=agentenv" >&2
@@ -100,9 +105,6 @@ esac
 if [[ "$OSWORLD_RECIPE" == "flashreinforce-b32n4" ]]; then
   required_vars+=(
     OSWORLD_RLVR_FUNCTIONS_ROOT
-    OSWORLD_CANONICAL_HARNESS_ROOT
-    OSWORLD_CANONICAL_AGENT_SHA256
-    OSWORLD_CANONICAL_FEEDBACK_SHA256
     OSWORLD_EVALUATOR_TOOLS_ROOT
   )
 fi
