@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+import nemo_rl.algorithms.ppo as ppo_mod
 from nemo_rl.algorithms.advantage_estimator import (
     GAEConfig,
     GeneralizedAdvantageEstimator,
@@ -2410,9 +2411,29 @@ def test_ppo_setup_warm_start_takes_weights_but_not_the_seeds_optimizer(
     assert value_kwargs["optimizer_path"] is None
 
 
-def test_colocated_setup_keeps_single_cluster_and_skips_collective(monkeypatch):
+def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> None:
+    config = ppo_mod.MasterConfig.model_construct(
+        policy={"generation": None},
+        value={},
+        env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
+    )
+    with (
+        patch.object(ppo_mod, "Logger") as logger,
+        patch.object(ppo_mod, "RayVirtualCluster") as cluster,
+    ):
+        with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+            ppo_mod.setup(config, MagicMock(), MagicMock(), None)
+        logger.assert_not_called()
+        cluster.assert_not_called()
+
+
+@pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
+def test_colocated_setup_keeps_single_cluster_and_skips_collective(
+    monkeypatch, env_config
+):
     """The default colocated setup remains unchanged by the cluster split."""
     config = _make_noncolocated_setup_config()
+    config.env = env_config
     config.policy["generation"]["colocated"] = {
         "enabled": True,
         "resources": {"num_nodes": None, "gpus_per_node": None},
