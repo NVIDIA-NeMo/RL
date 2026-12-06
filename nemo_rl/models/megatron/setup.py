@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional, TypeVar, cast
 
 import torch
 import yaml
+from hydra.utils import get_class, get_method
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.model_provider import ModelProviderMixin, get_model
 from megatron.bridge.peft.lora import LoRA
@@ -44,6 +45,7 @@ from megatron.bridge.training.config import (
     DistributedInitConfig,
     LoggerConfig,
     OptimizerConfig,
+    OptimizerConfigOverrideProvider,
     SchedulerConfig,
     TokenizerConfig,
     TrainingConfig,
@@ -2090,6 +2092,15 @@ def _validate_optimizer_config(config: PolicyConfig) -> None:
         raise ValueError(
             "overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True"
         )
+    if (
+        config["megatron_cfg"].get("optimizer_config_override_provider") is not None
+        and build_draft_optimizer_override_provider(config.get("draft")) is not None
+    ):
+        raise ValueError(
+            "policy.megatron_cfg.optimizer_config_override_provider cannot be combined "
+            "with a draft model that has its own optimizer (policy.draft.optimizer): "
+            "both set the per-parameter optimizer overrides."
+        )
 
 
 def _validate_chunking_config(config: PolicyConfig) -> None:
@@ -2245,6 +2256,36 @@ def _validate_dtype_config(
         )
 
 
+def _optimizer_config_class(megatron_cfg: Mapping[str, Any]) -> type[OptimizerConfig]:
+    """The OptimizerConfig subclass `optimizer_config_class` names, or OptimizerConfig."""
+    path = megatron_cfg.get("optimizer_config_class")
+    if path is None:
+        return OptimizerConfig
+    config_class = get_class(path)
+    if not issubclass(config_class, OptimizerConfig):
+        raise TypeError(
+            f"policy.megatron_cfg.optimizer_config_class {path!r} is not a subclass "
+            "of megatron.bridge.training.config.OptimizerConfig."
+        )
+    return config_class
+
+
+def _optimizer_config_override_provider(
+    policy_cfg: PolicyConfig,
+) -> Optional[OptimizerConfigOverrideProvider]:
+    """The provider of the per-parameter optimizer overrides, or None for Bridge's default."""
+    path = policy_cfg["megatron_cfg"].get("optimizer_config_override_provider")
+    if path is None:
+        return build_draft_optimizer_override_provider(policy_cfg.get("draft"))
+    provider_class = get_class(path)
+    if not issubclass(provider_class, OptimizerConfigOverrideProvider):
+        raise TypeError(
+            f"policy.megatron_cfg.optimizer_config_override_provider {path!r} is not a "
+            "subclass of megatron.bridge.training.config.OptimizerConfigOverrideProvider."
+        )
+    return provider_class()
+
+
 def _create_megatron_config(
     model_cfg: Any,
     checkpoint_config: CheckpointConfig,
@@ -2311,7 +2352,7 @@ def _create_megatron_config(
             global_batch_size=config["train_global_batch_size"],  # ignored
             train_iters=config["megatron_cfg"]["train_iters"],
         ),
-        optimizer=OptimizerConfig(**optimizer_kwargs),
+        optimizer=_optimizer_config_class(config["megatron_cfg"])(**optimizer_kwargs),
         ddp=DistributedDataParallelConfig(
             check_for_nan_in_grad=True,
             grad_reduce_in_fp32=config["megatron_cfg"][
@@ -2790,6 +2831,11 @@ def setup_model_and_optimizer(
 
     if additional_pre_wrap_hooks:
         pre_wrap_hook.extend(additional_pre_wrap_hooks)
+    if "model_pre_wrap_hooks" in policy_cfg["megatron_cfg"]:
+        pre_wrap_hook.extend(
+            get_method(path)
+            for path in policy_cfg["megatron_cfg"]["model_pre_wrap_hooks"]
+        )
 
     # Model, optimizer, and learning rate.
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2816,8 +2862,8 @@ def setup_model_and_optimizer(
             scheduler_config=megatron_cfg.scheduler,
             model=model,
             use_gloo_process_groups=megatron_cfg.dist.use_gloo_process_groups,
-            optimizer_config_override_provider=build_draft_optimizer_override_provider(
-                policy_cfg.get("draft")
+            optimizer_config_override_provider=_optimizer_config_override_provider(
+                policy_cfg
             ),
         )
     else:
