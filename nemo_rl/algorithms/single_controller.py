@@ -140,6 +140,15 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
     make_debug_writer,
 )
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+    reduce_masking_stats,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    merge_stats_accumulator,
+    new_rollout_stats_accumulator,
+    reduce_rollout_stats,
+)
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
     _maybe_restore_native_data_plane_checkpoint,
@@ -418,6 +427,7 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
+        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
@@ -848,6 +858,17 @@ class SingleControllerActor:
             "sample_mask_metrics": [],
             **{key: [] for key in VIOLATION_TAG_KEYS},
         }
+        # Per-row masking reasons and rollout distributions (generated tokens,
+        # assistant turns, group reward mix, context use), merged from every
+        # advantage call and reduced once per step; see
+        # single_controller_utils/{masking_stats,rollout_stats}.py.
+        self._masking_stats_acc = new_masking_stats_accumulator()
+        self._rollout_stats_acc = new_rollout_stats_accumulator()
+        # Only the rollout_stats context-use metric reads it; without it that one
+        # metric is skipped rather than failing controller construction.
+        self._max_total_sequence_length = master_config.policy.get(
+            "max_total_sequence_length"
+        )
         self._opd_gap_sum = 0.0
         self._opd_stat_sum = 0.0
         self._opd_stat_sumsq = 0.0
@@ -2812,6 +2833,17 @@ class SingleControllerActor:
             )
         return target
 
+    def _streaming_selection_kwargs(self) -> dict[str, int]:
+        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
+        if self._streaming_ppo:
+            return {
+                "group_multiple": self._ppo_group_multiple,
+                "min_remaining_groups": self._ppo_min_remaining_groups,
+            }
+        if self._automodel_grpo_group_multiple > 1:
+            return {"group_multiple": self._automodel_grpo_group_multiple}
+        return {}
+
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
 
@@ -2868,14 +2900,7 @@ class SingleControllerActor:
         no_op_trainer = (
             self._simulator is not None and self._simulator.uses_no_op_trainer
         )
-        selection_kwargs = (
-            {
-                "group_multiple": self._ppo_group_multiple,
-                "min_remaining_groups": self._ppo_min_remaining_groups,
-            }
-            if self._streaming_ppo
-            else {}
-        )
+        selection_kwargs = self._streaming_selection_kwargs()
 
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
@@ -2891,6 +2916,7 @@ class SingleControllerActor:
             step_open = False
             value_inference_prepared = False
             chunks_dispatched = 0
+            policy_train_dispatches = 0
             calibration_batches: list[BatchedDataDict[Any]] = []
             selected_rollout_metrics: list[dict[str, Any]] = []
             # Only the final epoch's metrics are retained for each model.
@@ -3395,6 +3421,7 @@ class SingleControllerActor:
                                         train_meta,
                                         train_fields=self._train_fields,
                                     )
+                                    policy_train_dispatches += 1
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.
                                     if self._is_ppo and not self._streaming_ppo:
@@ -3694,6 +3721,7 @@ class SingleControllerActor:
                     step_metrics["forest_padding_rows"] = forest_padding_rows
                 if policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
+                    step_metrics["policy_train_dispatches"] = policy_train_dispatches
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)
                 if value_result is not None:
                     step_metrics.update(_compute_critic_metrics(value_result))
@@ -3763,6 +3791,16 @@ class SingleControllerActor:
                         step_finalizer_rewards
                     ).items():
                         step_metrics[name] = Table(data=data, columns=["Full result"])
+                step_metrics.update(reduce_masking_stats(self._masking_stats_acc))
+                step_metrics.update(
+                    reduce_rollout_stats(
+                        self._rollout_stats_acc,
+                        max_seq_len=self._max_total_sequence_length,
+                    )
+                )
+                step_metrics.update(self._rollout_manager.pop_mask_rule_metrics())
+                self._masking_stats_acc = new_masking_stats_accumulator()
+                self._rollout_stats_acc = new_rollout_stats_accumulator()
                 try:
                     step_metrics.update(
                         await asyncio.to_thread(
@@ -5654,6 +5692,10 @@ class SingleControllerActor:
         )
         self._step_log_dict["reward_partials"].append(outcome.reward_partial)
         self._step_log_dict["advantage_partials"].append(outcome.advantage_partial)
+        if outcome.masking_stats is not None:
+            merge_stats_accumulator(self._masking_stats_acc, outcome.masking_stats)
+        if outcome.rollout_stats is not None:
+            merge_stats_accumulator(self._rollout_stats_acc, outcome.rollout_stats)
         if outcome.seq_logprob_error_metrics is not None:
             self._step_log_dict["seq_logprob_error_metrics"].append(
                 outcome.seq_logprob_error_metrics
