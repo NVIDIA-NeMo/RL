@@ -59,6 +59,7 @@ from nemo_rl.models.generation.vllm.metric_names import (
     PROMPT_TOKENS_KEY,
     REQUEST_SUCCESS_COUNTERS,
 )
+from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
 
 
@@ -1358,13 +1359,14 @@ GENERATION_WORKER_OVERRIDES = {
 }
 
 
-def resolve_generation_worker_cls(default_cls: str, config: dict) -> str:
-    """Return the ModelOpt vLLM worker for simulated or real quantization.
-
-    Safe to call even when ModelOpt is not installed — returns ``default_cls``
-    unchanged when neither mode is enabled, so the core generation path stays
-    import-free of ModelOpt.
-    """
-    if config.get("quant_cfg") is None and not config.get("real_quant"):
-        return default_cls
-    return GENERATION_WORKER_OVERRIDES.get(default_cls, default_cls)
+def resolve_generation_worker_cls(default_cls: str, config: VllmConfig) -> str:
+    """Resolve the configured generation worker without importing ModelOpt."""
+    return resolve_worker_cls(
+        default_cls,
+        config,
+        quantized_cls=(
+            GENERATION_WORKER_OVERRIDES[default_cls]
+            if config.get("quant_cfg") is not None or config.get("real_quant")
+            else None
+        ),
+    )
