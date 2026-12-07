@@ -749,14 +749,28 @@ def test_new_epoch_is_sent_before_post_refit_resume(monkeypatch, rank):
         unpause_engines=lambda: events.append("unpause"),
     )
 
-    async def wait_until(state):
+    engine = SimpleNamespace(state=module.EngineState.SUSPENDED)
+
+    async def send_and_wait(is_sender, send, state):
+        if is_sender:
+            send()
         events.append(state)
+        # RESUMED is an event: the engine rests in PAUSED afterwards.
+        engine.state = (
+            module.EngineState.PAUSED if state == module.EngineState.RESUMED else state
+        )
+
+    async def no_signal_in_flight():
+        return None
 
     worker = SimpleNamespace(
         _stamp_token_versions=False,
         _pending_generation_epoch=None,
         inference_client=client,
-        dynamic_inference_engine=SimpleNamespace(wait_until=wait_until),
+        dynamic_inference_engine=engine,
+        _check_engine_loop_running=lambda doing: None,
+        _wait_for_signal_in_flight=no_signal_in_flight,
+        _send_and_wait=send_and_wait,
     )
     monkeypatch.setattr(module.torch.distributed, "get_rank", lambda: rank)
     module.MegatronGenerationMixin.set_generation_epoch(worker, 7, at_resume=True)
