@@ -1508,10 +1508,6 @@ def _validate_privileged_value(master_config: MasterConfig) -> None:
         return
     ppo_config = master_config.ppo
     assert ppo_config is not None  # a value block implies the PPO path
-    if master_config.token_capture.forest.enabled:
-        raise ValueError(
-            "value.privileged_value does not support token_capture.forest.enabled yet."
-        )
     if ppo_config.value_training_mode != "whole_batch":
         raise ValueError(
             "value.privileged_value requires ppo.value_training_mode="
@@ -1837,6 +1833,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             f"({async_config.min_groups_for_streaming_train}) == "
             f"{algo_prefix}.num_prompts_per_step ({algo_cfg.num_prompts_per_step}). "
             "To stream with gae/raw_reward, set normalize_advantages=false; "
+            "for PPO, also set ppo.masked_reward_policy=exclude; "
             "with opd, set subtract_global_baseline=false."
         )
 
