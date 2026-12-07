@@ -100,6 +100,24 @@ def test_train_placed_microbatches_requires_one_batch_per_dp_rank() -> None:
     worker_group.run_all_workers_sharded_data.assert_not_called()
 
 
+@pytest.mark.parametrize("row_limit", [None, 2, 4, 8])
+def test_train_placed_microbatches_enforces_total_physical_row_limit(row_limit) -> None:
+    policy, worker_group = _policy()
+    policy.cfg["train_max_physical_rows_per_dispatch"] = row_limit
+    dp_metas = [_meta(0, ["input_ids"]), _meta(1, ["input_ids"])]
+
+    if row_limit == 2:
+        with pytest.raises(
+            ValueError, match="4 physical rows.*train_max_physical_rows_per_dispatch=2"
+        ):
+            policy.train_placed_microbatches(dp_metas)
+        worker_group.run_all_workers_sharded_data.assert_not_called()
+        return
+
+    policy.train_placed_microbatches(dp_metas)
+    worker_group.run_all_workers_sharded_data.assert_called_once()
+
+
 @pytest.mark.parametrize("producer_multiple,expected_length", [(1, 2368), (96, 2496)])
 def test_placed_metadata_honors_model_and_producer_alignment(
     producer_multiple, expected_length

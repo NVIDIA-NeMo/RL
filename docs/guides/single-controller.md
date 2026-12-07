@@ -422,6 +422,8 @@ Field definitions:
 
 `policy.train_max_physical_rows_per_dispatch` caps the number of physical rows materialized by one policy training dispatch, not the number of prompt groups. Omit it or set it to `null` for no cap. Splitting a dispatch does not change the optimizer step or its normalization. In AutoModel's full-batch mode, the training cap must be at least `policy.train_global_batch_size`; in streaming mode, smaller caps are allowed subject to DP and microbatch alignment.
 
+Producer-placed SFT batches are not split. If their combined physical rows across DP ranks exceed the training cap, dispatch fails before starting any worker work.
+
 `policy.logprob_max_physical_rows_per_dispatch` independently caps policy and reference logprob dispatches. If omitted, it inherits the training cap; explicit `null` disables the logprob cap. Both caps must be positive multiples of the policy DP size, and under static batching they must be multiples of DP size times the corresponding training microbatch or logprob batch size.
 
 ## Dynamic sampling
