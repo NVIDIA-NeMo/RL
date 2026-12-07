@@ -35,9 +35,9 @@ loss_fn:
   uncommon_topk: 8192         # gold-loss only; caps the L1 uncommon tail
   reverse_kl: false
   exact_token_match_only: false
-  kl_loss_weight: 1.0         # P-KL only
-  ce_loss_scale: 0.1          # P-KL only
-  dynamic_loss_scaling: true  # P-KL only
+  kl_loss_weight: 1.0         # used only when dynamic_loss_scaling is false
+  ce_loss_scale: 0.1          # used only when dynamic_loss_scaling is false
+  dynamic_loss_scaling: true  # rescale KD to CE's size each step; the weights above are ignored
   # ---- Multi-teacher aggregation (defaults reproduce single-teacher) ----
   # kd_loss_mode: how per-teacher KD terms are combined.
   #   "sum"             -> total_kd = Σ_i weight_i * KD_i  (default)
