@@ -746,6 +746,15 @@ class ForestConfig(BaseModel, extra="allow"):
     # max_rows_per_rollout drops; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+    # What a failed segment invalidates.
+    # owner: every row of its logical rollout (default).
+    # row: only that row, unless it holds the scored call. Sequence-logprob-error
+    # and overlong filtering then mask each failing row alone, the scored row
+    # included.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    # Mask a root segment that was never continued when another root started
+    # from the same prompt tokens and was continued (a retried first request).
+    mask_uncontinued_roots: bool = False
     # vLLM generation only. Mask the whole rollout when a later call carries
     # assistant history that matches no captured call (rewritten history),
     # instead of rooting it as a new segment, so earlier generations never

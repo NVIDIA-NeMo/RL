@@ -2859,6 +2859,15 @@ def setup_single_controller(
                         if token_capture_cfg.forest.enabled
                         else None
                     ),
+                    owner_failure_scope=(
+                        token_capture_cfg.forest.owner_failure_scope
+                        if token_capture_cfg.forest.enabled
+                        else "owner"
+                    ),
+                    mask_uncontinued_roots=(
+                        token_capture_cfg.forest.enabled
+                        and token_capture_cfg.forest.mask_uncontinued_roots
+                    ),
                     effort_config=_get_effort_config(
                         cast(GRPOMasterConfig, master_config)
                     ),
