@@ -36,9 +36,9 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
-    GymLoopingWorkload,
     NEMO_GYM_ACTOR_FQN,
     NEMO_GYM_GRACEFUL_SHUTDOWN_TIMEOUT_S,
+    GymLoopingWorkload,
     _detect_invalid_tool_call_and_malformed_thinking,
     build_nemo_gym_actors,
     build_nemo_gym_config,
