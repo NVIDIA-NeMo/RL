@@ -178,6 +178,9 @@ RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.ru
 ARG UV_VERSION=0.13.7
 ARG PYTHON_VERSION=3.13.18
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
+# Every uv project in the image shares UV_PROJECT_ENVIRONMENT. Pin the interpreter here so a
+# submodule's own .python-version cannot make uv delete and rebuild that venv at runtime.
+ENV UV_PYTHON=${PYTHON_VERSION}
 # One uv cache for the build and for every runtime identity. It holds every wheel the venvs are
 # hardlinked from, so `uv run --extra <backend>` can install an extra offline. It lives outside
 # /root for the same reason as uv itself, and the layers that fill it hand it to RUNTIME_UID.
