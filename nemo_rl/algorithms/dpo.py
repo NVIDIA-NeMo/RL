@@ -16,6 +16,7 @@ import warnings
 from collections import defaultdict
 from dataclasses import asdict, dataclass, fields
 from functools import partial
+from typing import Any, Callable, Optional, cast
 
 import numpy as np
 import torch
@@ -24,20 +25,39 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.loss import DPOLossFn
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
 from nemo_rl.algorithms.utils import maybe_pad_last_batch, set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import preference_collate_fn
 from nemo_rl.data.datasets import AllTaskProcessedDataset
-from nemo_rl.data.utils import load_dataloader_state
+from nemo_rl.data.utils import load_dataloader_state, save_dataloader_state
 from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
     RayVirtualCluster,
     prepare_segment_topology,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import PolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
-from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointManager
+from nemo_rl.telemetry.config import TelemetryConfig
+from nemo_rl.telemetry.instrumentation import (
+    RL_ITERATION_ATTR,
+    evaluate_span,
+    iteration_scope,
+    managed_span,
+    umbrella_span,
+    umbrella_trace_fn,
+)
+from nemo_rl.telemetry.setup import get_telemetry_handle
+from nemo_rl.telemetry.span_groups import RLSpanGroup
+from nemo_rl.utils.checkpoint import (
+    CheckpointingConfig,
+    CheckpointManager,
+)
 from nemo_rl.utils.logger import Logger, LoggerConfig
 from nemo_rl.utils.nsys import maybe_gpu_profile_step
 from nemo_rl.utils.timer import TimeoutChecker, Timer
@@ -58,9 +78,29 @@ def _initial_dpo_save_state() -> DPOSaveState:
     )
 
 
+def _get_dpo_save_state(
+    loaded_state: Optional[dict[str, Any]],
+    save_state_cls: type = DPOSaveState,
+    initial_save_state_fn: Callable[[], Any] = _initial_dpo_save_state,
+) -> Any:
+    if loaded_state is None:
+        return initial_save_state_fn()
+
+    # Start from current defaults so partial/legacy checkpoints remain loadable.
+    known_fields = {field.name for field in fields(save_state_cls)}
+    state_values = vars(initial_save_state_fn()).copy()
+    state_values.update(
+        {key: value for key, value in loaded_state.items() if key in known_fields}
+    )
+    return save_state_cls(**state_values)
+
+
 class DPOConfig(BaseModel, extra="allow"):
     max_num_epochs: int = 1
     max_num_steps: int = 150
+    # Optional boundary for time-sliced jobs. Unlike max_num_steps, this does
+    # not change the final scheduler horizon.
+    stop_after_step: int | None = None
     val_period: int = 25
     val_batches: int = 8
     val_global_batch_size: int = 8
@@ -89,6 +129,7 @@ class MasterConfig(BaseModel, extra="allow"):
     logger: LoggerConfig
     cluster: ClusterConfig
     checkpointing: CheckpointingConfig
+    telemetry: Optional[TelemetryConfig] = None
 
 
 @dataclass
@@ -104,6 +145,17 @@ class DPOValMetrics:
     global_valid_toks: float
 
 
+def _validate_stop_after_step(config: DPOConfig, config_name: str = "dpo") -> None:
+    if config.stop_after_step is None:
+        return
+    if not 0 < config.stop_after_step <= config.max_num_steps:
+        raise ValueError(
+            f"{config_name}.stop_after_step must be between 1 and "
+            f"{config_name}.max_num_steps; got {config.stop_after_step} "
+            f"and {config.max_num_steps}."
+        )
+
+
 # =======================================================
 # Setup & Initialization
 # =======================================================
@@ -112,15 +164,22 @@ def setup(
     tokenizer: AutoTokenizer,
     train_dataset: AllTaskProcessedDataset,
     val_dataset: dict[str, AllTaskProcessedDataset],
+    *,
+    loss_fn_factory: Callable[[Any, PolicyConfig, Any], Any] | None = None,
+    save_state_cls: type = DPOSaveState,
+    initial_save_state_fn: Callable[[], Any] = _initial_dpo_save_state,
+    allow_sequence_packing: bool = False,
+    cluster_name: str = "dpo_cluster",
+    algorithm_config_name: str = "dpo",
 ) -> tuple[
     Policy,
     RayVirtualCluster,
     StatefulDataLoader,
     dict[str, StatefulDataLoader],
-    DPOLossFn,
+    Any,
     Logger,
     CheckpointManager,
-    DPOSaveState,
+    Any,
     MasterConfig,
 ]:
     """Main entry point for running DPO algorithm.
@@ -137,10 +196,22 @@ def setup(
     logger_config = master_config.logger
     cluster_config = master_config.cluster
     checkpointing_config = master_config.checkpointing
+    _validate_stop_after_step(dpo_config, algorithm_config_name)
 
-    checkpointing_pretrained = checkpointing_config.get("pretrained_checkpoint")
+    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
+
+    # DPO runs microbatches of 2 * train_micro_batch_size (chosen/rejected pairs).
+    automodel_cfg = policy_config.get("automodel_cfg")
+    if (
+        automodel_cfg is not None
+        and automodel_cfg["enabled"]
+        and cast(AutomodelConfig, automodel_cfg)["pipeline_parallel_size"] > 1
+    ):
+        raise ValueError(
+            "DPO does not support policy.automodel_cfg.pipeline_parallel_size > 1."
+        )
 
     # Make sure we are not using dynamic batching or sequence packing.
     # Anything that changes the order of data within a batch is currently incompatible with DPO.
@@ -148,10 +219,11 @@ def setup(
         "Dynamic batching is currently not supported with DPO. "
         "See https://github.com/NVIDIA-NeMo/RL/issues/719"
     )
-    assert not policy_config["sequence_packing"]["enabled"], (
-        "Sequence packing is currently not supported with DPO. "
-        "See https://github.com/NVIDIA-NeMo/RL/issues/719"
-    )
+    if not allow_sequence_packing:
+        assert not policy_config["sequence_packing"]["enabled"], (
+            "Sequence packing is currently not supported with DPO. "
+            "See https://github.com/NVIDIA-NeMo/RL/issues/719"
+        )
 
     # Add a guardrail for linear CE fusion loss: if sequence packing is enabled for DPO in the future,
     # we need to validate the fusion path with cu_seqlens-based logprob aggregation first and then remove this guardrail.
@@ -176,17 +248,11 @@ def setup(
     checkpointer = CheckpointManager(checkpointing_config)
     last_checkpoint_path = checkpointer.get_latest_checkpoint_path()
     loaded_state = checkpointer.load_training_info(last_checkpoint_path)
-    if loaded_state is not None:
-        # Filter to only known DPOSaveState fields; checkpoints may carry
-        # extra keys (e.g. validation metrics from previous runs).
-        # Backcompat: checkpoints saved before total_valid_tokens was added.
-        loaded_state.setdefault("total_valid_tokens", 0)
-        known_fields = {f.name for f in fields(DPOSaveState)}
-        dpo_save_state = DPOSaveState(
-            **{k: v for k, v in loaded_state.items() if k in known_fields}
-        )
-    else:
-        dpo_save_state = _initial_dpo_save_state()
+    dpo_save_state = _get_dpo_save_state(
+        loaded_state,
+        save_state_cls=save_state_cls,
+        initial_save_state_fn=initial_save_state_fn,
+    )
 
     # ==========================
     #           Data
@@ -234,17 +300,17 @@ def setup(
     #          Cluster
     # ==========================
     print("\n▶ Setting up compute cluster...")
-    num_nodes = cluster_config["num_nodes"]
-    segment_size = cluster_config.get("segment_size")
+    num_nodes = cluster_config.num_nodes
+    segment_size = cluster_config.segment_size
     node_resource_constraints, _, _ = prepare_segment_topology(segment_size, num_nodes)
     cluster = RayVirtualCluster(
-        name="dpo_cluster",
-        bundle_ct_per_node_list=[cluster_config["gpus_per_node"]] * num_nodes,
+        name=cluster_name,
+        bundle_ct_per_node_list=[cluster_config.gpus_per_node] * num_nodes,
         use_gpus=True,
-        num_gpus_per_node=cluster_config["gpus_per_node"],
+        num_gpus_per_node=cluster_config.gpus_per_node,
         max_colocated_worker_groups=1,
-        port_range_low=cluster_config.get("master_port_range_low"),
-        port_range_high=cluster_config.get("master_port_range_high"),
+        port_range_low=cluster_config.master_port_range_low,
+        port_range_high=cluster_config.master_port_range_high,
         segment_size=segment_size,
         node_resource_constraints=node_resource_constraints,
     )
@@ -281,11 +347,14 @@ def setup(
     # print the node IP and GPU ID of the policy workers for debugging
     policy.print_node_ip_and_gpu_id()
 
-    loss_fn = DPOLossFn(
-        master_config.dpo,
-        use_fused_linear_logprobs=policy_config["megatron_cfg"]["enabled"]
-        and policy_config["megatron_cfg"]["use_fused_linear_logprobs"],
-    )
+    if loss_fn_factory is None:
+        loss_fn = DPOLossFn(
+            master_config.dpo,
+            use_fused_linear_logprobs=policy_config["megatron_cfg"]["enabled"]
+            and policy_config["megatron_cfg"]["use_fused_linear_logprobs"],
+        )
+    else:
+        loss_fn = loss_fn_factory(master_config.dpo, policy_config, dpo_save_state)
     print("  ✓ Model initialized")
 
     print("\n" + "=" * 60)
@@ -355,6 +424,7 @@ def validate(
     val_batch_size: int,
     val_mbs: int,
     logger: Logger,
+    metrics_cls: type = DPOValMetrics,
 ):
     val_metrics, validation_timings = {}, {}
     for val_dataset_name, v in val_dataloader.items():
@@ -368,13 +438,14 @@ def validate(
             val_batch_size=val_batch_size,
             val_mbs=val_mbs,
             dataset_name=val_dataset_name,
+            metrics_cls=metrics_cls,
         )
         prefix = f"validation-{val_dataset_name}"
 
         logger.log_metrics(asdict(k_val_metrics), step, prefix=prefix)
         logger.log_metrics(k_validation_timings, step, prefix=f"timing/{prefix}")
 
-        for metric_name in [f.name for f in fields(DPOValMetrics)]:
+        for metric_name in [f.name for f in fields(metrics_cls)]:
             val_metrics[f"{prefix}_{metric_name}"] = getattr(k_val_metrics, metric_name)
         validation_timings[prefix + "_total_validation_time"] = k_validation_timings[
             "total_validation_time"
@@ -402,6 +473,7 @@ def validate_one_dataset(
     val_batch_size: int,
     val_mbs: int,
     dataset_name: str,
+    metrics_cls: type = DPOValMetrics,
 ):
     """Run validation on one validation dataset."""
     if val_dataloader is None:
@@ -412,8 +484,10 @@ def validate_one_dataset(
         return
 
     timer = Timer()
-
-    with timer.time("total_validation_time"):
+    with (
+        timer.time("total_validation_time"),
+        evaluate_span("dpo", **{RL_ITERATION_ATTR: step}),
+    ):
         print(f"▶ Starting validation at step {step} for `{dataset_name}` set..")
 
         val_metrics = defaultdict(list)
@@ -437,7 +511,7 @@ def validate_one_dataset(
                     " This is likely because there were no valid samples."
                 )
             else:
-                for metric_name in [f.name for f in fields(DPOValMetrics)]:
+                for metric_name in [f.name for f in fields(metrics_cls)]:
                     reduction = (
                         np.mean
                         if metric_name in {"global_valid_seqs", "global_valid_toks"}
@@ -456,7 +530,7 @@ def validate_one_dataset(
             sum_num_valid_samples = sum(val_metrics["num_valid_samples"])
             global_valid_toks = sum(val_metrics["global_valid_toks"])
             global_valid_seqs = sum(val_metrics["global_valid_seqs"])
-            val_metrics = DPOValMetrics(
+            val_metrics = metrics_cls(
                 num_valid_samples=sum_num_valid_samples,
                 global_valid_seqs=global_valid_seqs,
                 global_valid_toks=global_valid_toks,
@@ -471,7 +545,7 @@ def validate_one_dataset(
                         ]
                     )
                     / sum_num_valid_samples
-                    for metric_name in [f.name for f in fields(DPOValMetrics)]
+                    for metric_name in [f.name for f in fields(metrics_cls)]
                     if metric_name
                     not in {
                         "num_valid_samples",
@@ -485,10 +559,10 @@ def validate_one_dataset(
                 "No validation metrics were collected."
                 " This is likely because there were no valid samples in the validation set."
             )
-            val_metrics = DPOValMetrics(
+            val_metrics = metrics_cls(
                 **{
                     metric_name: 0.0
-                    for metric_name in [f.name for f in fields(DPOValMetrics)]
+                    for metric_name in [f.name for f in fields(metrics_cls)]
                 }
             )
 
@@ -501,7 +575,7 @@ def validate_one_dataset(
 
     # Print summary of validation results
     print(f"\n📊 Validation Results for `{dataset_name}` set:")
-    for metric_name in [f.name for f in fields(DPOValMetrics)]:
+    for metric_name in [f.name for f in fields(metrics_cls)]:
         print(
             f"    • Validation {metric_name}: {getattr(val_metrics, metric_name):.4f}"
         )
@@ -517,6 +591,7 @@ def validate_one_dataset(
     return val_metrics, timing_metrics
 
 
+@umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.dpo.job")
 def dpo_train(
     policy,
     train_dataloader,
@@ -527,11 +602,16 @@ def dpo_train(
     logger,
     checkpointer,
     dpo_save_state: DPOSaveState,
+    *,
+    metrics_cls: type = DPOValMetrics,
+    post_train_step: Callable[[dict[str, Any], Any, Any], None] | None = None,
 ) -> None:
     # Run dpo training
     timer = Timer()
+    _telemetry = get_telemetry_handle()
+    _tracer = _telemetry.tracer if _telemetry is not None else None
     timeout = TimeoutChecker(
-        timeout=master_config.checkpointing["checkpoint_must_save_by"],
+        timeout=master_config.checkpointing.checkpoint_must_save_by,
         fit_last_save_time=True,
     )
     timeout.start_iterations()
@@ -547,6 +627,7 @@ def dpo_train(
     val_at_start = dpo_config.val_at_start
     val_at_end = dpo_config.val_at_end
     max_num_epochs = dpo_config.max_num_epochs
+    stop_after_step = dpo_config.stop_after_step
 
     # Run validation at the start if configured
     if val_at_start and total_steps == 0:
@@ -562,13 +643,25 @@ def dpo_train(
             val_batch_size=dpo_config.val_global_batch_size,
             val_mbs=dpo_config.val_micro_batch_size,
             logger=logger,
+            metrics_cls=metrics_cls,
         )
         if validation_result is not None:
             val_metrics, validation_timings = validation_result
         else:
             val_metrics, validation_timings = None, None
 
+    if stop_after_step is not None and total_steps >= stop_after_step:
+        checkpointer.shutdown()
+        print(
+            f"Configured stop-after step {stop_after_step} was already reached; "
+            "no additional training is needed",
+            flush=True,
+        )
+        return
+
     policy.prepare_for_training()
+
+    ft_save_period = master_config.checkpointing.ft_save_period
 
     while (
         current_epoch < max_num_epochs and total_steps < master_config.dpo.max_num_steps
@@ -582,9 +675,25 @@ def dpo_train(
             maybe_gpu_profile_step(policy, total_steps + 1)
             val_metrics, validation_timings = None, None
 
-            with timer.time("total_step_time"):
+            with (
+                iteration_scope(total_steps + 1),
+                timer.time("total_step_time"),
+                umbrella_span(
+                    RLSpanGroup.U_STEP,
+                    "rl.dpo.step",
+                    tracer=_tracer,
+                    **{"rl.epoch": current_epoch + 1},
+                ),
+            ):
                 print("▶ Taking a training step...")
-                with timer.time("policy_training"):
+                with (
+                    timer.time("policy_training"),
+                    managed_span(
+                        RLSpanGroup.POLICY_UPDATE,
+                        "rl.dpo.policy_training",
+                        tracer=_tracer,
+                    ),
+                ):
                     train_results = policy.train(
                         batch,
                         loss_fn,
@@ -595,10 +704,15 @@ def dpo_train(
                         mbs=master_config.policy["train_micro_batch_size"] * 2,
                         timer=timer,
                     )
+                    if post_train_step is not None:
+                        post_train_step(train_results, loss_fn, dpo_save_state)
 
                 is_last_step = total_steps + 1 >= master_config.dpo.max_num_steps or (
                     current_epoch + 1 == max_num_epochs
                     and current_step + 1 == len(train_dataloader)
+                )
+                reached_configured_stop = (
+                    stop_after_step is not None and total_steps + 1 >= stop_after_step
                 )
 
                 # Run validation if it's a validation step or last step with val_at_end
@@ -616,6 +730,7 @@ def dpo_train(
                         val_batch_size=dpo_config.val_global_batch_size,
                         val_mbs=dpo_config.val_micro_batch_size,
                         logger=logger,
+                        metrics_cls=metrics_cls,
                     )
                     if validation_result is not None:
                         val_metrics, validation_timings = validation_result
@@ -645,14 +760,18 @@ def dpo_train(
 
                 should_save_by_step = (
                     is_last_step
-                    or (total_steps + 1) % master_config.checkpointing["save_period"]
-                    == 0
+                    or reached_configured_stop
+                    or (total_steps + 1) % master_config.checkpointing.save_period == 0
+                    or (
+                        ft_save_period is not None
+                        and (total_steps + 1) % ft_save_period == 0
+                    )
                 )
                 # +1 because step is 0-indexed
                 # Check if timeout-based checkpointing is enabled in config.
                 should_save_by_timeout = timeout.check_save()
 
-                if master_config.checkpointing["enabled"] and (
+                if master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 ):
                     dpo_save_state.step = (current_step + 1) % len(train_dataloader)
@@ -667,7 +786,7 @@ def dpo_train(
                                 [
                                     key.endswith(f"_{metric_name}")
                                     for metric_name in [
-                                        f.name for f in fields(DPOValMetrics)
+                                        f.name for f in fields(metrics_cls)
                                     ]
                                     if metric_name != "num_valid_samples"
                                 ]
@@ -679,16 +798,8 @@ def dpo_train(
                         for key, val in val_metrics.items():
                             setattr(dpo_save_state, key, val)
 
-                    full_metric_name = master_config.checkpointing["metric_name"]
+                    full_metric_name = master_config.checkpointing.metric_name
                     if full_metric_name is not None:
-                        assert full_metric_name.startswith(
-                            "train:"
-                        ) or full_metric_name.startswith("val:"), (
-                            f"metric_name={full_metric_name} must start with 'val:' or 'train:',\n"
-                            f'followed by the corresponding name in the "val" or "train" metrics dictionary.'
-                            f"  If you are using an old config, please updated checkpointing.metric_name to the new format, "
-                            f" e.g. 'val_loss --> 'val:validation-default_loss'"
-                        )
                         prefix, metric_name = full_metric_name.split(":", 1)
                         metrics_source = metrics if prefix == "train" else val_metrics
                         if not metrics_source:
@@ -710,7 +821,14 @@ def dpo_train(
                                 metrics_source[metric_name],
                             )
 
-                    with timer.time("checkpointing"):
+                    with (
+                        timer.time("checkpointing"),
+                        managed_span(
+                            RLSpanGroup.CHECKPOINT,
+                            "rl.dpo.checkpointing",
+                            tracer=_tracer,
+                        ),
+                    ):
                         print(f"Saving checkpoint for step {total_steps + 1}...")
                         checkpoint_path = checkpointer.init_tmp_checkpoint(
                             total_steps + 1, vars(dpo_save_state), master_config
@@ -727,22 +845,24 @@ def dpo_train(
                             tokenizer_path=os.path.join(
                                 checkpoint_path, "policy", "tokenizer"
                             ),
-                            checkpointing_cfg=master_config.checkpointing,
+                            is_final_checkpoint=is_last_step,
                         )
-                        torch.save(
-                            train_dataloader.state_dict(),
-                            os.path.join(checkpoint_path, "train_dataloader.pt"),
+                        save_dataloader_state(
+                            train_dataloader.state_dict(), checkpoint_path
                         )
-                        checkpointer.finalize_checkpoint(checkpoint_path)
+                        checkpointer.begin_finalization(
+                            checkpoint_path,
+                            wait_fn=policy.finalize_async_save,
+                        )
 
             timing_metrics = timer.get_timing_metrics(reduction_op="sum")
 
             print("\n📊 Training Results:")
-            for metric_name in [f.name for f in fields(DPOValMetrics)]:
+            for metric_name in [f.name for f in fields(metrics_cls)]:
                 print(f"  • {metric_name}: {float(metrics[metric_name]):.4f}")
-            if "total_flops" in train_results:
+            if TOTAL_FLOPS_KEY in train_results:
                 total_tflops = (
-                    train_results["total_flops"]
+                    train_results[TOTAL_FLOPS_KEY]
                     / timing_metrics["policy_training"]
                     / 1e12
                 )
@@ -750,12 +870,15 @@ def dpo_train(
                 print(
                     f"  • Training FLOPS: {total_tflops:.2f} TFLOPS ({total_tflops / num_ranks:.2f} TFLOPS per rank)"
                 )
+                metrics[TRAIN_FLOPS_PER_GPU_KEY] = total_tflops / num_ranks
                 if "theoretical_tflops" in train_results:
                     theoretical_tflops = train_results["theoretical_tflops"]
                     print(
                         f"  • Training Model Floating Point Utilization: {100 * total_tflops / theoretical_tflops:.2f}%"
                     )
-                    metrics["train_fp_utilization"] = total_tflops / theoretical_tflops
+                    metrics[TRAIN_FP_UTILIZATION_KEY] = (
+                        total_tflops / theoretical_tflops
+                    )
             print("\n⏱️  Timing:")
             # Display total time first, separately
             total_time = timing_metrics.get("total_step_time", 0)
@@ -770,23 +893,37 @@ def dpo_train(
                     print(f"  • {k}: {v:.2f}s ({percent:.1f}%)")
 
             total_num_gpus = (
-                master_config.cluster["num_nodes"]
-                * master_config.cluster["gpus_per_node"]
+                master_config.cluster.num_nodes * master_config.cluster.gpus_per_node
             )
             timing_metrics["valid_tokens_per_sec_per_gpu"] = (
                 metrics["global_valid_toks"] / total_time / total_num_gpus
             )
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
-            logger.log_metrics(timing_metrics, total_steps + 1, prefix="timing/train")
+            logger.log_metrics(
+                timing_metrics,
+                total_steps + 1,
+                prefix="timing/train",
+                step_finished=True,
+            )
 
             timer.reset()
             current_step += 1
             total_steps += 1
 
             if should_save_by_timeout:
+                checkpointer.shutdown()
                 print("Timeout has been reached, stopping training early", flush=True)
                 return
+            if reached_configured_stop:
+                checkpointer.shutdown()
+                print(
+                    f"Configured stop-after step {stop_after_step} has been reached, "
+                    "stopping training early",
+                    flush=True,
+                )
+                return
             if total_steps >= master_config.dpo.max_num_steps:
+                checkpointer.shutdown()
                 print(
                     "Max number of steps has been reached, stopping training early",
                     flush=True,
@@ -795,3 +932,10 @@ def dpo_train(
 
         current_epoch += 1
         current_step = 0  # Reset step counter for new epoch
+
+    # Flush the last checkpoint's background finalization on an epoch-bounded
+    # exit. Reaching max_num_epochs falls through the while loop and bypasses
+    # the inline shutdown() calls at the max_num_steps / timeout early returns,
+    # so without this the daemon finalization thread could be killed before the
+    # final tmp_step_N is renamed.
+    checkpointer.shutdown()

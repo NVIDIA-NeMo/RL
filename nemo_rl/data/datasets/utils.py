@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import base64
+import functools
 import importlib
+import inspect
 import io
 import os
+import warnings
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Mapping, Optional, Union
 
 import numpy as np
 import torch
@@ -37,19 +40,15 @@ TokenizerType = Union[PreTrainedTokenizerBase, AutoProcessor]
 
 
 def load_audio_from_file(path: str, sampling_rate: int = 16000) -> np.ndarray:
-    """Decode an audio file (or the audio track of a video) as a 1-D float32 array.
+    """Decode an audio file (or the audio track of a video) as a 1-D float32 array."""
+    import torchaudio
 
-    Uses decord's ``AudioReader`` (already a project dependency for video
-    decoding) to produce a mono waveform at the requested sampling rate.
-    """
-    import decord
-
-    reader = decord.AudioReader(path, sample_rate=sampling_rate, mono=True)
-    # Shape: (channels, T). With mono=True channels=1; squeeze to (T,).
-    audio = reader[:].asnumpy()
-    if audio.ndim > 1:
-        audio = audio[0]
-    return audio.astype(np.float32)
+    waveform, sr = torchaudio.load(path)
+    if sr != sampling_rate:
+        waveform = torchaudio.functional.resample(waveform, sr, sampling_rate)
+    if waveform.shape[0] > 1:
+        waveform = waveform.mean(0, keepdim=True)
+    return waveform.squeeze(0).numpy().astype(np.float32)
 
 
 def assert_no_double_bos(token_ids: torch.Tensor, tokenizer: TokenizerType) -> None:
@@ -99,6 +98,8 @@ def load_dataset_from_path(
     data_path: str,
     data_subset: Optional[str] = None,
     data_split: Optional[str] = "train",
+    *,
+    preserve_jsonl_rows: bool = False,
 ):
     """Load a dataset from a local file, huggingface dataset, or Arrow dataset (saved with save_to_disk).
 
@@ -106,6 +107,10 @@ def load_dataset_from_path(
         data_path: The path to the dataset.
         data_subset: The subset to load from the dataset. Only supported for huggingface datasets.
         data_split: The split to load from the dataset.
+        preserve_jsonl_rows: Load each JSONL row as an unparsed string in a
+            ``text`` column. Hugging Face materializes the text builder's
+            Arrow cache under ``HF_DATASETS_CACHE``, so subsequent jobs can
+            memory-map and reuse it instead of rebuilding Python strings.
     """
     FILEEXT2TYPE = {
         ".arrow": "arrow",
@@ -115,9 +120,20 @@ def load_dataset_from_path(
         ".parquet": "parquet",
         ".txt": "text",
     }
-    suffix = os.path.splitext(data_path)[-1]
+    suffix = (
+        ".jsonl"
+        if data_path.lower().endswith(".jsonl.packed")
+        else os.path.splitext(data_path)[-1].lower()
+    )
+    dataset_type = FILEEXT2TYPE.get(suffix)
+    # Keep each JSONL line as an unparsed string, whatever the file suffix.
+    keep_raw_lines = suffix == ".jsonl" or (
+        os.path.isfile(data_path) and dataset_type not in ("arrow", "csv", "parquet")
+    )
+    if preserve_jsonl_rows and keep_raw_lines:
+        dataset_type = "text"
     # load from local file (not save_to_disk format)
-    if dataset_type := FILEEXT2TYPE.get(suffix):
+    if dataset_type:
         assert data_subset is None, (
             "data_subset is only supported for huggingface datasets"
         )
@@ -182,6 +198,87 @@ def resolve_external_dataset_class(dataset_name: str) -> type:
     return dataset_class
 
 
+# Constructor-consumed keys from ResponseDatasetConfig / PreferenceDatasetConfig
+# that change *which data* a run sees. If one of these is set but the resolved
+# dataset class does not accept it, the user silently gets different data than
+# they configured. Keys consumed by the dispatchers themselves (dataset_name,
+# env_name, processor, prompt_file, system_prompt_file) are deliberately absent.
+_BEHAVIORAL_DATASET_CONFIG_KEYS = (
+    "chat_key",
+    "chosen_key",
+    "data_path",
+    "download_dir",
+    "input_key",
+    "output_key",
+    "prompt_key",
+    "rejected_key",
+    "seed",
+    "split",
+    "split_validation_size",
+    "subset",
+    "task_name",  # picks the processor, prompt and environment for the rows
+)
+
+
+def warn_on_unsupported_dataset_config_keys(
+    dataset_class: Any, data_config: Mapping[str, Any]
+) -> None:
+    """Warn when behavioral dataset config keys would be silently ignored.
+
+    The dataset dispatchers instantiate with ``dataset_class(**data_config)``
+    and every built-in dataset accepts ``**kwargs``, so a config key the class
+    does not actually support is swallowed without any feedback — e.g.
+    ``split_validation_size`` on datasets that never call
+    ``split_train_validation``. For the keys in
+    ``_BEHAVIORAL_DATASET_CONFIG_KEYS``, warn when the resolved class does not
+    declare the parameter anywhere in its ``__init__`` MRO.
+
+    The check walks the MRO because some datasets consume keys via
+    ``**kwargs`` and forward them to a base-class ``__init__`` that declares
+    them (e.g. the intent datasets). ``functools.partial`` registry entries
+    (the AIME variants) are unwrapped first. ``None`` values are skipped
+    (``subset: null`` is the documented default), as is a falsy
+    ``split_validation_size`` (0 means "no validation split" everywhere).
+    """
+    while isinstance(dataset_class, functools.partial):
+        dataset_class = dataset_class.func
+    if not isinstance(dataset_class, type):
+        return
+
+    accepted: set[str] = set()
+    for klass in dataset_class.__mro__:
+        init = klass.__dict__.get("__init__")
+        if init is None:
+            continue
+        try:
+            signature = inspect.signature(init)
+        except (TypeError, ValueError):
+            # Signature not introspectable (e.g. C extension): don't guess.
+            return
+        accepted.update(
+            param.name
+            for param in signature.parameters.values()
+            if param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+
+    for key in _BEHAVIORAL_DATASET_CONFIG_KEYS:
+        if key not in data_config or key in accepted:
+            continue
+        value = data_config[key]
+        if value is None or (key == "split_validation_size" and not value):
+            continue
+        warnings.warn(
+            f"Dataset config key {key}={value!r} is not supported by "
+            f"{dataset_class.__name__} and will be ignored. Remove the key, or "
+            "use a dataset class that supports it.",
+            stacklevel=3,
+        )
+
+
 def update_single_dataset_config(data_config: dict, default_data_config: dict) -> None:
     """Fill the single dataset config with default dataset config."""
     for key in default_data_config.keys():
@@ -223,14 +320,13 @@ def extract_necessary_env_names(data_config: dict) -> list[str]:
         The necessary environment names.
     """
     necessary_env_names = set()
-    keys = ["train", "validation", "default"]
-    for key in keys:
-        if (
-            key in data_config
-            and data_config[key] is not None
-            and "env_name" in data_config[key]
-        ):
-            necessary_env_names.add(data_config[key]["env_name"])
+    for key in ("train", "validation", "default"):
+        configs = data_config.get(key)
+        if not isinstance(configs, list):
+            configs = [configs]
+        for config in configs:
+            if isinstance(config, dict) and "env_name" in config:
+                necessary_env_names.add(config["env_name"])
     return list(necessary_env_names)
 
 

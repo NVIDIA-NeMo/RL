@@ -17,11 +17,11 @@ import json
 import os
 from collections import Counter
 from itertools import combinations
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, Optional, TypedDict
 
 import ray
 import torch
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt, model_validator
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -43,12 +43,22 @@ from nemo_rl.models.policy import TokenizerConfig
 # ===============================================================================
 
 
-class EvalConfig(TypedDict):
-    metric: str
-    num_tests_per_prompt: int
-    seed: int
-    k_value: int
-    save_path: str | None
+class EvalConfig(BaseModel, extra="allow"):
+    metric: Literal["pass@k", "cons@k"] = "pass@k"
+    # Every prompt is tested num_tests_per_prompt times; the average is the score.
+    num_tests_per_prompt: int = 1
+    seed: int = 42
+    k_value: PositiveInt = 1
+    # Where to save the evaluation results and config. None disables saving.
+    save_path: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _validate_tests_cover_k(self) -> "EvalConfig":
+        if self.num_tests_per_prompt < self.k_value:
+            raise ValueError(
+                "num_tests_per_prompt must be greater than or equal to k_value"
+            )
+        return self
 
 
 # TODO: this should updated, but is left to avoid breaking changes
@@ -97,26 +107,17 @@ def setup(
     cluster_config = master_config.cluster
 
     # Set seed for reproducibility
-    set_seed(eval_config["seed"])
+    set_seed(eval_config.seed)
 
     # Check settings
-    metric = eval_config["metric"]
-    k_value = eval_config["k_value"]
-    num_tests_per_prompt = eval_config["num_tests_per_prompt"]
+    num_tests_per_prompt = eval_config.num_tests_per_prompt
     temperature = generation_config["temperature"]
     top_k = generation_config["top_k"]
 
-    # Validate metrics
-    assert metric in ["pass@k", "cons@k"], f"Invalid metric: {metric}"
     if num_tests_per_prompt > 1:
         assert temperature > 0 and top_k != 1, (
             "temperature > 0 and top_k != 1 are required for multiple samples"
         )
-
-    assert k_value >= 1, "k_value must be greater than or equal to 1"
-    assert num_tests_per_prompt >= k_value, (
-        "num_tests_per_prompt must be greater than or equal to k_value "
-    )
 
     # ==========================
     #           Data
@@ -137,13 +138,13 @@ def setup(
     print("\n▶ Setting up compute cluster...")
     cluster = RayVirtualCluster(
         name="eval_cluster",
-        bundle_ct_per_node_list=[cluster_config["gpus_per_node"]]
-        * cluster_config["num_nodes"],
+        bundle_ct_per_node_list=[cluster_config.gpus_per_node]
+        * cluster_config.num_nodes,
         use_gpus=True,
-        num_gpus_per_node=cluster_config["gpus_per_node"],
+        num_gpus_per_node=cluster_config.gpus_per_node,
         max_colocated_worker_groups=1,
     )
-    print(f"  ✓ Ray cluster initialized with {cluster_config['num_nodes']} nodes")
+    print(f"  ✓ Ray cluster initialized with {cluster_config.num_nodes} nodes")
 
     # ==========================
     #           Model
@@ -312,9 +313,9 @@ async def _run_env_eval_impl(
     # Extract for easier access
     generation_config = master_config.generation
     eval_config = master_config.eval
-    metric = eval_config["metric"]
-    num_tests_per_prompt = eval_config["num_tests_per_prompt"]
-    k_value = eval_config["k_value"]
+    metric = eval_config.metric
+    num_tests_per_prompt = eval_config.num_tests_per_prompt
+    k_value = eval_config.k_value
 
     # List to collect evaluation data for parquet file
     evaluation_data = []
@@ -326,44 +327,56 @@ async def _run_env_eval_impl(
         if num_tests_per_prompt > 1:
             batch = batch.repeat_interleave(num_tests_per_prompt)
 
-        # get input prompt from message_log
-        is_multimodal = "vllm_content" in batch
+        # Get input prompts from message_log, preserving any vLLM-ready data.
+        vllm_content_rows = batch.get("vllm_content", None)
+        multi_modal_rows = batch.get("vllm_multi_modal_data", None)
         prompts = []
         prompts_for_display = []
         for i, message_log in enumerate(batch["message_log"]):
-            if is_multimodal and batch["vllm_content"][i] is not None:
-                vllm_content = batch["vllm_content"][i]
+            vllm_content = (
+                vllm_content_rows[i] if vllm_content_rows is not None else None
+            )
+            multi_modal_data = (
+                multi_modal_rows[i] if multi_modal_rows is not None else None
+            )
+            if vllm_content is not None:
                 prompt_dict = {"prompt": vllm_content}
-                multi_modal_data = {}
-                audios = batch.get("vllm_audios", None)
-                if audios is not None and len(audios[i]) > 0:
-                    multi_modal_data["audio"] = (
-                        audios[i][0] if len(audios[i]) == 1 else audios[i]
-                    )
-                images = batch.get("vllm_images", None)
-                if images is not None and len(images[i]) > 0:
-                    multi_modal_data["image"] = (
-                        images[i][0] if len(images[i]) == 1 else images[i]
-                    )
-                videos = batch.get("vllm_videos", None)
-                if videos is not None and len(videos[i]) > 0:
-                    multi_modal_data["video"] = (
-                        videos[i][0] if len(videos[i]) == 1 else videos[i]
-                    )
+                prompt_display = vllm_content
                 if multi_modal_data:
                     prompt_dict["multi_modal_data"] = multi_modal_data
                 prompts.append(prompt_dict)
-                prompts_for_display.append(vllm_content)
+                prompts_for_display.append(prompt_display)
+            elif multi_modal_data:
+                # Fallback for custom processors supplying media without text.
+                prompt_token_ids = []
+                for message in message_log:
+                    token_ids = message["token_ids"]
+                    prompt_token_ids.extend(
+                        token_ids.tolist()
+                        if isinstance(token_ids, torch.Tensor)
+                        else token_ids
+                    )
+                prompt_dict = {
+                    "prompt_token_ids": prompt_token_ids,
+                    "multi_modal_data": multi_modal_data,
+                }
+                prompt_display = "\n".join(
+                    str(message["content"]) for message in message_log
+                )
+                prompts.append(prompt_dict)
+                prompts_for_display.append(prompt_display)
             else:
                 # Text-only fallback: use raw prompt strings (vLLM will tokenize them).
                 # Note: utils.py's format_prompt_for_vllm_generation uses pre-tokenized
                 # prompt_token_ids instead, since the training pipeline already has
                 # input_ids tensors. Both are valid vLLM inputs but may tokenize
-                # slightly differently.
-                content = [message["content"] for message in message_log]
-                content = "\n".join(content)
-                prompts.append(content)
-                prompts_for_display.append(content)
+                # slightly differently. Truncated VLM rows also reach this branch,
+                # so stringify their content, which is still a list of typed parts.
+                fallback_content = "\n".join(
+                    str(message["content"]) for message in message_log
+                )
+                prompts.append(fallback_content)
+                prompts_for_display.append(fallback_content)
 
         # generate by vllm
         inputs = BatchedDataDict({"prompts": prompts})
@@ -424,7 +437,7 @@ async def _run_env_eval_impl(
     vllm_generation.shutdown()
 
     # Save evaluation data to JSON file if save_path is specified
-    save_path = eval_config.get("save_path")
+    save_path = eval_config.save_path
     if evaluation_data and save_path is not None:
         _save_evaluation_data_to_json(evaluation_data, master_config, save_path)
 
@@ -474,9 +487,9 @@ def _save_evaluation_data_to_json(evaluation_data, master_config, save_path):
     config_data = {
         "model_name": master_config.generation["model_name"],
         "dataset_name": master_config.data["dataset_name"],
-        "metric": master_config.eval["metric"],
-        "k_value": master_config.eval["k_value"],
-        "num_tests_per_prompt": master_config.eval["num_tests_per_prompt"],
+        "metric": master_config.eval.metric,
+        "k_value": master_config.eval.k_value,
+        "num_tests_per_prompt": master_config.eval.num_tests_per_prompt,
         "temperature": master_config.generation["temperature"],
         "top_p": master_config.generation["top_p"],
         "top_k": master_config.generation["top_k"],
@@ -533,7 +546,7 @@ def _print_results(
     dataset_name = os.path.basename(master_config.data["dataset_name"])
     model_name = os.path.basename(generation_config["model_name"])
     max_new_tokens = generation_config["vllm_cfg"]["max_model_len"]
-    seed = master_config.eval["seed"]
+    seed = master_config.eval.seed
     temperature = generation_config["temperature"]
     top_p = generation_config["top_p"]
     top_k = generation_config["top_k"]

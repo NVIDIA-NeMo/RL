@@ -11,7 +11,7 @@
 # Inherits from grpo_math_1B.yaml
 #
 # Usage:
-#   python examples/run_grpo_math.py --config examples/configs/prorlv2.yaml
+#   uv run examples/run_grpo.py --config examples/configs/prorlv2.v2.yaml
 #
 # Reference papers and blogs:
 # ProRLv2: https://developer.nvidia.com/blog/scaling-llm-reinforcement-learning-with-prolonged-training-using-prorl-v2/
@@ -80,7 +80,8 @@ loss_fn:
   # DAPO: Token-level Loss
   # Compute loss per-token instead of per-sequence
   # ============================================================================
-  token_level_loss: true
+  # global_token_mean (default), sequence_mean, or group_token_mean (SC GRPO/Megatron).
+  normalization: null
 
   # ============================================================================
   # Truncated Importance Sampling (TIS / ICE-POP)

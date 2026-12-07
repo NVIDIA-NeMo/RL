@@ -20,12 +20,17 @@ from datasets import Dataset
 
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.datasets import load_response_dataset
+from nemo_rl.data.datasets.response_datasets import aime as aime_module
+from nemo_rl.data.datasets.response_datasets import gsm8k as gsm8k_module
 from nemo_rl.data.datasets.response_datasets.clevr import format_clevr_cogent_dataset
 from nemo_rl.data.datasets.response_datasets.geometry3k import format_geometry3k_dataset
 from nemo_rl.data.datasets.response_datasets.intent import (
     IntentDataset,
     _format_options,
 )
+from nemo_rl.data.datasets.response_datasets.nemogym_dataset import NemoGymDataset
+from nemo_rl.data.interfaces import NemoGymSourceIdentity
+from nemo_rl.data.processors import PROCESSOR_REGISTRY
 
 
 def create_sample_data(input_key, output_key, is_save_to_disk=False, file_ext=".json"):
@@ -65,6 +70,51 @@ def tokenizer():
     """Initialize tokenizer for the test model."""
     tokenizer = get_tokenizer({"name": "Qwen/Qwen3-0.6B"})
     return tokenizer
+
+
+def test_aime_defaults_to_one_copy_and_supports_explicit_repeat(monkeypatch):
+    source = Dataset.from_list(
+        [
+            {"problem": "problem 1", "answer": 1},
+            {"problem": "problem 2", "answer": 2},
+        ]
+    )
+    monkeypatch.setattr(aime_module, "load_dataset", lambda *args, **kwargs: source)
+
+    default_dataset = load_response_dataset(
+        {"dataset_name": "AIME2024", "processor": "math_hf_data_processor"}
+    )
+    repeated_dataset = load_response_dataset(
+        {
+            "dataset_name": "AIME2024",
+            "processor": "math_hf_data_processor",
+            "repeat": 3,
+        }
+    )
+
+    assert len(default_dataset.dataset) == 2
+    assert len(repeated_dataset.dataset) == 6
+    assert default_dataset.processor is PROCESSOR_REGISTRY["math_hf_data_processor"]
+
+
+def test_nemo_gym_dataset_records_source_without_parsing_rows(tmp_path):
+    data_path = tmp_path / "gym.jsonl"
+    rows = [
+        {"agent_ref": {"name": "math"}},
+        {"agent_ref": {"name": "code"}},
+        {"agent_ref": {"name": "math"}},
+    ]
+    data_path.write_text(
+        "".join(f"{json.dumps(row)}\n" for row in rows) + "not parsed at load time\n"
+    )
+
+    dataset = NemoGymDataset(str(data_path), repeat=100)
+    source_stat = data_path.stat()
+
+    assert dataset.agent_name_sources == frozenset(
+        {NemoGymSourceIdentity.from_stat(str(data_path.resolve()), source_stat)}
+    )
+    assert len(dataset.dataset) == 400
 
 
 @pytest.mark.parametrize(
@@ -143,6 +193,54 @@ def test_response_dataset_gsm8k_with_subset():
     assert first_example["messages"][0]["content"][:20] == "Natalia sold clips t"
     assert first_example["messages"][1]["role"] == "assistant"
     assert first_example["messages"][1]["content"][:20] == "Natalia sold 48/2 = "
+
+
+def _patch_gsm8k_load_dataset(monkeypatch, captured):
+    def fake_load_dataset(path, name=None, **kwargs):
+        captured["path"] = path
+        captured["name"] = name
+        return {
+            "train": Dataset.from_list(
+                [{"question": "What is 2 + 2?", "answer": "2 + 2 = 4\n#### 4"}]
+            )
+        }
+
+    monkeypatch.setattr(gsm8k_module, "load_dataset", fake_load_dataset)
+
+
+def test_gsm8k_subset_selects_hf_config(monkeypatch):
+    """``openai/gsm8k`` ships both a "main" and a "socratic" config, so a
+    configured ``subset`` must reach ``load_dataset`` instead of being ignored."""
+    captured = {}
+    _patch_gsm8k_load_dataset(monkeypatch, captured)
+
+    dataset = load_response_dataset(
+        {"dataset_name": "gsm8k", "subset": "socratic", "split": "train"}
+    )
+
+    assert captured == {"path": "openai/gsm8k", "name": "socratic"}
+    assert dataset.dataset[0]["messages"][1]["content"] == "4"
+
+
+def test_gsm8k_subset_none_falls_back_to_main(monkeypatch):
+    """`subset: null` is the documented config default, and openai/gsm8k has no
+    implicit default config, so None must resolve to "main"."""
+    captured = {}
+    _patch_gsm8k_load_dataset(monkeypatch, captured)
+
+    load_response_dataset({"dataset_name": "gsm8k", "subset": None, "split": "train"})
+
+    assert captured["name"] == "main"
+
+
+def test_gsm8k_subset_defaults_to_main(monkeypatch):
+    """Unset ``subset`` keeps the previous behavior (the "main" config)."""
+    captured = {}
+    _patch_gsm8k_load_dataset(monkeypatch, captured)
+
+    load_response_dataset({"dataset_name": "gsm8k", "split": "train"})
+
+    assert captured["name"] == "main"
 
 
 def test_helpsteer3_dataset():
@@ -225,13 +323,13 @@ def test_build_in_dataset(dataset_name, tokenizer):
         assert first_example["messages"][2]["content"] == "Saint Bernadette Soubirous"
     elif dataset_name == "AIME2024":
         assert first_example["messages"][1]["content"] == "204"
-        assert len(dataset.dataset) == 480
+        assert len(dataset.dataset) == 30
     elif dataset_name == "AIME2025":
         assert first_example["messages"][1]["content"] == "70"
-        assert len(dataset.dataset) == 480
+        assert len(dataset.dataset) == 30
     elif dataset_name == "AIME2026":
         assert first_example["messages"][1]["content"] == "277"
-        assert len(dataset.dataset) == 480
+        assert len(dataset.dataset) == 30
 
     # check the combined message
     chat_template = "{% for message in messages %}{%- if message['role'] == 'system'  %}{{'Context: ' + message['content'].strip()}}{%- elif message['role'] == 'user'  %}{{' Question: ' + message['content'].strip() + ' Answer:'}}{%- elif message['role'] == 'assistant'  %}{{' ' + message['content'].strip()}}{%- endif %}{% endfor %}"
@@ -266,6 +364,8 @@ def test_build_in_dataset(dataset_name, tokenizer):
     [
         ("OpenMathInstruct-2", "expected_answer"),
         ("OpenMathInstruct-2", "generated_solution"),
+        ("NuminaMath-1.5", None),
+        ("OpenR1-Math-220k", None),
         ("tulu3_sft_mixture", None),
     ],
 )
@@ -295,8 +395,22 @@ def test_build_in_dataset_with_split_validation(dataset_name, output_key, tokeni
             assert (
                 first_example["messages"][1]["content"][:20] == "Let's denote the poi"
             )
+    elif dataset_name == "NuminaMath-1.5":
+        # The default filters drop the non-verifiable sentinel answers, so no
+        # surviving row (train or val) may carry one.
+        for example in (first_example, first_val_example):
+            assert example["messages"][1]["content"].strip().lower() not in (
+                "proof",
+                "notfound",
+            )
+    elif dataset_name == "OpenR1-Math-220k":
+        assert first_example["messages"][1]["content"][:20] == " (n, k) = (5, 2) "
     elif dataset_name == "tulu3_sft_mixture":
         assert first_example["messages"][1]["content"][:20] == "I'm sorry, but I can"
+    else:
+        raise ValueError(
+            f"Unknown dataset: {dataset_name}. Please add a test for this dataset."
+        )
 
     # check the combined message
     messages = [first_example["messages"], first_val_example["messages"]]
@@ -312,9 +426,9 @@ def test_build_in_dataset_with_split_validation(dataset_name, output_key, tokeni
     for i in range(2):
         assert combined_message[i] == (
             " Question: "
-            + messages[i][0]["content"]
+            + messages[i][0]["content"].strip()
             + " Answer: "
-            + messages[i][1]["content"]
+            + messages[i][1]["content"].strip()
         )
 
 

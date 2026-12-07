@@ -16,14 +16,13 @@ import pytest
 import torch
 
 from nemo_rl.distributed.model_utils import (
+    ChunkedDistributedCrossEntropyToFixedLogits,
     ChunkedDistributedEntropy,
     ChunkedDistributedGatherLogprob,
     ChunkedDistributedHiddenStatesToLogprobs,
     ChunkedDistributedLogprob,
-    DistributedCrossEntropy,
     DistributedLogprob,
     _compute_distributed_log_softmax_with_grad,
-    _compute_distributed_softmax,
     _get_world_size_or_1,
 )
 
@@ -101,18 +100,6 @@ def test_distributed_log_softmax_keeps_collectives_for_larger_world_size(
     assert calls == {"all_reduce": 1, "functional_all_reduce": 1}
 
 
-def test_distributed_softmax_skips_collectives_for_world_size_one(monkeypatch):
-    _mock_distributed_world_size(monkeypatch, world_size=1)
-    _forbid_collectives(monkeypatch)
-
-    logits = torch.randn(2, 3, 5)
-
-    actual = _compute_distributed_softmax(logits.clone(), group=None)
-    expected = torch.softmax(logits.float(), dim=-1)
-
-    torch.testing.assert_close(actual, expected)
-
-
 def test_selected_logprob_and_cross_entropy_skip_collectives_for_world_size_one(
     monkeypatch,
 ):
@@ -130,14 +117,19 @@ def test_selected_logprob_and_cross_entropy_skip_collectives_for_world_size_one(
     ).squeeze(-1)
     torch.testing.assert_close(actual_logprobs, expected_logprobs)
 
-    student_logits = torch.randn(2, 3, 5)
-    target_logits = torch.randn(2, 3, 5)
-    actual_ce = DistributedCrossEntropy.apply(student_logits, target_logits, None, True)
+    student_logits = torch.randn(2, 3, 5, requires_grad=True)
+    teacher_logits = torch.randn(2, 3, 5)
+    actual_ce = ChunkedDistributedCrossEntropyToFixedLogits.apply(
+        student_logits, teacher_logits, 2, None, False
+    )
     expected_ce = -(
-        torch.softmax(target_logits.float(), dim=-1)
-        * torch.log_softmax(student_logits.float(), dim=-1)
+        torch.softmax(student_logits, dim=-1)
+        * torch.log_softmax(teacher_logits, dim=-1)
     ).sum(dim=-1)
     torch.testing.assert_close(actual_ce, expected_ce)
+    (actual_grad,) = torch.autograd.grad(actual_ce.sum(), student_logits)
+    (expected_grad,) = torch.autograd.grad(expected_ce.sum(), student_logits)
+    torch.testing.assert_close(actual_grad, expected_grad)
 
 
 def test_chunked_distributed_logprob_skips_collectives_for_world_size_one(

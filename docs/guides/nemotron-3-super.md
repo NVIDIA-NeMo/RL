@@ -1,4 +1,10 @@
+---
+orphan: true
+---
+
 # Nemotron 3 Super
+
+> **Note:** This document has moved and will be deprecated here. See the new location: https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/models/nemotron/nemotron-3-super.md
 
 **Technical Report:** [NVIDIA Nemotron-3-Super Technical Report](https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3-Super-Technical-Report.pdf)
 
@@ -22,7 +28,7 @@ docker buildx build \
 FROM nvcr.io/nvidia/nemo-rl:v0.7.0
 
 ARG NEMO_GYM_CUDA=cu130
-ARG NEMO_GYM_VLLM_VERSION=0.17.0
+ARG NEMO_GYM_VLLM_VERSION=0.20.0
 ARG WHEEL_ARCH=x86_64
 RUN <<'RUNEOF' bash -exu -o pipefail
 cd /opt/nemo-rl
