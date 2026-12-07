@@ -64,7 +64,9 @@ def main() -> None:
     mixed_steps = 0
     changed_steps = 0
     for step in range(1, expected_steps + 1):
-        dump = args.log_dir / f"train_data_step{step}.jsonl"
+        dumps = list(args.log_dir.rglob(f"train_data_step{step}.jsonl"))
+        assert len(dumps) == 1, f"Expected one dump for step {step}, found {dumps}"
+        dump = dumps[0]
         with dump.open() as stream:
             rows = [json.loads(line) for line in stream]
         assert rows, f"{dump}: empty training dump"
