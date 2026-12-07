@@ -147,10 +147,7 @@ def _bounded_meta_partitions(
     so that splitting an aligned ``meta`` keeps every partition — including a
     smaller final partition — aligned for DP sharding and static microbatching.
     """
-    if row_limit is not None and (
-        isinstance(row_limit, bool) or not isinstance(row_limit, int) or row_limit <= 0
-    ):
-        raise ValueError(f"{config_name} must be a positive integer or null")
+    _validate_dispatch_row_limit(row_limit, config_name=config_name)
     if isinstance(alignment, bool) or not isinstance(alignment, int) or alignment <= 0:
         raise ValueError(f"alignment must be a positive integer, got {alignment!r}")
     if row_limit is not None and row_limit % alignment != 0:
@@ -164,6 +161,13 @@ def _bounded_meta_partitions(
         meta.slice(start, min(start + row_limit, meta.size))
         for start in range(0, meta.size, row_limit)
     ]
+
+
+def _validate_dispatch_row_limit(row_limit: Any, *, config_name: str) -> None:
+    if row_limit is not None and (
+        isinstance(row_limit, bool) or not isinstance(row_limit, int) or row_limit <= 0
+    ):
+        raise ValueError(f"{config_name} must be a positive integer or null")
 
 
 logger = logging.getLogger(__name__)
@@ -646,7 +650,8 @@ class TQPolicy(TQDriverMixin, Policy):
 
         The input order is the logical DP-rank order. Producer field lists
         remain unchanged because an SFT loader can provide a narrower schema
-        than the rollout training path.
+        than the rollout training path. Placed batches are not split, because
+        their sharding and packing plan belongs to the producer.
         """
         dp_world = self.sharding_annotations.get_axis_size("data_parallel")
         if len(dp_metas) != dp_world:
@@ -654,6 +659,17 @@ class TQPolicy(TQDriverMixin, Policy):
                 "Placed metadata must contain exactly one batch per DP rank: "
                 f"got {len(dp_metas)} batches for dp_world={dp_world}."
             )
+        config_name = "train_max_physical_rows_per_dispatch"
+        row_limit = self.cfg.get(config_name)
+        _validate_dispatch_row_limit(row_limit, config_name=config_name)
+        if row_limit is not None:
+            rows = sum(meta.size for meta in dp_metas)
+            if rows > row_limit:
+                raise ValueError(
+                    f"Placed metadata contains {rows} physical rows, exceeding "
+                    f"{config_name}={row_limit}. Reduce the producer batch size "
+                    "or raise the dispatch limit."
+                )
         spa, dba = self._packing_args("train_mb_tokens")
         if dba is not None:
             raise ValueError("Placed metadata does not support dynamic batching.")
