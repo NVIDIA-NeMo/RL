@@ -178,6 +178,14 @@ While GAE is the default for PPO, the implementation also supports running witho
 
 - **`"raw_reward"`**: Raw reward as advantage (no value model, no baselines)
 
+### Masked Rows in SingleController Whitening
+
+| Key | Values | Behavior |
+| --- | --- | --- |
+| `ppo.masked_reward_policy` | `exclude` (default), `include` | `exclude` retains existing GAE and whitening over loss-bearing rows. `include` also computes GAE and whitening over verified response tokens in real, loss-masked rows; execution padding stays excluded. |
+
+Loss masks are unchanged: included rows still contribute no policy or critic loss. `include` requires GAE with advantage normalization and the SingleController PPO entrypoint. This uses GRPO's `masked_reward_policy` naming, but PPO computes per-token GAE statistics rather than a group reward baseline. PPO does not support `exclude_infra` in this version.
+
 ## PPO Training Loop
 
 The PPO training loop, [ppo_train](../../nemo_rl/algorithms/ppo.py), follows this sequence each step:
@@ -366,7 +374,7 @@ value_loss_fn:
 - **`ppo.value_training_mode`**: SingleController critic execution: `whole_batch` (default) trains each epoch on the assembled batch; `split` replays its chunks and performs one optimizer update per epoch. Split mode does not currently overlap critic training with policy work.
 - **`ppo.policy_training_start_step`**: Number of critic-only warmup steps before policy training begins
 - **`ppo.warm_start_value_checkpoint`**: Checkpoint step directory whose `value/` seeds the critic on a fresh run. See [Warm-Starting the Critic](#warm-starting-the-critic)
-- **`ppo.seq_logprob_error_threshold`**: Nullable sequence-level multiplicative probability-error threshold. PPO always logs sequence-level train/generation mismatch metrics; when this is set, sequences above the threshold are excluded from advantage and loss computation.
+- **`ppo.seq_logprob_error_threshold`**: Nullable sequence-level multiplicative probability-error threshold. PPO always logs sequence-level train/generation mismatch metrics; when this is set, sequences above the threshold are excluded from loss and, by default (`masked_reward_policy: exclude`), advantage computation. With SingleController PPO's `masked_reward_policy: include`, verified real response tokens remain in GAE and whitening; policy and critic loss masks and execution-padding exclusion are unchanged.
 - **`ppo.async_ppo`**: Enables replay-buffer-based asynchronous PPO. See [Asynchronous PPO](#asynchronous-ppo) for requirements and staleness controls.
 - **`ppo.adv_estimator.name`**: Set to `"gae"` for GAE advantage estimation (PPO default)
 - **`ppo.adv_estimator.gae_lambda`**: GAE $\lambda$ parameter (bias-variance tradeoff, typically 0.95)
