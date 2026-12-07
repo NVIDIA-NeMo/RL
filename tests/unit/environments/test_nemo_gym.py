@@ -2621,6 +2621,13 @@ def test_spinup_hands_gym_the_policy_api_key_through_the_environment(monkeypatch
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     monkeypatch.setattr(
         gym_server_utils.ServerClient, "load_from_global_config", MagicMock()
@@ -2668,6 +2675,13 @@ def _fake_gym_run_helper(monkeypatch, gym_mod, gym_cli, gym_rollout_collection):
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     # _spinup resolves the rollout client up front, which would otherwise reach
     # the head server the fake RunHelper never started.
@@ -2711,6 +2725,7 @@ def test_spinup_projects_a_telemetry_block_only_when_this_process_exports(monkey
             checkpoint_instance=GymCheckpointInstance("nemo_gym", 0),
             turn_checkpointing_enabled=False,
             generation_prefix_cuts_enabled=False,
+            mask_sample_rule_fields=(),
         )
         NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
         return started[-1]
@@ -2771,6 +2786,7 @@ def test_spinup_forwards_job_identity_to_gym_servers(monkeypatch):
             checkpoint_instance=GymCheckpointInstance("nemo_gym", 0),
             turn_checkpointing_enabled=False,
             generation_prefix_cuts_enabled=False,
+            mask_sample_rule_fields=(),
         )
         NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
         return parse_otel_resource_attributes(os.environ["OTEL_RESOURCE_ATTRIBUTES"])
@@ -2847,6 +2863,13 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     monkeypatch.setattr(
         gym_server_utils.ServerClient, "load_from_global_config", MagicMock()
@@ -2919,6 +2942,13 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
             )
 
     monkeypatch.setattr(gym_cli, "RunHelper", _FakeRunHelper)
+    # Gym's start() caches the config it started with, and _spinup reads the
+    # head-server port back from it.
+    import nemo_gym.config.global_config as gym_global_config
+
+    monkeypatch.setattr(
+        gym_global_config, "get_global_config_dict", lambda *_, **__: started[-1]
+    )
     monkeypatch.setattr(gym_rollout_collection, "RolloutCollectionHelper", MagicMock())
     monkeypatch.setattr(
         gym_server_utils.ServerClient, "load_from_global_config", MagicMock()
