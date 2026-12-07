@@ -33,6 +33,9 @@ policy:
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
   train_global_batch_size: 128
   train_micro_batch_size: 1
+  # Optional TransferQueue caps; leave the logprob key absent to inherit the training cap.
+  # train_max_physical_rows_per_dispatch: null  # Uncapped; set an aligned positive row count to cap.
+  # logprob_max_physical_rows_per_dispatch: null  # Uncomment to disable the logprob cap independently.
   max_total_sequence_length: 8192
   precision: "bfloat16"
   activation_checkpointing_enabled: false

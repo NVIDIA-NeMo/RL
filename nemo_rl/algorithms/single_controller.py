@@ -2917,6 +2917,8 @@ class SingleControllerActor:
             value_inference_prepared = False
             chunks_dispatched = 0
             policy_train_dispatches = 0
+            # Fallback for trainers that don't report completed worker fanouts.
+            open_policy_train_calls = 0
             calibration_batches: list[BatchedDataDict[Any]] = []
             selected_rollout_metrics: list[dict[str, Any]] = []
             # Only the final epoch's metrics are retained for each model.
@@ -3421,7 +3423,7 @@ class SingleControllerActor:
                                         train_meta,
                                         train_fields=self._train_fields,
                                     )
-                                    policy_train_dispatches += 1
+                                    open_policy_train_calls += 1
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.
                                     if self._is_ppo and not self._streaming_ppo:
@@ -3434,6 +3436,11 @@ class SingleControllerActor:
                                         policy_result = await asyncio.to_thread(
                                             self._trainer.finish_train_step
                                         )
+                                        policy_train_dispatches += policy_result.get(
+                                            "policy_train_dispatches",
+                                            open_policy_train_calls,
+                                        )
+                                        open_policy_train_calls = 0
                                         step_open = False
 
                     if train_meta.sequence_lengths:
@@ -3616,6 +3623,9 @@ class SingleControllerActor:
                             policy_result = await asyncio.to_thread(
                                 self._trainer.finish_train_step
                             )
+                            policy_train_dispatches += policy_result.get(
+                                "policy_train_dispatches", open_policy_train_calls
+                            )
                         step_open = False
                     if is_policy_training_step and not self._gen.blocks_training():
                         # Publish exactly one policy version before full-batch
@@ -3709,6 +3719,9 @@ class SingleControllerActor:
                         else:
                             policy_result = await asyncio.to_thread(
                                 self._trainer.finish_train_step
+                            )
+                            policy_train_dispatches += policy_result.get(
+                                "policy_train_dispatches", open_policy_train_calls
                             )
                     await self._rollout_snapshots.begin_optimizer_commit(
                         drain_snapshot=False

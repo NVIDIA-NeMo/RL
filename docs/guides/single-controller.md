@@ -61,7 +61,7 @@ The sampler aligns chunks to both training and logprob microbatches on every DP 
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
 Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
-`train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
+`train/policy_train_dispatches` counts completed policy backward dispatches, including each physical-row partition produced by the cap below, across all policy epochs in the step.
 
 Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
 Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
@@ -422,9 +422,17 @@ Field definitions:
 
 `policy.train_max_physical_rows_per_dispatch` caps the number of physical rows materialized by one policy training dispatch, not the number of prompt groups. Omit it or set it to `null` for no cap. Splitting a dispatch does not change the optimizer step or its normalization. In AutoModel's full-batch mode, the training cap must be at least `policy.train_global_batch_size`; in streaming mode, smaller caps are allowed subject to DP and microbatch alignment.
 
-Producer-placed SFT batches are not split. If their combined physical rows across DP ranks exceed the training cap, dispatch fails before starting any worker work.
+Producer-placed SFT batches are not split. If their combined physical rows across DP ranks exceed the training cap, dispatch fails before sending the backward work to workers.
 
 `policy.logprob_max_physical_rows_per_dispatch` independently caps policy and reference logprob dispatches. If omitted, it inherits the training cap; explicit `null` disables the logprob cap. Both caps must be positive multiples of the policy DP size, and under static batching they must be multiples of DP size times the corresponding training microbatch or logprob batch size.
+
+For example, with DP size 2 and both batch sizes set to 2, the following caps training at eight physical rows and leaves logprob dispatches uncapped:
+
+```yaml
+policy:
+  train_max_physical_rows_per_dispatch: 8
+  logprob_max_physical_rows_per_dispatch: null  # Omit this line to inherit 8.
+```
 
 ## Dynamic sampling
 

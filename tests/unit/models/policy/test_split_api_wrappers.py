@@ -171,6 +171,7 @@ def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
     # opd_full off, as __init__ leaves it when the config block is absent.
     p._opd_full_field = None
     p._opd_full_teacher_index_field = None
+    p._train_step_dispatches = 0
     p.flops_tracker = None
     wg = MagicMock()
     wg.run_all_workers_single_data.return_value = ["f0", "f1"]
@@ -244,10 +245,18 @@ class TestTQPolicySplitFanout:
             sequence_lengths=[10 + i for i in range(12)],
         )
         with (
+            patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray,
             patch.object(TQPolicy, "_stamp_pad_seqlen"),
             patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
         ):
+            mock_ray.get.return_value = [
+                {"global_loss": 1.0, "grad_norm": 0.5, "all_mb_metrics": {}}
+            ]
+            p.begin_train_step(loss_fn="LF")
             assert p.train_microbatches_from_meta(meta) is None
+            # Partitions accumulate into the caller's already-open step.
+            assert wg.run_all_workers_single_data.call_count == 1
+            assert p.finish_train_step()["policy_train_dispatches"] == 2
 
         # Exercises the real shard_meta_for_dp: partitions of 8 and 4 split into
         # (4, 4) and (2, 2) rows per DP rank, preserving microbatch divisibility.
@@ -265,8 +274,6 @@ class TestTQPolicySplitFanout:
             [[10, 11, 12, 13], [14, 15, 16, 17]],
             [[18, 19], [20, 21]],
         ]
-        # Partitions accumulate into one open step; begin/finish stay with the caller.
-        wg.run_all_workers_single_data.assert_not_called()
 
     def test_train_microbatches_bound_physical_rows_with_packing_real_sharder(self):
         p, wg = _make_tq_policy()
