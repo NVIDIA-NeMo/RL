@@ -14,6 +14,7 @@
 
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -26,6 +27,29 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_osworld_submit_mount_covers_segment_logs(
     tmp_path: Path, external_series: bool
 ) -> None:
+    checkout = tmp_path / "checkout"
+    scripts_path = Path("examples/nemo_gym/osworld_v2")
+    scripts = checkout / scripts_path
+    scripts.mkdir(parents=True)
+    for name in (
+        "submit.sh",
+        "runtime_env.sh",
+        "node_setup.sh",
+        "prepare_gym_agent.sh",
+        "driver.sh",
+    ):
+        shutil.copyfile(REPO_ROOT / scripts_path / name, scripts / name)
+    shutil.copyfile(REPO_ROOT / "ray.sub", checkout / "ray.sub")
+    # The dry run checks submodule files exist but never imports either package.
+    bridge = checkout / "3rdparty/Megatron-Bridge-workspace/Megatron-Bridge"
+    for entry in (
+        "src/megatron/bridge/__init__.py",
+        "3rdparty/Megatron-LM/megatron/core/__init__.py",
+    ):
+        path = bridge / entry
+        path.parent.mkdir(parents=True)
+        path.touch()
+
     inputs = tmp_path / "inputs"
     model = inputs / "model"
     model.mkdir(parents=True)
@@ -71,8 +95,8 @@ def test_osworld_submit_mount_covers_segment_logs(
     sbatch.write_text("#!/bin/bash\nexit 99\n")
     sbatch.chmod(0o755)
     completed = subprocess.run(
-        ["bash", "examples/nemo_gym/osworld_v2/submit.sh", str(env_file)],
-        cwd=REPO_ROOT,
+        ["bash", str(scripts / "submit.sh"), str(env_file)],
+        cwd=checkout,
         env={"PATH": f"{tmp_path}:{os.defpath}"},
         capture_output=True,
         text=True,
