@@ -30,7 +30,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import ray.exceptions
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
@@ -333,6 +333,35 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
 
 
 @pytest.mark.parametrize(
+    ("rules", "expected"),
+    [
+        (None, ()),
+        (
+            [{"field": "response.metadata.ng_termination_reason", "equals": "x"}],
+            ("response.metadata.ng_termination_reason",),
+        ),
+    ],
+)
+def test_build_nemo_gym_config_carries_the_mask_rule_fields(
+    detected_uv_dirs, rules, expected
+):
+    env_configs = _env_configs()
+    if rules is not None:
+        env_configs["mask_sample_rules"] = rules
+
+    cfg = build_nemo_gym_config(
+        env_configs,
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+    assert cfg["mask_sample_rule_fields"] == expected
+
+
+@pytest.mark.parametrize(
     ("configured", "expected"),
     [
         ({}, ("/opt/nemo-gym/.uv-cache", "/opt/nemo-gym/venvs")),
@@ -422,6 +451,9 @@ def _stub_gym_spinup(run_helper):
     cli.RunHelper = lambda: run_helper
     config = types.ModuleType("nemo_gym.config")
     config.MODEL_CALL_SAMPLING_BLOCK = "model_call_sampling"
+    # Gym keeps the head server on the port RL picked (5000 below).
+    global_config = types.ModuleType("nemo_gym.global_config")
+    global_config.get_global_config_dict = lambda: {"head_server": {"port": 5000}}
     rollout_collection = types.ModuleType("nemo_gym.rollout_collection")
     rollout_collection.RolloutCollectionHelper = MagicMock
     server_utils = types.ModuleType("nemo_gym.server_utils")
@@ -435,6 +467,7 @@ def _stub_gym_spinup(run_helper):
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
                 "nemo_gym.config": config,
+                "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,
                 "nemo_gym.server_utils": server_utils,
             },
@@ -1336,6 +1369,72 @@ def test_build_nemo_gym_actors_unsharded_makes_exactly_one_actor(
         cluster.actor_options[0]["scheduling_strategy"],
         nemo_gym_mod.NodeAffinitySchedulingStrategy,
     )
+
+
+@pytest.mark.parametrize("guard", [False, True])
+@pytest.mark.parametrize("source", ["common", "shard", "inherited"])
+@pytest.mark.parametrize(
+    "settings,override,rejected",
+    [
+        ({"keep_rounds": 1}, {}, True),
+        ({"keep_rounds": 1}, {"keep_rounds": None}, False),
+        ({"context_history": {"enabled": True}}, {}, True),
+        (
+            {"context_history": {"enabled": True}},
+            {"context_history": {"enabled": False}},
+            False,
+        ),
+        (
+            {"context_history": {"enabled": True}},
+            {"context_history": {"policy": {"type": "identity"}}},
+            False,
+        ),
+    ],
+)
+def test_sharded_rewritten_history_checks_effective_config_before_allocating(
+    detected_uv_dirs, guard, source, settings, override, rejected
+):
+    agent = {"responses_api_agents": {"browsecomp_agent": settings}}
+    env_configs = _shard_env_configs(
+        shards=[{"name": "judged", "config_paths": ["judge.yaml"]}],
+    )
+    gym = env_configs["nemo_gym"]
+    shard = gym["shards"][0]
+    if source == "common":
+        gym["common_overrides"] = {"agent": agent}
+    elif source == "inherited":
+        gym["agent"] = agent
+        shard["inherited_overlays"] = ["agent"]
+    else:
+        override = OmegaConf.to_container(OmegaConf.merge(settings, override))
+    shard["overrides"] = {
+        "agent": {"responses_api_agents": {"browsecomp_agent": override}}
+    }
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        kwargs = dict(
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=False,
+            token_capture={
+                "enabled": True,
+                "capture_dir": "/capture",
+                "forest": {"enabled": True, "invalidate_rewritten_history": guard},
+            },
+        )
+        if guard and rejected:
+            with pytest.raises(
+                ValueError, match="invalidate_rewritten_history.*judged"
+            ):
+                build_nemo_gym_actors(env_configs, **kwargs)
+            assert cluster.events == []
+            assert cluster.actors == []
+        else:
+            build_nemo_gym_actors(env_configs, **kwargs)
+            assert len(cluster.actors) == 1
 
 
 def test_build_nemo_gym_config_keeps_the_policy_api_key_out_of_gyms_config(

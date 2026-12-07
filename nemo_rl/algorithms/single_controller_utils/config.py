@@ -76,7 +76,10 @@ from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    should_use_nemo_gym,
+    validate_rewritten_history_compaction,
+)
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
@@ -743,6 +746,20 @@ class ForestConfig(BaseModel, extra="allow"):
     # max_rows_per_rollout drops; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+    # What a failed segment invalidates.
+    # owner: every row of its logical rollout (default).
+    # row: only that row, unless it holds the scored call. Sequence-logprob-error
+    # and overlong filtering then mask each failing row alone, the scored row
+    # included.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    # Mask a root segment that was never continued when another root started
+    # from the same prompt tokens and was continued (a retried first request).
+    mask_uncontinued_roots: bool = False
+    # vLLM generation only. Mask the whole rollout when a later call carries
+    # assistant history that matches no captured call (rewritten history),
+    # instead of rooting it as a new segment, so earlier generations never
+    # train as prompt. A subagent's first call carries no assistant history.
+    invalidate_rewritten_history: bool = False
 
     @field_validator("selection_policy")
     @classmethod
@@ -854,6 +871,12 @@ class RolloutRecoveryConfig(BaseModel, extra="allow"):
     prefix_write_max_rows: Annotated[int, Field(gt=0)] = 256
     # Tokens per TQ write at a checkpoint cut; a larger row is written alone.
     prefix_write_max_tokens: Annotated[int, Field(gt=0)] = 4_194_304
+    # Writer actors per engine, or per HTTP frontend on native vLLM, that build
+    # and write a cut's rows in parallel, each needing one free CPU on its
+    # generation node. Only with target_level: prefix on a TransferQueue data
+    # plane, where the rows are built in writer actors rather than in the
+    # generation worker.
+    prefix_writers: Annotated[int, Field(gt=0)] = 1
     # Rows per TQ read at restore. 1 = each restore reads on its own.
     prefix_read_max_rows: Annotated[int, Field(gt=0)] = 256
 
@@ -2052,15 +2075,12 @@ def validate_grpo_chunk_cap_alignment(
 ) -> None:
     """Reject a GRPO chunk cap whose samples cannot split across the policy.
 
-    GRPO passes no ``group_multiple`` to the sampler, so a chunk can be any size
-    from the floor up to the cap, and the training dispatch shards it without
-    ``allow_uneven_shards``. The chunk therefore has to satisfy the same
+    The training dispatch shards chunks without ``allow_uneven_shards``.
+    A capped chunk therefore has to satisfy the same
     ``sample_multiple`` PPO aligns to: the DP split, and under static batching the
     microbatch split inside each rank as well. This guards the full-cap chunk
     only: a cap of 3 at 2 generations per prompt is 6 samples, which fails on a
-    DP of 4. An unaligned chunk below the cap stays reachable, as it already is
-    from an unaligned ``min_groups_for_streaming_train``, which no validator
-    covers today.
+    DP of 4. AutoModel additionally aligns the sampler's selections below the cap.
 
     Only a cap below ``num_prompts_per_step`` can bind, and Forest is exempt:
     execution padding brings each training batch to the execution row multiple,
@@ -2097,6 +2117,40 @@ def validate_grpo_chunk_cap_alignment(
         )
 
 
+def resolve_automodel_grpo_chunk_alignment(
+    master_config: MasterConfig, policy_dp: int
+) -> int:
+    """Resolve whole prompt-group alignment for static AutoModel streaming."""
+    policy = master_config.policy
+    automodel = policy.get("automodel_cfg")
+    grpo = master_config.grpo
+    min_groups = master_config.async_rl.min_groups_for_streaming_train
+    if (
+        not automodel
+        or not automodel["enabled"]
+        or min_groups >= grpo.num_prompts_per_step
+    ):
+        return 1
+
+    sample_alignment = sample_multiple(policy, policy_dp)
+    group_multiple = sample_alignment // math.gcd(
+        sample_alignment, grpo.num_generations_per_prompt
+    )
+    if grpo.num_prompts_per_step % group_multiple:
+        raise ValueError(
+            f"AutoModel streaming requires num_prompts_per_step divisible by {group_multiple}"
+        )
+    aligned_floor = math.ceil(min_groups / group_multiple) * group_multiple
+    if aligned_floor >= grpo.num_prompts_per_step:
+        raise ValueError(
+            f"AutoModel streaming minimum ({min_groups} prompt groups) aligns to "
+            f"{aligned_floor} groups, which fills the entire step "
+            f"({grpo.num_prompts_per_step} groups). Reduce the minimum or "
+            "increase num_prompts_per_step."
+        )
+    return group_multiple
+
+
 def _validate_automodel_single_controller_config(master_config: MasterConfig) -> None:
     """Fail before allocating workers for unsupported AutoModel SC combinations."""
     policy = master_config.policy
@@ -2107,18 +2161,24 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     algo_cfg = algo_config(master_config)
     async_cfg = master_config.async_rl
     sampler = async_cfg.sampler
+    streaming = async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
-    # The worker needs a complete batch; reject everything that can close a step short.
+    # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
+        "loss_fn.positive_example_nll_weight": (
+            streaming and master_config.loss_fn.positive_example_nll_weight != 0
+        ),
         "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
         "grpo.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
         "token_capture.enabled": master_config.token_capture.enabled,
         "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
         "async_rl.min_groups_for_streaming_train": (
-            async_cfg.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step
+            not 1
+            <= async_cfg.min_groups_for_streaming_train
+            <= algo_cfg.num_prompts_per_step
         ),
         "async_rl.rollout_failure.max_skipped_prompts": bool(
             async_cfg.rollout_failure.max_skipped_prompts
@@ -2160,12 +2220,20 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
     if rejected:
         raise ValueError(
-            "AutoModel SC supports text GRPO on in_order sampling, full-batch "
+            "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"
         )
+
+
+def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
+    """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
+    gym = master_config.env.get("nemo_gym")
+    if gym is None or gym.get("shards"):
+        return
+    validate_rewritten_history_compaction(gym)
 
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
@@ -2181,6 +2249,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "setup requires policy-first initialization. Use the non-streaming "
             "GRPO or distillation entrypoint. Tracked in "
             "https://github.com/NVIDIA-NeMo/RL/issues/5415."
+        )
+    forest = master_config.token_capture.forest
+    if forest.enabled and forest.invalidate_rewritten_history:
+        _validate_rewritten_history_compaction(master_config)
+    if (
+        forest.enabled
+        and forest.invalidate_rewritten_history
+        and master_config.policy["generation"]["backend"] != "vllm"
+    ):
+        raise ValueError(
+            "token_capture.forest.invalidate_rewritten_history requires the vllm "
+            "generation backend"
         )
     if master_config.loss_fn.seq_logprob_error_in_loss:
         _validate_seq_logprob_error_in_loss(master_config)

@@ -80,6 +80,7 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
         "rollout_recovery.prefix_read_max_rows",
         "rollout_recovery.prefix_write_max_rows",
         "rollout_recovery.prefix_write_max_tokens",
+        "rollout_recovery.prefix_writers",
         "token_capture.capture_dir",
         "token_capture.capture_dir_cleanup",
         "token_capture.control_auth_token",
@@ -389,6 +390,11 @@ def bootstrap_compatibility_identity(
 ) -> BootstrapCompatibilityIdentity:
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
+    capture = dumped.get("token_capture")
+    if capture is not None:
+        forest = capture.get("forest")
+        if forest is not None and forest.get("invalidate_rewritten_history") is False:
+            forest.pop("invalidate_rewritten_history")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):

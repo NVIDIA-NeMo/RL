@@ -139,6 +139,10 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
 )
+from nemo_rl.experience.mask_sample_rules import (
+    copy_rule_fields,
+    parse_mask_sample_rules,
+)
 from nemo_rl.experience.reward_penalties import scored_text_checks
 from nemo_rl.models.generation.dynamo.config import (
     dynamo_enabled,
@@ -758,6 +762,9 @@ class NemoGymConfig(TypedDict):
     # server, switches run_rollouts to receipt mode, and assembles receipts
     # from the manifest control route. None/absent = legacy token-echo path.
     token_capture: NotRequired[Dict[str, Any] | None]
+    # Dotted fields of env.mask_sample_rules, derived by the actor builder. Forest
+    # results keep them beside the top-level scalars so the rules still match.
+    mask_sample_rule_fields: NotRequired[tuple[str, ...]]
     # Internal checkpoint topology. These are derived by the actor builder,
     # never read from user YAML.
     checkpoint_instance: GymCheckpointInstance
@@ -823,6 +830,40 @@ def _reject_queued_environment_servers(global_config: Mapping[str, Any]) -> None
             f"environment servers with max_concurrent_episodes set: {queued}; "
             "set it to null or use 'sibling'"
         )
+
+
+def validate_rewritten_history_compaction(
+    gym: Mapping[str, Any], *, config_path: str = "env.nemo_gym"
+) -> None:
+    """Reject explicit compaction overrides incompatible with the rewrite guard."""
+    for entry_name, entry in gym.items():
+        if not isinstance(entry, Mapping):
+            continue
+        agents = entry.get("responses_api_agents")
+        if agents is None:
+            continue
+        for agent_name, agent in agents.items():
+            path = f"{config_path}.{entry_name}.responses_api_agents.{agent_name}"
+            conflicts = []
+            if (
+                agent_name == "browsecomp_agent"
+                and agent.get("keep_rounds") is not None
+            ):
+                conflicts.append(f"{path}.keep_rounds")
+            history = agent.get("context_history")
+            if (
+                history is not None
+                and history.get("enabled")
+                and (history.get("policy") or {}).get("type") != "identity"
+            ):
+                conflicts.append(f"{path}.context_history.enabled")
+            if conflicts:
+                raise ValueError(
+                    "token_capture.forest.invalidate_rewritten_history conflicts "
+                    f"with explicitly enabled context compaction: {', '.join(conflicts)}. "
+                    "Disable context compaction, or explicitly set "
+                    "context_history.policy.type=identity."
+                )
 
 
 def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
@@ -1308,6 +1349,7 @@ class NemoGym(EnvironmentInterface):
 
         from nemo_gym.cli import GlobalConfigDictParserConfig, RunHelper
         from nemo_gym.config import MODEL_CALL_SAMPLING_BLOCK
+        from nemo_gym.global_config import get_global_config_dict
         from nemo_gym.rollout_collection import RolloutCollectionHelper
         from nemo_gym.server_utils import (
             HEAD_SERVER_KEY_NAME,
@@ -1522,6 +1564,9 @@ Depending on your data shape, you may want to change these values."""
             rh, self.rh = self.rh, None
             rh.shutdown()
             raise
+
+        # Gym moves the head server to a fresh port when its bind fails; follow it.
+        self.head_server_port = get_global_config_dict()[HEAD_SERVER_KEY_NAME]["port"]
 
         # Setup for rollout collection
         self.head_server_config = BaseServerConfig(
@@ -2461,6 +2506,10 @@ Depending on your data shape, you may want to change these values."""
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]
         }
+        # env.mask_sample_rules may read nested fields the filter above drops.
+        rule_fields = self.cfg.get("mask_sample_rule_fields")
+        if rule_fields:
+            copy_rule_fields(result, full_result, rule_fields)
         return {
             "message_log": [],
             "input_message_log": [],
@@ -3266,9 +3315,14 @@ def build_nemo_gym_config(
         ),
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+        mask_sample_rule_fields=_mask_sample_rule_fields(env_configs),
         token_capture=token_capture,
         policy_api_key=policy_api_key,
     )
+
+
+def _mask_sample_rule_fields(env_configs: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(rule.field for rule in parse_mask_sample_rules(env_configs))
 
 
 def _apply_dynamo_dialect(nemo_gym_dict: dict[str, Any], *, frontends: int) -> None:
@@ -3317,6 +3371,7 @@ def _build_gym_actor_config(
     checkpoint_instance: GymCheckpointInstance,
     turn_checkpointing_enabled: bool,
     generation_prefix_cuts_enabled: bool,
+    mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
 ) -> NemoGymConfig:
@@ -3449,6 +3504,7 @@ def _build_gym_actor_config(
         external_service_readiness=external_service_readiness,
         initial_global_config_dict=nemo_gym_dict,
         token_capture=instance_token_capture,
+        mask_sample_rule_fields=mask_sample_rule_fields,
         checkpoint_instance=checkpoint_instance,
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         **port_range,
@@ -3831,6 +3887,7 @@ def build_nemo_gym_actors(
     """
     nemo_gym_dict = dict(env_configs["nemo_gym"])
     plan = parse_shard_plan(nemo_gym_dict)
+    mask_sample_rule_fields = _mask_sample_rule_fields(env_configs)
     # Checked before any actor starts; servers are matched to agents after.
     multi_harness = parse_multi_harness(nemo_gym_dict.get(MULTI_HARNESS_CONFIG_KEY))
 
@@ -3844,6 +3901,7 @@ def build_nemo_gym_actors(
             use_fastokens=use_fastokens,
             turn_checkpointing_enabled=turn_checkpointing_enabled,
             generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+            mask_sample_rule_fields=mask_sample_rule_fields,
             token_capture=token_capture,
             policy_api_key=policy_api_key,
             multi_harness=multi_harness,
@@ -3859,6 +3917,7 @@ def build_nemo_gym_actors(
         use_fastokens=use_fastokens,
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+        mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
         pg_ready_timeout=pg_ready_timeout,
@@ -3877,6 +3936,7 @@ def _build_single_gym_actor(
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
     generation_prefix_cuts_enabled: bool,
+    mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
     multi_harness: MultiHarnessConfig | None = None,
@@ -3894,6 +3954,7 @@ def _build_single_gym_actor(
         ),
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+        mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
     )
@@ -3951,6 +4012,7 @@ def _build_sharded_gym_actors(
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
     generation_prefix_cuts_enabled: bool,
+    mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
     pg_ready_timeout: float,
@@ -3985,6 +4047,16 @@ def _build_sharded_gym_actors(
         shard.name: apply_shard_overlay(base_gym_dict, plan, shard)
         for shard in plan.shards
     }
+    forest = token_capture.get("forest") if token_capture is not None else None
+    if (
+        forest is not None
+        and forest["enabled"]
+        and forest["invalidate_rewritten_history"]
+    ):
+        for shard_name, merged in merged_by_shard.items():
+            validate_rewritten_history_compaction(
+                merged, config_path=f"env.nemo_gym.shards[{shard_name!r}]"
+            )
     # The driver resolves one set of multi-harness routes for all shards, so a
     # shard's override of the block would be ignored. Refuse it instead.
     for shard_name, merged in merged_by_shard.items():
@@ -4050,6 +4122,7 @@ def _build_sharded_gym_actors(
                     ),
                     turn_checkpointing_enabled=turn_checkpointing_enabled,
                     generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+                    mask_sample_rule_fields=mask_sample_rule_fields,
                     token_capture=token_capture,
                     policy_api_key=policy_api_key,
                 )
