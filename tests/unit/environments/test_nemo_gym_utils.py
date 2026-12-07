@@ -34,6 +34,7 @@ from omegaconf import DictConfig
 
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
+    GymLoopingWorkload,
     NEMO_GYM_ACTOR_FQN,
     NEMO_GYM_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     _detect_invalid_tool_call_and_malformed_thinking,
@@ -50,6 +51,53 @@ from nemo_rl.environments.nemo_gym_multi_harness import (
     parse_multi_harness,
     resolve_multi_harness,
 )
+
+
+def test_looping_workload_uses_busiest_replica_and_cpu_budget() -> None:
+    workload = GymLoopingWorkload(
+        inflight_prompt_groups=513,
+        generations_per_prompt=16,
+        replicas=16,
+        assessment_cpus=3,
+    )
+    with pytest.raises(ValueError, match="528 nominal in-flight responses"):
+        workload.validate(2)
+    with pytest.raises(ValueError, match="exceeds the Gym actor CPU budget"):
+        workload.validate(4)
+    workload.validate(3)
+    GymLoopingWorkload(
+        inflight_prompt_groups=512,
+        generations_per_prompt=16,
+        replicas=16,
+        assessment_cpus=2,
+    ).validate(2)
+
+
+def test_worker_looping_diagnostics_are_logged_separately(capsys) -> None:
+    actor = MagicMock()
+    environment = nemo_gym_mod.NemoGymShardSet(
+        handles={"assessed": [actor]}, looping_shards={"assessed"}
+    )
+    diagnostics = {
+        "looping/attempted_total": 100,
+        "looping/assessed_total": 97,
+        "looping/coverage": 0.97,
+        "looping/queue_timeout_total": 3,
+        "looping/p95_queue_wait_ms": 10,
+    }
+    with patch.object(nemo_gym_mod.ray, "get", return_value=(diagnostics, "degraded")):
+        nemo_gym_mod.report_looping_assessment_stats({"nemo_gym": environment})
+
+    actor.drain_looping_assessment_stats.remote.assert_called_once_with()
+    actor.merge_looping_assessment_stats.remote.assert_called_once_with(
+        actor.drain_looping_assessment_stats.remote.return_value
+    )
+    summary, report = capsys.readouterr().out.splitlines()
+    assert summary == "degraded"
+    assert (
+        json.loads(report.removeprefix("Looping assessment diagnostics: "))
+        == diagnostics
+    )
 
 
 @pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])

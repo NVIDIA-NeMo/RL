@@ -144,20 +144,30 @@ def test_loop_zeroing_requires_assessment_on_every_effective_shard(
 
 
 @pytest.mark.nemo_gym
-def test_looping_actor_rejects_an_undersized_pool_before_startup() -> None:
+@pytest.mark.parametrize(
+    ("workers", "groups", "cpus", "error"),
+    [
+        (2, 576, 8, "576 nominal in-flight responses"),
+        (None, 1025, 8, "1040 nominal in-flight responses"),
+        (None, 1, 3, "looping_workers=4 exceeds.*CPU budget"),
+    ],
+)
+def test_looping_actor_rejects_an_undersized_pool_before_startup(
+    workers: int | None, groups: int, cpus: int, error: str
+) -> None:
     actor = object.__new__(NemoGym.__ray_metadata__.modified_class)
     actor._looping_assessor = None
     actor.cfg = {
         "assess_looping": True,
-        "looping_workers": 2,
+        "looping_workers": workers,
         "looping_workload": GymLoopingWorkload(
-            inflight_prompt_groups=576,
+            inflight_prompt_groups=groups,
             generations_per_prompt=16,
             replicas=16,
-            assessment_cpus=8,
+            assessment_cpus=cpus,
         ),
     }
-    with pytest.raises(ValueError, match="576 nominal in-flight responses"):
+    with pytest.raises(ValueError, match=error):
         actor._spinup()
     assert actor._looping_assessor is None
 
@@ -170,7 +180,7 @@ def test_looping_replica_report_merges_counts_before_checking_timeout_budget() -
         actor._looping_assessor = None
         actor.cfg = {"assess_looping": True}
     for _ in range(99):
-        actors[0]._get_looping_assessor().stats.record("labeled", queue_wait_ms=2)
+        actors[0]._get_looping_assessor().stats.record("assessed", queue_wait_ms=2)
     actors[1]._get_looping_assessor().stats.record(
         "queue_timeout", queue_wait_ms=30_000
     )

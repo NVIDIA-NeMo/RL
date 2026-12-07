@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Collection, Iterator, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from time import monotonic, sleep
@@ -755,12 +755,30 @@ def get_nemo_gym_venv_dir() -> str | None:
 
 @dataclass(frozen=True, kw_only=True)
 class GymLoopingWorkload:
-    """Inputs for Gym's sizing check, resolved to each shard at actor creation."""
+    """Training workload and CPU budget for one Gym assessment replica."""
 
     inflight_prompt_groups: int
     generations_per_prompt: int
     replicas: int = 1
     assessment_cpus: int | None = None
+
+    def validate(self, workers: int) -> None:
+        """Reject assessment pools too small for the nominal training workload."""
+        nominal_responses = (
+            math.ceil(self.inflight_prompt_groups / self.replicas)
+            * self.generations_per_prompt
+        )
+        if nominal_responses > 256 * workers:
+            raise ValueError(
+                f"{nominal_responses} nominal in-flight responses per Gym replica "
+                f"exceed 256 responses per looping worker ({workers} workers). "
+                "Increase looping_workers or shard replicas, or reduce the workload."
+            )
+        if self.assessment_cpus is not None and workers > self.assessment_cpus:
+            raise ValueError(
+                f"looping_workers={workers} exceeds the Gym actor CPU budget "
+                f"({self.assessment_cpus}). Increase actor_cpus or reduce looping_workers."
+            )
 
 
 class NemoGymConfig(TypedDict):
@@ -1317,9 +1335,9 @@ class NemoGym(EnvironmentInterface):
             options: dict[str, object] = {"assess_looping": True}
             if (workers := self.cfg.get("looping_workers")) is not None:
                 options["looping_workers"] = workers
-            if (workload := self.cfg.get("looping_workload")) is not None:
-                options["looping_capacity"] = asdict(workload)
             config = LoopingAssessmentConfig.model_validate(options)
+            if (workload := self.cfg.get("looping_workload")) is not None:
+                workload.validate(config.looping_workers)
             self._looping_assessor = LoopingAssessor(max_workers=config.looping_workers)
         return self._looping_assessor
 
@@ -1337,7 +1355,7 @@ class NemoGym(EnvironmentInterface):
     def merge_looping_assessment_stats(
         self, *snapshots: "LoopingAssessmentStats | None"
     ) -> tuple[dict[str, int | float], str] | None:
-        """Merge replica snapshots before returning metrics to the trainer."""
+        """Merge replica snapshots for an operational assessment report."""
         # Gym is available in the rollout actor that merges the Ray results.
         from nemo_gym.rollouts import LoopingAssessmentStats
 
@@ -3807,10 +3825,10 @@ def as_nemo_gym_shard_set(environment: Any) -> NemoGymShardSet:
     return NemoGymShardSet(handles={DEFAULT_SHARD_NAME: [environment]})
 
 
-def collect_looping_assessment_metrics(
+def report_looping_assessment_stats(
     task_to_env: Mapping[str, EnvironmentInterface],
-) -> dict[str, float]:
-    """Collect and report the replicas' assessment outcomes for the train step."""
+) -> None:
+    """Log worker diagnostics independently of the training step's rollout cohort."""
     environment = task_to_env.get("nemo_gym")
     if isinstance(environment, NemoGymShardSet):
         actors = [
@@ -3822,9 +3840,9 @@ def collect_looping_assessment_metrics(
     elif isinstance(environment, ray.actor.ActorHandle):
         actors = [environment]
     else:
-        return {}
+        return
     if not actors:
-        return {}
+        return
 
     try:
         snapshots = [actor.drain_looping_assessment_stats.remote() for actor in actors]
@@ -3834,15 +3852,18 @@ def collect_looping_assessment_metrics(
         )
     except RayError:
         logger.warning(
-            "Could not collect Gym looping assessment metrics for this step.",
+            "Could not collect Gym looping assessment diagnostics.",
             exc_info=True,
         )
-        return {}
+        return
     if report is None:
-        return {}
+        return
     metrics, summary = report
     print(summary, flush=True)
-    return {key: float(value) for key, value in metrics.items()}
+    print(
+        f"Looping assessment diagnostics: {json.dumps(metrics, sort_keys=True)}",
+        flush=True,
+    )
 
 
 def build_nemo_gym_actors(

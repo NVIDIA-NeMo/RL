@@ -364,11 +364,6 @@ def test_browsecomp_progress_recovery_is_not_sampled_output(
             "Framework",
         ),
         (
-            "messages",
-            {"messages": [{"role": "user", "content": "task"}], "max_tokens": 10},
-            "Source-history capture currently requires Responses or Chat",
-        ),
-        (
             "responses",
             {"input": "task", "stream": True, "previous_response_id": "opaque"},
             "Framework",
@@ -384,3 +379,15 @@ def test_existing_framework_capture_protocol_gap(
     assert response.status_code == 422
     assert reason in response.text
     assert not captured.served and not captured.harness.worker_calls
+
+
+def test_messages_api_preserves_capture(captured: Any) -> None:
+    captured.queue.append({"role": "assistant", "content": "done"})
+    response = captured.harness.client.post(
+        "/ng-rollout/owner/training-token-capture/v1/messages",
+        json={"messages": [{"role": "user", "content": "task"}], "max_tokens": 10},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["content"][-1] == {"type": "text", "text": "done"}
+    assert len(captured.harness.worker_calls) == 1
+    assert len(captured.harness.manifest("owner").records) == 1

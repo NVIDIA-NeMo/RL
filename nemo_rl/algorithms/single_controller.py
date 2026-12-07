@@ -192,7 +192,7 @@ from nemo_rl.environments.checkpointing.interfaces import (
 )
 from nemo_rl.environments.nemo_gym import (
     as_nemo_gym_shard_set,
-    collect_looping_assessment_metrics,
+    report_looping_assessment_stats,
     should_use_nemo_gym,
 )
 from nemo_rl.experience.failures import RolloutStall
@@ -4040,10 +4040,8 @@ class SingleControllerActor:
             #   histogram log, pretty-print "Training Results" block,
             #   print_performance_metrics.
             if "nemo_gym" in self._env_handles:
-                step_metrics.update(
-                    await asyncio.to_thread(
-                        collect_looping_assessment_metrics, self._env_handles
-                    )
+                await asyncio.to_thread(
+                    report_looping_assessment_stats, self._env_handles
                 )
             printable_step_metrics = {
                 name: value

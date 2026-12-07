@@ -87,7 +87,7 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
-    collect_looping_assessment_metrics,
+    report_looping_assessment_stats,
     should_use_nemo_gym,
     validate_looping_reward_safeguard,
 )
@@ -2238,7 +2238,7 @@ def ppo_train(
                 is_async_rl=master_config.ppo.async_ppo.enabled,
             )
 
-            metrics.update(collect_looping_assessment_metrics(task_to_env))
+            report_looping_assessment_stats(task_to_env)
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
                 performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX

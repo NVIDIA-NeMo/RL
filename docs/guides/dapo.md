@@ -83,10 +83,9 @@ Rows retain `is_looping` through normal results, recovery contexts and metadata 
 
 Classic GRPO training JSONL includes `is_looping` under `metadata` and records the original grades in `verifier_rewards` alongside the training objective's `rewards`. Synchronous PPO uses the same shaping settings but does not provide this JSONL writer; asynchronous PPO does not support Gym. Restored replay batches with missing assessments retain `null` labels, and unavailable original verifier grades are written as JSON `null`. Those completed outputs remain in the assessment-coverage denominator.
 
-Each optimizer step reports the shared Gym assessment counters, including assessments of responses later filtered by dynamic sampling.
-First-attempt timeouts above 1% mark assessment as degraded in the step log and W&B. Detected loops can zero the reward, and an unavailable label leaves the existing reward adjustments in place.
+Training logs report worker assessment counts, timeouts and p95 queue waits as diagnostics, independently of the optimizer step cohort. First-attempt timeouts above 1% mark assessment as degraded in the log. Detected loops can zero the reward, and an unavailable label leaves the existing reward adjustments in place.
 
-Training reports `looping/rate = flagged / assessed` when any output was assessed and `looping/coverage = assessed / completed`. The population includes completed outputs before dynamic sampling, including retained masked outputs, independently of verifier grade. The accompanying `looping/*_total` counts pool groups with unequal denominators. Execution padding and failed requests contribute no completed output.
+Training reports `looping/rate = flagged / assessed` when any output was assessed and `looping/coverage = assessed / completed`. The population includes completed outputs before dynamic sampling, including retained masked outputs, independently of verifier grade. Internal completed, assessed and flagged counts pool groups with unequal denominators before computing the two reported ratios. Execution padding and failed requests contribute no completed output.
 
 SingleController omits looping ratios for restored steps whose complete pre-filter counts were not checkpointed and logs the affected step range. Reporting resumes on the next fully observed step; saved row labels still control objective zeroing throughout recovery.
 
