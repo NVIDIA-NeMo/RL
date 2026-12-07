@@ -2039,7 +2039,7 @@ def get_policy_logprobs_at_sampler_topk(
             (vocab_parallel_rank + 1) * local_vocab,
             chunk_size,
             vocab_parallel_group,
-            False,
+            not torch.is_grad_enabled(),
         )
     else:
         # CPU/reference path: sequence chunking bounds the temporary FP32 vocab.

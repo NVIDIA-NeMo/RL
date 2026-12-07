@@ -1305,6 +1305,7 @@ class AutomodelPolicyWorkerImpl(
         data: BatchedDataDict[Any],
         micro_batch_size: Optional[int] = None,
         require_router_replay: bool = True,
+        collect_sampler_topk_logprobs: bool = False,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a batch of data.
 
@@ -1331,6 +1332,7 @@ class AutomodelPolicyWorkerImpl(
         sequence_dim, seq_dim_size = check_sequence_dim(data)
 
         all_log_probs = []
+        all_head_logprobs = []
         self.model.eval()
 
         # Create logprobs post-processor
@@ -1338,9 +1340,15 @@ class AutomodelPolicyWorkerImpl(
             cfg=self.cfg,
             enable_seq_packing=self.enable_seq_packing,
             sampling_params=self.sampling_params,
+            collect_sampler_topk_logprobs=collect_sampler_topk_logprobs,
         )
 
         if self.pipeline is not None:
+            if collect_sampler_topk_logprobs:
+                raise NotImplementedError(
+                    "collect_sampler_topk_logprobs is not supported with Automodel "
+                    "pipeline parallelism"
+                )
             return_data = BatchedDataDict[LogprobOutputSpec]()
             return_data["logprobs"] = self._get_pipeline_logprobs(
                 data,
@@ -1384,7 +1392,7 @@ class AutomodelPolicyWorkerImpl(
                     self._autocast_context(),
                 ):
                     # Use forward_with_post_processing_fn for forward pass and post-processing
-                    token_logprobs, _metrics, _ = forward_with_post_processing_fn(
+                    logprobs_out, _metrics, _ = forward_with_post_processing_fn(
                         model=self.model,
                         prepared=prepared,
                         post_processing_fn=logprobs_post_processor,
@@ -1397,7 +1405,12 @@ class AutomodelPolicyWorkerImpl(
                 if batch_idx >= iterator_len:
                     continue
 
-                all_log_probs.append(token_logprobs)
+                if collect_sampler_topk_logprobs:
+                    token_logprobs, head_logprobs = logprobs_out
+                    all_log_probs.append(token_logprobs)
+                    all_head_logprobs.append(head_logprobs)
+                else:
+                    all_log_probs.append(logprobs_out)
 
         # Concatenate all batches
         return_data = BatchedDataDict[LogprobOutputSpec]()
@@ -1405,6 +1418,10 @@ class AutomodelPolicyWorkerImpl(
         return_data["logprobs"] = pad_and_concat(
             all_log_probs, target_len=seq_dim_size
         ).cpu()
+        if collect_sampler_topk_logprobs:
+            return_data["sampler_topk_logprobs"] = pad_and_concat(
+                all_head_logprobs, target_len=seq_dim_size
+            ).cpu()
 
         self.timer.stop("get_logprobs")
         return return_data

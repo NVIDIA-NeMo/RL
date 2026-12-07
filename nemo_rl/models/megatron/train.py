@@ -23,6 +23,7 @@ from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_context_parallel_group,
+    get_context_parallel_rank,
     get_context_parallel_world_size,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
@@ -63,6 +64,7 @@ from nemo_rl.distributed.model_utils import (
     distributed_vocab_topk,
     from_parallel_logits_to_logprobs,
     from_parallel_logits_to_logprobs_packed_sequences,
+    get_policy_logprobs_at_sampler_topk,
 )
 from nemo_rl.models.megatron.config import MegatronModule
 from nemo_rl.models.megatron.data import ProcessedMicrobatch
@@ -888,10 +890,12 @@ class LogprobsPostProcessor:
         cfg: PolicyConfig,
         sampling_params: Optional[TrainingSamplingParams] = None,
         use_fused_linear_logprobs: bool = False,
+        collect_sampler_topk_logprobs: bool = False,
     ):
         self.cfg = cfg
         self.sampling_params = sampling_params
         self.use_fused_linear_logprobs = use_fused_linear_logprobs
+        self.collect_sampler_topk_logprobs = collect_sampler_topk_logprobs
 
     def __call__(
         self,
@@ -924,6 +928,7 @@ class LogprobsPostProcessor:
             cu_seqlens_padded_cpu = to_cpu_int_tuple(cu_seqlens_padded)
 
         def processor_fn_inner(output_tensor):
+            head_logprobs: Optional[torch.Tensor] = None
             if self.use_fused_linear_logprobs:
                 token_logprobs = output_tensor.to(torch.float32)
                 token_logprobs = token_logprobs[:, : original_seq_length - 1]
@@ -931,7 +936,7 @@ class LogprobsPostProcessor:
                 # Same support-renormalized log-probs as the actor loss.
                 packed = self.cfg["sequence_packing"]["enabled"]
                 assert not packed or cu_seqlens is not None
-                token_logprobs, _ = sampler_support_logprobs(
+                token_logprobs, support_head = sampler_support_logprobs(
                     output_tensor,
                     data_dict,
                     self.sampling_params,
@@ -944,6 +949,8 @@ class LogprobsPostProcessor:
                     cu_seqlens_q=to_cpu_int_tuple(cu_seqlens) if packed else None,
                     cu_seqlens_q_padded=cu_seqlens_padded_cpu,
                 )
+                if self.collect_sampler_topk_logprobs:
+                    head_logprobs = support_head
             elif self.cfg["sequence_packing"]["enabled"]:
                 assert cu_seqlens_padded_cpu is not None
                 tp_grp = get_tensor_model_parallel_group()
@@ -962,6 +969,28 @@ class LogprobsPostProcessor:
                     chunk_size=logprob_chunk_size,
                     sampling_params=self.sampling_params,
                 )
+                if self.collect_sampler_topk_logprobs:
+                    assert cu_seqlens is not None
+                    cu_seqlens_cpu = to_cpu_int_tuple(cu_seqlens)
+                    head_logprobs = get_policy_logprobs_at_sampler_topk(
+                        sampler_topk_token_ids=data_dict["sampler_topk_token_ids"],
+                        next_token_logits=output_tensor,
+                        vocab_parallel_rank=tp_rank,
+                        vocab_parallel_group=tp_grp,
+                        context_parallel_group=get_context_parallel_group(),
+                        chunk_size=logprob_chunk_size,
+                        cu_seqlens_q=cu_seqlens_cpu,
+                        cu_seqlens_q_padded=cu_seqlens_padded_cpu,
+                        packed_sampler_topk_token_ids=_pack_input_ids(
+                            data_dict["sampler_topk_token_ids"],
+                            cu_seqlens_cpu,
+                            cu_seqlens_padded_cpu,
+                            cp_rank=get_context_parallel_rank(),
+                            cp_size=get_context_parallel_world_size(),
+                            roll_shift=-1,
+                        ),
+                        sampling_params=self.sampling_params,
+                    )
             else:
                 tp_grp = get_tensor_model_parallel_group()
                 tp_rank = get_tensor_model_parallel_rank()
@@ -976,6 +1005,16 @@ class LogprobsPostProcessor:
                     chunk_size=logprob_chunk_size,
                     sampling_params=self.sampling_params,
                 )
+                if self.collect_sampler_topk_logprobs:
+                    head_logprobs = get_policy_logprobs_at_sampler_topk(
+                        sampler_topk_token_ids=data_dict["sampler_topk_token_ids"],
+                        next_token_logits=output_tensor,
+                        vocab_parallel_rank=tp_rank,
+                        vocab_parallel_group=tp_grp,
+                        context_parallel_group=None,
+                        chunk_size=logprob_chunk_size,
+                        sampling_params=self.sampling_params,
+                    )
 
             # Prepend 0 logprob for first token to maintain same sequence length as input
             token_logprobs = torch.cat(
@@ -992,6 +1031,13 @@ class LogprobsPostProcessor:
 
             token_logprobs = token_logprobs[:, :original_seq_length]
             result_dict = {"logprobs": token_logprobs}
+            if head_logprobs is not None:
+                head_logprobs = torch.cat(
+                    [torch.zeros_like(head_logprobs[:, :1]), head_logprobs], dim=1
+                )
+                result_dict["sampler_topk_logprobs"] = head_logprobs[
+                    :, :original_seq_length
+                ]
 
             return torch.tensor(0.0, device=token_logprobs.device), result_dict
 

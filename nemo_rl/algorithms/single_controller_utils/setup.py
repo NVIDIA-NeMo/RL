@@ -87,6 +87,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     algo_config,
     dedicated_value_enabled,
     forest_execution_row_multiple,
+    grpo_policy_minibatches,
     is_ppo_run,
     resolve_automodel_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
@@ -116,6 +117,7 @@ from nemo_rl.data_plane import (
 )
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD,
     SAMPLER_TOPK_FIELDS,
     SC_ROLLOUT_SCHEMA_FIELDS,
     fields_with_optional_routed_experts,
@@ -462,6 +464,8 @@ def _register_single_controller_partitions(
         )
         if master_config.policy["generation"]["top_logprobs"] > 0:
             partition_fields.extend(SAMPLER_TOPK_FIELDS)
+    if master_config.loss_fn.epro:
+        partition_fields.append(PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD)
     # Reducers declare their columns before any producer can publish values.
     partition_fields.extend(
         make_objective_reduction(
@@ -1134,7 +1138,11 @@ def _megatron_train_iters(
     ppo_config = master_config.ppo if is_ppo_run(master_config) else None
     # train_iters is a scheduler-tick budget. Policy and value need separate
     # budgets when their epoch counts or training start steps differ.
-    policy_epochs = ppo_config.ppo_epochs if ppo_config is not None else 1
+    policy_updates_per_step = (
+        ppo_config.ppo_epochs
+        if ppo_config is not None
+        else grpo_policy_minibatches(master_config)
+    )
     policy_training_steps = algo_cfg.max_num_steps
     if ppo_config is not None:
         policy_training_steps = max(
@@ -1146,7 +1154,7 @@ def _megatron_train_iters(
     if master_config.policy.get("megatron_cfg", {}).get("enabled", False):
         # Megatron-Bridge requires a positive scheduler horizon at setup. A PPO
         # policy scheduler is never advanced when critic warmup spans the whole run.
-        policy_train_iters = max(policy_training_steps * policy_epochs, 1)
+        policy_train_iters = max(policy_training_steps * policy_updates_per_step, 1)
 
     value_train_iters = None
     if ppo_config is not None and master_config.value.get("megatron_cfg", {}).get(
@@ -1415,6 +1423,8 @@ def _trainer_warmup_skip_reason(
         return "on-policy distillation is not covered"
     if master_config.loss_fn.score_centering:
         return "score centering is not covered"
+    if master_config.loss_fn.epro:
+        return "EPRO is not covered"
     if sampler_replay_enabled(policy_config["generation"]):
         return "sampler replay is not covered"
     if not steps_left:

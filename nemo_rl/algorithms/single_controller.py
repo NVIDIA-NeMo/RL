@@ -132,6 +132,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     algo_config,
     dedicated_value_enabled,
+    grpo_policy_minibatches,
     is_ppo_run,
     rollout_snapshots_enabled,
     validate_forest_objective,
@@ -167,6 +168,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     FinalizeOutcome,
     RejectedGroup,
     ZeroVarianceGroup,
+    aggregate_minibatch_step_metrics,
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
@@ -446,6 +448,9 @@ class SingleControllerActor:
             stage_cfg.message_level_advantage_penalties_enabled
         )
         self._policy_logprobs_required = stage_cfg.policy_logprobs_required
+        self._collect_prev_sampler_topk_logprobs: bool = master_config.loss_fn.epro
+        self._grpo_num_minibatches: int = grpo_policy_minibatches(master_config)
+        self._policy_train_gbs: int = master_config.policy["train_global_batch_size"]
         # In-loss filtering decides rejections in the policy loss, which does not
         # run during critic warmup; those steps take the separate pass instead.
         self._warmup_policy_logprobs_required = (
@@ -2926,6 +2931,7 @@ class SingleControllerActor:
             selected_rollout_metrics: list[dict[str, Any]] = []
             # Only the final epoch's metrics are retained for each model.
             policy_result: Optional[dict[str, Any]] = None
+            grpo_minibatch_results: list[dict[str, Any]] = []
             value_result: Optional[dict[str, Any]] = None
             value_train_metas: list[KVBatchMeta] = []
             # PPO requires at least one chunk with valid training tokens per step.
@@ -3303,9 +3309,16 @@ class SingleControllerActor:
                             ),
                         ):
                             if policy_logprobs_required:
-                                await asyncio.to_thread(
-                                    self._trainer.get_logprobs_from_meta, train_meta
-                                )
+                                if self._collect_prev_sampler_topk_logprobs:
+                                    await asyncio.to_thread(
+                                        self._trainer.get_logprobs_from_meta,
+                                        train_meta,
+                                        collect_sampler_topk_logprobs=True,
+                                    )
+                                else:
+                                    await asyncio.to_thread(
+                                        self._trainer.get_logprobs_from_meta, train_meta
+                                    )
                             if self._reference_logprobs_required:
                                 await asyncio.to_thread(
                                     self._trainer.get_reference_policy_logprobs_from_meta,
@@ -3405,41 +3418,82 @@ class SingleControllerActor:
                             await asyncio.to_thread(self._trainer.prepare_for_training)
 
                         if has_valid_training_tokens:
-                            for epoch in range(self._ppo_epochs):
-                                with (
-                                    self._timer.time("policy_training"),
-                                    managed_span(
-                                        RLSpanGroup.POLICY_UPDATE,
-                                        "rl.sc.policy_training",
-                                        tracer=self._tracer,
-                                        **{"rl.ppo_epoch": epoch + 1},
-                                    ),
+                            if not self._is_ppo and self._grpo_num_minibatches > 1:
+                                for mb_idx, start in enumerate(
+                                    range(0, len(train_meta), self._policy_train_gbs)
                                 ):
-                                    if not step_open:
+                                    mb_meta = train_meta.slice(
+                                        start,
+                                        min(
+                                            start + self._policy_train_gbs,
+                                            len(train_meta),
+                                        ),
+                                    )
+                                    with (
+                                        self._timer.time("policy_training"),
+                                        managed_span(
+                                            RLSpanGroup.POLICY_UPDATE,
+                                            "rl.sc.policy_training",
+                                            tracer=self._tracer,
+                                            **{"rl.grpo_minibatch": mb_idx + 1},
+                                        ),
+                                    ):
                                         await asyncio.to_thread(
                                             self._trainer.begin_train_step,
                                             self._loss_fn,
+                                            gbs=len(mb_meta),
                                         )
                                         step_open = True
-                                    await asyncio.to_thread(
-                                        self._trainer.train_microbatches_from_meta,
-                                        train_meta,
-                                        train_fields=self._train_fields,
-                                    )
-                                    policy_train_dispatches += 1
-                                    # Full-batch PPO closes each policy epoch;
-                                    # streaming keeps accumulating across chunks.
-                                    if self._is_ppo and not self._streaming_ppo:
-                                        # Drain a snapshot of the old trainer
-                                        # identity before the first irreversible
-                                        # optimizer update, as on the streaming path.
+                                        await asyncio.to_thread(
+                                            self._trainer.train_microbatches_from_meta,
+                                            mb_meta,
+                                            train_fields=self._train_fields,
+                                        )
+                                        policy_train_dispatches += 1
                                         await self._rollout_snapshots.begin_optimizer_commit(
                                             drain_snapshot=True
                                         )
-                                        policy_result = await asyncio.to_thread(
+                                        mb_result = await asyncio.to_thread(
                                             self._trainer.finish_train_step
                                         )
+                                        grpo_minibatch_results.append(mb_result)
                                         step_open = False
+                            else:
+                                for epoch in range(self._ppo_epochs):
+                                    with (
+                                        self._timer.time("policy_training"),
+                                        managed_span(
+                                            RLSpanGroup.POLICY_UPDATE,
+                                            "rl.sc.policy_training",
+                                            tracer=self._tracer,
+                                            **{"rl.ppo_epoch": epoch + 1},
+                                        ),
+                                    ):
+                                        if not step_open:
+                                            await asyncio.to_thread(
+                                                self._trainer.begin_train_step,
+                                                self._loss_fn,
+                                            )
+                                            step_open = True
+                                        await asyncio.to_thread(
+                                            self._trainer.train_microbatches_from_meta,
+                                            train_meta,
+                                            train_fields=self._train_fields,
+                                        )
+                                        policy_train_dispatches += 1
+                                        # Full-batch PPO closes each policy epoch;
+                                        # streaming keeps accumulating across chunks.
+                                        if self._is_ppo and not self._streaming_ppo:
+                                            # Drain a snapshot of the old trainer
+                                            # identity before the first irreversible
+                                            # optimizer update, as on the streaming path.
+                                            await self._rollout_snapshots.begin_optimizer_commit(
+                                                drain_snapshot=True
+                                            )
+                                            policy_result = await asyncio.to_thread(
+                                                self._trainer.finish_train_step
+                                            )
+                                            step_open = False
 
                     if train_meta.sequence_lengths:
                         self._step_log_dict["sequence_lengths"].extend(
@@ -3683,48 +3737,86 @@ class SingleControllerActor:
                             num_epochs=self._critic_ppo_epochs,
                         )
                 else:
-                    if not no_op_trainer and not step_open:
-                        raise RuntimeError(
-                            "SingleController has no valid response tokens after "
-                            "filtering. Check seq_logprob_error_threshold, "
-                            "overlong_filtering, and environment mask_sample flags "
-                            "to avoid an optimizer step with an empty batch."
-                        )
-
-                    with (
-                        self._timer.time("policy_training"),
-                        managed_span(
-                            RLSpanGroup.POLICY_UPDATE,
-                            "rl.sc.policy_optimizer_step",
-                            tracer=self._tracer,
-                        ),
-                    ):
+                    if self._grpo_num_minibatches > 1:
+                        if not no_op_trainer and not grpo_minibatch_results:
+                            raise RuntimeError(
+                                "SingleController has no valid response tokens after "
+                                "filtering. Check seq_logprob_error_threshold, "
+                                "overlong_filtering, and environment mask_sample flags "
+                                "to avoid an optimizer step with an empty batch."
+                            )
                         if no_op_trainer:
-                            assert self._simulator is not None
-                            (
-                                simulated_train_s,
-                                simulated_idle_skipped_s,
-                            ) = await simulate_train_step(
-                                self._simulator.train_time_s,
-                                lambda: (
-                                    self._inflight_rollouts == 0
-                                    and not self._dispatched_rollouts
+                            with (
+                                self._timer.time("policy_training"),
+                                managed_span(
+                                    RLSpanGroup.POLICY_UPDATE,
+                                    "rl.sc.policy_optimizer_step",
+                                    tracer=self._tracer,
                                 ),
+                            ):
+                                assert self._simulator is not None
+                                (
+                                    simulated_train_s,
+                                    simulated_idle_skipped_s,
+                                ) = await simulate_train_step(
+                                    self._simulator.train_time_s,
+                                    lambda: (
+                                        self._inflight_rollouts == 0
+                                        and not self._dispatched_rollouts
+                                    ),
+                                )
+                        await self._rollout_snapshots.begin_optimizer_commit(
+                            drain_snapshot=False
+                        )
+                    else:
+                        if not no_op_trainer and not step_open:
+                            raise RuntimeError(
+                                "SingleController has no valid response tokens after "
+                                "filtering. Check seq_logprob_error_threshold, "
+                                "overlong_filtering, and environment mask_sample flags "
+                                "to avoid an optimizer step with an empty batch."
                             )
-                        else:
-                            policy_result = await asyncio.to_thread(
-                                self._trainer.finish_train_step
-                            )
-                    await self._rollout_snapshots.begin_optimizer_commit(
-                        drain_snapshot=False
-                    )
+
+                        with (
+                            self._timer.time("policy_training"),
+                            managed_span(
+                                RLSpanGroup.POLICY_UPDATE,
+                                "rl.sc.policy_optimizer_step",
+                                tracer=self._tracer,
+                            ),
+                        ):
+                            if no_op_trainer:
+                                assert self._simulator is not None
+                                (
+                                    simulated_train_s,
+                                    simulated_idle_skipped_s,
+                                ) = await simulate_train_step(
+                                    self._simulator.train_time_s,
+                                    lambda: (
+                                        self._inflight_rollouts == 0
+                                        and not self._dispatched_rollouts
+                                    ),
+                                )
+                            else:
+                                policy_result = await asyncio.to_thread(
+                                    self._trainer.finish_train_step
+                                )
+                        await self._rollout_snapshots.begin_optimizer_commit(
+                            drain_snapshot=False
+                        )
 
                 # Aggregate step metrics
                 step_metrics: dict[str, Any] = {"skipped_step": int(skipped_step)}
                 if self._forest_step_row_multiple > 1:
                     # Copies added to fill each training batch to the row multiple.
                     step_metrics["forest_padding_rows"] = forest_padding_rows
-                if policy_result is not None:
+                if grpo_minibatch_results:
+                    step_metrics.update(
+                        aggregate_minibatch_step_metrics(grpo_minibatch_results)
+                    )
+                    step_metrics["policy_train_dispatches"] = policy_train_dispatches
+                    _update_adaptive_loss_state(self._loss_fn, step_metrics)
+                elif policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
                     step_metrics["policy_train_dispatches"] = policy_train_dispatches
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)

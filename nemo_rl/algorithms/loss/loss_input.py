@@ -55,16 +55,24 @@ if TYPE_CHECKING:
     )
 
 
-def _validate_score_centering_data(data: BatchedDataDict[Any]) -> None:
+def _needs_sampler_topk_head(loss_fn: LossFunction) -> bool:
+    """Whether the loss consumes trainer log-probs at the sampler's top-k ids."""
+    return bool(
+        getattr(loss_fn, "score_centering", False) or getattr(loss_fn, "epro", False)
+    )
+
+
+def _validate_score_centering_data(
+    data: BatchedDataDict[Any], *, require_prev_head: bool = False
+) -> None:
     """Reject missing sampler inputs before computing trainer logprobs."""
-    missing = [
-        key
-        for key in ("sampler_topk_token_ids", "sampler_topk_logprobs")
-        if key not in data
-    ]
+    required = ["sampler_topk_token_ids", "sampler_topk_logprobs"]
+    if require_prev_head:
+        required.append("prev_logprobs_at_sampler_topk")
+    missing = [key for key in required if key not in data]
     if missing:
         raise ValueError(
-            f"Score centering and sampler replay require {', '.join(missing)}: "
+            f"Score centering, EPRO, and sampler replay require {', '.join(missing)}: "
             "use SingleController with NeMo Gym + vLLM, token_capture.enabled=true "
             "and policy.generation.top_logprobs > 0."
         )
@@ -366,13 +374,15 @@ def prepare_loss_input(
     Returns:
         tuple(loss_input, maybe_updated_data)
     """
-    if getattr(loss_fn, "score_centering", False):
-        _validate_score_centering_data(data)
+    if _needs_sampler_topk_head(loss_fn):
+        _validate_score_centering_data(
+            data, require_prev_head=bool(getattr(loss_fn, "epro", False))
+        )
     if loss_fn.input_type == LossInputType.LOGIT:
         loss_input = {"logits": logits}
 
     elif loss_fn.input_type == LossInputType.LOGPROB:
-        score_centering = getattr(loss_fn, "score_centering", False)
+        needs_sampler_head = _needs_sampler_topk_head(loss_fn)
         support_head = None
         # Linear CE fusion patch returns precomputed next-token logprobs (2D tensor).
         # Keep normal path unchanged for standard logits (3D tensor).
@@ -428,9 +438,9 @@ def prepare_loss_input(
         loss_input = {"next_token_logprobs": logprobs}
         if need_top_k_or_top_p_filtering(sampling_params):
             loss_input["policy_support_mask"] = ~torch.isneginf(logprobs)
-        if score_centering and support_head is not None:
+        if needs_sampler_head and support_head is not None:
             loss_input["policy_logprobs_at_sampler_topk"] = support_head
-        elif score_centering:
+        elif needs_sampler_head:
             # Log-probs at the sampler's captured top-k ids, for score centering.
             # Under filters without replay this raises: the head is only defined
             # over the sampler's support.
@@ -650,16 +660,18 @@ def prepare_packed_loss_input(
         "vocab_parallel_rank must be provided with vocab_parallel_group."
     )
 
-    score_centering = getattr(loss_fn, "score_centering", False)
-    if score_centering:
-        _validate_score_centering_data(data)
+    needs_sampler_head = _needs_sampler_topk_head(loss_fn)
+    if needs_sampler_head:
+        _validate_score_centering_data(
+            data, require_prev_head=bool(getattr(loss_fn, "epro", False))
+        )
     input_ids = data["input_ids"]
     unpacked_seqlen = input_ids.shape[1]
     input_is_prepacked = "cu_seqlens" in data
     replay = replays_sampler_support(sampling_params)
-    if (score_centering or replay) and input_is_prepacked:
+    if (needs_sampler_head or replay) and input_is_prepacked:
         raise ValueError(
-            "Score centering and sampler replay do not support externally "
+            "Score centering, EPRO, and sampler replay do not support externally "
             "prepacked inputs"
         )
     cp_size = (
@@ -778,9 +790,9 @@ def prepare_packed_loss_input(
     loss_input = {"next_token_logprobs": logprobs}
     if need_top_k_or_top_p_filtering(sampling_params):
         loss_input["policy_support_mask"] = ~torch.isneginf(logprobs)
-    if score_centering and support_head is not None:
+    if needs_sampler_head and support_head is not None:
         loss_input["policy_logprobs_at_sampler_topk"] = support_head
-    elif score_centering:
+    elif needs_sampler_head:
         loss_input["policy_logprobs_at_sampler_topk"] = sampler_topk_logprobs(
             data["sampler_topk_token_ids"]
         )
