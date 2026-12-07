@@ -69,6 +69,7 @@ from nemo_rl.algorithms.grpo import (
     _validate_fused_linear_logprobs_config,
     _validate_multimodal_dedup_capability,
     _validate_seq_logprob_error_in_loss,
+    _validate_training_bounds,
     _validate_use_kl_in_reward_compat,
     _validate_val_sampling,
     aggregate_rollout_metrics,
@@ -1573,6 +1574,29 @@ def test_raise_if_length_penalty_enabled_without_nemo_gym_allows_nemo_gym(
     _raise_if_length_penalty_enabled_without_nemo_gym(
         master_config, enable_nemo_gym=True
     )
+
+
+def test_training_bounds_reject_non_positive_epochs(mock_grpo_components):
+    grpo_config = mock_grpo_components["master_config"].grpo
+
+    for epochs in (0, -1):
+        grpo_config.max_num_epochs = epochs
+        with pytest.raises(ValueError, match="trains zero steps"):
+            _validate_training_bounds(grpo_config, train_sample_count=10)
+
+    # None is GRPO's "no epoch limit": the run is bounded by max_num_steps alone.
+    for epochs in (1, None):
+        grpo_config.max_num_epochs = epochs
+        _validate_training_bounds(grpo_config, train_sample_count=10)
+
+
+def test_training_bounds_reject_an_empty_dataloader(mock_grpo_components):
+    grpo_config = mock_grpo_components["master_config"].grpo
+
+    for epochs in (1, None):
+        grpo_config.max_num_epochs = epochs
+        with pytest.raises(ValueError, match="yields 0 batches"):
+            _validate_training_bounds(grpo_config, train_sample_count=0)
 
 
 def test_multimodal_dedup_rejects_unqualified_transfer_paths(
@@ -7096,7 +7120,9 @@ def test_async_grpo_exit_on_max_epochs(mock_grpo_components, tmp_path):
     ] == [20]
     assert grpo_save_state.current_step == 20
     assert grpo_save_state.total_steps == 20
-    assert master_config.grpo.max_num_steps == 20
+    # The bound is the loop's, not the config's: master_config is written into
+    # every checkpoint and logged, so the derived value must not leak into it.
+    assert master_config.grpo.max_num_steps == 100
     cycling_dataloader_cls.assert_called_once_with(
         mock_grpo_components["train_dataloader"]
     )
