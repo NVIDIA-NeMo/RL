@@ -17,6 +17,7 @@ import errno
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -623,25 +624,41 @@ def _typed_gym_failure(error: Exception) -> Optional[Exception]:
     return RolloutDataFailure(detail)
 
 
+_WEBARENA_SEED_5XX_RE = re.compile(r"\bstatus=5\d\d\b")
+
+
 def _is_transient_webarena_seed_failure(status: int, body: object) -> bool:
-    """Recognize connection failures wrapped in a WebArena seed HTTP 422."""
+    """Recognize transport or inner-5xx seed failures wrapped in WebArena HTTP 422.
+
+    Pinned Gym's ``webarena_agent`` wraps ``/seed_session`` exceptions in HTTP 422 via
+    ``f"WebArena seed failed: {exc!r}"``. When ``/seed_session`` returns HTTP 5xx,
+    ``aiohttp.ClientResponseError.__repr__`` retains ``status=5xx`` while omitting the
+    inner response body, so inner 5xx follows ``http_status_is_infra`` and uses the
+    bounded ``max_attempts_per_prompt`` retry budget unless ``initial_setup failed`` is
+    explicitly surfaced; 4xx responses and schema errors stay data failures.
+    """
     if status != 422 or not isinstance(body, str):
         return False
     text = body.lower()
-    # Gym wraps deterministic task-setup failures in the same outer 422.
-    return (
-        "webarena seed failed" in text
-        and "initial_setup failed" not in text
-        and any(
-            marker in text
-            for marker in (
-                "err_connection_refused",
-                "err_connection_reset",
-                "err_connection_timed_out",
-                "err_timed_out",
-                "connection refused",
-                "connection reset",
-            )
+    if "webarena seed failed" not in text or "initial_setup failed" in text:
+        return False
+    if _WEBARENA_SEED_5XX_RE.search(text) is not None:
+        return True
+    return any(
+        marker in text
+        for marker in (
+            "clientconnectorerror",
+            "clientconnectionerror",
+            "clientoserror",
+            "serverdisconnectederror",
+            "timeouterror",
+            "connect call failed",
+            "err_connection_refused",
+            "err_connection_reset",
+            "err_connection_timed_out",
+            "err_timed_out",
+            "connection refused",
+            "connection reset",
         )
     )
 

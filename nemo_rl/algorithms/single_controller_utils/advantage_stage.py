@@ -99,6 +99,7 @@ from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     INPUT_IDS,
     INPUT_LENGTHS,
+    PROMPT_IDX_TAG,
     SAMPLER_TOPK_FIELDS,
     has_logical_owners,
 )
@@ -362,7 +363,7 @@ def _log_group_rewards(
             if not isinstance(tag, dict) or tag.get("is_execution_padding"):
                 continue
             rollout = tag.get("logical_rollout_id") or meta.sample_ids[row]
-            key = (tag.get("prompt_idx"), group_ids[row])
+            key = (tag.get(PROMPT_IDX_TAG), group_ids[row])
             group_rewards.setdefault(key, {})[rollout] = round(float(rewards[row]), 4)
         for (prompt_idx, group_id), by_rollout in group_rewards.items():
             print(
