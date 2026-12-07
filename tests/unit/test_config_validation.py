@@ -350,9 +350,13 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
 
 
 def _check_version_point_config(config: DictConfig) -> None:
-    config_dict = OmegaConf.to_container(config, resolve=True)
-    if "grpo" not in config_dict:
+    # Resolve only VPG configs: others may interpolate environment variables.
+    if not (
+        OmegaConf.select(config, "grpo.async_grpo.version_point_gradient")
+        or OmegaConf.select(config, "grpo.async_grpo.version_point_per_token")
+    ):
         return
+    config_dict = OmegaConf.to_container(config, resolve=True)
     if "async_rl" in config_dict:
         return
     validate_version_point_config(GRPOMasterConfig(**config_dict))
