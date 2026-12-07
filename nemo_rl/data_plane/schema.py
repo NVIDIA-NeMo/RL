@@ -205,6 +205,9 @@ ROUTE_PASSTHROUGH_FLAG = "route_passthrough"
 SAMPLER_TOPK_TOKEN_IDS_FIELD = "sampler_topk_token_ids"
 SAMPLER_TOPK_LOGPROBS_FIELD = "sampler_topk_logprobs"
 SAMPLER_TOPK_FIELDS = (SAMPLER_TOPK_TOKEN_IDS_FIELD, SAMPLER_TOPK_LOGPROBS_FIELD)
+# Rollout-checkpoint trainer log-probs at the sampler's top-k ids, written by the
+# prev-logprob pass and consumed by loss_fn.epro: float32 ``[..., k]``, token-aligned.
+PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD = "prev_logprobs_at_sampler_topk"
 
 
 def fields_with_optional_routed_experts(

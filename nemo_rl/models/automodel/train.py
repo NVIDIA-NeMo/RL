@@ -55,12 +55,14 @@ from nemo_rl.algorithms.loss import (
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
+from nemo_rl.algorithms.loss.utils import _pack_input_ids
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
     distributed_vocab_topk,
     get_cp_sharded_next_token_logprobs,
     get_logprobs_from_vocab_parallel_logits,
+    get_policy_logprobs_at_sampler_topk,
 )
 from nemo_rl.models.automodel.data import (
     ProcessedInputs,
@@ -867,6 +869,7 @@ class LogprobsPostProcessor:
         cfg: PolicyConfig,
         enable_seq_packing: bool = False,
         sampling_params: Optional[TrainingSamplingParams] = None,
+        collect_sampler_topk_logprobs: bool = False,
     ):
         """Initialize LogprobsPostProcessor.
 
@@ -874,11 +877,14 @@ class LogprobsPostProcessor:
             cfg: Configuration dictionary
             enable_seq_packing: Whether sequence packing is enabled
             sampling_params: Sampling parameters
+            collect_sampler_topk_logprobs: Whether to also gather logprobs at
+                ``data_dict["sampler_topk_token_ids"]`` (needed by EPRO).
         """
         self.cfg = cfg
         self.enable_seq_packing = enable_seq_packing
         self.sampling_params = sampling_params
         self.logprob_chunk_size = cfg.get("logprob_chunk_size", None)
+        self.collect_sampler_topk_logprobs = collect_sampler_topk_logprobs
 
     def __call__(
         self,
@@ -890,7 +896,7 @@ class LogprobsPostProcessor:
         *,
         cp_sharder: Optional[ContextParallelSharder],
         sequence_dim: int = 1,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Compute token log probabilities from logits.
 
         Args:
@@ -904,7 +910,9 @@ class LogprobsPostProcessor:
             sequence_dim: Sequence dimension
 
         Returns:
-            Token log probabilities [batch_size, seq_length]. Filtering leaves
+            Token log probabilities [batch_size, seq_length], or a tuple
+            ``(token_logprobs, sampler_topk_logprobs)`` when
+            ``collect_sampler_topk_logprobs=True``. Filtering leaves
             policy support information in logprobs for the actor loss.
         """
         input_lengths = data_dict["input_lengths"]
@@ -917,7 +925,7 @@ class LogprobsPostProcessor:
                 cu_seqlens = to_cpu_int_tuple(
                     processed_inputs.flash_attn_kwargs.cu_seqlens_q
                 )
-            token_logprobs, _ = sampler_support_logprobs(
+            token_logprobs, support_head = sampler_support_logprobs(
                 logits,
                 data_dict,
                 self.sampling_params,
@@ -935,7 +943,45 @@ class LogprobsPostProcessor:
                 positions < lengths.unsqueeze(-1), token_logprobs, 0.0
             )
             mask = data_dict["token_mask"] * data_dict["sample_mask"].unsqueeze(-1)
-            return mask_filtered_logprobs_outside_tokens(token_logprobs, mask)
+            token_logprobs = mask_filtered_logprobs_outside_tokens(token_logprobs, mask)
+            if self.collect_sampler_topk_logprobs:
+                head_logprobs = torch.cat(
+                    [torch.zeros_like(support_head[:, :1]), support_head], dim=1
+                )
+                head_logprobs = torch.where(
+                    (positions < lengths.unsqueeze(-1)).unsqueeze(-1),
+                    head_logprobs,
+                    0.0,
+                )
+                return token_logprobs, head_logprobs
+            return token_logprobs
+
+        head_logprobs: Optional[torch.Tensor] = None
+        if self.collect_sampler_topk_logprobs:
+            cu_seqlens_cpu = (
+                to_cpu_int_tuple(processed_inputs.flash_attn_kwargs.cu_seqlens_q)
+                if self.enable_seq_packing
+                else None
+            )
+            head_logprobs = get_policy_logprobs_at_sampler_topk(
+                sampler_topk_token_ids=data_dict["sampler_topk_token_ids"],
+                next_token_logits=logits,
+                chunk_size=self.logprob_chunk_size,
+                cp_sharder=cp_sharder,
+                cu_seqlens_q=cu_seqlens_cpu,
+                cu_seqlens_q_padded=cu_seqlens_cpu,
+                packed_sampler_topk_token_ids=(
+                    _pack_input_ids(
+                        data_dict["sampler_topk_token_ids"],
+                        cu_seqlens_cpu,
+                        cu_seqlens_cpu,
+                        roll_shift=-1,
+                    )
+                    if cu_seqlens_cpu is not None
+                    else None
+                ),
+                sampling_params=self.sampling_params,
+            )
 
         if cp_sharder is not None:
             # ``data_dict`` stays canonical under CP: ``_build_model_batch`` clones
@@ -1010,6 +1056,21 @@ class LogprobsPostProcessor:
         if need_top_k_or_top_p_filtering(self.sampling_params):
             mask = data_dict["token_mask"] * data_dict["sample_mask"].unsqueeze(-1)
             token_logprobs = mask_filtered_logprobs_outside_tokens(token_logprobs, mask)
+
+        if head_logprobs is not None:
+            head_logprobs = torch.cat(
+                [torch.zeros_like(head_logprobs[:, :1]), head_logprobs], dim=1
+            )[:, :original_seq_len]
+            positions = torch.arange(
+                head_logprobs.shape[1], device=head_logprobs.device
+            )
+            lengths = torch.as_tensor(input_lengths, device=head_logprobs.device)
+            head_logprobs = torch.where(
+                (positions < lengths.unsqueeze(-1)).unsqueeze(-1),
+                head_logprobs,
+                0.0,
+            )
+            return token_logprobs, head_logprobs
 
         return token_logprobs
 

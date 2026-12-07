@@ -99,6 +99,7 @@ from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     INPUT_IDS,
     INPUT_LENGTHS,
+    PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD,
     SAMPLER_TOPK_FIELDS,
     has_logical_owners,
 )
@@ -128,6 +129,7 @@ def _train_fields_for_step(
     policy_logprobs_required: bool,
     reference_logprobs_required: bool,
     sampler_head_required: bool,
+    prev_sampler_head_required: bool = False,
 ) -> tuple[str, ...]:
     """Return only the data-plane columns produced for this train step."""
     fields = tuple(
@@ -138,6 +140,8 @@ def _train_fields_for_step(
     )
     if sampler_head_required:
         fields += SAMPLER_TOPK_FIELDS
+    if prev_sampler_head_required:
+        fields += (PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD,)
     return fields
 
 
@@ -322,9 +326,14 @@ class AdvantageStageConfig:
         return _train_fields_for_step(
             policy_logprobs_required=self.policy_logprobs_required,
             reference_logprobs_required=self.reference_logprobs_required,
-            # Score centering and sampler replay both read the captured head.
-            sampler_head_required=master_config.loss_fn.score_centering
-            or sampler_replay_enabled(master_config.policy["generation"]),
+            # Score centering, EPRO, and sampler replay read the captured head.
+            sampler_head_required=(
+                master_config.loss_fn.score_centering
+                or master_config.loss_fn.epro
+                or sampler_replay_enabled(master_config.policy["generation"])
+            ),
+            # EPRO also reads the rollout-checkpoint trainer head logprobs.
+            prev_sampler_head_required=master_config.loss_fn.epro,
         )
 
 

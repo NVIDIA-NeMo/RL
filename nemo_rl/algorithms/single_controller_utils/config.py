@@ -1151,6 +1151,24 @@ def validate_forest_objective(
         )
 
 
+def grpo_policy_minibatches(master_config: MasterConfig) -> int:
+    """Number of policy optimizer minibatches per RL step for GRPO (>= 1)."""
+    if is_ppo_run(master_config):
+        return 1
+    algo_cfg = algo_config(master_config)
+    rl_step_samples = (
+        algo_cfg.num_prompts_per_step * algo_cfg.num_generations_per_prompt
+    )
+    train_global_batch_size = master_config.policy["train_global_batch_size"]
+    if (
+        train_global_batch_size > 0
+        and rl_step_samples > train_global_batch_size
+        and rl_step_samples % train_global_batch_size == 0
+    ):
+        return rl_step_samples // train_global_batch_size
+    return 1
+
+
 def logprob_passes_required(
     master_config: MasterConfig, algo_cfg: GRPOConfig | PPOConfig
 ) -> tuple[bool, bool]:
@@ -2356,11 +2374,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     ):
         raise ValueError("policy.generation.top_logprobs must be a nonnegative integer")
     score_centering = master_config.loss_fn.score_centering
+    epro = master_config.loss_fn.epro
     replay = sampler_replay_enabled(generation_cfg)
-    if top_logprobs > 0 and not (score_centering or replay):
+    if epro and score_centering:
         raise ValueError(
-            "policy.generation.top_logprobs > 0 is only read by loss_fn.score_centering "
-            "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
+            "loss_fn.epro and loss_fn.score_centering are mutually exclusive; "
+            "loss_fn.epro already includes Transported Score Centering"
+        )
+    if top_logprobs > 0 and not (score_centering or epro or replay):
+        raise ValueError(
+            "policy.generation.top_logprobs > 0 is only read by "
+            "loss_fn.score_centering, loss_fn.epro, and "
+            "policy.generation.sampler_replay.enabled; set it to 0 or enable one"
         )
     if top_logprobs > 0:
         if master_config.policy["generation"]["backend"] != "vllm":
@@ -2371,24 +2396,56 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "policy.generation.top_logprobs requires token_capture.enabled=true"
             )
-    if score_centering:
+    if epro:
+        if master_config.loss_fn.force_on_policy_ratio:
+            raise ValueError(
+                "loss_fn.epro requires loss_fn.force_on_policy_ratio=false so "
+                "rollout-checkpoint trainer head logprobs are collected"
+            )
+        if master_config.loss_fn.use_importance_sampling_correction:
+            raise ValueError(
+                "loss_fn.epro includes built-in transported importance sampling; "
+                "disable loss_fn.use_importance_sampling_correction"
+            )
+        if master_config.loss_fn.sequence_level_importance_ratios:
+            raise ValueError(
+                "loss_fn.epro is a token-level objective; disable "
+                "loss_fn.sequence_level_importance_ratios"
+            )
+        if master_config.loss_fn.use_cispo:
+            raise ValueError("loss_fn.epro is incompatible with loss_fn.use_cispo=true")
+        if master_config.loss_fn.disable_ppo_ratio:
+            raise ValueError(
+                "loss_fn.epro is incompatible with loss_fn.disable_ppo_ratio=true"
+            )
+        if (
+            master_config.loss_fn.epro_tis_cap is not None
+            and master_config.loss_fn.epro_tis_cap <= 0
+        ):
+            raise ValueError("loss_fn.epro_tis_cap must be positive or None")
+        if master_config.loss_fn.epro_ssc_tau < 0:
+            raise ValueError("loss_fn.epro_ssc_tau must be >= 0")
+        if master_config.loss_fn.epro_ssc_sigma <= 0:
+            raise ValueError("loss_fn.epro_ssc_sigma must be > 0")
+    if score_centering or epro:
+        method_name = "loss_fn.epro" if epro else "loss_fn.score_centering"
         if top_logprobs == 0:
             raise ValueError(
-                "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
+                f"{method_name} requires policy.generation.top_logprobs > 0"
             )
         temperature = generation_cfg["temperature"]
         logprobs_mode = resolve_vllm_logprobs_mode(cast(VllmConfig, generation_cfg))
         if temperature <= 0 or not math.isfinite(temperature):
             raise ValueError(
-                "loss_fn.score_centering requires a finite positive sampling temperature"
+                f"{method_name} requires a finite positive sampling temperature"
             )
         if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
             raise ValueError(
-                "loss_fn.score_centering requires log probabilities, not raw/processed logits"
+                f"{method_name} requires log probabilities, not raw/processed logits"
             )
         if logprobs_mode != "processed_logprobs" and temperature != 1.0:
             raise ValueError(
-                "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
+                f"{method_name} requires policy.generation.vllm_cfg.logprobs_mode="
                 "processed_logprobs when policy.generation.temperature != 1.0"
             )
         if (
@@ -2400,16 +2457,17 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             and not replay
         ):
             raise ValueError(
-                "loss_fn.score_centering with top-k/top-p sampling requires "
+                f"{method_name} with top-k/top-p sampling requires "
                 "policy.generation.sampler_replay.enabled=true: the estimator is "
                 "exact only over the support the sampler drew from"
             )
-    if score_centering or replay:
-        # Both score the trainer's logits at the captured sampler head ids.
+    if score_centering or epro or replay:
+        # All three score the trainer's logits at the captured sampler head ids.
         top_k = generation_cfg["top_k"]
         if top_k is not None and top_logprobs < top_k:
             raise ValueError(
-                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
+                "loss_fn.score_centering, loss_fn.epro, and "
+                "policy.generation.sampler_replay.enabled "
                 "with top-k sampling require policy.generation.top_logprobs >= "
                 "policy.generation.top_k, so the captured head holds the kept set. "
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
@@ -2417,15 +2475,16 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
 
         if uses_fused_linear_logprobs(master_config.policy):
             raise ValueError(
-                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
+                "loss_fn.score_centering, loss_fn.epro, and "
+                "policy.generation.sampler_replay.enabled "
                 "need vocabulary logits; disable "
                 "policy.megatron_cfg.use_fused_linear_logprobs"
             )
         megatron_cfg = master_config.policy.get("megatron_cfg") or {}
         if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
             raise ValueError(
-                "loss_fn.score_centering reads the packed logits again; disable "
-                "policy.megatron_cfg.reuse_logits_storage"
+                "loss_fn.score_centering and loss_fn.epro read the packed logits "
+                "again; disable policy.megatron_cfg.reuse_logits_storage"
             )
 
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
@@ -2440,13 +2499,30 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     )
     train_global_batch_size = master_config.policy["train_global_batch_size"]
     if rl_step_samples != train_global_batch_size:
-        raise ValueError(
-            "num_prompts_per_step * num_generations_per_prompt "
-            f"({rl_step_samples}) must equal policy.train_global_batch_size "
-            f"({train_global_batch_size}) so that one RL step maps to exactly one "
-            "optimizer.step. Multi-mini-step inside a single RL step is not "
-            "supported on the SC split path."
+        multi_minibatch_grpo_ok = (
+            not is_ppo_run(master_config)
+            and not master_config.token_capture.forest.enabled
+            and async_config.min_groups_for_streaming_train
+            == algo_cfg.num_prompts_per_step
+            and train_global_batch_size > 0
+            and rl_step_samples > train_global_batch_size
+            and rl_step_samples % train_global_batch_size == 0
+            and train_global_batch_size % algo_cfg.num_generations_per_prompt == 0
+            and not master_config.loss_fn.force_on_policy_ratio
+            and not master_config.loss_fn.seq_logprob_error_in_loss
         )
+        if not multi_minibatch_grpo_ok:
+            raise ValueError(
+                "num_prompts_per_step * num_generations_per_prompt "
+                f"({rl_step_samples}) must equal policy.train_global_batch_size "
+                f"({train_global_batch_size}) for streaming, PPO, forest, or "
+                "force_on_policy_ratio runs. Full-batch GRPO supports multiple "
+                "minibatches per RL step only when min_groups_for_streaming_train == "
+                "num_prompts_per_step, force_on_policy_ratio=false, "
+                "seq_logprob_error_in_loss=false, train_global_batch_size divides "
+                "rl_step_samples, and num_generations_per_prompt divides "
+                "train_global_batch_size."
+            )
 
     required_capacity = required_buffer_capacity_for_config(
         async_config.sampler,
@@ -2460,7 +2536,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     )
 
     if isinstance(async_config.sampler, ReadyFirstSamplerConfig):
-        if not master_config.loss_fn.use_importance_sampling_correction:
+        if not (
+            master_config.loss_fn.use_importance_sampling_correction
+            or master_config.loss_fn.epro
+        ):
             raise ValueError(
                 "the ready_first sampler requires "
                 "loss_fn.use_importance_sampling_correction=true"

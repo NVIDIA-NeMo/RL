@@ -2815,6 +2815,7 @@ class MegatronPolicyWorkerImpl(
         micro_batch_size: Optional[int] = None,
         require_router_replay: bool = True,
         keep_on_gpu: bool = False,
+        collect_sampler_topk_logprobs: bool = False,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a batch of data.
 
@@ -2876,6 +2877,7 @@ class MegatronPolicyWorkerImpl(
             cfg=self.cfg,
             sampling_params=sampling_params,
             use_fused_linear_logprobs=use_fused_linear_logprobs,
+            collect_sampler_topk_logprobs=collect_sampler_topk_logprobs,
         )
         use_router_replay = _should_use_router_replay(
             enabled=self._router_replay_enabled,
@@ -2908,16 +2910,31 @@ class MegatronPolicyWorkerImpl(
                     [l["logprobs"] for l in list_of_logprobs], target_len=seq_length
                 )
             }
+            if collect_sampler_topk_logprobs:
+                tensors["sampler_topk_logprobs"] = pad_and_concat(
+                    [l["sampler_topk_logprobs"] for l in list_of_logprobs],
+                    target_len=seq_length,
+                )
         else:
             tensors = {"logprobs": None}
+            if collect_sampler_topk_logprobs:
+                tensors["sampler_topk_logprobs"] = None
         broadcasted = broadcast_tensors_from_last_stage(tensors)
         logprobs = broadcasted["logprobs"]
+        sampler_topk_logprobs = (
+            broadcasted["sampler_topk_logprobs"]
+            if collect_sampler_topk_logprobs
+            else None
+        )
 
         no_grad.__exit__(None, None, None)
         self.timer.stop("get_logprobs")
 
         if keep_on_gpu:
-            return BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+            out: dict[str, Any] = {"logprobs": logprobs}
+            if sampler_topk_logprobs is not None:
+                out["sampler_topk_logprobs"] = sampler_topk_logprobs
+            return BatchedDataDict[LogprobOutputSpec](out)
         # Only the model-parallel replica leader is consumed by the driver.
         if not self._is_replica_leader():
             return BatchedDataDict[LogprobOutputSpec]()
@@ -2929,8 +2946,16 @@ class MegatronPolicyWorkerImpl(
             pin_memory=True,
         )
         cpu_logprobs.copy_(logprobs, non_blocking=False)
-        result = BatchedDataDict[LogprobOutputSpec](logprobs=cpu_logprobs)
-        return result
+        out = {"logprobs": cpu_logprobs}
+        if sampler_topk_logprobs is not None:
+            cpu_head = torch.empty_like(
+                sampler_topk_logprobs,
+                device="cpu",
+                pin_memory=True,
+            )
+            cpu_head.copy_(sampler_topk_logprobs, non_blocking=False)
+            out["sampler_topk_logprobs"] = cpu_head
+        return BatchedDataDict[LogprobOutputSpec](out)
 
     def _resolve_output_layer_owner(self) -> Optional[Any]:
         """Return the unwrapped module owning ``output_layer``, or None off the last PP stage.
