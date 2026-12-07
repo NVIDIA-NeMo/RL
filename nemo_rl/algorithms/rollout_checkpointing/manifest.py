@@ -390,6 +390,11 @@ def bootstrap_compatibility_identity(
 ) -> BootstrapCompatibilityIdentity:
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
+    capture = dumped.get("token_capture")
+    if capture is not None:
+        forest = capture.get("forest")
+        if forest is not None and forest.get("invalidate_rewritten_history") is False:
+            forest.pop("invalidate_rewritten_history")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):

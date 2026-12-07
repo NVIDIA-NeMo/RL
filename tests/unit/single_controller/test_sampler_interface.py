@@ -853,6 +853,30 @@ class TestInOrderSelect:
             s.select(current_train_weight=5, min_prompt_groups=1, max_prompt_groups=8)
         ) == (None, 0)
 
+    @pytest.mark.parametrize("lookahead", [1, 2, 4])
+    def test_aligned_chunks_keep_lookahead_targets_separate(self, lookahead):
+        buffer = FakeBuffer()
+        sampler = InOrderSampler(buffer, max_lookahead_versions=lookahead)
+        for index in range(4):
+            buffer.add(f"future{index}", weight=0, target_step=lookahead)
+            buffer.add(f"current{index}", weight=0, target_step=0)
+
+        for start in (0, 2):
+            meta, count = _run(
+                sampler.select(
+                    current_train_weight=0,
+                    min_prompt_groups=1,
+                    max_prompt_groups=2,
+                    group_multiple=2,
+                )
+            )
+            assert count == 2
+            assert meta.sample_ids == [
+                f"current{i}_g0" for i in range(start, start + 2)
+            ]
+
+        assert buffer.target_step_list == [lookahead] * 4
+
 
 @pytest.fixture(
     params=[
