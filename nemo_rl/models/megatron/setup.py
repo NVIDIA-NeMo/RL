@@ -2841,6 +2841,7 @@ def setup_model_and_optimizer(
             and not preload_policy_from_pretrained_for_draft
         )
 
+    restored_optimizer = False
     # Load checkpoint if applicable
     if should_load_checkpoint:
         if pre_load_checkpoint_hook is not None:
@@ -2877,6 +2878,7 @@ def setup_model_and_optimizer(
                 _force_sync_optimizer_fp32_from_model(optimizer, model)
             elif resume_checkpoint_exists and megatron_cfg.checkpoint.load_optim:
                 _force_sync_model_from_optimizer_fp32(optimizer)
+                restored_optimizer = True
     torch.distributed.barrier()
 
     draft_model = get_attached_draft_model(model)
@@ -2900,6 +2902,7 @@ def setup_model_and_optimizer(
         param_sync_func,
         draft_model=draft_model,
         colocated_reshard_plan=colocated_reshard_plan,
+        restored_optimizer=restored_optimizer,
     )
 
 

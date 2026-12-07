@@ -126,6 +126,7 @@ from nemo_rl.models.megatron.pipeline_parallel import (
     broadcast_obj_from_pp_rank,
     broadcast_tensors_from_last_stage,
 )
+from nemo_rl.models.megatron.restart_lr_warmup import RestartLRWarmup
 from nemo_rl.models.megatron.router_replay import (
     router_replay_enabled,
     router_replay_layout,
@@ -1069,6 +1070,11 @@ class MegatronPolicyWorkerImpl(
         self.model = model_and_optimizer_state.model
         self.optimizer = model_and_optimizer_state.optimizer
         self.scheduler = model_and_optimizer_state.scheduler
+        self._restart_lr_warmup = RestartLRWarmup.from_checkpoint(
+            config["megatron_cfg"].get("restart_lr_warmup_steps"),
+            start_lr=config["megatron_cfg"].get("restart_lr_warmup_start_lr"),
+            restored_optimizer=model_and_optimizer_state.restored_optimizer,
+        )
         self.checkpointing_context = model_and_optimizer_state.checkpointing_context
         param_sync_func = model_and_optimizer_state.param_sync_func
         self.draft_model = model_and_optimizer_state.draft_model
@@ -1610,10 +1616,14 @@ class MegatronPolicyWorkerImpl(
                     )
 
                 # Update parameters.
+                lr_scale = 1.0
                 if not eval_mode:
-                    update_successful, grad_norm, num_zeros_in_grad = (
-                        self.optimizer.step()
-                    )
+                    with self._restart_lr_warmup.apply(
+                        self.optimizer, self.scheduler
+                    ) as lr_scale:
+                        update_successful, grad_norm, num_zeros_in_grad = (
+                            self.optimizer.step()
+                        )
                     # Megatron-LM PR #4116 replaced the optimizer.mtp_grad_norm attribute
                     # with a per-group dict populated during gradient clipping. Value is
                     # None when clip_grad == 0 or this rank owns no MTP-tagged params
@@ -1659,6 +1669,7 @@ class MegatronPolicyWorkerImpl(
                     draft_grad_norm, mp_group=pg_collection.mp
                 )
                 if not eval_mode:
+                    self._restart_lr_warmup.advance(update_successful)
                     self._restore_first_train_step_param_sync(update_successful)
                     if self._shape_profiles is not None:
                         self._shape_profiles.step_done(update_successful)
@@ -1681,7 +1692,10 @@ class MegatronPolicyWorkerImpl(
                             else:
                                 loss_metrics[k] = x[k] / num_global_batches
                         gb_loss_metrics.append(loss_metrics)
-                        curr_lr = self.scheduler.get_lr(self.optimizer.param_groups[0])
+                        curr_lr = (
+                            self.scheduler.get_lr(self.optimizer.param_groups[0])
+                            * lr_scale
+                        )
                         curr_wd = self.scheduler.get_wd()
                         loss_metrics[LEARNING_RATE_KEY] = curr_lr
                         loss_metrics["wd"] = curr_wd
@@ -2472,7 +2486,8 @@ class MegatronPolicyWorkerImpl(
 
         # opt.step clips internally (clip_grad config); operates on the
         # already-rescaled grad. Returns (success, grad_norm, num_zeros).
-        update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
+        with self._restart_lr_warmup.apply(self.optimizer, self.scheduler) as lr_scale:
+            update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
         mtp_grad_norm = (
             self.optimizer.grad_norms_by_group.get("mtp")
             if state["mtp_enabled"]
@@ -2507,6 +2522,7 @@ class MegatronPolicyWorkerImpl(
 
         # Mirrors train(): without re-enabling the pre-hook __init__ removed, the
         # param all-gather never runs and each forward sees only its own shard.
+        self._restart_lr_warmup.advance(update_successful)
         self._restore_first_train_step_param_sync(update_successful)
         if self._shape_profiles is not None:
             self._shape_profiles.step_done(update_successful)
@@ -2544,7 +2560,7 @@ class MegatronPolicyWorkerImpl(
 
         # Capture lr/wd BEFORE scheduler.step so the per-mb metrics carry
         # the value of THIS step, not the next one. (terrykong, #2683:832).
-        curr_lr = self.scheduler.get_lr(self.optimizer.param_groups[0])
+        curr_lr = self.scheduler.get_lr(self.optimizer.param_groups[0]) * lr_scale
         curr_wd = self.scheduler.get_wd()
 
         # Scheduler increment matches sync path's ``increment=gbs``.

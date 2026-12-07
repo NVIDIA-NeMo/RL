@@ -412,6 +412,12 @@ def bootstrap_compatibility_identity(
     parsed_excluded_paths = tuple(
         tuple(excluded_path.split(".")) for excluded_path in excluded_paths
     )
+    # Warmup only applies after optimizer restore. Preserve older bootstrap
+    # fingerprints, including their serialized list of exclusions.
+    parsed_excluded_paths += (
+        ("policy", "megatron_cfg", "restart_lr_warmup_steps"),
+        ("policy", "megatron_cfg", "restart_lr_warmup_start_lr"),
+    )
     return BootstrapCompatibilityIdentity(
         schema_version=BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION,
         excluded_paths=excluded_paths,

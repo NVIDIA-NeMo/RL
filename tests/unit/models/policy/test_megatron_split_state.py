@@ -68,6 +68,7 @@ pytest.importorskip("megatron.bridge")
 # ``nemo_rl.models.policy.workers.megatron_policy_worker.<symbol>`` fails
 # at ``getattr(workers, "megatron_policy_worker")``.
 import nemo_rl.models.policy.workers.megatron_policy_worker  # noqa: E402,F401
+from nemo_rl.models.megatron.restart_lr_warmup import RestartLRWarmup  # noqa: E402
 
 pytestmark = pytest.mark.mcore
 
@@ -130,6 +131,7 @@ def _make_worker(loss_type):
 
     w = object.__new__(MegatronPolicyWorkerImpl)
     w.model = _make_mock_model()
+    w._restart_lr_warmup = RestartLRWarmup(0)
     w.optimizer = MagicMock()
     # MegatronOptimizer.step returns (success, grad_norm, num_zeros)
     w.optimizer.step.return_value = (True, 0.5, 0)
@@ -1939,8 +1941,16 @@ class TestPauseTrainStepWithOffloading:
         w.model.config.finalize_model_grads_func = None
         return w
 
+    @pytest.mark.parametrize(
+        "steps,start_lr,applied_lr",
+        [(0, None, 0.05), (5, None, 0.01), (5, 0.005, 0.005)],
+    )
     def test_uneven_chunks_match_full_batch_gradient_and_update(
-        self, mock_module_symbols: dict[str, MagicMock]
+        self,
+        mock_module_symbols: dict[str, MagicMock],
+        steps: int,
+        start_lr: float | None,
+        applied_lr: float,
     ) -> None:
         """Real backward/SGD uses one token denominator across two detours.
 
@@ -1971,7 +1981,7 @@ class TestPauseTrainStepWithOffloading:
         reference_weight = torch.nn.Parameter(torch.tensor([0.25, -0.5]))
         reference_bias = torch.nn.Parameter(torch.tensor([0.125]))
         reference_parameters = (reference_weight, reference_bias)
-        reference_optimizer = torch.optim.SGD(reference_parameters, lr=0.05)
+        reference_optimizer = torch.optim.SGD(reference_parameters, lr=applied_lr)
         prediction = inputs @ reference_weight + reference_bias
         full_loss = ((prediction - targets).square() * mask).sum() / mask.sum()
         full_loss.backward()
@@ -2026,6 +2036,8 @@ class TestPauseTrainStepWithOffloading:
             set_to_none=False
         )
         w.optimizer.step.side_effect = optimizer_step
+        w._restart_lr_warmup = RestartLRWarmup(steps, start_lr)
+        w.scheduler.get_lr.return_value = 0.05
         w.optimizer.param_groups = optimizer.param_groups
         w.finalize_async_save = MagicMock()
         w.move_optimizer = MagicMock()
@@ -2108,6 +2120,9 @@ class TestPauseTrainStepWithOffloading:
             ]
             w.finish_train_step()
 
+        assert optimizer.param_groups[0]["lr"] == 0.05
+        reported = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
+        assert reported and all(m["lr"] == pytest.approx(applied_lr) for m in reported)
         for buffer in buffers:
             assert (
                 buffer.calls

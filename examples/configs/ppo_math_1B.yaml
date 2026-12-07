@@ -168,6 +168,8 @@ policy:
 
   megatron_cfg:
     enabled: false
+    restart_lr_warmup_steps: 0
+    restart_lr_warmup_start_lr: null
     empty_unused_memory_level: 1
     # Megatron-style manual GC: disable automatic Python GC and collect on every rank
     # together every manual_gc_interval optimizer steps (a positive integer).

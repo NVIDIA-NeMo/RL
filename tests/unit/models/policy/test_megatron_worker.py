@@ -2810,11 +2810,12 @@ def _megatron_worker_method_ast(worker_kind, name):
     Parsed from the file rather than via ``inspect.getsource`` because decorators
     such as ``wrap_with_nvtx_name`` may hide the original function.
     """
-    import importlib
+    from importlib.util import find_spec
 
     module_name, class_name = _MANUAL_GC_WORKERS[worker_kind]
-    with open(importlib.import_module(module_name).__file__) as f:
-        module = ast.parse(f.read())
+    spec = find_spec(module_name)
+    assert spec is not None and spec.origin is not None
+    module = ast.parse(Path(spec.origin).read_text())
     (cls,) = [
         node
         for node in module.body
@@ -2879,8 +2880,9 @@ def test_megatron_train_runs_manual_gc_after_each_optimizer_step(worker_kind):
         ]
 
     def is_optimizer_step(stmt):
-        # `... = self.optimizer.step()` as a statement of this block itself, not
-        # of a nested one (enclosing blocks contain it too).
+        # The policy worker temporarily scales the LR around the step.
+        if isinstance(stmt, ast.With):
+            return any(is_optimizer_step(inner) for inner in stmt.body)
         return (
             isinstance(stmt, ast.Assign)
             and isinstance(stmt.value, ast.Call)

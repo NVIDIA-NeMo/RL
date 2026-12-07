@@ -184,13 +184,17 @@ def test_bootstrap_anchor_mismatch_names_redacted_config_paths(tmp_path: Path) -
     assert "custom-secret-one" not in manifest
 
 
-def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
+@pytest.mark.parametrize(("steps", "start_lr"), [(0, None), (6, 1.0e-7)])
+def test_bootstrap_fingerprint_ignores_default_operational_paths(
+    steps, start_lr
+) -> None:
     base = {
         "env": {},
         "reward_penalties": {},
         "policy": {
             "model_name": "model-a",
             "optimizer": {"lr": 1.0e-6},
+            "megatron_cfg": {"enabled": True},
             "generation": {
                 "backend": "vllm",
                 "temperature": 1.0,
@@ -238,6 +242,11 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
         "policy": {
             **base["policy"],
             "optimizer": {"lr": 5.0e-7},
+            "megatron_cfg": {
+                **base["policy"]["megatron_cfg"],
+                "restart_lr_warmup_steps": steps,
+                "restart_lr_warmup_start_lr": start_lr,
+            },
             "generation": {
                 **base["policy"]["generation"],
                 "colocated": {"enabled": False, "resources": {"gpus": 16}},
