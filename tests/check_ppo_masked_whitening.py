@@ -119,6 +119,7 @@ def main() -> None:
             .max()
             .item()
         )
+        loss_differences = {}
         if masked.any():
             mixed_steps += 1
             changed_steps += int(difference > 1e-5)
@@ -157,11 +158,36 @@ def main() -> None:
             assert torch.isfinite(actor_loss) and torch.isfinite(critic_loss)
             assert actor_gradient[masked].count_nonzero() == 0
             assert critic_gradient[masked].count_nonzero() == 0
+            kept = (~masked).nonzero().flatten()
+            retained = data.select_indices(kept)
+            retained_actor_loss, _ = policy_loss(
+                next_token_logprobs=logprobs[kept],
+                data=retained,
+                global_valid_seqs=(sample_mask != 0).sum(),
+                global_valid_toks=loss_mask[:, 1:].sum(),
+            )
+            retained_critic_loss, _ = value_loss(
+                logits=values[kept],
+                data=retained,
+                global_valid_seqs=(sample_mask != 0).sum(),
+                global_valid_toks=loss_mask.sum(),
+            )
+            for name, full, subset in (
+                ("policy", actor_loss, retained_actor_loss),
+                ("critic", critic_loss, retained_critic_loss),
+            ):
+                torch.testing.assert_close(full, subset, atol=1e-6, rtol=1e-5)
+                loss_differences[f"{name}_loss_abs_difference"] = (
+                    (full - subset).abs().item()
+                )
         print(
             json.dumps(
                 {
                     "step": step,
                     "policy": selected_policy,
+                    "include_whitening_tokens": int(token_mask.sum()),
+                    "exclude_whitening_tokens": int(loss_mask.sum()),
+                    **loss_differences,
                     "masked_response_rows": int(masked.sum()),
                     "masked_response_tokens": float(token_mask[masked].sum()),
                     "max_include_exclude_advantage_difference": difference,
