@@ -715,7 +715,7 @@ def _gym_failure_row_error(
     # here is a transport failure, not a data one.
     if isinstance(status, int) and status >= 400:
         detail = f"NeMo-Gym /run failed with HTTP {status}: {message}"
-        if _is_transient_webarena_seed_failure(status, body):
+        if isinstance(body, str) and _is_transient_webarena_seed_failure(status, body):
             return GymTransportError(f"{detail}; response={body[:1000]}")
         if http_status_is_infra(status):
             return GymTransportError(detail)
