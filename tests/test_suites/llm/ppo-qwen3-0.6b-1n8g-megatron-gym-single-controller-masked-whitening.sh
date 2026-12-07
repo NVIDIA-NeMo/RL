@@ -27,27 +27,14 @@ NUM_MINUTES=60
 
 exit_if_max_steps_reached
 cd "$PROJECT_ROOT"
-DATA_DIR=$EXP_DIR/data
-mkdir -p "$DATA_DIR"
+DATA_DIR="$PROJECT_ROOT/3rdparty/Gym-workspace/Gym/data/example_multi_step"
 cd 3rdparty/Gym-workspace/Gym
-if [[ ! -f env.yaml ]]; then
-    if [[ -z "${HF_TOKEN:-}" ]]; then
-        echo "[ERROR] HF_TOKEN is not set"
-        exit 1
-    fi
-    echo "hf_token: $HF_TOKEN" >> env.yaml
-fi
-uv run ng_prepare_data "+config_paths=[resources_servers/workplace_assistant/configs/workplace_assistant.yaml]" \
-    +output_dirpath=data/workplace_assistant \
+uv run --extra mlflow ng_prepare_data "+config_paths=[resources_servers/example_multi_step/configs/example_multi_step.yaml]" \
+    +output_dirpath=data/example_multi_step \
     +mode=train_preparation \
     +should_download=true \
-    +data_source=huggingface
+    +data_source=gitlab
 cd "$PROJECT_ROOT"
-for split in train validation; do
-    jq -c '.responses_create_params.tools |= (.[0:1])' \
-        "3rdparty/Gym-workspace/Gym/data/workplace_assistant/$split.jsonl" \
-        > "$DATA_DIR/$split.jsonl"
-done
 
 uv run examples/run_grpo_single_controller.py \
     --config "$CONFIG_PATH" \

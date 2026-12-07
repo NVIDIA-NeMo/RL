@@ -10,9 +10,9 @@ checkpointing:
   enabled: false
 policy:
   train_global_batch_size: ${mul:${ppo.num_prompts_per_step}, ${ppo.num_generations_per_prompt}}
-  max_total_sequence_length: 2048
+  max_total_sequence_length: 8192
   generation:
-    max_new_tokens: 48
+    max_new_tokens: 256
     vllm_cfg:
       gpu_memory_utilization: 0.35
       http_server_serving_chat_kwargs:
@@ -38,14 +38,7 @@ env:
     is_trajectory_collection: false
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
-    - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
-    workplace_assistant_environment_server:
-      environment_servers:
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: workplace_assistant_simple_agent
+    - resources_servers/example_multi_step/configs/example_multi_step.yaml
     policy_model:
       responses_api_models:
         vllm_model:
