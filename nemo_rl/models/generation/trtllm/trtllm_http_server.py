@@ -378,6 +378,7 @@ def _build_sampling_params(
         # Include generated stop tokens so generation_token_ids stays contiguous with the next turn's prompt.
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 

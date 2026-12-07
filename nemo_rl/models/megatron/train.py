@@ -26,6 +26,8 @@ from megatron.core.parallel_state import (
     get_context_parallel_world_size,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
+    is_pipeline_last_stage,
+    model_parallel_is_initialized,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
@@ -445,16 +447,21 @@ def forward_with_post_processing_fn(
             packed_seq_params=packed_seq_params,
         )
 
-    # Apply temperature scaling only for sampling-oriented post-processors.
-    # Loss computation should use unscaled logits.
-    if labels_cp_sharded is None and isinstance(
-        post_processing_fn,
-        (
-            LossPostProcessor,
-            LogprobsPostProcessor,
-            TeacherFullPayloadPostProcessor,
-            TopkLogitsPostProcessor,
-        ),
+    # Apply temperature scaling only on the last pipeline stage (where output_tensor
+    # holds vocabulary logits rather than inter-stage hidden states) and only for
+    # sampling-oriented post-processors. Loss computation uses unscaled logits.
+    if (
+        (not model_parallel_is_initialized() or is_pipeline_last_stage())
+        and labels_cp_sharded is None
+        and isinstance(
+            post_processing_fn,
+            (
+                LossPostProcessor,
+                LogprobsPostProcessor,
+                TeacherFullPayloadPostProcessor,
+                TopkLogitsPostProcessor,
+            ),
+        )
     ):
         # Temperature scaling is element-wise, directly applying it here.
         # Other sampling parameters like top-k and top-p need the logits from whole vocabulary,
