@@ -1543,10 +1543,11 @@ class RolloutReassembler:
             group_id=group_id,
             prompt_idx=prompt_idx,
         )
-        for tag, row in zip(tags, rows, strict=True):
+        for index, (tag, row) in enumerate(zip(tags, rows, strict=True)):
             # Another row may hold this row's prompt only if the prompt carries no loss.
-            shareable = row.valid and not any(row.token_mask[: row.prompt_len])
-            prompt = torch.tensor(row.token_ids[: row.prompt_len if shareable else 0])
+            prompt_len = min(row.prompt_len, len(row.token_ids))
+            shareable = row.valid and not token_mask[index, :prompt_len].any()
+            prompt = input_ids[index, : prompt_len if shareable else 0]
             tag[PROMPT_LENGTH_TAG] = len(prompt)
             tag[PROMPT_DIGEST_TAG] = int.from_bytes(
                 hashlib.blake2b(prompt.numpy().tobytes(), digest_size=7).digest(), "big"
