@@ -41,6 +41,8 @@ from typing import (
 )
 
 import ray
+import torch
+from tensordict import TensorDict
 
 from nemo_rl.algorithms.async_utils.interfaces import ReplayBufferProtocol
 from nemo_rl.algorithms.forest_utils.logical_advantage import (
@@ -2050,6 +2052,19 @@ class TQReplayBuffer:
                 staging_keys.extend(
                     decode_route_plan(encoded_plan).cleanup_staging_keys
                 )
+            if "is_placeholder" not in (meta.fields or []):
+                await call_data_plane(
+                    self._dp_client,
+                    "put_samples",
+                    sample_ids=meta.sample_ids,
+                    partition_id=meta.partition_id,
+                    fields=TensorDict(
+                        {"is_placeholder": torch.zeros(meta.size, dtype=torch.bool)},
+                        batch_size=[meta.size],
+                    ),
+                    tags=meta.tags,
+                )
+                meta = meta.with_fields(["is_placeholder"])
             self.meta_list.append(meta)
             self.start_weight_list.append(group["start_weight"])
             self.end_weight_list.append(group["end_weight"])
