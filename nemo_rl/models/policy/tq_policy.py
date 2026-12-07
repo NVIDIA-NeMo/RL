@@ -233,6 +233,7 @@ class TQPolicy(TQDriverMixin, Policy):
         self._opd_full_teacher_index_field: Optional[str] = (
             _opd_full_cfg["teacher_index_field"] if _opd_full_cfg else None
         )
+        self._train_step_dispatches = 0
         # The baseline the cluster step metrics are differenced against. Kept
         # per policy rather than in module state so two trainers in one
         # process cannot interleave one baseline; the driver's own baseline
@@ -542,6 +543,7 @@ class TQPolicy(TQDriverMixin, Policy):
         mbs: Optional[int] = None,
     ) -> None:
         """Open a logical train step on every worker."""
+        self._train_step_dispatches = 0
         batch_size = gbs or self.cfg["train_global_batch_size"]
         micro_batch_size = mbs or self.cfg["train_micro_batch_size"]
         if self.flops_tracker is not None:
@@ -578,10 +580,9 @@ class TQPolicy(TQDriverMixin, Policy):
     ) -> None:
         """Dispatch one meta slice (DP-sharded) into an open train step.
 
-        Named plural because one call fans out to every DP rank and the
-        backend then iterates its own internal (pipeline/packed)
-        microbatches — with a 2x packing ratio a group of G generations is
-        G/2 backend microbatches inside this single call, not G/2 calls.
+        Each partition defined by the row cap fans out to every DP rank.
+        The backend iterates its internal (pipeline/packed) microbatches
+        within each fanout.
 
         Routes ``meta`` to DP ranks without a logical-batch sizing
         constraint and runs forward+backward; gradients accumulate in
@@ -757,20 +758,24 @@ class TQPolicy(TQDriverMixin, Policy):
         # Wait for completion only — workers return None (metrics
         # accumulate in their open-step state until finish_train_step).
         self.worker_group.get_all_worker_results(futures)
+        self._train_step_dispatches += 1
 
     def finish_train_step(self) -> dict[str, Any]:
         """Close an open train step: all_reduce, rescale, optimizer.step.
 
-        Aggregates per-rank step results into one training-step output dict.
+        Returns aggregated per-rank results and the completed policy dispatch count.
         """
-        futures = self.worker_group.run_all_workers_single_data(
-            "finish_train_step_presharded",
-            **trace_context_kwargs(),
-        )
+        dispatches = self._train_step_dispatches
         try:
-            results = ray.get(futures)
+            results = ray.get(
+                self.worker_group.run_all_workers_single_data(
+                    "finish_train_step_presharded",
+                    **trace_context_kwargs(),
+                )
+            )
         finally:
             self._open_train_mbs = None
+            self._train_step_dispatches = 0
         # Filter to DP-replica leaders only. ``run_all_workers_single_data``
         # returns one result per GPU (TP×CP×PP×DP), but TP/CP/non-last-PP
         # twins hold identical copies of their DP shard's metric list.
@@ -780,6 +785,7 @@ class TQPolicy(TQDriverMixin, Policy):
         # data to shard, so we dedupe here.
         leader_results = [r for r in results if r.get("is_replica_leader", True)]
         aggregated_results = _aggregate_train_results(leader_results)
+        aggregated_results["policy_train_dispatches"] = dispatches
 
         if self.flops_tracker is not None:
             aggregated_results[TOTAL_FLOPS_KEY] = self.flops_tracker.total_flops
@@ -789,14 +795,16 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def abort_train_step(self) -> None:
         """Drop partial step state on every worker. No optimizer.step."""
-        futures = self.worker_group.run_all_workers_single_data(
-            "abort_train_step_presharded",
-            **trace_context_kwargs(),
-        )
         try:
-            ray.get(futures)
+            ray.get(
+                self.worker_group.run_all_workers_single_data(
+                    "abort_train_step_presharded",
+                    **trace_context_kwargs(),
+                )
+            )
         finally:
             self._open_train_mbs = None
+            self._train_step_dispatches = 0
 
         if self.flops_tracker is not None:
             self.flops_tracker.reset()

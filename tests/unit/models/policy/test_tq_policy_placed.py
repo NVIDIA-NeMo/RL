@@ -47,6 +47,7 @@ def _policy() -> tuple[TQPolicy, MagicMock]:
     }
     policy._router_replay_enabled = False
     policy._opd_full_field = None  # opd_full off, as __init__ leaves it
+    policy._train_step_dispatches = 0
     policy.flops_tracker = None
     policy.sharding_annotations = MagicMock()
     policy.sharding_annotations.get_axis_size.return_value = 2
