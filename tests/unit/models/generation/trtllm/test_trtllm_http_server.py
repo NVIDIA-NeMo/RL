@@ -82,6 +82,7 @@ def test_http_sampling_params_match_the_direct_path():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 
@@ -105,6 +106,7 @@ def test_http_sampling_params_map_null_top_k_and_empty_stop_tokens():
         stop_token_ids=None,
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 

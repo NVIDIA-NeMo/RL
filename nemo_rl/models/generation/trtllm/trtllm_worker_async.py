@@ -861,6 +861,7 @@ class TrtllmAsyncGenerationWorkerImpl:
             # logprob alignment with training-side Megatron.
             include_stop_str_in_output=True,
             logprobs=True,
+            logprobs_mode="processed",
             logprobs_simple_format=True,
         )
 

@@ -180,6 +180,7 @@ def test_build_sampling_params_null_top_k_maps_to_zero():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 
@@ -196,6 +197,7 @@ def test_build_sampling_params_supports_async_greedy_and_sampling_modes():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 
@@ -209,6 +211,7 @@ def test_build_sampling_params_supports_async_greedy_and_sampling_modes():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 
