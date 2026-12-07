@@ -140,6 +140,15 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
     make_debug_writer,
 )
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+    reduce_masking_stats,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    merge_stats_accumulator,
+    new_rollout_stats_accumulator,
+    reduce_rollout_stats,
+)
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
     _maybe_restore_native_data_plane_checkpoint,
@@ -180,8 +189,10 @@ from nemo_rl.data_plane.observability import (
 )
 from nemo_rl.data_plane.schema import (
     DP_CALIB_INPUT_FIELDS,
+    DP_VALUE_TRAIN_FIELDS,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
+    ROUTER_EXCLUDED_ROWS,
     has_logical_owners,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -443,6 +454,13 @@ class SingleControllerActor:
         self._reference_logprobs_required = stage_cfg.reference_logprobs_required
         self._teacher_logprobs_required = stage_cfg.teacher_logprobs_required
         self._train_fields = stage_cfg.train_fields(master_config)
+        # Workers mask these rows out of expert-bias statistics only when fetched.
+        self._forest_train_fields: tuple[str, ...] = (
+            (ROUTER_EXCLUDED_ROWS,)
+            if master_config.token_capture.forest.enabled
+            else ()
+        )
+        self._train_fields += self._forest_train_fields
         self._forest_step_row_multiple = actor_args.forest_step_row_multiple
         self._dp_client = actor_args.dp_client
         self._dp_backend = master_config.data_plane["backend"]
@@ -840,6 +858,17 @@ class SingleControllerActor:
             "sample_mask_metrics": [],
             **{key: [] for key in VIOLATION_TAG_KEYS},
         }
+        # Per-row masking reasons and rollout distributions (generated tokens,
+        # assistant turns, group reward mix, context use), merged from every
+        # advantage call and reduced once per step; see
+        # single_controller_utils/{masking_stats,rollout_stats}.py.
+        self._masking_stats_acc = new_masking_stats_accumulator()
+        self._rollout_stats_acc = new_rollout_stats_accumulator()
+        # Only the rollout_stats context-use metric reads it; without it that one
+        # metric is skipped rather than failing controller construction.
+        self._max_total_sequence_length = master_config.policy.get(
+            "max_total_sequence_length"
+        )
         self._opd_gap_sum = 0.0
         self._opd_stat_sum = 0.0
         self._opd_stat_sumsq = 0.0
@@ -3762,6 +3791,16 @@ class SingleControllerActor:
                         step_finalizer_rewards
                     ).items():
                         step_metrics[name] = Table(data=data, columns=["Full result"])
+                step_metrics.update(reduce_masking_stats(self._masking_stats_acc))
+                step_metrics.update(
+                    reduce_rollout_stats(
+                        self._rollout_stats_acc,
+                        max_seq_len=self._max_total_sequence_length,
+                    )
+                )
+                step_metrics.update(self._rollout_manager.pop_mask_rule_metrics())
+                self._masking_stats_acc = new_masking_stats_accumulator()
+                self._rollout_stats_acc = new_rollout_stats_accumulator()
                 try:
                     step_metrics.update(
                         await asyncio.to_thread(
@@ -5489,6 +5528,7 @@ class SingleControllerActor:
         # Forest steps carry a variable number of physical rows; the critic
         # takes all of them as one optimizer step, like the policy.
         gbs = sum(m.size for m in metas) if has_logical_owners(metas[0]) else None
+        train_fields = (*DP_VALUE_TRAIN_FIELDS, *self._forest_train_fields)
         result: dict[str, Any] | None = None
         if self._algo_cfg.value_training_mode == "whole_batch":
             full_meta = metas[0].concat(*metas[1:])
@@ -5503,6 +5543,7 @@ class SingleControllerActor:
                     full_meta,
                     value_loss_fn,
                     gbs=gbs,
+                    train_fields=train_fields,
                     privilege_prefixes=privilege_prefixes,
                 )
         else:
@@ -5651,6 +5692,10 @@ class SingleControllerActor:
         )
         self._step_log_dict["reward_partials"].append(outcome.reward_partial)
         self._step_log_dict["advantage_partials"].append(outcome.advantage_partial)
+        if outcome.masking_stats is not None:
+            merge_stats_accumulator(self._masking_stats_acc, outcome.masking_stats)
+        if outcome.rollout_stats is not None:
+            merge_stats_accumulator(self._rollout_stats_acc, outcome.rollout_stats)
         if outcome.seq_logprob_error_metrics is not None:
             self._step_log_dict["seq_logprob_error_metrics"].append(
                 outcome.seq_logprob_error_metrics
