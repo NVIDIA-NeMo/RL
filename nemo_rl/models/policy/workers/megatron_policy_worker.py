@@ -2151,7 +2151,9 @@ class MegatronPolicyWorkerImpl(
         try:
             if hold_version_point or version_point is None:
                 self._hold_version_point(state, version_point)
-                return self._train_microbatch_body(state, data)
+                return self._train_microbatch_body(
+                    state, data, release_cached_memory=not hold_version_point
+                )
             self._hold_version_point(state, None)
             previous_version = self._version_point
             try:
@@ -2188,6 +2190,7 @@ class MegatronPolicyWorkerImpl(
         self,
         state: dict[str, Any],
         data: BatchedDataDict[Any],
+        release_cached_memory: bool = True,
     ) -> Optional[list[float]]:
         if should_reduce_loss_across_context_parallel(data):
             raise NotImplementedError(
@@ -2330,7 +2333,12 @@ class MegatronPolicyWorkerImpl(
                 )
 
         if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
-            torch.cuda.empty_cache()
+            if release_cached_memory:
+                torch.cuda.empty_cache()
+            else:
+                # Version passes of one step reuse the same activation memory: releasing
+                # it between them made every pass re-allocate it (~1 s per pass at 8B).
+                state["deferred_empty_cache"] = True
         self._log_gpu_mem("chunk_exit")
 
         # Collect per-mb metrics from the last PP stage; broadcast to all
@@ -2558,7 +2566,8 @@ class MegatronPolicyWorkerImpl(
         if self._shape_profiles is not None:
             self._shape_profiles.step_done(update_successful)
 
-        if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 2:
+        level = self.cfg["megatron_cfg"]["empty_unused_memory_level"]
+        if level >= 2 or (level >= 1 and state.get("deferred_empty_cache")):
             torch.cuda.empty_cache()
 
         # Pair this step's chunk count with the gradient norm it produced on one
