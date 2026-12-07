@@ -33,6 +33,7 @@ _FRAMEWORK_OWNED_FIELDS = frozenset(
         "_ng_rollout_id",
         "_ng_rollout_index",
         "_ng_task_index",
+        "trajectory_identity",
     }
 )
 

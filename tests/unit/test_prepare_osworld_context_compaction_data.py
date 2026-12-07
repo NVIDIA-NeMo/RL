@@ -45,6 +45,7 @@ def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
         {
             "_ng_rollout_id": "stale-runtime-owner",
             "_ng_group_id": "stale-runtime-group",
+            "trajectory_identity": {"rollout_id": "stale-generic-rollout"},
             "context_compaction_contract_version": 2,
             "context_compaction_rollout_id": "stale-legacy-rollout",
             "context_compaction_group_id": "stale-legacy-group",
@@ -89,6 +90,7 @@ def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
         }
         assert not any(key.startswith("_ng_") for key in row)
         assert not any(key.startswith("context_compaction_") for key in row)
+        assert "trajectory_identity" not in row
 
 
 def test_prepared_eval_rows_use_gym_derived_trajectory_identity():

@@ -119,9 +119,13 @@ env:
           temperature: 0.6
           top_p: 1.0
           max_tokens: 16384
+          agent_kwargs:
+            history_layout: osworld
           history_policy:
             name: fixed
             params:
+              # The training profile uses hysteresis and removes keep_images.
+              _delete_key: low_water,high_water
               keep_images: 2
 
 # The inference-only legacy runner does not use SC token receipts or TQ.
