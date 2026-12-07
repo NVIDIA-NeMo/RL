@@ -14,6 +14,7 @@
 """Tests of the setup checks of ``policy.sequence_packing.share_prefixes``."""
 
 import re
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -202,44 +203,46 @@ def test_driver_check_rejects(master_config: MasterConfig, message: str) -> None
         validate_shared_prefix_config(master_config)
 
 
-# Pins the condition of the dispatcher rule. It does not state that any of these
-# settings ran with the option.
-@pytest.mark.parametrize(
-    "policy_changes",
-    [
-        {
-            "megatron_cfg.moe_token_dispatcher_type": "flex",
-            "megatron_cfg.moe_flex_dispatcher_backend": "deepep",
-        },
-        {"megatron_cfg.moe_token_dispatcher_type": "flex"},
-        {"megatron_cfg.moe_flex_dispatcher_backend": "hybridep"},
-    ],
-    ids=[
-        "flex dispatcher with the deepep backend",
-        "flex dispatcher without a backend key",
-        "hybridep backend without the flex dispatcher",
-    ],
-)
-def test_dispatcher_rule_needs_the_flex_dispatcher_and_the_hybridep_backend(
-    policy_changes: dict[str, Any],
-) -> None:
-    validate_shared_prefix_config(_master_config(policy_changes))
-
-
-# Settings that the option runs with. A comment names the test that runs each.
+# The check accepts each of these. A comment names the test that runs a setting with
+# the option; the other rows pin the condition of a rule.
 _ACCEPTED: dict[str, MasterConfig] = {
     "base config": _master_config(),
     # tests/unit/data/packing/test_shared_prefix_packing.py
     "max_sequences_per_bin": _master_config(
         {"sequence_packing.max_sequences_per_bin": 2}
     ),
-    # tests/unit/models/megatron/test_shared_prefix_logprob_oracle.py
+    # tests/unit/models/megatron/test_shared_prefix_parity.py
     "top_k": _master_config({"generation": {"top_k": 32, "top_p": 1.0}}),
-    # tests/unit/experience/test_forest_shared_prefix.py
+    # tests/unit/models/megatron/test_shared_prefix_parity.py
     "forest_training": _master_config(
         token_capture=TokenCaptureConfig(
             enabled=True, forest=ForestConfig(enabled=True)
         )
+    ),
+    # The dispatcher rule needs the flex dispatcher and the hybridep backend.
+    "flex dispatcher with the deepep backend": _master_config(
+        {
+            "megatron_cfg.moe_token_dispatcher_type": "flex",
+            "megatron_cfg.moe_flex_dispatcher_backend": "deepep",
+        }
+    ),
+    "flex dispatcher without a backend key": _master_config(
+        {"megatron_cfg.moe_token_dispatcher_type": "flex"}
+    ),
+    "hybridep backend without the flex dispatcher": _master_config(
+        {"megatron_cfg.moe_flex_dispatcher_backend": "hybridep"}
+    ),
+    # With the option off the check reads no other setting.
+    "option off: no sequence_packing block": MasterConfig.model_construct(policy={}),
+    "option off: key absent": MasterConfig.model_construct(
+        policy={"sequence_packing": {"enabled": True}}
+    ),
+    "option off: key false": MasterConfig.model_construct(
+        policy={"sequence_packing": {"enabled": True, "share_prefixes": False}}
+    ),
+    "value model without a sequence_packing block": _master_config(value={}),
+    "value model with the key false": _master_config(
+        value={"sequence_packing": {"enabled": True, "share_prefixes": False}}
     ),
 }
 
@@ -249,81 +252,49 @@ def test_driver_check_accepts(master_config: MasterConfig) -> None:
     validate_shared_prefix_config(master_config)
 
 
+_MTP_FIX = "Set policy.megatron_cfg.mtp_num_layers="
+
+
+# The megatron_cfg keys of the policy; of the built model: its MTP layers, whether it
+# slices its own inputs and whether it is hybrid; the error with its message, or None.
 @pytest.mark.parametrize(
-    "policy_config",
+    ("megatron_cfg", "layers", "slices", "hybrid", "error", "message"),
     [
-        {},
-        {"sequence_packing": {"enabled": True}},
-        {"sequence_packing": {"enabled": True, "share_prefixes": False}},
+        ({}, None, False, True, None, ""),
+        ({}, 0, False, True, None, ""),
+        ({"mtp_num_layers": 0}, None, False, True, None, ""),
+        ({"mtp_num_layers": 2}, 2, False, True, None, ""),
+        ({}, 0, True, True, NotImplementedError, "slices its own inputs"),
+        ({}, 0, False, False, NotImplementedError, "HybridModelProvider"),
+        ({}, 1, False, True, ValueError, f"{_MTP_FIX}1."),
+        ({"mtp_num_layers": 2}, 1, False, True, ValueError, f"{_MTP_FIX}1."),
+        ({"mtp_num_layers": 1}, None, False, True, ValueError, f"{_MTP_FIX}0."),
     ],
-    ids=["no sequence_packing block", "key absent", "key false"],
+    ids=[
+        "both unset",
+        "key unset",
+        "model unset",
+        "two MTP layers",
+        "model slices its own inputs",
+        "model is not hybrid",
+        "layers from the checkpoint",
+        "fewer than configured",
+        "none in the model",
+    ],
 )
-def test_driver_check_reads_no_other_setting_when_the_option_is_off(
-    policy_config: dict[str, Any],
-) -> None:
-    validate_shared_prefix_config(MasterConfig.model_construct(policy=policy_config))
-
-
-@pytest.mark.parametrize(
-    "value",
-    [{}, {"sequence_packing": {"enabled": True, "share_prefixes": False}}],
-    ids=["no sequence_packing block", "key false"],
-)
-def test_driver_check_accepts_a_value_model_without_the_key(
-    value: dict[str, Any],
-) -> None:
-    validate_shared_prefix_config(_master_config(value=value))
-
-
-def _check_model(
+def test_model_check(
     megatron_cfg: dict[str, Any],
-    *,
-    mtp_num_layers: int | None = 0,
-    slices_inputs: bool = False,
-    is_hybrid: bool = True,
+    layers: int | None,
+    slices: bool,
+    hybrid: bool,
+    error: type[Exception] | None,
+    message: str,
 ) -> None:
-    """Run the worker check on a policy config and the facts of a built model."""
-    validate_shared_prefix_model(
-        {"megatron_cfg": {"enabled": True, **megatron_cfg}},
-        model_mtp_num_layers=mtp_num_layers,
-        model_slices_inputs=slices_inputs,
-        model_is_hybrid=is_hybrid,
-    )
-
-
-@pytest.mark.parametrize(
-    ("megatron_cfg", "mtp_num_layers"),
-    [({}, None), ({}, 0), ({"mtp_num_layers": 0}, None), ({"mtp_num_layers": 2}, 2)],
-    ids=["both unset", "key unset", "model unset", "two MTP layers"],
-)
-def test_model_check_accepts_a_hybrid_model_with_the_configured_mtp_layers(
-    megatron_cfg: dict[str, Any], mtp_num_layers: int | None
-) -> None:
-    _check_model(megatron_cfg, mtp_num_layers=mtp_num_layers)
-
-
-def test_model_check_rejects_a_model_that_slices_its_own_inputs() -> None:
-    with pytest.raises(NotImplementedError, match="slices its own inputs"):
-        _check_model({}, slices_inputs=True)
-
-
-def test_model_check_rejects_a_model_that_is_not_hybrid() -> None:
-    with pytest.raises(NotImplementedError, match="HybridModelProvider"):
-        _check_model({}, is_hybrid=False)
-
-
-@pytest.mark.parametrize(
-    ("megatron_cfg", "mtp_num_layers", "fix"),
-    [
-        ({}, 1, "mtp_num_layers=1."),
-        ({"mtp_num_layers": 2}, 1, "mtp_num_layers=1."),
-        ({"mtp_num_layers": 1}, None, "mtp_num_layers=0."),
-    ],
-    ids=["layers from the checkpoint", "fewer than configured", "none in the model"],
-)
-def test_model_check_rejects_mtp_layers_that_differ_from_the_config(
-    megatron_cfg: dict[str, Any], mtp_num_layers: int | None, fix: str
-) -> None:
-    message = f"Set policy.megatron_cfg.{fix}"
-    with pytest.raises(ValueError, match=re.escape(message)):
-        _check_model(megatron_cfg, mtp_num_layers=mtp_num_layers)
+    outcome = pytest.raises(error, match=re.escape(message)) if error else nullcontext()
+    with outcome:
+        validate_shared_prefix_model(
+            {"megatron_cfg": {"enabled": True, **megatron_cfg}},
+            model_mtp_num_layers=layers,
+            model_slices_inputs=slices,
+            model_is_hybrid=hybrid,
+        )

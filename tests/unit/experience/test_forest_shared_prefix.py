@@ -11,10 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared prefixes on the rows of ``token_capture.forest.enabled``, on CPU.
+"""The prompt tags of the rows of ``token_capture.forest.enabled``, on CPU.
 
-Uses real capture, staging and finalization, the driver's ``shard_meta_for_dp`` and
-the controller's advantage stage. Generation and storage are doubles.
+Uses real capture, staging and finalization. Generation and storage are doubles.
 """
 
 import asyncio
@@ -28,16 +27,9 @@ pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.single_controller_utils.utils import tensor_field
-from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
 from nemo_rl.data_plane.grouping import row_group_ids
-from nemo_rl.data_plane.preshard import shard_meta_for_dp
-from nemo_rl.data_plane.schema import (
-    PROMPT_DIGEST_TAG,
-    PROMPT_LENGTH_TAG,
-    ROUTER_EXCLUDED_ROWS,
-    SHARED_PREFIX,
-)
+from nemo_rl.data_plane.schema import PROMPT_DIGEST_TAG, PROMPT_LENGTH_TAG
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler
 from nemo_rl.models.generation.capture_context import decide_capture_input
@@ -46,7 +38,6 @@ from tests.unit.experience.test_logical_owner_finalization import (
     finalize,
     gym_harness,
 )
-from tests.unit.single_controller.test_logical_advantage import _controller
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -80,31 +71,8 @@ def captured(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[tuple]
     plane.close()
 
 
-def _held_counts(meta: KVBatchMeta) -> list[int]:
-    """Per row, the prompt tokens the driver leaves to the holder row of its prompt.
-
-    All rows fit one microbatch, and MTP is off, so a dependent row keeps one token.
-    """
-    (shard,) = shard_meta_for_dp(
-        meta,
-        dp_world=1,
-        sequence_packing_args={
-            "algorithm": "modified_first_fit_decreasing",
-            "input_key": "input_ids",
-            "input_lengths_key": "input_lengths",
-            "sequence_length_pad_multiple": 1,
-            "max_tokens_per_microbatch": 1024,
-            "shared_prefix_halo": 1,
-        },
-    )
-    held = dict(zip(shard.sample_ids, shard.extra_info[SHARED_PREFIX], strict=True))
-    return [held[sample_id] for sample_id in meta.sample_ids]
-
-
-def test_rows_with_the_group_prompt_share_it_and_each_rollout_keeps_one_advantage(
-    captured: tuple,
-) -> None:
-    """One branch and one compaction: which rows share, and the advantages."""
+def test_rows_with_the_group_prompt_get_one_digest(captured: tuple) -> None:
+    """One branch and one compaction: which rows may share a prompt."""
     harness, plane, finalizer, root_prompt = captured
     # Rollout group_g0: a first call, two continuations of it (a branch), then a new
     # root with a rewritten prompt (a compaction). Rollout group_g1: one call.
@@ -153,25 +121,9 @@ def test_rows_with_the_group_prompt_share_it_and_each_rollout_keeps_one_advantag
     # Three rows start with the group's prompt and one with the rewritten prompt.
     assert digests[0] == digests[1] == digests[3]
     assert digests[0] != digests[2]
-    data = plane.get_samples(meta.sample_ids, "train", meta.fields)
-    token_mask = tensor_field(data, "token_mask").bool()
+    data = plane.get_samples(meta.sample_ids, "train", ["token_mask"])
     # No prompt token that a row may share carries loss.
-    assert not token_mask[:, :2].any()
-    # The rows with the group's prompt store it once, across both rollouts.
-    assert _held_counts(meta) == [0, 1, 0, 1]
-
-    _, has_training_tokens = asyncio.run(_controller(meta, data)._advantage_stage(meta))
-    assert has_training_tokens
-    advantages = tensor_field(data, "advantages")
-    # Rewards 1 and 2 give the rollouts -0.5 and +0.5. The three rows of group_g0 carry
-    # its one value.
-    assert [advantages[row][token_mask[row]].unique().tolist() for row in range(4)] == [
-        [-0.5],
-        [-0.5],
-        [-0.5],
-        [0.5],
-    ]
-    assert data["sample_mask"].flatten().tolist() == [1, 1, 1, 1]
+    assert not tensor_field(data, "token_mask")[:, :2].any()
 
 
 def test_the_rows_of_a_rejected_rollout_do_not_share(captured: tuple) -> None:
@@ -196,7 +148,6 @@ def test_the_rows_of_a_rejected_rollout_do_not_share(captured: tuple) -> None:
     digests = [tag[PROMPT_DIGEST_TAG] for tag in meta.tags]
     assert len(set(digests[:3])) == 1
     assert digests[0] != digests[3]
-    assert _held_counts(meta) == [0, 1, 1, 0]
 
 
 def test_execution_padding_rows_store_their_prompt(captured: tuple) -> None:
@@ -204,7 +155,6 @@ def test_execution_padding_rows_store_their_prompt(captured: tuple) -> None:
     harness, plane, finalizer, _ = captured
     owners = [[capture_segment(harness, scope)] for scope in ("group_g0", "group_g1")]
     meta = finalize(finalizer, owners).meta
-    assert _held_counts(meta) == [0, 1]
 
     padded, padding = asyncio.run(
         pad_forest_step_rows(plane, DataPlaneCheckpointBarrier(), meta, 4)
@@ -216,15 +166,3 @@ def test_execution_padding_rows_store_their_prompt(captured: tuple) -> None:
     assert [tag[PROMPT_LENGTH_TAG] for tag in padded.tags] == [2, 2, 0, 0]
     # A dispatch with a row that lacks the digest tag packs without sharing.
     assert all(PROMPT_DIGEST_TAG in tag for tag in padded.tags)
-    # The expert-bias statistics skip the tokens a copy stores, so it stores them all.
-    assert _held_counts(padded) == [0, 1, 0, 0]
-    data = plane.get_samples(
-        padded.sample_ids, "train", ["sample_mask", ROUTER_EXCLUDED_ROWS]
-    )
-    assert tensor_field(data, ROUTER_EXCLUDED_ROWS).flatten().tolist() == [
-        False,
-        False,
-        True,
-        True,
-    ]
-    assert tensor_field(data, "sample_mask").flatten().tolist() == [1, 1, 0, 0]

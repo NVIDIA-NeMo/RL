@@ -11,25 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Standard PPO setup rejects ``policy.sequence_packing.share_prefixes``."""
+"""Standard GRPO and PPO setup reject ``policy.sequence_packing.share_prefixes``."""
 
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from nemo_rl.algorithms.ppo import MasterConfig, setup
+from nemo_rl.algorithms import grpo, ppo
+
+pytestmark = pytest.mark.parametrize("launcher", [grpo, ppo], ids=["grpo", "ppo"])
 
 
-def test_setup_rejects_share_prefixes() -> None:
-    master_config = MasterConfig.model_construct(
+def test_setup_rejects_share_prefixes(launcher: ModuleType) -> None:
+    master_config = launcher.MasterConfig.model_construct(
         policy={"sequence_packing": {"enabled": True, "share_prefixes": True}}
     )
 
     with pytest.raises(
-        ValueError, match="share_prefixes needs the single-controller path"
+        ValueError, match="share_prefixes needs the single-controller (GRPO )?path"
     ):
-        setup(master_config, tokenizer=None, dataset=None, val_dataset=None)
+        launcher.setup(master_config, tokenizer=None, dataset=None, val_dataset=None)
 
 
 @pytest.mark.parametrize(
@@ -42,15 +45,15 @@ def test_setup_rejects_share_prefixes() -> None:
     ids=["no sequence_packing block", "key absent", "key false"],
 )
 def test_setup_continues_when_share_prefixes_is_off(
-    policy_config: dict[str, Any],
+    launcher: ModuleType, policy_config: dict[str, Any]
 ) -> None:
     class SetupContinued(Exception):
         pass
 
-    master_config = MasterConfig.model_construct(policy=policy_config)
+    master_config = launcher.MasterConfig.model_construct(policy=policy_config)
 
     with (
-        patch("nemo_rl.algorithms.ppo.time.perf_counter", side_effect=SetupContinued),
+        patch.object(launcher.time, "perf_counter", side_effect=SetupContinued),
         pytest.raises(SetupContinued),
     ):
-        setup(master_config, tokenizer=None, dataset=None, val_dataset=None)
+        launcher.setup(master_config, tokenizer=None, dataset=None, val_dataset=None)

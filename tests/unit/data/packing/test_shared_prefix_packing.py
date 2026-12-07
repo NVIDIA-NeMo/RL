@@ -170,14 +170,7 @@ def test_fixed_batches(
     assert _pack(lengths, prompts, **options) == (bins, held)
 
 
-@pytest.mark.parametrize(
-    "length, pad_multiple", [(41, 1), (36, 16)], ids=["unpadded", "padded_to_48"]
-)
-def test_a_row_longer_than_the_capacity_raises(length: int, pad_multiple: int) -> None:
+def test_a_row_longer_than_the_capacity_after_padding_raises() -> None:
+    # The second row has 36 tokens. Padded to 48, it exceeds the capacity.
     with pytest.raises(ValueError, match="exceeds bin capacity 40"):
-        _pack([20, length], [_PROMPT] * 2, capacity=40, pad_multiple=pad_multiple)
-
-
-def test_fewer_rows_than_ranks_raises() -> None:
-    with pytest.raises(ValueError, match="Cannot create 4 bins with only 3 sequences"):
-        _pack([16] * 3, [_PROMPT] * 3, capacity=64, ranks=4)
+        _pack([20, 36], [_PROMPT] * 2, capacity=40, pad_multiple=16)

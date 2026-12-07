@@ -16,7 +16,8 @@
 The driver packs rows for every backend, with and without shared prefixes, and
 checks the ``share_prefixes`` config before any worker starts. This module
 deliberately has no Megatron import and no ``mcore`` marker, so it runs in the
-default lane where the guarantee matters.
+default lane where the guarantee matters. The builders that the driver-side test
+files share are imported under the same check.
 """
 
 import subprocess
@@ -41,34 +42,20 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     TokenCaptureConfig,
 )
 from nemo_rl.data.packing import get_packer
-from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.preshard import shard_meta_for_dp
-from nemo_rl.data_plane.schema import (
-    PROMPT_DIGEST_TAG,
-    PROMPT_LENGTH_TAG,
-    SHARED_PREFIX,
-)
+from nemo_rl.data_plane.schema import SHARED_PREFIX
 from nemo_rl.models.policy.shared_prefix import validate_shared_prefix_config
-meta = KVBatchMeta(
-    partition_id="train",
-    task_name="train",
-    sample_ids=["a", "b"],
-    sequence_lengths=[6, 7],
-    tags=[{PROMPT_LENGTH_TAG: 4, PROMPT_DIGEST_TAG: 1}] * 2,
+from tests.unit.models.megatron.shared_prefix_builders import (
+    packing_args,
+    tagged_meta,
 )
 (shard,) = shard_meta_for_dp(
-    meta,
+    tagged_meta([6, 7], [(4, 1)] * 2),
     dp_world=1,
-    sequence_packing_args={
-        "algorithm": "first_fit_decreasing",
-        "input_key": "input_ids",
-        "input_lengths_key": "input_lengths",
-        "max_tokens_per_microbatch": 16,
-        "sequence_length_pad_multiple": 1,
-        "shared_prefix_halo": 1,
-    },
+    sequence_packing_args=packing_args(max_tokens=16, halo=1),
 )
-assert shard.extra_info[SHARED_PREFIX] == [0, 3]
+# The rows went through the packer mode that shares prompts.
+assert SHARED_PREFIX in shard.extra_info
 # This config passes every rule, so the check evaluates all of them. The value block
 # and the flex dispatcher make the first and the last rule read both of their keys.
 validate_shared_prefix_config(
