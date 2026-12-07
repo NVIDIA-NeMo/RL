@@ -1442,6 +1442,33 @@ def test_finalizer_masked_rows_stay_masked_without_failing_their_owner(scope):
     torch.testing.assert_close(data["advantages"][:, 0], expected)
 
 
+@pytest.mark.parametrize("mask_source", ["overlong", "finalizer"])
+def test_forest_reinforce_plus_plus_whitens_only_surviving_segments(
+    mask_source: str,
+) -> None:
+    meta, data = _batch([("a", [(0.0, 3), (1.0, 1)])])
+    grpo_cfg, loss_cfg = _forest_reinforce_pp_settings()
+    if mask_source == "overlong":
+        data["truncated"][1] = True
+        grpo_cfg["overlong_filtering"] = True
+    else:
+        data["sample_mask"][1] = 0
+    ctrl = _with_failure_scope(
+        _controller(meta, data, grpo=grpo_cfg, loss=loss_cfg), "row"
+    )
+
+    _, valid = asyncio.run(ctrl._advantage_stage(meta))
+
+    assert valid
+    assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0, 1.0]
+    # Four surviving response tokens carry the first owner's delta and two carry the sibling's.
+    low = -1 / math.sqrt(2)
+    expected = torch.tensor([low, 0.0, low, math.sqrt(2)])
+    torch.testing.assert_close(
+        data["advantages"], expected[:, None].expand_as(data["advantages"])
+    )
+
+
 @pytest.mark.parametrize("scope", ["owner", "row"])
 def test_row_scope_filters_logprob_errors_per_segment(scope):
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
