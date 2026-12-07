@@ -227,6 +227,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             "gym_prepare_timeout_s": 300.0,
             "prefix_write_max_rows": 256,
             "prefix_write_max_tokens": 4_194_304,
+            "prefix_writers": 1,
             "prefix_read_max_rows": 256,
         },
         "cluster": {"num_nodes": 2},
@@ -266,6 +267,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             "gym_prepare_timeout_s": 900.0,
             "prefix_write_max_rows": 64,
             "prefix_write_max_tokens": 1_048_576,
+            "prefix_writers": 4,
             "prefix_read_max_rows": 1,
         },
         "cluster": {"num_nodes": 8},
@@ -1087,6 +1089,37 @@ def test_capture_bootstrap_compares_forest_penalty_scope_only_with_token_penalty
     assert (
         fingerprint("scored_segment") != fingerprint("all_segments")
     ) is token_penalty
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_old_forest_bootstrap_anchor_checks_rewritten_history(
+    tmp_path: Path, enabled: bool
+) -> None:
+    original = {
+        "token_capture": {
+            "enabled": True,
+            "forest": {"enabled": True, "penalty_scope": "scored_segment"},
+        },
+        "reward_penalties": {},
+        "env": {},
+    }
+    anchor = ensure_bootstrap_anchor(
+        tmp_path,
+        identity=bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig(deepcopy(original)))
+        ),
+    )
+    manifest_path = anchor / BOOTSTRAP_MANIFEST_FILENAME
+    saved = manifest_path.read_bytes()
+    resumed = deepcopy(original)
+    resumed["token_capture"]["forest"]["invalidate_rewritten_history"] = enabled
+    identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
+    if enabled:
+        with pytest.raises(ValueError, match="invalidate_rewritten_history"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+    assert manifest_path.read_bytes() == saved
 
 
 @pytest.mark.parametrize("counter", [None, 0, 123])

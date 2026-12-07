@@ -87,6 +87,7 @@ class RenderedCall:
     admission: Any
     serving_admission: Any
     verify_retained_media: bool
+    rewritten_history: bool
     # Whether the call has media, which the engine then processes itself.
     has_media: bool
     # The chat request as rendered (parsers may adjust it), without messages:
@@ -256,6 +257,7 @@ class _Worker:
             admission=rendered.admission,
             serving_admission=rendered.serving_admission,
             verify_retained_media=rendered.verify_retained_media,
+            rewritten_history=rendered.rewritten_history,
             has_media=bool(rendered.engine_prompt.get("mm_kwargs")),
             request=chat.model_dump(mode="json", exclude={"messages"}),
             request_max_tokens=rendered.request_max_tokens,
