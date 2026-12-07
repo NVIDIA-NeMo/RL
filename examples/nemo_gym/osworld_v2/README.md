@@ -72,7 +72,7 @@ The validated launcher requires:
   OSWorld control API on port 5000.
 - Access to GitHub/Python package indexes the first time NeMo Gym builds its
   shared component environment. The OSWorld dependency is pinned to
-  `terrykong/OSWorld@5d8c93592be588ab8e9909bed82f3b480fd4f533`,
+  `JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`,
   Ray to a supported `>=2.58` release and the OpenSandbox SDK to the versions
   pinned by the checked-out RL/Gym lockfiles.
 
@@ -269,11 +269,9 @@ bash examples/nemo_gym/osworld_v2/submit_eval.sh checkpoint \
   /shared/private/osworld-v2.env
 ```
 
-The launcher selects the matching v1-parity recipe, requests one node, validates
-the fully resolved config on every node, and uses the same qualified image,
-mount construction, Gym environment, 361 tasks, and four-rollout protocol as
-the published comparison. Increase `OSWORLD_JOB_TIME` if the destination
-cluster cannot finish 1,444 episodes within its default wall time.
+The launcher selects the matching evaluation recipe, requests one node, and validates the resolved config on every node.
+It uses 361 tasks and four rollouts per task, but its default 100-step, top-p 1.0 OpenSandbox settings differ from the [earlier comparison](https://github.com/NVIDIA-NeMo/RL/pull/4581), which used 200 turns, top-p 0.95, and AgentENV.
+Increase `OSWORLD_JOB_TIME` if 1,444 episodes exceed the default wall time.
 
 For parallel evaluation, split `eval-361.jsonl` into disjoint shards and pass
 one shard as the final argument to each submission:
