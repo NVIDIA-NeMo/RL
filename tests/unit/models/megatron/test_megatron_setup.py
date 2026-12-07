@@ -185,6 +185,14 @@ def test_load_checkpoint_checkpoint_state_migration_hook_dne():
 class TestValidateModelPaths:
     """Tests for validate_model_paths function."""
 
+    @pytest.fixture(autouse=True)
+    def _fixed_conversion_cache_tag(self):
+        with patch(
+            "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+            return_value="mbridge_test",
+        ):
+            yield
+
     def test_model_name_is_hf_model(self, tmp_path):
         """Test with a HuggingFace model name (not a local path)."""
         from nemo_rl.models.megatron.setup import validate_model_paths
@@ -200,7 +208,7 @@ class TestValidateModelPaths:
             )
 
         assert hf_model_name == "meta-llama/Llama-3.2-1B"
-        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B"
+        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B__mbridge_test"
         assert pt_checkpoint_exists is False
 
     def test_model_name_is_local_path(self, tmp_path):
@@ -251,6 +259,7 @@ class TestValidateModelPaths:
         assert alias_path == target_path
         assert target_path == (
             f"{tmp_path}/checkpoints/model_{str(target.resolve()).replace('/', '_')}"
+            "__mbridge_test"
         )
 
     @pytest.mark.parametrize("complete", [True, False])
@@ -259,7 +268,7 @@ class TestValidateModelPaths:
         from nemo_rl.models.megatron.setup import validate_model_paths
 
         # Create the checkpoint directory structure
-        checkpoint_dir = tmp_path / "checkpoints" / "test-model"
+        checkpoint_dir = tmp_path / "checkpoints" / "test-model__mbridge_test"
         iter_dir = checkpoint_dir / "iter_0000000"
         iter_dir.mkdir(parents=True)
         if complete:
@@ -310,14 +319,41 @@ class TestValidateModelPaths:
                 yarn_config
             )
 
-        assert base_pretrained_path == f"{tmp_path}/checkpoints/test-model"
+        assert (
+            base_pretrained_path == f"{tmp_path}/checkpoints/test-model__mbridge_test"
+        )
         assert "__hfovr_" not in base_pretrained_path
         assert yarn_pretrained_path.startswith(
             f"{tmp_path}/checkpoints/test-model__hfovr_"
         )
+        assert yarn_pretrained_path.endswith("__mbridge_test")
         assert yarn_pretrained_path != base_pretrained_path
         assert base_checkpoint_exists is False
         assert yarn_checkpoint_exists is False
+
+    def test_megatron_bridge_build_keys_the_conversion_cache(self, tmp_path):
+        """A conversion written by one Megatron-Bridge build is not reused by another."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        config = {"model_name": "test-model"}
+        paths = []
+        for tag in ("mbridge_0.9.0_aaaaaaa", "mbridge_0.9.0_bbbbbbb"):
+            with (
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
+                    return_value=str(tmp_path / "checkpoints"),
+                ),
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+                    return_value=tag,
+                ),
+            ):
+                paths.append(validate_model_paths(config)[1])
+
+        assert paths == [
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_aaaaaaa",
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_bbbbbbb",
+        ]
 
     def test_pretrained_checkpoint_megatron_bridge_valid(self, tmp_path):
         """megatron_bridge format: path must be an iter dir containing run_config.yaml."""

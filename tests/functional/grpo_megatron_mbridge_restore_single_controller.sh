@@ -59,9 +59,12 @@ elif [[ -n "${HF_HOME:-}" ]]; then
 else
     MEGATRON_CKPT_BASE="$HOME/.cache/huggingface/nemo_rl"
 fi
-BRIDGE_CKPT="${MEGATRON_CKPT_BASE}/${DONOR_MODEL}/iter_0000000"
+# Conversions are keyed by the Megatron-Bridge build (see get_megatron_conversion_cache_tag()).
+MBRIDGE_TAG=$(cd "$PROJECT_ROOT" && uv run --no-sync python -c \
+    "from nemo_rl.models.policy.utils import get_megatron_conversion_cache_tag as t; print(t())")
+BRIDGE_CKPT="${MEGATRON_CKPT_BASE}/${DONOR_MODEL}__${MBRIDGE_TAG}/iter_0000000"
 # MODEL_NAME's own conversion: the restore phases must never load it.
-POLICY_OWN_CKPT="${MEGATRON_CKPT_BASE}/${MODEL_NAME}"
+POLICY_OWN_CKPT="${MEGATRON_CKPT_BASE}/${MODEL_NAME}__${MBRIDGE_TAG}"
 
 cd $PROJECT_ROOT
 

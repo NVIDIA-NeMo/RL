@@ -356,6 +356,7 @@ from nemo_rl.models.policy import (
 from nemo_rl.models.policy.utils import (
     configure_dynamo_cache,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
     is_shared_frozen_lora_param,
 )
 from nemo_rl.models.value.config import ValueConfig
@@ -987,6 +988,7 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
     if hf_config_overrides:
         overrides_hash = _get_hf_config_overrides_hash(hf_config_overrides)
         hf_model_subdir = f"{hf_model_subdir}__hfovr_{overrides_hash}"
+    hf_model_subdir = f"{hf_model_subdir}__{get_megatron_conversion_cache_tag()}"
     pretrained_path = os.path.join(get_megatron_checkpoint_dir(), hf_model_subdir)
     pt_checkpoint_exists = megatron_conversion_is_complete(pretrained_path)
     return hf_model_name, pretrained_path, pt_checkpoint_exists

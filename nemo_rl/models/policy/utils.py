@@ -14,6 +14,7 @@
 
 import gc
 import os
+import re
 import traceback
 import warnings
 from datetime import timedelta
@@ -520,6 +521,18 @@ def get_megatron_checkpoint_dir() -> str:
             )
     print(f"Using default megatron checkpoint dir: {checkpoint_dir}")
     return checkpoint_dir
+
+
+def get_megatron_conversion_cache_tag() -> str:
+    """Return the tag that keys HF -> Megatron conversions by the Megatron-Bridge build.
+
+    Megatron-Bridge can rename checkpoint keys between commits, so a conversion written
+    by one Bridge build may not load under another. The tag is the Bridge version
+    (``<release>+<short commit>`` when Bridge is installed from a git checkout).
+    """
+    import megatron.bridge
+
+    return "mbridge_" + re.sub(r"[^A-Za-z0-9._-]", "_", megatron.bridge.__version__)
 
 
 def get_handle_from_tensor(tensor: torch.Tensor) -> tuple[Any]:

@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import traceback
+import types
 import unittest.mock
 import warnings
 import weakref
@@ -33,6 +34,7 @@ from nemo_rl.models.policy.utils import (
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
     make_empty_cache_best_effort_under_expandable_segments,
     rebuild_cuda_tensor_from_ipc,
     stream_weights_via_ipc_zmq_impl,
@@ -125,6 +127,27 @@ class TestGetMegatronCheckpointDir:
                 f"Using default megatron checkpoint dir: {expected_dir}" in captured.out
             )
             assert result == expected_dir
+
+
+@pytest.mark.parametrize(
+    ("bridge_version", "expected_tag"),
+    [
+        ("0.9.0+c945132", "mbridge_0.9.0_c945132"),
+        ("0.9.0rc1", "mbridge_0.9.0rc1"),
+    ],
+)
+def test_megatron_conversion_cache_tag_uses_bridge_version(
+    monkeypatch, bridge_version, expected_tag
+):
+    """The tag carries the Megatron-Bridge version, made safe for a directory name."""
+    bridge = types.ModuleType("megatron.bridge")
+    bridge.__version__ = bridge_version
+    megatron = types.ModuleType("megatron")
+    megatron.bridge = bridge
+    monkeypatch.setitem(sys.modules, "megatron", megatron)
+    monkeypatch.setitem(sys.modules, "megatron.bridge", bridge)
+
+    assert get_megatron_conversion_cache_tag() == expected_tag
 
 
 class _FakeIpcSocket:
