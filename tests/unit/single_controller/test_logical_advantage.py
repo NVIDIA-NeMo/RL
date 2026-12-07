@@ -698,15 +698,6 @@ def test_preserves_existing_grpo_normalization_and_leave_one_out(
     torch.testing.assert_close(data["advantages"], expected[[0, 0, 1, 1, 1, 2]])
 
 
-@pytest.mark.parametrize("filtering", [False, True])
-def test_overlong_filter_flag_is_respected_for_all_owner_segments(filtering):
-    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
-    data["truncated"][1] = True
-    ctrl = _controller(meta, data, grpo={"overlong_filtering": filtering})
-    asyncio.run(ctrl._advantage_stage(meta))
-    assert data["sample_mask"].tolist() == ([0, 0, 1] if filtering else [1, 1, 1])
-
-
 def test_agent_overrides_apply_to_whole_forest_owners():
     """grpo.agent_overrides on Forest owners: each group comes out as a run with
     its agent's settings run-wide, and a truncated segment drops its whole owner
@@ -1407,3 +1398,70 @@ def test_forest_reinforce_plus_plus_objective_guards(
         validate_forest_objective(
             GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg)
         )
+
+
+def _with_failure_scope(ctrl, scope: str, *, uncontinued_roots: bool = False):
+    ctrl._advantage_stage_config = replace(
+        ctrl._advantage_stage_config,
+        owner_failure_scope=scope,
+        finalizer_masks_rows=scope == "row" or uncontinued_roots,
+    )
+    ctrl._advantage_computer = AdvantageComputer(
+        ctrl._dp_client,
+        config=ctrl._advantage_stage_config,
+        advantage_estimator=ctrl._advantage_estimator,
+    )
+    return ctrl
+
+
+@pytest.mark.parametrize("scope", ["owner", "row"])
+@pytest.mark.parametrize("filtering", [False, True])
+def test_overlong_filter_flag_is_respected_for_all_owner_segments(filtering, scope):
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    data["truncated"][1] = True
+    ctrl = _with_failure_scope(
+        _controller(meta, data, grpo={"overlong_filtering": filtering}), scope
+    )
+    asyncio.run(ctrl._advantage_stage(meta))
+    if not filtering:
+        expected = [1, 1, 1]
+    else:
+        expected = [1, 0, 1] if scope == "row" else [0, 0, 1]
+    assert data["sample_mask"].tolist() == expected
+
+
+@pytest.mark.parametrize("scope", ["owner", "row"])
+def test_finalizer_masked_rows_stay_masked_without_failing_their_owner(scope):
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    data["sample_mask"][1] = 0  # A retried root the finalizer masked.
+    ctrl = _with_failure_scope(_controller(meta, data), scope, uncontinued_roots=True)
+    asyncio.run(ctrl._advantage_stage(meta))
+    assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0]
+    expected = torch.tensor([-0.5, 0.0, 0.5])
+    torch.testing.assert_close(data["advantages"][:, 0], expected)
+
+
+@pytest.mark.parametrize("scope", ["owner", "row"])
+def test_row_scope_filters_logprob_errors_per_segment(scope):
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    data["prev_logprobs"] = torch.zeros(3, 3)
+    data["generation_logprobs"] = torch.zeros(3, 3)
+    data["generation_logprobs"][1, 2] = -5.0  # Only slot 0's second segment.
+    ctrl = _with_failure_scope(
+        _controller(
+            meta,
+            data,
+            grpo={"seq_logprob_error_threshold": 2.0},
+            policy_logprobs_required=True,
+        ),
+        scope,
+    )
+    asyncio.run(ctrl._advantage_stage(meta))
+    if scope == "row":
+        assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0]
+        torch.testing.assert_close(
+            data["advantages"][:, 0], torch.tensor([-0.5, 0.0, 0.5])
+        )
+    else:
+        assert data["sample_mask"].tolist() == [0.0, 0.0, 1.0]
+        torch.testing.assert_close(data["advantages"][:, 0], torch.zeros(3))
