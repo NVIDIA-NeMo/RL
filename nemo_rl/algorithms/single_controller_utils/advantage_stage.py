@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import torch
 
@@ -210,6 +210,12 @@ class AdvantageStageConfig:
     filtering_on: bool = False
     # Which writer the dump uses; ignored while train_data_dump_dir is None.
     debug_writer: DebugWriterConfig = field(default_factory=DebugWriterConfig)
+    # token_capture.forest.owner_failure_scope; only Forest batches read it.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    # Whether the finalizer may mask single rows of a valid owner (row scope or
+    # token_capture.forest.mask_uncontinued_roots); otherwise any masked row voids
+    # its owner.
+    finalizer_masks_rows: bool = False
 
     @classmethod
     def from_master_config(cls, master_config: Any) -> AdvantageStageConfig:
@@ -234,6 +240,8 @@ class AdvantageStageConfig:
         policy_logprobs, reference_logprobs = logprob_passes_required(
             master_config, algo_cfg
         )
+        forest = master_config.token_capture.forest
+        owner_failure_scope = forest.owner_failure_scope if forest.enabled else "owner"
         return cls(
             filtering_on=need_top_k_or_top_p_filtering(
                 TrainingSamplingParams(
@@ -265,6 +273,9 @@ class AdvantageStageConfig:
                 else None
             ),
             debug_writer=master_config.async_rl.debug_writer,
+            owner_failure_scope=owner_failure_scope,
+            finalizer_masks_rows=forest.enabled
+            and (owner_failure_scope == "row" or forest.mask_uncontinued_roots),
         )
 
     def input_fields(self) -> list[str]:
@@ -603,6 +614,8 @@ class AdvantageComputer:
                 rewards=rewards,
                 sample_mask=final_sample_mask,
                 expected_group_size=cfg.algo.num_generations_per_prompt,
+                live_mask=sample_mask if cfg.finalizer_masks_rows else None,
+                failure_scope=cfg.owner_failure_scope,
             )
             # Any flagged segment filters its owner; padding has no owner.
             num_mask_sample_filtered = (
@@ -610,8 +623,15 @@ class AdvantageComputer:
                 .unique()
                 .numel()
             )
-            # Environment and overlong filtering apply to the whole owner.
+            # Owner scope: environment and overlong filtering mask every row of
+            # the owner. Row scope: rows fail alone. Rows the finalizer masked
+            # inside a valid owner stay masked.
+            row_mask = final_sample_mask
             final_sample_mask = owner_batch.fanout(owner_batch.valid_mask)
+            if cfg.owner_failure_scope == "row":
+                final_sample_mask = final_sample_mask * row_mask
+            elif cfg.finalizer_masks_rows:
+                final_sample_mask = final_sample_mask * sample_mask
 
         final_sample_mask = final_sample_mask * has_response_tokens
         pre_seq_error_sample_mask = final_sample_mask.clone()
@@ -650,7 +670,12 @@ class AdvantageComputer:
                 rewards=rewards,
                 seq_logprob_error_threshold=seq_logprob_error_threshold,
                 filtering_on=cfg.filtering_on,
-                row_owner=owner_batch.row_owner if owner_batch is not None else None,
+                # Row scope tests each segment alone instead of pooling its owner.
+                row_owner=(
+                    owner_batch.row_owner
+                    if owner_batch is not None and cfg.owner_failure_scope == "owner"
+                    else None
+                ),
             )
             final_sample_mask = masking_data["sample_mask"]
             num_valid_seqs_after = float(

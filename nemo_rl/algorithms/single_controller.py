@@ -427,6 +427,7 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
+        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
@@ -2832,6 +2833,17 @@ class SingleControllerActor:
             )
         return target
 
+    def _streaming_selection_kwargs(self) -> dict[str, int]:
+        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
+        if self._streaming_ppo:
+            return {
+                "group_multiple": self._ppo_group_multiple,
+                "min_remaining_groups": self._ppo_min_remaining_groups,
+            }
+        if self._automodel_grpo_group_multiple > 1:
+            return {"group_multiple": self._automodel_grpo_group_multiple}
+        return {}
+
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
 
@@ -2888,14 +2900,7 @@ class SingleControllerActor:
         no_op_trainer = (
             self._simulator is not None and self._simulator.uses_no_op_trainer
         )
-        selection_kwargs = (
-            {
-                "group_multiple": self._ppo_group_multiple,
-                "min_remaining_groups": self._ppo_min_remaining_groups,
-            }
-            if self._streaming_ppo
-            else {}
-        )
+        selection_kwargs = self._streaming_selection_kwargs()
 
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
@@ -2911,6 +2916,7 @@ class SingleControllerActor:
             step_open = False
             value_inference_prepared = False
             chunks_dispatched = 0
+            policy_train_dispatches = 0
             calibration_batches: list[BatchedDataDict[Any]] = []
             selected_rollout_metrics: list[dict[str, Any]] = []
             # Only the final epoch's metrics are retained for each model.
@@ -3415,6 +3421,7 @@ class SingleControllerActor:
                                         train_meta,
                                         train_fields=self._train_fields,
                                     )
+                                    policy_train_dispatches += 1
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.
                                     if self._is_ppo and not self._streaming_ppo:
@@ -3714,6 +3721,7 @@ class SingleControllerActor:
                     step_metrics["forest_padding_rows"] = forest_padding_rows
                 if policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
+                    step_metrics["policy_train_dispatches"] = policy_train_dispatches
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)
                 if value_result is not None:
                     step_metrics.update(_compute_critic_metrics(value_result))
