@@ -4248,6 +4248,15 @@ class TestSetupModelConfig:
         model_cfg.__post_init__ = MagicMock()
         return model_cfg
 
+    @classmethod
+    def _make_rebuilt_provider_mock(cls) -> MagicMock:
+        """Mock megatron provider whose numeric fields match default BridgeGPTModelConfig values."""
+        model_cfg = cls._make_model_cfg_mock()
+        model_cfg.layernorm_epsilon = 1e-5
+        model_cfg.rotary_base = 10000
+        model_cfg.rotary_percent = 1.0
+        return model_cfg
+
     @staticmethod
     def _make_serializable_provider_config() -> Any:
         """Build a dataclass-backed ModelProviderMixin instance for override/serialization tests."""
@@ -4261,7 +4270,12 @@ class TestSetupModelConfig:
         return _SerializableProviderConfig()
 
     @staticmethod
-    def _write_builder_run_config(iter_dir: Path) -> None:
+    def _write_builder_run_config(
+        iter_dir: Path,
+        *,
+        layernorm_epsilon: float = 1e-5,
+        **model_kwargs: Any,
+    ) -> None:
         """Write a serialized builder-format BridgeGPTModelConfig run_config.yaml."""
         from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
         from megatron.bridge.models.transformer_config import (
@@ -4274,8 +4288,10 @@ class TestSetupModelConfig:
                 num_layers=2,
                 hidden_size=16,
                 num_attention_heads=2,
+                layernorm_epsilon=layernorm_epsilon,
             ),
             vocab_size=128,
+            **model_kwargs,
         )
         ConfigContainer(
             model=builder_cfg,
@@ -4668,7 +4684,7 @@ class TestSetupModelConfig:
         mocks = self._apply_patches(request)
         self._write_builder_run_config(tmp_path)
 
-        rebuilt_provider = self._make_model_cfg_mock()
+        rebuilt_provider = self._make_rebuilt_provider_mock()
         mock_bridge = MagicMock()
         mock_bridge.to_megatron_provider.return_value = rebuilt_provider
 
@@ -4716,7 +4732,9 @@ class TestSetupModelConfig:
         self._write_builder_run_config(tmp_path)
 
         mock_bridge = MagicMock()
-        mock_bridge.to_megatron_provider.return_value = self._make_model_cfg_mock()
+        mock_bridge.to_megatron_provider.return_value = (
+            self._make_rebuilt_provider_mock()
+        )
         overrides = {"rms_norm_eps": 1e-5}
         config = {
             "pretrained_checkpoint": {
@@ -4757,7 +4775,7 @@ class TestSetupModelConfig:
         from nemo_rl.models.megatron.setup import setup_model_config
 
         mocks = self._apply_patches(request)
-        self._write_builder_run_config(tmp_path)
+        self._write_builder_run_config(tmp_path, layernorm_epsilon=1e-6)
 
         rebuilt_provider = self._make_model_cfg_mock()
         mock_bridge = MagicMock()
@@ -4773,7 +4791,9 @@ class TestSetupModelConfig:
         with (
             patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
             patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            warnings.catch_warnings(),
         ):
+            warnings.simplefilter("error", UserWarning)
             mock_ab.from_hf_config.return_value = mock_bridge
             _, returned_model_cfg = setup_model_config(
                 config,
@@ -4832,6 +4852,121 @@ class TestSetupModelConfig:
         assert merged_model_cfg.masked_softmax_fusion is False
         assert merged_model_cfg.nested_config.enabled is True
         assert merged_model_cfg.finalized is True
+
+    def test_megatron_bridge_builder_checkpoint_warns_on_numerics_mismatch(
+        self, tmp_path, request
+    ):
+        """Builder checkpoints whose numeric config differs from the rebuilt provider emit a UserWarning."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        self._write_builder_run_config(tmp_path, layernorm_epsilon=1e-6)
+
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.return_value = (
+            self._make_rebuilt_provider_mock()
+        )
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {},
+        }
+
+        with (
+            patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            pytest.warns(
+                UserWarning,
+                match=r"layernorm_epsilon: checkpoint=1e-06, policy=1e-05",
+            ) as caught,
+        ):
+            mock_ab.from_hf_config.return_value = mock_bridge
+            setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        msg = str(caught[0].message)
+        assert str(tmp_path / "run_config.yaml") in msg
+        assert "policy.hf_config_overrides" in msg
+        assert "policy.megatron_cfg.model_overrides" in msg
+
+    def test_megatron_bridge_builder_checkpoint_quiet_when_override_matches_checkpoint(
+        self, tmp_path, request
+    ):
+        """Aligning layernorm_epsilon in megatron_cfg with the builder checkpoint suppresses the warning."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        self._write_builder_run_config(tmp_path, layernorm_epsilon=1e-6)
+
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.return_value = (
+            self._make_rebuilt_provider_mock()
+        )
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {"layernorm_epsilon": 1e-6},
+        }
+
+        with (
+            patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", UserWarning)
+            mock_ab.from_hf_config.return_value = mock_bridge
+            setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+    def test_megatron_bridge_builder_checkpoint_quiet_on_sequence_and_float_rotary_base(
+        self, tmp_path, request
+    ):
+        """YAML list vs tuple and int vs float rotary_base values do not emit false-positive warnings."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        self._write_builder_run_config(tmp_path, rotary_base=[10_000, 1_000_000])
+
+        rebuilt_provider = self._make_rebuilt_provider_mock()
+        rebuilt_provider.rotary_base = (10_000, 1_000_000.0)
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.return_value = rebuilt_provider
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {},
+        }
+
+        with (
+            patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", UserWarning)
+            mock_ab.from_hf_config.return_value = mock_bridge
+            setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
 
     def test_megatron_bridge_unrecognized_model_config_raises_type_error(
         self, tmp_path, request
