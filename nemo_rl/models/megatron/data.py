@@ -43,7 +43,10 @@ from nemo_rl.data_plane.schema import (
     ROUTER_EXCLUDED_ROWS,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
+from nemo_rl.distributed.model_utils import (
+    _get_tokens_on_this_cp_rank,
+    _uses_contiguous_cp,
+)
 from nemo_rl.models.megatron.alignment import get_fp8_token_alignment
 from nemo_rl.models.megatron.common import _round_up_to_multiple
 from nemo_rl.models.megatron.hybridep import (
@@ -1822,7 +1825,7 @@ def _pack_sequences_for_megatron(
                 )
             all_input_ids.append(seq_tokens)
 
-            if cp_size > 1:
+            if cp_size > 1 and not _uses_contiguous_cp():
                 seq_tokens = _get_tokens_on_this_cp_rank(
                     seq_tokens, cp_rank, cp_size, seq_dim=0
                 )
@@ -1831,8 +1834,14 @@ def _pack_sequences_for_megatron(
 
         # Concatenate all padded tokens
         # For 'thd' format, the shape should be [1, T] where T is total tokens
-        packed_input_ids = torch.cat(padded_tokens, dim=0).unsqueeze(0)
         all_input_ids = torch.cat(all_input_ids, dim=0).unsqueeze(0)
+        if cp_size > 1 and _uses_contiguous_cp():
+            local_t = all_input_ids.shape[1] // cp_size
+            packed_input_ids = all_input_ids[
+                :, cp_rank * local_t : (cp_rank + 1) * local_t
+            ].contiguous()
+        else:
+            packed_input_ids = torch.cat(padded_tokens, dim=0).unsqueeze(0)
     else:
         # No individual padding, just concatenate valid tokens
         # For 'thd' format, the shape should be [1, T] where T is total tokens
@@ -2051,6 +2060,12 @@ def _get_pack_sequence_parameters_for_megatron(
         pad_packed_seq_to_multiple_of = kernel_divisor * minimum_pad_factor
     else:
         pad_packed_seq_to_multiple_of = 1
+    if megatron_cfg.get("context_parallel_size", 1) > 1 and _uses_contiguous_cp():
+        import math as _math
+
+        pad_packed_seq_to_multiple_of = _math.lcm(
+            pad_packed_seq_to_multiple_of, pad_individual_seqs_to_multiple_of
+        )
 
     # when PP is used, all sequences must have the same length, so we need to pad the packed sequence to the max sequence length in the batch.
     if pp_size > 1:

@@ -26,6 +26,8 @@ Injected into TRT-LLM's RayGPUWorker via ``ray_worker_extension_cls``.
 import gc
 import inspect
 import os
+import re
+import time
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -40,7 +42,10 @@ from nemo_rl.models.policy.utils import (
     calculate_aligned_size,
     rebuild_cuda_tensor_from_ipc,
 )
+from nemo_rl.utils import dsv41_delta_refit as _dsv41_delta
 from nemo_rl.utils.packed_tensor import packed_broadcast_consumer
+
+_DSV41_ENGINE_SUPPLIED = (".gate.e_score_correction_bias_img",)
 
 # Disable TRT-LLM weight loader's ThreadPoolExecutor: serial loading keeps
 # all copies on the caller's stream (same as NCCL writes), so the existing
@@ -99,6 +104,27 @@ class NcclExtension(WorkerExtension):
     _reload_batch_bytes: int = 2 << 30
     # Receive streams across PP stages.
     _refit_num_streams: int = 2
+    # DeepSeek-V4.1 per-layer & delta refit state.
+    _dsv41_lm_cache: Any = None
+    _dsv41_plan: Optional[dict] = None
+    _dsv41_local: Optional[dict] = None
+    _dsv41_static: Optional[dict] = None
+    _dsv41_groups: Optional[dict] = None
+    _dsv41_seen: Optional[dict] = None
+    _dsv41_stats: Optional[dict] = None
+    _dsv41_delta_units: Optional[dict] = None
+    _dsv41_delta_num_units: int = 0
+    _dsv41_delta_base_ok: bool = False
+    _dsv41_units_now: Optional[set] = None
+    _dsv41_plan_now: Optional[dict] = None
+    _dsv41_moe_names: Optional[dict] = None
+    _dsv41_refits_done: int = 0
+    _DSV41_LAYER_RE = re.compile(r"^layers\.(\d+)\.")
+    _DSV41_EXPERT_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.")
+    _DSV41_MOE_MODULE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
+    _DSV41_DROP_PREFIXES = _dsv41_delta.ENGINE_DROPS_PREFIXES
+    _DSV41_DROP_KEYS = _dsv41_delta.ENGINE_DROPS_KEYS
+    _DSV41_ALWAYS_SKIP = ("draft_model", ".engram.multi_head_embedding")
 
     # ------------------------------------------------------------------ #
     #  Collective initialisation (called once during setup)
@@ -149,9 +175,21 @@ class NcclExtension(WorkerExtension):
     # ------------------------------------------------------------------ #
 
     def prepare_refit_info(self, state_dict_info: dict[str, Any]) -> None:
+        marker = state_dict_info.get(_dsv41_delta.MARKER)
+        if marker is not None:
+            state_dict_info = {
+                k: v for k, v in state_dict_info.items() if k != _dsv41_delta.MARKER
+            }
         self.state_dict_info = state_dict_info
         model = self.engine.model_engine.model
         self._local_expert_lookup = None
+        if self._dsv41_lm() is not None:
+            self._dsv41_prepare(state_dict_info)
+            self._dsv41_delta_units = None
+            self._dsv41_delta_base_ok = False
+            if marker is not None:
+                self._dsv41_delta_prepare(marker)
+            return
         if fp8_quantization.is_quantized_expert_refit(model.model_config.quant_config):
             fp8_quantization.validate_routed_experts(state_dict_info)
             _require_fp8_refit_hooks(self.engine.model_engine.model_loader)
@@ -198,15 +236,32 @@ class NcclExtension(WorkerExtension):
                 # The device is already quiesced -- py_executor's
                 # _handle_control_request synchronizes before releasing the
                 # barrier control_action waits on.
-                self.begin_weight_update()
-                packed_broadcast_consumer(
-                    iterator=iter(self.state_dict_info.items()),
-                    group=self.model_update_group,
-                    src=0,
-                    post_unpack_func=self._reload_bucket,
-                )
-                self._finish_refit(recompute_kv)
+                if self._dsv41_lm() is not None:
+                    items, _verify = self._dsv41_delta_begin()
+                    self.begin_weight_update()
+                    if self._dsv41_units_now is None or len(self._dsv41_units_now) > 0:
+                        packed_broadcast_consumer(
+                            iterator=items,
+                            group=self.model_update_group,
+                            src=0,
+                            post_unpack_func=self._dsv41_receive,
+                        )
+                        self._dsv41_flush()
+                    self._finish_refit(recompute_kv)
+                    self._dsv41_delta_base_ok = True
+                else:
+                    self.begin_weight_update()
+                    packed_broadcast_consumer(
+                        iterator=iter(self.state_dict_info.items()),
+                        group=self.model_update_group,
+                        src=0,
+                        post_unpack_func=self._reload_bucket,
+                    )
+                    self._finish_refit(recompute_kv)
             except Exception:
+                self._dsv41_groups = self._dsv41_seen = self._dsv41_stats = None
+                self._dsv41_plan_now = self._dsv41_units_now = None
+                self._dsv41_delta_base_ok = False
                 self.engine.model_engine.model_loader.abort_update_weights()
                 raise
 
@@ -364,6 +419,404 @@ class NcclExtension(WorkerExtension):
             weights,
             allow_partial_loading=True,
         )
+
+    # ------------------------------------------------------------------ #
+    #  DeepSeek-V4.1: per-layer & delta refit via DeepseekV41WeightLoader
+    # ------------------------------------------------------------------ #
+    def _dsv41_lm(self):
+        cached = self._dsv41_lm_cache
+        if cached is None:
+            cached = False
+            try:
+                from tensorrt_llm._torch.models.modeling_deepseekv41 import (
+                    DeepseekV41ForCausalLM,
+                )
+            except ImportError:
+                DeepseekV41ForCausalLM = None
+            if DeepseekV41ForCausalLM is not None:
+                for module in self.engine.model_engine.model.modules():
+                    if isinstance(module, DeepseekV41ForCausalLM):
+                        cached = module
+                        break
+            self._dsv41_lm_cache = cached
+        return cached or None
+
+    def _dsv41_group(self, name: str):
+        """Decoder layer index, 'global', or None for tensors the engine does not hold."""
+        if name.startswith(self._DSV41_DROP_PREFIXES) or name in self._DSV41_DROP_KEYS:
+            return None
+        if ".engram.embed." in name:
+            raise ValueError(
+                f"DeepSeek-V4.1 refit received frozen Engram table {name!r}; "
+                "the trainer must exclude it so the engine keeps the released table."
+            )
+        match = self._DSV41_LAYER_RE.match(name)
+        return int(match.group(1)) if match is not None else "global"
+
+    def _dsv41_group_or_none(self, name: str):
+        if ".engram.embed." in name:
+            return None
+        return self._dsv41_group(name)
+
+    def _dsv41_checkpoint_dir(self) -> Optional[str]:
+        model_config = getattr(self.engine.model_engine.model, "model_config", None)
+        pretrained = getattr(model_config, "pretrained_config", None)
+        return getattr(pretrained, "_name_or_path", None)
+
+    def _dsv41_prepare(self, state_dict_info: dict) -> None:
+        lm = self._dsv41_lm()
+        plan: dict = {}
+        for name in state_dict_info:
+            group = self._dsv41_group(name)
+            if group is not None:
+                plan[group] = plan.get(group, 0) + 1
+        num_layers = int(lm.config.num_hidden_layers)
+        missing = [layer for layer in range(num_layers) if layer not in plan]
+        if missing or "global" not in plan:
+            raise ValueError(
+                f"DeepSeek-V4.1 refit: missing tensors for layers {missing[:8]}"
+                f"{' or embedding/head' if 'global' not in plan else ''}"
+            )
+        local: dict = {}
+        self._dsv41_moe_names = {}
+        for name, module in lm.named_modules():
+            match = self._DSV41_MOE_MODULE_RE.search(name)
+            if match is None:
+                continue
+            self._dsv41_moe_names[int(match.group(1))] = name
+            ids = getattr(module, "initial_local_expert_ids", None)
+            if ids is None:
+                ids = getattr(
+                    getattr(module, "backend", None), "initial_local_expert_ids", None
+                )
+            local[int(match.group(1))] = (
+                None if ids is None else frozenset(int(i) for i in ids)
+            )
+        for layer in lm.model.layers:
+            if len(layer._parameters) > 0:
+                raise NotImplementedError(
+                    f"DeepSeek-V4.1 refit: {type(layer).__name__} owns parameters directly"
+                )
+        self._dsv41_check_layout(state_dict_info)
+        self._dsv41_plan, self._dsv41_local = plan, local
+
+    def _dsv41_check_layout(self, state_dict_info: dict) -> None:
+        """Validate that exported shapes/dtypes match the checkpoint's native MXFP4/FP8 layout."""
+        import json
+
+        from safetensors import safe_open
+
+        ckpt = self._dsv41_checkpoint_dir()
+        index = os.path.join(ckpt or "", "model.safetensors.index.json")
+        if not os.path.exists(index):
+            return
+        with open(index) as f:
+            weight_map = json.load(f)["weight_map"]
+        sent = {
+            name for name in state_dict_info if self._dsv41_group(name) is not None
+        }
+        unknown = sorted(sent - set(weight_map))
+        by_shard: dict = {}
+        for name in sent - set(unknown):
+            by_shard.setdefault(weight_map[name], []).append(name)
+        dtypes = {
+            "BF16": torch.bfloat16,
+            "F32": torch.float32,
+            "F8_E4M3": torch.float8_e4m3fn,
+            "F8_E8M0": torch.float8_e8m0fnu,
+            "I8": torch.int8,
+            "U8": torch.uint8,
+        }
+        differ = []
+        for shard, names in by_shard.items():
+            with safe_open(os.path.join(ckpt, shard), "pt", device="cpu") as f:
+                for name in names:
+                    sl = f.get_slice(name)
+                    want = (
+                        tuple(sl.get_shape()),
+                        dtypes.get(sl.get_dtype(), sl.get_dtype()),
+                    )
+                    shape, dtype = state_dict_info[name]
+                    if (tuple(shape), dtype) != want:
+                        differ.append(
+                            f"{name}: sent {tuple(shape)} {dtype}, checkpoint {want[0]} {want[1]}"
+                        )
+        expected = {
+            name for name in weight_map if self._dsv41_group_or_none(name) is not None
+        }
+        not_sent = sorted(expected - sent)
+        static = [name for name in not_sent if name.endswith(_DSV41_ENGINE_SUPPLIED)]
+        not_sent = [
+            name for name in not_sent if not name.endswith(_DSV41_ENGINE_SUPPLIED)
+        ]
+        self._dsv41_static = {}
+        for name in static:
+            with safe_open(
+                os.path.join(ckpt, weight_map[name]), "pt", device="cpu"
+            ) as f:
+                self._dsv41_static[name] = f.get_tensor(name)
+        if unknown or differ or not_sent:
+            raise ValueError(
+                "DeepSeek-V4.1 refit: export does not match checkpoint layout: "
+                f"{len(unknown)} unknown {unknown[:4]}, "
+                f"{len(not_sent)} missing {not_sent[:4]}, "
+                f"{len(differ)} shape/dtype mismatches {differ[:4]}"
+            )
+
+    def _dsv41_receive(self, weight_list) -> None:
+        if self._dsv41_groups is None:
+            self._dsv41_groups, self._dsv41_seen = {}, {}
+            self._dsv41_stats = {
+                "t0": time.time(),
+                "load_s": 0.0,
+                "kept": 0,
+                "layers": 0,
+                "copy_s": 0.0,
+                "copy_bytes": 0,
+            }
+        plan = (
+            self._dsv41_plan_now
+            if self._dsv41_plan_now is not None
+            else self._dsv41_plan
+        )
+        local, seen, groups = self._dsv41_local, self._dsv41_seen, self._dsv41_groups
+        for name, tensor in weight_list:
+            group = self._dsv41_group(name)
+            if group is None:
+                continue
+            seen[group] = seen.get(group, 0) + 1
+            expert = self._DSV41_EXPERT_RE.match(name)
+            ids = None if expert is None else local.get(int(expert.group(1)))
+            if ids is None or int(expert.group(2)) in ids:
+                copy_start = time.time()
+                groups.setdefault(group, {})[name] = tensor.detach().to(
+                    "cpu", copy=True
+                )
+                self._dsv41_stats["copy_s"] += time.time() - copy_start
+                self._dsv41_stats["copy_bytes"] += (
+                    tensor.numel() * tensor.element_size()
+                )
+                self._dsv41_stats["kept"] += 1
+            if group != "global" and seen[group] == plan[group]:
+                units = self._dsv41_units_now
+                if units is None or (2 * group + 1) in units:
+                    self._dsv41_load_group(group)
+
+    def _dsv41_skip_modules(self, group) -> list:
+        lm = self._dsv41_lm()
+        skip = list(self._DSV41_ALWAYS_SKIP)
+        if group == "global":
+            return skip + ["model.layers."]
+        num_layers = len(lm.model.layers)
+        skip += [f"model.layers.{j}." for j in range(num_layers) if j != group]
+        for name, module in lm.named_modules():
+            if (
+                name
+                and not name.startswith("model.layers.")
+                and len(module._parameters) > 0
+            ):
+                skip.append(name)
+        return skip
+
+    def _dsv41_load_group(self, group) -> None:
+        from tensorrt_llm._torch import pinned_weight_staging
+        from tensorrt_llm._torch.models.modeling_deepseekv41 import (
+            DeepseekV41Engram,
+            DeepseekV41WeightLoader,
+        )
+
+        weights = self._dsv41_groups.pop(group, {})
+        if group != "global":
+            prefix = f"layers.{group}."
+            weights.update(
+                {
+                    k: v
+                    for k, v in (self._dsv41_static or {}).items()
+                    if k.startswith(prefix)
+                }
+            )
+        lm = self._dsv41_lm()
+        t0 = time.time()
+        loader = DeepseekV41WeightLoader(lm)
+        skip = self._dsv41_skip_modules(group)
+        with torch.no_grad(), pinned_weight_staging.staging_scope():
+            loader._load_weights_impl(weights, skip_modules=skip)
+        prefix = "model." if group == "global" else f"model.layers.{group}."
+        for name, module in lm.named_modules():
+            if isinstance(module, DeepseekV41Engram) and name.startswith(prefix):
+                module._gate_norm_product = None
+        if torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
+        self._dsv41_stats["load_s"] += time.time() - t0
+        self._dsv41_stats["layers"] += 1
+
+    def _dsv41_load_rest(self, layers: list, with_global: bool) -> None:
+        """Load non-MoE layer updates (and optional globals) in one loader walk."""
+        from tensorrt_llm._torch import pinned_weight_staging
+        from tensorrt_llm._torch.models.modeling_deepseekv41 import (
+            DeepseekV41Engram,
+            DeepseekV41WeightLoader,
+        )
+
+        weights: dict = {}
+        for layer in layers:
+            weights.update(self._dsv41_groups.pop(layer, {}))
+        prefixes = tuple(f"layers.{layer}." for layer in layers)
+        weights.update(
+            {
+                k: v
+                for k, v in (self._dsv41_static or {}).items()
+                if k.startswith(prefixes)
+            }
+        )
+        if with_global:
+            weights.update(self._dsv41_groups.pop("global", {}))
+        lm = self._dsv41_lm()
+        t0 = time.time()
+        chosen = set(layers)
+        skip = list(self._DSV41_ALWAYS_SKIP)
+        skip += [
+            f"model.layers.{j}."
+            for j in range(len(lm.model.layers))
+            if j not in chosen
+        ]
+        skip += [self._dsv41_moe_names[layer] for layer in layers]
+        if not with_global:
+            for name, module in lm.named_modules():
+                if (
+                    name
+                    and not name.startswith("model.layers.")
+                    and len(module._parameters) > 0
+                ):
+                    skip.append(name)
+        loader = DeepseekV41WeightLoader(lm)
+        with torch.no_grad(), pinned_weight_staging.staging_scope():
+            loader._load_weights_impl(weights, skip_modules=skip)
+        reset = (
+            ("model.",)
+            if with_global
+            else tuple(f"model.layers.{layer}." for layer in layers)
+        )
+        for name, module in lm.named_modules():
+            if isinstance(module, DeepseekV41Engram) and name.startswith(reset):
+                module._gate_norm_product = None
+        if torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
+        self._dsv41_stats["load_s"] += time.time() - t0
+        self._dsv41_stats["layers"] += len(layers) + int(with_global)
+
+    def _dsv41_flush(self) -> None:
+        groups, seen, stats = (
+            self._dsv41_groups,
+            self._dsv41_seen,
+            self._dsv41_stats,
+        )
+        if groups is None:
+            return
+        self._dsv41_refits_done += 1
+        plan = (
+            self._dsv41_plan_now
+            if self._dsv41_plan_now is not None
+            else self._dsv41_plan
+        )
+        incomplete = {
+            group: (seen.get(group, 0), count)
+            for group, count in plan.items()
+            if group != "global" and seen.get(group, 0) != count
+        }
+        if incomplete or seen.get("global", 0) != plan.get("global", 0):
+            self._dsv41_groups = self._dsv41_seen = self._dsv41_stats = None
+            self._dsv41_plan_now = None
+            raise RuntimeError(
+                f"DeepSeek-V4.1 refit incomplete: {incomplete}, "
+                f"global {seen.get('global', 0)}/{plan.get('global', 0)}"
+            )
+        try:
+            deferred = sorted(group for group in groups if group != "global")
+            if deferred:
+                self._dsv41_load_rest(
+                    deferred, with_global=bool(plan.get("global", 0))
+                )
+            elif plan.get("global", 0):
+                self._dsv41_load_group("global")
+        finally:
+            self._dsv41_groups = self._dsv41_seen = self._dsv41_stats = None
+            self._dsv41_plan_now = None
+        gc.collect()
+        print(
+            f"[refit] dsv41 #{self._dsv41_refits_done}: {stats['layers']} groups loaded, "
+            f"{stats['kept']} tensors kept; loader {stats['load_s']:.1f} s, "
+            f"total {time.time() - stats['t0']:.1f} s",
+            flush=True,
+        )
+
+    def _dsv41_delta_prepare(self, marker) -> None:
+        names = [
+            name for name in self.state_dict_info if self._dsv41_group(name) is not None
+        ]
+        dropped = len(self.state_dict_info) - len(names)
+        if dropped:
+            raise NotImplementedError(
+                f"DeepSeek-V4.1 delta refit: trainer sends {dropped} tensors the engine drops"
+            )
+        num_layers = _dsv41_delta.num_layers_of(names)
+        units = _dsv41_delta.num_units(num_layers)
+        if tuple(marker[0]) != (units + 1,) or num_layers != len(
+            self._dsv41_lm().model.layers
+        ):
+            raise ValueError(
+                f"DeepSeek-V4.1 delta refit: mask shape {tuple(marker[0])} does not match "
+                f"{units} units in {num_layers} layers"
+            )
+        missing = [
+            layer for layer in range(num_layers) if layer not in self._dsv41_moe_names
+        ]
+        if missing:
+            raise NotImplementedError(
+                f"DeepSeek-V4.1 delta refit: no MoE module in layers {missing[:4]}"
+            )
+        self._dsv41_delta_units = {
+            name: _dsv41_delta.unit_of(name, num_layers) for name in names
+        }
+        self._dsv41_delta_num_units = units
+
+    def _dsv41_delta_begin(self):
+        units = self._dsv41_delta_units
+        self._dsv41_plan_now = self._dsv41_units_now = None
+        if units is None:
+            return iter(self.state_dict_info.items()), False
+        count = self._dsv41_delta_num_units
+        mask = torch.zeros(count + 1, dtype=torch.uint8, device="cuda")
+        self.model_update_group.broadcast(mask, src=0)
+        torch.cuda.current_stream().synchronize()
+        return self._dsv41_delta_select(mask.tolist())
+
+    def _dsv41_delta_select(self, mask: list):
+        units, count = self._dsv41_delta_units, self._dsv41_delta_num_units
+        selected = {unit for unit in range(count) if mask[unit]}
+        num_layers = (count - 1) // 2
+        others = {u for u in range(count) if u == 2 * num_layers or u % 2 == 0}
+        if selected and not others <= selected:
+            raise RuntimeError(
+                "DeepSeek-V4.1 delta refit: refit must include all non-expert units; "
+                f"missing {sorted(others - selected)[:6]}"
+            )
+        if len(selected) != count and not self._dsv41_delta_base_ok:
+            raise RuntimeError(
+                "DeepSeek-V4.1 delta refit: engine has not completed a full refit before delta"
+            )
+        self._dsv41_delta_base_ok = False
+        items = [
+            (name, info)
+            for name, info in self.state_dict_info.items()
+            if units[name] in selected
+        ]
+        plan: dict = {}
+        for name, _info in items:
+            group = self._dsv41_group(name)
+            plan[group] = plan.get(group, 0) + 1
+        self._dsv41_units_now, self._dsv41_plan_now = selected, plan
+        return iter(items), bool(mask[count])
 
     # ------------------------------------------------------------------ #
     #  nccl_reshard (shard-to-shard) refit

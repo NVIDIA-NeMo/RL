@@ -1313,6 +1313,7 @@ def from_parallel_logits_to_logprobs_packed_sequences(
     """
     batch_size = len(cu_seqlens_padded) - 1
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
+    contiguous_cp = cp_size > 1 and _uses_contiguous_cp()
 
     if not target_is_pre_rolled:
         # Roll each sequence individually and CP-shard the targets
@@ -1321,20 +1322,33 @@ def from_parallel_logits_to_logprobs_packed_sequences(
         target = target.squeeze(0)
         cp_rank = 0 if cp_group is None else torch.distributed.get_rank(cp_group)
 
-        rolled_targets = torch.zeros(
-            target.shape[0] // cp_size, dtype=target.dtype, device=target.device
-        )
-        for i in range(batch_size):
-            start_idx = cu_seqlens_padded[i]
-            end_idx = cu_seqlens_padded[i + 1]
-
-            seq_targets = target[start_idx:end_idx]
-            rolled_seq_targets = seq_targets.roll(shifts=-1, dims=0)
-            rolled_targets[start_idx // cp_size : end_idx // cp_size] = (
-                _get_tokens_on_this_cp_rank(
-                    rolled_seq_targets, cp_rank, cp_size, seq_dim=0
+        if contiguous_cp:
+            full_rolled = torch.zeros_like(target)
+            for i in range(batch_size):
+                start_idx = cu_seqlens_padded[i]
+                end_idx = cu_seqlens_padded[i + 1]
+                full_rolled[start_idx:end_idx] = target[start_idx:end_idx].roll(
+                    shifts=-1, dims=0
                 )
+            local_t = target.shape[0] // cp_size
+            rolled_targets = full_rolled[
+                cp_rank * local_t : (cp_rank + 1) * local_t
+            ].contiguous()
+        else:
+            rolled_targets = torch.zeros(
+                target.shape[0] // cp_size, dtype=target.dtype, device=target.device
             )
+            for i in range(batch_size):
+                start_idx = cu_seqlens_padded[i]
+                end_idx = cu_seqlens_padded[i + 1]
+
+                seq_targets = target[start_idx:end_idx]
+                rolled_seq_targets = seq_targets.roll(shifts=-1, dims=0)
+                rolled_targets[start_idx // cp_size : end_idx // cp_size] = (
+                    _get_tokens_on_this_cp_rank(
+                        rolled_seq_targets, cp_rank, cp_size, seq_dim=0
+                    )
+                )
 
         target = rolled_targets.unsqueeze(0)
         vocab_parallel_logits = vocab_parallel_logits.unsqueeze(0)
@@ -1393,15 +1407,20 @@ def from_parallel_logits_to_logprobs_packed_sequences(
         )
 
     if cp_size > 1:
-        # per-sequence cp_allgather
-        final_probs = torch.zeros(probs.shape[0] * cp_size, device=probs.device)
-        for i in range(batch_size):
-            start_idx = cu_seqlens_padded[i]
-            end_idx = cu_seqlens_padded[i + 1]
-            final_probs[start_idx:end_idx] = allgather_cp_sharded_tensor(
-                probs[start_idx // cp_size : end_idx // cp_size], cp_group, seq_dim=0
-            )
-        probs = final_probs
+        if contiguous_cp:
+            probs = AllGatherContiguousCPTensor.apply(probs, cp_group, 0)
+        else:
+            # per-sequence cp_allgather
+            final_probs = torch.zeros(probs.shape[0] * cp_size, device=probs.device)
+            for i in range(batch_size):
+                start_idx = cu_seqlens_padded[i]
+                end_idx = cu_seqlens_padded[i + 1]
+                final_probs[start_idx:end_idx] = allgather_cp_sharded_tensor(
+                    probs[start_idx // cp_size : end_idx // cp_size],
+                    cp_group,
+                    seq_dim=0,
+                )
+            probs = final_probs
 
     if return_packed_layout:
         return probs[:-1].unsqueeze(0)
@@ -1543,6 +1562,42 @@ def group_all_reduce_sum(
     """
     with torch.no_grad():
         return _AllReduceSum.apply(x, group)
+
+
+_CONTIGUOUS_CP = False
+
+
+def set_contiguous_cp(enabled: bool) -> None:
+    """Toggle contiguous-slice CP packing/allgather (instead of zigzag per-sequence sharding)."""
+    global _CONTIGUOUS_CP
+    _CONTIGUOUS_CP = bool(enabled)
+
+
+def _uses_contiguous_cp() -> bool:
+    return _CONTIGUOUS_CP
+
+
+class AllGatherContiguousCPTensor(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, tensor, cp_group: torch.distributed.ProcessGroup, seq_dim=0):
+        cp_size = torch.distributed.get_world_size(cp_group)
+        chunks = [torch.empty_like(tensor) for _ in range(cp_size)]
+        torch.distributed.all_gather(chunks, tensor.contiguous(), group=cp_group)
+        ctx.seq_dim = seq_dim
+        ctx.cp_group = cp_group
+        return torch.cat(chunks, dim=seq_dim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        cp_size = torch.distributed.get_world_size(ctx.cp_group)
+        cp_rank = torch.distributed.get_rank(ctx.cp_group)
+        grad_out = grad_output.clone(memory_format=torch.contiguous_format)
+        torch.distributed.all_reduce(grad_out, group=ctx.cp_group)
+        local_len = grad_out.shape[ctx.seq_dim] // cp_size
+        grad_in = grad_out.narrow(
+            ctx.seq_dim, cp_rank * local_len, local_len
+        ).contiguous()
+        return grad_in, None, None
 
 
 class AllGatherCPTensor(torch.autograd.Function):

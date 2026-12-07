@@ -706,6 +706,158 @@ def _reserved_http_server_port_for_rank(
 
 # Classes with @ray.remote can't be inherited from, so we split the implementation out.
 # This is useful when using worker extension classes.
+class _Dsv41EngineGridWeights:
+    """Keep DeepSeek-V4.1 weights on the rollout engine's MXFP4/FP8 grid after each step.
+
+    Only activates for models whose parameter names match RULES and whose initial weights
+    already lie on the grid; no-op for all other models.
+    """
+
+    RULES = (
+        (
+            "mxfp4",
+            re.compile(
+                r"[.]mlp[.]experts[.](?:local_experts[.][0-9]+[.])?linear_fc[12][.]weight[0-9]*$"
+            ),
+        ),
+        (
+            "fp8",
+            re.compile(
+                r"[.]self_attention[.]linear_(?:q_down_proj|q_up_proj|kv_proj|o_group_proj|proj)(?:[.]weight)?$"
+            ),
+        ),
+        (
+            "fp8",
+            re.compile(r"[.]core_attention[.]indexer[.]linear_wq_b[.]weight$"),
+        ),
+        (
+            "fp8",
+            re.compile(r"[.]mlp[.]shared_experts[.]linear_fc[12][.]weight$"),
+        ),
+        ("fp8", re.compile(r"[.]engram[.]wkv[.]weight$")),
+    )
+
+    @classmethod
+    def kind_of(cls, name: str, param: torch.Tensor) -> Optional[str]:
+        if "dspark." in name:
+            return None
+        kind = next((k for k, rule in cls.RULES if rule.search("." + name)), None)
+        if kind is None:
+            return None
+        if param.ndim != 2 or (kind == "mxfp4" and param.shape[1] % 32):
+            return "shape"
+        return kind
+
+    @classmethod
+    def applies(cls, model: Any) -> bool:
+        return any(
+            cls.kind_of(name, param) is not None
+            for name, param in model.named_parameters()
+        )
+
+    @staticmethod
+    def on_grid(kind: str, weight: torch.Tensor, halves: bool) -> torch.Tensor:
+        from megatron.bridge.models.conversion import quantization_utils as qu
+
+        e8m0 = torch.float8_e8m0fnu
+        rows, cols = weight.shape
+        x = weight.to(torch.float32)
+        if kind == "mxfp4":
+            x = x.reshape(rows, cols // 32, 32)
+            scale = qu.scale_from_amax(x.abs().amax(dim=-1), qu.FP4_E2M1_MAX, e8m0)[
+                :, :, None
+            ]
+            n = x / scale
+            bounds = torch.tensor(
+                [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0],
+                dtype=torch.float32,
+                device=x.device,
+            )
+            values = torch.tensor(
+                [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+                dtype=torch.float32,
+                device=x.device,
+            )
+            magnitude = values[torch.bucketize(n.abs(), bounds)]
+            out = torch.where(n < 0, -magnitude, magnitude) * scale
+            return out.reshape(rows, cols).to(weight.dtype)
+        if halves:
+            return torch.cat(
+                [
+                    _Dsv41EngineGridWeights.on_grid(kind, part, False)
+                    for part in torch.chunk(weight, 2, dim=0)
+                ]
+            )
+        block_rows, block_cols = (rows + 31) // 32, (cols + 31) // 32
+        if (block_rows * 32, block_cols * 32) != (rows, cols):
+            x = torch.nn.functional.pad(
+                x, (0, block_cols * 32 - cols, 0, block_rows * 32 - rows)
+            )
+        blocks = x.view(block_rows, 32, block_cols, 32).transpose(1, 2)
+        scale = qu.scale_from_amax(
+            blocks.abs().amax(dim=(-1, -2)), qu.FP8_E4M3_MAX, e8m0
+        )[:, :, None, None]
+        out = (blocks / scale).to(torch.float8_e4m3fn).to(torch.float32) * scale
+        out = out.transpose(1, 2).reshape(block_rows * 32, block_cols * 32)[
+            :rows, :cols
+        ]
+        return out.to(weight.dtype)
+
+    def __init__(self, worker: Any):
+        self.rank = get_rank_safe()
+        self.tensors: list[tuple[str, torch.Tensor, bool]] = []
+        self.steps = 0
+        if not self.applies(worker.model):
+            return
+        cfg = worker.cfg["megatron_cfg"]["optimizer"]
+        if (
+            cfg.get("use_precision_aware_optimizer", False)
+            and cfg.get("store_param_remainders", True)
+            and not cfg.get("optimizer_cpu_offload", False)
+        ):
+            raise RuntimeError(
+                "Engine-grid training requires policy.megatron_cfg.optimizer."
+                "store_param_remainders=false so FP32 master weights accumulate updates."
+            )
+        with torch.no_grad():
+            for name, param in worker.model.named_parameters():
+                kind = self.kind_of(name, param)
+                if kind is None or kind == "shape":
+                    continue
+                halves = kind == "fp8" and "linear_fc1" in name
+                if int((self.on_grid(kind, param.data, halves) != param.data).sum()):
+                    continue
+                self.tensors.append((kind, param, halves))
+
+    def snap(self) -> None:
+        with torch.no_grad():
+            for kind, param, halves in self.tensors:
+                param.data.copy_(self.on_grid(kind, param.data, halves))
+        self.steps += 1
+
+
+def _refit_skips_task(task: Any) -> bool:
+    """Skip init-only buffers, frozen Engram tables, and DSpark draft weights during refit."""
+    if type(task.mapping).__name__ == "InitOnlyMapping":
+        return True
+    hf_param = getattr(task.mapping, "hf_param", None)
+    names = hf_param.values() if isinstance(hf_param, dict) else [hf_param]
+    for name in names:
+        if not isinstance(name, str):
+            return False
+        if ".engram.embed." in name:
+            weight = getattr(task, "param_weight", None)
+            if weight is not None and weight.requires_grad:
+                raise ValueError(
+                    f"{name} is trainable; skipping it during refit would leave "
+                    "the engine on stale Engram weights."
+                )
+            return True
+        if name.startswith("mtp."):
+            return True
+    return False
+
+
 class MegatronPolicyWorkerImpl(
     ManualGCMixin,
     # Ahead of MegatronGenerationMixin: its engine hooks serve a prefill or
@@ -1419,6 +1571,8 @@ class MegatronPolicyWorkerImpl(
             "Megatron does not run cross-tokenizer distillation."
         )
         self.timer.start("train")
+        if not eval_mode and getattr(self, "_dsv41_engine_grid", None) is None:
+            self._dsv41_engine_grid = _Dsv41EngineGridWeights(self)
         # Note: zero_grad_buffer is called at the start of each global batch iteration
         # in the loop below, so we don't need to call it here.
         if hasattr(self.model, "inference_params"):
@@ -1614,6 +1768,11 @@ class MegatronPolicyWorkerImpl(
                     update_successful, grad_norm, num_zeros_in_grad = (
                         self.optimizer.step()
                     )
+                    if (
+                        getattr(self, "_dsv41_engine_grid", None) is not None
+                        and self._dsv41_engine_grid.tensors
+                    ):
+                        self._dsv41_engine_grid.snap()
                     # Megatron-LM PR #4116 replaced the optimizer.mtp_grad_norm attribute
                     # with a per-group dict populated during gradient clipping. Value is
                     # None when clip_grad == 0 or this rank owns no MTP-tagged params
@@ -3467,11 +3626,33 @@ class MegatronPolicyWorkerImpl(
         self.refit_param_info_mcore = self._calculate_refit_param_info()
 
         # Collect tensor metadata for refit / hf side info.
+        from nemo_rl.utils import dsv41_delta_refit
+
+        delta = None
+        if (
+            self.draft_model is None
+            and (self.cfg.get("generation") or {}).get("backend") == "trtllm"
+        ):
+            delta = dsv41_delta_refit.TrainerPlan(self.refit_conversion_tasks)
         refit_param_info_hf = {}
-        for name, tensor in self._iter_params_with_optional_kv_scales():
+        for name, tensor in self._iter_params_with_optional_kv_scales(
+            conversion_tasks=None if delta is None else delta.tasks
+        ):
             refit_param_info_hf[name] = (tensor.shape, tensor.dtype)
+            if delta is not None:
+                delta.note(name)
 
         self._refit_param_info_hf = refit_param_info_hf
+        self._dsv41_delta = None
+        if delta is not None and delta.finish(refit_param_info_hf):
+            self._dsv41_delta = delta
+            return {
+                **refit_param_info_hf,
+                dsv41_delta_refit.MARKER: (
+                    torch.Size([delta.units + 1]),
+                    torch.uint8,
+                ),
+            }
         return refit_param_info_hf
 
     def prepare_refit_info(
@@ -3758,7 +3939,11 @@ class MegatronPolicyWorkerImpl(
                 )
             else:
                 tasks = self.megatron_bridge.get_conversion_tasks([self.model])
-            return [task for task in tasks if task is not None]
+            return [
+                task
+                for task in tasks
+                if task is not None and not _refit_skips_task(task)
+            ]
 
     def _generation_needs_logical_weights(self) -> bool:
         """Megatron's existing non-bulk export consumes logical model weights."""
@@ -4210,6 +4395,27 @@ class MegatronPolicyWorkerImpl(
         num_buffers: Optional[int] = None,
         use_legacy_packing: bool = False,
     ) -> None:
+        delta = getattr(self, "_dsv41_delta", None)
+        if delta is not None:
+            plan = delta.plan(self.model_update_group)
+            if plan["names"]:
+                packed_broadcast_producer(
+                    iterator=delta.guard(
+                        self._iter_params_with_optional_kv_scales(
+                            kv_scales=kv_scales,
+                            conversion_tasks=plan["tasks"],
+                        ),
+                        plan["names"],
+                    ),
+                    group=self.model_update_group,
+                    src=0,
+                    post_iter_func=lambda x: x[1],
+                    buffer_size_bytes=buffer_size_bytes,
+                    num_buffers=num_buffers,
+                    use_legacy_packing=use_legacy_packing,
+                )
+            delta.commit(plan)
+            return
         # param_iterator will return (name, tensor), we only need tensor.
         packed_broadcast_producer(
             iterator=self._iter_params_with_optional_kv_scales(kv_scales=kv_scales),

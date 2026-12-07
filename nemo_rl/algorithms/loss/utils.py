@@ -428,7 +428,11 @@ def _pack_input_ids(
             next-token prediction.
     """
     batch_size = input_ids.shape[0]
-    total_packed_len = cu_seqlens_q_padded[-1] // cp_size
+    from nemo_rl.distributed.model_utils import _uses_contiguous_cp
+
+    contiguous_cp = cp_size > 1 and _uses_contiguous_cp()
+    full_len = cu_seqlens_q_padded[-1]
+    total_packed_len = full_len if contiguous_cp else full_len // cp_size
     packed = torch.zeros(
         (total_packed_len, *input_ids.shape[2:]),
         dtype=input_ids.dtype,
@@ -451,8 +455,14 @@ def _pack_input_ids(
         seq[:copy_len] = input_ids[i, :copy_len]
         if roll_shift != 0:
             seq = seq.roll(shifts=roll_shift, dims=0)
-        sharded = _get_tokens_on_this_cp_rank(seq, cp_rank, cp_size, seq_dim=0)
-        packed[packed_start // cp_size : (packed_start + padded_len) // cp_size] = (
-            sharded
-        )
+        if contiguous_cp:
+            packed[packed_start : packed_start + padded_len] = seq
+        else:
+            sharded = _get_tokens_on_this_cp_rank(seq, cp_rank, cp_size, seq_dim=0)
+            packed[packed_start // cp_size : (packed_start + padded_len) // cp_size] = (
+                sharded
+            )
+    if contiguous_cp:
+        local_t = full_len // cp_size
+        packed = packed[cp_rank * local_t : (cp_rank + 1) * local_t].contiguous()
     return packed.unsqueeze(0)
