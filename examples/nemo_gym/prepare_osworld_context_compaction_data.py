@@ -36,13 +36,16 @@ _FRAMEWORK_OWNED_FIELDS = frozenset(
     }
 )
 
-# These v1 fields described physical trace materialization. The v2 runtime gets
-# its authoritative logical segments from Gym's LogicalCCResult instead.
+# Gym reserves these fields for caller-stamped trajectory identities. Prepared
+# datasets do not own those identities, even when the source is an older export.
 _LEGACY_TRACE_FIELDS = frozenset(
     {
         "context_compaction_attempt_index",
         "context_compaction_contract_version",
+        "context_compaction_group_id",
+        "context_compaction_rollout_id",
         "context_compaction_rollout_index",
+        "context_compaction_task_id",
     }
 )
 
@@ -196,12 +199,10 @@ def prepare_osworld_rows(
                 "name": agent_name,
             }
 
-            # Informational dataset provenance only. SingleController separately
-            # owns every _ng_* dispatch identity and Gym owns LogicalCCResult.
-            prepared["context_compaction_task_id"] = current_task_id
-            prepared["context_compaction_group_id"] = (
-                f"osworld:{current_task_id}:repeat:{repeat_index}"
-            )
+            prepared["osworld_dataset_provenance"] = {
+                "task_id": current_task_id,
+                "repeat_index": repeat_index,
+            }
             output_rows.append(prepared)
     return output_rows
 

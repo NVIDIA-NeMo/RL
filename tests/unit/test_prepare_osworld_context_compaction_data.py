@@ -14,6 +14,8 @@
 
 import copy
 import json
+import runpy
+from pathlib import Path
 
 import pytest
 
@@ -44,6 +46,9 @@ def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
             "_ng_rollout_id": "stale-runtime-owner",
             "_ng_group_id": "stale-runtime-group",
             "context_compaction_contract_version": 2,
+            "context_compaction_rollout_id": "stale-legacy-rollout",
+            "context_compaction_group_id": "stale-legacy-group",
+            "context_compaction_task_id": "task-7",
             "context_compaction_rollout_index": 0,
             "context_compaction_attempt_index": 0,
         }
@@ -61,12 +66,11 @@ def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
 
     assert source == original
     assert len(rows) == 2
-    assert [row["context_compaction_group_id"] for row in rows] == [
-        "osworld:task-7:repeat:0",
-        "osworld:task-7:repeat:1",
-    ]
-    for row in rows:
-        assert row["context_compaction_task_id"] == "task-7"
+    for repeat_index, row in enumerate(rows):
+        assert row["osworld_dataset_provenance"] == {
+            "task_id": "task-7",
+            "repeat_index": repeat_index,
+        }
         assert row["verifier_metadata"] == {
             "task_id": "task-7",
             "osworld_task": original["verifier_metadata"],
@@ -84,9 +88,30 @@ def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
             "top_p": 0.95,
         }
         assert not any(key.startswith("_ng_") for key in row)
-        assert "context_compaction_contract_version" not in row
-        assert "context_compaction_rollout_index" not in row
-        assert "context_compaction_attempt_index" not in row
+        assert not any(key.startswith("context_compaction_") for key in row)
+
+
+def test_prepared_eval_rows_use_gym_derived_trajectory_identity():
+    gym = Path(__file__).resolve().parents[2] / "3rdparty/Gym-workspace/Gym"
+    trajectory = runpy.run_path(
+        str(gym / "responses_api_agents/osworld_agent/trajectory.py")
+    )
+    [row] = prepare.prepare_osworld_rows(
+        [_row()],
+        num_repeats=1,
+        agent_name="osworld_nano_omni_agent",
+        max_output_tokens=2048,
+        temperature=0.6,
+        top_p=0.95,
+    )
+
+    identity = trajectory["resolve_trajectory_identity"](
+        request_extra=row,
+        verifier_metadata=row["verifier_metadata"],
+        model_name="policy",
+    )
+    assert identity["identity_source"] == "derived"
+    assert identity["task_id"] == prepare.task_id(row)
 
 
 def test_prepare_rows_preserves_canonical_gym_metadata():
