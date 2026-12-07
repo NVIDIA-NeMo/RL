@@ -1909,6 +1909,29 @@ class TestLogger:
         yield temp_dir
         shutil.rmtree(temp_dir)
 
+    @pytest.mark.parametrize("prefix", ["", "train", "validation"])
+    def test_looping_counts_stay_internal(self, temp_dir, prefix):
+        logger = Logger(LoggerConfig(monitor_gpus=False, log_dir=temp_dir))
+        backend = MagicMock()
+        logger.loggers = [backend]
+        counts = {
+            "looping/completed_total": 8,
+            "looping/assessed_total": 4,
+            "looping/flagged_total": 1,
+        }
+        reported = {
+            "looping/rate": 0.25,
+            "looping/coverage": 0.5,
+            "looping/reward/mean": 0.75,
+            "looping/num_groups": 2,
+        }
+        metrics = counts | reported
+
+        logger.log_metrics(metrics, step=3, prefix=prefix)
+
+        backend.log_metrics.assert_called_once_with(reported, 3, prefix, None, False)
+        assert metrics == counts | reported
+
     @patch("nemo_rl.utils.logger.WandbLogger")
     @patch("nemo_rl.utils.logger.TensorboardLogger")
     def test_init_no_loggers(self, mock_tb_logger, mock_wandb_logger, temp_dir):

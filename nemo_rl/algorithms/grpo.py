@@ -107,7 +107,7 @@ from nemo_rl.environments.nemo_gym import (
     NemoGymShardSet,
     build_nemo_gym_actors,
     reject_turn_priority_without_nemo_gym,
-    collect_looping_assessment_metrics,
+    report_looping_assessment_stats,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -4930,7 +4930,7 @@ def _grpo_train_impl(
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, total_steps + 1, prefix="refit")
-            metrics.update(collect_looping_assessment_metrics(task_to_env))
+            report_looping_assessment_stats(task_to_env)
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
                 performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
@@ -6922,7 +6922,7 @@ def async_grpo_train(
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
             logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
-            metrics.update(collect_looping_assessment_metrics(task_to_env))
+            report_looping_assessment_stats(task_to_env)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             # step_finished=True here since this is the final log of our current step.
