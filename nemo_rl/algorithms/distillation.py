@@ -25,11 +25,20 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoConfig, AutoTokenizer
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.grpo import aggregate_rollout_metrics, refit_policy_generation
+from nemo_rl.algorithms.grpo import (
+    _raise_if_single_controller_masking_options_set,
+    aggregate_rollout_metrics,
+    refit_policy_generation,
+)
 from nemo_rl.algorithms.loss import (
     DistillationLossConfig,
     DistillationLossDataDict,
     DistillationLossFn,
+)
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data import DataConfig
@@ -40,7 +49,7 @@ from nemo_rl.data.llm_message_utils import (
     batched_message_log_to_flat_message,
     get_keys_from_message_log,
 )
-from nemo_rl.data.utils import load_dataloader_state
+from nemo_rl.data.utils import load_dataloader_state, save_dataloader_state
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
@@ -50,6 +59,7 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     build_nemo_gym_actors,
+    set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
 )
@@ -61,17 +71,23 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
+    sampler_replay_enabled,
     should_use_async_rollouts,
+)
+from nemo_rl.models.generation.megatron.dynamo_config import (
+    reject_megatron_dynamo_outside_single_controller,
 )
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
+from nemo_rl.models.policy.utils import configure_lora_refit
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.telemetry.instrumentation import (
     RL_ITERATION_ATTR,
@@ -202,9 +218,9 @@ def check_vocab_equality(
         f"Effective vocab sizes differ between student and teacher. {skip_hint}"
     )
 
-    # 3) Chech model.config.vocab_size to guarantee the last dimension of the logits is the same
-    student_config = AutoConfig.from_pretrained(student_model_name)
-    teacher_config = AutoConfig.from_pretrained(teacher_model_name)
+    # 3) Compare text vocabulary sizes, including nested multimodal configs.
+    student_config = AutoConfig.from_pretrained(student_model_name).get_text_config()
+    teacher_config = AutoConfig.from_pretrained(teacher_model_name).get_text_config()
     assert student_config.vocab_size == teacher_config.vocab_size, (
         f"Model config vocab sizes differ between student and teacher. {skip_hint}"
     )
@@ -238,29 +254,57 @@ def setup(
     # Extract configuration
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
+    if generation_config is not None and sampler_replay_enabled(generation_config):
+        raise ValueError(
+            "policy.generation.sampler_replay.enabled requires SingleController with "
+            "NeMo Gym + vLLM; distillation does not capture sampler tensors."
+        )
     teacher_config = master_config.teacher
     loss_config = master_config.loss_fn
     data_config = master_config.data
     env_configs = getattr(master_config, "env", {}) or {}
+    _raise_if_single_controller_masking_options_set(env_configs)
     distillation_config = master_config.distillation
     logger_config = master_config.logger
     cluster_config = master_config.cluster
     checkpointing_config = master_config.checkpointing
 
-    checkpointing_pretrained = checkpointing_config.get("pretrained_checkpoint")
+    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
+
+    # The teacher's get_topk_logits has no pipeline-parallel implementation.
+    teacher_automodel_cfg = teacher_config.get("automodel_cfg")
+    if (
+        teacher_automodel_cfg is not None
+        and teacher_automodel_cfg["enabled"]
+        and cast(AutomodelConfig, teacher_automodel_cfg)["pipeline_parallel_size"] > 1
+    ):
+        raise ValueError(
+            "Distillation does not support "
+            "teacher.automodel_cfg.pipeline_parallel_size > 1."
+        )
 
     assert generation_config is not None, (
         "A generation config in the PolicyConfig is required for distillation"
     )
+    real_quant = generation_config["backend"] == "vllm" and bool(
+        generation_config.get("real_quant")
+    )
     checkpoint_engine_config = None
+    configure_lora_refit(policy_config)
+    # Refuse before any cluster, logger or data side effect.
+    reject_megatron_dynamo_outside_single_controller(generation_config)
     if generation_config["backend"] == "vllm":
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
         )
         vllm_config = cast(VllmConfig, generation_config)
         normalize_vllm_refit_config(vllm_config)
+        if real_quant:
+            from nemo_rl.modelopt.utils import validate_real_quant_policy_config
+
+            validate_real_quant_policy_config(policy_config)
         refit_transport = vllm_config.get("refit_transport")
         if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
             raise ValueError(
@@ -303,11 +347,16 @@ def setup(
 
     # Set random seed
     set_seed(distillation_config.seed)
+    enable_nemo_gym = bool(env_configs) and should_use_nemo_gym(master_config)
 
     # ==========================
     #         Logger
     # ==========================
     logger = Logger(logger_config)
+    if enable_nemo_gym:
+        # Before log_hyperparams, so the logged config shows where the Gym
+        # server logs actually go.
+        set_nemo_gym_log_dir(env_configs, logger.base_log_dir)
     logger.log_hyperparams(master_config.model_dump())
 
     # ==========================
@@ -363,7 +412,6 @@ def setup(
     # ==========================
     print("\n▶ Setting up compute cluster...", flush=True)
     colocated_inference = generation_config["colocated"]["enabled"]
-    enable_nemo_gym = bool(env_configs) and should_use_nemo_gym(master_config)
     nemo_gym_actor: Optional[EnvironmentInterface] = None
     segment_size = cluster_config.segment_size
 
@@ -519,21 +567,55 @@ def setup(
     )
     teacher_policy.offload_after_refit()
 
+    weights_path, optimizer_path = checkpointer.get_resume_paths(last_checkpoint_path)
+    if "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]:
+        total_train_iters = min(
+            distillation_config.max_num_steps,
+            distillation_config.max_num_epochs * len(dataloader),
+        )
+        policy_config["megatron_cfg"]["train_iters"] = total_train_iters
+
+    def init_student_policy() -> Policy:
+        return Policy(
+            name_prefix="student",
+            cluster=train_cluster,
+            config=policy_config,
+            tokenizer=tokenizer,
+            weights_path=weights_path,
+            optimizer_path=optimizer_path,
+            init_optimizer=True,
+            init_reference_model=False,
+        )
+
     # ==========================
     #    Student Generation Interface
     # ==========================
     backend = generation_config["backend"]
     generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
+    student_policy = None
+
+    if backend == "vllm":
+        generation_config = cast(VllmConfig, generation_config)
+        merge_vllm_hf_overrides(
+            generation_config.setdefault("vllm_kwargs", {}), policy_config
+        )
+
+    # Real-quant vLLM loads the policy-exported ModelOpt config, so the policy
+    # is built first.
+    if real_quant:
+        from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
+
+        student_policy = init_student_policy()
+        prepare_real_quant_generation_config(
+            student_policy, cast(VllmConfig, generation_config)
+        )
+        if colocated_inference:
+            student_policy.offload_after_refit()
 
     if backend == "megatron":
         student_generation = None
     elif backend == "vllm":
         generation_config = cast(VllmConfig, generation_config)
-        if "vllm_cfg" in generation_config:
-            ## make vllm hf overrides match the training policy
-            generation_config["vllm_kwargs"]["hf_overrides"] = policy_config.get(
-                "hf_config_overrides", {}
-            )
         if enable_nemo_gym:
             deferred_vllm = VllmGeneration(
                 cluster=inference_cluster,
@@ -549,7 +631,7 @@ def setup(
             def init_nemo_gym():
                 shard_set = build_nemo_gym_actors(
                     env_configs,
-                    base_urls=cast(list[str], deferred_vllm.dp_openai_server_base_urls),
+                    base_urls=cast(list[str], deferred_vllm.client_base_urls),
                     model_name=generation_config["model_name"],
                     tokenizer=tokenizer,
                     # Distillation does not configure vLLM for router replay.
@@ -558,6 +640,7 @@ def setup(
                     # The workers enforce this key whenever the recipe asks for
                     # one, so Gym's model server must send the same key.
                     policy_api_key=deferred_vllm.http_server_api_key,
+                    turn_checkpointing_enabled=False,
                 )
                 try:
                     validate_dataset_agent_coverage(
@@ -609,28 +692,11 @@ def setup(
     #      Student Policy
     # ==========================
     print("\n▶ Setting up student policy...", flush=True)
-
-    # Checkpoint paths
-    weights_path, optimizer_path = checkpointer.get_resume_paths(last_checkpoint_path)
-
-    if "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]:
-        ## NOTE: this is equal to the total number of scheduler steps
-        total_train_iters = min(
-            distillation_config.max_num_steps,
-            distillation_config.max_num_epochs * len(dataloader),
-        )
-        policy_config["megatron_cfg"]["train_iters"] = total_train_iters
-
-    student_policy = Policy(
-        name_prefix="student",
-        cluster=train_cluster,
-        config=policy_config,
-        tokenizer=tokenizer,
-        weights_path=weights_path,
-        optimizer_path=optimizer_path,
-        init_optimizer=True,
-        init_reference_model=False,
-    )
+    if student_policy is None:
+        student_policy = init_student_policy()
+    elif colocated_inference:
+        # Reload the real-quant policy offloaded for vLLM startup.
+        student_policy.prepare_for_training()
 
     managed_refit = checkpoint_engine_config is not None or offload_policy_before_refit
     if managed_refit:
@@ -710,7 +776,7 @@ def _distillation_train_impl(
     _telemetry = get_telemetry_handle()
     _tracer = _telemetry.tracer if _telemetry is not None else None
     timeout = TimeoutChecker(
-        timeout=master_config.checkpointing["checkpoint_must_save_by"],
+        timeout=master_config.checkpointing.checkpoint_must_save_by,
         fit_last_save_time=True,
     )
     timeout.start_iterations()
@@ -777,7 +843,7 @@ def _distillation_train_impl(
     # Run distillation training (multi-epoch until reaching max_num_steps or max_num_epochs)
     batch: BatchedDataDict[DatumSpec]
 
-    ft_save_period = master_config.checkpointing.get("ft_save_period")
+    ft_save_period = master_config.checkpointing.ft_save_period
 
     while total_steps < max_steps and current_epoch < max_epochs:
         print(
@@ -1053,8 +1119,7 @@ def _distillation_train_impl(
 
                 should_save_by_step = (
                     is_last_step
-                    or (total_steps + 1) % master_config.checkpointing["save_period"]
-                    == 0
+                    or (total_steps + 1) % master_config.checkpointing.save_period == 0
                     or (
                         ft_save_period is not None
                         and (total_steps + 1) % ft_save_period == 0
@@ -1064,7 +1129,7 @@ def _distillation_train_impl(
                 # Check if timeout-based checkpointing is enabled in config.
                 should_save_by_timeout = timeout.check_save()
 
-                if master_config.checkpointing["enabled"] and (
+                if master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 ):
                     student_policy.prepare_for_training()
@@ -1079,7 +1144,7 @@ def _distillation_train_impl(
                         delattr(distillation_save_state, "val_reward")
                     distillation_save_state.consumed_samples = consumed_samples
 
-                    full_metric_name = master_config.checkpointing["metric_name"]
+                    full_metric_name = master_config.checkpointing.metric_name
                     if full_metric_name is not None:
                         prefix, metric_name = full_metric_name.split(":", 1)
                         metrics_source = metrics if prefix == "train" else val_metrics
@@ -1133,10 +1198,7 @@ def _distillation_train_impl(
                             ),
                             is_final_checkpoint=is_last_step,
                         )
-                        torch.save(
-                            dataloader.state_dict(),
-                            os.path.join(checkpoint_path, "train_dataloader.pt"),
-                        )
+                        save_dataloader_state(dataloader.state_dict(), checkpoint_path)
                         checkpointer.begin_finalization(
                             checkpoint_path,
                             wait_fn=student_policy.finalize_async_save,
@@ -1160,9 +1222,9 @@ def _distillation_train_impl(
             print(
                 f"  • Mean Generation Length: {rollout_metrics['mean_gen_tokens_per_sample']:.4f}"
             )
-            if "total_flops" in train_results:
+            if TOTAL_FLOPS_KEY in train_results:
                 total_tflops = (
-                    train_results["total_flops"]
+                    train_results[TOTAL_FLOPS_KEY]
                     / timing_metrics["policy_training"]
                     / 1e12
                 )
@@ -1171,13 +1233,16 @@ def _distillation_train_impl(
                     f"  • Training FLOPS: {total_tflops:.2f} TFLOPS ({total_tflops / num_ranks:.2f} TFLOPS per rank)",
                     flush=True,
                 )
+                metrics[TRAIN_FLOPS_PER_GPU_KEY] = total_tflops / num_ranks
                 if "theoretical_tflops" in train_results:
                     theoretical_tflops = train_results["theoretical_tflops"]
                     print(
                         f"  • Training Model Floating Point Utilization: {100 * total_tflops / theoretical_tflops:.2f}%",
                         flush=True,
                     )
-                    metrics["train_fp_utilization"] = total_tflops / theoretical_tflops
+                    metrics[TRAIN_FP_UTILIZATION_KEY] = (
+                        total_tflops / theoretical_tflops
+                    )
 
             print("\n⏱️  Timing:", flush=True)
             # Display total time first, separately
@@ -1341,6 +1406,9 @@ def validate(
                     ),
                     max_rollout_turns=None,
                     greedy=False,
+                    # RL does not train on validation rollouts, so Gym captures none of their
+                    # model calls: a token-capture run stages nothing for them.
+                    skip_token_capture=True,
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics

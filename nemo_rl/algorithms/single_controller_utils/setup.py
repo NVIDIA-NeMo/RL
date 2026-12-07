@@ -22,13 +22,15 @@ runtime_envs and breaks Ray's resource resolution (see the PR #2692 follow-up).
 from __future__ import annotations
 
 import os
+import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional, cast
+from typing import Any, Callable, Optional, TypeVar, cast
 
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -48,42 +50,63 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     sampler_supports_buffer_checkpoint,
     sampler_supports_training_claims,
+    sampler_supports_transactional_admission,
 )
 from nemo_rl.algorithms.grpo import (
+    GRPOConfig,
     GRPOSaveState,
     RewardPenaltyConfig,
     _get_effort_config,
     _get_grpo_save_state,
     _restore_adaptive_loss_state,
+    exclude_infra_policy_kinds,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossFn
-from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.loss.interfaces import LossFunction, make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
 from nemo_rl.algorithms.metric_utils import (
     SetupTimingMetrics,
     print_setup_timing_summary,
 )
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
-from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
-    AdvantageStageConfig,
-)
-from nemo_rl.algorithms.single_controller_utils.config import (
-    MasterConfig,
-    algo_config,
-    is_ppo_run,
-    validate_single_controller_config,
-)
-from nemo_rl.algorithms.single_controller_utils.rollout_checkpoint import (
+from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
+from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     BOOTSTRAP_DIRNAME,
     BootstrapCompatibilityIdentity,
     bootstrap_compatibility_identity,
     resolve_latest_snapshot,
     validate_bootstrap_anchor,
 )
+from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
+    AdvantageStageConfig,
+)
+from nemo_rl.algorithms.single_controller_utils.config import (
+    MasterConfig,
+    algo_config,
+    dedicated_value_enabled,
+    forest_execution_row_multiple,
+    is_ppo_run,
+    resolve_automodel_grpo_chunk_alignment,
+    resolve_ppo_chunk_alignment,
+    rollout_snapshots_enabled,
+    validate_grpo_chunk_cap_alignment,
+    validate_single_controller_config,
+)
+from nemo_rl.algorithms.single_controller_utils.simulator import (
+    NoOpTrainer,
+    NoOpWeightSynchronizer,
+    SimulatorConfig,
+    validate_simulator_config,
+)
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
-from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS, uses_image_placeholder
+from nemo_rl.data.multimodal_utils import (
+    WIRE_MULTIMODAL_FIELDS,
+    per_token_multimodal_schema,
+)
 from nemo_rl.data.utils import load_dataloader_state, setup_response_data
 from nemo_rl.data_plane import (
     DATA_PLANE_CHECKPOINT_SCHEMA_VERSION,
@@ -92,6 +115,8 @@ from nemo_rl.data_plane import (
     data_plane_supports_checkpointing,
 )
 from nemo_rl.data_plane.schema import (
+    DP_TRAIN_FIELDS,
+    SAMPLER_TOPK_FIELDS,
     SC_ROLLOUT_SCHEMA_FIELDS,
     fields_with_optional_routed_experts,
 )
@@ -100,14 +125,19 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_free_port_local,
     _get_node_ip_local,
     prepare_segment_topology,
+    reserve_disjoint_clusters,
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     NemoGymShardSet,
     build_nemo_gym_actors,
+    collect_dataset_agent_names,
+    set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
 )
+from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
 from nemo_rl.experience.rollout_manager import (
     RolloutManager,
     RolloutRetryPolicy,
@@ -120,6 +150,7 @@ from nemo_rl.experience.rollouts import (
     should_mask_flagged_samples,
 )
 from nemo_rl.models.generation import resolve_generation_class
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.fleet_health import (
     FleetHealthPolicy,
     GenerationFleetHealth,
@@ -129,24 +160,33 @@ from nemo_rl.models.generation.generation_router import (
     GenerationRouterActor,
     GenerationRouterImpl,
 )
+from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
-from nemo_rl.models.generation.vllm.config import VllmConfig
+from nemo_rl.models.generation.vllm.config import (
+    VllmConfig,
+    merge_vllm_hf_overrides,
+)
 from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
     router_replay_enabled,
 )
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
+from nemo_rl.models.policy.utils import configure_lora_refit
+from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.utils.checkpoint import (
     CheckpointManager,
     validate_warm_start_checkpoint,
 )
 from nemo_rl.utils.logger import should_log_nemo_gym_full_result_tables
+from nemo_rl.utils.path_utils import is_msc_path
 from nemo_rl.weight_sync import WeightSynchronizer, create_weight_synchronizer
+from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
 
 
 @dataclass
@@ -161,7 +201,8 @@ class SingleControllerActorArgs:
     gen_handle: Any
     trainer_handle: Any  # driver-side TQPolicy
     env_handles: dict[str, EnvironmentInterface]
-    train_cluster: RayVirtualCluster
+    # None on a simulator run with the no-op trainer: every node is inference.
+    train_cluster: Optional[RayVirtualCluster]
     inference_cluster: RayVirtualCluster
     dp_client: DataPlaneClient
     dataloader: StatefulDataLoader
@@ -180,6 +221,10 @@ class SingleControllerActorArgs:
     partition_includes_multimodal_fields: bool = False
     bootstrap_identity: Optional[BootstrapCompatibilityIdentity] = None
     rollout_checkpoint_load_metrics: Optional[dict[str, float]] = None
+    # Whether last_checkpoint_path is a rollout snapshot rather than a trainer
+    # checkpoint. Only a snapshot holds Gym state; a trainer checkpoint never
+    # pauses Gym, so its unfinished turn-level rollouts restart from their tasks.
+    restored_from_rollout_snapshot: bool = False
     # MooncakeStorageUnit actors; empty unless storage_unit_segment_size > 0.
     storage_units: tuple[Any, ...] = ()
     # None when async_rl.generation_fleet_health is disabled; the SingleController
@@ -191,10 +236,86 @@ class SingleControllerActorArgs:
     # multiple agents share one deduplicated teacher checkpoint.
     teacher_worker_groups: Optional[dict[str, Any]] = None
     alias_to_group_alias: Optional[dict[str, str]] = None
+    automodel_grpo_group_multiple: int = 1
     # None on a GRPO run. Both are set together on the PPO path: the critic and
     # the MSE loss it trains under.
     value_handle: Optional[TQValue] = None
     value_loss_fn: Optional[LossFunction] = None
+    # None on a training run. A simulator run (run_single_controller_simulator.py)
+    # carries the stand-in settings the controller reads for its held train step.
+    simulator: Optional[SimulatorConfig] = None
+    ppo_group_multiple: int = 1
+    ppo_min_remaining_groups: int = 0
+    # Row multiple the controller pads each Forest training batch to; 1 without
+    # Forest.
+    forest_step_row_multiple: int = 1
+    # Privileged value (value.privileged_value.enabled); None otherwise.
+    privilege_store: Optional[PrivilegePrefixStore] = None
+    # warmup_first_pass's arguments when the controller runs the trainer warm-up;
+    # None when setup already ran it or it does not run.
+    trainer_warmup_kwargs: Optional[dict[str, Any]] = None
+
+
+# Checkpoints written before loss_normalization was recorded could only have
+# been trained under one of these.
+_PRE_METADATA_LOSS_NORMALIZATIONS = ("global_token_mean", "sequence_mean")
+
+
+def _validate_checkpoint_loss_normalization(
+    metadata: DataPlaneCheckpointMetadata, loss_normalization: str
+) -> None:
+    """Reject resuming buffered rollouts under a different loss normalization.
+
+    The restored rows were prepared for the normalization they were written
+    under, so resuming in the same checkpoint_dir keeps it. A new stage that
+    only initializes from a checkpoint's weights does not restore rows and is
+    not affected.
+    """
+    saved = metadata.get("loss_normalization")
+    if saved is None:
+        if loss_normalization in _PRE_METADATA_LOSS_NORMALIZATIONS:
+            return
+        saved_description = (
+            "an unrecorded normalization (one of "
+            f"{', '.join(_PRE_METADATA_LOSS_NORMALIZATIONS)})"
+        )
+    elif saved == loss_normalization:
+        return
+    else:
+        saved_description = repr(saved)
+    raise ValueError(
+        "Native TQ checkpoint was written under loss_fn.normalization="
+        f"{saved_description}, but this run uses {loss_normalization!r}. "
+        "Resume with the original normalization, or start a new run in a new "
+        "checkpoint_dir that initializes from this checkpoint's weights."
+    )
+
+
+def _default_token_capture_dir() -> str:
+    """Return a fresh node-local capture directory for this run.
+
+    The path is resolved here on the driver.
+    Gym creates it on each node that hosts a Gym actor.
+    The parent is per user because it outlives the run,
+    and another user could not create a directory in it.
+    The random suffix keeps two runs on one node apart, even within one Slurm job,
+    because their rollout IDs can repeat.
+    """
+    import getpass
+    import secrets
+
+    try:
+        user = getpass.getuser()
+    except OSError:
+        # A container running as an arbitrary uid may have no user name at all.
+        user = str(os.getuid())
+    run_name = os.environ.get("SLURM_JOB_ID") or "local"
+    return os.path.join(
+        "/tmp",
+        f"nemo_rl-{user}",
+        "token_capture",
+        f"{run_name}-{secrets.token_hex(4)}",
+    )
 
 
 def _maybe_restore_native_data_plane_checkpoint(
@@ -204,6 +325,7 @@ def _maybe_restore_native_data_plane_checkpoint(
     save_state: GRPOSaveState,
     partition_id: str,
     sampler_name: str,
+    loss_normalization: str,
     opd_full_teacher_checkpoints: Optional[list[str]] = None,
 ) -> Optional[DataPlaneCheckpointMetadata]:
     """Load and validate an authoritative native TQ checkpoint when present.
@@ -286,6 +408,7 @@ def _maybe_restore_native_data_plane_checkpoint(
             f"{metadata.get('opd_full_teacher_checkpoints')!r}, this run would "
             f"number them {opd_full_teacher_checkpoints!r}."
         )
+    _validate_checkpoint_loss_normalization(metadata, loss_normalization)
     manifest_digest = metadata.get("replay_manifest_digest")
     if not isinstance(manifest_digest, str) or not manifest_digest:
         raise ValueError(
@@ -331,12 +454,20 @@ def _register_single_controller_partitions(
             enabled=r3_enabled,
         )
     else:
-        from nemo_rl.data_plane.schema import DP_TRAIN_FIELDS
-
         partition_fields = fields_with_optional_routed_experts(
-            DP_TRAIN_FIELDS,
+            SC_ROLLOUT_SCHEMA_FIELDS
+            if token_capture_cfg.forest.enabled
+            else DP_TRAIN_FIELDS,
             enabled=r3_enabled and not token_capture_cfg.defer_routed_experts_to_policy,
         )
+        if master_config.policy["generation"]["top_logprobs"] > 0:
+            partition_fields.extend(SAMPLER_TOPK_FIELDS)
+    # Reducers declare their columns before any producer can publish values.
+    partition_fields.extend(
+        make_objective_reduction(
+            master_config.loss_fn.resolved_normalization
+        ).extra_fields
+    )
     if include_multimodal_fields:
         partition_fields.extend(
             field
@@ -364,7 +495,12 @@ def _register_single_controller_partitions(
             partition_id=token_capture_cfg.staging_partition,
             fields=list(STAGING_FIELDS)
             + ([STAGING_ROUTED_EXPERTS_FIELD] if r3_enabled else [])
-            + (list(MEDIA_STAGING_FIELDS) if capture_media else []),
+            + (list(MEDIA_STAGING_FIELDS) if capture_media else [])
+            + (
+                list(SAMPLER_TOPK_FIELDS)
+                if master_config.policy["generation"]["top_logprobs"] > 0
+                else []
+            ),
             num_samples=num_rollout_samples,
             consumer_tasks=["finalize", "prev_lp", "train"],
         )
@@ -395,17 +531,109 @@ def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
     return sum(config.num_nodes for config in teacher_configs)
 
 
+def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
+    """GPUs one generation instance spans: the unit kept inside one NVLink domain.
+
+    vLLM: TP x PP. SGLang: gpus_per_server already covers every parallelism
+    dimension. Megatron: the NVLink-domain span of the generation parallelism.
+    """
+    generation_config = cast(dict[str, Any], master_config.policy["generation"])
+    backend = generation_config["backend"]
+    if backend == "vllm":
+        vllm_cfg = generation_config["vllm_cfg"]
+        return vllm_cfg["tensor_parallel_size"] * vllm_cfg.get(
+            "pipeline_parallel_size", 1
+        )
+    if backend == "sglang":
+        return generation_config["sglang_cfg"].get("gpus_per_server", 1)
+    if backend == "megatron":
+        return MegatronGeneration.nvlink_domain_span(master_config.policy)
+    raise ValueError(
+        "single_controller_utils.setup only supports vllm, sglang, "
+        f"or megatron generation; got {backend!r}"
+    )
+
+
+def _build_inference_only_cluster(
+    master_config: MasterConfig,
+) -> RayVirtualCluster:
+    """Allocate every node to generation: a simulator run with no trainer.
+
+    Sized by ``policy.generation.colocated.resources``, as the non-colocated
+    split sizes its inference side, so the engines keep the recipe's shape (TP,
+    PP, GPUs per node); the allocation simply holds no training nodes. Each
+    multi-node instance is pinned to one NVLink domain, as ``_build_clusters``
+    does for the inference cluster of a training run.
+
+    Returns:
+        The inference cluster.
+    """
+    cluster_config = master_config.cluster
+    generation_config = master_config.policy["generation"]
+    if generation_config["colocated"]["enabled"]:
+        raise ValueError(
+            "An inference-only cluster needs policy.generation.colocated.enabled="
+            "false: colocated generation is sized by the training cluster it shares."
+        )
+    inference_resources = generation_config["colocated"]["resources"]
+    inference_gpus_per_node = inference_resources["gpus_per_node"]
+    if inference_gpus_per_node is None:
+        raise ValueError(
+            "Non-colocated generation requires "
+            "policy.generation.colocated.resources.gpus_per_node."
+        )
+    inference_nodes = inference_resources["num_nodes"] or 1
+    segment_size = cluster_config.segment_size
+
+    inference_constraints = None
+    inference_segment_size = None
+    if segment_size is not None:
+        gpus_per_instance = _inference_gpus_per_instance(master_config)
+        nodes_per_instance = (
+            gpus_per_instance + inference_gpus_per_node - 1
+        ) // inference_gpus_per_node
+        if inference_nodes % nodes_per_instance == 0:
+            inference_segment_size = nodes_per_instance
+            inference_constraints, _, _ = prepare_segment_topology(
+                inference_segment_size,
+                inference_nodes,
+                role="inference",
+            )
+        else:
+            print(
+                f"  ⚠ inference_nodes={inference_nodes} is not divisible by "
+                f"nodes_per_instance={nodes_per_instance}; skipping inference "
+                "topology constraints",
+                flush=True,
+            )
+
+    inference_cluster = RayVirtualCluster(
+        name="sc_inference_cluster",
+        bundle_ct_per_node_list=[inference_gpus_per_node] * inference_nodes,
+        use_gpus=True,
+        num_gpus_per_node=inference_gpus_per_node,
+        max_colocated_worker_groups=1,
+        port_range_low=cluster_config.master_port_range_low,
+        port_range_high=cluster_config.master_port_range_high,
+        segment_size=inference_segment_size,
+        node_resource_constraints=inference_constraints,
+    )
+    return inference_cluster
+
+
 def _build_clusters(
     master_config: MasterConfig,
 ) -> tuple[
     RayVirtualCluster,
     RayVirtualCluster,
+    Optional[RayVirtualCluster],
     Optional[dict[str, tuple[str, int]]],
 ]:
     """Allocate student clusters while leaving validated nodes for teachers.
 
-    Colocated (Megatron generation only) shares one cluster for policy and generation and
-    returns it for both arms; other backends split nodes into train + inference clusters.
+    Colocated (Megatron generation only) shares one cluster for policy and generation;
+    other backends split nodes into training and inference clusters. Dedicated value
+    resources reserve a third cluster.
     """
     cluster_config = master_config.cluster
     generation_config = master_config.policy["generation"]
@@ -417,7 +645,11 @@ def _build_clusters(
     port_range_low = cluster_config.master_port_range_low
     port_range_high = cluster_config.master_port_range_high
     teacher_nodes = _non_colocated_teacher_node_count(master_config)
-    policy_nodes = num_nodes - teacher_nodes
+    dedicated_value = dedicated_value_enabled(master_config)
+    value_nodes = (
+        cast(int, master_config.value["resources"].num_nodes) if dedicated_value else 0
+    )
+    policy_nodes = num_nodes - teacher_nodes - value_nodes
     if policy_nodes <= 0:
         raise ValueError(
             "cluster.num_nodes must leave at least one node for the student after "
@@ -427,7 +659,7 @@ def _build_clusters(
 
     # Worker groups sharing the training GPUs: the policy, plus the critic on
     # the PPO path.
-    train_worker_groups = 2 if is_ppo_run(master_config) else 1
+    train_worker_groups = 1 if not is_ppo_run(master_config) or dedicated_value else 2
 
     if colocated:
         # Policy (+ critic) + generation share GPUs — one cluster.
@@ -456,7 +688,7 @@ def _build_clusters(
             segment_size=segment_size,
             node_resource_constraints=node_constraints,
         )
-        return cluster, cluster, teacher_topology
+        return cluster, cluster, None, teacher_topology
 
     # Non-colocated: split node into train + inference clusters.
     inference_resources = generation_config["colocated"]["resources"]
@@ -481,6 +713,7 @@ def _build_clusters(
         )
 
     train_constraints = None
+    value_constraints = None
     inference_constraints = None
     train_segment_size = None
     inference_segment_size = None
@@ -508,25 +741,14 @@ def _build_clusters(
             remaining_topology = {
                 node_id: topology[node_id] for node_id in remaining_ids
             }
-            generation_config_dict = cast(dict[str, Any], generation_config)
-            if backend == "vllm":
-                vllm_cfg = generation_config_dict["vllm_cfg"]
-                gpus_per_instance = vllm_cfg["tensor_parallel_size"] * vllm_cfg.get(
-                    "pipeline_parallel_size", 1
+            if dedicated_value:
+                value_constraints, value_remaining_ids, _ = prepare_segment_topology(
+                    segment_size, value_nodes, topology=remaining_topology, role="value"
                 )
-            elif backend == "sglang":
-                gpus_per_instance = generation_config_dict["sglang_cfg"].get(
-                    "gpus_per_server", 1
-                )
-            elif backend == "megatron":
-                gpus_per_instance = MegatronGeneration.nvlink_domain_span(
-                    master_config.policy
-                )
-            else:
-                raise ValueError(
-                    "single_controller_utils.setup only supports vllm, sglang, "
-                    f"or megatron generation; got {backend!r}"
-                )
+                remaining_topology = {
+                    node_id: topology[node_id] for node_id in value_remaining_ids
+                }
+            gpus_per_instance = _inference_gpus_per_instance(master_config)
             nodes_per_instance = (
                 gpus_per_instance + inference_gpus_per_node - 1
             ) // inference_gpus_per_node
@@ -576,7 +798,31 @@ def _build_clusters(
         segment_size=inference_segment_size,
         node_resource_constraints=inference_constraints,
     )
-    return train_cluster, inference_cluster, teacher_topology
+    value_cluster = None
+    if dedicated_value:
+        value_cluster = RayVirtualCluster(
+            name="sc_value_cluster",
+            bundle_ct_per_node_list=[gpus_per_node] * value_nodes,
+            use_gpus=True,
+            num_gpus_per_node=gpus_per_node,
+            max_colocated_worker_groups=1,
+            port_range_low=port_range_low,
+            port_range_high=port_range_high,
+            segment_size=segment_size,
+            node_resource_constraints=value_constraints,
+        )
+    return train_cluster, inference_cluster, value_cluster, teacher_topology
+
+
+def _apply_vllm_generation_config(master_config: MasterConfig) -> None:
+    """Write the generation-config keys vLLM derives from the policy (idempotent)."""
+    generation_config = master_config.policy["generation"]
+    generation_config["model_name"] = master_config.policy["model_name"]
+    vllm_config = cast(VllmConfig, generation_config)
+    merge_vllm_hf_overrides(
+        vllm_config.setdefault("vllm_kwargs", {}), master_config.policy
+    )
+    configure_vllm_for_router_replay(master_config.policy)
 
 
 def _build_generation(
@@ -601,7 +847,8 @@ def _build_generation(
 
     Returns:
         A tuple of (generation object, wall time spent in this call). The
-        generation object is a VllmGeneration, SGLangGeneration, or MegatronGeneration.
+        generation object is a VllmGeneration, SGLangGeneration, or
+        MegatronGeneration.
     """
     t0 = time.perf_counter()
     generation_config = master_config.policy["generation"]
@@ -609,11 +856,8 @@ def _build_generation(
     backend = generation_config["backend"]
 
     if backend == "vllm":
+        _apply_vllm_generation_config(master_config)
         vllm_config = cast(VllmConfig, generation_config)
-        vllm_config.setdefault("vllm_kwargs", {})["hf_overrides"] = (
-            master_config.policy.get("hf_config_overrides", {})
-        )
-        configure_vllm_for_router_replay(master_config.policy)
         gen = VllmGeneration(
             cluster=inference_cluster,
             config=vllm_config,
@@ -642,7 +886,9 @@ def _build_generation(
         # at the dispatch and never reaches here.
         # The inference and trainer policies build in parallel;
         # the inference engine only becomes live at the initial refit, which delivers weights.
-        gen = MegatronGeneration(
+        # With policy.generation.dynamo=true this is MegatronDynamoGeneration, which
+        # builds one engine per prefill/decode role instead of one inference policy.
+        gen = megatron_generation_cls(generation_config)(
             config=master_config.policy,
             tokenizer=tokenizer,
             cluster=inference_cluster,
@@ -733,6 +979,7 @@ def _build_value(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
     *,
+    seed: int,
     weights_path: Optional[Path],
     optimizer_path: Optional[Path],
 ) -> tuple[TQValue, float]:
@@ -742,6 +989,7 @@ def _build_value(
         train_cluster: Ray virtual cluster the critic shares with the trainer.
         master_config: SC MasterConfig.
         tokenizer: Tokenizer used by the value model.
+        seed: Algorithm seed forwarded to the critic; the Megatron critic ignores it.
         weights_path: Checkpointed value weights to resume from, or None.
         optimizer_path: Checkpointed value optimizer state to resume from, or None.
 
@@ -753,6 +1001,7 @@ def _build_value(
         cluster=train_cluster,
         config=master_config.value,
         tokenizer=tokenizer,
+        seed=seed,
         name_prefix="lm_value",
         weights_path=weights_path,
         optimizer_path=optimizer_path,
@@ -793,9 +1042,18 @@ def _spinup_gym(
         enable_router_replay=enable_router_replay,
         use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
         policy_api_key=policy_api_key,
-        # Ledger config rides into Gym's policy model server.
+        turn_checkpointing_enabled=(
+            master_config.rollout_recovery.turn_checkpointing_enabled
+        ),
+        generation_prefix_cuts_enabled=(
+            master_config.rollout_recovery.generation_prefix_cuts_enabled
+        ),
+        # Capture transport config includes the generation request's candidate count.
         token_capture=(
-            master_config.token_capture.model_dump()
+            {
+                **master_config.token_capture.model_dump(),
+                "top_logprobs": generation_config["top_logprobs"],
+            }
             if master_config.token_capture.enabled
             else None
         ),
@@ -806,8 +1064,9 @@ def _spinup_gym(
 def _generation_max_seq_len(generation_config) -> int:
     """Return the per-backend max sequence length.
 
-    vllm uses vllm_cfg.max_model_len; sglang uses sglang_cfg.context_length;
-    megatron uses mcore_generation_config.max_model_len.
+    vllm uses vllm_cfg.max_model_len;
+    sglang uses sglang_cfg.context_length; megatron uses
+    mcore_generation_config.max_model_len.
     """
     backend = generation_config["backend"]
     if backend == "vllm":
@@ -817,6 +1076,13 @@ def _generation_max_seq_len(generation_config) -> int:
     if backend == "megatron":
         return generation_config["mcore_generation_config"]["max_model_len"]
     raise ValueError(f"Unknown generation backend: {backend!r}")
+
+
+# On the overlapped path the trainer build waits up to this long for the dataset. Within it, the trainer is built once
+# for the clamped step count; past it, the trainer starts with the unclamped count and is rebuilt if the clamp changes
+# train_iters. A rebuild costs a full second trainer build, while a fast load costs the trainer only its own duration,
+# so the wait is cheap insurance; a slow load loses at most this much.
+_TRAINER_BUILD_DATASET_WAIT_S = 20.0
 
 
 def _clamp_max_num_steps(
@@ -1017,6 +1283,41 @@ def _build_retry_policy(master_config: MasterConfig) -> RolloutRetryPolicy:
     )
 
 
+_T = TypeVar("_T")
+
+
+def _start_on_daemon_thread(fn: Callable[[], _T], name: str) -> Future[_T]:
+    """Run ``fn`` on a new daemon thread and return a future for its result.
+
+    A ``ThreadPoolExecutor`` worker is joined at interpreter exit, so a task left
+    running by a failed setup (such as a rendezvous waiting on a dead peer) would
+    keep the process alive; a daemon thread does not.
+    """
+    future: Future[_T] = Future()
+
+    def run() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            future.set_result(fn())
+        except BaseException as error:
+            future.set_exception(error)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return future
+
+
+def _start_communicator_early(
+    generation_backend: str, *, colocated: bool, has_teachers: bool
+) -> bool:
+    """Whether the refit communicator may start as soon as the trainer and generation builds return.
+
+    Only non-colocated vLLM without OPD teachers: the teacher LM-head load runs collectives on
+    the student workers that must not interleave with the refit metadata collectives.
+    """
+    return generation_backend == "vllm" and not colocated and not has_teachers
+
+
 def _load_opd_full_teacher_lm_heads(
     trainer: Any,
     teacher_worker_groups: dict[str, Any],
@@ -1062,12 +1363,80 @@ def _load_opd_full_teacher_lm_heads(
         )
 
 
+def _move_synchronizer_to_refit_actor(
+    weight_synchronizer: WeightSynchronizer, generation: Any
+) -> WeightSynchronizer:
+    """Hand an initialized synchronizer to a RefitActor (async_rl.refit_actor.enabled).
+
+    Done after ``init_communicator`` and the setup-time refit, so setup itself is
+    unchanged; from here on every call goes through the returned proxy. The supported
+    transports are checked from config by ``validate_single_controller_config``.
+    """
+    remote = RemoteWeightSynchronizer(weight_synchronizer, generation)
+    generation.weight_synchronizer = remote
+    print(
+        f"  refit actor: {type(weight_synchronizer).__name__} runs in a separate "
+        "RefitActor",
+        flush=True,
+    )
+    return remote
+
+
+def _trainer_warmup_skip_reason(
+    master_config: MasterConfig, *, is_ppo: bool, opd: bool, steps_left: bool
+) -> Optional[str]:
+    """Why the trainer warm-up does not apply to this run, or None if it does."""
+    policy_config = master_config.policy
+    if not (
+        "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]
+    ):
+        return "the trainer is not Megatron"
+    if policy_config["generation"]["colocated"]["enabled"]:
+        return "generation shares the trainer's GPUs"
+    if is_ppo:
+        return "PPO steps are not covered"
+    if opd:
+        return "on-policy distillation is not covered"
+    if master_config.loss_fn.score_centering:
+        return "score centering is not covered"
+    if sampler_replay_enabled(policy_config["generation"]):
+        return "sampler replay is not covered"
+    if not steps_left:
+        return "no train step is left"
+    return None
+
+
+def _trainer_warmup_kwargs(
+    master_config: MasterConfig, *, current_step: int
+) -> Optional[dict[str, Any]]:
+    """Arguments for warmup_first_pass, or None when the warm-up does not run."""
+    warmup_cfg = master_config.async_rl.trainer_warmup
+    if not warmup_cfg.enabled:
+        return None
+    stage_cfg = AdvantageStageConfig.from_master_config(master_config)
+    reason = _trainer_warmup_skip_reason(
+        master_config,
+        is_ppo=stage_cfg.is_ppo,
+        opd=stage_cfg.teacher_logprobs_required,
+        steps_left=current_step < stage_cfg.algo.max_num_steps,
+    )
+    if reason is not None:
+        print(f"  ⚠ Trainer warm-up skipped: {reason}.", flush=True)
+        return None
+    return {
+        "train_fields": stage_cfg.train_fields(master_config),
+        "run_logprobs": stage_cfg.policy_logprobs_required,
+        "seqlens": warmup_cfg.seqlens,
+    }
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
     *,
     processor: Optional[AutoProcessor] = None,
     partition_id: str = "rollout_data",
+    simulator: Optional[SimulatorConfig] = None,
 ) -> tuple[SingleControllerActorArgs, SetupTimingMetrics]:
     """Build the full SC actor args driver-side.
 
@@ -1076,12 +1445,30 @@ def setup_single_controller(
         tokenizer: Tokenizer used by the policy.
         processor: Optional AutoProcessor for VLM paths.
         partition_id: TQ partition the rollout writer + sampler share.
+        simulator: Settings of a simulator run
+            (examples/run_single_controller_simulator.py), or None for a
+            training run. With the ``no_op`` train backend no trainer is built:
+            every node is an inference node, a ``NoOpTrainer`` bootstraps the
+            data plane, and the refit is a ``NoOpWeightSynchronizer``.
 
     Returns:
         A tuple of (pre-built SC actor args, driver-side per-phase timings
         logged by the SC actor).
     """
     validate_single_controller_config(master_config)
+    if simulator is not None:
+        validate_simulator_config(master_config, simulator)
+    no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
+
+    generation_config = master_config.policy["generation"]
+    # Normalize the optional request count once before partitions/workers start.
+    top_logprobs = generation_config.setdefault("top_logprobs", 0)
+    if top_logprobs > 0:
+        vllm_config = cast(VllmConfig, generation_config)
+        vllm_kwargs = vllm_config.setdefault("vllm_kwargs", {})
+        cap = vllm_kwargs.get("max_logprobs")
+        if cap is None or (cap != -1 and cap < top_logprobs):
+            vllm_kwargs["max_logprobs"] = top_logprobs
     resolved_reward_penalty_config = resolve_reward_penalty_config(
         master_config.reward_penalties,
         tokenizer,
@@ -1094,6 +1481,10 @@ def setup_single_controller(
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
     data_config = master_config.data
+
+    # Validate every LoRA rollout representation and materialize native vLLM
+    # settings before generation and trainer are constructed concurrently.
+    configure_lora_refit(policy_config)
 
     # Every nccl_reshard precondition, checked once, here, before any GPU work.
     #
@@ -1124,37 +1515,70 @@ def setup_single_controller(
             "master_config.data_plane.enabled=True. The async-RL "
             "SingleController path is built on the TransferQueue data plane."
         )
+    if algo_cfg.use_dynamic_sampling:
+        if not sampler_supports_transactional_admission(master_config.async_rl.sampler):
+            raise ValueError(
+                "Dynamic sampling requires TransactionalAdmissionSampler: the admission "
+                "wait must permit filtering-pool refill outside checkpoint mutations."
+            )
     data_plane_checkpointing_supported = data_plane_supports_checkpointing(dp_config)
     rollout_checkpoint_cfg = master_config.rollout_checkpointing
+    snapshots_enabled = rollout_snapshots_enabled(master_config)
+    if master_config.rollout_recovery.turn_checkpointing_enabled:
+        recovery_target = master_config.rollout_recovery.target_level.value
+        if generation_config["backend"] != "vllm":
+            raise NotImplementedError(
+                f"rollout_recovery.target_level={recovery_target!r} currently "
+                "supports only "
+                "the vllm generation backend; "
+                f"got {generation_config['backend']!r}"
+            )
+        if not should_use_nemo_gym(master_config):
+            raise ValueError(
+                f"rollout_recovery.target_level={recovery_target!r} requires "
+                "the NeMo-Gym "
+                "rollout path (env.should_use_nemo_gym=true)"
+            )
+        if (
+            rollout_checkpoint_cfg.snapshot_attempt_interval_s is None
+            and not rollout_checkpoint_cfg.snapshot_on_trainer_checkpoint
+            and master_config.checkpointing.checkpoint_must_save_by is None
+        ):
+            raise ValueError(
+                f"rollout_recovery.target_level={recovery_target!r} would never save "
+                "environment state: set "
+                "rollout_checkpointing.snapshot_on_trainer_checkpoint=true, "
+                "rollout_checkpointing.snapshot_attempt_interval_s, or "
+                "checkpointing.checkpoint_must_save_by"
+            )
+        if not master_config.token_capture.enabled:
+            raise ValueError(
+                f"rollout_recovery.target_level={recovery_target!r} requires "
+                "token_capture.enabled=true"
+            )
+        if rollout_checkpoint_cfg.restore_mode != "latest":
+            raise ValueError(
+                f"rollout_recovery.target_level={recovery_target!r} requires "
+                "rollout_checkpointing.restore_mode='latest'"
+            )
     if (
-        master_config.checkpointing.get("save_data_plane")
-        or rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None
+        master_config.checkpointing.save_data_plane or snapshots_enabled
     ) and not data_plane_checkpointing_supported:
         raise NotImplementedError(
             "SingleController data-plane checkpointing is not supported for "
             f"data_plane.backend={dp_config['backend']!r}."
         )
-    if master_config.checkpointing["enabled"]:
-        if (
-            master_config.checkpointing.get("save_data_plane")
-            and dp_config["backend"] == "mooncake_cpu"
-            and master_config.async_rl.generation_fleet_health.restart_dead_shards
-        ):
-            raise ValueError(
-                "Mooncake data-plane checkpointing does not support "
-                "async_rl.generation_fleet_health.restart_dead_shards=true: "
-                "replacing generation workers can lose their owned payload "
-                "and leave stale checkpoint worker handles. Set "
-                "async_rl.generation_fleet_health.restart_dead_shards=false "
-                "when checkpointing.enabled=true, "
-                "checkpointing.save_data_plane=true, and "
-                "data_plane.backend='mooncake_cpu'."
-            )
+    if master_config.checkpointing.enabled:
         sampler_supports_replay_recovery = sampler_supports_buffer_checkpoint(
             master_config.async_rl.sampler
         )
-        if sampler_supports_replay_recovery and not master_config.checkpointing.get(
-            "save_data_plane"
+        # msc:// checkpoints cannot hold data-plane snapshots, so the replay-capable
+        # sampler falls back to the same cursor-only recovery as the others.
+        checkpoint_dir_is_msc = is_msc_path(master_config.checkpointing.checkpoint_dir)
+        if (
+            sampler_supports_replay_recovery
+            and not master_config.checkpointing.save_data_plane
+            and not checkpoint_dir_is_msc
         ):
             error_message = (
                 "SingleController checkpointing with a replay-checkpoint-capable "
@@ -1169,11 +1593,12 @@ def setup_single_controller(
                     "checkpointing.enabled=false."
                 )
             raise ValueError(error_message)
-        if not sampler_supports_replay_recovery:
+        if not sampler_supports_replay_recovery or checkpoint_dir_is_msc:
+            reason = " with an msc:// checkpoint_dir" if checkpoint_dir_is_msc else ""
             warnings.warn(
                 f"Sampler {master_config.async_rl.sampler.name!r} cannot recover "
-                "completed buffered rollouts. On resume, the dataloader cursor "
-                "is restored while buffered prompt groups are discarded.",
+                f"completed buffered rollouts{reason}. On resume, the dataloader "
+                "cursor is restored while buffered prompt groups are discarded.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -1219,13 +1644,17 @@ def setup_single_controller(
             "single_controller_utils does not support "
             "data.use_multiple_dataloader=True yet."
         )
-    if opd_module.is_opd_enabled(master_config) and processor is not None:
-        raise NotImplementedError(
-            "SingleController MOPD currently supports text-only teacher inputs. "
-            "Use the legacy controller for multimodal MOPD."
+    if (
+        opd_module.is_opd_enabled(master_config)
+        and processor is not None
+        and not master_config.token_capture.enabled
+    ):
+        raise ValueError(
+            "SingleController multimodal MOPD requires token_capture.enabled=true "
+            "to reuse the rollout's captured media for teacher scoring."
         )
 
-    checkpointing_pretrained = master_config.checkpointing.get("pretrained_checkpoint")
+    checkpointing_pretrained = master_config.checkpointing.pretrained_checkpoint
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
@@ -1236,24 +1665,66 @@ def setup_single_controller(
     # nemo_rl/distributed/actor_environments.py), so nothing here needs to
     # change the worker's environment.
     token_capture_cfg = master_config.token_capture
+    if (
+        generation_config["backend"] == "megatron"
+        and router_replay_enabled(master_config.policy)
+        and not token_capture_cfg.enabled
+    ):
+        raise ValueError(
+            "Megatron router replay requires token_capture.enabled=true so "
+            "MInf routing indices can be joined with Gym lineage"
+        )
     capture_media = token_capture_cfg.enabled and processor is not None
+    # The driver picks the media family from the processor; the serving workers
+    # only confirm that their engine built the matching processor.
+    media_family = media_capture_family(processor) if capture_media else None
+    generation_prefix_cuts_enabled = (
+        master_config.rollout_recovery.generation_prefix_cuts_enabled
+    )
     if capture_media:
-        if not uses_image_placeholder(processor):
+        if media_family is None:
             raise ValueError(
-                "VLM token capture currently supports Omni dynamic images and native video"
+                "VLM token capture supports the Nemotron Omni and Pixtral (Mistral3) "
+                f"processors; got {type(processor).__name__}"
             )
+        if media_family == "pixtral":
+            # The vLLM worker captures Pixtral images, but no learner reads that
+            # captured layout yet.
+            raise ValueError("Pixtral (Mistral3) media capture has no learner yet")
         if not policy_config["megatron_cfg"]["enabled"]:
             raise ValueError(
                 "Omni media token capture currently requires the Megatron learner"
             )
         if token_capture_cfg.defer_routed_experts_to_policy:
             raise ValueError("VLM token capture requires direct router replay assembly")
-    if rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None:
-        if not master_config.checkpointing["enabled"]:
+    if (
+        token_capture_cfg.enabled
+        and token_capture_cfg.defer_routed_experts_to_policy
+        and not router_replay_enabled(master_config.policy)
+    ):
+        raise ValueError(
+            "token_capture.defer_routed_experts_to_policy requires "
+            "policy.router_replay.enabled=true"
+        )
+    if master_config.rollout_recovery.prefix_writers > 1 and not (
+        generation_prefix_cuts_enabled
+        and dp_config is not None
+        and dp_config["impl"] == "transfer_queue"
+    ):
+        raise ValueError(
+            "rollout_recovery.prefix_writers > 1 applies only to "
+            "rollout_recovery.target_level='prefix' with "
+            "data_plane.impl='transfer_queue'; elsewhere no writer actor runs. Got "
+            f"prefix_writers={master_config.rollout_recovery.prefix_writers}, "
+            f"target_level={master_config.rollout_recovery.target_level.value!r}, "
+            f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
+        )
+    if snapshots_enabled:
+        if not master_config.checkpointing.enabled:
             raise ValueError(
                 "rollout checkpointing requires checkpointing.enabled=true"
             )
-        if not master_config.checkpointing.get("save_data_plane"):
+        if not master_config.checkpointing.save_data_plane:
             raise ValueError(
                 "rollout checkpointing requires checkpointing.save_data_plane=true"
             )
@@ -1271,10 +1742,13 @@ def setup_single_controller(
                 "rollout checkpointing requires a sampler that explicitly "
                 "supports training-claim ownership"
             )
-        if master_config.checkpointing["save_period"] != 1:
+        if (
+            rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None
+            and master_config.checkpointing.save_period != 1
+        ):
             warnings.warn(
                 "rollout checkpointing is enabled with "
-                f"checkpointing.save_period={master_config.checkpointing['save_period']}; "
+                f"checkpointing.save_period={master_config.checkpointing.save_period}; "
                 "periodic rollout snapshots can only be saved while a matching "
                 "trainer checkpoint exists. Set checkpointing.save_period=1 for "
                 "continuous post-step coverage.",
@@ -1319,28 +1793,32 @@ def setup_single_controller(
                     "Megatron token capture requires policy.generation."
                     "mcore_generation_config.expose_http_server=true"
                 )
-            if router_replay_enabled(master_config.policy):
+            if (
+                router_replay_enabled(master_config.policy)
+                and token_capture_cfg.defer_routed_experts_to_policy
+            ):
                 raise NotImplementedError(
-                    "Megatron token capture does not yet support router replay: "
-                    "the canonical MInf stager does not yet normalize routed experts"
+                    "Megatron token capture does not support "
+                    "token_capture.defer_routed_experts_to_policy yet; MInf "
+                    "routing indices are aligned in the canonical stager"
                 )
 
-        # Fill the derived ledger-hosting fields (see TokenCaptureConfig): a
-        # per-run control-plane bearer token, the process-shared capture
-        # directory used by every Gym worker, and the capture-host backend.
-        token_capture_cfg.generation_backend = generation_config["backend"]
+        # Fill the derived ledger-hosting fields (see TokenCaptureConfig):
+        # a per-run control-plane bearer token,
+        # the capture directory each Gym actor's servers share on its node,
+        # and the capture-host backend.
+        token_capture_cfg.generation_backend = (
+            "dynamo"
+            if dynamo_enabled(generation_config)
+            else generation_config["backend"]
+        )
         if token_capture_cfg.control_auth_token is None:
             # Deferred import: only needed on the capture path.
             import secrets
 
             token_capture_cfg.control_auth_token = secrets.token_hex(32)
         if token_capture_cfg.capture_dir is None:
-            token_capture_cfg.capture_dir = os.path.abspath(
-                os.path.join(
-                    master_config.logger.log_dir or "logs",
-                    "gym_token_capture",
-                )
-            )
+            token_capture_cfg.capture_dir = _default_token_capture_dir()
 
     # Resolved once here so the student workers and the teacher worker group
     # (which deep-copies this config) read the same settings. Absent means the
@@ -1368,7 +1846,10 @@ def setup_single_controller(
     # Checkpointing
     # ==========================
     checkpointer = CheckpointManager(master_config.checkpointing)
-    trainer_checkpoint_path = checkpointer.get_latest_checkpoint_path()
+    # No-op trainer runs start fresh even when training checkpoints already exist.
+    trainer_checkpoint_path = (
+        None if no_op_trainer else checkpointer.get_latest_checkpoint_path()
+    )
     loaded_state = cast(
         Optional[dict[str, Any]],
         checkpointer.load_training_info(trainer_checkpoint_path),
@@ -1401,10 +1882,7 @@ def setup_single_controller(
     restore_mode = rollout_checkpoint_cfg.restore_mode
     recovery_checkpoint_path = trainer_checkpoint_path
     bootstrap_anchor = checkpointer.checkpoint_dir / BOOTSTRAP_DIRNAME
-    needs_bootstrap_identity = (
-        trainer_checkpoint_path is None
-        and rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None
-    )
+    needs_bootstrap_identity = trainer_checkpoint_path is None and snapshots_enabled
     bootstrap_identity = (
         bootstrap_compatibility_identity(master_config)
         if needs_bootstrap_identity
@@ -1422,7 +1900,7 @@ def setup_single_controller(
     snapshot_resolution_started = time.monotonic()
     if (
         trainer_checkpoint_path is not None
-        and rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None
+        and snapshots_enabled
         and restore_mode == "latest"
     ):
         resolved_snapshot = resolve_latest_snapshot(
@@ -1432,7 +1910,7 @@ def setup_single_controller(
             expected_bootstrap_fingerprint=None,
         )
     elif trainer_checkpoint_path is None:
-        if rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None:
+        if snapshots_enabled:
             assert bootstrap_digest is not None
             assert bootstrap_identity is not None
             if bootstrap_anchor.is_dir():
@@ -1448,11 +1926,7 @@ def setup_single_controller(
                         "restore_mode='latest' to recover it or choose a new "
                         "checkpoint_dir. Existing checkpoint state was not modified."
                     )
-        if (
-            rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None
-            and restore_mode == "latest"
-            and bootstrap_anchor.is_dir()
-        ):
+        if snapshots_enabled and restore_mode == "latest" and bootstrap_anchor.is_dir():
             resolved_snapshot = resolve_latest_snapshot(
                 bootstrap_anchor,
                 expected_train_step=0,
@@ -1466,6 +1940,10 @@ def setup_single_controller(
         save_state.sampler_dispatch_index = (
             resolved_snapshot.manifest.sampler_dispatch_index
         )
+        if resolved_snapshot.manifest.next_nemo_gym_task_index is not None:
+            save_state.next_nemo_gym_task_index = (
+                resolved_snapshot.manifest.next_nemo_gym_task_index
+            )
         print(
             f"📦 Selected rollout recovery snapshot: {recovery_checkpoint_path}",
             flush=True,
@@ -1494,6 +1972,14 @@ def setup_single_controller(
     # ==========================
     # TODO: add validate dataset wiring.
     use_nemo_gym = should_use_nemo_gym(master_config)
+    mask_sample_rules = parse_mask_sample_rules(master_config.env)
+    if mask_sample_rules and not use_nemo_gym:
+        # The rules read fields of the NeMo-Gym response; the native rollout
+        # path has none, so they would silently mask nothing.
+        raise ValueError(
+            "env.mask_sample_rules requires the NeMo-Gym rollout path "
+            "(env.should_use_nemo_gym=true)."
+        )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
     if use_nemo_gym and generation_config["backend"] not in ("vllm", "megatron"):
@@ -1567,8 +2053,8 @@ def setup_single_controller(
     # len(dataloader), and the clamp only binds when a run asks for more steps than
     # its data holds. So on that path the trainer is built with the unclamped value,
     # the dataset loads while all three build, and the trainer is rebuilt if the
-    # clamp changed train_iters. Every other path, and every resume, keeps the
-    # original order.
+    # clamp changed train_iters (unless the load beats _TRAINER_BUILD_DATASET_WAIT_S).
+    # Every other path, and every resume, keeps the original order.
     overlap_dataset_load = (
         use_nemo_gym
         and generation_config["backend"] == "vllm"
@@ -1595,16 +2081,26 @@ def setup_single_controller(
     setup_timing_metrics = SetupTimingMetrics()
 
     # Create clusters
-    train_cluster, inference_cluster, teacher_segment_topology = _build_clusters(
-        master_config
-    )
+    if no_op_trainer:
+        # Every node serves generation: there is no trainer to hand GPUs to.
+        train_cluster = None
+        value_cluster = None
+        inference_cluster = _build_inference_only_cluster(master_config)
+        teacher_segment_topology = None
+    else:
+        train_cluster, inference_cluster, value_cluster, teacher_segment_topology = (
+            _build_clusters(master_config)
+        )
+    dedicated_value = value_cluster is not None
     colocated = generation_config["colocated"]["enabled"]
     segment_size = master_config.cluster.segment_size
 
     # Claim constrained training nodes before unconstrained inference or Gym
     # tasks can consume them. This matters when inference topology alignment
     # falls back while the training cluster remains topology-constrained.
-    if not colocated and segment_size is not None:
+    if train_cluster is not None and value_cluster is not None:
+        reserve_disjoint_clusters(train_cluster, value_cluster)
+    elif not colocated and segment_size is not None and train_cluster is not None:
         train_cluster.get_placement_groups()
 
     # Claim teacher placement groups before deferred generation starts NeMo-Gym,
@@ -1619,6 +2115,18 @@ def setup_single_controller(
         )
         setup_timing_metrics.teacher_reservation_time_s = time.perf_counter() - t0
 
+    # NIXL units with storage_unit_placement=inference read the inference
+    # placement groups when TQ bootstraps inside the trainer build, which runs
+    # in parallel with the generation build: reserve them first.
+    from nemo_rl.data_plane.interfaces import backend_config
+
+    if (
+        not colocated
+        and dp_config["backend"] == "nixl"
+        and backend_config(dp_config).storage_unit_placement == "inference"
+    ):
+        inference_cluster.get_placement_groups()
+
     # Storage-unit plan, one Ray node ID per unit (None: units off). Made once,
     # after the train/teacher claims above, and used twice: TQ's bootstrap in
     # the trainer pins SimpleStorageUnits to it, and start_storage_units below
@@ -1628,11 +2136,15 @@ def setup_single_controller(
         start_storage_units,
     )
 
-    clusters_by_name: dict[str, RayVirtualCluster] = {
-        "train": train_cluster,
-        "inference": inference_cluster,
-        **{f"teacher:{name}": c for name, c in teacher_clusters.items()},
-    }
+    clusters_by_name: dict[str, RayVirtualCluster] = {}
+    if train_cluster is not None:
+        clusters_by_name["train"] = train_cluster
+    clusters_by_name["inference"] = inference_cluster
+    if value_cluster is not None:
+        clusters_by_name["value"] = value_cluster
+    clusters_by_name.update(
+        {f"teacher:{name}": c for name, c in teacher_clusters.items()}
+    )
     storage_unit_node_ids = plan_storage_unit_nodes(dp_config, clusters_by_name)
 
     # Create build tasks for generation / trainer / (nemo-gym) workers
@@ -1650,6 +2162,8 @@ def setup_single_controller(
     megatron_port_holders: list[Any] = []
     reserved_http_server_ports = None
     weight_synchronizer: Optional[WeightSynchronizer] = None
+    automodel_grpo_group_multiple = 1
+    ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
     if megatron_backend:
         generation_config["model_name"] = master_config.policy["model_name"]
 
@@ -1658,10 +2172,9 @@ def setup_single_controller(
     ) -> tuple[Any, Optional[TQValue], dict[str, float]]:
         """Build the trainer, then the critic when this is a PPO run.
 
-        Serial, and with the trainer offloaded in between, because both worker
-        groups live on the same training GPUs: leaving the policy resident
-        while the critic loads is what OOMs a tight fit. The trainer comes back
-        to GPU before returning so callers see the same state GRPO leaves them.
+        Shared workers load serially, with the policy offloaded while the critic
+        loads. Dedicated value workers load onto their own cluster and both
+        models remain resident.
 
         Args:
             reserved_http_server_ports: Pre-published OpenAI server ports keyed
@@ -1671,6 +2184,11 @@ def setup_single_controller(
             A tuple of (TQPolicy trainer, TQValue critic or None, per-phase wall
             times keyed as "trainer_time" and "value_time").
         """
+        nonlocal automodel_grpo_group_multiple
+        nonlocal ppo_group_multiple, ppo_min_remaining_groups
+        # Only the no-op trainer runs without a training cluster, and it
+        # never calls this builder.
+        assert train_cluster is not None, "building a trainer needs a train cluster"
         time_metrics: dict[str, float] = {}
         trainer, time_metrics["trainer_time"] = _build_trainer(
             train_cluster,
@@ -1682,28 +2200,71 @@ def setup_single_controller(
             checkpointing=bool(
                 recovery_checkpoint_path is not None
                 or (
-                    master_config.checkpointing["enabled"]
-                    and master_config.checkpointing.get("save_data_plane")
+                    master_config.checkpointing.enabled
+                    and master_config.checkpointing.save_data_plane
                 )
             ),
             storage_unit_node_ids=storage_unit_node_ids,
             reserved_http_server_ports=reserved_http_server_ports,
         )
         if not is_ppo_run(master_config):
+            policy_dp = trainer.sharding_annotations.get_axis_size("data_parallel")
+            validate_grpo_chunk_cap_alignment(master_config, policy_dp)
+            automodel_grpo_group_multiple = resolve_automodel_grpo_chunk_alignment(
+                master_config, policy_dp
+            )
+            automodel = master_config.policy.get("automodel_cfg")
+            if (
+                automodel
+                and automodel["enabled"]
+                and master_config.async_rl.min_groups_for_streaming_train
+                < algo_cfg.num_prompts_per_step
+            ):
+                trainer.run_all_workers_single_data("validate_streaming_moe_aux_loss")
             return trainer, None, time_metrics
 
-        trainer.offload_to_cpu()
+        if not dedicated_value:
+            trainer.offload_to_cpu()
         value, time_metrics["value_time"] = _build_value(
-            train_cluster,
+            value_cluster if value_cluster is not None else train_cluster,
             master_config,
             tokenizer,
+            seed=algo_cfg.seed,
             weights_path=value_weights_path,
             optimizer_path=value_optimizer_path,
         )
-        # Blocks on the critic's async Ray __init__, then parks it on CPU.
-        value.finish_training()
-        trainer.prepare_for_training()
+        # Blocks on the critic's async Ray __init__.
+        ppo_group_multiple, ppo_min_remaining_groups = resolve_ppo_chunk_alignment(
+            master_config,
+            trainer.sharding_annotations.get_axis_size("data_parallel"),
+            value.sharding_annotations.get_axis_size("data_parallel"),
+        )
+        if dedicated_value:
+            value.prepare_for_training()
+        else:
+            value.finish_training()
+            trainer.prepare_for_training()
         return trainer, value, time_metrics
+
+    def _build_no_op_trainer() -> tuple[Any, Optional[TQValue], dict[str, float]]:
+        """Build the simulator's trainer stand-in.
+
+        It bootstraps the TransferQueue controller exactly where TQPolicy would,
+        so the connect-only clients built later find it.
+
+        Returns:
+            A tuple of (NoOpTrainer, None, per-phase wall time keyed "trainer_time").
+        """
+        t0 = time.perf_counter()
+        trainer = NoOpTrainer(
+            dp_cfg=dp_config,
+            storage_unit_node_ids=storage_unit_node_ids,
+        )
+        return trainer, None, {"trainer_time": time.perf_counter() - t0}
+
+    trainer_factory = (
+        _build_no_op_trainer if no_op_trainer else _build_trainer_and_value
+    )
 
     def _build_generation_then_trainer(
         defer_generation_model_load: bool, generation=None
@@ -1784,7 +2345,25 @@ def setup_single_controller(
             "NeMo-Gym. Set env.should_use_nemo_gym=true, or disable the router."
         )
 
+    early_trainer_executor: Optional[ThreadPoolExecutor] = None
+    early_trainer_future = None
+    if (
+        master_config.async_rl.early_trainer_build
+        and overlap_dataset_load
+        and segment_size is not None
+    ):
+        # Built beside the vLLM reserve only once segment_size has the training
+        # placement groups claimed above; otherwise the two could interleave on nodes.
+        # The trainer thread reads this config, so write it before the thread starts.
+        _apply_vllm_generation_config(master_config)
+        early_trainer_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="early-trainer"
+        )
+        early_trainer_future = early_trainer_executor.submit(trainer_factory)
+
     if use_nemo_gym:
+        # Before the Gym build task below reads master_config.env.
+        set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
         if megatron_backend:
             # Megatron serves one frontend per model-parallel group; pre-publish
             # every address so Gym can spread sessions over all of them.
@@ -1812,7 +2391,7 @@ def setup_single_controller(
                 defer_model_load=True,
             )
             defer_generation_model_load = True
-            gym_base_urls = generation.dp_openai_server_base_urls
+            gym_base_urls = generation.client_base_urls
         # Before the Gym task is built, so Gym can be handed the router's single URL.
         # These two statements are the only failable ones related to the port holder's creation.
         try:
@@ -1868,29 +2447,131 @@ def setup_single_controller(
                 tokenizer=tokenizer,
                 processor=processor,
             )
-        build_tasks["trainer"] = _build_trainer_and_value
+        if early_trainer_future is None:
+            build_tasks["trainer"] = trainer_factory
+
+    dataset_agent_names = None
+    loss_fn = ClippedPGLossFn(
+        master_config.loss_fn,
+        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
+        opd_full=opd_module.get_opd_full_config(master_config),
+        seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
+    )
+    _restore_adaptive_loss_state(loss_fn, save_state)
+
+    # The communicator needs only the trainer and generation: start it when both return, beside Gym's last stretch.
+    start_communicator_early = _start_communicator_early(
+        generation_config["backend"],
+        colocated=colocated,
+        has_teachers=bool(teacher_clusters),
+    )
+    tail_lane_secs: dict[str, float] = {}
+    communicator_future: Optional[Future[WeightSynchronizer]] = None
+
+    def _init_communicator() -> WeightSynchronizer:
+        """Refit communicator rendezvous; needs only the trainer and generation.
+
+        Started with the builds, it overlaps them, so its time is printed on its
+        own line rather than as a setup-tail lane.
+        """
+        existing_synchronizer = weight_synchronizer
+        if existing_synchronizer is not None:
+            return existing_synchronizer
+        t0 = time.perf_counter()
+        new_synchronizer: WeightSynchronizer
+        if no_op_trainer:
+            # The engine loads the checkpoint itself, so refit only holds for
+            # the simulated transfer time.
+            assert simulator is not None
+            new_synchronizer = NoOpWeightSynchronizer(
+                refit_time_s=simulator.refit_time_s
+            )
+        else:
+            new_synchronizer = create_weight_synchronizer(
+                policy=trainer,
+                generation=generation,
+                generation_backend=generation_config["backend"],
+                colocated=colocated,
+                train_cluster=train_cluster,
+                inference_cluster=inference_cluster,
+                refit_buffer_size_gb=policy_config.get("refit_buffer_size_gb"),
+                refit_timeout_s=master_config.async_rl.generation_fleet_health.refit_timeout_s,
+            )
+        generation.weight_synchronizer = new_synchronizer
+        new_synchronizer.init_communicator()
+        elapsed = time.perf_counter() - t0
+        setup_timing_metrics.collective_init_time_s = elapsed
+        if start_communicator_early:
+            print(
+                f"  ✓ Refit communicator ready in {elapsed:.1f}s "
+                "(started when the trainer and generation builds returned)",
+                flush=True,
+            )
+        else:
+            tail_lane_secs["refit communicator"] = elapsed
+        return new_synchronizer
 
     # Submit build tasks and get results
     submitted: dict[str, Any] = {}
     nemo_gym_shards = None
     try:
         with ThreadPoolExecutor(max_workers=len(build_tasks)) as executor:
-            submitted = {k: executor.submit(fn) for k, fn in build_tasks.items()}
+            # A Megatron trainer waits for the dataset; see _TRAINER_BUILD_DATASET_WAIT_S.
+            defer_trainer = (
+                overlap_dataset_load
+                and "trainer" in build_tasks
+                and speculative_train_iters is not None
+                and any(iters is not None for iters in speculative_train_iters)
+            )
+            submitted = {
+                k: executor.submit(fn)
+                for k, fn in build_tasks.items()
+                if not (defer_trainer and k == "trainer")
+            }
+            if early_trainer_future is not None:
+                submitted["trainer"] = early_trainer_future
             if preloaded_training_data is not None:
                 dataset, _val_dataset, env_handles, dataloader = preloaded_training_data
             else:
-                # Generation, Gym and the trainer are building; load the dataset
-                # meanwhile. train_iters is not written here: the trainer build is
-                # reading that config.
+                # Generation and Gym build meanwhile; the load does not write train_iters,
+                # which a trainer already building would be reading.
                 t0 = time.perf_counter()
-                dataset, _val_dataset, env_handles, dataloader = _load_training_data()
+                with ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="training-data-load"
+                ) as load_executor:
+                    load_future = load_executor.submit(_load_training_data)
+                    if defer_trainer:
+                        try:
+                            load_future.result(timeout=_TRAINER_BUILD_DATASET_WAIT_S)
+                        except FuturesTimeoutError:
+                            # Slow load: start the trainer on the unclamped count
+                            # (already in the config) and rebuild it below if needed.
+                            pass
+                        else:
+                            # The clamp is known, so the trainer is built once, for it.
+                            _maybe_inject_megatron_train_iters(master_config)
+                            speculative_train_iters = _megatron_train_iters(
+                                master_config
+                            )
+                            print(
+                                f"  ✓ Dataset ready in {time.perf_counter() - t0:.1f}s; "
+                                f"building the trainer for max_num_steps="
+                                f"{algo_cfg.max_num_steps}",
+                                flush=True,
+                            )
+                        submitted["trainer"] = executor.submit(build_tasks["trainer"])
+                    dataset, _val_dataset, env_handles, dataloader = (
+                        load_future.result()
+                    )
                 print(
                     f"  ✓ Dataset and dataloader ready in {time.perf_counter() - t0:.1f}s "
-                    "(overlapped with generation, NeMo-Gym and trainer spin-up)",
+                    "(overlapped with generation and NeMo-Gym spin-up)",
                     flush=True,
                 )
                 final_train_iters = _megatron_train_iters(master_config)
-                if final_train_iters != speculative_train_iters:
+                # The no-op trainer has no scheduler horizon, so a clamp changes
+                # nothing for it; rebuilding would only bootstrap TQ twice.
+                if final_train_iters != speculative_train_iters and not no_op_trainer:
                     # Correct but slow: the speculative trainer has the wrong
                     # scheduler horizon, so it is replaced.
                     print(
@@ -1906,15 +2587,45 @@ def setup_single_controller(
                         stale_value.shutdown()
                     stale_trainer.shutdown()
                     _maybe_inject_megatron_train_iters(master_config)
-                    submitted["trainer"] = executor.submit(_build_trainer_and_value)
+                    # The shared executor has no spare worker for an early trainer.
+                    submitted["trainer"] = (early_trainer_executor or executor).submit(
+                        _build_trainer_and_value
+                    )
+            # After the dataset load, which can clamp max_num_steps.
+            warmup_kwargs = _trainer_warmup_kwargs(
+                master_config, current_step=save_state.current_step
+            )
+            if use_nemo_gym:
+                dataset_agent_names = collect_dataset_agent_names(
+                    {"training": dataset, "validation": _val_dataset}
+                )
             if "generation_trainer" in submitted:
                 generation, trainer, value, time_metrics = submitted[
                     "generation_trainer"
                 ].result()
                 gen_load_time = time_metrics["gen_time"]
             else:
-                generation, gen_load_time = submitted["generation"].result()
-                trainer, value, time_metrics = submitted["trainer"].result()
+                gen_f, trainer_f = submitted["generation"], submitted["trainer"]
+                refs = None
+                if warmup_kwargs is not None:
+                    # Only while generation still loads; otherwise the controller
+                    # runs the warm-up beside the first rollouts.
+                    wait([gen_f, trainer_f], return_when=FIRST_COMPLETED)
+                    if trainer_f.done() and not gen_f.done():
+                        refs = trainer_f.result()[0].start_warmup_first_pass(
+                            loss_fn, **warmup_kwargs
+                        )
+                generation, gen_load_time = gen_f.result()
+                trainer, value, time_metrics = trainer_f.result()
+                if refs is not None:
+                    print(
+                        f"  ✓ Trainer warm-up (rank 0): {ray.get(refs)[0]}", flush=True
+                    )
+                    warmup_kwargs = None  # done; the controller must not run it again
+            if start_communicator_early:
+                communicator_future = _start_on_daemon_thread(
+                    _init_communicator, name="refit-communicator"
+                )
             if megatron_reserved_urls:
                 # Gym initialization needs a live URL that will respond to health checks.
                 # Megatron generation can only respond to health checks once initialized.
@@ -1940,10 +2651,14 @@ def setup_single_controller(
                 setup_timing_metrics.weight_sync_time_s = time.perf_counter() - t0
             if use_nemo_gym:
                 nemo_gym_shards, gym_time = submitted["nemo_gym"].result()
+                route_datasets = {"training": dataset, "validation": _val_dataset}
                 validate_dataset_agent_coverage(
-                    nemo_gym_shards,
-                    {"training": dataset, "validation": _val_dataset},
+                    nemo_gym_shards, route_datasets, agent_names=dataset_agent_names
                 )
+                if not is_ppo_run(master_config) and (
+                    kinds := exclude_infra_policy_kinds(cast(GRPOConfig, algo_cfg))
+                ):
+                    validate_policy_failure_kinds(nemo_gym_shards, kinds)
                 env_handles["nemo_gym"] = cast(EnvironmentInterface, nemo_gym_shards)
                 setup_timing_metrics.nemo_gym_init_time_s = gym_time
     except BaseException:
@@ -1961,6 +2676,8 @@ def setup_single_controller(
             # The frontend ranks adopted (or will never adopt) the held sockets;
             # drop the holders.
             ray.kill(megatron_port_holder)
+        if early_trainer_executor is not None:
+            early_trainer_executor.shutdown(wait=True)
 
     setup_timing_metrics.generation_init_time_s = gen_reserve_time + gen_load_time
 
@@ -1982,6 +2699,7 @@ def setup_single_controller(
             save_state=save_state,
             partition_id=partition_id,
             sampler_name=master_config.async_rl.sampler.name,
+            loss_normalization=master_config.loss_fn.resolved_normalization,
             opd_full_teacher_checkpoints=(
                 opd_module.opd_full_teacher_checkpoints_by_index(master_config)
             ),
@@ -2050,15 +2768,6 @@ def setup_single_controller(
     # partition can race kv_retrieve_meta and kill the controller thread
     # (see TQDataPlaneClient.register_partition).
     token_capture_cfg = master_config.token_capture
-    if (
-        token_capture_cfg.enabled
-        and token_capture_cfg.defer_routed_experts_to_policy
-        and not router_replay_enabled(master_config.policy)
-    ):
-        raise ValueError(
-            "token_capture.defer_routed_experts_to_policy requires "
-            "policy.router_replay.enabled=true"
-        )
     if not restore_data_plane_in_actor:
         _register_single_controller_partitions(
             dp_client,
@@ -2074,6 +2783,22 @@ def setup_single_controller(
             dp_config,
             token_capture_cfg.staging_partition,
             capture_media=capture_media,
+            media_family=media_family,
+            top_logprobs=master_config.policy["generation"]["top_logprobs"],
+            generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+            generation_cut_control_token=token_capture_cfg.control_auth_token,
+            generation_cut_control_timeout_s=token_capture_cfg.control_timeout_s,
+            prefix_write_max_rows=master_config.rollout_recovery.prefix_write_max_rows,
+            prefix_write_max_tokens=(
+                master_config.rollout_recovery.prefix_write_max_tokens
+            ),
+            prefix_writers=master_config.rollout_recovery.prefix_writers,
+            prefix_read_max_rows=master_config.rollout_recovery.prefix_read_max_rows,
+            invalidate_rewritten_history=(
+                token_capture_cfg.forest.invalidate_rewritten_history
+                if token_capture_cfg.forest.enabled
+                else False
+            ),
         )
         if capture_media and media_columns is None:
             raise RuntimeError(
@@ -2082,31 +2807,10 @@ def setup_single_controller(
             )
         generation.set_rollout_weight_version(0)
 
-    if weight_synchronizer is None:
-        t0 = time.perf_counter()
-        weight_synchronizer = create_weight_synchronizer(
-            policy=trainer,
-            generation=generation,
-            generation_backend=generation_config["backend"],
-            colocated=colocated,
-            train_cluster=train_cluster,
-            inference_cluster=inference_cluster,
-            refit_buffer_size_gb=policy_config.get("refit_buffer_size_gb"),
-            refit_timeout_s=master_config.async_rl.generation_fleet_health.refit_timeout_s,
-        )
-        generation.weight_synchronizer = weight_synchronizer
-        weight_synchronizer.init_communicator()
-        setup_timing_metrics.collective_init_time_s = time.perf_counter() - t0
-
     # ==========================
     # Setup Algorithm + Rollout Wiring
     # ==========================
     advantage_estimator = _build_advantage_estimator(master_config)
-    loss_fn = ClippedPGLossFn(
-        master_config.loss_fn,
-        opd_full=opd_module.get_opd_full_config(master_config),
-    )
-    _restore_adaptive_loss_state(loss_fn, save_state)
     value_loss_fn: Optional[LossFunction] = (
         MseValueLossFn(master_config.value_loss_fn)  # type: ignore
         if is_ppo_run(master_config)
@@ -2114,63 +2818,174 @@ def setup_single_controller(
     )
 
     pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
+    # exclude_infra kinds for both payload paths; None for PPO.
+    policy_failure_kinds = exclude_infra_policy_kinds(
+        None if is_ppo_run(master_config) else cast(GRPOConfig, algo_cfg)
+    )
     tq_buffer = TQReplayBuffer(
         dp_client,
         partition_id=partition_id,
         pad_value_dict={"token_ids": pad_id, "input_ids": pad_id},
+        # Captured rows use a separate producer and derive validity in workers.
+        per_token_multimodal_fields=(
+            () if token_capture_cfg.enabled else per_token_multimodal_schema(processor)
+        ),
         include_message_violation_fields=(
             algo_cfg.invalid_tool_call_advantage is not None
             or algo_cfg.malformed_thinking_advantage is not None
         ),
+        policy_failure_kinds=policy_failure_kinds,
         require_routed_experts=router_replay_enabled(policy_config),
         staging_partition_id=(
             token_capture_cfg.staging_partition if token_capture_cfg.enabled else None
         ),
     )
-    finalizer_actors: list[Any] = []
-    if token_capture_cfg.enabled:
-        from nemo_rl.experience.rollout_reassembler_actor import (
-            RolloutReassemblerActorConfig,
-            create_rollout_reassembler_actors,
-        )
 
-        finalizer_actors = create_rollout_reassembler_actors(
-            dp_config,
-            RolloutReassemblerActorConfig(
-                partition_id=partition_id,
-                staging_partition=token_capture_cfg.staging_partition,
-                pad_token_id=pad_id,
-                router_replay_enabled=router_replay_enabled(policy_config),
-                defer_routed_experts_to_policy=token_capture_cfg.defer_routed_experts_to_policy,
-                max_seq_len=_generation_max_seq_len(generation_config),
-                capture_media=capture_media,
-                media_columns=media_columns,
-                effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
-                reward_penalty_config=RewardPenaltyConfig.model_validate(
-                    resolved_reward_penalty_config
+    def _create_finalizers() -> list[Any]:
+        """Rollout reassembler pool; needs the token-capture result, not the communicator."""
+        lane_t0 = time.perf_counter()
+        finalizer_actors: list[Any] = []
+        if token_capture_cfg.enabled:
+            from nemo_rl.experience.rollout_reassembler_actor import (
+                RolloutReassemblerActorConfig,
+                create_rollout_reassembler_actors,
+            )
+
+            # Set by the resolver only when the think-tag penalty is on.
+            thinking_tags = None
+            if master_config.reward_penalties.penalize_malformed_think_tag:
+                assert resolved_reward_penalty_config is not None
+                thinking_tags = resolved_reward_penalty_config["thinking_tags"]
+            finalizer_actors = create_rollout_reassembler_actors(
+                dp_config,
+                RolloutReassemblerActorConfig(
+                    partition_id=partition_id,
+                    staging_partition=token_capture_cfg.staging_partition,
+                    pad_token_id=pad_id,
+                    router_replay_enabled=router_replay_enabled(policy_config),
+                    defer_routed_experts_to_policy=token_capture_cfg.defer_routed_experts_to_policy,
+                    max_seq_len=_generation_max_seq_len(generation_config),
+                    capture_media=capture_media,
+                    media_columns=media_columns,
+                    forest_penalty_scope=(
+                        token_capture_cfg.forest.penalty_scope
+                        if token_capture_cfg.forest.enabled
+                        else None
+                    ),
+                    owner_failure_scope=(
+                        token_capture_cfg.forest.owner_failure_scope
+                        if token_capture_cfg.forest.enabled
+                        else "owner"
+                    ),
+                    mask_uncontinued_roots=(
+                        token_capture_cfg.forest.enabled
+                        and token_capture_cfg.forest.mask_uncontinued_roots
+                    ),
+                    effort_config=_get_effort_config(
+                        cast(GRPOMasterConfig, master_config)
+                    ),
+                    reward_penalty_config=RewardPenaltyConfig.model_validate(
+                        resolved_reward_penalty_config
+                    ),
+                    length_penalty_config=(
+                        master_config.grpo.length_penalty
+                        if master_config.grpo is not None
+                        else None
+                    ),
+                    tokenizer_config=(
+                        policy_config["tokenizer"]
+                        if master_config.reward_penalties.penalize_malformed_think_tag
+                        else None
+                    ),
+                    thinking_tags=thinking_tags,
+                    top_logprobs=master_config.policy["generation"]["top_logprobs"],
+                    stamp_agent_names=(
+                        master_config.grpo is not None
+                        and bool(master_config.grpo.agent_overrides)
+                    ),
                 ),
+                num_workers=token_capture_cfg.num_reassembler_workers,
+            )
+            if restore_data_plane_in_actor:
+                # Actor creation is asynchronous. A Mooncake restore must not start
+                # until every finalizer's process-local TQ client has attached and
+                # registered its checkpoint participant.
+                ray.get([actor.__ray_ready__.remote() for actor in finalizer_actors])
+
+        if finalizer_actors:
+            tail_lane_secs["rollout reassemblers"] = time.perf_counter() - lane_t0
+        return finalizer_actors
+
+    def _create_advantage() -> list[Any]:
+        """Advantage actor pool; needs the estimator and the data plane."""
+        lane_t0 = time.perf_counter()
+        advantage_actors: list[Any] = []
+        if master_config.async_rl.num_advantage_workers > 0:
+            from nemo_rl.algorithms.advantage_actor import create_advantage_actors
+
+            # Same ordering constraint as the finalizers above: these attach their
+            # own TQ clients, so they have to exist before the controller configures
+            # checkpoint participants and before any Mooncake restore.
+            advantage_actors = create_advantage_actors(
+                dp_config,
+                AdvantageStageConfig.from_master_config(master_config),
+                advantage_estimator,
+                num_workers=master_config.async_rl.num_advantage_workers,
+            )
+
+        if advantage_actors:
+            tail_lane_secs["advantage actors"] = time.perf_counter() - lane_t0
+        return advantage_actors
+
+    # The pools and the communicator share no state, so they run together: the setup waits for the slowest, not the sum.
+    # All finish before the rollout manager is built, so the pools exist before any checkpoint participant or restore.
+    tail_started = time.perf_counter()
+    with ThreadPoolExecutor(
+        max_workers=3, thread_name_prefix="setup-tail"
+    ) as tail_executor:
+        finalizer_future = tail_executor.submit(_create_finalizers)
+        advantage_future = tail_executor.submit(_create_advantage)
+        if communicator_future is None:
+            # Not started with the builds: colocated, non-vLLM or OPD-teacher setups.
+            communicator_future = tail_executor.submit(_init_communicator)
+    weight_synchronizer = communicator_future.result()
+    finalizer_actors = finalizer_future.result()
+    advantage_actors = advantage_future.result()
+    if tail_lane_secs:
+        print(
+            "  ✓ Setup tail: "
+            + ", ".join(f"{name} {secs:.1f}s" for name, secs in tail_lane_secs.items())
+            + f" (concurrent; the tail waited {time.perf_counter() - tail_started:.1f}s)",
+            flush=True,
+        )
+    if token_capture_cfg.forest.enabled:
+        # Padding or borrowed inputs may appear in any step. Validate the loaded
+        # models before admitting rollouts, even if the first batch needs neither.
+        ray.get(
+            trainer.worker_group.run_all_workers_single_data(
+                "configure_forest_router_padding"
+            )
+        )
+        if value is not None:
+            ray.get(
+                value.worker_group.run_all_workers_single_data(
+                    "configure_forest_router_padding"
+                )
+            )
+    forest_row_multiple = (
+        forest_execution_row_multiple(
+            master_config,
+            algo_cfg,
+            policy_dp=trainer.sharding_annotations.get_axis_size("data_parallel"),
+            value_dp=(
+                None
+                if value is None
+                else value.sharding_annotations.get_axis_size("data_parallel")
             ),
-            num_workers=token_capture_cfg.num_reassembler_workers,
         )
-        if restore_data_plane_in_actor:
-            # Actor creation is asynchronous. A Mooncake restore must not start
-            # until every finalizer's process-local TQ client has attached and
-            # registered its checkpoint participant.
-            ray.get([actor.__ray_ready__.remote() for actor in finalizer_actors])
-
-    advantage_actors: list[Any] = []
-    if master_config.async_rl.num_advantage_workers > 0:
-        from nemo_rl.algorithms.advantage_actor import create_advantage_actors
-
-        # Same ordering constraint as the finalizers above: these attach their
-        # own TQ clients, so they have to exist before the controller configures
-        # checkpoint participants and before any Mooncake restore.
-        advantage_actors = create_advantage_actors(
-            dp_config,
-            AdvantageStageConfig.from_master_config(master_config),
-            advantage_estimator,
-            num_workers=master_config.async_rl.num_advantage_workers,
-        )
+        if token_capture_cfg.forest.enabled
+        else 1
+    )
     rollout_manager = RolloutManager(
         tokenizer=tokenizer,
         task_to_env=env_handles,
@@ -2182,11 +2997,18 @@ def setup_single_controller(
         generation_config=generation_config,
         use_nemo_gym=use_nemo_gym,
         mask_env_flagged_samples=should_mask_flagged_samples(master_config.env),
+        mask_sample_rules=mask_sample_rules,
+        policy_failure_kinds=policy_failure_kinds,
         log_full_result_tables=should_log_nemo_gym_full_result_tables(
             wandb_enabled=master_config.logger.wandb_enabled,
             wandb_config=master_config.logger.wandb,
         ),
         reward_penalty_config=resolved_reward_penalty_config,
+        length_penalty_config=(
+            master_config.grpo.length_penalty
+            if master_config.grpo is not None
+            else None
+        ),
         tq_buffer=tq_buffer,
         timeouts=RolloutTimeouts(
             rollout_s=master_config.async_rl.rollout_failure.nemo_gym.rollout_timeout_s,
@@ -2194,7 +3016,16 @@ def setup_single_controller(
             env_s=master_config.async_rl.rollout_failure.native.env_timeout_s,
         ),
         retry_policy=_build_retry_policy(master_config),
+        forest_training=token_capture_cfg.forest.enabled,
         effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
+        filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,
+        # The advantage stage's participation knobs; None on PPO, which has no group baseline.
+        masked_reward_policy=(
+            None
+            if is_ppo_run(master_config)
+            else cast(GRPOConfig, algo_cfg).masked_reward_policy
+        ),
+        overlong_filtering=algo_cfg.overlong_filtering,
     )
 
     # Print setup timing metrics
@@ -2202,6 +3033,23 @@ def setup_single_controller(
     setup_timing_metrics.total_setup_time_s = total_setup_time
     setup_timing_metrics.other_setup_time_s = total_setup_time - worker_setup_time
     print_setup_timing_summary(setup_timing_metrics)
+
+    # None on a GRPO run: validation already rejected a value block without ppo.
+    privilege_cfg = (
+        master_config.value.get("privileged_value")
+        if master_config.value is not None
+        else None
+    )
+    privilege_store = (
+        PrivilegePrefixStore(tokenizer, privilege_cfg)
+        if isinstance(privilege_cfg, PrivilegedValueConfig)
+        else None
+    )
+
+    if master_config.async_rl.refit_actor.enabled:
+        weight_synchronizer = _move_synchronizer_to_refit_actor(
+            weight_synchronizer, generation
+        )
 
     # Build actor args and return
     actor_args = SingleControllerActorArgs(
@@ -2224,6 +3072,7 @@ def setup_single_controller(
         partition_includes_multimodal_fields=processor is not None,
         bootstrap_identity=bootstrap_identity,
         rollout_checkpoint_load_metrics=rollout_checkpoint_load_metrics,
+        restored_from_rollout_snapshot=resolved_snapshot is not None,
         finalizer_actors=finalizer_actors,
         storage_units=storage_units,
         advantage_actors=advantage_actors,
@@ -2231,8 +3080,15 @@ def setup_single_controller(
         generation_router=generation_router,
         teacher_worker_groups=teacher_worker_groups,
         alias_to_group_alias=alias_to_group_alias,
+        trainer_warmup_kwargs=warmup_kwargs,
+        automodel_grpo_group_multiple=automodel_grpo_group_multiple,
         # PPO extras
         value_handle=value,
         value_loss_fn=value_loss_fn,
+        simulator=simulator,
+        ppo_group_multiple=ppo_group_multiple,
+        ppo_min_remaining_groups=ppo_min_remaining_groups,
+        forest_step_row_multiple=forest_row_multiple,
+        privilege_store=privilege_store,
     )
     return actor_args, setup_timing_metrics

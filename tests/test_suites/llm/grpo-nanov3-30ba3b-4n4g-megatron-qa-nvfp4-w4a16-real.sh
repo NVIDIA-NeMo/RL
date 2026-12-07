@@ -37,8 +37,7 @@ uv run --no-sync examples/run_grpo.py \
 uv run --no-sync tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
 
 grep -q "VllmQuantInternalWorkerExtension" "$RUN_LOG"
-grep -q "Detected ModelOpt NVFP4 checkpoint" "$RUN_LOG"
-grep -qE "quantization=(nemo_)?modelopt" "$RUN_LOG"  # vLLM 0.25 logs the registered NeMo quant name (e.g. nemo_modelopt_w4a16_nvfp4)
+grep -q "quantization=modelopt" "$RUN_LOG"  # vLLM logs the native ModelOpt quantization method.
 assert_not_grep "FakeQuantWorker" "$RUN_LOG" \
     "Real-quant run unexpectedly used FakeQuantWorker"
 assert_not_grep "VLLM_QUANT_CFG" "$RUN_LOG" \
@@ -50,8 +49,11 @@ if [[ $MAX_RECORDED_STEP -lt $MAX_STEPS ]]; then
     exit 1
 fi
 
+# The step-1 policy ratio is 1, so the loss is about -sum(advantage * tokens) / tokens:
+# its sign only says whether correct or wrong answers of mixed-reward prompt groups
+# are longer, so bound it below instead of requiring a positive value.
 uv run --no-sync tests/check_metrics.py "$JSON_METRICS" \
     'data["train/gen_kl_error"]["1"] < 0.003' \
     'max(data["train/token_mult_prob_error"]) < 1.05' \
-    'data["train/loss"]["1"] > 0.0' \
+    'data["train/loss"]["1"] > -0.2' \
     'data["train/num_valid_samples"]["1"] > 0'

@@ -36,9 +36,11 @@ from nemo_rl.telemetry.host_memory import (
     register_worker_group_placement,
 )
 from nemo_rl.telemetry.vocabulary import WORKER_GROUP_ENV
+from nemo_rl.utils.nsys import set_worker_gpu_metrics_device, worker_gpu_metrics_flag
 from nemo_rl.utils.venvs import (
     add_hf_modules_cache_to_pythonpath,
     create_local_venv_on_each_node,
+    driver_env_for_workers,
 )
 
 
@@ -64,6 +66,28 @@ def _log_gpu_state_on_bundle(label: str, local_rank: int) -> None:
     )
 
 
+def _share_arguments(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Put each top-level argument in the object store once and return ObjectRefs in its place.
+
+    Every initializer then gets a small ObjectRef instead of its own pickled copy (the tokenizer is megabytes and
+    slow to pickle). Ray resolves top-level ObjectRef arguments before an actor's ``__init__`` runs, so the
+    receiving code sees the original values, and it keeps each object alive until those actors are created, so the
+    refs need not be kept. ``ray.put`` pickles inside Ray, so an actor handle in an argument (the ``RayQueue``) is
+    still freed normally.
+    """
+
+    def share(value: Any) -> Any:
+        # ray.put rejects an ObjectRef; pass it as before and Ray resolves it.
+        return value if isinstance(value, ray.ObjectRef) else ray.put(value)
+
+    return (
+        tuple(share(value) for value in args),
+        {key: share(value) for key, value in kwargs.items()},
+    )
+
+
 def _check_dp_leader_worker_indices(
     requested: list[int], tied_group_leaders: list[int]
 ) -> None:
@@ -84,10 +108,11 @@ def _check_dp_leader_worker_indices(
 
 def _get_initializer_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
     """Build the environment needed to unpickle worker constructor arguments."""
+    driver_env = driver_env_for_workers()
     initializer_env_vars = {
-        key: env_vars[key] if key in env_vars else os.environ[key]
+        key: env_vars[key] if key in env_vars else driver_env[key]
         for key in ("HF_HOME", "HF_MODULES_CACHE", "PYTHONPATH")
-        if key in env_vars or key in os.environ
+        if key in env_vars or key in driver_env
     }
 
     return add_hf_modules_cache_to_pythonpath(initializer_env_vars)
@@ -202,6 +227,7 @@ class RayWorkerBuilder:
             num_gpus: int,
             bundle_indices: Optional[tuple] = None,
             num_gpus_per_node: Optional[int] = None,
+            sample_gpu_metrics: bool = False,
             **extra_options: Optional[dict[str, Any]],
         ):
             """Create a Ray worker with the specified configuration.
@@ -224,6 +250,9 @@ class RayWorkerBuilder:
                     for example when assigning ports to model-parallel engines that
                     span more than one node. None when the caller does not supply
                     cluster topology.
+                sample_gpu_metrics: Whether this worker's group samples nsys GPU metrics
+                    (RayVirtualCluster.claim_gpu_metrics); with NRL_NSYS_EXTRA_OPTIONS
+                    {"gpu-metrics-devices": "worker"} the worker then samples its own GPU.
                 extra_options: Additional options to pass to the Ray actor (may be overridden by actor's configure_worker(...) method)
 
             Returns:
@@ -273,6 +302,14 @@ class RayWorkerBuilder:
                 # Apply initialization parameters
                 if init_kwargs:
                     worker_kwargs.update(init_kwargs)
+
+            # nsys GPU metrics with NRL_NSYS_EXTRA_OPTIONS {"gpu-metrics-devices": "worker"}:
+            # the worker samples its bundle's GPU if its group was chosen and it holds a GPU.
+            nsight_config = options.get("runtime_env", {}).get("nsight")
+            if sample_gpu_metrics and num_gpus > 0 and isinstance(nsight_config, dict):
+                set_worker_gpu_metrics_device(
+                    nsight_config, placement_group, placement_group_bundle_index
+                )
 
             # Create options for Ray actor
             options["scheduling_strategy"] = PlacementGroupSchedulingStrategy(
@@ -400,6 +437,7 @@ class RayWorkerGroup:
         sharding_annotations: Optional[NamedSharding] = None,
         env_vars: dict[str, str] = {},
         dp_leader_worker_indices: Optional[list[int]] = None,
+        nsys_gpu_metrics_on_shared_gpu: bool = True,
     ):
         """Initialize a group of distributed Ray workers.
 
@@ -422,6 +460,9 @@ class RayWorkerGroup:
                                a replica is several engines (context + generation)
                                and counting tied groups would overcount DP. Must be a
                                subset of the tied group leaders, in ascending order.
+            nsys_gpu_metrics_on_shared_gpu: False for a generation group: on GPUs it
+                               shares with training worker groups it leaves the nsys
+                               GPU metrics to them (RayVirtualCluster.claim_gpu_metrics).
         """
         self._workers: list[ray.actor.ActorHandle] = []
         self._worker_metadata: list[dict[str, Any]] = []
@@ -488,11 +529,18 @@ class RayWorkerGroup:
                     # The first element is the PG index (node_idx in the context of tied workers)
                     bundle_indices_list.append((i, [bundle_idx]))
 
+        # Only one process can sample a GPU's nsys metrics: the cluster picks one group.
+        sample_gpu_metrics = worker_gpu_metrics_flag() is not None and (
+            self.cluster.claim_gpu_metrics(
+                name_prefix, yields_shared_gpu=not nsys_gpu_metrics_on_shared_gpu
+            )
+        )
         # Create workers based on the bundle_indices_list
         self._create_workers_from_bundle_indices(
             remote_worker_builder,
             bundle_indices_list,
             env_vars=env_vars,
+            sample_gpu_metrics=sample_gpu_metrics,
         )
 
         if dp_leader_worker_indices is not None:
@@ -515,6 +563,7 @@ class RayWorkerGroup:
         remote_worker_builder: RayWorkerBuilder,
         bundle_indices_list: list[tuple[int, list[int]]],
         env_vars: dict[str, str] = {},
+        sample_gpu_metrics: bool = False,
     ) -> None:
         """Create workers based on explicit bundle indices for tied worker groups.
 
@@ -524,6 +573,8 @@ class RayWorkerGroup:
             bundle_indices_list: List of (node_idx, local_bundle_indices) tuples, where each tuple
                                 specifies a tied group with its node and local bundle indices. If the local_bundle_indices
                                 spans multiple nodes, the node_idx will be the first node's index in the tied group.
+
+            sample_gpu_metrics: whether the group's workers sample nsys GPU metrics (RayWorkerGroup.__init__).
         """
         self.master_address, self.master_port = (
             self.cluster.get_master_address_and_port()
@@ -533,6 +584,10 @@ class RayWorkerGroup:
         for k, v in os.environ.items():
             if k not in env_vars:
                 env_vars[k] = v
+
+        # Excluded names must retain their worker-local values.
+        for key in os.environ.get("NRL_WORKER_ENV_EXCLUDE", "").split(","):
+            env_vars.pop(key.strip(), None)
 
         # Get the python environment for the actor
         actor_python_env = get_actor_python_env(
@@ -593,6 +648,10 @@ class RayWorkerGroup:
         if initializer_env_vars:
             initializer_runtime_env["env_vars"] = initializer_env_vars
         self._initializer_pool: dict[int, ray.actor.ActorHandle] = {}
+        # Put in the object store once for all initializers instead of pickled once per initializer.
+        initializer_args, initializer_kwargs = _share_arguments(
+            remote_worker_builder.args, remote_worker_builder.kwargs
+        )
         for pg_idx in unique_pg_indices:
             # num_cpus=0 so the initializer doesn't consume a CPU slot — it
             # sits idle after creating workers and only exists for GC lifetime.
@@ -602,8 +661,8 @@ class RayWorkerGroup:
                     runtime_env=initializer_runtime_env,
                 ).remote(
                     remote_worker_builder.ray_actor_class_fqn,
-                    *remote_worker_builder.args,
-                    **remote_worker_builder.kwargs,
+                    *initializer_args,
+                    **initializer_kwargs,
                 )
             )
 
@@ -686,6 +745,7 @@ class RayWorkerGroup:
                     num_gpus,
                     worker_bundle_indices,
                     num_gpus_per_node=self.cluster.num_gpus_per_node,
+                    sample_gpu_metrics=sample_gpu_metrics,
                     **extra_options,
                 )
 
@@ -702,6 +762,7 @@ class RayWorkerGroup:
                     "bundle_idx": bundle_idx,
                     "num_gpus": num_gpus,
                     "worker_bundle_indices": worker_bundle_indices,
+                    "sample_gpu_metrics": sample_gpu_metrics,
                     "extra_options": extra_options,
                 }
                 worker_futures.append(worker_future)
@@ -871,6 +932,7 @@ class RayWorkerGroup:
                 spec["num_gpus"],
                 spec["worker_bundle_indices"],
                 num_gpus_per_node=self.cluster.num_gpus_per_node,
+                sample_gpu_metrics=spec["sample_gpu_metrics"],
                 **extra_options,
             )
         )

@@ -17,17 +17,20 @@ These run in the default L0 suite. Keep this module free of heavy imports
 (e.g. vllm) so the fast detector tests are not gated behind the nemo_gym extra.
 """
 
+import asyncio
 import copy
 import json
 import os
 import sys
 import types
+import warnings
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
-from omegaconf import DictConfig
+import ray.exceptions
+from omegaconf import DictConfig, OmegaConf
 
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
@@ -38,12 +41,18 @@ from nemo_rl.environments.nemo_gym import (
     build_nemo_gym_config,
     get_nemo_gym_uv_cache_dir,
     get_nemo_gym_venv_dir,
+    set_nemo_gym_log_dir,
     setup_nemo_gym_config,
     spinup_nemo_gym_actor,
 )
+from nemo_rl.environments.nemo_gym_multi_harness import (
+    EnvironmentServerInfo,
+    parse_multi_harness,
+    resolve_multi_harness,
+)
 
 
-@pytest.mark.parametrize("backend", ["vllm", "dynamo", "megatron", "trtllm"])
+@pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
 def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
     generation = {
         "backend": backend,
@@ -53,14 +62,13 @@ def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
         "stop_strings": ["stop"],
         "stop_token_ids": [1],
     }
-    config = SimpleNamespace(policy={"generation": generation})
+    config = SimpleNamespace(policy={"generation": generation}, data={})
 
     setup_nemo_gym_config(config, tokenizer=None)
 
-    is_vllm_like = backend in ("vllm", "dynamo")
     assert generation["vllm_cfg"] == {
-        "async_engine": is_vllm_like,
-        "expose_http_server": is_vllm_like,
+        "async_engine": backend == "vllm",
+        "expose_http_server": backend == "vllm",
     }
     assert generation["mcore_generation_config"] == {
         "expose_http_server": backend == "megatron"
@@ -74,10 +82,46 @@ def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
 
 
 def test_setup_nemo_gym_config_rejects_unsupported_backend() -> None:
-    config = SimpleNamespace(policy={"generation": {"backend": "unsupported"}})
+    config = SimpleNamespace(policy={"generation": {"backend": "unsupported"}}, data={})
 
     with pytest.raises(ValueError, match="got 'unsupported'"):
         setup_nemo_gym_config(config, tokenizer=None)
+
+
+@pytest.mark.parametrize("capture_enabled", [False, True])
+@pytest.mark.parametrize("tile_cap", [0, 4])
+@pytest.mark.parametrize(
+    "section,as_list",
+    [
+        ("default", False),
+        ("train", False),
+        ("train", True),
+        ("validation", False),
+        ("validation", True),
+    ],
+)
+def test_setup_nemo_gym_config_rejects_image_tile_cap_before_worker_setup(
+    section: str, as_list: bool, tile_cap: int, capture_enabled: bool
+) -> None:
+    dataset = {"image_max_num_tiles": tile_cap}
+    config = SimpleNamespace(
+        data={section: [{}, dataset] if as_list else dataset},
+        token_capture={"enabled": capture_enabled},
+        policy={"generation": {"backend": "vllm", "vllm_cfg": {}}},
+    )
+    with pytest.raises(ValueError, match="image_max_num_tiles is not supported"):
+        setup_nemo_gym_config(config, tokenizer=None)
+    assert config.policy["generation"] == {"backend": "vllm", "vllm_cfg": {}}
+
+
+@pytest.mark.parametrize("tile_option", [{}, {"image_max_num_tiles": None}])
+def test_setup_nemo_gym_config_allows_unset_image_tile_cap(tile_option: dict) -> None:
+    config = SimpleNamespace(
+        data={"default": tile_option, "train": [tile_option], "validation": None},
+        policy={"generation": {"backend": "vllm", "vllm_cfg": {}}},
+    )
+    setup_nemo_gym_config(config, tokenizer=None)
+    assert config.policy["generation"]["vllm_cfg"]["expose_http_server"] is True
 
 
 @pytest.mark.parametrize(
@@ -169,6 +213,52 @@ def test_get_nemo_gym_uv_cache_dir_uses_uv_inside_container(monkeypatch):
     assert get_nemo_gym_uv_cache_dir() == "/root/.cache/uv"
 
 
+def test_set_nemo_gym_log_dir_resolves_the_run_log_dir_on_the_driver(
+    tmp_path, monkeypatch
+):
+    """A relative log dir is made absolute here, not by the Gym actor's cwd."""
+    monkeypatch.chdir(tmp_path)
+    env_config = {"should_use_nemo_gym": True}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        set_nemo_gym_log_dir(env_config, os.path.join("logs", "exp_001"))
+
+    assert env_config["nemo_gym"] == {
+        "nemo_gym_log_dir": str(tmp_path / "logs" / "exp_001" / "nemo_gym")
+    }
+
+
+def test_set_nemo_gym_log_dir_replaces_a_configured_dir_with_a_warning(tmp_path):
+    env_config = {
+        "nemo_gym": {"nemo_gym_log_dir": "logs/nemo_gym", "config_paths": ["a.yaml"]}
+    }
+
+    with pytest.warns(UserWarning) as record:
+        set_nemo_gym_log_dir(env_config, str(tmp_path / "exp_001"))
+
+    assert env_config["nemo_gym"] == {
+        "nemo_gym_log_dir": str(tmp_path / "exp_001" / "nemo_gym"),
+        "config_paths": ["a.yaml"],
+    }
+    assert [str(warning.message) for warning in record] == [
+        "Config value env.nemo_gym.nemo_gym_log_dir='logs/nemo_gym' is overridden; "
+        f"using {str(tmp_path / 'exp_001' / 'nemo_gym')!r} "
+        "(NeMo Gym server logs always go under this run's log directory)."
+    ]
+
+
+def test_set_nemo_gym_log_dir_is_silent_when_already_pointing_there(tmp_path):
+    gym_log_dir = str(tmp_path / "exp_001" / "nemo_gym")
+    env_config = {"nemo_gym": {"nemo_gym_log_dir": gym_log_dir}}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        set_nemo_gym_log_dir(env_config, str(tmp_path / "exp_001"))
+
+    assert env_config["nemo_gym"] == {"nemo_gym_log_dir": gym_log_dir}
+
+
 # The factory only forwards the tokenizer to the actors, so a sentinel is
 # enough to check it reached every one of them.
 _TOKENIZER = MagicMock(name="tokenizer")
@@ -198,9 +288,20 @@ def detected_uv_dirs(monkeypatch):
     )
 
 
-def test_build_nemo_gym_config_splits_nemo_rl_keys(detected_uv_dirs):
+@pytest.mark.parametrize(
+    "truncate_noncontiguous_episodes",
+    [None, False, True],
+    ids=["absent", "disabled", "enabled"],
+)
+def test_build_nemo_gym_config_splits_nemo_rl_keys(
+    detected_uv_dirs, truncate_noncontiguous_episodes
+):
     """NeMo-RL-only knobs become top-level fields; the rest is Gym's global config."""
     env_configs = _env_configs()
+    if truncate_noncontiguous_episodes is not None:
+        env_configs["nemo_gym"]["truncate_noncontiguous_episodes"] = (
+            truncate_noncontiguous_episodes
+        )
     env_configs_before = copy.deepcopy(env_configs)
 
     cfg = build_nemo_gym_config(
@@ -209,12 +310,16 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(detected_uv_dirs):
         model_name="test-model",
         enable_router_replay=False,
         use_fastokens=False,
+        turn_checkpointing_enabled=False,
     )
 
     assert cfg["model_name"] == "test-model"
     assert cfg["base_urls"] == ["http://vllm-0"]
     assert cfg["invalid_tool_call_patterns"] == ["bad_call"]
     assert cfg["thinking_tags"] == ["<think>"]
+    assert cfg["truncate_noncontiguous_episodes"] is (
+        truncate_noncontiguous_episodes is True
+    )
     assert cfg["tokenizer_config"] == {"name": "test-tokenizer"}
     assert cfg["pad_dynamic_image_shapes"] is True
     assert cfg["initial_global_config_dict"] == {
@@ -225,6 +330,35 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(detected_uv_dirs):
     }
     # The caller's master_config.env must survive untouched.
     assert env_configs == env_configs_before
+
+
+@pytest.mark.parametrize(
+    ("rules", "expected"),
+    [
+        (None, ()),
+        (
+            [{"field": "response.metadata.ng_termination_reason", "equals": "x"}],
+            ("response.metadata.ng_termination_reason",),
+        ),
+    ],
+)
+def test_build_nemo_gym_config_carries_the_mask_rule_fields(
+    detected_uv_dirs, rules, expected
+):
+    env_configs = _env_configs()
+    if rules is not None:
+        env_configs["mask_sample_rules"] = rules
+
+    cfg = build_nemo_gym_config(
+        env_configs,
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+    assert cfg["mask_sample_rule_fields"] == expected
 
 
 @pytest.mark.parametrize(
@@ -245,6 +379,7 @@ def test_build_nemo_gym_config_uv_dirs(detected_uv_dirs, configured, expected):
         model_name="test-model",
         enable_router_replay=False,
         use_fastokens=False,
+        turn_checkpointing_enabled=False,
     )
     global_config = cfg["initial_global_config_dict"]
     assert (global_config["uv_cache_dir"], global_config["uv_venv_dir"]) == expected
@@ -273,6 +408,7 @@ def test_build_nemo_gym_config_moves_external_service_readiness_to_actor_field(
         model_name="test-model",
         enable_router_replay=False,
         use_fastokens=False,
+        turn_checkpointing_enabled=False,
     )
 
     readiness = cfg["external_service_readiness"]
@@ -303,6 +439,7 @@ def test_build_nemo_gym_config_rejects_invalid_external_service_readiness(
             model_name="test-model",
             enable_router_replay=False,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
         )
 
 
@@ -312,17 +449,25 @@ def _stub_gym_spinup(run_helper):
     cli = types.ModuleType("nemo_gym.cli")
     cli.GlobalConfigDictParserConfig = MagicMock
     cli.RunHelper = lambda: run_helper
+    config = types.ModuleType("nemo_gym.config")
+    config.MODEL_CALL_SAMPLING_BLOCK = "model_call_sampling"
+    # Gym keeps the head server on the port RL picked (5000 below).
+    global_config = types.ModuleType("nemo_gym.global_config")
+    global_config.get_global_config_dict = lambda: {"head_server": {"port": 5000}}
     rollout_collection = types.ModuleType("nemo_gym.rollout_collection")
     rollout_collection.RolloutCollectionHelper = MagicMock
     server_utils = types.ModuleType("nemo_gym.server_utils")
     server_utils.HEAD_SERVER_KEY_NAME = "head_server"
     server_utils.BaseServerConfig = MagicMock
+    server_utils.ServerClient = MagicMock
     with (
         patch.dict(
             sys.modules,
             {
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
+                "nemo_gym.config": config,
+                "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,
                 "nemo_gym.server_utils": server_utils,
             },
@@ -333,6 +478,58 @@ def _stub_gym_spinup(run_helper):
     ):
         mock_ray.get_runtime_context.return_value.gcs_address = "10.0.0.1:6379"
         yield
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("forest_training", [False, True])
+@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo"])
+def test_spinup_passes_parent_resolution_to_gym(
+    forest_training, generation_backend, tmp_path, monkeypatch
+):
+    from nemo_gym.token_id_capture.config import TokenIdCaptureConfig
+
+    monkeypatch.setenv("NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN", "test-control")
+    cls = nemo_gym_mod.NemoGym.__ray_metadata__.modified_class
+    actor = cls.__new__(cls)
+    actor.__init__(
+        {
+            "model_name": "test-model",
+            "base_urls": [],
+            "initial_global_config_dict": {},
+            "token_capture": {
+                "enabled": True,
+                "forest": {
+                    "enabled": forest_training,
+                    "selection_policy": "returned_history",
+                    "max_rows_per_rollout": None,
+                },
+                "generation_backend": generation_backend,
+                "capture_dir": str(tmp_path),
+                "control_auth_token": "test-control",
+            },
+        }
+    )
+    run_helper = MagicMock()
+    run_helper.start.side_effect = RuntimeError("stop before server startup")
+    with (
+        _stub_gym_spinup(run_helper),
+        pytest.raises(RuntimeError, match="stop before server startup"),
+    ):
+        actor._spinup()
+    config = run_helper.start.call_args.kwargs[
+        "global_config_dict_parser_config"
+    ].initial_global_config_dict
+    capture = TokenIdCaptureConfig.model_validate(dict(config)).token_id_capture
+    assert capture.parent_resolution == (
+        "source_history" if forest_training else "fingerprint"
+    )
+    assert "framework_owned_context" not in config["token_id_capture"]
+
+    expected_system_suffix = forest_training and generation_backend == "vllm"
+    assert capture.allow_system_suffix is expected_system_suffix
+    assert (
+        "allow_system_suffix" in config["token_id_capture"]
+    ) is expected_system_suffix
 
 
 def test_spinup_stops_local_gym_servers_when_external_services_time_out():
@@ -382,30 +579,125 @@ def test_spinup_stops_local_gym_servers_when_external_services_time_out():
     calls.wait.assert_called_once_with(readiness)
 
 
-def test_build_nemo_gym_config_moves_port_range_to_actor_fields(detected_uv_dirs):
+@pytest.mark.parametrize("truncate_noncontiguous_episodes", [False, True])
+def test_build_nemo_gym_config_moves_port_range_to_actor_fields(
+    detected_uv_dirs, truncate_noncontiguous_episodes
+):
     cfg = build_nemo_gym_config(
-        _env_configs(port_range_low=6000, port_range_high=6999),
+        _env_configs(
+            port_range_low=6000,
+            port_range_high=6999,
+            truncate_noncontiguous_episodes=truncate_noncontiguous_episodes,
+        ),
         base_urls=[],
         model_name="test-model",
         enable_router_replay=False,
         use_fastokens=False,
+        turn_checkpointing_enabled=False,
     )
 
     assert (cfg["port_range_low"], cfg["port_range_high"]) == (6000, 6999)
     assert "port_range_low" not in cfg["initial_global_config_dict"]
     assert "port_range_high" not in cfg["initial_global_config_dict"]
+    assert cfg["truncate_noncontiguous_episodes"] is truncate_noncontiguous_episodes
+    assert "truncate_noncontiguous_episodes" not in cfg["initial_global_config_dict"]
 
 
-def test_build_nemo_gym_config_router_replay_off_uses_default_dtype(detected_uv_dirs):
+@pytest.mark.parametrize("truncate_noncontiguous_episodes", [False, True])
+@pytest.mark.parametrize("valid_shards", [False, True])
+def test_truncation_preserves_shard_setup_validation(
+    detected_uv_dirs, truncate_noncontiguous_episodes, valid_shards
+):
+    env_configs = _env_configs(
+        truncate_noncontiguous_episodes=truncate_noncontiguous_episodes,
+        shards=[{"name": "math", "config_paths": ["math.yaml"]}],
+    )
+    if valid_shards:
+        env_configs["nemo_gym"].pop("config_paths")
+    original = copy.deepcopy(env_configs)
+    error = (
+        "entrypoint dispatches rollouts to one actor handle"
+        if valid_shards
+        else "cannot be combined with 'shards'"
+    )
+    with (
+        patch.object(nemo_gym_mod, "NemoGym") as mock_actor,
+        patch.object(nemo_gym_mod, "make_actor_runtime_env") as mock_runtime_env,
+        pytest.raises(nemo_gym_mod.ShardConfigError, match=error),
+    ):
+        spinup_nemo_gym_actor(
+            env_configs,
+            base_urls=[],
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=False,
+        )
+    mock_actor.options.assert_not_called()
+    mock_runtime_env.assert_not_called()
+    assert env_configs == original
+
+
+@pytest.mark.parametrize(
+    "token_capture", [None, {"enabled": True, "capture_dir": "/capture"}]
+)
+def test_build_nemo_gym_config_router_replay_off_uses_default_dtype(
+    detected_uv_dirs, token_capture
+):
     cfg = build_nemo_gym_config(
         _env_configs(),
         base_urls=[],
         model_name="test-model",
         enable_router_replay=False,
         use_fastokens=False,
+        token_capture=token_capture,
+        turn_checkpointing_enabled=False,
     )
     assert cfg["require_routed_experts"] is False
     assert cfg["routed_experts_dtype"] == "int16"
+    assert cfg["truncate_noncontiguous_episodes"] is False
+    expected_capture = (
+        {
+            **token_capture,
+            "capture_dir": "/capture/gym-instances/nemo_gym/replica-0",
+            "capture_root": "/capture",
+        }
+        if token_capture is not None
+        else None
+    )
+    assert cfg["token_capture"] == expected_capture
+
+
+@pytest.mark.parametrize("capture_enabled", [False, True])
+def test_spinup_nemo_gym_truncation_token_capture_guard(
+    detected_uv_dirs, capture_enabled
+):
+    token_capture = {"enabled": capture_enabled}
+    kwargs = dict(
+        env_configs=_env_configs(truncate_noncontiguous_episodes=True),
+        base_urls=[],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+        token_capture=token_capture,
+    )
+    if not capture_enabled:
+        cfg = build_nemo_gym_config(**kwargs)
+        assert cfg["truncate_noncontiguous_episodes"] is True
+        assert cfg["token_capture"] == token_capture
+        return
+
+    with (
+        patch.object(nemo_gym_mod, "NemoGym") as mock_cls,
+        patch.object(nemo_gym_mod, "make_actor_runtime_env") as mock_runtime_env,
+        pytest.raises(ValueError, match="not compatible with token_capture.enabled"),
+    ):
+        spinup_nemo_gym_actor(**kwargs, tokenizer=MagicMock())
+
+    mock_cls.options.assert_not_called()
+    mock_runtime_env.assert_not_called()
 
 
 def test_build_nemo_gym_config_router_replay_resolves_dtype(detected_uv_dirs):
@@ -420,6 +712,7 @@ def test_build_nemo_gym_config_router_replay_resolves_dtype(detected_uv_dirs):
             model_name="test-model",
             enable_router_replay=True,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
         )
 
     mock_resolve.assert_called_once_with("test-model")
@@ -447,6 +740,7 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
     ):
         mock_cls.options.return_value.remote.return_value = actor
         mock_ray.get_runtime_context.return_value.get_node_id.return_value = "a" * 56
+        mock_ray.get.side_effect = [None, [None, {}]]
 
         result = build_nemo_gym_actors(
             _env_configs(num_gpu_nodes=num_gpu_nodes),
@@ -455,6 +749,7 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
             tokenizer=_TOKENIZER,
             enable_router_replay=False,
             use_fastokens=True,
+            turn_checkpointing_enabled=False,
             token_capture=token_capture,
         )
 
@@ -477,27 +772,41 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
     assert cfg["use_fastokens"] is True
     # The ledger config must ride through to the actor; a refactor of this
     # wrapper once dropped it without any type or test catching it.
-    assert cfg["token_capture"] == token_capture
+    assert cfg["token_capture"] == {
+        **token_capture,
+        "capture_dir": "/tmp/cap/gym-instances/nemo_gym/replica-0",
+        "capture_root": "/tmp/cap",
+    }
+    assert token_capture == {"enabled": True, "capture_dir": "/tmp/cap"}
+    assert cfg["checkpoint_instance"].instance_id == "nemo_gym/replica-0"
 
-    # Spinup is deferred from __init__, so the factory must await it. The
-    # tokenizer install has to follow it, not race it.
+    # Wait for spinup before submitting tokenizer installation and route
+    # retrieval together.
     actor._spinup.remote.assert_called_once_with()
     actor.set_tokenizer.remote.assert_called_once_with(_TOKENIZER)
     assert mock_ray.get.call_args_list == [
         call("spinup-ref"),
-        call(actor.set_tokenizer.remote.return_value),
+        call(
+            [
+                actor.set_tokenizer.remote.return_value,
+                actor.list_environment_server_routes.remote.return_value,
+            ]
+        ),
     ]
 
 
-@pytest.mark.parametrize("failed_ref", ["spinup-ref", "tokenizer-ref"])
+@pytest.mark.parametrize("failed_ref", ["spinup-ref", "tokenizer-ref", "routes-ref"])
 def test_spinup_nemo_gym_actor_cleans_up_after_startup_failure(
     detected_uv_dirs, failed_ref
 ):
     actor = MagicMock()
     actor._spinup.remote.return_value = "spinup-ref"
     actor.set_tokenizer.remote.return_value = "tokenizer-ref"
+    actor.list_environment_server_routes.remote.return_value = "routes-ref"
 
     def get_or_fail(ref, **_kwargs):
+        if isinstance(ref, list):
+            return [get_or_fail(item, **_kwargs) for item in ref]
         if ref == failed_ref:
             raise RuntimeError("startup failed")
         return None
@@ -519,6 +828,7 @@ def test_spinup_nemo_gym_actor_cleans_up_after_startup_failure(
                 tokenizer=MagicMock(),
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     shutdown.assert_called_once()
@@ -564,6 +874,7 @@ def test_spinup_nemo_gym_actor_preserves_startup_error_when_cleanup_fails(
                 tokenizer=MagicMock(),
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     assert exc_info.value is startup_error
@@ -609,11 +920,22 @@ def _stub_gym_resolved_config(resolved):
     """Stand in for nemo_gym.global_config, which lives in the actor's venv."""
     package = types.ModuleType("nemo_gym")
     module = types.ModuleType("nemo_gym.global_config")
-    module.get_global_config_dict = lambda: resolved
+    module.get_global_config_dict = MagicMock(return_value=resolved)
+    # Gym's attribution helper: the agent a server's agent_server names.
+    config_module = types.ModuleType("nemo_gym.config.global_config")
+    config_module.environment_server_attributed_agent = lambda server: (
+        server.get("agent_server") or {}
+    ).get("name")
     with patch.dict(
-        sys.modules, {"nemo_gym": package, "nemo_gym.global_config": module}
+        sys.modules,
+        {
+            "nemo_gym": package,
+            "nemo_gym.global_config": module,
+            "nemo_gym.config": types.ModuleType("nemo_gym.config"),
+            "nemo_gym.config.global_config": config_module,
+        },
     ):
-        yield
+        yield module.get_global_config_dict
 
 
 def _spun_up_actor():
@@ -631,6 +953,9 @@ def test_list_entries_reports_entry_names_and_server_types():
                 "responses_api_agents": {"simple_agent": {"entrypoint": "app.py"}}
             },
             "math_env": {"resources_servers": {"math": {"entrypoint": "app.py"}}},
+            "math_environment": {
+                "environment_servers": {"single_agent_turn": {"entrypoint": "app.py"}}
+            },
             # An entry can carry more than one server type.
             "judge": {
                 "responses_api_models": {"local_vllm_model": {"entrypoint": "app.py"}},
@@ -649,6 +974,7 @@ def test_list_entries_reports_entry_names_and_server_types():
     assert entries == {
         "math_agent": ["responses_api_agents"],
         "math_env": ["resources_servers"],
+        "math_environment": ["environment_servers"],
         "judge": ["responses_api_models", "resources_servers"],
     }
 
@@ -691,6 +1017,102 @@ def test_list_entries_before_spinup_raises():
         actor.list_entries()
 
 
+@pytest.mark.parametrize(
+    "routes", [None, {}, {"workplace:train": "workplace_environment"}]
+)
+def test_list_environment_server_routes_caches_the_resolved_gym_config(routes):
+    resolved = DictConfig(
+        {
+            "environment_server_routes": routes,
+            "workplace_environment": {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "entrypoint": "app.py",
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "workplace_agent",
+                        },
+                    }
+                }
+            },
+        }
+    )
+    with _stub_gym_resolved_config(resolved) as get_config:
+        actor = _spun_up_actor()
+        first_routes = actor.list_environment_server_routes()
+        assert first_routes == (routes or {})
+
+        # Discovery callers must not mutate the map used by later rollouts.
+        first_routes["extra:train"] = "other_environment"
+        assert actor.list_environment_server_routes() == (routes or {})
+        get_config.assert_called_once_with()
+
+        actor.shutdown()
+        with pytest.raises(RuntimeError, match="call _spinup"):
+            actor.list_environment_server_routes()
+
+
+@pytest.mark.parametrize(
+    "routes", [["environment"], {"tasks": ""}, {"": "environment"}, {"tasks": 3}]
+)
+def test_list_environment_server_routes_rejects_malformed_routes(routes):
+    with _stub_gym_resolved_config(DictConfig({"environment_server_routes": routes})):
+        with pytest.raises(nemo_gym_mod.ShardConfigError, match="must map non-empty"):
+            _spun_up_actor().list_environment_server_routes()
+
+
+def test_list_environment_server_routes_accepts_multi_agent_servers():
+    resolved = DictConfig(
+        {
+            "environment_server_routes": {"tasks": "environment"},
+            "environment": {
+                "environment_servers": {
+                    "nemo_user_sim_environment": {
+                        "entrypoint": "app.py",
+                        "user_agent": {"type": "responses_api_agents", "name": "user"},
+                        "assistant_agent": {
+                            "type": "responses_api_agents",
+                            "name": "assistant",
+                        },
+                    }
+                }
+            },
+        }
+    )
+    with _stub_gym_resolved_config(resolved):
+        actor = _spun_up_actor()
+        assert actor.list_environment_server_routes() == {"tasks": "environment"}
+
+
+def test_list_environment_server_routes_skips_remote_and_unrouted_servers():
+    routes = {"tasks": "remote_environment", "other_tasks": "missing_locally"}
+    resolved = DictConfig(
+        {
+            "environment_server_routes": routes,
+            # An entry without an entrypoint does not start a local server.
+            "remote_environment": {
+                "environment_servers": {"single_agent_turn": {"host": "10.0.0.1"}}
+            },
+            # Agent internals do not affect route discovery.
+            "unrouted_environment": {
+                "environment_servers": {
+                    "nemo_user_sim_environment": {"entrypoint": "app.py"}
+                }
+            },
+        }
+    )
+    with _stub_gym_resolved_config(resolved):
+        assert _spun_up_actor().list_environment_server_routes() == routes
+
+
+def test_list_environment_server_routes_before_spinup_raises():
+    cls = nemo_gym_mod.NemoGym.__ray_metadata__.modified_class
+    actor = cls.__new__(cls)
+    actor.__init__({})
+    with pytest.raises(RuntimeError, match="call _spinup"):
+        actor.list_environment_server_routes()
+
+
 class TestUnresolvedAgentRefsAreDiagnosable:
     """A Gym older than the checkout that prepared the data must say so.
 
@@ -702,7 +1124,11 @@ class TestUnresolvedAgentRefsAreDiagnosable:
     """
 
     def test_resolved_rows_pass_through(self):
-        rows = [{"agent_ref": {"name": "a"}}, {"agent_ref": {"name": "b"}}]
+        rows = [
+            {"agent_ref": {"name": "a"}},
+            {"agent_ref": {"name": "b"}},
+            {"task_id": {"taskset": "tasks", "task_id": "1"}, "task_input": {}},
+        ]
         nemo_gym_mod._require_resolved_agent_refs(rows)  # must not raise
 
     def test_a_stale_gym_is_named_along_with_the_remedy(self):
@@ -739,17 +1165,25 @@ class _FakeGymCluster:
         self,
         *,
         entries_by_index=None,
+        environment_routes_by_index=None,
+        gym_configs_by_index=None,
         spinup_failures=None,
         spinup_timeouts=None,
         wedged_spinups=None,
         tokenizer_timeouts=None,
+        checkpoint_failures=None,
         pg_ready_error=None,
     ):
         self.entries_by_index = entries_by_index or {}
+        self.environment_routes_by_index = environment_routes_by_index or {}
+        # Each actor's resolved Gym config, which it describes its servers from.
+        self.gym_configs_by_index = gym_configs_by_index or {}
+        self.installed_routes = {}
         self.spinup_failures = spinup_failures or {}
         self.spinup_timeouts = set(spinup_timeouts or ())
         self.wedged_spinups = set(wedged_spinups or ())
         self.tokenizer_timeouts = set(tokenizer_timeouts or ())
+        self.checkpoint_failures = checkpoint_failures or {}
         self.timed_out_spinups = set()
         self.pg_ready_error = pg_ready_error
         self.actors = []
@@ -785,7 +1219,21 @@ class _FakeGymCluster:
                 actor = MagicMock(name=f"gym-actor-{index}")
                 actor._spinup.remote.return_value = ("spinup", index)
                 actor.set_tokenizer.remote.return_value = ("tokenizer", index)
+                actor.initialize_checkpoint_adapter.remote.return_value = (
+                    "checkpoint",
+                    index,
+                )
                 actor.list_entries.remote.return_value = ("entries", index)
+                actor.list_environment_server_routes.remote.return_value = (
+                    "environment_routes",
+                    index,
+                )
+                actor.describe_environment_servers.remote.side_effect = (
+                    lambda names, index=index: ("describe", index, tuple(names))
+                )
+                actor.set_multi_harness_routes.remote.side_effect = (
+                    lambda routes, index=index: ("install", index, routes)
+                )
                 self.actors.append(actor)
                 self.actor_options.append(option_kwargs)
                 self.actor_configs.append(config)
@@ -799,9 +1247,22 @@ class _FakeGymCluster:
 
     def ray_get(self, reference, timeout=None):
         self.ray_get_calls.append((reference, timeout))
+        if isinstance(reference, list):
+            return [self.ray_get(item, timeout=timeout) for item in reference]
         if reference == "pg-ready":
             if self.pg_ready_error is not None:
                 raise self.pg_ready_error
+            return None
+        if reference[0] == "describe":
+            _, index, names = reference
+            config = self.gym_configs_by_index.get(index, {})
+            descriptions = {
+                name: _describe_fixture_server(name, config) for name in names
+            }
+            return {name: info for name, info in descriptions.items() if info}
+        if reference[0] == "install":
+            _, index, routes = reference
+            self.installed_routes[index] = routes
             return None
         kind, index = reference
         if kind == "spinup":
@@ -822,6 +1283,12 @@ class _FakeGymCluster:
             if index in self.tokenizer_timeouts and timeout is not None:
                 raise TimeoutError("startup budget expired")
             return None
+        if kind == "checkpoint":
+            if index in self.checkpoint_failures:
+                raise self.checkpoint_failures[index]
+            return None
+        if kind == "environment_routes":
+            return self.environment_routes_by_index.get(index, {})
         return self.entries_by_index.get(index, {})
 
 
@@ -866,28 +1333,108 @@ def _shard_env_configs(**overrides):
     return {"nemo_gym": nemo_gym}
 
 
-def test_build_nemo_gym_actors_unsharded_makes_exactly_one_actor(detected_uv_dirs):
+@pytest.mark.parametrize("truncate_noncontiguous_episodes", [False, True])
+def test_build_nemo_gym_actors_unsharded_makes_exactly_one_actor(
+    detected_uv_dirs, truncate_noncontiguous_episodes
+):
     """The pre-sharding path must stay identical: one actor, no placement group."""
     cluster = _FakeGymCluster()
 
     with _patched_cluster(cluster):
         shard_set = nemo_gym_mod.build_nemo_gym_actors(
-            _env_configs(),
+            _env_configs(
+                truncate_noncontiguous_episodes=truncate_noncontiguous_episodes
+            ),
             base_urls=["http://vllm-0"],
             model_name="test-model",
             tokenizer=_TOKENIZER,
             enable_router_replay=False,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
         )
 
     assert not shard_set.is_sharded
     assert shard_set.all_handles == [cluster.actors[0]]
     assert cluster.placement_group_calls == []
+    assert (
+        cluster.actor_configs[0]["truncate_noncontiguous_episodes"]
+        is truncate_noncontiguous_episodes
+    )
+    assert (
+        "truncate_noncontiguous_episodes"
+        not in cluster.actor_configs[0]["initial_global_config_dict"]
+    )
     # Node affinity still applies when the actor has colocated GPUs.
     assert isinstance(
         cluster.actor_options[0]["scheduling_strategy"],
         nemo_gym_mod.NodeAffinitySchedulingStrategy,
     )
+
+
+@pytest.mark.parametrize("guard", [False, True])
+@pytest.mark.parametrize("source", ["common", "shard", "inherited"])
+@pytest.mark.parametrize(
+    "settings,override,rejected",
+    [
+        ({"keep_rounds": 1}, {}, True),
+        ({"keep_rounds": 1}, {"keep_rounds": None}, False),
+        ({"context_history": {"enabled": True}}, {}, True),
+        (
+            {"context_history": {"enabled": True}},
+            {"context_history": {"enabled": False}},
+            False,
+        ),
+        (
+            {"context_history": {"enabled": True}},
+            {"context_history": {"policy": {"type": "identity"}}},
+            False,
+        ),
+    ],
+)
+def test_sharded_rewritten_history_checks_effective_config_before_allocating(
+    detected_uv_dirs, guard, source, settings, override, rejected
+):
+    agent = {"responses_api_agents": {"browsecomp_agent": settings}}
+    env_configs = _shard_env_configs(
+        shards=[{"name": "judged", "config_paths": ["judge.yaml"]}],
+    )
+    gym = env_configs["nemo_gym"]
+    shard = gym["shards"][0]
+    if source == "common":
+        gym["common_overrides"] = {"agent": agent}
+    elif source == "inherited":
+        gym["agent"] = agent
+        shard["inherited_overlays"] = ["agent"]
+    else:
+        override = OmegaConf.to_container(OmegaConf.merge(settings, override))
+    shard["overrides"] = {
+        "agent": {"responses_api_agents": {"browsecomp_agent": override}}
+    }
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        kwargs = dict(
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=False,
+            token_capture={
+                "enabled": True,
+                "capture_dir": "/capture",
+                "forest": {"enabled": True, "invalidate_rewritten_history": guard},
+            },
+        )
+        if guard and rejected:
+            with pytest.raises(
+                ValueError, match="invalidate_rewritten_history.*judged"
+            ):
+                build_nemo_gym_actors(env_configs, **kwargs)
+            assert cluster.events == []
+            assert cluster.actors == []
+        else:
+            build_nemo_gym_actors(env_configs, **kwargs)
+            assert len(cluster.actors) == 1
 
 
 def test_build_nemo_gym_config_keeps_the_policy_api_key_out_of_gyms_config(
@@ -901,6 +1448,7 @@ def test_build_nemo_gym_config_keeps_the_policy_api_key_out_of_gyms_config(
         model_name="test-model",
         enable_router_replay=False,
         use_fastokens=False,
+        turn_checkpointing_enabled=False,
         policy_api_key="per-job-key",
     )
 
@@ -926,11 +1474,365 @@ def test_build_nemo_gym_actors_hands_every_actor_the_policy_api_key(
             tokenizer=_TOKENIZER,
             enable_router_replay=False,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
             policy_api_key="per-job-key",
         )
 
     assert cluster.actor_configs
     assert all(cfg["policy_api_key"] == "per-job-key" for cfg in cluster.actor_configs)
+
+
+def test_build_nemo_gym_actors_gives_every_actor_the_dynamo_dialect(
+    detected_uv_dirs,
+):
+    """With Dynamo, each actor's composed config speaks Gym's Dynamo dialect.
+
+    The dialect is not a policy_model overlay, which a sharded plan would reject
+    as unowned. The frontend applies the native default template kwargs, so only
+    a shard's own kwargs reach Gym.
+    """
+    from nemo_rl.algorithms.grpo import MasterConfig
+
+    env = _shard_env_configs()
+    env["nemo_gym"]["shards"][1]["overrides"] = {
+        "policy_model": {
+            "responses_api_models": {
+                "vllm_model": {"chat_template_kwargs": {"enable_thinking": False}}
+            }
+        }
+    }
+    config = MasterConfig.model_construct(
+        env=env,
+        data={},
+        policy={
+            "generation": {
+                "backend": "vllm",
+                "dynamo": True,
+                "vllm_cfg": {
+                    "http_server_serving_chat_kwargs": {
+                        "default_chat_template_kwargs": {"enable_thinking": True}
+                    }
+                },
+            }
+        },
+    )
+    setup_nemo_gym_config(config, tokenizer=None)
+    cluster = _FakeGymCluster()
+
+    with _patched_cluster(cluster):
+        nemo_gym_mod.build_nemo_gym_actors(
+            config.env,
+            base_urls=["http://frontend-0", "http://frontend-1"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=False,
+        )
+
+    template_kwargs = [
+        cfg["initial_global_config_dict"]["policy_model"]["responses_api_models"][
+            "vllm_model"
+        ].get("chat_template_kwargs")
+        for cfg in cluster.actor_configs
+    ]
+    # judged, then the tools shard's two replicas with their own override.
+    assert template_kwargs == [
+        None,
+        {"enable_thinking": False},
+        {"enable_thinking": False},
+    ]
+    for cfg in cluster.actor_configs:
+        gym_config = cfg["initial_global_config_dict"]
+        vllm_model = gym_config["policy_model"]["responses_api_models"]["vllm_model"]
+        assert vllm_model["dynamo_frontend"] is True
+        assert vllm_model["reasoning_field"] == "reasoning_content"
+        # Several frontends: Gym moves the sessions of one that stops answering.
+        assert vllm_model["route_around_failing_endpoints"] is True
+        assert vllm_model["endpoint_connection_retry_timeout_s"] == 60.0
+        assert "dynamo_dialect" not in gym_config
+
+
+def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs):
+    cluster = _FakeGymCluster()
+    token_capture = {
+        "enabled": True,
+        "capture_dir": "/capture",
+        "control_auth_token": "secret",
+    }
+
+    with _patched_cluster(cluster):
+        shard_set = nemo_gym_mod.build_nemo_gym_actors(
+            _env_configs(),
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=True,
+            token_capture=token_capture,
+        )
+
+    actor = shard_set.sole_handle()
+    actor.initialize_checkpoint_adapter.remote.assert_called_once_with()
+    config = cluster.actor_configs[0]
+    assert config["checkpoint_instance"].instance_id == "nemo_gym/replica-0"
+    assert config["token_capture"]["capture_dir"] == (
+        "/capture/gym-instances/nemo_gym/replica-0"
+    )
+    checkpoint = config["initial_global_config_dict"]["checkpoint"]
+    assert checkpoint["enabled"] is True
+    # Gym serves its global config unauthenticated: never the capture secret.
+    assert checkpoint["control_auth_token"] not in {"", "secret"}
+    # A lost resume reopens Gym after three control timeouts, not Gym's 600s.
+    assert checkpoint["lease_grace_seconds"] == 180.0
+    assert (
+        config["initial_global_config_dict"]["policy_model"]["responses_api_models"][
+            "vllm_model"
+        ]["checkpoint"]["policy"]
+        is True
+    )
+    assert token_capture["capture_dir"] == "/capture"
+    # The actor needs the run's root to clean up the layers above its own directory.
+    assert config["token_capture"]["capture_root"] == "/capture"
+
+
+@pytest.mark.nemo_gym
+def test_checkpoint_lease_grace_follows_the_control_timeout(detected_uv_dirs):
+    """A lost resume reopens Gym after three control timeouts; Gym accepts it."""
+    from nemo_gym._checkpoint.settings import CheckpointSettings
+
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        nemo_gym_mod.build_nemo_gym_actors(
+            _env_configs(),
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=True,
+            token_capture={
+                "enabled": True,
+                "capture_dir": "/capture",
+                "control_auth_token": "secret",
+                "control_timeout_s": 20.0,
+            },
+        )
+
+    checkpoint = cluster.actor_configs[0]["initial_global_config_dict"]["checkpoint"]
+    assert checkpoint["lease_grace_seconds"] == 60.0
+    assert CheckpointSettings.model_validate(checkpoint).lease_grace_seconds == 60.0
+
+
+def test_checkpointing_leaves_the_callers_policy_model_untouched(detected_uv_dirs):
+    env_configs = _env_configs()
+    env_configs["nemo_gym"]["policy_model"] = {
+        "responses_api_models": {"vllm_model": {"uses_reasoning_parser": False}}
+    }
+    env_configs_before = copy.deepcopy(env_configs)
+
+    cfg = build_nemo_gym_config(
+        env_configs,
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=True,
+        token_capture={
+            "enabled": True,
+            "capture_dir": "/capture",
+            "control_auth_token": "secret",
+        },
+    )
+
+    vllm_model = cfg["initial_global_config_dict"]["policy_model"][
+        "responses_api_models"
+    ]["vllm_model"]
+    assert vllm_model == {
+        "uses_reasoning_parser": False,
+        "checkpoint": {"policy": True},
+    }
+    assert env_configs == env_configs_before
+
+
+@pytest.mark.parametrize("as_omegaconf", [False, True])
+def test_turn_recovery_rejects_environment_servers_that_queue_episodes(as_omegaconf):
+    """A queued episode is invisible to Gym's checkpoint and cannot start while it is prepared."""
+    from omegaconf import OmegaConf
+
+    unlimited = {
+        "policy_model": {"responses_api_models": {"vllm_model": {}}},
+        "env": {
+            "environment_servers": {
+                "legacy_agent": {
+                    "entrypoint": "app.py",
+                    "max_concurrent_episodes": None,
+                }
+            }
+        },
+        "tool_env": {"environment_servers": {"single_agent_turn": {}}},
+    }
+    queued = {
+        **unlimited,
+        "tool_env": {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "max_concurrent_episodes": 4,
+                    "queue_timeout_seconds": 60,
+                }
+            }
+        },
+    }
+    queued_relay = {
+        **unlimited,
+        "env": {
+            "environment_servers": {"legacy_agent": {"max_concurrent_episodes": 2}}
+        },
+    }
+
+    def as_config(config):
+        return OmegaConf.create(config) if as_omegaconf else config
+
+    nemo_gym_mod._reject_queued_environment_servers(as_config(unlimited))
+    with pytest.raises(ValueError, match="tool_env=single_agent_turn"):
+        nemo_gym_mod._reject_queued_environment_servers(as_config(queued))
+    with pytest.raises(ValueError, match="env=legacy_agent"):
+        nemo_gym_mod._reject_queued_environment_servers(as_config(queued_relay))
+
+
+def test_prefix_checkpointing_enables_generation_cuts_on_policy_model(
+    detected_uv_dirs,
+):
+    config = build_nemo_gym_config(
+        _env_configs(),
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=True,
+        generation_prefix_cuts_enabled=True,
+        token_capture={
+            "enabled": True,
+            "capture_dir": "/capture",
+            "control_auth_token": "secret",
+        },
+    )
+
+    model = config["initial_global_config_dict"]["policy_model"][
+        "responses_api_models"
+    ]["vllm_model"]
+    assert model["checkpoint"] == {"policy": True, "generation_cuts": True}
+
+
+@pytest.mark.nemo_gym
+def test_prefix_checkpointing_policy_overrides_are_gym_fields(detected_uv_dirs):
+    """Gym accepts unknown config keys, so a renamed field would silently turn cuts off."""
+    # Deferred: Gym's model servers ship with the optional nemo_gym extra.
+    from responses_api_models.vllm_model.app import VLLMModelConfig
+
+    config = build_nemo_gym_config(
+        _env_configs(),
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=True,
+        generation_prefix_cuts_enabled=True,
+        token_capture={
+            "enabled": True,
+            "capture_dir": "/capture",
+            "control_auth_token": "secret",
+        },
+    )
+
+    model = config["initial_global_config_dict"]["policy_model"][
+        "responses_api_models"
+    ]["vllm_model"]
+    assert set(model) - set(VLLMModelConfig.model_fields) == set()
+    checkpoint_config = VLLMModelConfig.model_fields["checkpoint"].annotation
+    assert set(model["checkpoint"]) == {"policy", "generation_cuts"}
+    assert set(model["checkpoint"]) <= set(checkpoint_config.model_fields)
+
+
+def test_checkpointing_requires_token_capture(detected_uv_dirs):
+    with pytest.raises(ValueError, match="requires token capture"):
+        build_nemo_gym_config(
+            _env_configs(),
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=True,
+        )
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_actor_factory_reads_environment_server_routes_from_resolved_configs(
+    detected_uv_dirs, sharded
+):
+    routes = {"workplace:train": "workplace_environment"}
+    cluster = _FakeGymCluster(
+        entries_by_index={
+            0: {
+                "workplace_environment": ["environment_servers"],
+                "unused_environment": ["environment_servers"],
+            },
+            1: {"unused_environment": ["environment_servers"]},
+        },
+        environment_routes_by_index={0: routes},
+    )
+    # The route is absent from the input config, as when loaded via config_paths.
+    config = _shard_env_configs() if sharded else _env_configs()
+    with _patched_cluster(cluster):
+        shard_set = nemo_gym_mod.build_nemo_gym_actors(
+            config,
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=False,
+        )
+        row = {
+            "task_id": {"taskset": "workplace:train", "task_id": "1"},
+            "task_input": {},
+        }
+        nemo_gym_mod.validate_dataset_agent_coverage(
+            shard_set, {"train": [{"extra_env_info": json.dumps(row)}]}
+        )
+
+    assert shard_set.environment_server_routes == routes
+    if sharded:
+        assert shard_set.route_to_shard == {"workplace_environment": "judged"}
+    route_name = nemo_gym_mod.get_nemo_gym_route_name(
+        row, shard_set.environment_server_routes
+    )
+    assert shard_set.pick_handle(route_name) is cluster.actors[0]
+
+
+def test_actor_factory_cleans_up_when_environment_server_route_target_is_not_an_environment(
+    detected_uv_dirs,
+):
+    cluster = _FakeGymCluster(
+        entries_by_index={0: {"agent": ["responses_api_agents"]}},
+        environment_routes_by_index={0: {"workplace:train": "agent"}},
+    )
+    with _patched_cluster(cluster):
+        with pytest.raises(
+            nemo_gym_mod.ShardSetupError, match="a running Environment Server"
+        ):
+            nemo_gym_mod.build_nemo_gym_actors(
+                _env_configs(),
+                base_urls=["http://vllm-0"],
+                model_name="test-model",
+                tokenizer=_TOKENIZER,
+                enable_router_replay=False,
+                use_fastokens=False,
+                turn_checkpointing_enabled=False,
+            )
+
+    cluster.ray.kill.assert_called_once_with(cluster.actors[0])
 
 
 def test_build_nemo_gym_actors_spreads_every_replica_onto_its_own_node(
@@ -951,6 +1853,7 @@ def test_build_nemo_gym_actors_spreads_every_replica_onto_its_own_node(
             tokenizer=_TOKENIZER,
             enable_router_replay=False,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
         )
 
     # Two shards, one with replicas: 2, so three actors on three nodes.
@@ -973,17 +1876,23 @@ def test_build_nemo_gym_actors_spreads_every_replica_onto_its_own_node(
     assert cluster.events[:2] == ["runtime_env", "placement_group"]
 
 
-def test_shards_get_their_own_config_paths_and_log_directories(detected_uv_dirs):
+@pytest.mark.parametrize("truncate_noncontiguous_episodes", [False, True])
+def test_shards_get_their_own_config_paths_and_log_directories(
+    detected_uv_dirs, truncate_noncontiguous_episodes
+):
     cluster = _FakeGymCluster()
 
     with _patched_cluster(cluster):
         nemo_gym_mod.build_nemo_gym_actors(
-            _shard_env_configs(),
+            _shard_env_configs(
+                truncate_noncontiguous_episodes=truncate_noncontiguous_episodes
+            ),
             base_urls=["http://vllm-0"],
             model_name="test-model",
             tokenizer=_TOKENIZER,
             enable_router_replay=False,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
         )
 
     gym_configs = [
@@ -1005,6 +1914,117 @@ def test_shards_get_their_own_config_paths_and_log_directories(detected_uv_dirs)
     for config in gym_configs:
         assert "shards" not in config
         assert "allowed_duplicate_entries" not in config
+        assert "truncate_noncontiguous_episodes" not in config
+    assert all(
+        config["truncate_noncontiguous_episodes"] is truncate_noncontiguous_episodes
+        for config in cluster.actor_configs
+    )
+
+
+@pytest.mark.parametrize("guard", ["router_replay", "token_capture"])
+@pytest.mark.parametrize("override_source", ["common", "shard"])
+def test_sharded_actor_config_rejects_incompatible_truncation(
+    detected_uv_dirs, guard, override_source
+):
+    cluster = _FakeGymCluster()
+    env_configs = _shard_env_configs()
+    if override_source == "common":
+        env_configs["nemo_gym"]["common_overrides"] = {
+            "truncate_noncontiguous_episodes": True
+        }
+    else:
+        env_configs["nemo_gym"]["shards"][0]["overrides"] = {
+            "truncate_noncontiguous_episodes": True
+        }
+    original = copy.deepcopy(env_configs)
+    with (
+        _patched_cluster(cluster),
+        patch.object(
+            nemo_gym_mod, "resolve_routed_experts_dtype_name_for_model"
+        ) as mock_resolve_dtype,
+        pytest.raises(ValueError, match="not compatible with"),
+    ):
+        build_nemo_gym_actors(
+            env_configs,
+            base_urls=[],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=guard == "router_replay",
+            use_fastokens=False,
+            turn_checkpointing_enabled=False,
+            token_capture={"enabled": guard == "token_capture"},
+        )
+
+    assert cluster.actors == []
+    mock_resolve_dtype.assert_not_called()
+    assert cluster.removed_placement_groups == [cluster.placement_group]
+    assert env_configs == original
+
+
+def test_shards_get_stable_isolated_checkpoint_namespaces(detected_uv_dirs):
+    cluster = _FakeGymCluster()
+    token_capture = {
+        "enabled": True,
+        "capture_dir": "/capture",
+        "control_auth_token": "secret",
+    }
+
+    with _patched_cluster(cluster):
+        nemo_gym_mod.build_nemo_gym_actors(
+            _shard_env_configs(),
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=True,
+            token_capture=token_capture,
+        )
+
+    assert [
+        config["checkpoint_instance"].instance_id for config in cluster.actor_configs
+    ] == ["judged/replica-0", "tools/replica-0", "tools/replica-1"]
+    assert [
+        config["token_capture"]["capture_dir"] for config in cluster.actor_configs
+    ] == [
+        "/capture/gym-instances/judged/replica-0",
+        "/capture/gym-instances/tools/replica-0",
+        "/capture/gym-instances/tools/replica-1",
+    ]
+    for actor in cluster.actors:
+        actor.initialize_checkpoint_adapter.remote.assert_called_once_with()
+
+
+def test_checkpoint_discovery_failure_tears_down_every_shard(detected_uv_dirs):
+    cluster = _FakeGymCluster(
+        checkpoint_failures={1: RuntimeError("participant unavailable")}
+    )
+    token_capture = {
+        "enabled": True,
+        "capture_dir": "/capture",
+        "control_auth_token": "secret",
+    }
+
+    with (
+        _patched_cluster(cluster),
+        pytest.raises(
+            nemo_gym_mod.ShardSetupError,
+            match="tools.*replica 0.*participant unavailable",
+        ),
+    ):
+        nemo_gym_mod.build_nemo_gym_actors(
+            _shard_env_configs(),
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=True,
+            token_capture=token_capture,
+        )
+
+    cluster.shutdown_environments.assert_called_once()
+    assert len(cluster.removed_placement_groups) == 1
 
 
 def test_every_replica_gets_the_tokenizer_installed(detected_uv_dirs):
@@ -1023,6 +2043,7 @@ def test_every_replica_gets_the_tokenizer_installed(detected_uv_dirs):
             tokenizer=_TOKENIZER,
             enable_router_replay=False,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
         )
 
     assert len(cluster.actors) == 3
@@ -1047,6 +2068,7 @@ def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs):
             tokenizer=_TOKENIZER,
             enable_router_replay=False,
             use_fastokens=False,
+            turn_checkpointing_enabled=False,
         )
 
     (pg_kwargs,) = cluster.placement_group_calls
@@ -1099,6 +2121,53 @@ def test_shard_spinup_timeout_is_one_global_deadline():
     ]
 
 
+def test_checkpoint_discovery_shares_the_startup_deadline():
+    """Discovery is part of the second pass: no fresh budget of its own."""
+    actors = []
+    for name in ("first", "second"):
+        actor = MagicMock(name=name)
+        actor._spinup.remote.return_value = f"{name}-ref"
+        actor.set_tokenizer.remote.return_value = f"{name}-tokenizer-ref"
+        actor.initialize_checkpoint_adapter.remote.return_value = f"{name}-discover-ref"
+        actors.append(actor)
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"first": [actors[0]], "second": [actors[1]]}
+    )
+
+    with (
+        patch.object(
+            nemo_gym_mod,
+            "monotonic",
+            side_effect=[100.0, 101.0, 102.0, 103.0, 103.5, 104.0, 104.5],
+        ),
+        patch.object(nemo_gym_mod.ray, "get") as ray_get,
+    ):
+        nemo_gym_mod._spinup_shards_concurrently(
+            shard_set,
+            spinup_timeout=5.0,
+            tokenizer=_TOKENIZER,
+            turn_checkpointing_enabled=True,
+        )
+
+    # Each replica discovers its deployment after its own tokenizer install.
+    assert [invocation.args[0] for invocation in ray_get.call_args_list] == [
+        "first-ref",
+        "second-ref",
+        "first-tokenizer-ref",
+        "first-discover-ref",
+        "second-tokenizer-ref",
+        "second-discover-ref",
+    ]
+    assert [invocation.kwargs["timeout"] for invocation in ray_get.call_args_list] == [
+        4.0,
+        3.0,
+        2.0,
+        1.5,
+        1.0,
+        0.5,
+    ]
+
+
 def test_a_shard_that_fails_to_start_names_itself_and_tears_everything_down(
     detected_uv_dirs,
 ):
@@ -1118,6 +2187,7 @@ def test_a_shard_that_fails_to_start_names_itself_and_tears_everything_down(
                 tokenizer=_TOKENIZER,
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     # Gym names the offending entry; we add the shard it belongs to.
@@ -1141,6 +2211,7 @@ def test_unsharded_startup_failure_tears_down_the_actor(detected_uv_dirs):
                 tokenizer=_TOKENIZER,
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     cluster.shutdown_environments.assert_called_once()
@@ -1160,6 +2231,7 @@ def test_timed_out_shard_startup_is_drained_before_teardown(detected_uv_dirs):
                 tokenizer=_TOKENIZER,
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     spinup_zero_calls = [
@@ -1188,6 +2260,7 @@ def test_wedged_shard_startup_cannot_block_forced_teardown(detected_uv_dirs):
                 tokenizer=_TOKENIZER,
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     cluster.shutdown_environments.assert_called_once()
@@ -1207,7 +2280,7 @@ def test_tokenizer_timeout_reports_exhausted_shared_startup_budget(
     with _patched_cluster(cluster):
         with pytest.raises(
             nemo_gym_mod.ShardSetupError,
-            match="used the whole 1.0s startup budget before the tokenizer",
+            match="used the whole 1.0s startup budget before every replica finished",
         ):
             nemo_gym_mod.build_nemo_gym_actors(
                 _shard_env_configs(),
@@ -1216,6 +2289,7 @@ def test_tokenizer_timeout_reports_exhausted_shared_startup_budget(
                 tokenizer=_TOKENIZER,
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
                 spinup_timeout=1.0,
             )
 
@@ -1234,6 +2308,7 @@ def test_unplaceable_bundles_fail_fast_and_release_the_group(detected_uv_dirs):
                 tokenizer=_TOKENIZER,
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     assert cluster.actors == []
@@ -1257,6 +2332,7 @@ def test_duplicate_agent_across_shards_tears_the_set_down(detected_uv_dirs):
                 tokenizer=_TOKENIZER,
                 enable_router_replay=False,
                 use_fastokens=False,
+                turn_checkpointing_enabled=False,
             )
 
     cluster.shutdown_environments.assert_called_once()
@@ -1293,6 +2369,24 @@ def test_a_replicated_shard_labels_each_instance_apart():
         shard_set.instance_label(MagicMock())
 
 
+def test_checkpoint_instance_identity_round_trips_to_the_same_replica():
+    first, second = MagicMock(), MagicMock()
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"tools": [first, second]})
+
+    assert shard_set.checkpoint_instance_for_handle(first).instance_id == (
+        "tools/replica-0"
+    )
+    assert shard_set.checkpoint_instance_for_handle(second).instance_id == (
+        "tools/replica-1"
+    )
+    assert shard_set.handle_for_checkpoint_instance("tools/replica-0") is first
+    assert shard_set.handle_for_checkpoint_instance("tools/replica-1") is second
+    assert shard_set.checkpoint_handles == {
+        "tools/replica-0": first,
+        "tools/replica-1": second,
+    }
+
+
 def test_an_unreplicated_shard_is_labelled_by_its_name_alone():
     """Names a metric and its log directory the same way."""
     handle = MagicMock()
@@ -1315,6 +2409,84 @@ def _sharded_set(route_to_shard):
         route_to_shard=dict(route_to_shard),
         placement_group=MagicMock(),
     )
+
+
+def test_materialized_taskset_routing_takes_precedence_over_agent_ref():
+    row = {
+        "task_id": {"taskset": "workplace:train", "task_id": "1"},
+        "task_input": {},
+        "agent_ref": {"name": "workplace_agent"},
+        "task_source": "workplace_assistant",
+    }
+    assert (
+        nemo_gym_mod.get_nemo_gym_route_name(
+            row, {"workplace:train": "workplace_environment"}
+        )
+        == "workplace_environment"
+    )
+
+
+def test_materialized_taskset_without_route_fails_even_if_agent_ref_is_present():
+    with pytest.raises(
+        ValueError, match="No environment server route.*workplace:train"
+    ):
+        nemo_gym_mod.get_nemo_gym_route_name(
+            {
+                "task_id": {"taskset": "workplace:train", "task_id": "1"},
+                "task_input": {},
+                "agent_ref": {"name": "workplace_agent"},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "task_id", [{}, {"taskset": ""}, {"taskset": ["workplace:train"]}]
+)
+def test_malformed_taskset_does_not_fall_back_to_agent_ref(task_id):
+    with pytest.raises(ValueError, match="non-empty task_id.taskset"):
+        nemo_gym_mod.get_nemo_gym_route_name(
+            {
+                "task_id": task_id,
+                "task_input": {},
+                "agent_ref": {"name": "fallback_agent"},
+            },
+            {"workplace:train": "workplace_environment"},
+        )
+
+
+@pytest.mark.parametrize("cached_source", [False, True])
+def test_materialized_dataset_coverage_resolves_tasksets_before_matching_shards(
+    tmp_path, cached_source
+):
+    raw_row = {
+        "task_id": {"taskset": "workplace:train", "task_id": "1"},
+        "task_input": {},
+    }
+    rows = [{"extra_env_info": json.dumps(raw_row)}]
+    if cached_source:
+        source_path = tmp_path / "materialized_tasks.jsonl"
+        source_path.write_text(json.dumps(raw_row) + "\n")
+        source = nemo_gym_mod.NemoGymSourceIdentity.from_stat(
+            str(source_path), source_path.stat()
+        )
+        dataset = SimpleNamespace(dataset=rows, agent_name_sources=frozenset({source}))
+    else:
+        dataset = rows
+    shard_set = _sharded_set({"workplace_environment": "tools"})
+    shard_set.environment_server_routes = {"workplace:train": "workplace_environment"}
+
+    nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": dataset})
+
+    # Reusing the source cache under another route map must revalidate the target.
+    shard_set.environment_server_routes = {"workplace:train": "missing_environment"}
+    with pytest.raises(nemo_gym_mod.ShardSetupError, match="missing_environment"):
+        nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": dataset})
+
+    shard_set.environment_server_routes = {}
+    with pytest.raises(
+        nemo_gym_mod.ShardSetupError, match="train.*No environment server route"
+    ):
+        nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": dataset})
 
 
 def test_an_agent_no_shard_hosts_is_caught_before_the_first_step():
@@ -1517,6 +2689,54 @@ def test_same_size_source_replacement_falls_back_to_loaded_rows(tmp_path):
         )
 
 
+def test_route_names_are_collected_per_split_without_a_shard_set():
+    names = nemo_gym_mod.collect_dataset_agent_names(
+        {"train": _gym_dataset("alpha", "beta", "alpha"), "validation": None}
+    )
+
+    assert names == {"train": {"alpha", "beta"}, "validation": set()}
+
+
+def test_prescanned_route_names_are_checked_without_rescanning():
+    dataset = MagicMock()
+
+    with pytest.raises(nemo_gym_mod.ShardSetupError, match="ghost"):
+        nemo_gym_mod.validate_dataset_agent_coverage(
+            _sharded_set({"alpha": "left"}),
+            {"train": dataset},
+            agent_names={"train": {"alpha", "ghost"}},
+        )
+
+    dataset.__iter__.assert_not_called()
+
+
+def test_a_split_missing_from_the_prescan_is_scanned_at_check_time():
+    with pytest.raises(nemo_gym_mod.ShardSetupError, match="validation"):
+        nemo_gym_mod.validate_dataset_agent_coverage(
+            _sharded_set({"alpha": "left"}),
+            {"train": _gym_dataset("alpha"), "validation": _gym_dataset("ghost")},
+            agent_names={"train": {"alpha"}},
+        )
+
+
+def test_a_taskset_split_is_left_for_the_check_to_scan_with_the_routes():
+    raw_row = {
+        "task_id": {"taskset": "workplace:train", "task_id": "1"},
+        "task_input": {},
+    }
+    datasets = {
+        "train": _gym_dataset("alpha"),
+        "validation": [{"extra_env_info": json.dumps(raw_row)}],
+    }
+    shard_set = _sharded_set({"alpha": "left", "workplace_environment": "left"})
+    shard_set.environment_server_routes = {"workplace:train": "workplace_environment"}
+
+    names = nemo_gym_mod.collect_dataset_agent_names(datasets)
+
+    assert names == {"train": {"alpha"}}
+    nemo_gym_mod.validate_dataset_agent_coverage(shard_set, datasets, agent_names=names)
+
+
 def test_shard_set_shutdown_releases_the_placement_group_once():
     pg = MagicMock()
     shard_set = nemo_gym_mod.NemoGymShardSet(
@@ -1540,3 +2760,541 @@ def test_shard_set_shutdown_releases_the_placement_group_once():
     assert kill.call_count == 4
     # Releasing a group twice raises; the second shutdown must not try.
     remove.assert_called_once_with(pg)
+
+
+def _gym_actor(remote):
+    """Stand in for a NemoGym actor handle whose health check call is ``remote``."""
+    return SimpleNamespace(health_check=SimpleNamespace(remote=remote))
+
+
+def _completed(_value=None):
+    """Return a future that holds a result, as a health check that passed does.
+
+    ``_value`` is ignored. It lets the caller record the call in the argument.
+    """
+    future: asyncio.Future = asyncio.get_event_loop().create_future()
+    future.set_result(None)
+    return future
+
+
+def _failed(error: BaseException):
+    """Return a future that holds ``error``, as a health check that raised does."""
+    future: asyncio.Future = asyncio.get_event_loop().create_future()
+    future.set_exception(error)
+    return future
+
+
+def test_an_unhealthy_actor_of_a_shard_set_is_named_by_its_instance_label():
+    """Each actor of the set is asked, and an unhealthy one is named by its label."""
+    asked = []
+    healthy = _gym_actor(lambda: _completed(asked.append("tools")))
+    unhealthy = _gym_actor(
+        lambda: _failed(RuntimeError("Process `search` finished unexpectedly!"))
+    )
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"tools": [healthy], "search": [unhealthy]}
+    )
+
+    problems = asyncio.run(shard_set.check_health(timeout_s=5.0))
+
+    assert len(problems) == 1, problems
+    assert "'nemo_gym' instance 'search' reported unhealthy" in problems[0]
+    assert "instance 'tools'" not in problems[0]
+    assert asked == ["tools"], "the healthy actor should have been asked too"
+
+
+def test_a_dead_gym_server_is_reported_in_one_line():
+    """Ray's task error holds the remote traceback and the dead server's output."""
+    cause = RuntimeError(
+        "Process `search` finished unexpectedly!\n"
+        "Process `search` stderr:\n" + "last output of the server\n" * 100
+    )
+    task_error = ray.exceptions.RayTaskError(
+        "health_check", "Traceback (most recent call last): ...", cause
+    ).as_instanceof_cause()
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"search": [_gym_actor(lambda: _failed(task_error))]}
+    )
+
+    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == [
+        "environment 'nemo_gym' instance 'search' reported unhealthy: "
+        "Process `search` finished unexpectedly!"
+    ]
+
+
+def test_a_dead_actor_is_reported_by_its_instance_label():
+    """A dead actor is reported like any other problem, not raised.
+
+    NemoGym actors are never restarted. Once one dies, every later call raises
+    Ray's ActorDiedError, which is not a RuntimeError. Raised out of the check,
+    it would end the run even under the stall watchdog's stall_action="warn".
+    """
+    dead = _gym_actor(lambda: _failed(ray.exceptions.ActorDiedError()))
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"search": [dead]})
+
+    problems = asyncio.run(shard_set.check_health(timeout_s=5.0))
+
+    assert len(problems) == 1, problems
+    assert "instance 'search' reported unhealthy" in problems[0]
+
+
+def test_a_shard_set_of_healthy_actors_reports_nothing():
+    """Every actor of the set is asked, and none of them is reported."""
+    asked = []
+    tools = _gym_actor(lambda: _completed(asked.append("tools")))
+    search = _gym_actor(lambda: _completed(asked.append("search")))
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"tools": [tools], "search": [search]}
+    )
+
+    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == []
+    assert set(asked) == {"tools", "search"}, (
+        "every actor of the shard set should have been asked"
+    )
+
+
+def test_a_silent_actor_of_a_shard_set_does_not_hide_the_other_actors():
+    """An actor that never answers is reported within its timeout, by its label.
+
+    The other replica of the shard is still asked, and the check returns.
+    """
+    never_resolves: list[asyncio.Future] = []
+
+    def _hang():
+        """Record and return a future that never completes."""
+        future: asyncio.Future = asyncio.get_event_loop().create_future()
+        never_resolves.append(future)
+        return future
+
+    asked = []
+    silent = _gym_actor(_hang)
+    answering = _gym_actor(lambda: _completed(asked.append("tools/1")))
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"tools": [silent, answering]})
+
+    # The outer bound fails the test instead of hanging it if the check ever
+    # waits for the silent actor without a timeout.
+    problems = asyncio.run(
+        asyncio.wait_for(shard_set.check_health(timeout_s=0.01), timeout=10.0)
+    )
+
+    assert len(problems) == 1, problems
+    assert (
+        "'nemo_gym' instance 'tools/0' did not answer its health check" in problems[0]
+    )
+    assert "tools/1" not in problems[0]
+    assert never_resolves, "the silent actor was never asked"
+    assert asked, "the actor after the silent one was never asked"
+
+
+def test_every_unhealthy_actor_of_a_shard_set_is_reported():
+    """One unhealthy actor does not hide the problem of another one.
+
+    The problems are listed in the order of the shard set. The order of the answers
+    is the opposite here: the second actor fails at once, and the first one only
+    runs into its timeout.
+    """
+    silent = _gym_actor(lambda: asyncio.get_event_loop().create_future())
+    failed = _gym_actor(
+        lambda: _failed(RuntimeError("Process `search` finished unexpectedly!"))
+    )
+    shard_set = nemo_gym_mod.NemoGymShardSet(
+        handles={"tools": [silent], "search": [failed]}
+    )
+
+    # The outer bound fails the test instead of hanging it if the check ever
+    # waits for the silent actor without a timeout.
+    problems = asyncio.run(
+        asyncio.wait_for(shard_set.check_health(timeout_s=0.01), timeout=10.0)
+    )
+
+    assert len(problems) == 2, problems
+    assert "instance 'tools' did not answer its health check" in problems[0]
+    assert "instance 'search' reported unhealthy" in problems[1]
+
+
+def test_the_actors_of_a_shard_set_are_asked_concurrently():
+    """Every actor is asked before the timeout of a silent one runs out.
+
+    Asked one after another, each silent actor would add a full timeout to the check.
+    """
+    asked = []
+
+    def _hang(label):
+        """Build a health check call that records ``label`` and never answers."""
+
+        def _remote():
+            """Record the call and return a future that never completes."""
+            asked.append(label)
+            return asyncio.get_event_loop().create_future()
+
+        return _remote
+
+    replicas = [_gym_actor(_hang("tools/0")), _gym_actor(_hang("tools/1"))]
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"tools": replicas})
+
+    async def _main():
+        """Start the check and return which actors were asked a moment later."""
+        # The timeout outlasts the test, so only a concurrent check reaches the
+        # second actor while the first one stays silent.
+        check = asyncio.ensure_future(shard_set.check_health(timeout_s=1000.0))
+        await asyncio.sleep(0.01)
+        asked_while_silent = list(asked)
+        check.cancel()
+        await asyncio.gather(check, return_exceptions=True)
+        return asked_while_silent
+
+    assert asyncio.run(_main()) == ["tools/0", "tools/1"]
+
+
+def test_silent_actors_of_a_shard_set_cost_one_timeout_together():
+    """However many actors stay silent, the check takes one timeout, not one each.
+
+    Asking every actor first and then waiting for each answer in turn passes the
+    test above, but adds a full timeout to the check for every silent actor.
+    """
+    replicas = [
+        _gym_actor(lambda: asyncio.get_event_loop().create_future()) for _ in range(3)
+    ]
+    shard_set = nemo_gym_mod.NemoGymShardSet(handles={"tools": replicas})
+    timeout_s = 0.5
+
+    async def _timed_check():
+        """Run the check and return its problems and how long it took."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        # The outer bound fails the test when the check has no timeout of its own.
+        problems = await asyncio.wait_for(
+            shard_set.check_health(timeout_s=timeout_s), timeout=10.0
+        )
+        return problems, loop.time() - start
+
+    problems, elapsed = asyncio.run(_timed_check())
+    assert len(problems) == 3, problems
+    # One timeout for the three of them, with room for a slow machine. One
+    # timeout per actor would take three.
+    assert elapsed < 2 * timeout_s, f"three silent actors took {elapsed:.2f}s"
+
+
+_MULTI_HARNESS = {
+    "routes": {"swe": ["swe_opencode", "swe_pi"]},
+    "weights": {"oc": 2, "pi": 1},
+}
+# Agent names differ from their types: weights and labels use the names.
+_SWE_AGENTS = {"swe_opencode": ("oc", "opencode_agent"), "swe_pi": ("pi", "pi_agent")}
+
+
+def _swe_gym_config(*servers, pi_resources="swe_rebench"):
+    """A resolved Gym config holding the named swe servers and their agents."""
+    config = {}
+    for server in servers:
+        agent_name, agent_type = _SWE_AGENTS[server]
+        resources = pi_resources if server == "swe_pi" else "swe_rebench"
+        config[server] = {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "entrypoint": "app.py",
+                    "agent_server": {
+                        "type": "responses_api_agents",
+                        "name": agent_name,
+                    },
+                    "resources_server": {
+                        "type": "resources_servers",
+                        "name": resources,
+                    },
+                }
+            }
+        }
+        config[agent_name] = {
+            "responses_api_agents": {agent_type: {"entrypoint": "app.py"}}
+        }
+    return config
+
+
+def _describe_fixture_server(name, config):
+    """What a Gym actor reports for a fixture server; the real reader needs Gym."""
+    servers = (config.get(name) or {}).get("environment_servers")
+    if not servers:
+        return None
+    server_type, server = next(iter(servers.items()))
+    return EnvironmentServerInfo(
+        server_type=server_type,
+        agent=(server.get("agent_server") or {}).get("name"),
+        resources_server=(server.get("resources_server") or {}).get("name"),
+        tasksets=tuple(server.get("tasksets") or ())
+        if server_type == "harbor"
+        else None,
+    )
+
+
+def _resolved_routes(multi_harness=_MULTI_HARNESS):
+    gym_config = _swe_gym_config("swe_opencode", "swe_pi")
+    return resolve_multi_harness(
+        parse_multi_harness(multi_harness),
+        {name: _describe_fixture_server(name, gym_config) for name in _SWE_AGENTS},
+    )
+
+
+def _mixed_rows(group_id, generations=4):
+    return [
+        {
+            "task_id": {"taskset": "swe", "task_id": "1"},
+            "task_input": {},
+            "_ng_group_id": group_id,
+            "_ng_rollout_index": index,
+        }
+        for index in range(generations)
+    ]
+
+
+def _build(config):
+    return nemo_gym_mod.build_nemo_gym_actors(
+        config,
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        tokenizer=_TOKENIZER,
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+
+def test_build_nemo_gym_config_keeps_multi_harness_out_of_gyms_config(
+    detected_uv_dirs,
+):
+    cfg = build_nemo_gym_config(
+        _env_configs(multi_harness=_MULTI_HARNESS),
+        base_urls=[],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+    # Gym would read an unknown mapping as a server instance config.
+    assert "multi_harness" not in cfg["initial_global_config_dict"]
+
+
+def test_route_name_gives_every_generation_of_a_group_one_server():
+    routes = _resolved_routes()
+    gym_routes = {"math": "math_environment"}
+
+    chosen = set()
+    for i in range(50):
+        servers = {
+            nemo_gym_mod.get_nemo_gym_route_name(row, gym_routes, routes)
+            for row in _mixed_rows(f"group-{i}")
+        }
+        assert len(servers) == 1
+        chosen |= servers
+    assert chosen == {"swe_opencode", "swe_pi"}
+    math_row = {"task_id": {"taskset": "math", "task_id": "1"}, "task_input": {}}
+    assert (
+        nemo_gym_mod.get_nemo_gym_route_name(math_row, gym_routes, routes)
+        == "math_environment"
+    )
+    with pytest.raises(ValueError, match="prompt-group ID"):
+        nemo_gym_mod.get_nemo_gym_route_name(
+            {"task_id": {"taskset": "swe", "task_id": "1"}, "task_input": {}},
+            gym_routes,
+            routes,
+        )
+
+
+def test_pick_handle_for_group_sends_a_group_to_its_servers_shard():
+    routes = _resolved_routes()
+    shard_set = _sharded_set({"swe_opencode": "left", "swe_pi": "right"})
+    shard_set.multi_harness = routes
+
+    picked_shards = set()
+    for i in range(20):
+        group_id = f"group-{i}"
+        server = routes.select("swe", group_id).environment_server
+        expected = shard_set.route_to_shard[server]
+        assert (
+            shard_set.pick_handle_for_group(_mixed_rows(group_id))
+            is (shard_set.handles[expected][0])
+        )
+        picked_shards.add(expected)
+    assert picked_shards == {"left", "right"}
+
+
+def test_coverage_requires_every_server_a_group_can_use():
+    rows = [{"extra_env_info": json.dumps(_mixed_rows("group-0", 1)[0])}]
+    shard_set = _sharded_set({"swe_opencode": "left"})
+    shard_set.multi_harness = _resolved_routes()
+
+    with pytest.raises(nemo_gym_mod.ShardSetupError, match="swe_pi"):
+        nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": rows})
+
+    # Groups never go to a weight-0 agent's server.
+    shard_set.multi_harness = _resolved_routes(
+        {**_MULTI_HARNESS, "weights": {"oc": 1, "pi": 0}}
+    )
+    nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": rows})
+
+
+def test_stable_source_coverage_requires_every_server_a_group_can_use(tmp_path):
+    data_path = tmp_path / "gym.jsonl"
+    data_path.write_text(
+        json.dumps({"task_id": {"taskset": "swe", "task_id": "1"}, "task_input": {}})
+        + "\n"
+    )
+    source = nemo_gym_mod.NemoGymSourceIdentity.from_stat(
+        str(data_path.resolve()), data_path.stat()
+    )
+    rows = MagicMock()
+    dataset = SimpleNamespace(dataset=rows, agent_name_sources=frozenset({source}))
+    shard_set = _sharded_set({"swe_opencode": "left"})
+    shard_set.multi_harness = _resolved_routes()
+
+    with pytest.raises(nemo_gym_mod.ShardSetupError, match="swe_pi"):
+        nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": dataset})
+
+    shard_set = _sharded_set({"swe_opencode": "left", "swe_pi": "right"})
+    shard_set.multi_harness = _resolved_routes()
+    nemo_gym_mod.validate_dataset_agent_coverage(shard_set, {"train": dataset})
+    # Read from the source file, not by iterating the loaded rows.
+    rows.__iter__.assert_not_called()
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_actor_factory_installs_multi_harness_routes_on_every_actor(
+    detected_uv_dirs, sharded
+):
+    if sharded:
+        # Shard "judged" is actor 0; shard "tools" has replicas, actors 1 and 2.
+        entries = {
+            0: {"swe_opencode": ["environment_servers"]},
+            1: {"swe_pi": ["environment_servers"]},
+        }
+        gym_configs = {
+            0: _swe_gym_config("swe_opencode"),
+            1: _swe_gym_config("swe_pi"),
+        }
+        config = _shard_env_configs(multi_harness=_MULTI_HARNESS)
+    else:
+        entries = {
+            0: {
+                "swe_opencode": ["environment_servers"],
+                "swe_pi": ["environment_servers"],
+            }
+        }
+        gym_configs = {0: _swe_gym_config("swe_opencode", "swe_pi")}
+        config = _env_configs(multi_harness=_MULTI_HARNESS)
+    cluster = _FakeGymCluster(
+        entries_by_index=entries, gym_configs_by_index=gym_configs
+    )
+    with _patched_cluster(cluster):
+        shard_set = _build(config)
+        nemo_gym_mod.validate_dataset_agent_coverage(
+            shard_set,
+            {"train": [{"extra_env_info": json.dumps(_mixed_rows("group-0", 1)[0])}]},
+        )
+
+    expected = _resolved_routes()
+    assert shard_set.multi_harness == expected
+    assert cluster.installed_routes == dict.fromkeys(
+        range(len(cluster.actors)), expected
+    )
+    assert all(
+        "multi_harness" not in actor_config["initial_global_config_dict"]
+        for actor_config in cluster.actor_configs
+    )
+    if sharded:
+        assert shard_set.route_to_shard == {"swe_opencode": "judged", "swe_pi": "tools"}
+
+
+@pytest.mark.parametrize(
+    ("entries", "gym_config", "gym_routes", "weights", "error", "message"),
+    [
+        (
+            ["swe_opencode", "swe_pi"],
+            _swe_gym_config("swe_opencode", "swe_pi"),
+            {"swe": "swe_opencode"},
+            None,
+            nemo_gym_mod.ShardConfigError,
+            "in both environment_server_routes",
+        ),
+        (
+            ["swe_opencode"],
+            _swe_gym_config("swe_opencode"),
+            {},
+            None,
+            nemo_gym_mod.ShardSetupError,
+            r"not Environment Servers any Gym actor runs: \['swe_pi'\]",
+        ),
+        (
+            ["swe_opencode"],
+            _swe_gym_config("swe_opencode"),
+            {},
+            {"oc": 1, "pi": 0},
+            nemo_gym_mod.ShardSetupError,
+            r"not Environment Servers any Gym actor runs: \['swe_pi'\]",
+        ),
+        (
+            ["swe_opencode", "swe_pi"],
+            _swe_gym_config("swe_opencode", "swe_pi", pi_resources="scale_swe"),
+            {},
+            None,
+            ValueError,
+            "different resources servers",
+        ),
+    ],
+    ids=["in-both", "not-running", "weight-0-not-running", "different-verifiers"],
+)
+def test_actor_factory_cleans_up_after_refusing_multi_harness(
+    detected_uv_dirs, entries, gym_config, gym_routes, weights, error, message
+):
+    multi_harness = {**_MULTI_HARNESS, **({"weights": weights} if weights else {})}
+    cluster = _FakeGymCluster(
+        entries_by_index={0: dict.fromkeys(entries, ["environment_servers"])},
+        environment_routes_by_index={0: gym_routes},
+        gym_configs_by_index={0: gym_config},
+    )
+    with _patched_cluster(cluster):
+        with pytest.raises(error, match=message):
+            _build(_env_configs(multi_harness=multi_harness))
+
+    cluster.ray.kill.assert_called_once_with(cluster.actors[0])
+
+
+def test_sharded_factory_rejects_a_shard_override_of_multi_harness(detected_uv_dirs):
+    config = _shard_env_configs(
+        multi_harness=_MULTI_HARNESS,
+        shards=[
+            {"name": "judged", "config_paths": ["judge.yaml"]},
+            {
+                "name": "tools",
+                "config_paths": ["tools.yaml"],
+                "overrides": {"multi_harness": {"weights": {"oc": 1, "pi": 3}}},
+            },
+        ],
+    )
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        with pytest.raises(nemo_gym_mod.ShardConfigError, match="'tools' overrides"):
+            _build(config)
+
+    assert cluster.actors == []
+
+
+def test_actor_describes_its_servers_and_labels_rows_once_routes_are_installed():
+    routes = _resolved_routes()
+    actor = _spun_up_actor()
+    row = _mixed_rows("group-7", 1)[0]
+
+    with _stub_gym_resolved_config(
+        DictConfig(_swe_gym_config("swe_opencode", "swe_pi"))
+    ):
+        descriptions = actor.describe_environment_servers(
+            ["swe_opencode", "swe_pi", "oc", "missing"]
+        )
+
+    assert set(descriptions) == {"swe_opencode", "swe_pi"}
+    assert descriptions["swe_pi"].agent == "pi"
+    assert actor._selected_harness(row) is None
+    actor.set_multi_harness_routes(routes)
+    assert actor._selected_harness(row) == routes.select("swe", "group-7").harness
+    math_row = {"task_id": {"taskset": "math", "task_id": "1"}, "task_input": {}}
+    assert actor._selected_harness(math_row) is None
+    assert actor._selected_harness({"agent_ref": {"name": "agent"}}) is None

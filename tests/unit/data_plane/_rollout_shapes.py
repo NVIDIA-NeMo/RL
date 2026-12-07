@@ -51,8 +51,7 @@ def make_rollout_batch(
 ) -> dict[str, Any]:
     """Return a fields dict shaped like rollout's first put.
 
-    Mirrors what ``SyncRolloutActor.rollout_to_tq`` actually writes:
-    int64 token ids, int32 masks, bf16 logprobs, fp32 (or bf16) advantages,
+    Carries int64 token ids, int32 masks, bf16 logprobs, fp32 (or bf16) advantages,
     optional ``multi_modal_inputs`` dict for VLM models.
 
     Args:
@@ -157,46 +156,6 @@ def make_realistic_tags(
         }
         for i in range(n)
     ]
-
-
-def make_multi_turn_message_log(
-    n: int,
-    *,
-    turns_per_sample: list[int] | None = None,
-    seed: int = 42,
-) -> list[list[dict[str, Any]]]:
-    """Realistic multi-turn message_log: list-of-turn-dicts per sample.
-
-    Each turn carries ``role`` (alternating user/assistant), ``content``
-    (string), and ``token_ids`` (int64 tensor). Variable turn counts
-    capture the jagged case that ``decompose_message_log`` flattens.
-
-    Args:
-        n: Number of samples.
-        turns_per_sample: Optional explicit turn count per sample. If
-            None, random in ``[1, 4]``.
-        seed: RNG seed.
-    """
-    g = torch.Generator().manual_seed(seed)
-    if turns_per_sample is None:
-        turns_per_sample = [int(t) for t in torch.randint(1, 5, (n,), generator=g)]
-    out: list[list[dict[str, Any]]] = []
-    for i, k in enumerate(turns_per_sample):
-        sample_log: list[dict[str, Any]] = []
-        for t in range(k):
-            role = "user" if t % 2 == 0 else "assistant"
-            tok_len = int(torch.randint(8, 64, (1,), generator=g))
-            sample_log.append(
-                {
-                    "role": role,
-                    "content": f"sample_{i}_turn_{t}_text",
-                    "token_ids": torch.randint(
-                        1, 50000, (tok_len,), generator=g, dtype=torch.long
-                    ),
-                }
-            )
-        out.append(sample_log)
-    return out
 
 
 # ── Cross-file test helpers (deduped from per-file definitions) ──────────────

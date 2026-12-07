@@ -19,12 +19,75 @@ import pytest
 
 from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
+
+@pytest.mark.parametrize(
+    "old_key,new_key",
+    [
+        ("context_compaction", "enabled"),
+        ("forest_training", "enabled"),
+        ("selection_policy", "selection_policy"),
+    ],
+)
+@pytest.mark.parametrize("value", [True, False, None, "returned_history"])
+@pytest.mark.parametrize("forest", [{}, {"forest": {"enabled": True}}])
+def test_moved_forest_keys_require_explicit_migration(old_key, new_key, value, forest):
+    with pytest.raises(
+        ValueError,
+        match=rf"token_capture\.{old_key} -> token_capture\.forest\.{new_key}",
+    ):
+        check_outdated_config({"token_capture": {old_key: value, **forest}})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"token_capture": {}},
+        {"token_capture": {"forest": {"enabled": False}}},
+        {
+            "token_capture": {
+                "forest": {"enabled": True, "selection_policy": "all_captured"}
+            }
+        },
+    ],
+)
+def test_forest_block_has_no_moved_keys(config):
+    check_outdated_config(config)
+
+
+@pytest.mark.parametrize("legacy", [True, False, None])
+def test_token_level_loss_requires_explicit_migration(legacy: bool | None) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"loss_fn\.token_level_loss was removed.*global_token_mean.*sequence_mean",
+    ):
+        check_outdated_config(
+            {
+                "loss_fn": {
+                    "token_level_loss": legacy,
+                    "normalization": "global_token_mean",
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "normalization", [None, "global_token_mean", "sequence_mean", "group_token_mean"]
+)
+def test_current_loss_normalization_is_accepted(normalization: str | None) -> None:
+    check_outdated_config({"loss_fn": {"normalization": normalization}})
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # The entrypoints under test are every file under ENTRYPOINTS_DIRS that imports
 # MasterConfig, plus ENTRYPOINTS_EXTRA_FILES.
 ENTRYPOINTS_DIRS = ["examples", "research"]
-ENTRYPOINTS_EXTRA_FILES = [REPO_ROOT / "tools" / "refit_verifier.py"]
+ENTRYPOINTS_EXTRA_FILES = [
+    REPO_ROOT / "tools" / "refit_verifier.py",
+    # The SingleController launchers under examples/ resolve their config here.
+    REPO_ROOT / "nemo_rl/algorithms/single_controller_utils/entrypoint_utils.py",
+]
 
 
 def _entrypoints() -> list[Path]:
@@ -300,32 +363,239 @@ def test_absent_checkpointing_passes():
 
 
 # ============================================================================
-# reject_outdated_mcore_refit_offload_key
+# reject_outdated_mcore_generation_keys
 # ============================================================================
 
 
-@pytest.mark.parametrize("value", [True, False])
-def test_outdated_mcore_refit_offload_key_is_rejected(value):
-    config = {
-        "policy": {
-            "generation": {
-                "mcore_generation_config": {"offload_policy_before_refit": value}
-            }
-        }
-    }
+@pytest.mark.parametrize(
+    ("key", "value", "replacement"),
+    [
+        ("offload_policy_before_refit", True, r"policy\.offload_policy_before_refit"),
+        ("offload_policy_before_refit", False, r"policy\.offload_policy_before_refit"),
+        ("buffer_guaranteed_fraction", 0.1, "paused_buffer_size_gb"),
+        ("unified_memory_level", 0, "kv_cache_management_mode"),
+    ],
+)
+def test_removed_mcore_generation_key_is_rejected(key, value, replacement):
     with pytest.raises(
         ValueError,
-        match=r"policy\.generation\.mcore_generation_config\.offload_policy_before_refit.*policy\.offload_policy_before_refit",
+        match=rf"policy\.generation\.mcore_generation_config\.{key}.*{replacement}",
     ):
-        check_outdated_config(config)
+        check_outdated_config(
+            {"policy": {"generation": {"mcore_generation_config": {key: value}}}}
+        )
 
 
-def test_policy_level_refit_offload_key_passes():
+def test_removed_mcore_generation_keys_report_the_first_and_current_keys_pass():
+    with pytest.raises(ValueError, match="offload_policy_before_refit"):
+        check_outdated_config(
+            {
+                "policy": {
+                    "generation": {
+                        "mcore_generation_config": {
+                            "offload_policy_before_refit": True,
+                            "buffer_guaranteed_fraction": 0.1,
+                            "unified_memory_level": 0,
+                        }
+                    }
+                }
+            }
+        )
+
     check_outdated_config(
         {
             "policy": {
                 "offload_policy_before_refit": True,
-                "generation": {"mcore_generation_config": {}},
+                "generation": {
+                    "mcore_generation_config": {
+                        "buffer_size_gb": 10,
+                        "kv_cache_management_mode": "persist",
+                    }
+                },
             }
         }
     )
+
+
+# ============================================================================
+# reject_outdated_real_quant_ignore
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("ignore", "real_quant"), [(None, False), ([], True), (["*.layers.0.*"], True)]
+)
+def test_removed_real_quant_ignore_is_rejected(
+    ignore: list[str] | None, real_quant: bool
+) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"policy\.generation\.real_quant_ignore was removed.*policy\.quant_cfg",
+    ):
+        check_outdated_config(
+            {
+                "policy": {
+                    "quant_cfg": "W4A16_NVFP4_CFG",
+                    "generation": {
+                        "real_quant": real_quant,
+                        "real_quant_ignore": ignore,
+                    },
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"policy": None}, {"policy": {"generation": None}}],
+)
+def test_absent_real_quant_ignore_passes(config: dict[str, Any]) -> None:
+    check_outdated_config(config)
+
+
+def test_policy_quant_recipe_replaces_generation_ignore_list() -> None:
+    check_outdated_config(
+        {
+            "policy": {
+                "quant_cfg": "examples/modelopt/quant_configs/nvfp4_experts.yaml",
+                "generation": {"real_quant": True},
+            }
+        }
+    )
+
+
+# ============================================================================
+# reject_outdated_dynamo_router_reset_states
+# ============================================================================
+
+
+def _dynamo_frontend_config(frontend_args: dict) -> dict:
+    return {"policy": {"generation": {"dynamo_cfg": {"frontend_args": frontend_args}}}}
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_dynamo_router_reset_states_is_rejected(value):
+    with pytest.raises(
+        ValueError,
+        match=r"frontend_args\.router_reset_states was removed.*--router-reset-states",
+    ):
+        check_outdated_config(
+            _dynamo_frontend_config({"router_mode": "kv", "router_reset_states": value})
+        )
+
+
+def test_dynamo_frontend_args_without_router_reset_states_pass():
+    check_outdated_config(_dynamo_frontend_config({"router_mode": "kv"}))
+
+
+# ============================================================================
+# reject_outdated_dynamo_router_mode
+# ============================================================================
+
+
+def test_dynamo_power_of_two_router_is_rejected():
+    with pytest.raises(
+        ValueError, match=r"router_mode='power-of-two' was removed.*least-loaded"
+    ):
+        check_outdated_config(_dynamo_frontend_config({"router_mode": "power-of-two"}))
+
+
+@pytest.mark.parametrize("frontend_args", [{"router_mode": "least-loaded"}, {}])
+def test_dynamo_router_modes_that_still_exist_pass(frontend_args):
+    check_outdated_config(_dynamo_frontend_config(frontend_args))
+
+
+@pytest.mark.parametrize(
+    "generation",
+    [
+        {"backend": "vllm"},
+        {"backend": "vllm", "dynamo": True, "dynamo_cfg": {"frontend_args": {}}},
+    ],
+)
+def test_generation_without_removed_dynamo_keys_passes(generation):
+    check_outdated_config({"policy": {"generation": generation}})
+
+
+# ============================================================================
+# reject_outdated_dynamo_backend
+# ============================================================================
+
+
+def _generation_config(**generation) -> dict:
+    return {"policy": {"generation": generation}}
+
+
+@pytest.mark.parametrize(
+    "generation, removed",
+    [
+        ({"backend": "dynamo"}, r"backend=vllm and policy\.generation\.dynamo=true"),
+        ({"dynamo_cfg": {"engine": "vllm"}}, r"dynamo_cfg\.engine"),
+        ({"dynamo_cfg": {"control_timeout_s": 600}}, r"dynamo_cfg\.control_timeout_s"),
+        (
+            {"dynamo_cfg": {"metrics_include_prefixes": None}},
+            r"dynamo_cfg\.metrics_include_prefixes",
+        ),
+        (
+            {"dynamo_cfg": {"metrics_exclude_prefixes": None}},
+            r"dynamo_cfg\.metrics_exclude_prefixes",
+        ),
+        (
+            {"dynamo_cfg": {"worker_args": {"tool_call_parser": "hermes"}}},
+            r"dynamo_cfg\.worker_args was removed",
+        ),
+        (
+            {"dynamo_cfg": {"frontend_args": {"tokenizer_cache": False}}},
+            r"frontend_args\.tokenizer_cache was",
+        ),
+    ],
+)
+def test_removed_dynamo_config_is_rejected(generation, removed):
+    with pytest.raises(ValueError, match=removed):
+        check_outdated_config(
+            _generation_config(**{"backend": "vllm", "dynamo": True, **generation})
+        )
+
+
+# ============================================================================
+# reject_outdated_rollout_recovery_granularity
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    "removed_key,replacement",
+    [
+        ("default_granularity", "rollout_recovery.target_level"),
+        ("task_granularity_overrides", "task_source_target_level_overrides"),
+        ("task_source_granularity_overrides", "task_source_target_level_overrides"),
+        ("agent_granularity_overrides", "agent_target_level_overrides"),
+    ],
+)
+def test_removed_rollout_recovery_granularity_key_is_rejected(removed_key, replacement):
+    value = "prompt_group" if removed_key == "default_granularity" else {}
+    with pytest.raises(
+        ValueError, match=rf"rollout_recovery\.{removed_key} -> \S*{replacement}"
+    ):
+        check_outdated_config({"rollout_recovery": {removed_key: value}})
+
+
+def test_task_name_override_names_the_new_key():
+    with pytest.raises(ValueError, match="keyed by extra_env_info.task_source"):
+        check_outdated_config(
+            {"rollout_recovery": {"task_granularity_overrides": {"legacy": "sibling"}}}
+        )
+
+
+def test_current_rollout_recovery_keys_pass():
+    check_outdated_config(
+        {
+            "rollout_recovery": {
+                "target_level": "prompt_group",
+                "task_source_target_level_overrides": {"genrm": "prompt_group"},
+                "agent_target_level_overrides": {},
+            }
+        }
+    )
+
+
+def test_absent_rollout_recovery_passes():
+    check_outdated_config({"policy": {}})

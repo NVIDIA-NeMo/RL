@@ -37,7 +37,11 @@ from nemo_rl.data.megatron_sft_packed import (
 )
 from nemo_rl.data.multimodal_utils import PACKED_MULTIMODAL_FIELDS, PackedTensor
 from nemo_rl.data_plane.codec import pad_field
-from nemo_rl.data_plane.schema import MICROBATCH_PADDED_FIELDS, OPD_FULL_FIELDS
+from nemo_rl.data_plane.schema import (
+    MICROBATCH_PADDED_FIELDS,
+    OPD_FULL_FIELDS,
+    ROUTER_EXCLUDED_ROWS,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
 from nemo_rl.models.megatron.alignment import get_fp8_token_alignment
@@ -452,8 +456,12 @@ def get_microbatch_iterator(
     elif cfg["sequence_packing"]["enabled"]:
         uses_hybridep = uses_hybridep_flex_dispatcher(cfg["megatron_cfg"])
         # Alignment padding between packed sequences must not reach expert-bias
-        # statistics with any dispatcher, not only HybridEP.
-        create_packed_seq_padding_mask = uses_hybridep or create_router_padding_mask
+        # statistics with any dispatcher, not only HybridEP. A self-packing model
+        # never receives a caller-built mask, so HybridEP alone requests none
+        # there; an expert-bias request still does and is rejected downstream.
+        create_packed_seq_padding_mask = (
+            uses_hybridep and not delegate_pack_to_model
+        ) or create_router_padding_mask
         prepad_packed_seq_for_hybridep = uses_hybridep and cfg["megatron_cfg"].get(
             "moe_hybridep_prepad_packed_inputs"
         )
@@ -1058,7 +1066,7 @@ def process_microbatch(
                             cp_size=get_context_parallel_world_size(),
                         )
                     full_padding_mask = get_packed_seq_padding_mask(
-                        cu_seqlens=cu_seqlens,
+                        cu_seqlens=_router_cu_seqlens(cu_seqlens, data_dict),
                         cu_seqlens_padded=cu_seqlens_padded,
                         total_tokens=input_ids.shape[1],
                     )
@@ -1261,7 +1269,9 @@ def process_microbatch(
                         "Nonpacked router padding masks require input lengths "
                         f"in {lengths_key!r}."
                     )
-                lengths = data_dict[lengths_key].to(device=input_ids.device)
+                lengths = _router_valid_lengths(
+                    data_dict[lengths_key].to(device=input_ids.device), data_dict
+                )
                 padding_mask = torch.arange(
                     input_ids.shape[1], device=input_ids.device
                 ).unsqueeze(0) >= lengths.unsqueeze(1)
@@ -1664,6 +1674,29 @@ def _prepare_vlm_batch_for_megatron(
         None,
         cu_seqlens_padded,
     )
+
+
+def _router_valid_lengths(
+    lengths: torch.Tensor, data_dict: BatchedDataDict[Any]
+) -> torch.Tensor:
+    """Give rows excluded from expert-bias statistics no router-visible tokens."""
+    if ROUTER_EXCLUDED_ROWS not in data_dict:
+        return lengths
+    excluded = data_dict[ROUTER_EXCLUDED_ROWS].to(device=lengths.device).bool()
+    if excluded.shape != lengths.shape:
+        raise ValueError(f"{ROUTER_EXCLUDED_ROWS} must hold one flag per row")
+    return lengths.masked_fill(excluded, 0)
+
+
+def _router_cu_seqlens(
+    cu_seqlens: torch.Tensor | None, data_dict: BatchedDataDict[Any]
+) -> torch.Tensor | None:
+    """Packed counterpart of ``_router_valid_lengths``; padded offsets are unchanged."""
+    if cu_seqlens is None or ROUTER_EXCLUDED_ROWS not in data_dict:
+        return cu_seqlens
+    lengths = _router_valid_lengths(cu_seqlens[1:] - cu_seqlens[:-1], data_dict)
+    offsets = cu_seqlens[:1] + lengths.cumsum(0).to(cu_seqlens.dtype)
+    return torch.cat((cu_seqlens[:1], offsets))
 
 
 def _pack_sequences_for_megatron(
@@ -2120,6 +2153,17 @@ def get_and_validate_seqlen(data: BatchedDataDict[Any]):
         if k in PACKED_MULTIMODAL_FIELDS or k in OPD_FULL_FIELDS:
             continue
         if torch.is_tensor(v) and not v.is_nested and len(v.shape) > 1:
+            if k in MICROBATCH_PADDED_FIELDS and v.shape[sequence_dim] != seq_dim_size:
+                # These fields are widened in process_microbatches. A dense
+                # single-row fetch can still have its unpadded sequence width.
+                lengths = data.get("input_lengths")
+                assert lengths is not None and (
+                    lengths.numel() == v.shape[0] == data["input_ids"].shape[0]
+                ), f"{k} requires input_lengths aligned with its rows"
+                assert int(lengths.max()) <= v.shape[sequence_dim] <= seq_dim_size, (
+                    f"{k} must cover every real token without exceeding the input width"
+                )
+                continue
             assert v.shape[sequence_dim] == seq_dim_size, (
                 f"Dim 1 must be the sequence dim, expected dim 1={seq_dim_size} but got shape {v.shape} for key {k}"
             )

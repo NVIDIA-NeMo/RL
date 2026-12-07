@@ -17,7 +17,7 @@ import gc
 import inspect
 import logging
 import os
-import sys
+from functools import cached_property
 from typing import Any, Optional, cast
 
 import ray
@@ -46,9 +46,13 @@ from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
-    resolve_vllm_video_config,
     validate_nvfp4_pertoken_model,
-    vllm_nemotron_h_fp32_lm_head_enabled,
+    vllm_fp32_lm_head_enabled,
+)
+from nemo_rl.models.generation.vllm.lora_utils import make_native_lora_request
+from nemo_rl.models.generation.vllm.output_limits import (
+    _context_capped_max_new_tokens,
+    per_request_output_limits,
 )
 from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
 from nemo_rl.models.generation.vllm.utils import (
@@ -60,13 +64,13 @@ from nemo_rl.models.generation.vllm.utils import (
     pad_and_align_routed_expert_indices,
     validate_rollout_prompt,
 )
-from nemo_rl.models.generation.vllm.video_utils import (
-    register_torchcodec_vllm_video_loader,
-)
+from nemo_rl.models.generation.vllm.video_utils import register_vllm_video_loader
 from nemo_rl.models.generation.vllm.worker_utils import (
+    find_dummy_weights_only_checkpoint,
     find_tokenizer_required_architectures,
-    resolve_data_parallel_local_rank,
     resolve_distributed_executor_backend,
+    resolve_vllm_dp_settings,
+    resolve_vllm_dp_size,
 )
 from nemo_rl.models.huggingface.common import ModelFlag
 from nemo_rl.models.policy.utils import is_vllm_v1_engine_enabled
@@ -78,6 +82,7 @@ from nemo_rl.telemetry.setup import (
     vllm_native_tracing_requested,
 )
 from nemo_rl.telemetry.span_groups import RLSpanGroup
+from nemo_rl.utils import compile_cache
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
 from nemo_rl.weight_sync.checkpoint_engine_config import (
@@ -85,19 +90,6 @@ from nemo_rl.weight_sync.checkpoint_engine_config import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _context_capped_max_new_tokens(
-    *, configured_max_new_tokens: int, input_length: int, max_model_len: int
-) -> int:
-    """Cap generation so the training prompt and response fit the context."""
-    remaining_context = max_model_len - input_length
-    if remaining_context <= 0:
-        raise ValueError(
-            "Cannot generate from an input whose training length exhausts the "
-            f"model context: input_length={input_length}, max_model_len={max_model_len}."
-        )
-    return min(configured_max_new_tokens, remaining_context)
 
 
 def _maybe_enable_vllm_native_tracing(llm_kwargs: dict[str, Any]) -> None:
@@ -221,6 +213,38 @@ def _merge_fp8_kwargs(vllm_kwargs: dict[str, Any], fp8_kwargs: dict[str, Any]) -
     vllm_kwargs["hf_overrides"] = merged_hf_overrides
 
 
+def _apply_fp32_lm_head(vllm_cfg: dict[str, Any], vllm_kwargs: dict[str, Any]) -> None:
+    """Turn on vLLM's fp32 LM head when ``vllm_cfg.fp32_lm_head`` is set.
+
+    ``head_dtype="float32"`` (vllm-project/vllm#48390) makes vLLM's
+    LogitsProcessor run the lm_head GEMM on the bf16 operands with an fp32
+    output, the same GEMM as Megatron's ``logit_dtype=float32``, for any model
+    whose lm_head is unquantized. ``vllm_kwargs["hf_overrides"]`` must be a dict.
+    """
+    if not vllm_fp32_lm_head_enabled(vllm_cfg):
+        return
+    hf_overrides = vllm_kwargs["hf_overrides"]
+    if hf_overrides.get("head_dtype", "float32") != "float32":
+        raise ValueError(
+            "vllm_cfg.fp32_lm_head=true conflicts with hf_overrides.head_dtype="
+            f"{hf_overrides['head_dtype']!r}; remove the override."
+        )
+    hf_overrides["head_dtype"] = "float32"
+
+
+def _use_vllm_sampling_defaults(llm_kwargs: dict[str, Any]) -> None:
+    """Keep vLLM from taking sampling defaults from the model's generation_config.json.
+
+    With ``generation_config="vllm"``, a request that leaves a sampling field
+    unset gets vLLM's neutral value instead of the model file's (for example
+    Qwen2.5-Instruct's ``repetition_penalty: 1.05``), which the trainer does not
+    replay, and a request without ``max_tokens`` is no longer limited by the
+    model file's ``max_new_tokens``. EOS ids still load from the model file. A
+    ``generation_config`` set in ``vllm_kwargs`` is kept.
+    """
+    llm_kwargs.setdefault("generation_config", "vllm")
+
+
 def _validate_worker_extension_cls(
     vllm_kwargs: dict[str, Any], required_worker_extension_cls: str
 ) -> None:
@@ -330,10 +354,13 @@ class BaseVllmGenerationWorker:
             init_kwargs["seed"] = seed
             # Need to give each DP group its own vllm cache to address:
             # https://github.com/vllm-project/vllm/issues/18851
-            env_vars["VLLM_CACHE_ROOT"] = (
+            # With persistent compile caches, the engine's folder is under the
+            # node-local cache and filled from it before the engine starts.
+            env_vars["VLLM_CACHE_ROOT"] = compile_cache.vllm_engine_dir(seed) or (
                 os.environ.get("VLLM_CACHE_ROOT", os.path.expanduser("~/.cache/vllm"))
                 + f"_{seed}"
             )
+            env_vars.update(compile_cache.env_overrides("vllm"))
 
             # Give each vLLM engine a deterministic starting VLLM_PORT for the
             # TP/DP rendezvous. vLLM's _get_open_port() reads VLLM_PORT and
@@ -398,10 +425,8 @@ class BaseVllmGenerationWorker:
             env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
             init_kwargs["fraction_of_gpus"] = num_gpus
         else:
-            # TP=1: profile the outer worker directly since it runs the engine in-process.
-            # When TP>1, nsight is NOT applied here to avoid interfering with Ray's compiled
-            # DAG used by the internal vLLM TP workers. Instead, ray_workers_use_nsight is
-            # set in _create_engine_from_config to profile the internal workers.
+            # TP=1: the engine runs in this worker, so profile it here. TP>1: _load_model sets
+            # ray_workers_use_nsight and the nemo_rl vLLM plugin configures the internal TP workers.
             runtime_env = get_nsight_config_if_pattern_matches("vllm_generation_worker")
 
         env_vars["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
@@ -493,20 +518,13 @@ class BaseVllmGenerationWorker:
         self.fraction_of_gpus = fraction_of_gpus
         self.is_model_owner = bundle_indices is not None
         self._extra_env_vars = extra_env_vars
+        self._native_lora_request: Any = None
 
-        # Store the Python executable being used by this worker
-        self.py_executable = sys.executable
-
-        vllm_cfg = self.cfg["vllm_cfg"]
         _apply_vllm_patches(
-            self.py_executable,
-            extra_env_vars=extra_env_vars,
-            nemotron_h_fp32_lm_head=vllm_nemotron_h_fp32_lm_head_enabled(vllm_cfg),
-            require_moe_routed_experts_capture=bool(
-                (self.cfg.get("vllm_kwargs") or {}).get(
-                    "enable_return_routed_experts", False
-                )
-            ),
+            extra_env_vars=[
+                *(extra_env_vars or []),
+                *compile_cache.env_overrides("vllm"),
+            ],
         )
 
         # Skip model loading if we're not the model owner
@@ -532,6 +550,13 @@ class BaseVllmGenerationWorker:
         Split out from __init__ so it can be deferred (defer_model_load=True)
         and run after ports are reserved, overlapping with NeMo Gym init.
         """
+        if "ray_workers_use_nsight" in (self.cfg.get("vllm_kwargs") or {}):
+            raise ValueError(
+                "generation.vllm_kwargs.ray_workers_use_nsight is not supported: NeMo RL "
+                "sets it from NRL_NSYS_WORKER_PATTERNS. To profile the vLLM workers, set "
+                "NRL_NSYS_WORKER_PATTERNS and NRL_NSYS_PROFILE_STEP_RANGE instead."
+            )
+
         from vllm.logger import init_logger
 
         logger = init_logger("vllm_load_model")
@@ -543,6 +568,7 @@ class BaseVllmGenerationWorker:
             import vllm
 
             self.SamplingParams = vllm.SamplingParams
+            self._native_lora_request = make_native_lora_request(self.cfg)
         except ImportError:
             raise ImportError(
                 "vLLM is not installed. Please check that the py_executable in the runtime_env of VllmGenerationWorker "
@@ -613,26 +639,29 @@ class BaseVllmGenerationWorker:
         os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
 
         # We should use vLLM DP if ep_size > tp_size since EP_SIZE = DP_SIZE * TP_SIZE in vLLM.
-        # See details in https://github.com/vllm-project/vllm/blob/main/examples/offline_inference/data_parallel.py
-        if self.expert_parallel_size > self.tensor_parallel_size:
-            # set vLLM DP rank
-            world_size = int(os.environ["VLLM_DP_SIZE"]) * model_parallel_size
-            rank = int(os.environ["RANK"]) % world_size
-            os.environ["VLLM_DP_RANK"] = str(rank // model_parallel_size)
-            os.environ["VLLM_DP_RANK_LOCAL"] = str(
-                resolve_data_parallel_local_rank(
-                    rank, model_parallel_size, executor_backend
-                )
+        if (
+            resolve_vllm_dp_size(self.tensor_parallel_size, self.expert_parallel_size)
+            > 1
+        ):
+            env_updates, kwarg_updates = resolve_vllm_dp_settings(
+                rank=int(os.environ["RANK"]),
+                tensor_parallel_size=self.tensor_parallel_size,
+                pipeline_parallel_size=self.pipeline_parallel_size,
+                expert_parallel_size=self.expert_parallel_size,
+                addresses=eval(os.environ["AVAILABLE_ADDR_LIST"]),
+                ports=eval(os.environ["AVAILABLE_PORT_LIST"]),
+                async_engine=self.cfg["vllm_cfg"]["async_engine"],
+                executor_backend=executor_backend,
             )
-            # set vLLM DP address and port
-            leader_rank = int(os.environ["RANK"]) // world_size * world_size
-            addr_list = eval(os.environ["AVAILABLE_ADDR_LIST"])
-            port_list = eval(os.environ["AVAILABLE_PORT_LIST"])
-            os.environ["VLLM_DP_MASTER_IP"] = addr_list[leader_rank]
-            os.environ["VLLM_DP_MASTER_PORT"] = str(port_list[leader_rank])
+            os.environ.update(env_updates)
+            vllm_kwargs.update(kwarg_updates)
 
         load_format = self.cfg["vllm_cfg"]["load_format"]
-        if ModelFlag.VLLM_LOAD_FORMAT_AUTO.matches(self.model_name):
+        # Real-quant refit fills the packed runtime from dummy weights; a BF16
+        # checkpoint cannot populate packed parameters.
+        if not self.cfg.get("real_quant") and ModelFlag.VLLM_LOAD_FORMAT_AUTO.matches(
+            self.model_name
+        ):
             load_format = "auto"
 
         # MTP speculative decoding with load_format="dummy" gets its policy
@@ -656,13 +685,13 @@ class BaseVllmGenerationWorker:
             and vllm_kwargs["distributed_executor_backend"] == "ray"
         ):
             logger.warning(
-                "Nsight profiling is enabled for vllm internal TP workers via ray_workers_use_nsight. "
-                "The outer VllmGenerationWorker is NOT profiled to avoid interfering with Ray's compiled DAG. "
-                "vLLM's default nsight config is overridden with capture-range=cudaProfilerApi so that "
-                "profiling is deferred until start_gpu_profiling() is called."
+                "Nsight profiling is enabled for the vLLM internal TP workers via "
+                "ray_workers_use_nsight; the nemo_rl vLLM plugin gives them NeMo RL's "
+                "deferred-capture config, so profiling starts when start_gpu_profiling() "
+                "is called."
             )
             vllm_kwargs["ray_workers_use_nsight"] = True
-            self._patch_vllm_nsight_config()
+            self._check_vllm_nsight_plugin()
 
         # Call init_fp8 when precision is fp8
         # (kv_cache_dtype can be fp8/fp8_e4m3 or auto, validated in init_fp8)
@@ -681,6 +710,7 @@ class BaseVllmGenerationWorker:
 
         if not isinstance(vllm_kwargs.get("hf_overrides"), dict):
             vllm_kwargs["hf_overrides"] = {}
+        _apply_fp32_lm_head(self.cfg["vllm_cfg"], vllm_kwargs)
 
         # Override HF config for gpt-oss models to ensure compatibility with megatron
         # The megatron --> hf export is done in bf16, so we disable quantization
@@ -690,11 +720,14 @@ class BaseVllmGenerationWorker:
         )
         if parse_nvfp4_pertoken_rollout(self.cfg) is not None:
             validate_nvfp4_pertoken_model(hf_config)
+        dummy_only_checkpoint = find_dummy_weights_only_checkpoint(hf_config)
+        assert dummy_only_checkpoint is None or load_format == "dummy", (
+            f"Loading a {dummy_only_checkpoint} checkpoint in vLLM is only supported "
+            "with load_format='dummy' (NeMo-RL refits bf16 weights). "
+            f"Got load_format={load_format!r}."
+        )
         if "GptOssForCausalLM" in getattr(hf_config, "architectures", []):
             if "quantization_config" in hf_config:
-                assert load_format == "dummy", (
-                    "Loading quantized GPT-OSS models is currently only supported with load_format='dummy'."
-                )
                 # disable quantization
                 vllm_kwargs["hf_overrides"]["quantization_config"] = {}
         elif detected_arch := find_tokenizer_required_architectures(
@@ -716,11 +749,6 @@ class BaseVllmGenerationWorker:
             # ZMQ (load_format='dummy'). Clear the auto-detected quantization_config
             # so vLLM allocates bf16 buffers instead of building Fp8Config.
             if hasattr(hf_config, "quantization_config"):
-                assert load_format == "dummy", (
-                    "Loading FP8-quantized Mistral3 in vLLM is only supported "
-                    "with load_format='dummy' (NeMo-RL refits bf16 weights via "
-                    "ZMQ). Got load_format=%r." % load_format
-                )
                 # NeMo-RL refits bf16 weights, so we intentionally clear any fp8
                 # quantization here -- including the quantization="fp8" that
                 # init_fp8 set above when precision == "fp8". Warn so a
@@ -750,6 +778,13 @@ class BaseVllmGenerationWorker:
         )
         _validate_worker_extension_cls(vllm_kwargs, default_worker_extension_cls)
         _log_effective_quantization_ignore_patterns(self.cfg["vllm_cfg"], vllm_kwargs)
+        if vllm_kwargs.get(
+            "enable_return_routed_experts", False
+        ) and not _resolve_enable_prefix_caching(self.cfg["vllm_cfg"]):
+            raise ValueError(
+                "vLLM returns routed experts (router replay) through its prefix-cache "
+                "blocks; set policy.generation.vllm_cfg.enable_prefix_caching=true."
+            )
         llm_kwargs = dict(
             model=self.model_name,
             served_model_name=self.model_name,
@@ -776,15 +811,13 @@ class BaseVllmGenerationWorker:
         if logprobs_mode is not None:
             llm_kwargs["logprobs_mode"] = logprobs_mode
 
-        video_config = resolve_vllm_video_config(self.cfg)
-        if video_config is not None:
-            register_torchcodec_vllm_video_loader(
-                sampling_style=video_config.sampling_style,
-                temporal_patch_size=video_config.temporal_patch_size,
-            )
+        register_vllm_video_loader(self.cfg)
         _configure_nvfp4_pertoken_engine_kwargs(self.cfg, llm_kwargs)
+        _use_vllm_sampling_defaults(llm_kwargs)
         llm_kwargs.setdefault("worker_extension_cls", default_worker_extension_cls)
         _maybe_enable_vllm_native_tracing(llm_kwargs)
+        # Seed every node this engine runs on before it compiles.
+        compile_cache.prepare_vllm_engine(bundle_indices)
         self._create_engine(llm_kwargs)
         log_gpu_memory_diagnostics(
             label="after_engine_create", worker_type="VllmGenerationWorker", device_id=0
@@ -803,6 +836,20 @@ class BaseVllmGenerationWorker:
     def is_alive(self):
         """Check if the worker is alive."""
         return True
+
+    @cached_property
+    def _expanded_placeholder_token_id(self) -> int | None:
+        """Resolve ``vllm_cfg.expanded_placeholder_token`` for prompt validation."""
+        token = self.cfg["vllm_cfg"].get("expanded_placeholder_token")
+        if token is None:
+            return None
+        vocab = self.llm.renderer.get_tokenizer().get_vocab()
+        if token not in vocab:
+            raise ValueError(
+                f"vllm_cfg.expanded_placeholder_token={token!r} is not a single "
+                "token in the generation tokenizer's vocabulary."
+            )
+        return vocab[token]
 
     def _tokenize_prompt_with_bos(
         self, prompt: str | dict[str, Any]
@@ -928,47 +975,51 @@ class BaseVllmGenerationWorker:
         return max_new_tokens
 
     @staticmethod
-    def _patch_vllm_nsight_config() -> None:
-        """Override vLLM's nsight config for internal TP workers to use deferred capture.
+    def _check_vllm_nsight_plugin() -> None:
+        """Fail at engine startup unless vLLM loads NeMo RL's vLLM plugin (``nemo_rl``).
 
-        vLLM's default _configure_ray_workers_use_nsight applies an always-on nsight
-        config (no capture-range, cuda-graph-trace=node) which causes significant
-        overhead and hangs Ray's compiled DAG. This patch replaces it with NeMo RL's
-        lighter config that uses capture-range=cudaProfilerApi, deferring actual
-        tracing until start_gpu_profiling() triggers cudaProfilerStart() on each
-        internal worker via collective_rpc.
+        vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
+        (no capture-range, cuda-graph-trace=node). The ``vllm.general_plugins`` entry
+        point ``nemo_rl`` (``nemo_rl.utils.vllm_plugin.register``) installs NeMo RL's
+        config, which uses capture-range=cudaProfilerApi so tracing waits until
+        start_gpu_profiling() triggers cudaProfilerStart() on each internal worker via
+        collective_rpc. vLLM loads the plugin in every process it starts, including a
+        spawned EngineCore, which runs in this worker's venv: this checks the same entry
+        points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then imports the
+        plugin, since vLLM only logs a plugin that fails to import.
         """
-        from nemo_rl.utils.nsys import NRL_NSYS_PROFILE_STEP_RANGE
+        from importlib.metadata import entry_points
 
-        nsight_config = {
-            "t": "cuda,cudnn,cublas,nvtx",
-            "o": f"'vllm_tp_worker_{NRL_NSYS_PROFILE_STEP_RANGE}_%p'",
-            "stop-on-exit": "true",
-            "s": "none",
-            "capture-range": "cudaProfilerApi",
-            "capture-range-end": "repeat",
-            "cuda-graph-trace": "node",
-        }
-
-        try:
-            from vllm.v1.executor.ray_executor import RayDistributedExecutor
-        except ImportError:
-            from vllm.executor.ray_distributed_executor import (
-                RayDistributedExecutor,
+        name = "nemo_rl"
+        plugins = [
+            ep for ep in entry_points(group="vllm.general_plugins") if ep.name == name
+        ]
+        if not plugins:
+            raise RuntimeError(
+                f"NRL_NSYS_WORKER_PATTERNS is set but the vLLM plugin {name!r} is not "
+                "installed in this venv; rebuild it with NRL_FORCE_REBUILD_VENVS=true."
             )
-
-        def _patched_configure(self, ray_remote_kwargs):
-            runtime_env = ray_remote_kwargs.setdefault("runtime_env", {})
-            runtime_env.update({"nsight": nsight_config})
-            return ray_remote_kwargs
-
-        RayDistributedExecutor._configure_ray_workers_use_nsight = _patched_configure
+        # Parsed as vllm.envs.VLLM_PLUGINS: unset loads every plugin.
+        allowed_plugins = os.environ.get("VLLM_PLUGINS")
+        if allowed_plugins is not None and name not in allowed_plugins.split(","):
+            raise RuntimeError(
+                f"VLLM_PLUGINS={allowed_plugins} excludes {name!r}; add it to profile "
+                "the inner TP workers."
+            )
+        try:
+            plugins[-1].load()  # vLLM keeps the last entry point of a name
+        except Exception as e:
+            raise RuntimeError(
+                f"The vLLM plugin {name!r} ({plugins[-1].value}) fails to import in this "
+                "venv, so vLLM would run without it; rebuild the venv with "
+                "NRL_FORCE_REBUILD_VENVS=true."
+            ) from e
 
     def _get_raw_spec_counters(self) -> dict[str, float | list[float]]:
         """Get the vLLM engine's Prometheus counters.
 
         Returns the engine's whole snapshot -- the spec-decode counters plus the
-        token, sequence-length and request-outcome series -- so one RPC per
+        token, sequence-length, request-outcome, prefix-cache and preemption series -- so one RPC per
         snapshot serves every metric family the driver reports on.
 
         Two shapes in the snapshot do not survive a plain ``{name: value}`` read
@@ -1033,6 +1084,19 @@ class BaseVllmGenerationWorker:
 
 
 class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationWorker):
+    def _generate_idle_dp_batch(self) -> None:
+        assert self.llm is not None
+        sampling_params = self.SamplingParams(
+            temperature=0.0,
+            max_tokens=self.cfg["max_new_tokens"],
+            ignore_eos=True,
+        )
+        self.llm.generate(
+            [{"prompt_token_ids": [self.cfg["_pad_token_id"]]}],
+            sampling_params,
+            use_tqdm=False,
+        )
+
     def _create_engine(self, llm_kwargs: dict[str, Any]) -> None:
         import vllm
 
@@ -1101,6 +1165,14 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         """
         # Handle empty input case
         if len(data["input_ids"]) == 0:
+            if (
+                not self.cfg["vllm_cfg"]["async_engine"]
+                and resolve_vllm_dp_size(
+                    self.tensor_parallel_size, self.expert_parallel_size
+                )
+                > 1
+            ):
+                self._generate_idle_dp_batch()
             # Return empty BatchedDataDict with all required fields
             return BatchedDataDict[GenerationOutputSpec](
                 {
@@ -1133,14 +1205,26 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             "Attempting to generate with either an uninitialized vLLM or non-model-owner"
         )
         cap_to_context = bool(self.cfg["vllm_cfg"].get("cap_max_tokens_to_context"))
-        if cap_to_context or spec_lookahead > 0:
+        output_caps = data.get("max_new_tokens_for_sample")
+        if cap_to_context or spec_lookahead > 0 or output_caps is not None:
             max_model_len = int(self.cfg["vllm_cfg"]["max_model_len"])
             configured_max_new_tokens = int(self.cfg["max_new_tokens"])
+            row_input_lengths = input_lengths.tolist()
+            row_max_new_tokens = (
+                [configured_max_new_tokens] * len(row_input_lengths)
+                if output_caps is None
+                else per_request_output_limits(
+                    output_caps,
+                    row_input_lengths,
+                    configured_max_new_tokens=configured_max_new_tokens,
+                    max_model_len=max_model_len,
+                )
+            )
             per_request_max_new_tokens = []
-            for input_length in input_lengths.tolist():
+            for input_length, row_limit in zip(row_input_lengths, row_max_new_tokens):
                 per_request_max_new_tokens.append(
                     self._request_max_new_tokens(
-                        configured_max_new_tokens=configured_max_new_tokens,
+                        configured_max_new_tokens=row_limit,
                         input_length=int(input_length),
                         max_model_len=max_model_len,
                         cap_to_context=cap_to_context,
@@ -1166,7 +1250,12 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         prompts = format_prompt_for_vllm_generation(data)
         prompts = [self._tokenize_prompt_with_bos(prompt) for prompt in prompts]
         use_tqdm = self.cfg["vllm_cfg"].get("use_tqdm", True)
-        outputs = self.llm.generate(prompts, sampling_params, use_tqdm=use_tqdm)
+        outputs = self.llm.generate(
+            prompts,
+            sampling_params,
+            use_tqdm=use_tqdm,
+            lora_request=self._native_lora_request,
+        )
 
         # Process the outputs - but preserve the original input padding structure
         output_ids_list = []
@@ -1189,7 +1278,9 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             # Extract generated tokens
             sequence_length = input_lengths[i]
             validate_rollout_prompt(
-                input_ids[i, :sequence_length].tolist(), output.prompt_token_ids
+                input_ids[i, :sequence_length].tolist(),
+                output.prompt_token_ids,
+                expanded_placeholder_token_id=self._expanded_placeholder_token_id,
             )
             generation = output.outputs[0]
             generated_tokens = list(generation.token_ids)
@@ -1333,6 +1424,16 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                 "generate_text cannot be used with async_engine=True. Use generate_text_async instead."
             )
 
+        if len(data["prompts"]) == 0:
+            if (
+                resolve_vllm_dp_size(
+                    self.tensor_parallel_size, self.expert_parallel_size
+                )
+                > 1
+            ):
+                self._generate_idle_dp_batch()
+            return BatchedDataDict[GenerationOutputSpec]({"texts": []})
+
         # Extract stop_strings if provided, else use default from config
         batch_stop_strings: list[list[str] | None] = data.get(
             "stop_strings", [self.cfg.get("stop_strings")] * len(data["prompts"])
@@ -1368,7 +1469,12 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         )
         use_tqdm = self.cfg["vllm_cfg"].get("use_tqdm", True)
         prompts = [self._tokenize_prompt_with_bos(prompt) for prompt in data["prompts"]]
-        outputs = self.llm.generate(prompts, sampling_params, use_tqdm=use_tqdm)
+        outputs = self.llm.generate(
+            prompts,
+            sampling_params,
+            use_tqdm=use_tqdm,
+            lora_request=self._native_lora_request,
+        )
         texts = [output.outputs[0].text for output in outputs]
 
         # Convert to BatchedDataDict
@@ -1555,6 +1661,21 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             traceback.print_exc()
             return False
 
+    def _reset_prefix_cache_with_no_batch_in_flight(self) -> None:
+        """Finish the engine's queued batches, then reset the prefix cache.
+
+        ``LLM.generate`` returns once every request has its final output. With
+        async scheduling that can leave one scheduled batch in the in-process
+        engine's queue. vLLM 0.33 asserts that no batch is in flight across a
+        prefix cache reset when routed experts are returned, so the next
+        ``generate`` would fail with "auxiliary output generation changed with
+        output in flight".
+        """
+        engine_client = self.llm.llm_engine.engine_core
+        while engine_client.engine_core.batch_queue:
+            engine_client.get_output()
+        self.llm.llm_engine.reset_prefix_cache()
+
     def reset_prefix_cache(self):
         """Reset the prefix cache of vLLM engine."""
         assert self.llm is not None, (
@@ -1566,7 +1687,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                 "reset_prefix_cache can only be used with async_engine=False. Use reset_prefix_cache_async instead."
             )
 
-        self.llm.llm_engine.reset_prefix_cache()
+        self._reset_prefix_cache_with_no_batch_in_flight()
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -1582,7 +1703,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             )
 
         # Reset the prefix cache to ensure that prefix cache is not reused after weights are updated
-        self.llm.llm_engine.reset_prefix_cache()
+        self._reset_prefix_cache_with_no_batch_in_flight()
         # Clear the renderer's multimodal processor cache (sender side) so it
         # stays in sync with the receiver cache that vLLM clears internally
         # during sleep.  Without this, the sender thinks images are already

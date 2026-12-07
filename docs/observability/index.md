@@ -73,6 +73,7 @@ Not every entry point is wired up: `run_eval.py`, `run_grpo_sliding_puzzle.py`, 
 | RM | `examples/run_rm.py` | `rl.rm.step` |
 | Distillation | `examples/run_distillation.py` | `rl.distillation.step`, `rl.distillation.generation`, `rl.distillation.teacher_logprob_inference`, `rl.distillation.policy_training` |
 | SingleController (GRPO + PPO) | `examples/run_grpo_single_controller.py` | `rl.sc.step`, `rl.sc.generate_and_push`, `rl.sc.policy_and_reference_logprobs`, `rl.sc.advantage_calculation`, `rl.sc.policy_training`, `rl.data_plane.*` |
+| SingleController simulator (rollout-only) | `examples/run_single_controller_simulator.py` | the SingleController spans above, from the same actor, without the logprob, advantage and policy-training spans; `rl.sc.policy_optimizer_step` wraps the simulated hold instead of a GPU step |
 | vLLM generation | `nemo_rl/models/generation/vllm/vllm_generation.py` | `rl.vllm.generate`, `rl.vllm.generate_text` |
 
 The SingleController path differs in where the spans come from. Its driver only builds resources and launches `SingleControllerActor`, so the actor opens the job and step spans and flushes its own telemetry; the entrypoint still calls `init_telemetry_driver` before `init_ray()`, because that is what puts the resolved settings in the environment the actor inherits.
@@ -82,7 +83,7 @@ Each span belongs to a **span group** that controls whether it is emitted at run
 ## What gets exported
 
 - **Traces**: any OTLP-compatible backend (Jaeger, Grafana Tempo, an OpenTelemetry Collector, ...) via OTLP.
-- **Metrics**: the `rl.efficiency.*` async accounting teed from the driver's metrics logger, the training scalars (`rl.reward.mean`, `rl.policy.loss`, …), `rl.setup.duration` for the startup phases, the `rl.vllm.*` engine deltas, the driver-side `gen_ai.*` generation series, and `rl.host.memory.*` per node — see [Metrics](metrics.md).
+- **Metrics**: the `rl.efficiency.*` async accounting teed from the driver's metrics logger, the training scalars (`rl.reward.mean`, `rl.policy.loss`, …), the FLOP tracker's output (`rl.flops.*`), `rl.setup.duration` for the startup phases, the `rl.vllm.*` engine deltas, the driver-side `gen_ai.*` generation series, `rl.host.memory.*` per node, and the Single-Controller's rollout checkpoint series (`rl.checkpoint.*`) — see [Metrics](metrics.md).
 - **Logs** (optional): via the OTel log bridge when `telemetry.logs_enabled` is true — correlates Python `logging` records with the active span's trace ID.
 
 **Every** process that enables telemetry exports, each labelled with `nv.dl.rank` / `nv.dl.world_size`. Narrowing a large fleet down is a collector-side filter rather than a config setting — see [Configuration — Which ranks export](configuration.md#which-ranks-export).

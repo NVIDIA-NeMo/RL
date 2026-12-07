@@ -34,6 +34,9 @@ class ResponseDatasetConfig(TypedDict):
     system_prompt_file: NotRequired[str | None]
     env_name: NotRequired[str]
     processor: NotRequired[str]  # remove once processor is refactored
+    # Task name for the rows; only datasets whose constructor takes `task_name`
+    # (NemoGymDataset) read it.
+    task_name: NotRequired[str | None]
     download_dir: NotRequired[str]
     # Size of the validation data
     split_validation_size: NotRequired[float]
@@ -51,6 +54,7 @@ class ResponseDatasetConfig(TypedDict):
     pad_audio_to_hop_length: NotRequired[bool]
     min_generation_tokens: NotRequired[int]
     max_samples: NotRequired[int | None]
+    image_max_num_tiles: NotRequired[int]
 
 
 class PreferenceDatasetConfig(TypedDict):
@@ -76,6 +80,7 @@ class PreferenceDatasetConfig(TypedDict):
     seed: NotRequired[int]
     max_samples: NotRequired[int | None]
     cache_dir: NotRequired[str | None]
+    image_max_num_tiles: NotRequired[int]
 
 
 class DataConfig(TypedDict):

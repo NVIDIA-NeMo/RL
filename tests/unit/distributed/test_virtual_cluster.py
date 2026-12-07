@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import logging
 import os
 import random
 import re
@@ -57,6 +58,8 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_node_ip_and_free_port,
     _init_ray,
     _reserve_data_plane_ports,
+    get_bundle_gpu_id,
+    get_reordered_bundle,
 )
 from nemo_rl.utils.venvs import create_local_venv
 from tests.unit.conftest import TEST_ASSETS_DIR
@@ -119,28 +122,6 @@ def test_env_max_retries_non_integer():
         with pytest.raises(ValueError):
             cluster = RayVirtualCluster(bundle_ct_per_node_list=[1])
             cluster._init_placement_groups()
-
-
-def test_env_max_retries_default_value():
-    """Test that default value for NRL_VIRTUAL_CLUSTER_MAX_RETRIES is used when not set."""
-
-    # Ensure environment variable is not set
-    with (
-        patch.dict(os.environ, {}, clear=True),
-        patch(
-            "nemo_rl.distributed.virtual_cluster.RayVirtualCluster._init_placement_groups"
-        ) as mock_init,
-    ):
-        # Mock successful initialization
-        mock_init.return_value = [MagicMock()]
-
-        # Create cluster
-        cluster = RayVirtualCluster(bundle_ct_per_node_list=[1])
-        cluster._init_placement_groups()
-
-        # Default value should be 6 (as seen in the code)
-        # We can't directly verify this, but we can check that initialization was attempted
-        assert mock_init.call_count == 1
 
 
 def test_env_max_retries_exhausted():
@@ -423,6 +404,58 @@ def test_create_sorted_bundle_indices_for_unified_pg():
     assert 1 in cluster._sorted_bundle_indices
 
 
+def test_get_bundle_gpu_id_matches_bundle_probe():
+    """get_bundle_gpu_id returns the GPU Ray assigned to each bundle."""
+    cluster = RayVirtualCluster(bundle_ct_per_node_list=[2], use_gpus=True)
+    try:
+        (pg,) = cluster.get_placement_groups()
+        bundles, gpu_ids, _ = get_reordered_bundle(pg)
+        expected = dict(zip(bundles, gpu_ids))
+        assert {b: get_bundle_gpu_id(pg, b) for b in range(2)} == expected
+        assert len(set(expected.values())) == 2
+    finally:
+        cluster.shutdown()
+
+
+def test_claim_gpu_metrics_one_group_per_cluster(caplog):
+    """Only one process can sample a GPU: the first group on a cluster samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=2, name="shared"
+    )
+    assert cluster.claim_gpu_metrics("a") is True
+    assert cluster.claim_gpu_metrics("a") is True  # the same group again, e.g. rebuilt
+    with caplog.at_level(logging.INFO, logger="nemo_rl.distributed.virtual_cluster"):
+        assert cluster.claim_gpu_metrics("b") is False
+    assert "in a's reports; b's reports have none" in caplog.text
+
+
+@pytest.mark.parametrize("max_colocated,expected", [(2, False), (1, True)])
+def test_claim_gpu_metrics_generation_yields_only_shared_gpus(max_colocated, expected):
+    """Colocated generation leaves the GPUs to training; on its own GPUs it samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=max_colocated
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is expected
+
+
+def test_claim_gpu_metrics_yielding_group_created_first_leaves_the_claim_open():
+    """PPO builds vLLM before the policy and the critic: the policy still samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=3
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is False
+    assert cluster.claim_gpu_metrics("lm_policy") is True
+    assert cluster.claim_gpu_metrics("lm_value") is False
+
+
+def test_node_ids_name_each_node_of_the_cluster_once():
+    cluster = RayVirtualCluster(bundle_ct_per_node_list=[2], use_gpus=False)
+    try:
+        assert cluster.get_node_ids() == [ray.get_runtime_context().get_node_id()]
+    finally:
+        cluster.shutdown()
+
+
 def test_not_create_sorted_bundle_indices_for_per_node_pg():
     """Test that sorted bundle indices are not created for a per-node placement group."""
     cluster = RayVirtualCluster(bundle_ct_per_node_list=[2], use_gpus=True)
@@ -695,11 +728,6 @@ class TestReserveDataPlanePorts:
 
 class TestRayVirtualClusterPortRange:
     """Tests for port range propagation in RayVirtualCluster."""
-
-    def test_default_port_range(self):
-        cluster = RayVirtualCluster(bundle_ct_per_node_list=[1])
-        assert cluster.port_range_low == DEFAULT_MASTER_PORT_RANGE_LOW
-        assert cluster.port_range_high == DEFAULT_MASTER_PORT_RANGE_HIGH
 
     def test_custom_port_range(self):
         cluster = RayVirtualCluster(

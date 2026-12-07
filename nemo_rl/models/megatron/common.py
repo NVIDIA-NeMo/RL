@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+import logging
 from typing import Any, Optional
 
 import torch
@@ -22,7 +24,38 @@ from megatron.core.transformer.moe.moe_utils import (
     get_moe_layer_wise_logging_tracker,
     reduce_aux_losses_tracker_across_ranks,
 )
+from megatron.core.transformer.moe.router import Router, TopKRouter
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+from megatron.core.utils import unwrap_model
+
+from nemo_rl.data.multimodal_utils import (
+    chunks_accept_media_token_validity_mask,
+    media_placeholder_token_id_from_chunks,
+)
+
+log = logging.getLogger(__name__)
+
+
+def _unwrapped_chunks(model: Any) -> list[Any]:
+    """Return model chunks after removing distributed/module wrappers."""
+    unwrapped = unwrap_model(model)
+    return list(unwrapped) if isinstance(unwrapped, (list, tuple)) else [unwrapped]
+
+
+def model_slices_context_parallel_inputs(model: Any) -> bool:
+    """Whether the model consumes full THD input and slices CP after embedding."""
+    return any(
+        bool(getattr(chunk, "model_slices_context_parallel_inputs", False))
+        for chunk in _unwrapped_chunks(model)
+    )
+
+
+def model_media_placeholder_token_id(model: Any) -> Optional[int]:
+    """Return the media token only when the model explicitly accepts its mask."""
+    chunks = _unwrapped_chunks(model)
+    if not chunks_accept_media_token_validity_mask(chunks):
+        return None
+    return media_placeholder_token_id_from_chunks(chunks)
 
 
 def _round_up_to_multiple(value: int, multiple: int) -> int:
@@ -194,6 +227,123 @@ def get_aux_loss_track_names(model_config: Any) -> list[str]:
     return track_names
 
 
+def validate_forest_routers(model: Any, *, pack_sequences: bool) -> bool:
+    """Reject routers that Forest execution padding could perturb.
+
+    Padding rows and failed owners' borrowed inputs run through the model, so
+    routing must be dropless and per-token. Return whether expert-bias statistics
+    need a padding mask, and reject models with live updates that cannot take one.
+    """
+    # TODO: Exclude artificial inputs in general; see
+    # https://github.com/NVIDIA-NeMo/RL/pull/4519.
+    for chunk in _unwrapped_chunks(model):
+        for module in chunk.modules():
+            if not isinstance(module, Router):
+                continue
+            config = module.config
+            if (
+                not isinstance(module, TopKRouter)
+                or module.routing_type in ("sinkhorn", "quantile_balancing")
+                or config.moe_expert_capacity_factor is not None
+                or config.moe_expert_rank_capacity_factor is not None
+                or config.moe_pad_experts_for_cuda_graph_inference
+                or config.moe_token_dropping
+                or get_aux_loss_track_names(config)
+            ):
+                raise ValueError(
+                    "Forest execution padding requires dropless per-token MoE routing "
+                    "without auxiliary losses"
+                )
+
+    try:
+        return model_needs_router_padding_mask(model, pack_sequences=pack_sequences)
+    except ValueError as error:
+        raise ValueError(
+            "Forest training needs a router padding mask to keep execution padding "
+            f"and borrowed inputs out of expert-bias statistics: {error}"
+        ) from error
+
+
+def model_self_packs_for_cp(model: Any) -> bool:
+    """Whether the model packs sequences + CP-shards inside its own forward.
+
+    Such models (mbridge VLM wrappers) call ``preprocess_packed_seqs`` in their
+    forward, so NeMo-RL must hand them an unpacked ``[B, S]`` batch instead of
+    pre-packing + CP-sharding itself. New wrappers advertise the capability
+    through ``model_owns_packing``. The Qwen3VL type check remains as a
+    compatibility fallback until that upstream model exposes the capability.
+    """
+    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+
+    chunks = _unwrapped_chunks(model)
+    return any(
+        bool(getattr(chunk, "model_owns_packing", False))
+        or isinstance(chunk, Qwen3VLModel)
+        for chunk in chunks
+    )
+
+
+def model_has_chunkwise_cp(model: Any) -> bool:
+    return any(
+        getattr(
+            getattr(owner, "decoder", None),
+            "_has_linear_layer_with_chunkwise_cp",
+            False,
+        )
+        for chunk in _unwrapped_chunks(model)
+        for owner in (chunk, getattr(chunk, "language_model", None))
+    )
+
+
+def model_needs_router_padding_mask(
+    model: Any,
+    *,
+    pack_sequences: bool = False,
+    allow_unmasked_chunkwise_cp: bool = False,
+) -> bool:
+    """Resolve masks once for nonzero, unfrozen expert-bias updates."""
+    chunks = _unwrapped_chunks(model)
+    # Training/eval mode is transient at setup; rate and frozen buffers define
+    # whether subsequent training can update any expert bias.
+    if not any(
+        getattr(chunk.config, "moe_router_enable_expert_bias", False)
+        and getattr(chunk.config, "moe_router_bias_update_rate", 0.0) != 0.0
+        and any(
+            getattr(module, "expert_bias", None) is not None
+            and not getattr(module, "frozen_expert_bias", False)
+            for module in chunk.modules()
+        )
+        for chunk in chunks
+    ):
+        return False
+    if pack_sequences and model_self_packs_for_cp(model):
+        raise ValueError(
+            "Expert-bias padding masks are unsupported with model-owned sequence "
+            "packing. Disable sequence packing or expert-bias updates; the model "
+            "does not preserve real-token validity through delegated packing."
+        )
+    for chunk in chunks:
+        if "padding_mask" not in inspect.signature(chunk.forward).parameters:
+            raise ValueError(
+                "Expert-bias padding masks require a model forward that "
+                f"explicitly accepts padding_mask; got {type(chunk).__name__}."
+            )
+    if model_has_chunkwise_cp(model):
+        if allow_unmasked_chunkwise_cp:
+            log.warning(
+                "HybridBlock chunkwise context parallelism does not support padding "
+                "masks. Proceeding with padding_mask=None for prepacked HybridEP "
+                "training, keeping expert bias enabled. Padding tokens will contribute "
+                "to expert-load counts and may affect bias updates."
+            )
+            return False
+        raise ValueError(
+            "Expert-bias padding masks are unsupported for "
+            "HybridBlock chunkwise context parallelism."
+        )
+    return True
+
+
 def get_moe_metrics(
     loss_scale: float,
     total_loss_dict: Optional[dict] = None,
@@ -319,3 +469,54 @@ def get_mtp_metrics(loss_scale: float = 1.0) -> dict[str, Any]:
 
         MTPLossLoggingHelper.clean_metrics_in_tracker()
     return metrics
+
+
+def clear_transient_megatron_caches(model: torch.nn.Module) -> None:
+    """Release GPU tensors that outlive a step and pin memory across an offload.
+
+    - RotaryEmbedding's ``@lru_cache(maxsize=32)`` keeps one GPU sin/cos tensor per
+      unique (max_seq_len, offset, packed_seq). With training and logprob passes at
+      different sequence lengths it fills quickly and anchors large CUDA segments.
+    - MoE token dispatchers are plain Python objects (not ``nn.Module``), reached
+      through the ``token_dispatcher`` attribute of the MoE layers, and keep
+      persistent routing tensors. When the MLP runs under activation recompute,
+      the checkpoint (``te_checkpoint`` under fp8/fp4,
+      ``tensor_parallel.checkpoint`` otherwise) recomputes the forward with grad
+      enabled and stores ``dispatcher.probs`` with a ``grad_fn``, closing a
+      reference cycle ``checkpoint backward -> ctx.run_function=mlp ->
+      mlp.token_dispatcher.probs -> probs.grad_fn -> ...``. Nulling the attributes
+      frees both the routing tensors and the checkpoint context's saved tensors.
+
+    Both steps are best effort: a Megatron version without these attributes is
+    left untouched.
+
+    Args:
+        model: The Megatron model (or model chunk) whose caches are released.
+    """
+    try:
+        from megatron.core.models.common.embeddings.rotary_pos_embedding import (
+            RotaryEmbedding,
+        )
+
+        RotaryEmbedding.forward.cache_clear()
+    except Exception:
+        pass
+
+    try:
+        for module in model.modules():
+            if not hasattr(module, "token_dispatcher"):
+                continue
+            dispatcher = module.token_dispatcher
+            if dispatcher is None:
+                continue
+            for attr in (
+                "probs",  # AllToAll + AllGather
+                "routing_map",  # AllToAll
+                "reversed_local_input_permutation_mapping",  # AllToAll
+                "local_probs",  # AllGather
+                "local_map",  # AllGather
+            ):
+                if isinstance(getattr(dispatcher, attr, None), torch.Tensor):
+                    setattr(dispatcher, attr, None)
+    except Exception:
+        pass

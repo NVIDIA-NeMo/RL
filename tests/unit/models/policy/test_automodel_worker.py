@@ -15,6 +15,7 @@
 import os
 import pprint
 import tempfile
+from collections.abc import Iterable
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -49,6 +50,7 @@ try:
     from nemo_rl.models.policy.workers.automodel_policy_worker import (
         AutomodelPolicyWorkerImpl,
         _maybe_adapt_tensor_to_hf,
+        automodel_lora_params_generator,
         automodel_params_generator,
     )
 
@@ -83,6 +85,7 @@ def create_test_config(
         "offload_optimizer_for_logprob": False,
         "generation": {
             "backend": "hf",
+            "lora_refit_mode": "merged",
             "temperature": 1.0,
             "top_p": 1.0,
             "top_k": None,
@@ -110,6 +113,7 @@ def create_test_config(
             "activation_checkpointing": activation_checkpointing,
             "tensor_parallel_size": tp,
             "context_parallel_size": cp,
+            "pipeline_parallel_size": 1,
             "custom_parallel_plan": custom_parallel_plan,
             "expert_parallel_size": expert_parallel_size,
             "lora_cfg": {
@@ -341,6 +345,7 @@ def test_offload_releases_moe_dispatcher_state_before_empty_cache(monkeypatch, e
     worker = object.__new__(AutomodelPolicyWorkerImpl)
     worker.model = nn.Sequential(experts)
     worker.optimizer = None
+    worker.pipeline = None
     worker.move_to_cpu = lambda model: model
     token_probs_at_empty_cache = []
 
@@ -742,6 +747,89 @@ class TestAutomodelParamsGenerator:
         assert results["e_score_correction_bias"].dtype == torch.float32
         assert results["ordinary_buffer"].dtype == torch.bfloat16
 
+    @staticmethod
+    def _lora_block(seed: int = 0) -> nn.Module:
+        from nemo_automodel.components._peft.lora import LinearLoRA
+
+        torch.manual_seed(seed)
+        block = nn.Module()
+        block.proj = LinearLoRA(nn.Linear(8, 6, bias=False), dim=2, alpha=4)
+        nn.init.normal_(block.proj.lora_B.weight)  # zero-initialized otherwise
+        return block
+
+    @staticmethod
+    def _expected_merge(proj) -> torch.Tensor:
+        w = proj.weight.detach().float()
+        delta = (
+            proj.lora_B.weight.detach().float() @ proj.lora_A.weight.detach().float()
+        )
+        return (w + proj.scale * delta).to(proj.weight.dtype)
+
+    def test_merges_lora_inside_activation_checkpoint_wrapper(self):
+        """Refit merges LoRA into the weights of activation-checkpointed blocks.
+
+        ``CheckpointWrapper`` strips ``_checkpoint_wrapped_module.`` from
+        ``state_dict()`` keys but not from ``named_modules()``, so a lookup keyed by
+        raw module names misses every LoRA module inside a block and the refit
+        streams the bare base weight.
+        """
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+            checkpoint_wrapper,
+        )
+
+        block = self._lora_block()
+        model = nn.Module()
+        model.layers = nn.ModuleList([checkpoint_wrapper(block)])
+        expected = self._expected_merge(block.proj)
+
+        results = dict(automodel_params_generator(model, torch.float32))
+
+        assert set(results) == {"layers.0.proj.weight"}
+        torch.testing.assert_close(results["layers.0.proj.weight"], expected)
+        assert not torch.equal(
+            results["layers.0.proj.weight"], block.proj.weight.detach()
+        ), "refit tensor must not be the unmerged base weight"
+
+    def test_raises_when_lora_module_has_no_state_dict_weight(self):
+        """A LoRA module the merge cannot map to its weight would refit the base weight."""
+
+        class RenamingWrapper(nn.Module):
+            """Drops its ``inner.`` component from state_dict keys, like CheckpointWrapper."""
+
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+                self._register_state_dict_hook(self._strip_inner)
+
+            @staticmethod
+            def _strip_inner(module, state_dict, prefix, local_metadata):
+                inner = f"{prefix}inner."
+                for key in [k for k in state_dict if k.startswith(inner)]:
+                    state_dict[prefix + key[len(inner) :]] = state_dict.pop(key)
+
+        model = nn.Module()
+        model.block = RenamingWrapper(self._lora_block())
+
+        with pytest.raises(RuntimeError, match="block.inner.proj"):
+            list(automodel_params_generator(model, torch.float32))
+
+    def test_bf16_lora_merge_matches_offline_fp32_merge(self):
+        """The merged bf16 weight equals a single-rounded fp32 merge of the adapter.
+
+        Computing ``B @ A`` and the sum in bf16 rounds twice and can differ from the
+        offline merge (``W.float() + scale * B.float() @ A.float()``, cast once) by a
+        bf16 ulp; the refit must serve exactly the weights a merged checkpoint has.
+        """
+        block = self._lora_block(seed=1).to(torch.bfloat16)
+        model = nn.Module()
+        model.layers = nn.ModuleList([block])
+        expected = self._expected_merge(block.proj)
+
+        results = dict(automodel_params_generator(model, torch.bfloat16))
+
+        assert results["layers.0.proj.weight"].dtype == torch.bfloat16
+        assert torch.equal(results["layers.0.proj.weight"], expected)
+
     def test_contiguous_output(self):
         """Test that output tensors are contiguous."""
         # Arrange
@@ -836,6 +924,257 @@ class TestAutomodelParamsGenerator:
 
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+class TestAutomodelLoraParamsGenerator:
+    class FactorizedModel(nn.Module):
+        def __init__(self, *, incomplete: bool = False):
+            super().__init__()
+            self.layer = nn.Module()
+            self.layer.base = nn.Linear(4, 4, bias=False)
+            self.layer.lora_A = nn.Linear(4, 2, bias=False)
+            if not incomplete:
+                self.layer.lora_B = nn.Linear(2, 4, bias=False)
+            self.layer.base.weight.requires_grad_(False)
+
+    def test_yields_only_complete_factorized_adapter(self):
+        model = self.FactorizedModel()
+
+        tensors = dict(automodel_lora_params_generator(model, torch.bfloat16))
+
+        assert set(tensors) == {"layer.lora_A.weight", "layer.lora_B.weight"}
+        assert all(tensor.dtype == torch.bfloat16 for tensor in tensors.values())
+        assert all(tensor.is_contiguous() for tensor in tensors.values())
+
+    def test_accepts_activation_checkpoint_wrapped_parameter_names(self):
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+            checkpoint_wrapper,
+        )
+
+        model = self.FactorizedModel()
+        model.layer = checkpoint_wrapper(model.layer)
+
+        tensors = dict(automodel_lora_params_generator(model, torch.bfloat16))
+
+        assert set(tensors) == {"layer.lora_A.weight", "layer.lora_B.weight"}
+
+    def test_adapts_grouped_internal_factors_to_hf_pairs(self):
+        from nemo_automodel.components.models.nemotron_v3.state_dict_adapter import (
+            NemotronV3StateDictAdapter,
+        )
+
+        class GroupedFactorizedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = nn.Module()
+                self.model.layers = nn.ModuleList([nn.Module()])
+                self.model.layers[0].mixer = nn.Module()
+                self.model.layers[0].mixer.experts = nn.Module()
+                experts = self.model.layers[0].mixer.experts
+                experts.lora_gate_and_up_A = nn.Parameter(torch.randn(2, 4, 2))
+                experts.lora_gate_and_up_B = nn.Parameter(torch.randn(2, 2, 6))
+                experts.lora_down_A = nn.Parameter(torch.randn(2, 6, 2))
+                experts.lora_down_B = nn.Parameter(torch.randn(2, 2, 4))
+                self.state_dict_adapter = NemotronV3StateDictAdapter(
+                    config=MagicMock(),
+                    moe_config=SimpleNamespace(
+                        n_routed_experts=2,
+                        moe_inter_dim=6,
+                        expert_activation="relu2",
+                    ),
+                    backend=MagicMock(),
+                )
+
+        model = GroupedFactorizedModel()
+
+        tensors = dict(automodel_lora_params_generator(model, torch.bfloat16))
+
+        assert set(tensors) == {
+            f"backbone.layers.0.mixer.experts.{expert_id}.{projection}.lora_{factor}.weight"
+            for expert_id in range(2)
+            for projection in ("up_proj", "down_proj")
+            for factor in ("A", "B")
+        }
+        experts = model.model.layers[0].mixer.experts
+        for expert_id in range(2):
+            prefix = f"backbone.layers.0.mixer.experts.{expert_id}"
+            expected = {
+                f"{prefix}.up_proj.lora_A.weight": experts.lora_gate_and_up_A[
+                    expert_id
+                ].T,
+                f"{prefix}.up_proj.lora_B.weight": experts.lora_gate_and_up_B[
+                    expert_id
+                ].T,
+                f"{prefix}.down_proj.lora_A.weight": experts.lora_down_A[expert_id].T,
+                f"{prefix}.down_proj.lora_B.weight": experts.lora_down_B[expert_id].T,
+            }
+            for name, expected_tensor in expected.items():
+                torch.testing.assert_close(
+                    tensors[name], expected_tensor.to(torch.bfloat16)
+                )
+
+            trainer_up_delta = (
+                experts.lora_gate_and_up_A[expert_id]
+                @ experts.lora_gate_and_up_B[expert_id]
+            )
+            # nn.Linear stores the transposed weight, so the PEFT/vLLM
+            # update B @ A must equal the transpose of Automodel's A @ B.
+            vllm_up_weight_delta = (
+                experts.lora_gate_and_up_B[expert_id].T
+                @ experts.lora_gate_and_up_A[expert_id].T
+            )
+            torch.testing.assert_close(
+                vllm_up_weight_delta,
+                trainer_up_delta.T,
+            )
+
+            trainer_down_delta = (
+                experts.lora_down_A[expert_id] @ experts.lora_down_B[expert_id]
+            )
+            vllm_down_weight_delta = (
+                experts.lora_down_B[expert_id].T @ experts.lora_down_A[expert_id].T
+            )
+            torch.testing.assert_close(
+                vllm_down_weight_delta,
+                trainer_down_delta.T,
+            )
+        assert all(tensor.dtype == torch.bfloat16 for tensor in tensors.values())
+        assert all(tensor.is_contiguous() for tensor in tensors.values())
+
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = model
+        worker.pipeline = None
+        worker._weight_exporter = None
+        worker.dtype = torch.bfloat16
+        worker.lora_enabled = True
+        worker.lora_refit_mode = "native"
+        refit_info = AutomodelPolicyWorkerImpl.prepare_refit_info(worker)
+
+        assert refit_info == {
+            name: (tensor.shape, tensor.dtype) for name, tensor in tensors.items()
+        }
+
+    def test_rejects_incomplete_factor_pair(self):
+        model = self.FactorizedModel(incomplete=True)
+
+        with pytest.raises(RuntimeError, match="complete A/B pairs"):
+            list(automodel_lora_params_generator(model, torch.bfloat16))
+
+    def test_rejects_non_lora_trainable_parameter(self):
+        model = self.FactorizedModel()
+        model.layer.base.weight.requires_grad_(True)
+
+        with pytest.raises(RuntimeError, match="only LoRA A/B tensors"):
+            list(automodel_lora_params_generator(model, torch.bfloat16))
+
+    def test_rejects_dynamically_updated_router_buffer(self):
+        model = self.FactorizedModel()
+        model.router = nn.Module()
+        model.router.bias_update_factor = 1e-3
+        model.router.register_buffer(
+            "e_score_correction_bias", torch.zeros(4, dtype=torch.float32)
+        )
+
+        with pytest.raises(RuntimeError, match="dynamically updated MoE router"):
+            list(automodel_lora_params_generator(model, torch.bfloat16))
+
+    def test_prepare_refit_info_contains_only_factor_metadata(self):
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = self.FactorizedModel()
+        worker.pipeline = None
+        worker._weight_exporter = None
+        worker.dtype = torch.bfloat16
+        worker.lora_enabled = True
+        worker.lora_refit_mode = "native"
+
+        refit_info = AutomodelPolicyWorkerImpl.prepare_refit_info(worker)
+
+        assert refit_info is not None
+        assert set(refit_info) == {
+            "layer.lora_A.weight",
+            "layer.lora_B.weight",
+        }
+        assert all(dtype == torch.bfloat16 for _, dtype in refit_info.values())
+
+    def test_ipc_producer_uses_worker_refit_generator(self, monkeypatch):
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = self.FactorizedModel()
+        worker.pipeline = None
+        worker._weight_exporter = None
+        worker.dtype = torch.bfloat16
+        worker.lora_enabled = True
+        worker.lora_refit_mode = "native"
+        worker.cpu_offload = False
+        worker.zmq_socket = object()
+        worker.rank = 0
+        worker.maybe_init_zmq = lambda: None
+        sentinel = torch.ones(1)
+
+        def refit_generator():
+            yield "sentinel", sentinel
+
+        stream_impl = MagicMock()
+        worker._refit_params_generator = refit_generator
+        monkeypatch.setattr(
+            "nemo_rl.models.policy.utils.stream_weights_via_ipc_zmq_impl",
+            stream_impl,
+        )
+
+        worker.stream_weights_via_ipc_zmq(buffer_size_bytes=128)
+
+        assert list(stream_impl.call_args.kwargs["params_generator"]) == [
+            ("sentinel", sentinel)
+        ]
+
+    def test_collective_producer_uses_worker_refit_generator(self, monkeypatch):
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = self.FactorizedModel()
+        worker.pipeline = None
+        worker._weight_exporter = None
+        worker.dtype = torch.bfloat16
+        worker.lora_enabled = True
+        worker.lora_refit_mode = "native"
+        worker.cpu_offload = False
+        worker.model_update_group = object()
+        sentinel = torch.ones(1)
+
+        def refit_generator():
+            yield "sentinel", sentinel
+
+        producer = MagicMock()
+        worker._refit_params_generator = refit_generator
+        monkeypatch.setattr(worker_mod, "packed_broadcast_producer", producer)
+
+        worker._broadcast_weights_for_collective()
+
+        assert list(producer.call_args.kwargs["iterator"]) == [("sentinel", sentinel)]
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"), [("native", "lora"), ("merged", "full")]
+    )
+    def test_refit_params_generator_selects_by_mode(self, monkeypatch, mode, expected):
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = self.FactorizedModel()
+        worker.pipeline = None
+        worker._weight_exporter = None
+        worker.draft_model = None
+        worker.dtype = torch.bfloat16
+        worker.lora_enabled = True
+        worker.lora_refit_mode = mode
+        monkeypatch.setattr(
+            worker_mod,
+            "automodel_lora_params_generator",
+            lambda *_: iter([("lora", torch.ones(1))]),
+        )
+        monkeypatch.setattr(
+            worker_mod,
+            "automodel_params_generator",
+            lambda *_, **__: iter([("full", torch.ones(1))]),
+        )
+
+        assert [name for name, _ in worker._refit_params_generator()] == [expected]
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 def test_prepare_refit_info_preserves_fp32_router_correction_bias():
     """Refit metadata must match the FP32 router-bias payload dtype."""
 
@@ -851,8 +1190,11 @@ def test_prepare_refit_info_preserves_fp32_router_correction_bias():
 
     worker = object.__new__(AutomodelPolicyWorkerImpl)
     worker.model = RouterModel()
+    worker.pipeline = None
+    worker._weight_exporter = None
     worker.dtype = torch.bfloat16
     worker.draft_model = None
+    worker.lora_enabled = False
 
     refit_info = AutomodelPolicyWorkerImpl.prepare_refit_info(worker)
 
@@ -975,7 +1317,10 @@ def _init_v2_worker_mocked(
     monkeypatch.setattr(
         worker_mod,
         "setup_reference_model_state",
-        lambda model: (call_log.append("setup_reference_model_state"), ref_state)[1],
+        lambda model, *, lora_enabled: (
+            call_log.append("setup_reference_model_state"),
+            ref_state,
+        )[1],
     )
 
     config = {
@@ -1076,6 +1421,192 @@ def test_fresh_run_with_reference_model_does_not_defer(monkeypatch):
     assert setup_mock.call_args.kwargs["weights_path"] is None
     load_mock.assert_not_called()
     assert worker.reference_model_state_dict == {"ref": "state"}
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize("lora_enabled", [False, True], ids=["full", "lora"])
+def test_reference_model_swap_copies_selected_state(
+    monkeypatch: pytest.MonkeyPatch, lora_enabled: bool
+) -> None:
+    copied_keys: list[set[str]] = []
+
+    def copy_to_cpu(
+        state_items: Iterable[tuple[str, torch.Tensor]], *, pin_memory: bool
+    ) -> dict[str, torch.Tensor]:
+        snapshot = {
+            name: value.to(device="cpu", copy=True) for name, value in state_items
+        }
+        copied_keys.append(set(snapshot))
+        return snapshot
+
+    monkeypatch.setattr(
+        "nemo_rl.models.automodel.setup.get_cpu_state_dict", copy_to_cpu
+    )
+    monkeypatch.setattr(worker_mod, "get_cpu_state_dict", copy_to_cpu)
+
+    model = nn.Module()
+    model.weight = nn.Parameter(torch.tensor([1.0]), requires_grad=False)
+    model.adapter = nn.Parameter(torch.tensor([2.0]))
+    model.register_buffer("e_score_correction_bias", torch.tensor([3.0]))
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = model
+    worker.lora_enabled = lora_enabled
+    worker.sampling_params = None
+    # The reference can contain nonzero donor adapters.
+    worker.reference_model_state_dict = worker_mod.setup_reference_model_state(
+        model, lora_enabled=lora_enabled
+    )
+    assert not worker.reference_model_state_dict["adapter"].requires_grad
+
+    with torch.no_grad():
+        if not lora_enabled:
+            model.weight.fill_(11.0)
+        model.adapter.fill_(12.0)
+        model.e_score_correction_bias.fill_(13.0)
+    frozen_version = model.weight._version
+
+    with worker.use_reference_model():
+        torch.testing.assert_close(model.weight, torch.tensor([1.0]))
+        torch.testing.assert_close(model.adapter, torch.tensor([2.0]))
+        torch.testing.assert_close(model.e_score_correction_bias, torch.tensor([3.0]))
+
+    expected_keys = {"adapter", "e_score_correction_bias"}
+    if lora_enabled:
+        assert model.weight._version == frozen_version
+    else:
+        expected_keys.add("weight")
+    assert copied_keys == [expected_keys, expected_keys]
+    torch.testing.assert_close(
+        model.weight, torch.tensor([1.0 if lora_enabled else 11.0])
+    )
+    torch.testing.assert_close(model.adapter, torch.tensor([12.0]))
+    torch.testing.assert_close(model.e_score_correction_bias, torch.tensor([13.0]))
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+def test_reference_model_swap_with_fsdp2_lora(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """The LoRA swap must load and restore real FSDP2 DTensor adapters."""
+    import torch.distributed as dist
+    from nemo_automodel.components._peft.lora import (
+        PeftConfig,
+        apply_lora_to_linear_modules,
+    )
+    from nemo_automodel.components.distributed.tensor_utils import (
+        get_cpu_state_dict,
+    )
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import DTensor
+
+    class TinyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(8, 6, bias=False)
+            self.lm_head = nn.Linear(6, 4, bias=False)
+            self.register_buffer("e_score_correction_bias", torch.zeros(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.proj(x)) + self.e_score_correction_bias
+
+    def copy_to_cpu(
+        state_items: Iterable[tuple[str, torch.Tensor]], *, pin_memory: bool
+    ) -> dict[str, torch.Tensor]:
+        # Pinned memory and the CUDA sync need a GPU; the DTensor copy is the real one.
+        return get_cpu_state_dict(state_items, pin_memory=False)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        "nemo_rl.models.automodel.setup.get_cpu_state_dict", copy_to_cpu
+    )
+    monkeypatch.setattr(worker_mod, "get_cpu_state_dict", copy_to_cpu)
+
+    assert not dist.is_initialized()
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1
+    )
+    try:
+        torch.manual_seed(0)
+        model = TinyModel()
+        apply_lora_to_linear_modules(
+            model,
+            PeftConfig(target_modules=["*proj", "*lm_head"], dim=2, alpha=4),
+        )
+        with torch.no_grad():
+            # The reference can contain nonzero donor adapters.
+            nn.init.normal_(model.proj.lora_B.weight)
+            nn.init.normal_(model.lm_head.lora_B.weight)
+        # Same layout as Automodel: each block is its own group, and the root group
+        # (here lm_head) stays unsharded after a forward.
+        mesh = init_device_mesh("cpu", (1,))
+        fully_shard(model.proj, mesh=mesh)
+        fully_shard(model, mesh=mesh, reshard_after_forward=False)
+
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = model
+        worker.lora_enabled = True
+        worker.sampling_params = None
+        worker.reference_model_state_dict = worker_mod.setup_reference_model_state(
+            model, lora_enabled=True
+        )
+        assert set(worker.reference_model_state_dict) == {
+            "proj.lora_A.weight",
+            "proj.lora_B.weight",
+            "lm_head.lora_A.weight",
+            "lm_head.lora_B.weight",
+            "e_score_correction_bias",
+        }
+
+        x = torch.randn(3, 8)
+        with torch.no_grad():
+            reference_out = model(x).clone()
+            # Move the adapters and the buffer, as training would.
+            for name, value in model.state_dict(keep_vars=True).items():
+                if name in worker.reference_model_state_dict:
+                    local = value.to_local() if isinstance(value, DTensor) else value
+                    local.detach().add_(0.5)
+            policy_out = model(x).clone()
+        assert not torch.allclose(reference_out, policy_out)
+
+        with worker.use_reference_model():
+            torch.testing.assert_close(model(x), reference_out)
+        with torch.no_grad():
+            torch.testing.assert_close(model(x), policy_out)
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_tq_coordinates(rank: int, world_size: int) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    # PP=2, DP=1: both pipeline stages of the single DP rank are replicas.
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.device_mesh = init_device_mesh(
+        "cuda",
+        (2, 1, 1, 1, 1),
+        mesh_dim_names=("pp", "dp_replicate", "dp_shard", "cp", "tp"),
+    )
+    coords = worker._local_coords()
+    assert coords == {
+        "tensor_parallel": 0,
+        "context_parallel": 0,
+        "pipeline_parallel": rank,
+    }
+    # Exactly one rank of the DP replica writes back to TQ.
+    leaders = [None] * world_size
+    torch.distributed.all_gather_object(leaders, worker._is_replica_leader())
+    assert leaders == [True, False]
+    replica_group = worker._get_replica_group()
+    assert torch.distributed.get_process_group_ranks(replica_group) == [0, 1]
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+def test_tq_coordinates_include_pipeline_stage(distributed_test_runner):
+    distributed_test_runner(_check_tq_coordinates, world_size=2)
 
 
 def _base_setup_impl(request, cluster):

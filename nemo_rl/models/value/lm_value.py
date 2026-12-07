@@ -13,7 +13,7 @@
 # limitations under the License.
 import os
 from contextlib import nullcontext
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 import numpy as np
 import ray
@@ -30,8 +30,10 @@ from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
+from nemo_rl.models.policy import AutomodelConfig
 from nemo_rl.models.value.config import ValueConfig
 from nemo_rl.models.value.interfaces import ValueInterface, ValueOutputSpec
+from nemo_rl.utils.path_utils import checkpoint_abspath
 from nemo_rl.utils.timer import Timer
 
 PathLike = Union[str, "os.PathLike[Any]"]
@@ -45,6 +47,7 @@ class Value(ValueInterface):
         cluster: RayVirtualCluster,
         config: ValueConfig,
         tokenizer: PreTrainedTokenizerBase,
+        seed: int,
         name_prefix: str = "lm_value",
         workers_per_node: Optional[Union[int, list[int]]] = None,
         init_optimizer: bool = True,
@@ -57,6 +60,8 @@ class Value(ValueInterface):
             cluster: Ray virtual cluster for distributed training
             config: Configuration for the value model
             tokenizer: Tokenizer for the model
+            seed: Seed applied by Automodel value workers before model construction;
+                Megatron ignores it
             name_prefix: Prefix for worker names
             workers_per_node: Number of workers per node
             init_optimizer: Whether to initialize the optimizer
@@ -64,9 +69,9 @@ class Value(ValueInterface):
             optimizer_path: Path to load optimizer state from
         """
         if weights_path:
-            weights_path = os.path.abspath(weights_path)
+            weights_path = checkpoint_abspath(weights_path)
         if optimizer_path:
-            optimizer_path = os.path.abspath(optimizer_path)
+            optimizer_path = checkpoint_abspath(optimizer_path)
 
         worker_builder_cls: str
         tp_size = 1
@@ -107,11 +112,16 @@ class Value(ValueInterface):
                     "value.automodel_cfg.deterministic is not supported; "
                     "it applies to policy workers only."
                 )
+            automodel_cfg = cast(AutomodelConfig, config["automodel_cfg"])
+            if automodel_cfg["pipeline_parallel_size"] > 1:
+                raise ValueError(
+                    "value.automodel_cfg.pipeline_parallel_size > 1 is not supported."
+                )
 
             worker_builder_cls = "nemo_rl.models.value.workers.automodel_value_worker.AutomodelValueWorker"
 
             tp_size = config["automodel_cfg"]["tensor_parallel_size"]
-            # Automodel does not pipeline-parallel; pp_size stays at the
+            # Value-model Automodel PP is rejected above; pp_size stays at the
             # default of 1 initialised above.
             cp_size = config["automodel_cfg"]["context_parallel_size"]
 
@@ -158,6 +168,7 @@ class Value(ValueInterface):
         pre_init_queue = RayQueue()
         worker_kwargs = {
             "tokenizer": tokenizer,
+            "seed": seed,
             "init_optimizer": init_optimizer,
             "weights_path": weights_path,
             "optimizer_path": optimizer_path,

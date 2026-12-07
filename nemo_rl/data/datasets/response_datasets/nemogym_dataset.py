@@ -25,12 +25,24 @@ class NemoGymDataset(RawDataset):
     Args:
         data_path: Path to a JSONL file or a pre-converted Arrow/Parquet dataset.
         repeat: Number of times to repeat the dataset, default is 1
+        task_name: Task name for the rows. When None, it is built from the
+            last two parts of ``data_path`` (``.../validation/data.jsonl``
+            becomes ``validation-data``), so datasets with the same layout
+            share a name and therefore one processor and environment.
     """
 
-    def __init__(self, data_path: str, repeat: int = 1, **kwargs) -> None:
-        self.task_name = "-".join(data_path.split("/")[-2:]).split(".")[0]
-        if self.task_name[0] == "-":
-            self.task_name = self.task_name[1:]
+    def __init__(
+        self,
+        data_path: str,
+        repeat: int = 1,
+        task_name: str | None = None,
+        **kwargs,
+    ) -> None:
+        if task_name is None:
+            task_name = "-".join(data_path.split("/")[-2:]).split(".")[0]
+            if task_name[0] == "-":
+                task_name = task_name[1:]
+        self.task_name = task_name
 
         # Record a stable source identity for JSONL sources so the setup-time
         # agent coverage check can scan agent names from the file once.
@@ -40,10 +52,11 @@ class NemoGymDataset(RawDataset):
         is_jsonl_source = os.path.isfile(source_path) and data_path.lower().endswith(
             ".jsonl"
         )
-        if is_jsonl_source:
-            source_identity = NemoGymSourceIdentity.from_stat(
-                source_path, os.stat(source_path)
-            )
+        source_identity = (
+            NemoGymSourceIdentity.from_stat(source_path, os.stat(source_path))
+            if is_jsonl_source
+            else None
+        )
 
         # Preserve JSONL records as raw strings because the NeMo-Gym processor
         # intentionally parses the nested payload later. The Hugging Face text
@@ -56,7 +69,9 @@ class NemoGymDataset(RawDataset):
         self.dataset = load_dataset_from_path(
             data_path, data_split=None, preserve_jsonl_rows=True
         )
-        if is_jsonl_source and source_identity.matches(os.stat(source_path)):
+        if source_identity is not None and source_identity.matches(
+            os.stat(source_path)
+        ):
             self.agent_name_sources = frozenset({source_identity})
         else:
             self.agent_name_sources = None

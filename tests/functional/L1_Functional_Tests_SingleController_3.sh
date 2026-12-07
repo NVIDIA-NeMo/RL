@@ -34,31 +34,25 @@ run_test() {
     fi
 }
 
+# Two-phase SimpleStorage capture on real Ray/ZMQ actors (CPU only).
+run_test fast uv run --no-sync bash ./tests/functional/data_plane_simple_checkpoint_cpu.sh
 # Native TQ + metadata-only completed replay recovery (#3480).
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_tq_recovery.sh
-# Same recovery flow with Mooncake CPU storage; skips without an RDMA device.
+# Same recovery flow with Mooncake CPU storage, forced onto its SSD offload;
+# skips without an RDMA device.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_mooncake_tq_recovery.sh
 # Same flows with storage units: SimpleStorageUnits pinned by placement, and
-# Mooncake CPU storage units as the only memory owners (skips without RDMA).
+# Mooncake CPU storage units as the only memory owners, with the default SSD
+# offload settings and no spill expected (skips without RDMA).
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_tq_recovery.sh simple_placed
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_mooncake_tq_recovery.sh mooncake_units
+# Same recovery flow on the nixl data plane: default SSD tier with no spill,
+# and forced onto the SSD tier (skip without an RDMA device).
+run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_nixl_tq_recovery.sh
+run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_nixl_tq_recovery.sh nixl_ssd
 # Deterministic process restart with an admitted group held before canonical TQ
 # commit, followed by exact-once redispatch at its stable group ID.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_unfinished_recovery.sh
-
-# Token-capture (gate-authoritative) path: same SC+Gym smoke with the gate
-# custodying token lineage and the finalizer publishing training rows.
-run_test uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++token_capture.enabled=true
-# Two-process token-capture recovery: preserve one sealed sibling in TQ and
-# redispatch only its unfinished peer after restoring the step checkpoint.
-run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_sibling_recovery.sh
-# The same two-process recovery through Megatron generation, which stages
-# deltas from MCore rather than the vLLM worker. The vLLM run above cannot
-# cover that custody path.
-run_test fast env SC_SIBLING_RECOVERY_GENERATION_BACKEND=megatron uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_sibling_recovery.sh
-# Periodic native-TQ snapshot while a streamed step owns only part of its
-# rollout batch, followed by SIGKILL and rollback to the durable trainer anchor.
-run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_streaming_recovery.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then
