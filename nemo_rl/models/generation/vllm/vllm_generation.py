@@ -218,7 +218,9 @@ class _TokenCaptureSetup:
     generation_cut_control_timeout_s: float | None
     prefix_write_max_rows: int
     prefix_write_max_tokens: int
+    prefix_writers: int
     prefix_read_max_rows: int
+    invalidate_rewritten_history: bool
 
 
 class VllmGeneration(GenerationInterface):
@@ -474,6 +476,7 @@ class VllmGeneration(GenerationInterface):
                 bundle_indices_list=node_bundle_indices,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             # Use standard worker group creation for non-parallel case
@@ -484,6 +487,7 @@ class VllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # Number of data parallel groups is the number of tied worker groups
@@ -912,7 +916,9 @@ class VllmGeneration(GenerationInterface):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install ledger-authoritative token capture in every DP-leader worker.
 
@@ -938,7 +944,9 @@ class VllmGeneration(GenerationInterface):
             generation_cut_control_timeout_s,
             prefix_write_max_rows,
             prefix_write_max_tokens,
+            prefix_writers,
             prefix_read_max_rows,
+            invalidate_rewritten_history,
         )
         futures = self.worker_group.run_all_workers_single_data(
             "setup_token_capture",

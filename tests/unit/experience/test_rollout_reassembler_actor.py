@@ -161,12 +161,16 @@ def test_actor_forwards_capture_media_to_the_reassembler(
             else None
         ),
         forest_penalty_scope="all_segments",
+        owner_failure_scope="row",
+        mask_uncontinued_roots=True,
     )
     actor = object.__new__(actor_cls)
     actor.__init__({"enabled": True, "impl": "transfer_queue"}, config)
     finalizer = actor._finalizer
     assert finalizer._capture_media is capture_media
     assert finalizer._forest_penalty_scope == "all_segments"
+    assert finalizer._owner_failure_scope == "row"
+    assert finalizer._mask_uncontinued_roots
     assert finalizer._media_columns is config.media_columns
     assert finalizer._source._capture_media is capture_media
     assert finalizer._staging._capture_media is capture_media
