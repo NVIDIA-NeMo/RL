@@ -16,6 +16,7 @@ import gc
 import os
 import traceback
 import warnings
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional, cast
@@ -629,6 +630,7 @@ def stream_weights_via_ipc_zmq_impl(
     worker_name: str,
     *,
     drain_between_groups: bool = False,
+    requires_single_packet: Callable[[Sequence[str]], bool] | None = None,
 ) -> None:
     """Shared implementation for streaming weights via IPC ZMQ with improved memory management.
 
@@ -644,7 +646,12 @@ def stream_weights_via_ipc_zmq_impl(
         worker_name: Name of the worker for logging
         drain_between_groups: Drain buffered tensors and acknowledgements before
             requesting the next parameter group. Used by real-quant grouped export.
+        requires_single_packet: Identify parameter groups that the receiver must
+            load together. These groups must fit one staging buffer.
     """
+    if requires_single_packet is not None and not drain_between_groups:
+        raise ValueError("Single-packet groups require drain_between_groups")
+
     # Divide total buffer size by 2 because we use two individual buffers (ping-pong) for overlapping communication.
     buffer_size_bytes = buffer_size_bytes // 2
     buffer_capacity = 0 if drain_between_groups else buffer_size_bytes
@@ -816,10 +823,19 @@ def stream_weights_via_ipc_zmq_impl(
             for group in params_generator:
                 group = tuple(group)
                 # Zero-sized tensors still need storage for a CUDA IPC handle.
-                required_capacity = min(
-                    buffer_size_bytes,
-                    max(1, sum(calculate_aligned_size(t.nbytes) for _, t in group)),
+                group_size = max(
+                    1, sum(calculate_aligned_size(t.nbytes) for _, t in group)
                 )
+                if (
+                    requires_single_packet is not None
+                    and requires_single_packet(tuple(name for name, _ in group))
+                    and group_size > buffer_size_bytes
+                ):
+                    raise ValueError(
+                        f"Atomic refit group requires {group_size} bytes, but one "
+                        f"IPC staging buffer can hold {buffer_size_bytes} bytes"
+                    )
+                required_capacity = min(buffer_size_bytes, group_size)
                 if required_capacity > buffer_capacity:
                     # The previous group's ACKs have drained. Release the old
                     # pair before growing; retain capacity for reuse.

@@ -25,6 +25,7 @@ import pytest
 import torch
 import zmq
 
+from nemo_rl.modelopt.models.fused_moe_refit import is_fused_nvfp4_moe_batch
 from nemo_rl.models.policy.utils import (
     DETERMINISTIC_ENV_VARS,
     IPCProtocol,
@@ -141,6 +142,85 @@ class _FakeIpcSocket:
         return 0
 
 
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("complete", None),
+        ("legacy_fp8", None),
+        ("oversized", "Atomic refit group requires"),
+        ("incomplete", "must contain exactly"),
+        ("duplicate", "must contain exactly"),
+        ("mixed_layers", "must contain exactly"),
+        ("mixed_formats", "must contain exactly"),
+    ],
+)
+def test_stream_weights_keeps_fused_expert_group_atomic(
+    monkeypatch: pytest.MonkeyPatch, case: str, error: str | None
+) -> None:
+    prefix = "model.layers.0.mlp.experts"
+    weights = {
+        f"{prefix}.{projection}_{field}": torch.ones(1).to(dtype)
+        for projection in ("w13", "w2")
+        for field, dtype in (
+            ("weight", torch.uint8),
+            ("weight_scale", torch.float8_e4m3fn),
+            ("weight_scale_2", torch.float32),
+            ("input_scale", torch.float32),
+        )
+    }
+    if case == "legacy_fp8":
+        weights = {f"{prefix}.w13_weight": torch.ones(1).to(torch.float8_e4m3fn)}
+    state_dict_info = {
+        name: (tensor.shape, tensor.dtype) for name, tensor in weights.items()
+    }
+    names = list(weights)
+    if case == "incomplete":
+        names.pop()
+    elif case == "duplicate":
+        names[-1] = names[0]
+    elif case == "mixed_layers":
+        names[-1] = names[-1].replace("layers.0", "layers.1")
+        weights[names[-1]] = torch.ones(1)
+    elif case == "mixed_formats":
+        names.append(f"{prefix}.0.gate_proj.weight")
+        weights[names[-1]] = torch.ones(1)
+    group = tuple((name, weights[name]) for name in names)
+    capacity = 7 * 512 if case == "oversized" else 8 * 512
+    socket = _FakeIpcSocket()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", unittest.mock.Mock())
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        "nemo_rl.models.policy.utils.get_handle_from_tensor",
+        lambda _buffer: ("ipc-handle",),
+    )
+
+    def stream() -> None:
+        stream_weights_via_ipc_zmq_impl(
+            params_generator=iter([group]),
+            buffer_size_bytes=2 * capacity,
+            zmq_socket=socket,
+            rank=0,
+            worker_name="test_worker",
+            drain_between_groups=True,
+            requires_single_packet=lambda batch: is_fused_nvfp4_moe_batch(
+                batch, state_dict_info
+            ),
+        )
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            stream()
+        assert socket.sent == []
+    else:
+        stream()
+        assert socket.sent == [
+            (("ipc-handle",), names, len(names) * 512),
+            IPCProtocol.COMPLETE,
+        ]
+
+
 @pytest.mark.parametrize("empty_first_tensor", [False, True])
 def test_stream_weights_drains_group_before_requesting_next(
     monkeypatch, empty_first_tensor
@@ -200,6 +280,8 @@ def test_stream_weights_drains_group_before_requesting_next(
 
     monkeypatch.setattr(torch, "empty", tracking_empty)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(
         torch.cuda,
         "current_stream",
