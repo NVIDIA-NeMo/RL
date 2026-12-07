@@ -18,7 +18,6 @@ import importlib
 import inspect
 import json
 import os
-from collections.abc import Iterable
 from functools import partial
 from typing import Any, Optional, Union, cast
 
@@ -80,7 +79,10 @@ from nemo_rl.models.automodel.router_replay import (
     require_automodel_moe_model,
     validate_automodel_router_replay_config,
 )
-from nemo_rl.models.automodel.utils import resolve_model_class
+from nemo_rl.models.automodel.utils import (
+    reference_model_state_items,
+    resolve_model_class,
+)
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import (
@@ -90,10 +92,7 @@ from nemo_rl.models.policy import (
     PolicyConfig,
     TokenizerConfig,
 )
-from nemo_rl.models.policy.utils import (
-    configure_dynamo_cache,
-    is_shared_frozen_lora_param,
-)
+from nemo_rl.models.policy.utils import configure_dynamo_cache
 from nemo_rl.models.value.config import ValueConfig
 
 STRING_TO_DTYPE = {
@@ -485,23 +484,6 @@ def validate_and_prepare_config(
     )
 
 
-def _reference_model_state_items(
-    model: torch.nn.Module, *, lora_enabled: bool
-) -> Iterable[tuple[str, torch.Tensor]]:
-    """Yield the entries to copy for reference scoring.
-
-    LoRA shares frozen base parameters, while buffers such as router bias can change.
-    """
-    if not lora_enabled:
-        return model.state_dict().items()
-
-    return (
-        (name, value.detach())
-        for name, value in model.state_dict(keep_vars=True).items()
-        if not is_shared_frozen_lora_param(value, lora_enabled)
-    )
-
-
 def setup_reference_model_state(
     model: torch.nn.Module, *, lora_enabled: bool = False
 ) -> dict[str, torch.Tensor]:
@@ -517,7 +499,7 @@ def setup_reference_model_state(
         is a partial state dict: frozen parameters are absent.
     """
     return get_cpu_state_dict(
-        _reference_model_state_items(model, lora_enabled=lora_enabled),
+        reference_model_state_items(model, lora_enabled=lora_enabled),
         pin_memory=True,
     )
 

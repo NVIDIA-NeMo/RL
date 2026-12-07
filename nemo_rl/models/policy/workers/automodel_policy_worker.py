@@ -65,7 +65,6 @@ from nemo_rl.models.automodel.router_replay import (
     router_replay_gates,
 )
 from nemo_rl.models.automodel.setup import (
-    _reference_model_state_items,
     setup_distributed,
     setup_model_and_optimizer,
     setup_reference_model_state,
@@ -82,7 +81,10 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
-from nemo_rl.models.automodel.utils import release_moe_dispatcher_state
+from nemo_rl.models.automodel.utils import (
+    reference_model_state_items,
+    release_moe_dispatcher_state,
+)
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import (
@@ -1650,14 +1652,12 @@ class AutomodelPolicyWorkerImpl(
         with torch.no_grad():
             # Save train model state_dict
             curr_state_dict = get_cpu_state_dict(
-                _reference_model_state_items(
-                    self.model, lora_enabled=self.lora_enabled
-                ),
+                reference_model_state_items(self.model, lora_enabled=self.lora_enabled),
                 pin_memory=True,
             )
 
             # Swap reference model state_dict to self.model
-            for k, v in _reference_model_state_items(
+            for k, v in reference_model_state_items(
                 self.model, lora_enabled=self.lora_enabled
             ):
                 val = to_local_if_dtensor(v)
@@ -1684,7 +1684,7 @@ class AutomodelPolicyWorkerImpl(
             self.sampling_params = saved_sampling_params
 
             # Restore train model state_dict
-            for k, v in _reference_model_state_items(
+            for k, v in reference_model_state_items(
                 self.model, lora_enabled=self.lora_enabled
             ):
                 val = to_local_if_dtensor(v)
