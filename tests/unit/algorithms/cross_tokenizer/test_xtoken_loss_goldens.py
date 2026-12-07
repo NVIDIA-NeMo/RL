@@ -86,9 +86,8 @@ def _write_projection(tmp_path: Path) -> str:
 
 def _loss_config(case: dict[str, Any], projection_path: str) -> dict[str, Any]:
     cross_tokenizer = case["teachers"] == "cross_tokenizer_and_same_vocab"
+    sum_mode = case["config"]["kd_loss_mode"] == "sum"
     config: dict[str, Any] = {
-        "gold_loss": False,
-        "xtoken_loss": False,
         "temperature": 2.0,
         "vocab_topk": 4,
         "uncommon_topk": 8192,
@@ -107,10 +106,10 @@ def _loss_config(case: dict[str, Any], projection_path: str) -> dict[str, Any]:
             _V_STUDENT,
         ],
         "teacher_weights": [0.7, 0.3],
-        # Sum mode honors the per-teacher override (gold loss for teacher 0);
-        # the other modes use the global P-KL setting.
-        "teacher_gold_loss": [True if cross_tokenizer else None, None],
-        "teacher_xtoken_loss": [None, None],
+        # The goldens were recorded with teacher 0 on the gold loss in the sum
+        # cases and on P-KL in the others.
+        "teacher_gold_loss": [cross_tokenizer and sum_mode, False],
+        "teacher_xtoken_loss": [False, False],
     }
     config.update(copy.deepcopy(case["config"]))
     return config
@@ -202,3 +201,21 @@ def test_xtoken_loss_matches_goldens(case_name: str, tmp_path: Path) -> None:
         assert metrics[name] == pytest.approx(value, rel=1e-5, abs=1e-6), name
     weighted_sum = sum(metrics[name] for name in NEW_METRICS)
     assert weighted_sum == pytest.approx(metrics["kl_loss"], rel=1e-5, abs=1e-6)
+
+
+def test_averaged_logits_uses_each_teachers_gold_loss(tmp_path: Path) -> None:
+    """With a cross-tokenizer teacher, ``averaged_logits`` adds up each
+    teacher's KD term times its static weight, as ``sum`` does. With teacher 0
+    on the gold loss in both modes, the two give the same loss and gradients."""
+    averaged_case = copy.deepcopy(GOLDEN_CASES["averaged_logits"])
+    averaged_case["config"]["teacher_gold_loss"] = [True, False]
+
+    sum_loss, sum_gradient, sum_metrics = _run_case(
+        GOLDEN_CASES["sum_static_weights"], tmp_path
+    )
+    loss, gradient, metrics = _run_case(averaged_case, tmp_path)
+
+    assert "kl_common_t0" in metrics
+    torch.testing.assert_close(loss, sum_loss)
+    torch.testing.assert_close(gradient, sum_gradient)
+    assert metrics["kl_common_t0"] == pytest.approx(sum_metrics["kl_common_t0"])

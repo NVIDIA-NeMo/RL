@@ -27,30 +27,17 @@ loss_fn:
   # knobs in this block are shared across all teachers.
   # See docs/guides/cross-tokenizer-distillation.md for how to produce the
   # projection file.
-  # Loss-mode selection (shared default; override per teacher via
-  # teachers[i].gold_loss / .xtoken_loss in `sum` mode):
-  #   gold_loss=false                    -> P-KL: full-vocab teacher logits
-  #     transported via IPC; the loss derives a microbatch-global top-k
-  #     (size `vocab_topk`) inside, projects student to teacher vocab via
-  #     M, and chunk-averages KL on the [k] subset. CE term is added.
-  #   gold_loss=true, xtoken_loss=false  -> gold-loss:
-  #     KL on the exact-mapped common vocab (top-1 weight == 1.0) + L1
-  #     on the uncommon vocab tail (sorted, capped at `uncommon_topk`).
-  #   gold_loss=true, xtoken_loss=true   -> relaxed gold: same partition
-  #     math but exact-map threshold is >= 0.6 and collisions are resolved
-  #     by keeping the higher-weight student.
-  # `xtoken_loss=true` requires `gold_loss=true`.
-  gold_loss: false
-  xtoken_loss: false
+  # Each teacher picks its own loss mode with teachers[i].gold_loss /
+  # .xtoken_loss (see below).
   temperature: 1.0
   vocab_topk: 8192            # P-KL and same-tokenizer teachers; size of the
                               # microbatch-global top-k derived inside the loss
   uncommon_topk: 8192         # gold-loss only; caps the L1 uncommon tail
   reverse_kl: false
   exact_token_match_only: false
-  kl_loss_weight: 1.0         # P-KL only
-  ce_loss_scale: 0.1          # P-KL only
-  dynamic_loss_scaling: true  # P-KL only
+  kl_loss_weight: 1.0         # used only when dynamic_loss_scaling is false
+  ce_loss_scale: 0.1          # used only when dynamic_loss_scaling is false
+  dynamic_loss_scaling: true  # rescale KD to CE's size each step; the weights above are ignored
   # ---- Multi-teacher aggregation (defaults reproduce single-teacher) ----
   # kd_loss_mode: how per-teacher KD terms are combined.
   #   "sum"             -> total_kd = Σ_i weight_i * KD_i  (default)
@@ -152,8 +139,20 @@ teachers:
       # alignment. The CE token mask is unaffected.
       drop_first_assistant_chunk_kl: false
     weight: 1.0                  # static loss weight in kd_loss_mode=sum
-    # gold_loss / xtoken_loss (optional): per-teacher overrides of the loss_fn
-    # globals, honored only in kd_loss_mode=sum. Omit to use the globals.
+    # This teacher's loss mode (same-tokenizer teachers always use direct KL):
+    #   gold_loss=false                    -> P-KL: full-vocab teacher logits
+    #     transported via IPC; the loss derives a microbatch-global top-k
+    #     (size `loss_fn.vocab_topk`) inside, projects student to teacher vocab
+    #     via M, and chunk-averages KL on the [k] subset.
+    #   gold_loss=true, xtoken_loss=false  -> gold-loss:
+    #     KL on the exact-mapped common vocab (top-1 weight == 1.0) + L1
+    #     on the uncommon vocab tail (sorted, capped at `loss_fn.uncommon_topk`).
+    #   gold_loss=true, xtoken_loss=true   -> relaxed gold: same partition
+    #     math but exact-map threshold is >= 0.6 and collisions are resolved
+    #     by keeping the higher-weight student.
+    # `xtoken_loss=true` requires `gold_loss=true`. Both default to false.
+    gold_loss: false
+    xtoken_loss: false
     tokenizer:
       name: "Qwen/Qwen3-4B"
     train_global_batch_size: 64

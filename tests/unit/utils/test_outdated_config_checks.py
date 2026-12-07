@@ -280,6 +280,52 @@ def test_teacher_projection_rename_is_scoped_to_multi_teacher_configs(
 
 
 # ============================================================================
+# reject_outdated_loss_fn_gold_loss
+# ============================================================================
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("key", ["gold_loss", "xtoken_loss"])
+def test_loss_fn_gold_loss_is_rejected(key: str, value: bool) -> None:
+    with pytest.raises(
+        ValueError,
+        match=rf"loss_fn\.{key} is no longer supported; set {key} on each "
+        rf"cross-tokenizer teacher instead \(teachers\.<i>\.{key}, default false\)\.",
+    ):
+        check_outdated_config({"teachers": [{}], "loss_fn": {key: value}})
+
+
+@pytest.mark.parametrize("key", ["gold_loss", "xtoken_loss"])
+@pytest.mark.parametrize("teacher_index", [0, 1])
+def test_null_teacher_gold_loss_is_rejected(key: str, teacher_index: int) -> None:
+    with pytest.raises(
+        ValueError,
+        match=rf"teachers\.{teacher_index}\.{key} must be true or false",
+    ):
+        check_outdated_config({"teachers": [{}] * teacher_index + [{key: None}]})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"teachers": None, "loss_fn": None},
+        {"teachers": [{}], "loss_fn": {"temperature": 1.0}},
+        {"teachers": [{"gold_loss": True, "xtoken_loss": True}, {"gold_loss": False}]},
+    ],
+)
+def test_per_teacher_gold_loss_passes(config: dict[str, Any]) -> None:
+    check_outdated_config(config)
+
+
+@pytest.mark.parametrize("section", ["policy", "teacher"])
+def test_gold_loss_check_is_scoped_to_multi_teacher_configs(section: str) -> None:
+    check_outdated_config(
+        {section: {"gold_loss": None}, "loss_fn": {"gold_loss": True}}
+    )
+
+
+# ============================================================================
 # reject_outdated_dataset_config
 # ============================================================================
 
