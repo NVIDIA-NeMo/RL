@@ -1644,10 +1644,13 @@ class AutomodelPolicyWorkerImpl(
 
     @contextmanager
     def use_reference_model(self) -> Generator[None, None, None]:
-        """Temporarily load reference state and disable top-k/top-p filtering.
+        """Temporarily load reference state into the live model for scoring.
 
-        LoRA shares frozen base parameters. Restore policy state and sampling
-        parameters after successful scoring.
+        On entry, save policy state to CPU, load reference state into the model,
+        and disable top-k/top-p filtering while keeping temperature scaling.
+        LoRA shares frozen base parameters between the policy and reference.
+
+        On successful exit, restore the policy state and sampling parameters.
         """
         with torch.no_grad():
             # Save train model state_dict
@@ -1678,6 +1681,8 @@ class AutomodelPolicyWorkerImpl(
             else:
                 self.sampling_params = None
 
+            # The live model holds reference weights.
+            # curr_state_dict holds the policy snapshot on CPU.
             yield
 
             # Restore sampling_params
