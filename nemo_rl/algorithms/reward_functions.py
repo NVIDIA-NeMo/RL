@@ -48,9 +48,9 @@ class RewardShapingConfig(BaseModel, extra="allow"):
     # When set to 1, no penalty is applied (default behavior).
     stop_properly_penalty_coef: float | None = None
 
-    # Floor the DAPO overlong penalty at -overlong_buffer_penalty. Single-turn responses
-    # cannot exceed max_response_length, but a multi-turn response length is the sum of
-    # all assistant turns, so without the floor the penalty grows without bound.
+    # Floor the DAPO overlong penalty at -overlong_buffer_penalty when the total
+    # number of generated assistant tokens exceeds max_response_length. A single
+    # long reply or several assistant turns combined can exceed this threshold.
     clamp_overlong_penalty: bool = False
 
     # Apply the DAPO overlong shaping after the stop properly penalty instead of
