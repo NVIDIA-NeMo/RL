@@ -140,6 +140,7 @@ def test_osworld_eval_recipe_uses_current_grpo_config(monkeypatch, checkpoint):
     monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/omni")
     monkeypatch.setenv("NANO_OMNI_CHAT_TEMPLATE", "/models/omni/template")
     monkeypatch.setenv("OSWORLD_GRPO_VAL_DATA", "/data/eval.jsonl")
+    monkeypatch.delenv("OSWORLD_GRPO_TRAIN_DATA", raising=False)
     monkeypatch.setenv("OSWORLD_EVAL_CHECKPOINT_DIR", "/checkpoints/eval")
     suffix = "checkpoint_inference_v1_parity" if checkpoint else "inference_v1_parity"
     path = CONFIG_PATH.with_name(f"grpo_nemotron_omni_30ba3b_osworld_v2_{suffix}.yaml")
@@ -151,6 +152,26 @@ def test_osworld_eval_recipe_uses_current_grpo_config(monkeypatch, checkpoint):
     assert config.grpo.val_at_resume is checkpoint
     assert not raw["token_capture"]["forest"]["enabled"]
     assert config.loss_fn.resolved_normalization == "global_token_mean"
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_osworld_eval_recipe_prepares_assets_from_validation_only(
+    monkeypatch, checkpoint
+):
+    monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/omni")
+    monkeypatch.setenv("NANO_OMNI_CHAT_TEMPLATE", "/models/omni/template")
+    monkeypatch.setenv("OSWORLD_GRPO_VAL_DATA", "/data/eval.jsonl")
+    monkeypatch.delenv("OSWORLD_GRPO_TRAIN_DATA", raising=False)
+    monkeypatch.setenv("OSWORLD_EVAL_CHECKPOINT_DIR", "/checkpoints/eval")
+    suffix = "checkpoint_inference_v1_parity" if checkpoint else "inference_v1_parity"
+    path = CONFIG_PATH.with_name(f"grpo_nemotron_omni_30ba3b_osworld_v2_{suffix}.yaml")
+    register_omegaconf_resolvers()
+    raw = OmegaConf.to_container(load_config(path), resolve=True)
+    config = LegacyGRPOConfig.model_validate(raw)
+
+    gym = _resolve_gym_config(config)
+    agent = gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent
+    assert agent.asset_input_jsonl == "/data/eval.jsonl"
 
 
 def test_osworld_v2_recipe_uses_expected_gym_context_management(monkeypatch):

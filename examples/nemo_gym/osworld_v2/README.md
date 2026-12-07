@@ -127,27 +127,41 @@ a moving nightly tag; that was the source of earlier environment drift.
 
 ## 4. Prepare the 361-task training dataset
 
-The Gym submodule includes the same 361 no-Google-Drive OSWorld tasks used by
-the v1-parity run. Build the 5-repeat, 1,805-row training file:
+Generate the 361-task JSONL from Gym's pinned OSWorld dependency. The full
+dataset is not checked in to the Gym submodule.
+
+```bash
+git clone https://github.com/JeffPengCoder/OSWorld.git /shared/data/OSWorld
+git -C /shared/data/OSWorld checkout f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5
+python 3rdparty/Gym-workspace/Gym/benchmarks/osworld/tools/convert_osworld_tasks.py \
+  --osworld-root /shared/data/OSWorld \
+  --manifest test_nogdrive \
+  --output /shared/data/osworld/test_nogdrive.jsonl
+```
+
+Build the 5-repeat, 1,805-row training file:
 
 ```bash
 python examples/nemo_gym/prepare_osworld_context_compaction_data.py \
-  --input 3rdparty/Gym-workspace/Gym/resources_servers/osworld/data/test_nogdrive.jsonl \
+  --input /shared/data/osworld/test_nogdrive.jsonl \
   --output /shared/data/osworld/train-5x.jsonl \
   --num-repeats 5
 wc -l /shared/data/osworld/train-5x.jsonl
 # expected: 1805
 ```
 
-The preparation script removes framework-owned rollout IDs and adds the
-official `osworld_nano_omni_agent` Gym route. SingleController creates fresh
-logical owner and attempt IDs at runtime.
+The preparation script removes runtime-owned rollout IDs and adds the
+`osworld_nano_omni_agent` Gym route. SingleController creates fresh logical
+owner and attempt IDs at runtime. If an older prepared dataset has
+`context_compaction_*` identity fields, regenerate it from the original
+manifest before evaluation. Provenance now lives under
+`osworld_dataset_provenance`.
 
 Prepare the corresponding one-copy, 361-task evaluation file:
 
 ```bash
 python examples/nemo_gym/prepare_osworld_context_compaction_data.py \
-  --input 3rdparty/Gym-workspace/Gym/resources_servers/osworld/data/test_nogdrive.jsonl \
+  --input /shared/data/osworld/test_nogdrive.jsonl \
   --output /shared/data/osworld/eval-361.jsonl \
   --num-repeats 1
 wc -l /shared/data/osworld/eval-361.jsonl

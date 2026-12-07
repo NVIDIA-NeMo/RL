@@ -112,6 +112,7 @@ env:
     osworld_nano_omni_agent:
       responses_api_agents:
         osworld_agent:
+          asset_input_jsonl: ${oc.env:OSWORLD_GRPO_VAL_DATA}
           token_id_capture: false
           max_steps: 100
           concurrency: 32
