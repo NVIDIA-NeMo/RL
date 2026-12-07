@@ -41,7 +41,8 @@ data_plane/adapters/               ← TransferQueue / NoOp
 replica group = all TP×CP×PP ranks of one DP rank; leader = its rank 0
 leader      TQ ─get─► CPU batch, unpadded rows (+ route fragments)
                   │ _broadcast_batched_data_dict: one field at a time,
-                  │ each field staged whole on GPU (CPU → GPU → NCCL)
+                  │ CPU → GPU staging for NCCL: packed tensors in bounded chunks,
+                  │ dense tensors and nested values whole
 every rank  ◄─────┘ full DP batch on CPU (leader keeps its GPU copies)
 every rank  pad rows to GLOBAL_FORWARD_PAD_SEQLEN, except MICROBATCH_PADDED_FIELDS
 every rank  per microbatch (bins = driver's micro_batch_indices):
@@ -50,6 +51,8 @@ every rank  per microbatch (bins = driver's micro_batch_indices):
 ```
 
 Only the replica-group leader reads from TQ; it broadcasts the batch unpadded, one field at a time, and every rank pads it afterwards to `GLOBAL_FORWARD_PAD_SEQLEN`. Fields in `schema.MICROBATCH_PADDED_FIELDS` (today: routes) stay per-row and are padded one microbatch at a time, right before the move to GPU; `NRL_ROUTE_BCAST=dense` instead builds and broadcasts the padded routes table on the leader.
+
+Chunking bounds the extra GPU staging buffer for CPU-origin packed tensors. CUDA-origin packed tensors can still occupy a full GPU payload during concatenation on the leader and reconstruction on the receiving ranks.
 
 ---
 
