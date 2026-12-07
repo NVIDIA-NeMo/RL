@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import errno
 import functools
 import importlib.metadata
 import json
@@ -153,15 +154,15 @@ def _get_vllm_file(relative_path: str) -> str:
 
 
 @contextmanager
-def _locked_file_patch(file_path: str):
+def _locked_file_patch(file_path: str, logger):
     """Yield (content, writer) under an exclusive file lock.
 
-    On read-only installs (baked container venvs) the lock cannot be created --
-    but neither can any concurrent writer, so proceed lockless. The writer then
-    degrades to a warning: a patch whose effect is required at runtime has to
-    be baked into the image instead.
+    The writer reports whether it wrote, so a caller only claims a patch landed
+    when it did. On a read-only install (a baked container venv) the lock cannot
+    be created -- but neither can any concurrent writer, so the read proceeds
+    lockless and the writer declines: the patch has to be baked into the image
+    instead, and the caller says so rather than logging success.
     """
-    import errno
     import fcntl
 
     lock_path = file_path + ".patch_lock"
@@ -173,16 +174,15 @@ def _locked_file_patch(file_path: str):
         with open(file_path, "r") as f:
             content = f.read()
 
-        def warn_only(new_content: str) -> None:
-            import logging
-
-            logging.getLogger(__name__).warning(
-                "Read-only install: cannot patch %s at runtime; bake the "
-                "patch into the image if its effect is required.",
+        def decline(new_content: str) -> bool:
+            logger.warning(
+                "Read-only install: cannot patch %s at runtime. Bake the patch "
+                "into the image; its effect is absent from this process.",
                 file_path,
             )
+            return False
 
-        yield content, warn_only
+        yield content, decline
         return
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -190,9 +190,10 @@ def _locked_file_patch(file_path: str):
         with open(file_path, "r") as f:
             content = f.read()
 
-        def write_back(new_content: str):
+        def write_back(new_content: str) -> bool:
             with open(file_path, "w") as f:
                 f.write(new_content)
+            return True
 
         yield content, write_back
     finally:
@@ -239,9 +240,10 @@ def _patch_vllm_compile_cache_per_device(logger) -> None:
     """
     old_snippet = 'f"rank_{rank}_{dp_rank}"'
     new_snippet = 'f"rank_{rank}_{dp_rank}_dev{torch.cuda.current_device()}"'
+    written = True
     for relative_path in ("compilation/decorators.py", "compilation/backends.py"):
         file_to_patch = _get_vllm_file(relative_path)
-        with _locked_file_patch(file_to_patch) as (content, write_back):
+        with _locked_file_patch(file_to_patch, logger) as (content, write_back):
             if new_snippet in content:
                 continue
             if content.count(old_snippet) != 1 or "\nimport torch\n" not in content:
@@ -250,8 +252,10 @@ def _patch_vllm_compile_cache_per_device(logger) -> None:
                     f"folder patch does not match {file_to_patch}; the vLLM version "
                     "changed. Update _patch_vllm_compile_cache_per_device."
                 )
-            write_back(content.replace(old_snippet, new_snippet, 1))
-    logger.info("Patched vLLM to keep one compile cache folder per GPU.")
+            if not write_back(content.replace(old_snippet, new_snippet, 1)):
+                written = False
+    if written:
+        logger.info("Patched vLLM to keep one compile cache folder per GPU.")
 
 
 def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
@@ -285,7 +289,7 @@ def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
         "        self.logits_processor = LogitsProcessor(\n"
     )
 
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         if "self.has_own_lm_head = (" in content:
             logger.info("llama_eagle3 lm_head ownership patch already applied.")
             return
@@ -300,9 +304,10 @@ def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
             return
 
         content = content.replace(old_snippet, new_snippet, 1)
-        write_back(content)
+        written = write_back(content)
 
-    logger.info("Successfully patched llama_eagle3 lm_head ownership.")
+    if written:
+        logger.info("Successfully patched llama_eagle3 lm_head ownership.")
 
 
 # RayExecutorV2 is also patched at runtime by nemo_rl/utils/vllm_nsight_plugin.py
@@ -397,7 +402,7 @@ def _patch_vllm_ray_executor_v2_tcpstore_port(logger) -> None:
         "            return get_open_port()\n"
     )
 
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         if marker in content:
             logger.info("vLLM RayExecutorV2 TCPStore port patch already applied.")
             return
@@ -537,7 +542,7 @@ def _patch_vllm_shm_broadcast_bind_retry(logger) -> None:
         "                    )\n"
     )
 
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         if marker in content:
             logger.info("vLLM MessageQueue bind-retry patch already applied.")
             return
@@ -630,7 +635,7 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
     def _extract_final(
 """
 
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         if new_snippet in content:
             logger.info("vLLM RADIO LayerScale loader patch already applied.")
             return
@@ -641,9 +646,10 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
                 f"load_weights tail anchor was not found in {file_to_patch}. "
                 "LayerScale parameters would keep their dummy initialization."
             )
-        write_back(content.replace(old_snippet, new_snippet, 1))
+        written = write_back(content.replace(old_snippet, new_snippet, 1))
 
-    logger.info("Successfully patched vLLM RADIO LayerScale loading.")
+    if written:
+        logger.info("Successfully patched vLLM RADIO LayerScale loading.")
 
 
 def _patch_vllm_radio_final_layernorm(logger) -> None:
@@ -782,7 +788,7 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
 """,
         ),
     )
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         # Upgrade installations patched before final-norm loading became hook-aware.
         previous_loader = """                    with torch.no_grad():
                         default_weight_loader(vision_norm_params[param_name], w)
@@ -809,8 +815,9 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
             )
         for old, new in replacements:
             content = content.replace(old, new, 1)
-        write_back(content)
-    logger.info("Patched checkpoint-backed Super Omni final vision LayerNorm.")
+        written = write_back(content)
+    if written:
+        logger.info("Patched checkpoint-backed Super Omni final vision LayerNorm.")
 
 
 def _patch_vllm_nano_vl_projector_loader(logger) -> None:
@@ -829,7 +836,7 @@ def _patch_vllm_nano_vl_projector_loader(logger) -> None:
                     )
                     weight_loader(param, w)
 """
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         if new_snippet in content:
             return
         if content.count(old_snippet) != 1:
@@ -837,8 +844,9 @@ def _patch_vllm_nano_vl_projector_loader(logger) -> None:
                 "Nano Nemotron VL projector patch requires the pinned vLLM loader "
                 "or its hook-aware equivalent"
             )
-        write_back(content.replace(old_snippet, new_snippet, 1))
-    logger.info("Patched Nano Nemotron VL projector parameter loading.")
+        written = write_back(content.replace(old_snippet, new_snippet, 1))
+    if written:
+        logger.info("Patched Nano Nemotron VL projector parameter loading.")
 
 
 def _patch_vllm_generation_config_stop_set(logger) -> None:
@@ -859,15 +867,15 @@ def _patch_vllm_generation_config_stop_set(logger) -> None:
         old_snippet
         + "                    self._stop_token_ids_set = frozenset(self.stop_token_ids)\n"
     )
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         if new_snippet not in content:
             if content.count(old_snippet) != 1:
                 raise RuntimeError(
                     "generation_config stop-set patch requires vLLM 0.35's "
                     "SamplingParams.update_from_generation_config"
                 )
-            write_back(content.replace(old_snippet, new_snippet, 1))
-            logger.info("Patched SamplingParams to refresh its stop-token set.")
+            if write_back(content.replace(old_snippet, new_snippet, 1)):
+                logger.info("Patched SamplingParams to refresh its stop-token set.")
 
     # Processes that imported vLLM before the file edit keep the old method.
     module = sys.modules.get("vllm.sampling_params")
@@ -923,7 +931,7 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
         )
 """
 
-    with _locked_file_patch(file_to_patch) as (content, write_back):
+    with _locked_file_patch(file_to_patch, logger) as (content, write_back):
         if new_snippet in content:
             logger.info("vLLM GLM decoder SP-MoE patch already applied.")
             return
@@ -934,9 +942,10 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
                 file_to_patch,
             )
             return
-        write_back(content.replace(old_snippet, new_snippet, 1))
+        written = write_back(content.replace(old_snippet, new_snippet, 1))
 
-    logger.info("Successfully disabled decoder-level SP-MoE for GLM DSA models.")
+    if written:
+        logger.info("Successfully disabled decoder-level SP-MoE for GLM DSA models.")
 
 
 _RADIO_INDEX_FILE = "model.safetensors.index.json"
