@@ -600,7 +600,7 @@ def test_tokenwise_config_requires_consistent_behavior_context():
             lambda c: c.policy["generation"].update(backend="vllm"),
             "Megatron generation",
         ),
-        (lambda c: setattr(c.loss_fn, "token_level_loss", False), "token-level"),
+        (lambda c: setattr(c.loss_fn, "normalization", "sequence_mean"), "token-level"),
         (
             lambda c: setattr(c.loss_fn, "sequence_level_importance_ratios", True),
             "token-level",

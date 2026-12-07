@@ -3616,8 +3616,15 @@ def validate_version_point_config(master_config: MasterConfig) -> None:
                 "recompute_kv_cache_after_weight_updates=true for tokenwise VPG"
             )
         loss = master_config.loss_fn
-        if not loss.token_level_loss or loss.sequence_level_importance_ratios:
-            problems.append("token-level loss and importance ratios for tokenwise VPG")
+        if (
+            loss.resolved_normalization != "global_token_mean"
+            or loss.sequence_level_importance_ratios
+        ):
+            # The passes partition a step's tokens; only a global token mean sums back.
+            problems.append(
+                "token-level loss (normalization=global_token_mean) and importance "
+                "ratios for tokenwise VPG"
+            )
         if master_config.grpo.seq_logprob_error_threshold is not None:
             problems.append("no sequence log-prob filtering for tokenwise VPG")
         if loss.positive_example_nll_weight != 0:
