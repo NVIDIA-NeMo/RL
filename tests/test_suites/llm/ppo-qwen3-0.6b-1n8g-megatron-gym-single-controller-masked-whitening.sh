@@ -27,13 +27,15 @@ NUM_MINUTES=60
 
 exit_if_max_steps_reached
 cd "$PROJECT_ROOT"
-DATA_DIR="$PROJECT_ROOT/3rdparty/Gym-workspace/Gym/data/example_multi_step"
+DATA_DIR="$PROJECT_ROOT/3rdparty/Gym-workspace/Gym/data/workplace_assistant"
 cd 3rdparty/Gym-workspace/Gym
-uv run --extra mlflow ng_prepare_data "+config_paths=[resources_servers/example_multi_step/configs/example_multi_step.yaml]" \
-    +output_dirpath=data/example_multi_step \
+if [[ ! -s "$DATA_DIR/train.jsonl" || ! -s "$DATA_DIR/validation.jsonl" ]]; then
+    uv run ng_prepare_data "+config_paths=[resources_servers/workplace_assistant/configs/workplace_assistant.yaml]" \
+    +output_dirpath=data/workplace_assistant \
     +mode=train_preparation \
     +should_download=true \
-    +data_source=gitlab
+    +data_source=huggingface
+fi
 cd "$PROJECT_ROOT"
 
 uv run examples/run_grpo_single_controller.py \
