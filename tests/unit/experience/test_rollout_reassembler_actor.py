@@ -102,7 +102,7 @@ def test_finalize_forwards_loss_multiplier_to_reassembler() -> None:
         drop_reason="test",
     )
     actor._finalizer.finalize_group.return_value = result
-    request = replace(_request(), loss_multiplier=0.25)
+    request = replace(_request(), loss_multiplier=0.25, infra_failure=(True,))
 
     assert actor.finalize(request) is result
     actor._finalizer.finalize_group.assert_called_once_with(
@@ -114,9 +114,9 @@ def test_finalize_forwards_loss_multiplier_to_reassembler() -> None:
         fallback_weight_version=4,
         prompt_idx=17,
         loss_multiplier=0.25,
+        infra_failure=[True],
         canonical_sample_ids=["group_g0"],
         logical_selections=None,
-        execution_row_multiple=1,
         reward_checks=None,
         reward_log_contexts=None,
     )
@@ -160,14 +160,47 @@ def test_actor_forwards_capture_media_to_the_reassembler(
             if capture_media
             else None
         ),
+        forest_penalty_scope="all_segments",
+        owner_failure_scope="row",
+        mask_uncontinued_roots=True,
     )
     actor = object.__new__(actor_cls)
     actor.__init__({"enabled": True, "impl": "transfer_queue"}, config)
     finalizer = actor._finalizer
     assert finalizer._capture_media is capture_media
+    assert finalizer._forest_penalty_scope == "all_segments"
+    assert finalizer._owner_failure_scope == "row"
+    assert finalizer._mask_uncontinued_roots
     assert finalizer._media_columns is config.media_columns
     assert finalizer._source._capture_media is capture_media
     assert finalizer._staging._capture_media is capture_media
+
+
+@pytest.mark.parametrize("stamp_agent_names", [False, True])
+def test_actor_forwards_stamp_agent_names_to_the_reassembler(
+    stamp_agent_names: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """grpo.agent_overrides: actor config -> RolloutReassembler row tagging."""
+    actor_cls = RolloutReassemblerActor.__ray_metadata__.modified_class
+    monkeypatch.setattr(
+        actor_module, "build_data_plane_client", lambda cfg, bootstrap: MagicMock()
+    )
+    config = RolloutReassemblerActorConfig(
+        partition_id="canonical",
+        staging_partition="staging",
+        pad_token_id=0,
+        router_replay_enabled=False,
+        defer_routed_experts_to_policy=False,
+        max_seq_len=4096,
+        top_logprobs=0,
+        capture_media=False,
+        media_columns=None,
+        forest_penalty_scope="scored_segment",
+        stamp_agent_names=stamp_agent_names,
+    )
+    actor = object.__new__(actor_cls)
+    actor.__init__({"enabled": True, "impl": "transfer_queue"}, config)
+    assert actor._finalizer._stamp_agent_names is stamp_agent_names
 
 
 @pytest.mark.parametrize(
@@ -202,8 +235,8 @@ def test_rpc_dataclass_fields_are_classified() -> None:
         "mask_sample",
         "loss_multiplier",
         "logical_selections",
-        "execution_row_multiple",
         "resolved_agent_name",
+        "infra_failure",
         "attribution_key",
         "reward_checks",
         "reward_log_contexts",
@@ -219,6 +252,7 @@ def test_rpc_dataclass_fields_are_classified() -> None:
         "reward_mask_sample",
         "reward_truncated",
         "reward_original",
+        "reward_infra_failure",
         "loss_multiplier",
         "dropped",
         "drop_reason",
@@ -306,6 +340,7 @@ def test_factory_selects_compatible_environment_and_waits_for_dependencies(
         capture_media=False,
         media_columns=None,
         top_logprobs=0,
+        forest_penalty_scope="scored_segment",
     )
     dp_config = {"enabled": True, "impl": "transfer_queue", "backend": "simple"}
     actors = [MagicMock(), MagicMock()]

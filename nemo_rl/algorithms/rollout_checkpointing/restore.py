@@ -15,10 +15,11 @@
 """Restore the rollout parts of a resumed checkpoint.
 
 Restores the replay index (``replay_buffer_metadata.pt``), the recovery ledger
-(``rollout_recovery.pt``), the spare-prompt pool (``replacement_reserve.pt``) and,
-for turn-level groups from a rollout snapshot, the environment's rollouts. Setup
-restores the TQ rows themselves before this runs. Runs once before the pumps
-start; the rollout pump then redispatches what it loaded.
+(``rollout_recovery.pt``), the spare-prompt pool (``replacement_reserve.pt``), the
+privileged value prefixes (``privilege_prefixes.pt``) and, for turn-level groups
+from a rollout snapshot, the environment's rollouts. Setup restores the TQ rows
+themselves before this runs. Runs once before the pumps start; the rollout pump
+then redispatches what it loaded.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.rollout_checkpointing.inventory import (
     capture_reward_settings,
+    list_staging_keys,
     validate_replay_inventory,
     validate_rollout_recovery_inventory,
 )
@@ -60,6 +62,7 @@ from nemo_rl.algorithms.rollout_checkpointing.state import (
     _UsesRolloutParts,
 )
 from nemo_rl.data.interfaces import DatumSpec
+from nemo_rl.data_plane.schema import PROMPT_IDX_TAG
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.checkpointing.interfaces import (
     RestoredEnvironmentRollouts,
@@ -192,9 +195,9 @@ class RolloutRestorer(_UsesRolloutParts):
         """Restore the parts listed in the module docstring.
 
         Call it once, after the weights are in sync and before the pumps start.
-        Restores the replay buffer, the recovery ledger, the spare prompts and the
-        environment's rollouts (turn-level only), checks the sampler cursor against
-        them and logs restore timings.
+        Restores the replay buffer, the privileged value prefixes, the recovery
+        ledger, the spare prompts and the environment's rollouts (turn-level only),
+        checks the sampler cursor against them and logs restore timings.
 
         Returns:
             Whether restore queued groups only ledger-recorded dispatch can
@@ -207,6 +210,7 @@ class RolloutRestorer(_UsesRolloutParts):
         )
         replay_restore_started = time.monotonic()
         restored_replay_groups = await self._restore_replay_buffer()
+        await self._restore_privilege_prefixes(restored_replay_groups)
         replay_restore_seconds = time.monotonic() - replay_restore_started
         recovery_prepare_started = time.monotonic()
         await self._restore_recovery_ledger(
@@ -265,13 +269,19 @@ class RolloutRestorer(_UsesRolloutParts):
         if self._resume.data_plane_metadata is not None:
             validate_forest_checkpoint_metadata(
                 self._resume.data_plane_metadata,
-                forest_training=self._master_config.token_capture.forest_training,
-                execution_row_multiple=(
-                    self._rollout_manager.execution_row_multiple
-                    if self._master_config.token_capture.forest_training
-                    else None
-                ),
+                forest_training=self._master_config.token_capture.forest.enabled,
             )
+
+    async def _restore_privilege_prefixes(self, restored_groups: int) -> None:
+        """Re-cache the privileged value prefixes the restored replay groups reference."""
+        if self._privilege_store is None or not restored_groups:
+            return
+        # Replay groups are only ever restored from a checkpoint.
+        assert self._resume.path is not None
+        metas = [meta for meta in self._buffer.meta_list if meta is not None]
+        await asyncio.to_thread(
+            self._privilege_store.restore_from_checkpoint, self._resume.path, metas
+        )
 
     async def _restore_replay_buffer(self) -> int:
         """Restore the local replay index for the native TQ checkpoint.
@@ -331,8 +341,17 @@ class RolloutRestorer(_UsesRolloutParts):
             expected_group_size=self._algo_cfg.num_generations_per_prompt,
             expected_manifest_digest=expected_manifest_digest_value,
         )
+        # Only a rollout snapshot taken mid-step may hold that step's padding copies.
         await validate_replay_inventory(
-            buffer_state, dp_client=self._dp_client, partition_id=self._partition_id
+            buffer_state,
+            dp_client=self._dp_client,
+            partition_id=self._partition_id,
+            step_padding=(
+                "clear"
+                if self._resume.from_rollout_snapshot
+                and self._master_config.token_capture.forest.enabled
+                else "reject"
+            ),
         )
 
         if not self._master_config.checkpointing.load_replay_buffer:
@@ -392,6 +411,10 @@ class RolloutRestorer(_UsesRolloutParts):
         parsed_state = await read_recovery_sidecar(
             recovery_path, metadata, master_config=self._master_config
         )
+        # Before any group is restored, finished or mid-episode.
+        self._rollout_manager.require_unchanged_multi_harness(
+            parsed_state.multi_harness_routes
+        )
 
         recovery_ledger = self._rollout_manager.recovery_ledger
         async with self._data_plane_checkpoint_barrier.mutation(
@@ -444,15 +467,22 @@ class RolloutRestorer(_UsesRolloutParts):
                     for group_id, rows in parsed_state.finalizer_rewards_by_group.items()
                     if group_id in canonical_group_ids
                 }
+                staging_keys: frozenset[str] = frozenset()
                 if self._master_config.token_capture.enabled:
+                    staging_partition = (
+                        self._master_config.token_capture.staging_partition
+                    )
+                    # Both checks run under this cut, so TQ cannot change between them.
+                    staging_keys = await list_staging_keys(
+                        self._dp_client, staging_partition
+                    )
                     # Validate saved custody before restart normalization can discard it.
                     await validate_rollout_recovery_inventory(
                         cut,
                         dp_client=self._dp_client,
                         recovery_ledger=self._rollout_recovery_ledger,
-                        staging_partition=(
-                            self._master_config.token_capture.staging_partition
-                        ),
+                        staging_partition=staging_partition,
+                        actual_staging_keys=staging_keys,
                         replay_metadata=canonical_state,
                         clear_unreferenced=False,
                         additional_expected_staging_keys=set(restored.staging_keys),
@@ -466,9 +496,8 @@ class RolloutRestorer(_UsesRolloutParts):
                         cut,
                         dp_client=self._dp_client,
                         recovery_ledger=self._rollout_recovery_ledger,
-                        staging_partition=(
-                            self._master_config.token_capture.staging_partition
-                        ),
+                        staging_partition=staging_partition,
+                        actual_staging_keys=staging_keys,
                         replay_metadata=canonical_state,
                         clear_unreferenced=True,
                         additional_expected_staging_keys=set(restored.staging_keys),
@@ -501,7 +530,7 @@ class RolloutRestorer(_UsesRolloutParts):
 
         for group in groups:
             tags = group["meta"].tags or []
-            prompt_indices = {tag.get("prompt_idx") for tag in tags}
+            prompt_indices = {tag.get(PROMPT_IDX_TAG) for tag in tags}
             if len(prompt_indices) != 1:
                 raise ValueError(
                     "replay-free resume requires one stable prompt_idx per group: "
@@ -513,7 +542,7 @@ class RolloutRestorer(_UsesRolloutParts):
                     "replay-free resume requires integer prompt_idx tags: "
                     f"group={group['group_id']!r}, value={prompt_index!r}"
                 )
-            prompt = await self._load_recovery_prompt(
+            prompt = await self.load_recovery_prompt(
                 group_id=group["group_id"], sample_id=str(prompt_index)
             )
             restored_prompt_index = prompt.get("idx")
@@ -544,7 +573,7 @@ class RolloutRestorer(_UsesRolloutParts):
         self._requires_recovery_dispatch = True
         self._groups_to_regenerate = []
 
-    async def _load_recovery_prompt(
+    async def load_recovery_prompt(
         self,
         *,
         group_id: str,
@@ -648,7 +677,7 @@ class RolloutRestorer(_UsesRolloutParts):
             sample_id = group.prompt_ref.sample_id
             prompt = resolved_prompts.get(sample_id)
             if prompt is None:
-                prompt = await self._load_recovery_prompt(
+                prompt = await self.load_recovery_prompt(
                     group_id=group.group_id, sample_id=sample_id
                 )
                 resolved_prompts[sample_id] = prompt

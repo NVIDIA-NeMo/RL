@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import shutil
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +32,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneMutationCut,
 )
 from nemo_rl.environments.checkpointing import build_environment_checkpoint
+from nemo_rl.environments.checkpointing import nemo_gym as gym_checkpointing
 from nemo_rl.environments.checkpointing.interfaces import NoEnvironmentCheckpoint
 from nemo_rl.environments.checkpointing.nemo_gym import (
     GymEnvironmentCheckpoint,
@@ -39,6 +43,7 @@ from nemo_rl.environments.gym_checkpoint_adapter import (
     GymCheckpointEpisode,
 )
 from nemo_rl.environments.gym_checkpoint_coordinator import (
+    GYM_CHECKPOINT_MANIFEST_FILENAME,
     GymCheckpointCommitResult,
     GymCheckpointCoordinator,
     GymCheckpointNotReady,
@@ -62,6 +67,39 @@ from tests.unit.environments.gym_checkpoint_fakes import (
 )
 
 _ASYNC_TEST_TIMEOUT_S = 10.0
+
+
+def test_turn_restore_rejects_anonymous_capture_lineage_before_installing_state(
+    tmp_path: Path,
+) -> None:
+    """A pre-identity Gym manifest must fail before any actor receives restore."""
+    actor = FakeGymActor()
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    (tmp_path / "gym_checkpoint.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "checkpoint_id": "save-1",
+                "instances": {
+                    "tools/replica-0": [{"rollout_id": "old-rollout", "attempt": 0}]
+                },
+                "staging_keys": {"tools/replica-0": ["old-rollout/call"]},
+                "restarts": {"tools/replica-0": []},
+                "participants": {"tools/replica-0": ["agent", "policy"]},
+            }
+        )
+    )
+
+    async def exercise() -> None:
+        with pytest.raises(
+            ValueError,
+            match="schema version 2.*restore_mode=trainer_checkpoint",
+        ):
+            async with gym.restored(tmp_path):
+                pytest.fail("pre-identity capture state was accepted")
+
+    asyncio.run(exercise())
+    assert actor.operations() == []
 
 
 def test_turn_checkpoint_drains_on_wire_reply_before_tq_cut(tmp_path: Path) -> None:
@@ -96,7 +134,7 @@ def test_turn_checkpoint_drains_on_wire_reply_before_tq_cut(tmp_path: Path) -> N
             assert snapshot is not None
             assert snapshot.commit.manifest.instances == {"tools/replica-0": ()}
             async with barrier.checkpoint() as cut:
-                await snapshot.check_against_cut(cut)
+                await snapshot.check_against_cut(cut, frozenset())
                 assert ledger.expected_staging_keys() == {"on-wire/call-0"}
                 actor.mark("tq-cut")
         await asyncio.wait_for(completion, _ASYNC_TEST_TIMEOUT_S)
@@ -458,7 +496,7 @@ def test_turn_checkpoint_leaves_gym_restarts_out_and_records_them(
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
             async with barrier.checkpoint() as cut:
-                await snapshot.check_against_cut(cut)
+                await snapshot.check_against_cut(cut, frozenset())
 
         (commit,) = [call for call in actor.calls if call[0] == "commit"]
         assert commit[1][2] == (saved,)
@@ -486,7 +524,7 @@ def test_turn_checkpoint_rejects_missing_gym_staging_key(tmp_path: Path) -> None
             async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
                 assert snapshot is not None
                 async with barrier.checkpoint() as cut:
-                    await snapshot.check_against_cut(cut)
+                    await snapshot.check_against_cut(cut, frozenset())
 
         assert actor.operations()[-1] == "resume"
 
@@ -921,12 +959,15 @@ class TestARowDroppedDuringACheckpointDoesNotFailIt:
 
     @staticmethod
     async def _save(
-        gym: Any, barrier: DataPlaneCheckpointBarrier, tmp_path: Path
+        gym: Any,
+        barrier: DataPlaneCheckpointBarrier,
+        tmp_path: Path,
+        tq_staging_keys: frozenset[str] = frozenset(),
     ) -> None:
         async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
             assert snapshot is not None
             async with barrier.checkpoint() as cut:
-                await snapshot.check_against_cut(cut)
+                await snapshot.check_against_cut(cut, tq_staging_keys)
 
     @staticmethod
     def _assert_restorable(
@@ -1026,16 +1067,12 @@ class TestARowDroppedDuringACheckpointDoesNotFailIt:
                 )
             )
 
-            async def list_staging_keys() -> list[str]:
-                # The dropped row's staging is gone by the time the cut looks.
-                return [key_0]
+            gym = gym_environment_checkpoint(coordinator, ledger)
 
-            gym = gym_environment_checkpoint(
-                coordinator, ledger, list_staging_keys=list_staging_keys
-            )
-
+            # The dropped row's staging is gone by the time the cut looks.
             await asyncio.wait_for(
-                self._save(gym, barrier, tmp_path), _ASYNC_TEST_TIMEOUT_S
+                self._save(gym, barrier, tmp_path, frozenset({key_0})),
+                _ASYNC_TEST_TIMEOUT_S,
             )
 
             saved = load_gym_checkpoint_manifest(tmp_path)
@@ -1067,18 +1104,13 @@ class TestARowDroppedDuringACheckpointDoesNotFailIt:
                 )
             )
 
-            async def list_staging_keys() -> list[str]:
-                return [key_0]
-
-            gym = gym_environment_checkpoint(
-                coordinator, ledger, list_staging_keys=list_staging_keys
-            )
+            gym = gym_environment_checkpoint(coordinator, ledger)
 
             async def save() -> frozenset[str]:
                 async with gym.snapshot(tmp_path, checkpoint_id="save-1") as snapshot:
                     assert snapshot is not None
                     async with barrier.checkpoint() as cut:
-                        return await snapshot.check_against_cut(cut)
+                        return await snapshot.check_against_cut(cut, frozenset({key_0}))
 
             kept = await asyncio.wait_for(save(), _ASYNC_TEST_TIMEOUT_S)
 
@@ -1108,7 +1140,7 @@ class TestARowDroppedDuringACheckpointDoesNotFailIt:
                 ledger.mark_environment_retired({"tools/replica-0": [row_0]})
                 async with barrier.checkpoint() as cut:
                     with pytest.raises(RuntimeError, match="ownership changed"):
-                        await snapshot.check_against_cut(cut)
+                        await snapshot.check_against_cut(cut, frozenset())
 
         asyncio.run(exercise())
 
@@ -1158,6 +1190,250 @@ def test_no_restart_only_gym_server_and_no_opt_in_passes_silently() -> None:
         asyncio.run(gym.check_startup())
 
 
+async def _commit_gym_snapshot(
+    gym: GymEnvironmentCheckpoint, snapshot_dir: Path, checkpoint_id: str
+) -> None:
+    """Commit one Gym checkpoint whose manifest lands in ``snapshot_dir``."""
+    snapshot_dir.mkdir()
+    async with snapshot_commit(gym, snapshot_dir, checkpoint_id=checkpoint_id):
+        pass
+
+
+def test_release_keeps_the_gym_checkpoint_of_every_snapshot_still_on_disk(
+    tmp_path: Path,
+) -> None:
+    """A pruned snapshot's checkpoint is left out, so Gym deletes its sandbox snapshots."""
+    actor = FakeGymActor(exported_episodes=())
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    kept, pruned, without_gym = (
+        tmp_path / name for name in ("kept", "pruned", "without-gym")
+    )
+
+    async def exercise() -> None:
+        await _commit_gym_snapshot(gym, pruned, "save-1")
+        await _commit_gym_snapshot(gym, kept, "save-2")
+        # A snapshot taken while Gym held nothing has no Gym manifest.
+        without_gym.mkdir()
+        await gym.release([kept, without_gym])
+        await gym.wait_released()
+
+    asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+    assert actor.calls[-1][:2] == ("release", ("save-2", ("save-2",)))
+
+
+def test_release_leaves_out_a_snapshot_whose_gym_manifest_is_invalid(
+    tmp_path: Path,
+) -> None:
+    """A restore from that snapshot fails too, so it must not block every later release."""
+    actor = FakeGymActor(exported_episodes=())
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    kept, corrupt, later = (tmp_path / name for name in ("kept", "corrupt", "later"))
+
+    async def exercise() -> None:
+        await _commit_gym_snapshot(gym, kept, "save-1")
+        corrupt.mkdir()
+        (corrupt / GYM_CHECKPOINT_MANIFEST_FILENAME).write_text("{")
+        with pytest.warns(UserWarning, match="invalid Gym manifest") as warned:
+            await gym.release([kept, corrupt])
+        assert str(corrupt) in str(warned[0].message)
+        await _commit_gym_snapshot(gym, later, "save-2")
+        # The invalid manifest is not read or reported again.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            await gym.release([kept, corrupt, later])
+            await gym.wait_released()
+
+    asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+    assert [call[1][1] for call in actor.calls if call[0] == "release"] == [
+        ("save-1",),
+        ("save-1", "save-2"),
+    ]
+
+
+def test_release_is_skipped_when_a_kept_snapshots_gym_manifest_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    """The read may succeed later; leaving that checkpoint out would delete state RL can restore."""
+    actor = FakeGymActor(exported_episodes=())
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    unreadable = tmp_path / "unreadable"
+
+    async def exercise() -> None:
+        await _commit_gym_snapshot(gym, tmp_path / "save-1", "save-1")
+        # Reading a directory raises IsADirectoryError, an OSError.
+        (unreadable / GYM_CHECKPOINT_MANIFEST_FILENAME).mkdir(parents=True)
+        with pytest.warns(UserWarning, match="Skipping the Gym checkpoint release"):
+            await gym.release([tmp_path / "save-1", unreadable])
+
+    asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+    assert "release" not in actor.operations()
+
+
+@pytest.mark.parametrize("failure", ["participant", "actor"])
+def test_a_failed_release_warns_and_never_raises(tmp_path: Path, failure: str) -> None:
+    """Gym keeps what a failed release left and deletes it at the next one."""
+    actor = FakeGymActor(
+        exported_episodes=(),
+        release_failures=(
+            {"sandboxes": "snapshot in use"} if failure == "participant" else None
+        ),
+        hang=frozenset({"release"}) if failure == "actor" else frozenset(),
+    )
+    gym = gym_environment_checkpoint(gym_coordinator(actor, control_timeout_s=0.5))
+
+    async def exercise() -> None:
+        await _commit_gym_snapshot(gym, tmp_path / "save-1", "save-1")
+        with pytest.warns(UserWarning, match="the next release retries"):
+            await gym.release([tmp_path / "save-1"])
+            await gym.wait_released()
+
+    asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+
+def test_release_reads_each_snapshots_gym_manifest_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that keeps many checkpoints must not re-read every manifest at every release."""
+    actor = FakeGymActor(exported_episodes=())
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    read: list[str] = []
+    load = gym_checkpointing.load_gym_checkpoint_manifest
+
+    def recording_load(snapshot_dir: Path) -> Any:
+        read.append(snapshot_dir.name)
+        return load(snapshot_dir)
+
+    monkeypatch.setattr(
+        gym_checkpointing, "load_gym_checkpoint_manifest", recording_load
+    )
+    first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+
+    async def exercise() -> list[tuple[str, ...]]:
+        await _commit_gym_snapshot(gym, first, "save-1")
+        await _commit_gym_snapshot(gym, second, "save-2")
+        await gym.release([first, second])
+        await _commit_gym_snapshot(gym, third, "save-3")
+        # The first snapshot was pruned.
+        await gym.release([second, third])
+        # The second snapshot's directory now holds another checkpoint.
+        manifest = second / GYM_CHECKPOINT_MANIFEST_FILENAME
+        mtime_ns = manifest.stat().st_mtime_ns
+        shutil.rmtree(second)
+        await _commit_gym_snapshot(gym, second, "save-4")
+        # Coarse file timestamps can repeat within a test; a later write's do not.
+        os.utime(manifest, ns=(mtime_ns + 10**9, mtime_ns + 10**9))
+        await gym.release([second, third])
+        await gym.wait_released()
+        return [call[1][1] for call in actor.calls if call[0] == "release"]
+
+    kept = asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+    assert kept == [
+        ("save-1", "save-2"),
+        ("save-2", "save-3"),
+        ("save-3", "save-4"),
+    ]
+    assert read == ["first", "second", "third", "second"]
+
+
+def test_release_sends_nothing_before_this_run_starts_a_gym_checkpoint() -> None:
+    """A release must name a checkpoint, and Gym holds none of this run's yet."""
+    actor = FakeGymActor()
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+
+    async def exercise() -> None:
+        await gym.release([])
+        await gym.wait_released()
+
+    asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+    assert actor.calls == []
+
+
+def test_release_names_the_checkpoint_it_kept_not_one_started_after(
+    tmp_path: Path,
+) -> None:
+    """Gym gets the release after the save lock is released, and a newer checkpoint
+    is not in kept: naming it would delete its sandbox snapshots before it is published.
+    Named by the older one, the release is refused as stale."""
+    actor = FakeGymActor(exported_episodes=())
+    coordinator = gym_coordinator(actor)
+    gym = gym_environment_checkpoint(coordinator)
+
+    async def exercise() -> None:
+        await _commit_gym_snapshot(gym, tmp_path / "save-1", "save-1")
+        await gym.release([tmp_path / "save-1"])
+        # The next checkpoint starts before the release reaches Gym.
+        await coordinator.prepare("save-2")
+        await gym.wait_released()
+
+    asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+    assert [call[1] for call in actor.calls if call[0] == "release"] == [
+        ("save-1", ("save-1",))
+    ]
+
+
+def test_the_next_snapshot_waits_for_a_release_still_deleting(tmp_path: Path) -> None:
+    """Gym holds each participant's control lock while it deletes, so a prepare
+    would queue behind the deletes with new rollouts already stopped."""
+    actor = FakeGymActor(exported_episodes=(), block_release=True)
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    assert actor.release_started is not None and actor.finish_release is not None
+
+    async def exercise() -> None:
+        await _commit_gym_snapshot(gym, tmp_path / "save-1", "save-1")
+        await gym.release([tmp_path / "save-1"])
+        await actor.release_started.wait()
+        snapshot = asyncio.create_task(
+            _commit_gym_snapshot(gym, tmp_path / "save-2", "save-2")
+        )
+        await asyncio.sleep(0.05)
+        actor.mark("deletes still running")
+        actor.finish_release.set()
+        await snapshot
+
+    asyncio.run(asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S))
+
+    operations = actor.operations()
+    release = operations.index("release")
+    assert operations[release : release + 4] == [
+        "release",
+        "deletes still running",
+        "release finished",
+        "prepare",
+    ]
+
+
+def test_a_snapshot_reports_how_long_the_previous_release_took(tmp_path: Path) -> None:
+    actor = FakeGymActor(exported_episodes=(), block_release=True)
+    gym = gym_environment_checkpoint(gym_coordinator(actor))
+    assert actor.release_started is not None and actor.finish_release is not None
+
+    async def snapshot_release_seconds(name: str) -> float:
+        (tmp_path / name).mkdir()
+        async with gym.snapshot(tmp_path / name, checkpoint_id=name) as snapshot:
+            return snapshot.metrics(0.0)["gym_release_seconds"]
+
+    async def exercise() -> list[float]:
+        before_any = await snapshot_release_seconds("save-1")
+        await gym.release([tmp_path / "save-1"])
+        await actor.release_started.wait()
+        await asyncio.sleep(0.2)
+        actor.finish_release.set()
+        return [before_any, await snapshot_release_seconds("save-2")]
+
+    before_any, after_release = asyncio.run(
+        asyncio.wait_for(exercise(), _ASYNC_TEST_TIMEOUT_S)
+    )
+
+    assert before_any == 0.0
+    assert after_release >= 0.2
+
+
 class _GateRecordingManager:
     def __init__(self) -> None:
         self.recovery_ledger = RolloutRecoveryLedger()
@@ -1165,15 +1441,6 @@ class _GateRecordingManager:
 
     def set_rollout_dispatch_admission_gate(self, gate: Any) -> None:
         self.gates.append(gate)
-
-
-class _StagingClient:
-    def __init__(self) -> None:
-        self.partitions: list[str] = []
-
-    def list_sample_ids(self, *, partition_id: str) -> list[str]:
-        self.partitions.append(partition_id)
-        return ["staged-0"]
 
 
 def _builder_config(*, turn: bool, prefix: bool = False) -> SimpleNamespace:
@@ -1197,7 +1464,6 @@ def test_build_fences_the_generation_workers_for_prefix_recovery() -> None:
         _builder_config(turn=False, prefix=True),  # type: ignore[arg-type]
         env_handles={"nemo_gym": FakeGymActor()},
         rollout_manager=_GateRecordingManager(),  # type: ignore[arg-type]
-        dp_client=_StagingClient(),
         generation=generation,
     )
 
@@ -1211,7 +1477,6 @@ def test_build_refuses_prefix_recovery_without_a_generation_handle() -> None:
             _builder_config(turn=False, prefix=True),  # type: ignore[arg-type]
             env_handles={"nemo_gym": FakeGymActor()},
             rollout_manager=_GateRecordingManager(),  # type: ignore[arg-type]
-            dp_client=_StagingClient(),
         )
 
 
@@ -1222,7 +1487,6 @@ def test_build_keeps_no_environment_state_without_turn_recovery() -> None:
         _builder_config(turn=False),  # type: ignore[arg-type]
         env_handles={"nemo_gym": FakeGymActor()},
         rollout_manager=manager,  # type: ignore[arg-type]
-        dp_client=_StagingClient(),
     )
 
     assert isinstance(built, NoEnvironmentCheckpoint)
@@ -1230,15 +1494,13 @@ def test_build_keeps_no_environment_state_without_turn_recovery() -> None:
 
 
 def test_build_wires_gym_for_turn_recovery() -> None:
-    """Gym closes dispatch through the gate it installs and reads staged rows."""
+    """Gym closes dispatch through the gate it installs."""
     manager = _GateRecordingManager()
-    client = _StagingClient()
 
     built = build_environment_checkpoint(
         _builder_config(turn=True),  # type: ignore[arg-type]
         env_handles={"nemo_gym": FakeGymActor()},
         rollout_manager=manager,  # type: ignore[arg-type]
-        dp_client=client,
     )
 
     assert isinstance(built, GymEnvironmentCheckpoint)
@@ -1247,5 +1509,3 @@ def test_build_wires_gym_for_turn_recovery() -> None:
     assert built._ledger is manager.recovery_ledger
     assert built._allow_restart_only_servers is True
     assert built._obsolete_cut_rows is None
-    assert asyncio.run(built._list_staging_keys()) == ["staged-0"]
-    assert client.partitions == ["rollout_staging"]

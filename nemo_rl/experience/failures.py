@@ -179,6 +179,25 @@ class RolloutRedispatchExhausted(RuntimeError):
     """
 
 
+class RestoredHarnessChanged(RuntimeError):
+    """A resume would continue rollouts on a different harness.
+
+    Raised at restore when the checkpoint saved different
+    ``env.nemo_gym.multi_harness`` routes, and when a restored group's finished
+    rows recorded a different agent than its current pick. Like
+    :class:`RolloutRedispatchExhausted`, it is terminal for the run, so the
+    per-attempt retry loop re-raises it.
+    """
+
+
+class UnsupportedOutputCap(ValueError):
+    """A per-sample ``max_new_tokens_for_sample`` cap the generation path cannot honor.
+
+    Every capped request fails the same way, so it is terminal for the run:
+    rollouts re-raise it instead of ending, retrying or skipping only that sample.
+    """
+
+
 class RolloutStall(RuntimeError):
     """Rollouts are in flight but none has committed within the watchdog deadline."""
 

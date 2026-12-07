@@ -37,9 +37,12 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from pydantic import BaseModel, ConfigDict
 
 from nemo_rl.data.captured_media import capture_processed_media
+from nemo_rl.models.generation import vllm as vllm_generation_pkg
 from nemo_rl.models.generation.prefix_recovery import NoPrefixRecovery
+from nemo_rl.models.generation.prefix_recovery.recovery import _ResolvedGenerationCut
 from nemo_rl.models.generation.vllm import utils as vllm_utils
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
@@ -51,6 +54,8 @@ from nemo_rl.models.generation.vllm.vllm_worker_async import (
 # A class attribute would be shadowed by the subclass and the construction would
 # be recorded somewhere the assertions never look.
 _BUILT: dict[str, list] = {"renderer": [], "chat": [], "tokenize": []}
+_CHAT_SERVER = "nemo_rl.models.generation.vllm.chat_server"
+_PROMPT_AND_CAPTURE = "nemo_rl.models.generation.vllm.prompt_and_capture"
 
 
 def _recorder(slot: str):
@@ -101,12 +106,25 @@ class _FakeApp:
     def post(self, path, **_kwargs):
         return self._register(path)
 
+    def exception_handler(self, _error_type):
+        return lambda fn: fn
+
     def get(self, path, **_kwargs):
         return self._register(path)
 
 
 def _install_fake_vllm(monkeypatch):
     """Stub exactly the vLLM surface _setup_vllm_openai_api_server imports."""
+    # chat_server imports vLLM at module level: drop the cached copy (and the
+    # package attribute an earlier import set) so the server is built against
+    # these fakes; monkeypatch restores both afterwards.
+    for module_name, attribute in (
+        (_CHAT_SERVER, "chat_server"),
+        (_PROMPT_AND_CAPTURE, "prompt_and_capture"),
+    ):
+        monkeypatch.setitem(sys.modules, module_name, None)
+        del sys.modules[module_name]
+        monkeypatch.delattr(vllm_generation_pkg, attribute, raising=False)
     for name in (
         "vllm",
         "vllm.entrypoints",
@@ -116,6 +134,7 @@ def _install_fake_vllm(monkeypatch):
         "vllm.entrypoints.openai.models",
         "vllm.entrypoints.serve",
         "vllm.entrypoints.serve.engine",
+        "vllm.entrypoints.serve.exception_handling",
         "vllm.entrypoints.serve.tokenize",
         "vllm.entrypoints.serve.utils",
         "vllm.reasoning",
@@ -141,7 +160,18 @@ def _install_fake_vllm(monkeypatch):
     )
     module(
         "vllm.entrypoints.openai.chat_completion.protocol",
-        ChatCompletionRequest=placeholder("ChatCompletionRequest"),
+        # A pydantic model that keeps unknown fields, as vLLM's request models are.
+        ChatCompletionRequest=type(
+            "ChatCompletionRequest",
+            (BaseModel,),
+            {
+                "model_config": ConfigDict(extra="allow"),
+                # What vLLM's rule for reasoning_ended reads off a request.
+                "__annotations__": {"include_reasoning": bool},
+                "include_reasoning": True,
+                "_grammar_from_parser": False,
+            },
+        ),
         ChatCompletionResponse=placeholder("ChatCompletionResponse"),
     )
     module(
@@ -188,7 +218,20 @@ def _install_fake_vllm(monkeypatch):
         def __init__(self, message, **kwargs):
             super().__init__(message)
 
-    module("vllm.exceptions", VLLMValidationError=ValidationError)
+    module(
+        "vllm.exceptions",
+        VLLMValidationError=ValidationError,
+        VLLMClientError=placeholder("VLLMClientError"),
+        GracefulHTTPError=placeholder("GracefulHTTPError"),
+    )
+    module(
+        "vllm.entrypoints.serve.exception_handling.error_response",
+        create_error_response=MagicMock(),
+    )
+    module(
+        "vllm.sampling_params",
+        StructuredOutputsParams=placeholder("StructuredOutputsParams"),
+    )
     module(
         "vllm.reasoning.abs_reasoning_parsers",
         ReasoningParserManager=type(
@@ -311,6 +354,7 @@ async def test_captured_chat_logprobs_bypass(
         top_logprobs=0,
         # NeMoRLChatCompletionRequest's defaults for a call with no restored prefix.
         _restored_generation_token_ids=(),
+        _restored_prompt_token_ids=(),
         _restored_prefix_terminal=None,
         return_tokens_as_token_ids=token_ids,
     )
@@ -416,6 +460,7 @@ async def test_resumed_call_reports_usage_as_the_uninterrupted_call(monkeypatch)
         top_logprobs=0,
         # Prompt [1, 2, 3]; the call resumed from generated prefix [4, 5].
         _restored_generation_token_ids=(4, 5),
+        _restored_prompt_token_ids=(),
         _restored_prefix_terminal=None,
         return_tokens_as_token_ids=False,
     )
@@ -620,6 +665,7 @@ def test_capture_bypasses_upstream_route_encoding_without_changing_plain_request
     for request in requests:
         # NeMoRLChatCompletionRequest's defaults for a call with no restored prefix.
         request._restored_generation_token_ids = ()
+        request._restored_prompt_token_ids = ()
         request._restored_prefix_terminal = None
     _, chats, _ = _build_server(monkeypatch, {}, capture_requests=[requests[0]])
     chat = chats[0]
@@ -694,8 +740,10 @@ def test_capture_bypasses_upstream_route_encoding_without_changing_plain_request
             ]
 
 
-@pytest.mark.parametrize("capture_media", [False, True])
-def test_prefix_splice_remaps_image_once(monkeypatch, capture_media):
+@pytest.mark.parametrize(
+    "capture_media,empty_prefix", [(False, False), (True, False), (False, True)]
+)
+def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefix):
     """Captured and ordinary requests must use the same final image positions."""
 
     @dataclass(frozen=True)
@@ -770,13 +818,6 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media):
         lambda self, admission: [10, 77, 31, 2],
     )
     monkeypatch.setattr(
-        VllmAsyncGenerationWorkerImpl,
-        "_enter_request_prefix",
-        lambda self, request, prefix: setattr(
-            request, "required_prefix_token_ids", prefix
-        ),
-    )
-    monkeypatch.setattr(
         VllmAsyncGenerationWorkerImpl, "_capture_request_media", capture
     )
     monkeypatch.setattr(
@@ -785,7 +826,10 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media):
     renderers, _, _ = _build_server(monkeypatch, {})
     renderer = renderers[0]
     renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
-    request = SimpleNamespace(required_prefix_token_ids=[10, 77, 31, 2])
+    renderer.model_config = SimpleNamespace(max_model_len=64)
+    request = SimpleNamespace(
+        required_prefix_token_ids=[] if empty_prefix else [10, 77, 31, 2]
+    )
     request.model_copy = lambda **kwargs: request
     result = asyncio.run(
         renderer.preprocess_chat(
@@ -798,8 +842,12 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media):
     )
 
     engine_prompt = result[1][0]
-    assert engine_prompt["prompt_token_ids"] == final_tokens
-    assert engine_prompt["mm_placeholders"]["image"][0].offset == 5
+    assert engine_prompt["prompt_token_ids"] == (
+        template_tokens if empty_prefix else final_tokens
+    )
+    assert engine_prompt["mm_placeholders"]["image"][0].offset == (
+        4 if empty_prefix else 5
+    )
     if capture_media:
         assert captured[0].items[0].placeholder_offset == 5
 
@@ -826,7 +874,14 @@ def test_prefix_overflow_precedes_media_validation(
         VllmAsyncGenerationWorkerImpl, "_capture_media", False, raising=False
     )
     monkeypatch.setattr(
-        VllmAsyncGenerationWorkerImpl, "_capture_admission", lambda self, request: None
+        VllmAsyncGenerationWorkerImpl,
+        "_capture_admission",
+        lambda self, request: SimpleNamespace(
+            mode="text", request_replay=None, generation_cut=None
+        ),
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_begin_request_capture", MagicMock()
     )
     capture = MagicMock(
         side_effect=ValueError("retiled media") if failure_stage == "capture" else None,
@@ -836,19 +891,21 @@ def test_prefix_overflow_precedes_media_validation(
     monkeypatch.setattr(
         VllmAsyncGenerationWorkerImpl, "_capture_request_media", capture
     )
-    monkeypatch.setattr(
-        "nemo_rl.models.generation.vllm.vllm_worker_async.remap_multimodal_placeholders",
-        remap,
-    )
     renderers, _, _ = _build_server(monkeypatch, {}, app=app)
+    # The server module was just imported against the fakes; patch that copy.
+    monkeypatch.setattr(
+        sys.modules[_PROMPT_AND_CAPTURE], "remap_multimodal_placeholders", remap
+    )
     renderer = renderers[0]
     renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
     renderer.model_config = SimpleNamespace(max_model_len=8 if overflows else 16)
     endpoint = next(fn for path, fn in app.routes if path == "/v1/chat/completions")
-    request = endpoint.__annotations__["request"]()
-    request.required_prefix_token_ids = [10, 77, 31, 2]
-    request.max_tokens, request.max_completion_tokens = 4, None
-    request.model_copy = lambda **kwargs: request
+    request = endpoint.__annotations__["request"].model_construct(
+        messages=[],
+        required_prefix_token_ids=[10, 77, 31, 2],
+        max_tokens=4,
+        max_completion_tokens=None,
+    )
     message = "maximum context length" if overflows else "retiled media"
 
     with pytest.raises(ValueError, match=message):
@@ -879,18 +936,30 @@ def test_prefix_overflow_precedes_media_validation(
 def test_restored_call_reaches_the_engine_with_the_remaining_budget(
     monkeypatch, prefix_tokens, max_tokens, min_tokens, terminal
 ):
-    """The engine sees the durable prefix as prompt and only what is left to decode."""
+    """The engine sees the durable prefix as prompt and only what is left to decode.
+
+    The restored routes and sampler top-k reach the call's capture, and a
+    finished prefix answers with its restored routes: native and Dynamo both
+    restore through start_capture.
+    """
     app = _FakeApp()
     conversation = [10, 31, 2]
     # The cut's rows: the generated tokens, with one non-generated token that
     # a resumed call must not count as its own output.
     delta = [40 + i for i in range(prefix_tokens)] + [99]
     mask = [1.0] * prefix_tokens + [0.0]
+    # One route row per saved token: 1 layer, top-2.
+    routes = torch.arange(2 * len(delta), dtype=torch.int16).reshape(-1, 1, 2)
+    sampler_topk = (
+        torch.zeros(prefix_tokens, 4, dtype=torch.long),
+        torch.zeros(prefix_tokens, 4),
+    )
     admission = SimpleNamespace(
         mode="token_in",
         request_replay=None,
         capture_key="r0",
         model_call_id="c1",
+        prev_len=len(conversation),
         generation_cut=SimpleNamespace(
             prefix_token_count=prefix_tokens,
             effective_output_limit=6,
@@ -914,21 +983,15 @@ def test_restored_call_reaches_the_engine_with_the_remaining_budget(
         "_resolve_admission_prefix",
         lambda self, admission: list(conversation),
     )
-    monkeypatch.setattr(
-        NoPrefixRecovery,
-        "resolve_restore",
-        lambda self, admission, prefix: (
-            admission,
-            SimpleNamespace(token_ids_delta=delta, token_mask_delta=mask),
-        ),
-    )
-    monkeypatch.setattr(
-        VllmAsyncGenerationWorkerImpl,
-        "_enter_request_prefix",
-        lambda self, request, prefix: setattr(
-            request, "required_prefix_token_ids", prefix
-        ),
-    )
+
+    async def resolve_restore(self, admission, prefix):
+        return admission, _ResolvedGenerationCut(
+            snapshot=SimpleNamespace(token_ids_delta=delta, token_mask_delta=mask),
+            routed_experts=routes,
+            sampler_topk=sampler_topk,
+        )
+
+    monkeypatch.setattr(NoPrefixRecovery, "resolve_restore", resolve_restore)
     begin = MagicMock()
     monkeypatch.setattr(VllmAsyncGenerationWorkerImpl, "_begin_request_capture", begin)
     renderers, _, _ = _build_server(monkeypatch, {}, app=app)
@@ -936,9 +999,9 @@ def test_restored_call_reaches_the_engine_with_the_remaining_budget(
     renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
     renderer.model_config = SimpleNamespace(max_model_len=64)
     endpoint = next(fn for path, fn in app.routes if path == "/v1/chat/completions")
-    request = endpoint.__annotations__["request"]()
-    request.max_tokens, request.max_completion_tokens, request.min_tokens = 6, None, 4
-    request.model_copy = lambda **kwargs: request
+    request = endpoint.__annotations__["request"].model_construct(
+        messages=[], max_tokens=6, max_completion_tokens=None, min_tokens=4
+    )
 
     # vLLM may rebuild the prompt before it reaches the engine client.
     built = []
@@ -981,10 +1044,19 @@ def test_restored_call_reaches_the_engine_with_the_remaining_budget(
     assert (request.max_tokens, request.min_tokens) == (max_tokens, min_tokens)
     assert request._original_min_tokens == 4
     assert begin.call_args.kwargs["resumed_generation_token_ids"] == delta[:-1]
+    assert begin.call_args.kwargs["generation_cut_routed_experts"] is routes
+    assert begin.call_args.kwargs["generation_cut_sampler_topk"] is sampler_topk
     if terminal is not None:
         # Answered from the saved prefix, without decoding a token.
         assert outputs == ["finished output"]
         assert [finished.reason for finished in built] == [terminal]
+        # The engine never ran, so the answer carries the saved routes: the
+        # turn before the delta and the final token have none.
+        terminal_routes = built[0].routed_experts
+        assert terminal_routes.shape[0] == len(conversation) + len(delta)
+        assert torch.equal(terminal_routes[len(conversation) : -1], routes[:-1])
+        assert (terminal_routes[: len(conversation)] < 0).all()
+        assert (terminal_routes[-1] < 0).all()
 
 
 def test_setup_refuses_a_full_generator_without_the_restored_call_arguments():
@@ -997,3 +1069,353 @@ def test_setup_refuses_a_full_generator_without_the_restored_call_arguments():
 
     with pytest.raises(RuntimeError, match=r"no \['parser'\] parameter"):
         _full_generator_signature(renamed)
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("rewrite_history", [False, True])
+@pytest.mark.parametrize("render_only", [False, True])
+def test_system_suffix_checks_rendered_prefix_before_capture(
+    monkeypatch: pytest.MonkeyPatch, rewrite_history: bool, render_only: bool
+) -> None:
+    """A harmless history rewrite must root without rejecting the instruction."""
+    from nemo_gym.token_id_capture.replay import replay_context, summarize_replay
+    from nemo_gym.token_id_capture.staging.records import CaptureAdmission
+
+    history = [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    messages = history + [{"role": "system", "content": "budget"}]
+    full_tokens = (
+        [10, 88, 31, 2, 99, 2, 7] if rewrite_history else [10, 31, 2, 99, 2, 7]
+    )
+    admission = CaptureAdmission(
+        capture_key="attempt",
+        model_call_id="next",
+        mode="candidate",
+        parent_call_id="previous",
+        prev_len=4,
+        required_prefix_token_ids=[10, 77, 31, 2],
+        parent_chain_hash="a" * 64,
+        requires_empty_tool_content_equivalence=False,
+        candidate_replay=summarize_replay(
+            replay_context(history, render_digest="b" * 64)
+        ),
+        request_replay=replay_context(messages, render_digest="b" * 64),
+    )
+    renders = []
+
+    async def preprocess(self, *, messages, **kwargs):
+        renders.append(len(messages))
+        ids = full_tokens if len(messages) == 3 else [10, 31, 2]
+        return messages, [
+            {
+                "prompt_token_ids": list(ids),
+                "prompt": " ".join(message["content"] for message in messages),
+            }
+        ]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_media", False, raising=False
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl,
+        "_capture_admission",
+        lambda self, request: admission,
+    )
+    resolve = MagicMock(return_value=[10, 77, 31, 2])
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_resolve_admission_prefix", resolve
+    )
+    begin = MagicMock()
+    monkeypatch.setattr(VllmAsyncGenerationWorkerImpl, "_begin_request_capture", begin)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    renderer = renderers[0]
+    renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
+    renderer.model_config = SimpleNamespace(max_model_len=64)
+    request = SimpleNamespace(required_prefix_token_ids=None)
+    request.model_copy = lambda **kwargs: request
+    if render_only:
+        rendered = asyncio.run(
+            renderer._render_chat_call(request, messages, {}, admission=admission)
+        )
+        assert rendered.template_token_ids == full_tokens
+        assert rendered.admission.mode == ("text" if rewrite_history else "token_in")
+        assert (rendered.serving_admission is None) == rewrite_history
+        resolve.assert_not_called()
+    else:
+        result = asyncio.run(
+            renderer.preprocess_chat(request, messages, None, None, {})
+        )
+        expected = full_tokens if rewrite_history else [10, 77, 31, 2, 99, 2, 7]
+        assert result[1][0]["prompt_token_ids"] == expected
+        assert begin.call_args.kwargs["admission"].mode == (
+            "text" if rewrite_history else "token_in"
+        )
+        assert resolve.call_count == int(not rewrite_history)
+    assert renders == [3, 3, 2]
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("content_parts", [False, True])
+@pytest.mark.parametrize("assistant_tool_call", [False, True])
+@pytest.mark.parametrize("capture_mode", ["candidate", "token_in"])
+@pytest.mark.parametrize("template_behavior", ["preserve", "hoist", "drop", "no_text"])
+def test_late_system_message_reproduction(
+    monkeypatch: pytest.MonkeyPatch,
+    content_parts: bool,
+    assistant_tool_call: bool,
+    capture_mode: str,
+    template_behavior: str,
+) -> None:
+    """Reject template-incompatible instructions before any TQ read or capture."""
+    from nemo_gym.token_id_capture.replay import replay_context, summarize_replay
+    from nemo_gym.token_id_capture.staging.records import CaptureAdmission
+
+    from nemo_rl.models.generation.capture_context import SystemMessageReordered
+
+    assistant = {"role": "assistant", "content": "answer"}
+    if assistant_tool_call:
+        assistant = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tool-1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        }
+    history = [{"role": "user", "content": "task"}, assistant]
+    messages = history + [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "budget"}]
+            if content_parts
+            else "budget",
+        }
+    ]
+    captured = [10, 77, 31, 2]
+    rendered_history = [10, 31, 2]
+    full_tokens = {
+        "preserve": [10, 31, 2, 99, 2, 7],
+        "hoist": [99, 2, 10, 31, 2, 7],
+        "drop": [10, 31, 2, 7],
+        "no_text": [10, 31, 2, 99, 2, 7],
+    }[template_behavior]
+    admission = CaptureAdmission(
+        capture_key="attempt",
+        model_call_id="next",
+        mode=capture_mode,
+        parent_call_id="previous",
+        prev_len=len(captured),
+        required_prefix_token_ids=captured,
+        parent_chain_hash="a" * 64,
+        requires_empty_tool_content_equivalence=False
+        if capture_mode == "candidate"
+        else None,
+        candidate_replay=summarize_replay(
+            replay_context(history, render_digest="b" * 64)
+        )
+        if capture_mode == "candidate"
+        else None,
+        request_replay=replay_context(messages, render_digest="b" * 64)
+        if capture_mode == "candidate"
+        else None,
+    )
+
+    async def preprocess(self, *, messages, **kwargs):
+        ids = full_tokens if len(messages) == 3 else rendered_history
+        texts = []
+        for message in messages:
+            content = message.get("content") or ""
+            text = (
+                " ".join(part["text"] for part in content)
+                if isinstance(content, list)
+                else content
+            )
+            if message["role"] == "system":
+                if template_behavior == "drop":
+                    continue
+                if template_behavior == "hoist":
+                    texts.insert(0, text)
+                    continue
+            texts.append(text)
+        prompt = {"prompt_token_ids": list(ids)}
+        if template_behavior != "no_text":
+            prompt["prompt"] = " ".join(texts)
+        return messages, [prompt]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_media", False, raising=False
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl,
+        "_capture_admission",
+        lambda self, request: admission,
+    )
+    resolve = MagicMock(return_value=captured)
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_resolve_admission_prefix", resolve
+    )
+    begin = MagicMock()
+    monkeypatch.setattr(VllmAsyncGenerationWorkerImpl, "_begin_request_capture", begin)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    renderer = renderers[0]
+    renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
+    renderer.model_config = SimpleNamespace(max_model_len=64)
+    request = SimpleNamespace(required_prefix_token_ids=None)
+    request.model_copy = lambda **kwargs: request
+
+    original = deepcopy(messages)
+    if template_behavior != "preserve":
+        with pytest.raises(SystemMessageReordered) as exc:
+            asyncio.run(renderer.preprocess_chat(request, messages, None, None, {}))
+        abort = MagicMock(return_value=True)
+        failure = asyncio.run(
+            sys.modules[_PROMPT_AND_CAPTURE].abort_capture(
+                SimpleNamespace(_abort_request_capture=abort), request, exc.value
+            )
+        )
+        abort.assert_called_once_with(
+            request, reason="system_message_reordered", blocking=False
+        )
+        assert failure.status == 400
+        assert failure.param == "messages"
+        assert failure.code == failure.abort_reason == "system_message_reordered"
+        assert not failure.acknowledge
+        resolve.assert_not_called()
+        begin.assert_not_called()
+    else:
+        result = asyncio.run(
+            renderer.preprocess_chat(request, messages, None, None, {})
+        )
+        assert result[1][0]["prompt_token_ids"] == captured + [99, 2, 7]
+        assert begin.call_args.kwargs["admission"].mode == "token_in"
+        resolve.assert_called_once()
+    assert messages == original
+
+
+@pytest.mark.parametrize("anchor_role", [None, "user", "tool"])
+@pytest.mark.parametrize(
+    "probe_behavior", ["preserve", "no_text", "reverse", "duplicate"]
+)
+def test_system_suffix_probe_is_text_only_and_preserves_assistant(
+    monkeypatch: pytest.MonkeyPatch, anchor_role: str | None, probe_behavior: str
+) -> None:
+    from nemo_rl.models.generation.capture_context import SystemMessageReordered
+
+    assistant = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "<think>reason</think>answer"}],
+        "tool_calls": [
+            {
+                "id": "tool-1",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{}"},
+            }
+        ],
+    }
+    messages = (
+        []
+        if anchor_role is None
+        else [
+            {
+                "role": anchor_role,
+                "content": [
+                    {"type": "text", "text": "observation"},
+                    {"type": "image_url", "image_url": {"url": "must-not-fetch"}},
+                ],
+            }
+        ]
+    ) + [
+        assistant,
+        {"role": "system", "content": "budget"},
+        {"role": "system", "content": [{"type": "text", "text": "deadline"}]},
+    ]
+    original = deepcopy(messages)
+    seen = []
+
+    async def preprocess(self, *, request, messages, **kwargs):
+        seen.append(messages)
+        assert kwargs == {"default_template_kwargs": {"enable_thinking": False}}
+        assert messages[-3] == assistant
+        assert all(
+            part["type"] == "text"
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+        )
+        text = " ".join(
+            " ".join(part["text"] for part in message["content"])
+            if isinstance(message.get("content"), list)
+            else message.get("content", "")
+            for message in messages
+        )
+        if probe_behavior == "reverse":
+            text = " ".join(text.split()[::-1])
+        elif probe_behavior == "duplicate":
+            text += " " + text
+        return messages, [{} if probe_behavior == "no_text" else {"prompt": text}]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    request = SimpleNamespace(model_copy=lambda: SimpleNamespace())
+    coroutine = renderers[0]._check_system_suffix(
+        request, messages, {"default_template_kwargs": {"enable_thinking": False}}
+    )
+    if probe_behavior == "preserve":
+        asyncio.run(coroutine)
+    else:
+        with pytest.raises(SystemMessageReordered):
+            asyncio.run(coroutine)
+    assert len(seen) == 1
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "system", "content": "initial"}, {"role": "user", "content": "task"}],
+        [
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "observation"},
+        ],
+    ],
+)
+def test_no_system_suffix_needs_no_probe(
+    monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, Any]]
+) -> None:
+    async def must_not_render(*args, **kwargs):
+        raise AssertionError("ordinary messages must not trigger a diagnostic render")
+
+    monkeypatch.setattr(
+        _OnlineRenderer, "preprocess_chat", must_not_render, raising=False
+    )
+    renderers, _, _ = _build_server(monkeypatch, {})
+    asyncio.run(renderers[0]._check_system_suffix(SimpleNamespace(), messages, {}))
+
+
+def test_uncaptured_late_system_message_does_not_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = []
+
+    async def preprocess(self, *, request, messages, **kwargs):
+        seen.append(messages)
+        return messages, [{"prompt_token_ids": [10, 2, 99, 2]}]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    renderers, _, _ = _build_server(monkeypatch, {})
+    messages = [
+        {"role": "assistant", "content": "answer"},
+        {"role": "system", "content": "budget"},
+    ]
+    asyncio.run(
+        renderers[0]._render_chat_call(SimpleNamespace(), messages, {}, admission=None)
+    )
+    assert seen == [messages]

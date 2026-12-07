@@ -79,6 +79,59 @@ A rollout snapshot attempt runs in this order:
 
 Every attempt logs its outcome under `rollout/checkpoint_outcome`, and every saved snapshot its timings under `timing/rollout_checkpoint`.
 
+## Pipelined Generation-Prefix Writes
+
+Generation-prefix cut rows always go through a write pipeline, which overlaps
+freezing live calls with one bounded write stream. The worker only freezes each
+call and hands over its tokens, logprobs and attachments. Building Gym's
+records and their digests, which costs time linear in the call's whole prompt
+and prefix, happens where the rows are written. With `data_plane.impl:
+transfer_queue` (any backend), that is a colocated CPU writer actor on the
+generation node, which builds, encodes and writes the rows; it needs one free
+Ray CPU there, and on `mooncake_cpu` its client owns no memory segment, like the
+worker's capture client. A local data plane lives inside each process, so there
+the worker builds and writes the rows itself. `rollout_recovery.prefix_writers`
+(default 1) starts that many writer actors per engine under Dynamo, or per HTTP
+frontend on native vLLM (N frontends start N × `prefix_writers` writers), each
+needing one free CPU on the generation node. Every write is split across them by
+row size and they build their shares at the same time. Raise it when cuts carry
+many long calls and `generation_prefix/pipeline_write_us` dominates the cut
+time; at 1, a cut takes somewhat longer than when the engine built the rows,
+though the engine itself does far less of the work. A writer that dies gets no
+later shares: the batch it was writing is cleared and its rows are written again
+on the other writers. Cuts on that engine or frontend fail only once all of its
+writers are gone. The step metrics
+`generation_prefix/pipeline_prepare_us`, `pipeline_prepare_cpu_us`,
+`pipeline_write_us` and `pipeline_write_cpu_us` give each pipeline thread's wall
+and CPU time on cuts.
+Router-replay tensors and media capture are supported: a media call's cut rows
+carry its media digests and placeholder media columns. Terminal writes and
+restore reads use the worker's own client. Checkpoint records and digests are
+unchanged. A merged write holds at most `rollout_recovery.prefix_write_max_rows`
+rows and `rollout_recovery.prefix_write_max_tokens` tokens.
+
+The pipeline's bounds are fixed (`PREFIX_WRITE_LIMITS` in
+`nemo_rl/models/generation/prefix_recovery/write_pipeline.py`):
+
+| Bound | Value | Purpose |
+|---|---|---|
+| `max_pending_inventories` | `128` | Reject admission beyond this many pending inventories. |
+| `max_buffered_payload_bytes` | 512 MiB | Bound estimated queued/in-flight numeric payload plus a preparation reservation. |
+| `max_batch_payload_bytes` | 128 MiB | Bound one merged write; a larger single row is written alone. |
+| `coalesce_wait_seconds` | `0.01` | Coalescing window for compatible prepared rows. |
+
+The buffer must hold at least two maximum batches. A single row above
+`max_batch_payload_bytes` is written alone, as a row above
+`prefix_write_max_tokens` is; its estimated size may take the buffer past
+`max_buffered_payload_bytes`, and while it does no further batch is prepared.
+The buffer does not bound total RSS:
+live token histories, Python records, temporary encoding buffers and transport
+copies occupy additional memory. Preparation retains each call's lifecycle until
+its write is acknowledged and the cut seals, so at most one write
+(`prefix_write_max_rows` rows) is prepared ahead of the write in flight. Duplicate in-flight inventories
+share a result; inventories sharing calls serialize. Closing an HTTP waiter does
+not cancel an admitted write. No receipt advertises a prefix before TQ durability.
+
 ## Restoring
 
 `restore()` runs once, after the weights are in sync and before the pumps start. It restores, in order:
@@ -134,6 +187,6 @@ vLLM keeps running calls across a refit, so a call's tokens count under the vers
 
 ## Tests
 
-- `tests/unit/environments/test_gym_environment_checkpoint.py` builds the Gym checkpoint directly: retire, forget, drain, cut validation, startup checks and the builder.
+- `tests/unit/environments/test_gym_environment_checkpoint.py` builds the Gym checkpoint directly: retire, forget, release, drain, cut validation, startup checks and the builder.
 - `tests/unit/single_controller/test_checkpointing.py` and `test_checkpoint_dispatch_races.py` cover saving, restoring and their races with the pumps. Tests that build a controller without `__init__` attach the snapshotter and restorer with `tests/unit/single_controller/_rollout_checkpoints.py`.
 - `tests/unit/single_controller/test_rollout_checkpoint.py` covers manifests, anchors, publication and retention.
