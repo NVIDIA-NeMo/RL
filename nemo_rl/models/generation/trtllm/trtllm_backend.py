@@ -27,7 +27,6 @@ import gc
 import inspect
 import os
 import re
-import time
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -101,10 +100,6 @@ class NcclExtension(WorkerExtension):
     _reload_batch_bytes: int = 2 << 30
     # Receive streams across PP stages.
     _refit_num_streams: int = 2
-    # Staged non-expert weights for GLM-5.3-Flash (glm5_next), flushed per owner
-    # inside _finish_refit via Glm5NextForCausalLM._fill_module.
-    _glm5_next_staged: Optional[dict[str, torch.Tensor]] = None
-    _glm5_next_expert_tensors: int = 0
     _GLM5_NEXT_LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
 
     # ------------------------------------------------------------------ #
@@ -214,8 +209,6 @@ class NcclExtension(WorkerExtension):
                 )
                 self._finish_refit(recompute_kv)
             except Exception:
-                self._glm5_next_staged = None
-                self._glm5_next_expert_tensors = 0
                 self.engine.model_engine.model_loader.abort_update_weights()
                 raise
 
@@ -348,12 +341,6 @@ class NcclExtension(WorkerExtension):
     # ------------------------------------------------------------------ #
     def _finish_refit(self, recompute_kv: bool) -> None:
         """Finalize a refit inside control_action."""
-        if self._glm5_next_staged is not None:
-            staged = self._glm5_next_staged
-            expert_tensors = self._glm5_next_expert_tensors
-            self._glm5_next_staged = None
-            self._glm5_next_expert_tensors = 0
-            self._flush_staged_glm5_next(staged, expert_tensors)
         self.finalize_weight_update()
         if recompute_kv:
             # Re-prefill in-flight requests under the new weights; this
@@ -366,8 +353,7 @@ class NcclExtension(WorkerExtension):
         model_engine = self.engine.model_engine
         model = model_engine.model
         quant_config = model.model_config.quant_config
-        is_glm5_next = self._glm5_next_text_model() is not None
-        if is_glm5_next:
+        if self._glm5_next_text_model() is not None:
             weight_list = self._glm5_next_filter(weight_list)
             if not weight_list:
                 return
@@ -379,24 +365,6 @@ class NcclExtension(WorkerExtension):
             )
         else:
             weights = dict(weight_list)
-        if is_glm5_next:
-            expert_weights = {}
-            staged = self._glm5_next_staged
-            if staged is None:
-                staged = self._glm5_next_staged = {}
-            for name, tensor in weights.items():
-                if ".mlp.experts." in name:
-                    expert_weights[name] = tensor
-                else:
-                    staged[name] = tensor.clone()
-            if expert_weights:
-                self._glm5_next_expert_tensors += len(expert_weights)
-                model_engine.model_loader.reload(
-                    model,
-                    expert_weights,
-                    allow_partial_loading=True,
-                )
-            return
         model_engine.model_loader.reload(
             model,
             weights,
@@ -404,7 +372,7 @@ class NcclExtension(WorkerExtension):
         )
 
     # ------------------------------------------------------------------ #
-    #  GLM-5.3-Flash (glm5_next): per-owner fill via TRT-LLM's loader
+    #  GLM-5.3-Flash (glm5_next): text-engine filtering
     # ------------------------------------------------------------------ #
     def _glm5_next_text_model(self):
         """Return the ``Glm5NextForCausalLM`` submodule on this engine, or None."""
@@ -440,72 +408,6 @@ class NcclExtension(WorkerExtension):
                 continue
             kept.append((name, tensor))
         return kept
-
-    def _flush_staged_glm5_next(self, staged: dict, expert_tensors: int) -> None:
-        """Fill every GLM-5.3-Flash owner using TRT-LLM's ``_fill_module``."""
-        from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
-            Glm5NextHfWeightMapper,
-            glm5_next_weight_owner,
-        )
-        from tensorrt_llm._torch.models.modeling_glm5_next import (
-            Glm5NextLinearAttention,
-        )
-
-        lm = self._glm5_next_text_model()
-        t0 = time.time()
-        mapper = Glm5NextHfWeightMapper()
-        mapper.init_model_and_config(lm, lm.model_config)
-        audit = mapper.audit(list(staged.keys()))
-        if audit.unresolved:
-            raise ValueError(
-                f"glm5_next refit cannot place {sorted(audit.unresolved)[:5]}"
-            )
-        num_layers = lm.schedule.num_layers + len(lm.mtp_layers)
-        targets = {
-            **{i: (lm.model.layers[i], f"model.layers.{i}.") for i in range(num_layers)},
-            "embed": (lm.model.embed_tokens, "model.embed_tokens."),
-            "norm": (lm.model.norm, "model.norm."),
-            "head": (lm.lm_head, "lm_head."),
-        }
-        by_owner: dict[Any, list] = {}
-        for dest, key in audit.destinations.items():
-            owner = glm5_next_weight_owner(dest, num_layers)
-            if owner is None:
-                raise ValueError(f"glm5_next refit: no owner for {key!r} -> {dest!r}")
-            by_owner.setdefault(owner, []).append((key, dest))
-        device = torch.device("cuda", torch.cuda.current_device())
-        filled_owners = 0
-        for owner, (module, prefix) in targets.items():
-            if getattr(module, "_weights_removed", False):
-                continue
-            entries = by_owner.get(owner)
-            if not entries:
-                raise RuntimeError(
-                    f"glm5_next refit: owner {owner!r} received no tensors"
-                )
-            mlp = getattr(module, "mlp", None)
-            experts = None
-            if mlp is not None and "experts" in getattr(mlp, "_modules", {}):
-                experts = mlp._modules.pop("experts")
-            try:
-                with torch.no_grad():
-                    lm._fill_module(module, owner, prefix, entries, staged, device)
-            finally:
-                if experts is not None:
-                    mlp._modules["experts"] = experts
-            attn = getattr(module, "self_attn", None)
-            if isinstance(attn, Glm5NextLinearAttention):
-                attn.finalize_weights()
-            filled_owners += 1
-        if torch.cuda.is_available():
-            torch.cuda.current_stream().synchronize()
-        print(
-            f"[refit] glm5_next: filled {filled_owners} owners from {len(staged)} staged "
-            f"tensors ({len(audit.destinations)} placed); "
-            f"{expert_tensors} routed-expert tensors loaded directly; "
-            f"{time.time() - t0:.1f} s",
-            flush=True,
-        )
 
     # ------------------------------------------------------------------ #
     #  nccl_reshard (shard-to-shard) refit
@@ -964,8 +866,6 @@ class NcclExtension(WorkerExtension):
             except Exception:
                 # Drop converted stacks of the failed refit; never reload them later.
                 self._pending_bulk_reload = None
-                self._glm5_next_staged = None
-                self._glm5_next_expert_tensors = 0
                 self.engine.model_engine.model_loader.abort_update_weights()
                 raise
         return True
