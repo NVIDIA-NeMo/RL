@@ -102,6 +102,32 @@ def _clear_vllm_backend_modules(monkeypatch):
         monkeypatch.delitem(sys.modules, module_name)
 
 
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_backend_import_restores_module_caches(monkeypatch, preloaded):
+    module_name = "nemo_rl.models.generation.vllm.vllm_backend"
+    parent = importlib.import_module("nemo_rl.models.generation.vllm")
+    original = types.ModuleType(module_name)
+    if preloaded:
+        monkeypatch.setitem(sys.modules, module_name, original)
+        monkeypatch.setattr(parent, "vllm_backend", original, raising=False)
+    else:
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+        monkeypatch.delattr(parent, "vllm_backend", raising=False)
+
+    with pytest.MonkeyPatch.context() as scoped:
+        _clear_vllm_backend_modules(scoped)
+        replacement = types.ModuleType(module_name)
+        sys.modules[module_name] = replacement
+        parent.vllm_backend = replacement
+
+    if preloaded:
+        assert sys.modules[module_name] is original
+        assert parent.vllm_backend is original
+    else:
+        assert module_name not in sys.modules
+        assert not hasattr(parent, "vllm_backend")
+
+
 def _import_vllm_quant_backend(monkeypatch):
     """Import the NeMo-RL backend without requiring the vLLM C extension."""
     _install_fake_vllm_worker(monkeypatch)
@@ -2196,3 +2222,30 @@ def test_fake_quant_amax_context_satisfies_native_linear_loader(
             ]
     assert amax.item() == 7.0
     assert not hasattr(amax, "weight_loader")
+
+
+def test_real_quant_lifecycle_skips_fake_quant_amax_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _import_vllm_quant_backend(monkeypatch)
+    model = _FakeQuantModel()
+    worker = object.__new__(backend.VllmQuantInternalWorkerExtension)
+    worker.model_runner = types.SimpleNamespace(model=model)
+    amax = model.in_proj.input_quantizer._amax
+
+    @contextmanager
+    def base_lifecycle(self, transport):
+        yield lambda: None
+
+    monkeypatch.setattr(
+        backend.VllmQuantInternalWorkerExtension,
+        "_is_real_quant_model",
+        lambda self: True,
+    )
+    monkeypatch.setattr(
+        backend.VllmInternalWorkerExtension, "_weight_update_lifecycle", base_lifecycle
+    )
+    with worker._weight_update_lifecycle("ipc"):
+        assert not hasattr(amax, "weight_loader")
+        assert "named_parameters" not in vars(model)
+        assert not hasattr(model.experts, "w13_weight_input_quantizer._amax")
