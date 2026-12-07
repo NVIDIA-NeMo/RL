@@ -87,7 +87,7 @@ The rollout reassembler tags every row. The driver packs the rows of every data-
 | `nemo_rl/experience/rollout_reassembler.py` | Writes the two tags on every row. |
 | `nemo_rl/algorithms/forest_utils/utils.py` | `pad_forest_step_rows` gives an execution-padding row prompt length 0. |
 | `nemo_rl/models/policy/lm_policy.py` | `Policy.__init__` puts the halo into the sequence-packing arguments. |
-| `nemo_rl/data_plane/preshard.py` | `shard_meta_for_dp` copies the tags into the batch it packs, and ships the held counts to each rank. |
+| `nemo_rl/data_plane/preshard.py` | `shard_meta_for_dp` copies the tags into the batch it packs, and ships the held counts to each rank. It logs how many rows of a dispatch reuse the prompt of another row and how many tokens they skip. |
 | `nemo_rl/distributed/batched_data_dict.py` | `shard_by_batch_size` calls the packer mode. `SequencePackingArgs` has the key `shared_prefix_halo`. |
 | `nemo_rl/data/packing/algorithms.py` | `SequencePacker.pack_shared_prefixes`, the packer mode. |
 | `nemo_rl/data_plane/worker_mixin.py` | Turns the held counts into a batch column. |
@@ -123,6 +123,8 @@ The method returns the bins and the held count of every row. It holds no tokens:
 ### 3. One integer per row reaches the worker
 
 `shard_by_batch_size` stores the held counts in the batch column `SHARED_PREFIX` (`shared_prefix`). `shard_meta_for_dp` ships them to each rank as a list in `extra_info["shared_prefix"]`, in the order of the rank's `sample_ids`. The list travels next to the three entries that ordinary packing ships: `MICRO_BATCH_INDICES`, `MICRO_BATCH_LENGTHS` and `ELEM_COUNTS_PER_GB`. `MICRO_BATCH_LENGTHS` holds sums of stored padded lengths.
+
+For every dispatch that carries the halo, `shard_meta_for_dp` logs one line at INFO on the logger `nemo_rl.data_plane.preshard`: how many rows reuse the prompt of another row and how many tokens they skip, each next to the total of the dispatch. A dispatch that shares nothing logs 0 for both, also when a row lacks the digest tag.
 
 The worker fetches its rows through the same path as in ordinary packing. `TQWorkerMixin` then turns the list into the batch column, and the column travels with every microbatch slice.
 
@@ -204,7 +206,7 @@ The launcher:
 - The legacy PPO `setup()` in `nemo_rl/algorithms/ppo.py` rejects the key for the same reason. Its launcher is `examples/run_ppo.py`.
 - Launchers of other algorithms do not run `validate_shared_prefix_config`, and their rows carry no tags. On the Megatron backend, each policy worker of such a run still runs `validate_shared_prefix_model` at setup when the key is `true`. That check raises for a model that fails one of its rules. A run whose model passes packs without sharing, and it prints no message.
 
-`validate_shared_prefix_config` runs once on the driver, before any worker starts. Each rule is one error that names the key to change. The first table lists the rules with a reason in the code of NeMo-RL or of Megatron-LM.
+`validate_single_controller_config` calls `validate_shared_prefix_config` once on the driver, before any worker starts. Each rule is one error that names the key to change. The first table lists the rules with a reason in the code of NeMo-RL or of Megatron-LM.
 
 | Required setting | Reason |
 |---|---|
@@ -215,7 +217,7 @@ The launcher:
 | `policy.router_replay.enabled: false` | The shift drops the recorded routes of a dependent row for its head. Nothing compares them with the routes of the holder row. |
 | `on_policy_distillation.full.enabled: false` | The teacher payload columns are not shifted with the tokens of a row. |
 | `policy.megatron_cfg.zero_train_gen_mismatch: false` | That option needs every row to start on a Mamba chunk boundary of its request. A dependent row starts inside its prompt. |
-| `policy.megatron_cfg.use_fused_linear_logprobs: false` | The fused forward rolls labels over the whole packed row. `validate_single_controller_config` rejects the setting with sequence packing, before this check runs. |
+| `policy.megatron_cfg.use_fused_linear_logprobs: false` | The fused forward rolls labels over the whole packed row. An earlier check of `validate_single_controller_config` rejects the setting with sequence packing, before this one runs. |
 | `policy.megatron_cfg.batch_invariant_mode: false` | A microbatch with a dependent row matches an ordinary pack to rounding, not bit for bit. Megatron-LM refuses the setting in the first forward that has a dependent row. |
 | `policy.megatron_cfg.moe_router_load_balancing_type` without `global_aux_loss` | This loss reduces over the data-parallel ranks. A microbatch without a dependent row takes its rows times the ranks as the token count. A microbatch with a dependent row takes the tokens of the ranks. |
 | `value.sequence_packing.share_prefixes` not `true` | The value model never reads the key. This rule also applies when the policy's option is off. |
@@ -258,9 +260,10 @@ Forest training (`token_capture.forest.enabled: true`) is supported. In forest t
 - The prompt of a row is the prompt of the first model call on its path.
 - Rows share when that prompt has the same length and the same tokens. These are the first rows of the rollouts of a prompt group and the rows that branch under the same first call.
 - A row that starts after a context rewrite, such as a compaction, has a different prompt. It stores its prompt whole unless another row of its microbatch starts with the same rewritten prompt.
-- The rows of an invalid rollout have prompt length 0. They store all their tokens and carry no loss.
+- A row that is not valid has prompt length 0. It stores all its tokens and carries no loss. The rows of an invalid rollout are not valid. With `token_capture.forest.owner_failure_scope: row`, a failed row of a valid rollout is not valid either.
+- With `token_capture.forest.mask_uncontinued_roots: true`, a masked root is a valid row with loss weight 0. It keeps its two prompt tags. It shares its prompt with the continued root that has the same prompt, as a holder row or as a dependent row.
 - An execution-padding row is a copy of the last row of its training batch, written by the controller. When a step trains in chunks, the batch is the chunk. The copy carries no loss, and the controller gives it prompt length 0, so it stores all its tokens. It keeps the digest of the row it copies.
-- The MoE expert-bias statistics skip the tokens that an execution-padding row or a row of an invalid rollout stores (`router_excluded_rows`). They would still count a prompt that such a row left to another row, and would not count a prompt that another row left to it, so the worker raises on a microbatch in which such a row shares a prompt.
+- The MoE expert-bias statistics skip the tokens that an execution-padding row or a row that is not valid stores (`router_excluded_rows`). They would still count a prompt that such a row left to another row, and would not count a prompt that another row left to it, so the worker raises on a microbatch in which such a row shares a prompt.
 - Advantages are computed on the driver before packing. GRPO gives each rollout one advantage, and PPO runs GAE on each row. Packing does not change them.
 - Rows that branch below the prompt share only the prompt. The tokens of the calls they have in common are stored once per row.
 
@@ -281,19 +284,18 @@ Forest training (`token_capture.forest.enabled: true`) is supported. In forest t
 
 ## How to test
 
-Most unit tests of the feature are in files under `tests/unit/` whose name contains `shared_prefix`.
+Most unit tests of the feature are in files under `tests/unit/` whose name contains `shared_prefix`. `tests/unit/models/megatron/shared_prefix_builders.py` holds the builders that these files share. It imports no Megatron-LM module at the top, because driver-side test files import it.
 
-- The driver-side tests need neither Megatron-LM nor a GPU. They cover the packer mode (`tests/unit/data/packing/`), the held counts that `shard_meta_for_dp` ships (`tests/unit/data_plane/`), the config rules (`tests/unit/models/policy/`), the guards in the legacy GRPO and PPO `setup()` (`tests/unit/algorithms/`), and a training step that loses a prompt group (`tests/unit/single_controller/`). `tests/unit/data/packing/test_shared_prefix_driver_imports.py` checks that the packer, `shard_meta_for_dp` and the config check import no Megatron-LM module.
+- The driver-side tests need neither Megatron-LM nor a GPU. They cover the packer mode (`tests/unit/data/packing/`), the held counts that `shard_meta_for_dp` ships (`tests/unit/data_plane/`), the config rules (`tests/unit/models/policy/`) and the guards in the legacy GRPO and PPO `setup()` (`tests/unit/algorithms/`). `tests/unit/data/packing/test_shared_prefix_driver_imports.py` checks that the packer, `shard_meta_for_dp`, the config check and the shared builders import no Megatron-LM module.
 - The tests of the row tags that the rollout reassembler writes, including the rows of forest training, carry the `nemo_gym` marker (`tests/unit/data_plane/test_rollout_reassembler.py`, `tests/unit/experience/`).
-- The Megatron-side tests carry the `mcore` marker and run in the Megatron lanes and the policy-worker lanes. `tests/unit/models/megatron/test_shared_prefix_data.py` runs the microbatch iterator without a model and builds Megatron-LM's plan from the fields that the iterator sets. `tests/unit/models/policy/test_megatron_worker_shared_prefix.py` covers the call of the worker setup check.
-- `tests/unit/models/megatron/test_shared_prefix_hybrid_model.py` runs the same rows with and without the option on a small Megatron-LM `HybridModel` with a Mamba layer, an attention layer, one MTP layer and no MoE layer, and compares the log probabilities, the loss, the MTP loss and the gradients.
-- `tests/unit/models/megatron/test_shared_prefix_logprob_oracle.py` compares the log probabilities, the loss and the gradients of the same rows packed with and without the option. It uses a table-lookup model whose logits depend only on the causal history of a token, so a correct implementation must match ordinary packing. One case has the row shapes of forest training. It needs one GPU, and its TP and CP variants need up to four:
+- The Megatron-side tests carry the `mcore` marker and run in the Megatron lanes and the policy-worker lanes. `tests/unit/models/megatron/test_shared_prefix_data.py` runs the microbatch iterator without a model: the guards that raise, the router padding mask, a pack that is padded at its end, and four context-parallel ranks. `tests/unit/models/policy/test_megatron_worker.py` checks, in the source of the worker's constructor, the call of the worker setup check.
+- `tests/unit/models/megatron/test_shared_prefix_parity.py` runs the same rows with and without the option through the worker path, and checks what the microbatch iterator emits for every microbatch. Most rows of its table use a table-lookup model whose logits depend only on the causal history of a token, so each run must match an fp64 computation on the unpacked rows in the log probabilities, the loss and the gradients. One of these rows has the row shapes of `token_capture.forest.enabled`. One row uses a small Megatron-LM `HybridModel` with a Mamba layer, an attention layer, one MTP layer and no MoE layer, and compares the log probabilities, the loss, the MTP loss and the gradients of its two runs. The file needs one GPU, and its TP and CP settings need up to four:
 
 ```sh
-CUDA_VISIBLE_DEVICES=0,1,2,3 uv run --extra mcore --group test pytest --mcore-only tests/unit/models/megatron/test_shared_prefix_logprob_oracle.py
+CUDA_VISIBLE_DEVICES=0,1,2,3 uv run --extra mcore --group test pytest --mcore-only tests/unit/models/megatron/test_shared_prefix_parity.py
 ```
 
-The five Megatron lane scripts `tests/unit/L0_Unit_Tests_Megatron_1.sh` to `_5.sh` export `NRL_REQUIRE_SHARED_PREFIX_TESTS=1`. The four policy-worker lane scripts (`L0_Unit_Tests_Megatron_Policy_*.sh`) do not: no test of those lanes needs the shared-prefix code of Megatron-LM. With it, a `--mcore-only` run fails when the installed Megatron-LM lacks `megatron.core.shared_prefix` or the `seq_prefix` field of `PackedSeqParams`. A test of the feature that needs GPUs then fails instead of skipping when it has too few. The exception is the oracle variant with TP 2 and CP 2 together, which needs four GPUs and skips in a lane that has fewer.
+The five Megatron lane scripts `tests/unit/L0_Unit_Tests_Megatron_1.sh` to `_5.sh` export `NRL_REQUIRE_SHARED_PREFIX_TESTS=1`. The four policy-worker lane scripts (`L0_Unit_Tests_Megatron_Policy_*.sh`) do not: no test of those lanes needs the shared-prefix code of Megatron-LM. With it, a `--mcore-only` run fails when the installed Megatron-LM lacks `megatron.core.shared_prefix` or the `seq_prefix` field of `PackedSeqParams`. A test of the feature that needs GPUs then fails instead of skipping when it has too few. The exception is the parity test with TP 2 and CP 2 together, which needs four GPUs and skips in a lane that has fewer.
 
 A pair of test-suite scripts runs the feature end to end on one node with Nemotron-Nano-12B-v2. The two runs differ only in `policy.sequence_packing.share_prefixes`, and a fixed few-shot block makes the prompt most of each row:
 
