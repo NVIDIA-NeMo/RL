@@ -267,12 +267,45 @@ class CheckpointLoadConfig(BaseModel, extra="allow"):
     pretrained_checkpoint: Optional[PretrainedCheckpointConfig] = None
 
 
+# The section that each key of the flat pre-split checkpointing layout moved into.
+FLAT_CHECKPOINTING_KEY_SECTIONS: dict[str, str] = {
+    **dict.fromkeys(CheckpointSaveConfig.model_fields, "save"),
+    **dict.fromkeys(CheckpointLoadConfig.model_fields, "load"),
+}
+
+
+def nest_flat_checkpointing_keys(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Move the flat keys of a checkpointing block into its save and load sections.
+
+    A flat key wins over the nested value. Keys that belong to neither section
+    stay where they are.
+
+    Args:
+        data: A checkpointing block in the flat layout, the nested one, or both.
+
+    Returns:
+        A copy of data in the nested layout.
+    """
+    data = dict(data)
+    flat: dict[str, dict[str, Any]] = {}
+    for key, section in FLAT_CHECKPOINTING_KEY_SECTIONS.items():
+        if key in data:
+            flat.setdefault(section, {})[key] = data.pop(key)
+    for section, values in flat.items():
+        nested = data.get(section) or {}
+        if isinstance(nested, BaseModel):
+            nested = nested.model_dump(exclude_unset=True)
+        data[section] = {**nested, **values}
+    return data
+
+
 class CheckpointingConfig(BaseModel, extra="allow"):
     """Configuration for checkpoint management.
 
     The flat layout from before the save/load split still loads: its keys are
-    moved into ``save`` and ``load``, and a flat key wins over the nested value,
-    so ``checkpointing.<key>=...`` overrides keep working on nested configs.
+    moved into ``save`` and ``load``, and a flat key wins over the nested value.
+    ``parse_hydra_overrides`` applies the same move before the CLI overrides, so
+    ``checkpointing.<key>=...`` overrides set the nested key.
 
     Attributes:
         checkpoint_dir (PathLike): Directory where checkpoints are saved and resumed from.
@@ -289,19 +322,7 @@ class CheckpointingConfig(BaseModel, extra="allow"):
     def _nest_flat_keys(cls, data: Any) -> Any:
         if not isinstance(data, Mapping):
             return data
-        data = dict(data)
-        for section, model in (
-            ("save", CheckpointSaveConfig),
-            ("load", CheckpointLoadConfig),
-        ):
-            flat = {key: data.pop(key) for key in model.model_fields if key in data}
-            if not flat:
-                continue
-            nested = data.get(section) or {}
-            if isinstance(nested, BaseModel):
-                nested = nested.model_dump(exclude_unset=True)
-            data[section] = {**nested, **flat}
-        return data
+        return nest_flat_checkpointing_keys(data)
 
 
 _AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(

@@ -105,7 +105,7 @@ uv run --extra mcore python examples/converters/convert_lora_to_hf.py \
 | `checkpointing.enabled`, `metric_name`, `higher_is_better`, `save_period`, `keep_top_k`, `ft_keep_latest_k`, `ft_save_period`, `checkpoint_must_save_by`, `save_optimizer`, `save_data_plane` | `checkpointing.save.<key>` |
 | `checkpointing.load_replay_buffer`, `pretrained_checkpoint` | `checkpointing.load.<key>` |
 
-The flat layout still loads. Its keys are moved into `save` and `load`, and a flat key wins over the nested value, so a `checkpointing.<key>=...` override keeps working on a nested config.
+The flat layout still loads. Its keys are moved into `save` and `load`, and in config files a flat key wins over the nested value. Command-line overrides are applied after that move, so a flat `checkpointing.<key>=...` override sets the nested key, and a flat or nested override wins over a recipe's flat key.
 
 ## Object-storage checkpoints (MSC / S3)
 

@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import os
 import warnings
 from pathlib import Path
-from typing import Optional, Union, cast
+from typing import Any, Optional, Union, cast
 
 from hydra._internal.config_loader_impl import ConfigLoaderImpl
 from hydra.core.override_parser.overrides_parser import OverridesParser
+from hydra.core.override_parser.types import Override
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 
@@ -171,8 +173,57 @@ class OverridesError(Exception):
     pass
 
 
+def _nest_flat_checkpointing_keys(
+    cfg: DictConfig, overrides: list[Override]
+) -> list[Override]:
+    """Move flat checkpointing keys in a config and its overrides to the nested layout.
+
+    The flat keys in ``cfg.checkpointing`` move into ``save`` and ``load`` as in
+    ``CheckpointingConfig``, so an override of a nested key is not lost to a
+    recipe's flat key, and an override of a flat key such as
+    ``checkpointing.enabled`` is applied to its nested path.
+
+    Args:
+        cfg: Composed config, updated in place.
+        overrides: Parsed Hydra overrides.
+
+    Returns:
+        The overrides, each flat checkpointing key replaced by its nested path.
+    """
+    # Deferred: nemo_rl.utils.checkpoint loads torch, which config loading does not need.
+    from nemo_rl.utils.checkpoint import (
+        FLAT_CHECKPOINTING_KEY_SECTIONS,
+        nest_flat_checkpointing_keys,
+    )
+
+    checkpointing = cfg.get("checkpointing")
+    if isinstance(checkpointing, DictConfig) and (
+        FLAT_CHECKPOINTING_KEY_SECTIONS.keys() & checkpointing.keys()
+    ):
+        # resolve=False moves interpolations as written; they resolve from the root.
+        cfg.checkpointing = nest_flat_checkpointing_keys(
+            cast(dict[str, Any], OmegaConf.to_container(checkpointing, resolve=False))
+        )
+
+    nested_overrides = []
+    for override in overrides:
+        root, _, path = override.key_or_group.partition(".")
+        section = FLAT_CHECKPOINTING_KEY_SECTIONS.get(path.split(".")[0])
+        if root == "checkpointing" and section is not None:
+            nested_path = f"checkpointing.{section}.{path}"
+            nested_overrides.append(
+                dataclasses.replace(override, key_or_group=nested_path)
+            )
+        else:
+            nested_overrides.append(override)
+    return nested_overrides
+
+
 def parse_hydra_overrides(cfg: DictConfig, overrides: list[str]) -> DictConfig:
     """Parse and apply Hydra overrides to an OmegaConf config.
+
+    Flat ``checkpointing`` keys in cfg and in overrides are moved to the nested
+    ``save`` and ``load`` sections before the overrides are applied.
 
     Args:
         cfg: OmegaConf config to apply overrides to
@@ -188,6 +239,7 @@ def parse_hydra_overrides(cfg: DictConfig, overrides: list[str]) -> DictConfig:
         OmegaConf.set_struct(cfg, True)
         parser = OverridesParser.create()
         parsed = parser.parse_overrides(overrides=overrides)
+        parsed = _nest_flat_checkpointing_keys(cfg, parsed)
         ConfigLoaderImpl._apply_overrides_to_config(overrides=parsed, cfg=cfg)
         return cfg
     except Exception as e:
