@@ -1033,11 +1033,12 @@ def test_forest_grpo_accepts_group_token_mean_and_ppo_rejects_it():
         )
 
 
-def _ppo_controller(meta, data, **gae):
+def _ppo_controller(meta, data, *, masked_reward_policy="exclude", **gae):
     """The GRPO harness above, switched to PPO with per-row GAE."""
     ctrl = _controller(meta, data)
     config = PPOConfig(
         num_generations_per_prompt=ctrl._algo_cfg.num_generations_per_prompt,
+        masked_reward_policy=masked_reward_policy,
         adv_estimator=GAEConfig(gae_lambda=1.0, gae_gamma=1.0, **gae),
     )
     ctrl._algo_cfg = config
@@ -1125,6 +1126,35 @@ def test_forest_ppo_whitening_excludes_masked_rows_and_execution_padding() -> No
     )
     torch.testing.assert_close(data["advantages"], expected)
     assert data["advantages"][2:].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("mask_field", ["mask_sample", "sample_mask"])
+def test_ppo_masked_reward_policy_changes_whitening_not_loss(mask_field: str) -> None:
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
+    data = _with_values(data, seed=1)
+    data[mask_field][2] = True if mask_field == "mask_sample" else 0.0
+    data["token_mask"][-1] = torch.tensor([0.0, 1.0, 1.0])
+    inputs = data.clone()
+    results = {}
+    for policy in ("exclude", "include"):
+        current = inputs.clone()
+        ctrl = _ppo_controller(meta, current, masked_reward_policy=policy)
+        asyncio.run(ctrl._advantage_stage(meta))
+        results[policy] = current["advantages"].clone()
+        assert current["sample_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
+        assert current["advantages"][2:].count_nonzero() == 0
+    keep = torch.tensor([1.0, 1.0, 0.0, 0.0])
+    real = torch.tensor([1.0, 1.0, 1.0, 0.0]).unsqueeze(-1)
+    expected, _ = ctrl._advantage_estimator.compute_advantage(
+        prompt_ids=None,
+        rewards=inputs["total_reward"].float(),
+        mask=inputs["token_mask"] * real,
+        values=inputs["values"],
+    )
+    torch.testing.assert_close(
+        results["include"], expected * inputs["token_mask"] * keep.unsqueeze(-1)
+    )
+    assert not torch.allclose(results["include"], results["exclude"])
 
 
 def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
