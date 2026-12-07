@@ -1767,13 +1767,12 @@ class AutomodelPolicyWorkerImpl(
 
     @contextmanager
     def use_reference_model(self) -> Generator[None, None, None]:
-        """Temporarily load reference state into the live model for scoring.
+        """Context manager that temporarily swaps the reference model and active model.
 
-        On entry, save policy state to CPU, load reference state into the model,
-        and disable top-k/top-p filtering while keeping temperature scaling.
-        LoRA shares frozen base parameters between the policy and reference.
-
-        On successful exit, restore the policy state and sampling parameters.
+        On entry: Moves model to CPU, moves reference_model to CUDA. Swaps the references.
+                  Also disables top-k/top-p filtering since the reference policy's distribution
+                  is different from the current policy, making filtered logprobs incompatible.
+        On exit: Restores original references and re-flips cuda/cpu, restores sampling_params.
         """
         with torch.no_grad():
             # Save train model state_dict
@@ -1804,8 +1803,8 @@ class AutomodelPolicyWorkerImpl(
             else:
                 self.sampling_params = None
 
-            # The live model holds reference weights.
-            # curr_state_dict holds the policy snapshot on CPU.
+            # - self.model is the original reference_model, now on CUDA
+            # - curr_state_dict is the train model, now on CPU
             yield
 
             # Restore sampling_params
