@@ -395,3 +395,39 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
     assert all(sent[name].dtype == fp8 for name in quantized)
     assert all(sent[name] is incoming[name] for name in attention)
     assert all(sent[name] is incoming[name] for name in kept)
+
+
+def test_glm5_next_filter_drops_vision_and_unconfigured_mtp_layers():
+    from nemo_rl.models.generation.trtllm import trtllm_backend as backend
+
+    extension, _, _, _, _ = _extension(backend)
+    extension._glm5_next_lm = SimpleNamespace(
+        schedule=SimpleNamespace(num_layers=45),
+        mtp_layers=[],
+    )
+    t = torch.zeros(1)
+    weights = [
+        ("model.visual.patch_embed.weight", t),
+        ("model.language_model.layers.0.self_attn.q_proj.weight", t),
+        ("model.language_model.layers.44.mlp.gate.weight", t),
+        ("model.language_model.layers.45.mlp.gate.weight", t),
+        ("lm_head.weight", t),
+    ]
+    kept = [name for name, _ in extension._glm5_next_filter(weights)]
+    assert kept == [
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        "model.language_model.layers.44.mlp.gate.weight",
+        "lm_head.weight",
+    ]
+
+
+def test_moe_weight_owner_remaps_glm5_language_model_prefix():
+    from nemo_rl.models.generation.trtllm import trtllm_backend as backend
+
+    extension, _, _, _, _ = _extension(backend)
+    owner = object()
+    extension._moe_weight_owner_map = {"llm.model.layers.3.mlp.experts": owner}
+    assert (
+        extension._moe_weight_owner("model.language_model.layers.3.mlp.experts")
+        is owner
+    )
