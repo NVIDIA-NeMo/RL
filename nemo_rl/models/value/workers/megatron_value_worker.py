@@ -69,6 +69,7 @@ from nemo_rl.models.megatron.common import (
     get_moe_metrics,
     model_media_placeholder_token_id,
     model_slices_context_parallel_inputs,
+    validate_forest_routers,
 )
 from nemo_rl.models.megatron.data import (
     get_microbatch_iterator,
@@ -567,8 +568,19 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             model_slices_context_parallel_inputs(self.model)
         )
 
+        # Set by configure_forest_router_padding under Forest training when the
+        # critic's expert-bias statistics need the padding mask.
+        self._forest_router_padding_mask = False
+
         print(f"MegatronValueWorker initialized on rank {self.rank}")
         self._maybe_enable_manual_gc()
+
+    def configure_forest_router_padding(self) -> None:
+        """Run the policy's Forest router checks; set the critic's padding mask flag."""
+        self._forest_router_padding_mask = validate_forest_routers(
+            self.model,
+            pack_sequences=self._policy_like_cfg["sequence_packing"]["enabled"],
+        )
 
     def enable_forward_pre_hook(self):
         if isinstance(self.model, DistributedDataParallel):
@@ -656,6 +668,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                     self._policy_like_cfg,
                     mbs,
                     straggler_timer=self.mcore_state.straggler_timer,
+                    create_router_padding_mask=self._forest_router_padding_mask,
                     model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
                 )
                 total_num_microbatches += int(num_microbatches)
@@ -755,12 +768,9 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                 losses.append(torch.tensor(mb_losses).sum().item())
 
         if not eval_mode:
-            # Step LR scheduler once per train() call, not per global batch.
-            # Megatron's OptimizerParamScheduler.step takes an `increment` in
-            # samples: NeMo init scales lr_warmup_steps by gbs internally, so
-            # passing increment=gbs cancels that scaling and one tick == one
-            # train() call regardless of batch size.
-            self.scheduler.step(increment=gbs)
+            # The schedule is sized in configured-batch samples, so one train()
+            # call ticks by the configured size even when gbs is the Forest row count.
+            self.scheduler.step(increment=self.cfg["train_global_batch_size"])
 
         # Aggregate metrics
         mb_metrics = defaultdict(list)
@@ -984,7 +994,8 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             )
             lr = self.scheduler.get_lr(self.optimizer.param_groups[0])
             wd = self.scheduler.get_wd()
-            self.scheduler.step(increment=state.gbs)
+            # One tick per step by the configured size, as in train().
+            self.scheduler.step(increment=self.cfg["train_global_batch_size"])
             normalizers = getattr(state.loss_fn, "metric_normalizations", {})
             mb_metrics = defaultdict(list)
             for metrics in state.metrics:

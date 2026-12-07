@@ -576,3 +576,93 @@ def test_storage_unit_settings_need_the_single_controller_plan(
     )
     with pytest.raises(ValueError, match="only supported by the SingleController"):
         adapter._init_tq(cfg)
+
+
+@pytest.mark.parametrize(
+    ("backend", "block"),
+    [
+        ("simple", {"num_storage_units": 1}),
+        ("mooncake_cpu", {"ssd_offload": {"enabled": False}}),
+        # Explicit node_ids skip the Ray placement lookup.
+        ("nixl", {"node_ids": ["a" * 56]}),
+    ],
+)
+@pytest.mark.parametrize("port", [None, 8200])
+def test_controller_metrics_configuration(
+    monkeypatch: pytest.MonkeyPatch, backend: str, block: dict, port: int | None
+) -> None:
+    """The overlay is applied after the backend branches, so it must hold for each."""
+    from nemo_rl.data_plane.adapters import transfer_queue as adapter
+
+    captured = {}
+    # Only Mooncake reads the node IP, transport and chmod; the others ignore them.
+    monkeypatch.setattr(adapter, "_get_local_node_ip", lambda: "10.0.0.7")
+    monkeypatch.setattr(
+        adapter,
+        "_mooncake_transport_config",
+        lambda: {"protocol": "rdma", "device_name": "mlx5_test"},
+    )
+    monkeypatch.setattr(adapter.os, "chmod", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        adapter.tq, "init", lambda *, conf: captured.setdefault("conf", conf)
+    )
+    cfg = _cfg(backend, **{backend: block})
+    if port is not None:
+        cfg["metrics_port"] = port
+    adapter._init_tq(cfg)
+    metrics = OmegaConf.to_container(captured["conf"], resolve=True).get("metrics", {})
+    assert bool(metrics.get("enabled", False)) is (port is not None)
+    if port is not None:
+        assert metrics["port"] == port
+
+
+@pytest.mark.parametrize("async_checkpoint", [False, True])
+def test_nixl_init_patches_the_controller_only_for_async_checkpoint(
+    monkeypatch, async_checkpoint
+) -> None:
+    from nemo_rl.data_plane.adapters import tq_controller_checkpoint
+    from nemo_rl.data_plane.adapters import transfer_queue as adapter
+
+    patched = []
+    monkeypatch.setattr(
+        tq_controller_checkpoint,
+        "configure_controller_checkpoint",
+        lambda: patched.append(True),
+    )
+    monkeypatch.setattr(adapter.tq, "init", lambda *, conf: None)
+    node = "n" * 56
+    cfg = _cfg("nixl", nixl={"async_checkpoint": async_checkpoint, "node_ids": [node]})
+    adapter._init_tq(cfg, storage_unit_node_ids=[node])
+    assert patched == ([True] if async_checkpoint else [])
+
+
+@pytest.mark.parametrize("async_checkpoint", [False, True])
+def test_nixl_capture_checkpoint_uses_the_nixl_capture(
+    monkeypatch, tmp_path, async_checkpoint
+) -> None:
+    from nemo_rl.data_plane.adapters import tq_nixl_checkpoint
+    from nemo_rl.data_plane.adapters import transfer_queue as adapter
+
+    calls = []
+    tq_client, captured = object(), object()
+    monkeypatch.setattr(adapter, "_connect_existing", lambda: None)
+    monkeypatch.setattr(adapter.tq, "get_client", lambda: tq_client)
+
+    def capture(client, checkpoint_dir, *, metadata, timeout_s):
+        calls.append((client, checkpoint_dir, metadata, timeout_s))
+        return captured
+
+    monkeypatch.setattr(tq_nixl_checkpoint, "capture_nixl_checkpoint", capture)
+    client = object.__new__(adapter.TQDataPlaneClient)
+    client._backend = "nixl"
+    client._cfg = _cfg(
+        "nixl",
+        nixl={"async_checkpoint": async_checkpoint, "checkpoint_io_timeout_s": 12.5},
+    )
+    client._supports_checkpointing = True
+    got = client.capture_checkpoint(tmp_path / "c", metadata={"step": 1})
+    if async_checkpoint:
+        assert got is captured
+        assert calls == [(tq_client, tmp_path / "c", {"step": 1}, 12.5)]
+    else:
+        assert got is None and not calls  # the caller falls back to save_checkpoint
