@@ -18,7 +18,7 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step`.
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
 Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
@@ -51,6 +51,28 @@ uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.p
 ```
 
 See the [AutoModel full-batch design](../design-docs/automodel-single-controller-full-batch.md) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
+
+### AutoModel streaming
+
+Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
+The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
+Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
+The sampler aligns chunks to both training and logprob microbatches on every DP rank.
+For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
+Setup rejects a streaming floor that rounds up to the whole step.
+The sampler may return the entire step when it is already ready.
+`train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
+
+Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
+Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
+FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
+This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.
+
+Recovery from an interrupted streaming step restores the last committed checkpoint and its rollout metadata.
+
+Streaming is experimental.
+BF16 gradient differences require fixed-input qualification for each model and recipe.
+Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run reward curves do not replace that check.
 
 ### Mandatory settings
 
@@ -178,6 +200,35 @@ Recovery saves raw rewards and three Boolean checks per unfinished rollout, and 
 Penalty rates and final reward statistics use valid finalized rows. Reward mean, standard deviation, minimum, maximum, exact median and histogram are pooled from individual final rewards for the groups consumed by each training step. Agent reward statistics use those same final values. When full-result table logging is enabled, agent results retain their context and sample identity with the final reward substituted after shaping and penalties. This retains one reward observation per valid row, plus optional table data, in pending checkpoint state.
 Existing low/high effort means and exact length medians are preserved; `mean_reward_low` measures the shaped reward before penalties. Pending statistics survive recovery and are consumed once. Message-level advantage overrides remain unsupported with capture and fail at setup.
 
+## Masking incomplete rollouts
+
+An environment drops a sample from the loss by setting `instance_config.mask_sample` in its response. With NeMo-Gym, `env.mask_sample_rules` derives the same flag from fields the Gym response already carries, so no environment change is needed:
+
+```yaml
+env:
+  mask_sample_rules:
+    - name: eval_incomplete        # verifier timed out / errored
+      field: evaluation_completed
+      equals: false
+    - name: harness_unfinished     # agent harness hit its budget
+      field: opencode_finished
+      equals: false
+```
+
+A rule matches when the dotted `field` exists and equals `equals` (type-strict for booleans). Rules apply after the `env.should_mask_flagged_samples` gate, so they are honored even when the environment's own flags are dropped. They require the NeMo-Gym rollout path; setup rejects them otherwise, and the legacy GRPO driver rejects them too.
+
+A masked row contributes no loss. By default, `grpo.masked_reward_policy: exclude_infra` also excludes an environment-flagged row's reward from the baseline unless its `failure_kind` is listed in `grpo.policy_failure_kinds`. See [Masked rewards in advantage statistics](grpo.md#masked-rewards-in-advantage-statistics) for all three policies. Token-capture placeholders never vote.
+
+Per-step metrics, logged under `train/`:
+
+- `mask_rules/*`, two families:
+  - Per group, averaged over the groups trained in the step: `<name>_rate` and `any_rate`.
+  - Per step, over every rollout generated since the previous step, including groups that are filtered or retried: `<name>_count`, `<name>_frac`, `any_count`, `any_frac` and `rollouts_seen`, plus `<name>_reward_mean`, the mean reward of the rollouts the rule matched.
+- `masking/*`: why rows were masked (placeholder, env flag, truncated, sequence-logprob error), trained vs masked vs baseline rows, and the mean reward of each population.
+- Rollout distributions: `gen_tokens/*`, `turns/*`, `seq_len/*`, `groups/*`, `reward/{std,pass_frac}` and `truncated_frac`.
+
+`masking/*` and the rollout distributions are counted per physical row, so they are not emitted under Forest training (`token_capture.forest.enabled`).
+
 ## Checkpointing and Replay Recovery
 
 With `checkpointing.save_data_plane: true`, each Single-Controller checkpoint contains:
@@ -285,7 +336,7 @@ Completed groups are restored directly from the TQ snapshot. For unfinished toke
 
 Turn recovery coordinates Gym and RL as one rollout-snapshot cut. Each prompt group is pinned to the Gym shard replica that accepted it. SC first closes its narrow `/run` dispatch admission gate; already-submitted requests, completion callbacks, finalization, and TQ writes remain live. Gym parks its participants and commits the subset of candidate episodes it still owns into the checkpoint's `gym-instances/` tree. Candidate replies already on the wire drain through the ordinary RL/TQ completion path. SC then acquires the exclusive data-plane barrier, verifies that the remaining Gym-owned episodes and their TQ staging keys match the Gym commit, and captures TQ plus the rollout ledger. Gym reports as restarts the episodes a participant cannot capture, such as rollouts on a restart-only resources server or on an agent without checkpoint support. SC leaves them out of the commit, does not wait for them, and records them in `gym_checkpoint.json`; they keep running, and after a crash they start over from their tasks. If any other candidate is neither exported by Gym nor drained before the deadline, the checkpoint aborts and every deployment is resumed.
 
-Because a restart-only server would make turn- or prefix-level recovery quietly restart its rollouts, SC reads every Gym participant's checkpoint `mode` from discovery before the first rollout. If any server's mode is `restart_only` (the default for agents and resources servers), setup fails and names it, unless `rollout_recovery.allow_restart_only_gym_servers` is true, which accepts it with a warning. Each saved snapshot logs `gym_restarted_episodes`, the episodes that would start over after a crash.
+Because a restart-only server would make turn- or prefix-level recovery quietly restart its rollouts, SC reads every Gym participant's checkpoint `mode` from discovery before the first rollout. If any server's mode is `restart_only` (the default for agents, resources servers and environment servers), setup fails and names it, unless `rollout_recovery.allow_restart_only_gym_servers` is true, which accepts it with a warning. Each saved snapshot logs `gym_restarted_episodes`, the episodes that would start over after a crash.
 
 Gym leases are renewed throughout. Gym resumes as soon as the cut is captured, before SC writes its sidecars and publishes the snapshot, so new rollouts wait only for the Gym commit and the TQ capture, not for the publish. Gym's own coordination guide publishes first and resumes after; resuming first is safe because every Gym commit is already written and resume only reopens admission. A resume that still fails after a successful cut is logged as a warning instead of failing the snapshot: that deployment reopens on its own once its lease grace, `3 * token_capture.control_timeout_s`, runs out.
 
@@ -299,6 +350,8 @@ On restart, SC validates that the episodes `gym_checkpoint.json` saves, together
 If one shard replica fails restore, every replica conservatively retires its replacement attempts before the outer restore fails. This also covers a lost Ray reply where the remote restore may actually have succeeded, so a partially restored topology is never released for execution. A second checkpoint taken after restore but before redispatch includes the unclaimed restored attempt, so another crash does not lose the saved turn boundary.
 
 If no rollout snapshot follows the newest trainer checkpoint, SC restores that checkpoint on its own: completed groups come back from TQ and unfinished turn- and prefix-level rollouts restart from their tasks. A rollout snapshot without its `gym_checkpoint.json` is refused.
+
+Gym rollout snapshots need Gym checkpoint schema version 3. NeMo RL refuses a snapshot written with an earlier version: resuming it with the current Gym would treat the tokens the policy already generated as prompt, so they would not be trained on. To continue such a run, resume with the NeMo RL and Gym versions that wrote it, or set `rollout_checkpointing.restore_mode=trainer_checkpoint` to restart unfinished episodes from the last trainer checkpoint. If the run has no trainer checkpoint yet, start in a new `checkpointing.checkpoint_dir`.
 
 The `prefix` target needs everything the `turn` target needs (listed below). With score centering on (`policy.generation.top_logprobs > 0`), each cut also stages the sampler top-k of the tokens it saves, and a resumed row trains with it for its restored prefix. With router replay on, each cut also stages the routes of the tokens it saves. A resumed row trains with those saved routes for its restored prefix, and with the resumed call's own routes for the token at the cut and the new tail, as an uninterrupted call would when `async_rl.recompute_kv_cache_after_weight_updates` is false. A prefix restored after its call had already finished has no route for the previous turn's last token; that one token uses the policy's own router. A call whose routes cannot be read at the cut, or do not cover every token it saved, is not cut and restarts from its last saved turn. Each cut must finish within `token_capture.control_timeout_s`; a call that is not cut in time restarts from its last saved turn. Some calls are never cut and also restart from their last saved turn:
 
@@ -469,6 +522,10 @@ Only `nemo_rl/data_plane` may import `transfer_queue`, so no other code can read
 
    For non-colocated vLLM, freezing a request does not stop its end-to-end generation timeout. Size `NRL_VLLM_ASYNC_TIMEOUT_SECONDS` and, when the generation router is enabled, `async_rl.generation_router.backend_timeout_s` to cover the longest expected generation plus time spent paused for refit, including membership recovery and a possible retry. With a finite `async_rl.generation_fleet_health.refit_timeout_s`, pause, each transfer attempt, and resume each use that timeout plus a 60 s grace; these are separate call budgets, not a single total refit budget. When `refit_timeout_s` is `null`, pause and resume retain a 360 s budget each, but the collective transfer wait is unbounded, so no finite worst-case total pause duration is guaranteed.
 
+## Rollout-Only Simulator
+
+See the [Single-Controller simulator guide](single-controller-simulator.md) for setup, usage, timing metrics and limitations.
+
 ## Relation to Legacy Async GRPO
 
 The [legacy async GRPO](./async-grpo.md) (`grpo.async_grpo.enabled: true` under `run_grpo.py`) and the SC path both target the same async training problem but partition responsibilities differently:
@@ -522,7 +579,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   Compaction, mixed image/video conversations, native audio, video token pruning, static tiling (`image_num_patches`), other processor families, and `token_capture.defer_routed_experts_to_policy: true` are not supported.
 - Multi-Teacher On-Policy Distillation (MOPD) is supported for text-only NeMo Gym rollouts; multimodal/VLM MOPD is not yet supported. See [Multi-Teacher On-Policy Distillation](../about/algorithms/mopd.md#running-mopd).
 - Train backend: Megatron supports the configurations described in this guide.
-  AutoModel is limited to the [full-batch baseline](#automodel-full-batch-baseline); the streaming and broader sampler options elsewhere in this guide do not apply to AutoModel yet.
+  AutoModel supports the [full-batch baseline](#automodel-full-batch-baseline) and [streaming GRPO](#automodel-streaming).
 - Generation backend: vLLM, Megatron and SGLang generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](dynamo-generation.md).
   - Megatron: both non-colocated and colocated modes.

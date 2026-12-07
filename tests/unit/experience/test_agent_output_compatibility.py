@@ -364,11 +364,6 @@ def test_browsecomp_progress_recovery_is_not_sampled_output(
             "Framework",
         ),
         (
-            "messages",
-            {"messages": [{"role": "user", "content": "task"}], "max_tokens": 10},
-            "Source-history capture currently requires Responses or Chat",
-        ),
-        (
             "responses",
             {"input": "task", "stream": True, "previous_response_id": "opaque"},
             "Framework",
@@ -384,3 +379,21 @@ def test_existing_framework_capture_protocol_gap(
     assert response.status_code == 422
     assert reason in response.text
     assert not captured.served and not captured.harness.worker_calls
+
+
+def test_messages_capture_continues_token_in(captured: Any) -> None:
+    path = "/ng-rollout/owner/training-token-capture/v1/messages"
+    body = {"max_tokens": 10, "messages": [{"role": "user", "content": "task"}]}
+    captured.queue += [{}, {}]
+    first = gym_harness.assert_clean(captured.harness.client.post(path, json=body))
+    body["messages"] += [
+        {"role": "assistant", "content": first["content"]},
+        {"role": "user", "content": "continue"},
+    ]
+    gym_harness.assert_clean(captured.harness.client.post(path, json=body))
+    admission = captured.harness.worker_calls[-1][0]
+    records = captured.harness.manifest("owner").records
+    assert admission.mode == "candidate"
+    assert admission.parent_call_id == records[0].model_call_id
+    # decide_capture_input kept the Messages history as an exact token prefix.
+    assert [record.mode for record in records] == ["text", "token_in"]
