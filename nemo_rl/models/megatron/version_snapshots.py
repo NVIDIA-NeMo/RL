@@ -23,7 +23,8 @@ Layout. Each rank keeps a plain copy (pinned host memory) of its own data-parall
 every DDP param bucket: exactly what the distributed optimizer owns and what a param
 all-gather publishes. A swap-in saves the current shards on the GPU (1 / DP of the local
 params), writes the snapshot into them and all-gathers; a swap-out writes the saved shards
-back and all-gathers again. Both directions are bitwise: the full param buffers are the
+back and all-gathers again. Consecutive versions switch directly (``hold``), so a step with
+several old versions restores the current weights once (``release``). Both directions are bitwise: the full param buffers are the
 all-gather of the shards before and after. Every rank swaps its own shards, so tensor and
 expert parallelism need nothing extra.
 """
@@ -82,6 +83,7 @@ class VersionSnapshots:
         self._invalidate_weight_caches = invalidate_weight_caches
         self.snapshots: dict[int, list[torch.Tensor]] = {}
         self._saved_current: list[torch.Tensor] = []
+        self._held: int | None = None
 
     def _host_copy(self, t: torch.Tensor) -> torch.Tensor:
         pin = torch.cuda.is_available()  # pageable only in CPU-only unit tests
@@ -124,6 +126,46 @@ class VersionSnapshots:
             t.numel() * t.element_size() for v in self.snapshots.values() for t in v
         )
 
+    def held_version(self) -> int | None:
+        """The version currently in the param buffers, or None for the current weights."""
+        return self._held
+
+    @torch.no_grad()
+    def hold(self, version: int) -> None:
+        """Write the weights of ``version`` into the param buffers until ``release()``.
+
+        The first hold saves this rank's current shards (they are what the distributed
+        optimizer owns, so no all-gather is needed first). A hold while another version is
+        held switches directly to ``version``: consecutive old-version passes pay one copy
+        and one all-gather each, and the current weights come back once, in ``release()``.
+        """
+        if version not in self.snapshots:
+            raise KeyError(f"No snapshot of weight version {version}.")
+        if self._held == version:
+            return
+        shards = self.local_shards()
+        if not self._saved_current:
+            self._saved_current = [shard.clone() for shard in shards]
+        # Mark the buffers as modified before the copy, so a failed copy still restores.
+        self._held = version
+        for shard, saved in zip(shards, self.snapshots[version], strict=True):
+            shard.copy_(saved, non_blocking=True)
+        self.sync()
+        self._invalidate_weight_caches()
+
+    @torch.no_grad()
+    def release(self) -> None:
+        """Restore the current weights bitwise if a version is held; no-op otherwise."""
+        if not self._saved_current:
+            self._held = None
+            return
+        for shard, saved in zip(self.local_shards(), self._saved_current, strict=True):
+            shard.copy_(saved)
+        self._saved_current = []
+        self._held = None
+        self.sync()
+        self._invalidate_weight_caches()
+
     @contextmanager
     def swapped_in(self, version: int) -> Iterator[None]:
         """Hold the weights of ``version`` in the param buffers while inside; restore bitwise on exit."""
@@ -131,26 +173,11 @@ class VersionSnapshots:
             raise KeyError(f"No snapshot of weight version {version}.")
         if self._saved_current:
             raise RuntimeError("A version is already swapped in.")
-        with torch.no_grad():
-            self.sync()
-            shards = self.local_shards()
-            self._saved_current = [shard.clone() for shard in shards]
         try:
-            with torch.no_grad():
-                for shard, saved in zip(shards, self.snapshots[version], strict=True):
-                    shard.copy_(saved, non_blocking=True)
-                self.sync()
-                self._invalidate_weight_caches()
+            self.hold(version)
             yield
         finally:
-            with torch.no_grad():
-                for shard, saved in zip(
-                    self.local_shards(), self._saved_current, strict=True
-                ):
-                    shard.copy_(saved)
-                self._saved_current = []
-                self.sync()
-                self._invalidate_weight_caches()
+            self.release()
 
     def restore(self, version: int, tensors: list[torch.Tensor]) -> None:
         """Add a snapshot loaded from a checkpoint (one version at a time bounds host memory)."""

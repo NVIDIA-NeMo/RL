@@ -1948,6 +1948,8 @@ class MegatronPolicyWorkerImpl(
             "saved_grad_sync_func": None,
             "saved_no_sync_func": None,
             "saved_finalize_model_grads_func": None,
+            # Seconds spent swapping version-point weights in and out this step.
+            "version_point_swap_s": 0.0,
         }
 
     def _assert_step_open(self) -> dict[str, Any]:
@@ -2097,6 +2099,7 @@ class MegatronPolicyWorkerImpl(
         self,
         data: BatchedDataDict[Any],
         version_point: Optional[int] = None,
+        hold_version_point: bool = False,
     ) -> Optional[list[float]]:
         """One DP slice of data → one ``forward_backward_func`` invocation.
 
@@ -2111,13 +2114,20 @@ class MegatronPolicyWorkerImpl(
 
         Multimodal validity-mask and model-owned packing/CP behavior match the
         regular ``train`` path.
+
+        With ``hold_version_point`` the version point stays in the param buffers after
+        the call, so the next call switches directly to its own version; the current
+        weights come back once, before the next current-weight call or the optimizer
+        step in ``finish_train_step`` (or in ``abort_train_step``).
         """
         state = self._assert_step_open()
         if state.get("offloaded", False):
             raise RuntimeError("prepare_for_training must restore the offloaded step")
         try:
-            if version_point is None:
+            if hold_version_point or version_point is None:
+                self._hold_version_point(state, version_point)
                 return self._train_microbatch_body(state, data)
+            self._hold_version_point(state, None)
             previous_version = self._version_point
             try:
                 if not self.set_version_point(version_point):
@@ -2336,6 +2346,8 @@ class MegatronPolicyWorkerImpl(
         if state.get("offloaded", False):
             raise RuntimeError("prepare_for_training must restore the offloaded step")
         try:
+            # The optimizer steps the current weights: bring them back first.
+            self._hold_version_point(state, None)
             result = self._finish_train_step_body(state)
         except Exception:
             # Mid-finish failure: state machine is in a partial state and the
@@ -2638,6 +2650,8 @@ class MegatronPolicyWorkerImpl(
             data_parallel_group=parallel_state.get_data_parallel_group(),
         )
 
+        if state["version_point_swap_s"]:
+            mb_metrics["version_point_swap_s"] = [state["version_point_swap_s"]]
         metrics = {
             "global_loss": global_loss.cpu(),
             "rank": torch.distributed.get_rank(),
@@ -2688,6 +2702,7 @@ class MegatronPolicyWorkerImpl(
         # zero_grad_buffer touches anything.
         try:
             self._set_mtp_grad_scale_func(None)
+            self._hold_version_point(state, None)
         finally:
             self._restore_saved_mcore_hooks(state)
             self.model.zero_grad_buffer()
@@ -5350,6 +5365,25 @@ class MegatronPolicyWorkerImpl(
             return False
         self._version_point = version
         return True
+
+    def _hold_version_point(
+        self, state: Optional[dict[str, Any]], version: Optional[int]
+    ) -> None:
+        """Put ``version`` (None: the current weights) into the param buffers, switching
+        directly from any version already held."""
+        snapshots = self._version_snapshots
+        if snapshots is None or snapshots.held_version() == version:
+            return
+        if version is not None and not snapshots.has(version):
+            raise RuntimeError(f"Version-point snapshot {version} disappeared")
+        start = time.perf_counter()
+        self._drain_param_gather()
+        if version is None:
+            snapshots.release()
+        else:
+            snapshots.hold(version)
+        if state is not None:
+            state["version_point_swap_s"] += time.perf_counter() - start
 
     def _drain_param_gather(self) -> None:
         """Wait for in-flight overlapped param all-gathers (they write into the param buffers)."""

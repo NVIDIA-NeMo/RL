@@ -1080,6 +1080,9 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         passes = plan_token_version_passes(
             data, versions, row_multiple=self.data_parallel_size * mbs
         )
+        # Old versions oldest first, then the current weights: the workers switch directly
+        # between held versions and restore the current weights once.
+        passes.sort(key=lambda plan: (plan.version == current_version, plan.version))
         if self.flops_tracker is not None:
             self.flops_tracker.reset()
         try:
@@ -1116,7 +1119,10 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                         "tensor_parallel",
                         "pipeline_parallel",
                     ],
-                    common_kwargs={"version_point": version_point},
+                    common_kwargs={
+                        "version_point": version_point,
+                        "hold_version_point": True,
+                    },
                 )
                 self.worker_group.get_all_worker_results(futures)
             results = ray.get(

@@ -85,6 +85,9 @@ def _fake_worker(Worker, snapshots, rank=0):
         _drain_param_gather=lambda: None,
     )
     fake.has_version_weights = lambda v: Worker.has_version_weights(fake, v)
+    fake._hold_version_point = lambda state, v: Worker._hold_version_point(
+        fake, state, v
+    )
     return fake
 
 
@@ -792,3 +795,52 @@ def test_tokenwise_config_is_rejected_by_single_controller(tokenwise):
     )
     with pytest.raises(ValueError, match="not supported by SingleController"):
         validate_single_controller_config(config)
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("abort", [False, True])
+def test_held_token_version_passes_switch_directly_and_restore_once(Worker, abort):
+    model = _FlatModel()
+    _set_specials(model.flat)
+    snapshots = _snapshots(model)
+    seen = {}
+    for version in range(3):
+        snapshots.snapshot(version)
+        seen[version] = model.flat.clone()
+        with torch.no_grad():
+            model.flat[4:].add_(0.25)
+    current = model.flat.clone()
+    syncs = []
+    snapshots.sync = lambda: syncs.append(snapshots.held_version())
+    worker = _fake_worker(Worker, snapshots)
+    state = {"version_point_swap_s": 0.0}
+    worker._assert_step_open = lambda: state
+    worker._set_mtp_grad_scale_func = lambda _: None
+    worker._restore_saved_mcore_hooks = lambda _: None
+    worker.model = SimpleNamespace(zero_grad_buffer=lambda: None)
+    worker.optimizer = SimpleNamespace(zero_grad=lambda: None)
+    worker._train_step_state = state
+    trained = []
+
+    def body(_, data):
+        trained.append((data["version"], model.flat.clone()))
+
+    worker._train_microbatch_body = body
+    for version in (0, 1, None):
+        Worker.train_microbatch(
+            worker, {"version": version}, version_point=version, hold_version_point=True
+        )
+    for version, weights in trained:
+        assert _bits_equal(weights, current if version is None else seen[version])
+    # One all-gather per switch: 0, 1, then current; no extra gather before saving.
+    assert syncs == [0, 1, None]
+    # Held old version at the end of the passes: finish/abort restores it once.
+    Worker.train_microbatch(worker, {"version": 2}, version_point=2, hold_version_point=True)
+    assert _bits_equal(model.flat, seen[2])
+    if abort:
+        Worker.abort_train_step(worker)
+    else:
+        Worker._hold_version_point(worker, state, None)
+    assert _bits_equal(model.flat, current)
+    assert snapshots.held_version() is None and not snapshots._saved_current
+    assert state["version_point_swap_s"] > 0
