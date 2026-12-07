@@ -85,6 +85,12 @@ class VllmSpecificArgs(TypedDict):
     # fits within max_model_len. This is needed when multimodal processing makes
     # the training prompt longer than its text-only representation.
     cap_max_tokens_to_context: NotRequired[bool]
+    # Media placeholder token that the learner prompt keeps as one token while
+    # vLLM expands it into a contiguous run (for example, one audio token that
+    # becomes an encoder-length run). When set, rollout prompt validation accepts
+    # exactly that one expansion; any other prompt difference still fails.
+    # Absent or null: generation and learner prompts must be token-identical.
+    expanded_placeholder_token: NotRequired[str | None]
     # Use ModelOpt MXFP8 quantization when precision is fp8.
     is_mx: NotRequired[bool]
     # With is_mx, quantize weights to MXFP8 on the trainer during refit and
@@ -177,6 +183,20 @@ def vllm_fp32_lm_head_enabled(
     return bool(vllm_cfg.get("fp32_lm_head"))
 
 
+def merge_vllm_hf_overrides(
+    vllm_kwargs: dict[str, Any], policy_config: Mapping[str, Any]
+) -> None:
+    """Make vLLM HF overrides match the policy while keeping generation-only keys.
+
+    Policy ``hf_config_overrides`` win on shared keys so generation and training
+    see the same model config.
+    """
+    vllm_kwargs["hf_overrides"] = {
+        **(vllm_kwargs.get("hf_overrides") or {}),
+        **(policy_config.get("hf_config_overrides") or {}),
+    }
+
+
 class VllmDeltaCompressionConfig(BaseModel, extra="allow"):
     encoding: Literal["xor", "overwrite"] = "xor"
     sparse_bucket_size_bytes: PositiveInt = 512 * 1024**2
@@ -261,21 +281,19 @@ class VllmConfig(GenerationConfig):
     # ``merged`` to opt into materializing and refitting full ``W + BA`` weights.
     lora_refit_mode: NotRequired[LoraRefitMode]
 
-    # quantization config
+    # ModelOpt recipe used for simulated quantization in vLLM.
     quant_cfg: NotRequired[str | None]
-    # When set with ``quant_cfg``, initialize rollout vLLM with real ModelOpt
-    # NVFP4 kernels and stream packed quantized weights instead of fake-quant
-    # modules. This is intended for ModelOpt NVFP4 rollout experiments.
+    # Initialize vLLM from the policy-produced ModelOpt deployment config and
+    # stream canonical packed weights instead of simulated-quant tensors.
     real_quant: NotRequired[bool]
-    # CPU offload remains the default. Disabling it is supported only for
-    # colocated CUDA-IPC refit, where packed export tensors can stay on GPU.
+    # Required when real_quant is true. Disabling CPU offload keeps packed export
+    # tensors on GPU for default CUDA-IPC or collective refit.
     real_quant_export_cpu_offload: NotRequired[bool]
-    real_quant_ignore: NotRequired[list[str]]
 
-    # FQN of a worker extension class to use instead of the resolved default
-    # generation worker. Must be a subclass of the resolved worker and cannot
-    # be combined with quant_cfg. Its runtime environment must already be in
-    # ACTOR_ENVIRONMENT_REGISTRY.
+    # FQN of a worker extension class to use instead of the backend default.
+    # Must subclass the backend worker and be in ACTOR_ENVIRONMENT_REGISTRY.
+    # With quant_cfg or real_quant, this must name the sync/async ModelOpt worker;
+    # when unset, it is filled automatically with a warning.
     worker_extension_cls_fqn: NotRequired[str | None]
 
     # Serve these same workers behind Dynamo's frontend (OpenAI API and KV-aware
