@@ -88,6 +88,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     dedicated_value_enabled,
     forest_execution_row_multiple,
     is_ppo_run,
+    resolve_automodel_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
     validate_grpo_chunk_cap_alignment,
@@ -235,6 +236,7 @@ class SingleControllerActorArgs:
     # multiple agents share one deduplicated teacher checkpoint.
     teacher_worker_groups: Optional[dict[str, Any]] = None
     alias_to_group_alias: Optional[dict[str, str]] = None
+    automodel_grpo_group_multiple: int = 1
     # None on a GRPO run. Both are set together on the PPO path: the critic and
     # the MSE loss it trains under.
     value_handle: Optional[TQValue] = None
@@ -2160,6 +2162,7 @@ def setup_single_controller(
     megatron_port_holders: list[Any] = []
     reserved_http_server_ports = None
     weight_synchronizer: Optional[WeightSynchronizer] = None
+    automodel_grpo_group_multiple = 1
     ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
     if megatron_backend:
         generation_config["model_name"] = master_config.policy["model_name"]
@@ -2181,10 +2184,11 @@ def setup_single_controller(
             A tuple of (TQPolicy trainer, TQValue critic or None, per-phase wall
             times keyed as "trainer_time" and "value_time").
         """
+        nonlocal automodel_grpo_group_multiple
+        nonlocal ppo_group_multiple, ppo_min_remaining_groups
         # Only the no-op trainer runs without a training cluster, and it
         # never calls this builder.
         assert train_cluster is not None, "building a trainer needs a train cluster"
-        nonlocal ppo_group_multiple, ppo_min_remaining_groups
         time_metrics: dict[str, float] = {}
         trainer, time_metrics["trainer_time"] = _build_trainer(
             train_cluster,
@@ -2204,10 +2208,19 @@ def setup_single_controller(
             reserved_http_server_ports=reserved_http_server_ports,
         )
         if not is_ppo_run(master_config):
-            validate_grpo_chunk_cap_alignment(
-                master_config,
-                trainer.sharding_annotations.get_axis_size("data_parallel"),
+            policy_dp = trainer.sharding_annotations.get_axis_size("data_parallel")
+            validate_grpo_chunk_cap_alignment(master_config, policy_dp)
+            automodel_grpo_group_multiple = resolve_automodel_grpo_chunk_alignment(
+                master_config, policy_dp
             )
+            automodel = master_config.policy.get("automodel_cfg")
+            if (
+                automodel
+                and automodel["enabled"]
+                and master_config.async_rl.min_groups_for_streaming_train
+                < algo_cfg.num_prompts_per_step
+            ):
+                trainer.run_all_workers_single_data("validate_streaming_moe_aux_loss")
             return trainer, None, time_metrics
 
         if not dedicated_value:
@@ -3068,6 +3081,7 @@ def setup_single_controller(
         teacher_worker_groups=teacher_worker_groups,
         alias_to_group_alias=alias_to_group_alias,
         trainer_warmup_kwargs=warmup_kwargs,
+        automodel_grpo_group_multiple=automodel_grpo_group_multiple,
         # PPO extras
         value_handle=value,
         value_loss_fn=value_loss_fn,
