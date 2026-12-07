@@ -659,27 +659,26 @@ def test_text_rollout_in_media_partition_issues_no_tensor_read(dp):
     assert all(MEDIA_PRESENT_FIELD in read for read in client.gets[:1])
 
 
-def test_mixed_image_and_video_chain_is_rejected_before_any_tensor_read(dp):
-    a = torch.ones(3, 2, 3)
-    root, media = stage(dp, engine_prompt([10, 18, 18, 11], [(Span(1, 2), a)]))
+def test_image_then_video_chain_preserves_media_boundaries(dp):
+    image = torch.ones(3, 2, 2)
+    frames = torch.full((2, 3, 2, 2), 9.0)
+    root, media = stage(dp, engine_prompt([10, 18, 11], [(Span(1, 1), image)]))
+    prefix = [10, 18, 11, 31, 2]
     child, _ = stage(
         dp,
-        engine_prompt(
-            [10, 18, 18, 11, 31, 2, 18, 18], [(Span(1, 2), a), (Span(6, 2), a)]
+        video_prompt(
+            prefix + [90, 18],
+            [(Span(len(prefix), 2), frames)],
+            [(Span(1, 1), image)],
         ),
         parent=root,
         retained=media.items,
         call_id="c2",
     )
-    # Forge the child into a (well-formed) one-frame video row.
-    child_row = dp._partitions["staging"].rows[child.staging_key]
-    child_row[MEDIA_HAS_FRAMES_FIELD] = torch.tensor(True)
-    child_row[MEDIA_NUM_FRAMES_FIELD] = torch.tensor([1], dtype=torch.int32)
-    client = RecordingClient(dp)
-    row = finalizer(client).finalize_rollout("r0", receipt(root, child), reward=1.0)
-    assert not row.valid
-    assert row.rejection_reason.startswith("media_chain_incompatible:mixed")
-    assert client.tensor_reads() == []
+    row = finalizer(dp).finalize_rollout("r0", receipt(root, child), reward=1.0)
+    assert row.valid, row.rejection_reason
+    assert row.media["num_frames"].as_tensor().tolist() == [1, 2]
+    assert row.media["imgs_sizes"].as_tensor().tolist() == [[2, 2]] * 3
 
 
 def test_text_only_partition_finalizes_without_media_columns():
@@ -1134,16 +1133,19 @@ def test_video_frame_groups_survive_checkpoint(dp, tmp_path):
     )
 
 
-def test_mixed_image_video_capture_is_explicitly_unsupported():
-    with pytest.raises(ValueError, match="image-only or video-only"):
-        capture_processed_media(
-            video_prompt(
-                [18, 90, 18],
-                [(Span(1, 2), torch.ones(2, 3, 2, 2))],
-                [(Span(0, 1), torch.ones(3, 2, 2))],
-            ),
-            prev_len=0,
-        )
+def test_mixed_image_video_capture_preserves_item_order():
+    captured = capture_processed_media(
+        video_prompt(
+            [18, 90, 18],
+            [(Span(1, 2), torch.ones(2, 3, 2, 2))],
+            [(Span(0, 1), torch.ones(3, 2, 2))],
+        ),
+        prev_len=0,
+        image_token_id=18,
+        patch_size=1,
+    )
+    assert [item.modality for item in captured.items] == ["image", "video"]
+    assert captured.tensors["num_frames"].tolist() == [1, 2]
 
 
 @pytest.mark.parametrize("change", ["frames", "timestamps"])

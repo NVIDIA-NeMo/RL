@@ -302,8 +302,8 @@ def _concat_media(parts: list[StagedMediaTensors]) -> StagedMediaTensors:
     Packed patches (``[1, total_patches, F]``) join along the patch dim, the
     per-frame sizes and per-video frame counts along their only dim. Parts
     must agree on pixel dtype and patch feature width (no silent promotion)
-    and either all or none may carry frame counts (no mixed image/video
-    chains). Each part was already validated by ``validate_media_tensors``.
+    and still images contribute one frame each when joined with a video.
+    Each part was already validated by ``validate_media_tensors``.
     """
     if not parts:
         raise ValueError("media chain has no parts")
@@ -321,16 +321,12 @@ def _concat_media(parts: list[StagedMediaTensors]) -> StagedMediaTensors:
                 f"{int(first.shape[-1])} and {int(part.imgs.shape[-1])}"
             )
     frames_present = [part.num_frames is not None for part in parts]
-    if any(frames_present) and not all(frames_present):
-        raise ValueError(
-            "num_frames is staged on some calls of the chain but not others"
-        )
     return StagedMediaTensors(
         imgs=torch.cat([part.imgs for part in parts], dim=1),
         imgs_sizes=torch.cat([part.imgs_sizes.reshape(-1, 2) for part in parts], dim=0),
         num_frames=(
-            torch.cat([part.num_frames.reshape(-1) for part in parts], dim=0)  # type: ignore[union-attr]
-            if all(frames_present)
+            torch.cat([part.frame_counts for part in parts], dim=0)
+            if any(frames_present)
             else None
         ),
     )
@@ -351,12 +347,7 @@ def _trainer_media(staged: StagedMediaTensors) -> dict[str, PackedTensor]:
     media = {"pixel_values": PackedTensor([imgs], dim_to_pack=0)}
     sizes = staged.imgs_sizes.reshape(-1, 2).to(torch.int32)
     media["imgs_sizes"] = PackedTensor([sizes], dim_to_pack=0)
-    frames = (
-        staged.num_frames.reshape(-1).to(torch.int32)
-        if staged.num_frames is not None
-        else torch.ones(sizes.shape[0], dtype=torch.int32)
-    )
-    media["num_frames"] = PackedTensor([frames], dim_to_pack=0)
+    media["num_frames"] = PackedTensor([staged.frame_counts], dim_to_pack=0)
     return media
 
 
@@ -894,8 +885,6 @@ class RolloutReassembler:
                 items.append(item)
         if not items:
             return None, None
-        if len({item.media_has_frames for item in items}) != 1:
-            return None, "media_chain_incompatible:mixed image and video calls"
         try:
             parts = self._source.fetch_media(items)
             if verify_occurrences:
