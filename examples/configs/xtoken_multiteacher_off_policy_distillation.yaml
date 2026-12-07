@@ -143,7 +143,7 @@ teachers:
     #   gold_loss=false                    -> P-KL: full-vocab teacher logits
     #     transported via IPC; the loss derives a microbatch-global top-k
     #     (size `loss_fn.vocab_topk`) inside, projects student to teacher vocab
-    #     via M, and chunk-averages KL on the [k] subset. CE term is added.
+    #     via M, and chunk-averages KL on the [k] subset.
     #   gold_loss=true, xtoken_loss=false  -> gold-loss:
     #     KL on the exact-mapped common vocab (top-1 weight == 1.0) + L1
     #     on the uncommon vocab tail (sorted, capped at `loss_fn.uncommon_topk`).
