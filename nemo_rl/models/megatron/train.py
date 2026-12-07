@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+import warnings
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -85,6 +87,24 @@ PostProcessingFunction = Union[
     "TeacherFullPayloadPostProcessor",
     "TopkLogitsPostProcessor",
 ]
+
+
+_WARNED_DROPPED_FORWARD_KWARGS: set[tuple[str, tuple[str, ...]]] = set()
+
+
+def _forward_keywords(model: Any) -> Optional[frozenset[str]]:
+    """Return accepted keyword parameter names of ``model.forward``, or ``None`` if ``**kwargs`` is accepted."""
+    core_model = unwrap_model(model)
+    forward = getattr(core_model, "forward", None)
+    if forward is None:
+        return None
+    try:
+        params = inspect.signature(forward).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return None
+    return frozenset(params)
 
 
 def _prepare_padding_mask_for_model(
@@ -257,6 +277,30 @@ def model_forward(
         # Only pass this kwarg when linear CE fusion is enabled. Older Megatron-LM
         # GPTModel.forward signatures do not accept it.
         additional_kwargs["return_logprobs_for_linear_ce_fusion"] = True
+
+    accepted_kwargs = _forward_keywords(model)
+    if accepted_kwargs is not None:
+        # Never drop explicit linear-CE fusion requests silently; those should
+        # fail loudly if the model does not support them.
+        dropped = tuple(
+            sorted(
+                k
+                for k in additional_kwargs
+                if k not in accepted_kwargs
+                and k != "return_logprobs_for_linear_ce_fusion"
+            )
+        )
+        if dropped:
+            for k in dropped:
+                additional_kwargs.pop(k, None)
+            warn_key = (type(unwrap_model(model)).__name__, dropped)
+            if warn_key not in _WARNED_DROPPED_FORWARD_KWARGS:
+                _WARNED_DROPPED_FORWARD_KWARGS.add(warn_key)
+                warnings.warn(
+                    f"{warn_key[0]}.forward() does not accept optional kwargs "
+                    f"{list(dropped)}; dropping them.",
+                    stacklevel=2,
+                )
 
     with straggler_timer() if straggler_timer is not None else nullcontext():
         output_tensor = model(

@@ -656,6 +656,10 @@ class MegatronConfig(TypedDict):
     # Supported keys are model-specific, such as freeze_vision_model,
     # freeze_vision_projection, and freeze_language_model.
     freeze_config: NotRequired[dict[str, Any]]
+    # Optional regex matched against named_parameters() in a pre-wrap hook to
+    # freeze arbitrary submodules (e.g. r"\.indexer\.") on models without a
+    # dedicated freeze() method.
+    freeze_params_regex: NotRequired[str | None]
     # Megatron-Core batch-invariant kernels (bitwise train/generation parity).
     batch_invariant_mode: NotRequired[bool]
     batch_invariant_backend: NotRequired[Literal["deepgemm", "te_native", "triton"]]

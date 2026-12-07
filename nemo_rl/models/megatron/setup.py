@@ -17,6 +17,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import warnings
@@ -2650,11 +2651,41 @@ def setup_model_and_optimizer(
                 if hasattr(model_module, "language_model"):
                     model_module = model_module.language_model
                 for layer in model_module.decoder.layers:
-                    if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
-                        layer.mlp.router.weight.requires_grad = False
+                    # Hybrid/hyper-connection wrappers (e.g. HyperConnectionHybridLayer)
+                    # store the underlying transformer block under `.inner_layer`.
+                    inner = getattr(layer, "inner_layer", layer)
+                    if hasattr(inner, "mlp") and hasattr(inner.mlp, "router"):
+                        inner.mlp.router.weight.requires_grad = False
 
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router])
+
+    freeze_params_regex = policy_cfg["megatron_cfg"].get("freeze_params_regex")
+    if freeze_params_regex:
+        try:
+            freeze_pattern = re.compile(freeze_params_regex)
+        except re.error as e:
+            raise ValueError(
+                f"Invalid policy.megatron_cfg.freeze_params_regex={freeze_params_regex!r}: {e}"
+            ) from e
+
+        def freeze_by_regex(megatron_model):
+            if not isinstance(megatron_model, list):
+                megatron_model = [megatron_model]
+            frozen = 0
+            for model_module in megatron_model:
+                for name, param in model_module.named_parameters():
+                    if freeze_pattern.search(name):
+                        param.requires_grad = False
+                        frozen += 1
+            if frozen == 0:
+                warnings.warn(
+                    f"policy.megatron_cfg.freeze_params_regex={freeze_params_regex!r} "
+                    "matched 0 parameters on this rank.",
+                    stacklevel=2,
+                )
+
+        pre_wrap_hook.extend([freeze_by_regex])
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:

@@ -4823,7 +4823,99 @@ class TestSetupModelAndOptimizer:
         # Check that pre_wrap_hook is not empty when freeze_moe_router is True
         assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
 
+        # Verify freeze_moe_router unwraps inner_layer (e.g. HyperConnectionHybridLayer)
+        router = SimpleNamespace(weight=torch.nn.Parameter(torch.zeros(4, 4)))
+        wrapped_layer = SimpleNamespace(
+            inner_layer=SimpleNamespace(mlp=SimpleNamespace(router=router))
+        )
+        fake_model = SimpleNamespace(decoder=SimpleNamespace(layers=[wrapped_layer]))
+        for hook in call_kwargs["pre_wrap_hook"]:
+            hook(fake_model)
+        assert router.weight.requires_grad is False
+
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
+    @patch("nemo_rl.models.megatron.setup.GlobalState")
+    @patch("nemo_rl.models.megatron.setup.initialize_megatron")
+    @patch("nemo_rl.models.megatron.setup.set_jit_fusion_options")
+    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
+    @patch("nemo_rl.models.megatron.setup.build_tokenizer")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.setup_optimizer")
+    @patch("nemo_rl.models.megatron.setup.checkpoint_exists", return_value=False)
+    @patch("torch.distributed.all_reduce")
+    @patch("torch.distributed.barrier")
+    def test_freeze_params_regex_hook_and_validation(
+        self,
+        mock_barrier,
+        mock_all_reduce,
+        mock_checkpoint_exists,
+        mock_setup_optimizer,
+        mock_get_model,
+        mock_build_tokenizer,
+        mock_init_ckpt_context,
+        mock_set_jit,
+        mock_init_megatron,
+        mock_global_state,
+        mock_pg_collection,
+    ):
+        """freeze_params_regex registers a pre-wrap hook that freezes matching parameters and rejects invalid regexes."""
+        from nemo_rl.models.megatron.setup import setup_model_and_optimizer
+
+        mock_state = MagicMock()
+        mock_state.start_time = 0.0
+        mock_global_state.return_value = mock_state
+
+        mock_megatron_cfg = MagicMock()
+        mock_megatron_cfg.ft = None
+        mock_megatron_cfg.model.vocab_size = 32000
+        mock_megatron_cfg.model.make_vocab_size_divisible_by = 128
+        mock_megatron_cfg.model.tensor_model_parallel_size = 1
+        mock_megatron_cfg.ddp.overlap_param_gather = False
+        mock_megatron_cfg.ddp.align_param_gather = False
+        mock_megatron_cfg.checkpoint.load = None
+        mock_megatron_cfg.checkpoint.pretrained_checkpoint = None
+
+        mock_model_chunk = MagicMock()
+        mock_get_model.return_value = [mock_model_chunk]
+        mock_setup_optimizer.return_value = (MagicMock(), MagicMock())
+
+        with pytest.raises(
+            ValueError, match="Invalid policy.megatron_cfg.freeze_params_regex"
+        ):
+            setup_model_and_optimizer(
+                policy_cfg={
+                    "megatron_cfg": {
+                        "freeze_moe_router": False,
+                        "freeze_params_regex": "[invalid",
+                    }
+                },
+                megatron_cfg=mock_megatron_cfg,
+                load_optimizer=True,
+            )
+
+        with patch("torch.tensor", return_value=MagicMock(item=lambda: 0.0)):
+            setup_model_and_optimizer(
+                policy_cfg={
+                    "megatron_cfg": {
+                        "freeze_moe_router": False,
+                        "freeze_params_regex": r"\.indexer\.",
+                    }
+                },
+                megatron_cfg=mock_megatron_cfg,
+                load_optimizer=True,
+            )
+        hooks = mock_get_model.call_args[1]["pre_wrap_hook"]
+        assert len(hooks) == 1
+
+        mod = torch.nn.Module()
+        mod.layer = torch.nn.Module()
+        mod.layer.indexer = torch.nn.Linear(4, 4, bias=False)
+        mod.layer.proj = torch.nn.Linear(4, 4, bias=False)
+        hooks[0](mod)
+        assert mod.layer.indexer.weight.requires_grad is False
+        assert mod.layer.proj.weight.requires_grad is True
 
 
 @pytest.mark.mcore

@@ -93,6 +93,46 @@ class TestModelForward:
         assert torch.equal(result, mock_output)
         mock_model.assert_called_once()
 
+    def test_model_forward_filters_unsupported_optional_kwargs(self):
+        """Models whose forward() omits optional kwargs (e.g. padding_mask/fp32_output) must not TypeError."""
+        from nemo_rl.models.megatron.train import model_forward
+
+        received: dict[str, Any] = {}
+
+        class _StrictForwardModel(torch.nn.Module):
+            def forward(
+                self,
+                input_ids,
+                position_ids,
+                attention_mask,
+                packed_seq_params=None,
+            ):
+                received["input_ids"] = input_ids
+                received["packed_seq_params"] = packed_seq_params
+                return torch.zeros(1, 3, 4)
+
+        mock_data_dict = MagicMock()
+        mock_data_dict.get_multimodal_dict.return_value = {}
+        model = _StrictForwardModel()
+
+        with patch(
+            "nemo_rl.models.megatron.train.get_model_config",
+            return_value=SimpleNamespace(sequence_parallel=False),
+        ):
+            with pytest.warns(UserWarning, match="does not accept optional kwargs"):
+                result = model_forward(
+                    model=model,
+                    data_dict=mock_data_dict,
+                    input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
+                    position_ids=torch.tensor([[0, 1, 2]]),
+                    attention_mask=torch.ones(1, 3),
+                    padding_mask=torch.ones(1, 3, dtype=torch.bool),
+                    defer_fp32_logits=True,
+                )
+
+        assert result.shape == (1, 3, 4)
+        assert received["packed_seq_params"] is None
+
     def test_model_forward_with_straggler_timer(self):
         """Test model_forward uses straggler_timer context manager when provided."""
         from nemo_rl.models.megatron.train import model_forward
