@@ -247,20 +247,6 @@
       "severity": "error"
     },
     {
-      "column": 19,
-      "path": "examples/run_grpo_sliding_puzzle.py",
-      "name": "bad-assignment",
-      "concise_description": "`dict[str, Any]` is not assignable to variable `game_config` with type `SlidingPuzzleConfig`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_grpo_sliding_puzzle.py",
-      "name": "bad-assignment",
-      "concise_description": "`SlidingPuzzleMetadata` is not assignable to TypedDict key `extra_env_info` with type `dict[str, Any] | None`",
-      "severity": "error"
-    },
-    {
       "column": 31,
       "path": "examples/run_grpo_sliding_puzzle.py",
       "name": "bad-argument-type",

@@ -190,6 +190,21 @@ from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
 
 
 @dataclass
+class CustomTrainingData:
+    """Datasets and environments a custom entrypoint builds itself.
+
+    Passed to ``setup_single_controller`` in place of what it would otherwise
+    build from the config's ``data`` and ``env`` sections. Native rollout path
+    only: NeMo-Gym brings up its own environments.
+    """
+
+    train_dataset: Any
+    # Unused until SC runs validation; kept so a builder returns both splits.
+    val_dataset: Any
+    task_to_env: dict[str, EnvironmentInterface]
+
+
+@dataclass
 class SingleControllerActorArgs:
     """All inputs SingleControllerActor needs, built driver-side by setup_single_controller().
 
@@ -1437,6 +1452,7 @@ def setup_single_controller(
     processor: Optional[AutoProcessor] = None,
     partition_id: str = "rollout_data",
     simulator: Optional[SimulatorConfig] = None,
+    training_data: Optional[CustomTrainingData] = None,
 ) -> tuple[SingleControllerActorArgs, SetupTimingMetrics]:
     """Build the full SC actor args driver-side.
 
@@ -1450,12 +1466,22 @@ def setup_single_controller(
             training run. With the ``no_op`` train backend no trainer is built:
             every node is an inference node, a ``NoOpTrainer`` bootstraps the
             data plane, and the refit is a ``NoOpWeightSynchronizer``.
+        training_data: Datasets and environments built by a custom entrypoint
+            (e.g. examples/run_grpo_sliding_puzzle_single_controller.py), used
+            instead of building them from ``data`` and ``env``. None for the
+            config-driven path.
 
     Returns:
         A tuple of (pre-built SC actor args, driver-side per-phase timings
         logged by the SC actor).
     """
     validate_single_controller_config(master_config)
+    if training_data is not None and should_use_nemo_gym(master_config):
+        raise ValueError(
+            "Custom training data (setup_single_controller(training_data=...)) "
+            "needs the native rollout path; NeMo-Gym brings up its own "
+            "environments. Set env.should_use_nemo_gym=false."
+        )
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
@@ -2002,7 +2028,11 @@ def setup_single_controller(
             A tuple of (training dataset, validation dataset, env handles,
             training dataloader).
         """
-        if use_nemo_gym:
+        if training_data is not None:
+            train_dataset = training_data.train_dataset
+            val_dataset = training_data.val_dataset
+            train_env_handles = dict(training_data.task_to_env)
+        elif use_nemo_gym:
             # NeMo-Gym creates the env actor outside setup_response_data; we wire
             # it in after generation is up (it needs the OpenAI server URLs).
             response_data = setup_response_data(

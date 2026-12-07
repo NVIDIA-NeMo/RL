@@ -2612,6 +2612,41 @@ class TestSetup:
         assert call_kwargs["is_vlm"] is False
         assert actor_args.env_handles is patched_factories["env_handles"]
 
+    def test_custom_training_data_replaces_config_built_data(self, patched_factories):
+        """A custom entrypoint's datasets and envs are used; nothing is built from config."""
+        mc = _make_master_config(env={"math": {"some": "value"}})
+        puzzle_env = MagicMock(name="puzzle_env")
+        train_dataset = list(range(8))
+        training_data = sc_setup_mod.CustomTrainingData(
+            train_dataset=train_dataset,
+            val_dataset=None,
+            task_to_env={"sliding_puzzle_game": puzzle_env},
+        )
+
+        actor_args, _ = setup_single_controller(
+            mc, MagicMock(pad_token_id=0), training_data=training_data
+        )
+
+        patched_factories["setup_response_data"].assert_not_called()
+        assert actor_args.env_handles == {"sliding_puzzle_game": puzzle_env}
+        dataloader_args, _ = patched_factories["StatefulDataLoader"].call_args
+        assert dataloader_args[0] is train_dataset
+
+    def test_custom_training_data_rejected_on_nemo_gym_path(self, patched_factories):
+        mc = _make_master_config()
+        training_data = sc_setup_mod.CustomTrainingData(
+            train_dataset=[], val_dataset=None, task_to_env={}
+        )
+
+        with (
+            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
+            pytest.raises(ValueError, match="needs the native rollout path"),
+        ):
+            setup_single_controller(
+                mc, MagicMock(pad_token_id=0), training_data=training_data
+            )
+        patched_factories["setup_response_data"].assert_not_called()
+
     def test_vlm_processor_used_for_data_and_environment_setup(self, patched_factories):
         mc = _make_master_config(env={"clevr-cogent": {"some": "value"}})
         tokenizer = MagicMock(pad_token_id=0)

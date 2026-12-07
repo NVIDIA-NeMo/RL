@@ -13,27 +13,16 @@
 # limitations under the License.
 
 import argparse
-import itertools
 import os
 import pprint
-import random
 import time
-from typing import Any, Iterator, Mapping
 
 from omegaconf import OmegaConf
-from torch.utils.data import IterableDataset
-from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.grpo import MasterConfig, grpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer, set_seed
-from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.environments.games.sliding_puzzle import (
-    SlidingPuzzleConfig,
-    SlidingPuzzleEnv,
-    SlidingPuzzleGameLogic,
-    SlidingPuzzleMetadata,
-)
+from nemo_rl.environments.games.sliding_puzzle_data import setup_puzzle_data
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.utils.config import (
     load_config,
@@ -53,145 +42,6 @@ def parse_args():
     )
     args, overrides = parser.parse_known_args()
     return args, overrides
-
-
-def generate_puzzle_datum(
-    tokenizer,
-    game_config: SlidingPuzzleConfig,
-    max_moves: int,
-    task_name: str,
-    idx: int,
-    add_system_prompt: bool,
-) -> DatumSpec:
-    """Generates a single sliding puzzle datum (prompt and metadata)."""
-
-    def generate_random_config(max_config: Mapping[str, Any]) -> dict[str, Any]:
-        """Generate a random config for the sliding puzzle game."""
-        shuffle_moves = random.randint(1, max_config["shuffle_moves"])
-        if shuffle_moves % 2 == 0:
-            shuffle_moves += 1
-        return {
-            "size": random.randint(2, max_config.get("size", 3)),
-            "shuffle_moves": shuffle_moves,
-        }
-
-    game_config = generate_random_config(game_config)
-    initial_game_state = SlidingPuzzleGameLogic.generate(game_config)
-    initial_render = SlidingPuzzleGameLogic.render(initial_game_state)
-    welcome_message = SlidingPuzzleGameLogic.init(initial_game_state)
-    puzzle_size = game_config.get("size", 3)
-    prompt_instructions = (
-        f"{welcome_message}\n\n"
-        f"Current Board State:\n{initial_render}\n\n"
-        f"Reach the goal state where numbers are ordered 1 through {puzzle_size**2 - 1} "
-        f"with the empty space (0) at the bottom right.\n"
-        f"Valid actions: 'up', 'down', 'left', 'right', or 'slide row col' (e.g., 'slide 1 2').\n"
-        f"After thinking, output your chosen action on a new line starting with '<action></action>' like this:\n<action>your_action</action>"
-        f"\nIf you just want to see the board, output <action>view</action>"
-        f"\nThink carefully step-by-step before acting.\n"
-    )
-    initial_prompt_content = tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt_instructions}],
-        tokenize=False,
-        add_system_prompt=add_system_prompt,
-        add_generation_prompt=True,
-        add_special_tokens=False,
-    ).strip()
-    tokenized_prompt = tokenizer(
-        initial_prompt_content, return_tensors="pt", add_special_tokens=False
-    )["input_ids"][0]
-    message_log: LLMMessageLogType = [
-        {
-            "role": "user",
-            "content": initial_prompt_content,
-            "token_ids": tokenized_prompt,
-        }
-    ]
-    metadata = SlidingPuzzleMetadata(
-        game_state=initial_game_state, num_moves=0, max_moves=max_moves
-    )
-    datum: DatumSpec = {
-        "message_log": message_log,
-        "length": len(tokenized_prompt),
-        "extra_env_info": metadata,
-        "loss_multiplier": 1.0,
-        "idx": idx,
-        "task_name": task_name,
-        "stop_strings": ["</action>"],
-    }
-    return datum
-
-
-class IterablePuzzleDataset(IterableDataset):
-    """An IterableDataset that generates sliding puzzle data indefinitely."""
-
-    def __init__(
-        self, tokenizer, game_config, max_moves, task_name, add_system_prompt, length
-    ):
-        super().__init__()
-        self.tokenizer = tokenizer
-        self.game_config = game_config
-        self.max_moves = max_moves
-        self.task_name = task_name
-        self.add_system_prompt = add_system_prompt
-        self.length = length
-
-    def __iter__(self) -> Iterator[DatumSpec]:
-        print("Starting IterablePuzzleDataset (indefinite generation).")
-        # Use itertools.count for an infinite index generator
-        for i in itertools.count():
-            yield generate_puzzle_datum(
-                tokenizer=self.tokenizer,
-                game_config=self.game_config,
-                max_moves=self.max_moves,
-                task_name=self.task_name,
-                idx=i,
-                add_system_prompt=self.add_system_prompt,
-            )
-
-    def __len__(self):
-        return self.length
-
-
-def setup_puzzle_data(
-    tokenizer: AutoTokenizer,
-    env_cfg: dict[str, Any],
-    task_name: str,
-    length: int,
-    val_length: int,
-    add_system_prompt: bool,
-) -> tuple[IterableDataset, IterableDataset | None, dict, dict]:
-    """Sets up the iterable data generator and env map for the sliding puzzle task."""
-    print("Setting up Sliding Puzzle iterable data and environment...")
-    env_config = env_cfg[task_name]
-
-    print(f"Instantiating environment for task '{task_name}'...")
-    env = SlidingPuzzleEnv.options(num_gpus=0).remote(cfg=dict(env_config["cfg"]))
-    task_to_env = {task_name: env}
-    print(f"Environment '{task_name}' created.")
-
-    print("Creating Sliding Puzzle dataset...")
-    training_dataset = IterablePuzzleDataset(
-        tokenizer=tokenizer,
-        game_config=dict(env_config["cfg"]["game_config"]),
-        max_moves=env_config["cfg"]["max_moves"],
-        task_name=task_name,
-        add_system_prompt=add_system_prompt,
-        length=length,
-    )
-    print("Sliding Puzzle dataset created.")
-
-    validation_dataset = IterablePuzzleDataset(
-        tokenizer=tokenizer,
-        game_config=dict(env_config["cfg"]["game_config"]),
-        max_moves=env_config["cfg"]["max_moves"],
-        task_name=task_name,
-        add_system_prompt=add_system_prompt,
-        length=val_length,
-    )
-    val_task_to_env = task_to_env
-
-    return training_dataset, validation_dataset, task_to_env, val_task_to_env
 
 
 def main():

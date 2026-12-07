@@ -38,6 +38,9 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller
 # Same non-colocated vLLM SingleController smoke, but install refitted weights
 # through vLLM's native reload_weights API.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_reload_refit.sh
+# Multi-turn sliding puzzle through a custom entrypoint that supplies its own
+# dataset and environment.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_multiturn_single_controller.sh
 run_test fast uv run --no-sync bash ./tests/functional/ppo_async_single_controller.sh
 run_test fast uv run --no-sync bash ./tests/functional/ppo_async_single_controller_streaming.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh \
