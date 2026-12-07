@@ -19,8 +19,8 @@ policy:
       async_save: false
 
 async_rl:
-  # One optimizer batch exactly. While its permits are held through save, the
-  # rollout pump cannot admit a next-step group, yielding a clean CC boundary.
+  # Bound buffered prompt groups to one optimizer batch. Non-colocated
+  # generation may continue while a consistent checkpoint cut is saved.
   max_buffered_rollouts: 8
 
 checkpointing:
