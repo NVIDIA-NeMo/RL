@@ -357,11 +357,12 @@ def _log_group_rewards(
     """Print each prompt group's rollout rewards; never raises."""
     try:
         group_rewards: dict[tuple[Any, Any], dict[str, float]] = {}
+        group_ids = row_group_ids(meta)
         for row, tag in enumerate(meta.tags or []):
             if not isinstance(tag, dict) or tag.get("is_execution_padding"):
                 continue
             rollout = tag.get("logical_rollout_id") or meta.sample_ids[row]
-            key = (tag.get("prompt_idx"), tag.get("dispatch_group_id"))
+            key = (tag.get("prompt_idx"), group_ids[row])
             group_rewards.setdefault(key, {})[rollout] = round(float(rewards[row]), 4)
         for (prompt_idx, group_id), by_rollout in group_rewards.items():
             print(

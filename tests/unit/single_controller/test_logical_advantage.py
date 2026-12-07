@@ -41,6 +41,7 @@ from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
     AdvantageStageConfig,
+    _log_group_rewards,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
@@ -662,6 +663,19 @@ def test_group_rewards_log_one_line_per_group(capsys):
     assert lines[0].startswith("GROUP_REWARDS trainer_version=3 ")
     assert "prompt_idx=7 group=a n=2 rewards=[0.0, 1.0]" in lines[0]
     assert "prompt_idx=9 group=b n=2 rewards=[0.0, 1.0]" in lines[1]
+
+
+def test_group_rewards_preserves_ordinary_group_id(capsys):
+    meta, _ = _group_token_mean_batch()
+    meta.tags = [
+        {GROUP_ID_TAG: tag[GROUP_ID_TAG], "prompt_idx": 7} for tag in meta.tags
+    ]
+
+    _log_group_rewards(meta, torch.zeros(len(meta.sample_ids)), 3)
+
+    output = capsys.readouterr().out
+    assert "prompt_idx=7 group=a " in output
+    assert "prompt_idx=7 group=b " in output
 
 
 @pytest.mark.nemo_gym

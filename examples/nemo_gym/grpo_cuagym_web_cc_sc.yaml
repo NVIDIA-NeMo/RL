@@ -203,15 +203,9 @@ async_rl:
   max_buffered_rollouts: 256
   log_group_rewards: true              # per-task GROUP_REWARDS lines in the driver log
   rollout_failure:
-    # Web rollouts fail for prompt-specific reasons (browser/site errors, lost model
-    # calls); the agent reports them as HTTP 422 -> RolloutDataFailure. Retry the prompt
-    # once, then drop it and substitute a spare prompt so the step keeps its full batch
-    # (CC requires min_step_batch_fraction=1: a step can never shrink).
+    # With token capture, retry a prompt after a data failure once.
+    # A second data failure ends the run; capture does not replace the prompt.
     max_data_attempts_per_prompt: 2
-    max_skipped_prompts: 512           # run-lifetime budget of dropped prompts
-    on_dropped_prompt: replace
-    max_replacement_attempts: 2
-    replacement_reserve_prompts: 4
     min_step_batch_fraction: 1
 
 logger:

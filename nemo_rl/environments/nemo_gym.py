@@ -614,17 +614,36 @@ def _typed_gym_failure(error: Exception) -> Optional[Exception]:
         response_content = raw_content
     else:
         response_content = ""
-    # The web agent reports an inner resource-server seed failure as HTTP 422 even
-    # when the seed failed because an external site was temporarily unavailable.
-    # That is infrastructure, not a prompt defect: retrying the missing siblings
-    # after the site recovers is both safe and necessary for long production runs.
-    wrapped_seed_infra = status == 422 and "WebArena seed failed" in response_content
+    wrapped_seed_infra = _is_transient_webarena_seed_failure(status, response_content)
     detail = f"NeMo-Gym /run failed with HTTP {status}: {error}"
     if wrapped_seed_infra:
         detail += f"; response={response_content[:1000]}"
     if http_status_is_infra(status) or wrapped_seed_infra:
         return GymTransportError(detail)
     return RolloutDataFailure(detail)
+
+
+def _is_transient_webarena_seed_failure(status: int, body: object) -> bool:
+    """Recognize connection failures wrapped in a WebArena seed HTTP 422."""
+    if status != 422 or not isinstance(body, str):
+        return False
+    text = body.lower()
+    # Gym wraps deterministic task-setup failures in the same outer 422.
+    return (
+        "webarena seed failed" in text
+        and "initial_setup failed" not in text
+        and any(
+            marker in text
+            for marker in (
+                "err_connection_refused",
+                "err_connection_reset",
+                "err_connection_timed_out",
+                "err_timed_out",
+                "connection refused",
+                "connection reset",
+            )
+        )
+    )
 
 
 def _gym_error_code(response_body: object) -> Optional[str]:
@@ -696,6 +715,8 @@ def _gym_failure_row_error(
     # here is a transport failure, not a data one.
     if isinstance(status, int) and status >= 400:
         detail = f"NeMo-Gym /run failed with HTTP {status}: {message}"
+        if _is_transient_webarena_seed_failure(status, body):
+            return GymTransportError(f"{detail}; response={body[:1000]}")
         if http_status_is_infra(status):
             return GymTransportError(detail)
         return RolloutDataFailure(detail)

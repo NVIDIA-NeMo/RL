@@ -1818,7 +1818,9 @@ def test_finalizer_masks_rows_follows_row_masking_options(
             enabled=True, forest=ForestConfig(enabled=True, **forest)
         ),
         async_rl=SimpleNamespace(
-            log_full_train_data=False, debug_writer=DebugWriterConfig()
+            log_full_train_data=False,
+            log_group_rewards=False,
+            debug_writer=DebugWriterConfig(),
         ),
     )
 

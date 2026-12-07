@@ -338,6 +338,15 @@ class TestTheRayActorBoundary:
 
         assert isinstance(_typed_gym_failure(error), RolloutDataFailure)
 
+    def test_webarena_setup_failure_remains_a_data_failure(self):
+        error = self._realistic_response_error(422)
+        error.response_content = (
+            b'{"detail":"WebArena seed failed: initial_setup failed for task 7: '
+            b'connection refused"}'
+        )
+
+        assert type(_typed_gym_failure(error)) is RolloutDataFailure
+
     def test_both_sides_of_the_boundary_share_one_status_policy(self):
         """nemo_gym classifies at source, failures.py on the driver -- one rule, not two."""
         for status in (400, 404, 408, 429, 500, 503):
@@ -436,10 +445,27 @@ class TestGymFailureRowsKeepTheirRow:
         [
             (409, _ADMISSION_CLOSED_BODY.encode(), GymAdmissionClosed),
             (400, b"bad request", RolloutDataFailure),
+            (
+                422,
+                b"WebArena seed failed: net::ERR_CONNECTION_REFUSED",
+                GymTransportError,
+            ),
+            (
+                422,
+                b"WebArena seed failed: initial_setup failed for task 7",
+                RolloutDataFailure,
+            ),
             (503, b"unavailable", GymTransportError),
             (None, None, GymTransportError),
         ],
-        ids=["admission-closed", "bad-request", "unavailable", "no-reply"],
+        ids=[
+            "admission-closed",
+            "bad-request",
+            "seed-outage",
+            "bad-setup",
+            "unavailable",
+            "no-reply",
+        ],
     )
     def test_rows_built_by_gym_map_like_the_hand_built_ones(
         self, status, body, expected
