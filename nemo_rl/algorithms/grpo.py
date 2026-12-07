@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import gc
 import json
 import math
@@ -276,16 +277,38 @@ def _maybe_restore_async_replay_buffer_checkpoint(
 def _save_async_replay_buffer_checkpoint(
     replay_buffer: Any,
     checkpoint_path: str,
-) -> int:
-    """Checkpoint replay state inside its actor."""
+) -> ray.ObjectRef:
+    """Start checkpointing replay state inside its actor.
+
+    The actor writes the file on its checkpoint thread while training goes on.
+    The returned reference resolves to the number of buffered trajectories once
+    the file is written; the checkpoint is published only after that
+    (_wait_for_checkpoint_writes, _DeferredAsyncSave).
+    """
     print("📦 Saving replay buffer state...")
-    num_buffered_trajectories = ray.get(
-        replay_buffer.save_to_path.remote(
-            os.path.join(checkpoint_path, "replay_buffer.pt")
-        )
+    return replay_buffer.save_to_path.remote(
+        os.path.join(checkpoint_path, "replay_buffer.pt")
     )
+
+
+def _report_replay_buffer_saved(replay_buffer_saved: ray.ObjectRef) -> None:
+    """Wait for the replay buffer file of a checkpoint; raise if its write failed."""
+    num_buffered_trajectories = ray.get(replay_buffer_saved)
     print(f"✅ Saved replay buffer with {num_buffered_trajectories} trajectories")
-    return num_buffered_trajectories
+
+
+def _wait_for_checkpoint_writes(
+    policy: ColocatablePolicyInterface, replay_buffer_saved: ray.ObjectRef
+) -> None:
+    """Wait for the background writes of one checkpoint: policy, then replay buffer.
+
+    The policy's finalize runs collectives on the policy workers. As
+    begin_finalization's wait_fn it is called on the finalize thread, so it is
+    submitted first, as the thread starts and before the loop's next calls to
+    the same workers.
+    """
+    policy.finalize_async_save()
+    _report_replay_buffer_saved(replay_buffer_saved)
 
 
 class RewardScalingConfig(BaseModel, extra="allow"):
@@ -3338,36 +3361,42 @@ class _DeferredAsyncSave:
     ) -> None:
         self._policy = policy
         self._checkpointer = checkpointer
-        self._pending: Optional[tuple[PathLike, int]] = None
+        self._pending: Optional[tuple[PathLike, int, ray.ObjectRef]] = None
 
     @property
     def pending(self) -> bool:
         """Whether a save is waiting to be finalized and published."""
         return self._pending is not None
 
-    def defer(self, checkpoint_path: PathLike, step: int) -> None:
-        """Keep the save of ``step``, still being written, pending."""
-        self._pending = (checkpoint_path, step)
+    def defer(
+        self, checkpoint_path: PathLike, step: int, replay_buffer_saved: ray.ObjectRef
+    ) -> None:
+        """Keep the save of ``step``, whose policy and replay buffer are still being written, pending."""
+        self._pending = (checkpoint_path, step, replay_buffer_saved)
 
     def finish(self, *, blocking: bool) -> None:
         """Finalize the pending save on every policy worker and publish it.
 
-        With ``blocking`` this waits for the write. Without it, a poll finalizes the
-        save only once every rank's write is done and otherwise leaves it pending,
-        so the write overlaps training. The save is taken off before the finalize:
-        a finalize or poll that raises leaves it unpublished, and no later call
+        With ``blocking`` this waits for the writes. Without it, the save is
+        finalized only once the replay buffer file is written and a poll finds every
+        rank's write done, and otherwise stays pending, so the writes overlap
+        training. The save is taken off before the finalize: a replay buffer write,
+        finalize or poll that raises leaves it unpublished, and no later call
         finalizes it again, since a failed finalize leaves no write to wait for and
         a second one would publish the failed write.
         """
         pending, self._pending = self._pending, None
         if pending is None:
             return
+        checkpoint_path, step, replay_buffer_saved = pending
         if blocking:
-            self._policy.finalize_async_save()
-        elif not self._policy.poll_async_save():
-            self._pending = pending
-            return
-        checkpoint_path, step = pending
+            _wait_for_checkpoint_writes(self._policy, replay_buffer_saved)
+        else:
+            written, _ = ray.wait([replay_buffer_saved], timeout=0)
+            if not written or not self._policy.poll_async_save():
+                self._pending = pending
+                return
+            _report_replay_buffer_saved(replay_buffer_saved)
         self._checkpointer.begin_finalization(checkpoint_path)
         _write_latest_checkpoint_status(self._checkpointer, last_checkpoint_step=step)
 
@@ -6910,7 +6939,7 @@ def async_grpo_train(
                         save_dataloader_state(
                             dataloader_snapshot["dataloader_state"], checkpoint_path
                         )
-                        _save_async_replay_buffer_checkpoint(
+                        replay_buffer_saved = _save_async_replay_buffer_checkpoint(
                             replay_buffer,
                             checkpoint_path,
                         )
@@ -6943,13 +6972,20 @@ def async_grpo_train(
                             # Keep last: published at a later step boundary once
                             # every rank's write is done, and a later write into
                             # checkpoint_path would race the rename.
-                            deferred_save.defer(checkpoint_path, step + 1)
+                            deferred_save.defer(
+                                checkpoint_path, step + 1, replay_buffer_saved
+                            )
                         else:
-                            # Defer the directory rename until any async write
-                            # completes; flushed at the next save or on training exit.
+                            # Defer the directory rename until the replay buffer
+                            # file and any async policy write are complete;
+                            # flushed at the next save or on training exit.
                             checkpointer.begin_finalization(
                                 checkpoint_path,
-                                wait_fn=policy.finalize_async_save,
+                                wait_fn=functools.partial(
+                                    _wait_for_checkpoint_writes,
+                                    policy,
+                                    replay_buffer_saved,
+                                ),
                             )
 
                             # Record last-successful-checkpoint time/step for external

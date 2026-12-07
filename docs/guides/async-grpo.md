@@ -175,6 +175,8 @@ Async GRPO checkpoints the replay buffer alongside the rest of training state so
 
 On each checkpoint, a `replay_buffer.pt` file is written next to the other checkpoint artifacts. It contains all trajectories currently in the buffer together with their weight and target versions, and the `last_target_weight_already_generated` watermark.
 
+The replay buffer actor writes the file on a thread of its own, so training and the trajectory collector's calls to the buffer go on while it's written. The checkpoint is published (`tmp_step_N` renamed to `step_N`) only after the file and any asynchronous policy write are complete, and a failed write leaves it unpublished.
+
 The dataloader state saved alongside it is **frontier-aligned**: it captures the position of the first prompt that training has not yet consumed, rather than the collector's live cursor (which has already advanced past prompts that are still generating or sitting in the buffer). Every yielded prompt carries a monotonic ordinal, and the saved replay buffer records which ordinals its groups cover.
 
 ### Finalizing asynchronous saves at a step boundary

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import json
 import math
 import os
@@ -146,18 +147,53 @@ def _mock_policy_generation() -> MagicMock:
 
 def test_save_async_replay_buffer_checkpoint(tmp_path):
     replay_buffer = MagicMock()
-    replay_buffer.save_to_path.remote.return_value = 7
+    replay_buffer.save_to_path.remote.return_value = "replay_buffer_saved"
 
-    with patch("nemo_rl.algorithms.grpo.ray.get", side_effect=lambda value: value):
-        count = _save_async_replay_buffer_checkpoint(
+    with patch("nemo_rl.algorithms.grpo.ray.get") as ray_get:
+        saved = _save_async_replay_buffer_checkpoint(
             replay_buffer,
             str(tmp_path),
         )
 
-    assert count == 7
+    assert saved == "replay_buffer_saved"
+    ray_get.assert_not_called()
     replay_buffer.save_to_path.remote.assert_called_once_with(
         str(tmp_path / "replay_buffer.pt")
     )
+
+
+def test_deferred_async_save_publishes_after_the_replay_buffer_file_is_written():
+    """A checkpoint is published only once its replay buffer file and policy write are done."""
+    policy = MagicMock()
+    policy.poll_async_save.return_value = True
+    checkpointer = MagicMock()
+    written: list[bool] = []
+
+    def ray_wait(refs, timeout):
+        assert timeout == 0
+        return (refs, []) if written else ([], refs)
+
+    deferred = grpo_mod._DeferredAsyncSave(policy, checkpointer)
+    with (
+        patch("nemo_rl.algorithms.grpo.ray.wait", side_effect=ray_wait),
+        patch("nemo_rl.algorithms.grpo.ray.get", return_value=3) as ray_get,
+        patch("nemo_rl.algorithms.grpo._write_latest_checkpoint_status"),
+    ):
+        deferred.defer("tmp_step_4", 4, "replay_buffer_saved")
+        deferred.finish(blocking=False)
+        policy.poll_async_save.assert_not_called()
+        checkpointer.begin_finalization.assert_not_called()
+
+        written.append(True)
+        deferred.finish(blocking=False)
+        checkpointer.begin_finalization.assert_called_once_with("tmp_step_4")
+        ray_get.assert_called_once_with("replay_buffer_saved")
+
+        deferred.defer("tmp_step_6", 6, "replay_buffer_saved_6")
+        deferred.finish(blocking=True)
+        ray_get.assert_called_with("replay_buffer_saved_6")
+        policy.finalize_async_save.assert_called_once_with()
+        checkpointer.begin_finalization.assert_called_with("tmp_step_6")
 
 
 def test_restore_async_replay_buffer_checkpoint_by_default(tmp_path):
@@ -2605,15 +2641,38 @@ def test_async_grpo_without_deferral_finalizes_each_save_right_away(
         mock_grpo_components, tmp_path, defer=False, poll_results=[]
     )
 
-    assert events == [
+    def wait_fn_target(event):
+        if event[0] != "publish":
+            return event
+        wait_fn = event[2]
+        assert isinstance(wait_fn, functools.partial)
+        return ("publish", event[1], wait_fn.func, wait_fn.args[0])
+
+    assert [wait_fn_target(event) for event in events] == [
         ("save", 1),
-        ("publish", 1, policy.finalize_async_save),
+        ("publish", 1, grpo_mod._wait_for_checkpoint_writes, policy),
         ("save", 2),
-        ("publish", 2, policy.finalize_async_save),
+        ("publish", 2, grpo_mod._wait_for_checkpoint_writes, policy),
         ("save", 3),
-        ("publish", 3, policy.finalize_async_save),
+        ("publish", 3, grpo_mod._wait_for_checkpoint_writes, policy),
     ]
     policy.poll_async_save.assert_not_called()
+
+
+def test_wait_for_checkpoint_writes_finalizes_the_policy_before_the_replay_buffer():
+    """The policy finalize goes out first: its collectives must reach the workers ahead of the loop's next calls."""
+    events: list[Any] = []
+    policy = MagicMock()
+    policy.finalize_async_save.side_effect = lambda: events.append("finalize")
+
+    def ray_get(ref):
+        events.append(("get", ref))
+        return 3
+
+    with patch("nemo_rl.algorithms.grpo.ray.get", side_effect=ray_get):
+        grpo_mod._wait_for_checkpoint_writes(policy, "replay_buffer_saved")
+
+    assert events == ["finalize", ("get", "replay_buffer_saved")]
 
 
 def test_async_grpo_deferred_save_failing_at_the_boundary_is_not_published(
