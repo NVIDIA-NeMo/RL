@@ -925,9 +925,10 @@ def test_locked_file_patch_writes_under_lock_on_writable_install(tmp_path):
     target = tmp_path / "target.py"
     target.write_text("ORIGINAL")
 
-    with patches._locked_file_patch(
-        str(target), logging.getLogger(__name__)
-    ) as (content, write_back):
+    with patches._locked_file_patch(str(target), logging.getLogger(__name__)) as (
+        content,
+        write_back,
+    ):
         assert content == "ORIGINAL"
         write_back("PATCHED")
 
@@ -956,9 +957,10 @@ def test_locked_file_patch_degrades_to_lockless_read_on_read_only_install(
     monkeypatch.setattr(builtins, "open", refuse_the_lock)
 
     with caplog.at_level(logging.WARNING):
-        with patches._locked_file_patch(
-            str(target), logging.getLogger(__name__)
-        ) as (content, write_back):
+        with patches._locked_file_patch(str(target), logging.getLogger(__name__)) as (
+            content,
+            write_back,
+        ):
             assert content == "ORIGINAL"
             assert write_back("MUST_NOT_LAND") is False
 
