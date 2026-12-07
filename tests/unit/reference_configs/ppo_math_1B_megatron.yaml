@@ -163,6 +163,7 @@ policy:
 
   megatron_cfg:
     enabled: true
+    bridge_plugins: null
     checkpoint:
       async_save: false
       ckpt_assume_constant_structure: false
@@ -399,6 +400,7 @@ value:
 
   megatron_cfg:
     enabled: true
+    bridge_plugins: null
     checkpoint:
       async_save: false
       ckpt_assume_constant_structure: false

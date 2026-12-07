@@ -44,6 +44,22 @@ NeMo RL merges these values into a newly constructed model provider before Megat
 
 `model_overrides` is only for model-provider fields without a first-class NeMo RL setting. A key that duplicates another `megatron_cfg` field is rejected; set the first-class field directly instead. Valid fields, values, and nesting are defined by the provider in the installed Megatron Bridge version. Nested dictionaries follow the hierarchy of nested model-config objects. NeMo RL-specific settings such as optimizer, scheduler, checkpointing, and environment variables remain under their existing `megatron_cfg` sections.
 
+#### Out-of-tree model bridges
+
+Megatron Bridge resolves a model through bridges registered at import time and has no plugin auto-discovery, so a bridge defined outside the package is invisible unless something imports it first. List the modules that register yours in `policy.megatron_cfg.bridge_plugins`:
+
+```yaml
+policy:
+  megatron_cfg:
+    enabled: true
+    bridge_plugins:
+      - my_bridges.llama_variant
+```
+
+These are dotted module paths, not file paths — the difference from `policy.generation.vllm_cfg.reasoning_parser_plugin`, which takes a file. Each must be importable from the process that resolves the model: the Megatron policy or value worker, which is a Ray actor rather than the driver, so the module has to be installed in the worker environment or reachable inside the Ray working directory. A PPO value model reads its own `value.megatron_cfg.bridge_plugins`. A module that cannot be imported fails at setup naming the config key; one that imports but registers nothing surfaces later as the ordinary unsupported-architecture error.
+
+`examples/converters/convert_megatron_to_hf.py` and `convert_megatron_to_hf_gpu.py` read the same key from the run's saved config, so a checkpoint trained with a custom bridge converts back to Hugging Face without extra flags. `convert_lora_to_hf.py` does not read the run's config; pass the same modules with `--bridge-plugins`.
+
 #### Fine-grained activation CPU offload
 
 Fine-grained activation offloading asynchronously moves selected module-input activations to CPU between forward and backward passes to reduce peak GPU memory. It is distinct from `optimizer_cpu_offload`, which moves optimizer states rather than activations. The following dense-model configuration is runnable with the Megatron backend; `core_attn` and `attn_proj` are appropriate for a dense Qwen model, and `attn_proj` must be paired with `core_attn`.

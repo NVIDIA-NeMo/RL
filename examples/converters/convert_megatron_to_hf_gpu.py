@@ -21,6 +21,8 @@ import yaml
 from megatron.bridge import AutoBridge
 from megatron.core import parallel_state
 
+from nemo_rl.models.policy.utils import import_bridge_plugins
+
 """GPU converter for exporting Megatron checkpoints to Hugging Face format.
 
 This script initializes Megatron Bridge model parallel state and must run on a
@@ -139,6 +141,9 @@ def main():
     hf_overrides = config["policy"].get("hf_overrides", {}) or {}
     megatron_cfg = config["policy"].get("megatron_cfg", {})
     sequence_parallel = bool(megatron_cfg.get("sequence_parallel", False))
+    # A custom bridge registers on import, and export resolves the same
+    # architecture the run trained, so the converter needs the plugins too.
+    import_bridge_plugins(megatron_cfg.get("bridge_plugins"))
 
     try:
         export_model_from_megatron_gpu(
