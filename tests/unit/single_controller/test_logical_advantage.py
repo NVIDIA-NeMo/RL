@@ -180,6 +180,7 @@ def _controller(
         grpo=config,
         loss_fn=loss_cfg,
         policy={"generation": {"top_k": None, "top_p": 1.0}},
+        token_capture=TokenCaptureConfig(forest=ForestConfig(enabled=True)),
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
