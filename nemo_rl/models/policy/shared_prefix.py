@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from nemo_rl.algorithms import opd as opd_module
+from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
@@ -36,8 +37,8 @@ _OPTION = "policy.sequence_packing.share_prefixes"
 def validate_shared_prefix_config(master_config: MasterConfig) -> None:
     """Reject a config that ``policy.sequence_packing.share_prefixes`` cannot run with.
 
-    Runs on the driver, before any worker starts. With the option off, it rejects
-    only the same key on the value model.
+    ``validate_single_controller_config`` runs it on the driver, before any worker
+    starts. With the option off, it rejects only the same key on the value model.
 
     Args:
         master_config: The single-controller config.
@@ -78,9 +79,6 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
     # The prompt digest covers token ids only, and media is not shifted with a row.
     if policy_config.get("is_vlm"):
         raise ValueError(f"{_OPTION} requires policy.is_vlm=false.")
-    # Deferred: router_replay imports PolicyConfig from this package (circular import).
-    from nemo_rl.models.megatron.router_replay import router_replay_enabled
-
     # A dependent row's captured routes for the prompt tokens it does not store are
     # dropped, and nothing compares them with its holder row's.
     if router_replay_enabled(policy_config):
