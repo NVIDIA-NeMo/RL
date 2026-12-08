@@ -24,6 +24,7 @@ from nemo_rl.environments.code_environment import (
     CodeEnvConfig,
     CodeEnvironment,
     CodeEnvMetadata,
+    CodeExecutionWorker,
 )
 from nemo_rl.experience.rollouts import run_multi_turn_rollout
 from nemo_rl.models.generation import configure_generation_config
@@ -151,6 +152,26 @@ def test_untrusted_code(code_env):
     responses = [obs["content"] for obs in output.observations]
 
     assert responses == results, f"Got wrong output {responses}"
+
+
+def test_malformed_code_is_an_observation():
+    """Syntax errors and exit() in generated code must not fail the batch."""
+    worker = CodeExecutionWorker.__ray_metadata__.modified_class()
+    codes = ["x = 1\nx +", "exit()", "1 + 1"]
+    with TemporaryDirectory() as working_dir:
+        metadata_batch = [
+            CodeEnvMetadata(context={}, working_dir=working_dir) for _ in codes
+        ]
+        observations, terminateds, _ = worker.execute(
+            [f"<code>{code}</code>" for code in codes], metadata_batch
+        )
+
+    responses = [obs["content"] for obs in observations]
+    assert len(responses) == len(codes)
+    assert responses[0].startswith("\n\n<result>\nSyntaxError(")
+    assert responses[1] == "<result>SystemExit(None)</result>"
+    assert responses[2] == "<result>2</result>"
+    assert terminateds == [False, False, True]
 
 
 @pytest.mark.hf_gated
