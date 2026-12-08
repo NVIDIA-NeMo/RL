@@ -119,6 +119,7 @@ checkpointing:
   save_period: 10
   checkpoint_must_save_by: null
   save_optimizer: true
+  # load_optimizer: true  # Shared default; only used by legacy GRPO.
 
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"
