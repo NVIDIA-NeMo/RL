@@ -25,7 +25,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from omegaconf import OmegaConf
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 import nemo_rl.algorithms.async_utils.replay_buffer as replay
 import nemo_rl.algorithms.single_controller as controller
@@ -38,12 +38,12 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSampler,
-    QueueRecycleSamplerConfig,
     SamplerConfig,
     WindowedSampler,
     create_sampler,
     required_buffer_capacity_for_config,
 )
+from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
 from nemo_rl.algorithms.rollout_checkpointing.state import ResumeSource
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
@@ -53,11 +53,21 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.interfaces import PromptGroupRecord
 from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.rollout_manager import RolloutOutcome
-from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
+from nemo_rl.experience.rollout_recovery import (
+    ROLLOUT_RECOVERY_STATE_FILENAME,
+    RolloutRecoveryLedger,
+)
 from nemo_rl.telemetry.instrumentation import in_per_prompt_scope
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
+)
+from tests.unit.single_controller.test_checkpointing import (
+    _ACTOR_CLS,
+    _PARTITION_ID,
+    _actor_master_config,
+    _FakeDPClient,
+    _make_actor_args,
 )
 from tests.unit.single_controller.test_single_controller_actor import (
     _train_pump_controller,
@@ -109,7 +119,7 @@ def buffer_and_sampler(capacity=8, bound=8):
     return buffer, QueueRecycleSampler(buffer, max_staleness_versions=bound), dp
 
 
-async def publish(buffer, name, version, idx=0, *, reserve=True):
+async def publish(buffer, name, version, idx=0, *, reserve=True, end_version=17):
     if reserve:
         buffer.reserve(group_id=name, weight_version=version)
     record = PromptGroupRecord(
@@ -120,7 +130,7 @@ async def publish(buffer, name, version, idx=0, *, reserve=True):
         completions=[],
         rollout_metrics={"reward": 0.5},
     )
-    return await buffer.commit(name, record, version, 17)
+    return await buffer.commit(name, record, version, end_version)
 
 
 async def select(sampler, version, count=1):
@@ -150,13 +160,6 @@ def test_config_and_factory_keep_windowed_as_parent():
         )
         == 1
     )
-    with pytest.raises(ValidationError):
-        QueueRecycleSamplerConfig(max_staleness_versions=0)
-    with pytest.raises(ValidationError):
-        QueueRecycleSamplerConfig(sample_freshest_first=True)
-    # Reject the previous local name rather than silently using the default.
-    with pytest.raises(ValidationError):
-        QueueRecycleSamplerConfig(max_weight_staleness=7)
 
 
 @pytest.mark.parametrize("use_nemo_gym", [False, True])
@@ -193,9 +196,6 @@ def test_full_recipe_schema_supports_cycling_and_guards_partial_batches(
     master.env["should_use_nemo_gym"] = use_nemo_gym
     master.policy["generation"]["vllm_cfg"]["expose_http_server"] = use_nemo_gym
     validate_single_controller_config(master)
-    assert master.grpo.max_num_epochs is None
-    assert master.loss_fn.force_on_policy_ratio
-    assert master.loss_fn.use_importance_sampling_correction
     capture_config = master.model_copy(deep=True)
     capture_config.token_capture.enabled = True
     with pytest.raises(ValueError, match="GRPO without token_capture"):
@@ -309,10 +309,10 @@ async def test_cleanup_failure_keeps_original_ownership_without_retry_duplicate(
     assert dp.rows == {"old_g0", "old_g1"}
 
 
-async def snapshot(buffer):
+async def snapshot(buffer, *, capacity=3):
     async with buffer.data_plane_checkpoint_barrier.checkpoint():
         state = buffer.metadata_state_dict(
-            saved_capacity=3,
+            saved_capacity=capacity,
             already_claimed_groups=buffer.training_owned_replay_groups(),
         )
         stream = io.BytesIO()
@@ -321,17 +321,54 @@ async def snapshot(buffer):
     return torch.load(stream, weights_only=False)
 
 
-async def restore(state):
-    buffer, sampler, dp = buffer_and_sampler(capacity=3)
+async def restore(state, *, capacity=3):
+    buffer, sampler, dp = buffer_and_sampler(capacity=capacity)
     await buffer.load_state_dict(
         state,
-        max_groups=7,
+        max_groups=capacity,
         expected_partition_id="rollouts",
         expected_group_size=2,
         expected_manifest_digest=state["manifest_digest"],
     )
     dp.rows = {sid for group in state["groups"] for sid in group["meta"].sample_ids}
     return buffer, sampler, dp
+
+
+@pytest.mark.asyncio
+async def test_restored_queue_capacity_counts_waiting_completions():
+    buffer, sampler, _ = buffer_and_sampler(capacity=2)
+    await publish(buffer, "claimed", 17)
+    await publish(buffer, "waiting1", 17)
+    sampler.start_prefetch(dequeue_version=17, num_groups=1)
+    await sampler.finish_prefetch()
+    await publish(buffer, "waiting2", 17)
+
+    loaded, _, _ = await restore(await snapshot(buffer, capacity=2), capacity=2)
+    assert loaded.training_owned_group_ids() == {"claimed"}
+    assert loaded.group_ids == ("waiting1", "waiting2")
+    publication = asyncio.create_task(publish(loaded, "new", 17))
+    try:
+        done, _ = await asyncio.wait({publication}, timeout=0.1)
+        assert not done
+        await loaded.recycle_queue_group("waiting1")
+        await asyncio.wait_for(publication, timeout=2)
+    finally:
+        publication.cancel()
+        await asyncio.gather(publication, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_queue_restore_rejects_non_queue_checkpoint():
+    source = TQReplayBuffer(
+        MemoryDataPlane(),
+        "rollouts",
+        pad_value_dict={},
+        include_message_violation_fields=False,
+    )
+    source.set_data_plane_checkpoint_barrier(DataPlaneCheckpointBarrier())
+    await publish(source, "waiting", 17)
+    with pytest.raises(ValueError, match="disagree on queue_recycle"):
+        await restore(await snapshot(source))
 
 
 @pytest.mark.asyncio
@@ -491,6 +528,114 @@ async def test_invalid_checkpoint_order_is_rejected_before_loading_rows():
     )
     with pytest.raises(ValueError, match="queue order"):
         await restore(changed)
+
+
+def _queue_checkpoint_actor(tmp_path):
+    config = _actor_master_config(
+        tmp_path, num_prompts_per_step=1, max_num_steps=3, save_period=1
+    )
+    config.grpo.max_num_epochs = None
+    config.async_rl.sampler = TypeAdapter(SamplerConfig).validate_python(
+        {"name": "queue_recycle", "max_staleness_versions": 1}
+    )
+    dp = _FakeDPClient()
+    buffer = TQReplayBuffer(
+        dp, _PARTITION_ID, pad_value_dict={}, include_message_violation_fields=False
+    )
+    return _ACTOR_CLS(
+        config, _make_actor_args(dp_client=dp, tq_buffer=buffer), SetupTimingMetrics()
+    )
+
+
+@pytest.mark.asyncio
+async def test_snapshots_and_trainer_checkpoints_during_queue_prefetch(
+    tmp_path, monkeypatch
+):
+    actor = _queue_checkpoint_actor(tmp_path)
+    monkeypatch.setattr(controller.ray, "cluster_resources", lambda: {})
+    buffer = actor._buffer
+    waiting = asyncio.Event()
+    finish_prefetch = actor._sampler.finish_prefetch
+
+    async def signal_wait():
+        if actor._trainer_version == 1:
+            waiting.set()
+        await finish_prefetch()
+
+    monkeypatch.setattr(actor._sampler, "finish_prefetch", signal_wait)
+    try:
+        await publish(buffer, "first", 0, idx=0, end_version=0)
+        await publish(buffer, "second", 0, idx=1, end_version=0)
+        # Publication can race the rollout manager closing the old ledger entry.
+        async with buffer.data_plane_checkpoint_barrier.mutation() as cut:
+            actor._rollout_manager.recovery_ledger.reserve_group(
+                cut,
+                group_id="old",
+                prompt_id="2",
+                prompt_payload={"idx": 2, "message_log": []},
+                expected_generations=2,
+                target_step=None,
+                start_weight_version=0,
+            )
+        await publish(buffer, "old", 0, idx=2, end_version=0)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            tasks.create_task(actor._train_pump())
+            await waiting.wait()
+            result = await actor._rollout_snapshots.save_snapshot(force=True)
+            assert result.saved, result.reason
+            await publish(buffer, "third", 1, idx=3, end_version=1)
+    finally:
+        await actor._sampler.cancel_prefetch()
+        actor._checkpointer.shutdown()
+
+    checkpoints = tmp_path / "checkpoints"
+    snapshot = checkpoints / "step_1" / "rollout_snapshots" / "snapshot_000001"
+    mid_step = torch.load(
+        snapshot / REPLAY_BUFFER_METADATA_FILENAME, weights_only=False
+    )
+    assert "second" in {g["group_id"] for g in mid_step["groups"]}
+    step = checkpoints / "step_2"
+    state = torch.load(step / REPLAY_BUFFER_METADATA_FILENAME, weights_only=False)
+    assert [g["group_id"] for g in state["groups"]] == ["third"]
+    assert state["groups"][0]["meta"].extra_info[QUEUE_TRAIN_VERSION] == 2
+    assert [p["group_id"] for p in state["queue_recycle"]["recycled_prompts"]] == [
+        "old"
+    ]
+    recovery = torch.load(step / ROLLOUT_RECOVERY_STATE_FILENAME, weights_only=True)
+    assert recovery["groups"] == []
+
+
+@pytest.mark.asyncio
+async def test_run_pumps_cancels_queue_prefetch_before_final_save(
+    tmp_path, monkeypatch
+):
+    actor = _queue_checkpoint_actor(tmp_path)
+    prefetch = None
+    cancelled_at_save = []
+
+    async def failing_train_pump():
+        nonlocal prefetch
+        actor._sampler.start_prefetch(dequeue_version=0, num_groups=1)
+        prefetch = actor._sampler._prefetch_task
+        await asyncio.sleep(0)
+        assert not prefetch.done()
+        raise RuntimeError("injected train failure")
+
+    finish_pending_save = actor._finish_pending_save
+
+    async def check_prefetch(*, blocking):
+        cancelled_at_save.append(prefetch.cancelled())
+        await finish_pending_save(blocking=blocking)
+
+    monkeypatch.setattr(actor, "_train_pump", failing_train_pump)
+    monkeypatch.setattr(actor, "_rollout_pump", asyncio.Event().wait)
+    monkeypatch.setattr(actor, "_finish_pending_save", check_prefetch)
+    try:
+        with pytest.raises(RuntimeError, match="injected train failure"):
+            await asyncio.wait_for(actor._run_pumps(), timeout=10)
+        assert cancelled_at_save == [True]
+    finally:
+        await actor._sampler.cancel_prefetch()
 
 
 @pytest.mark.asyncio

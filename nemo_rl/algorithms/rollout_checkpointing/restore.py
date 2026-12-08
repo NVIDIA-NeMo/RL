@@ -285,7 +285,7 @@ class RolloutRestorer(_UsesRolloutParts):
         # Replay groups are only ever restored from a checkpoint.
         assert self._resume.path is not None
         metas = [meta for meta in self._buffer.meta_list if meta is not None]
-        if isinstance(self._sampler, QueueRecycleSampler):
+        if self._buffer.queue_recycle_enabled:
             metas.extend(
                 group["meta"] for group in self._buffer.training_owned_replay_groups()
             )
@@ -371,7 +371,7 @@ class RolloutRestorer(_UsesRolloutParts):
             self._groups_to_regenerate = list(groups)
             claimed = (
                 await self._buffer.discard_queue_training_claims()
-                if isinstance(self._sampler, QueueRecycleSampler)
+                if self._buffer.queue_recycle_enabled
                 else 0
             )
             removed = claimed + await self._buffer.remove(
@@ -394,16 +394,15 @@ class RolloutRestorer(_UsesRolloutParts):
         if isinstance(self._sampler, QueueRecycleSampler):
             # Prefetched claims bypass the next live dequeue. Check their saved
             # admission clock in case the run tightened its bound on resume.
-            bound = self._sampler.max_staleness_versions
             for group in groups:
                 info = group["meta"].extra_info
                 if QUEUE_TRAIN_VERSION not in info:
                     continue
                 gap = info[QUEUE_DEQUEUE_VERSION] - group["start_weight"]
-                if not 0 <= gap < bound:
+                if not self._sampler.admits_dequeue_gap(gap):
                     raise ValueError(
                         f"Checkpoint group {group['group_id']!r} has dequeue lag "
-                        f"{gap} outside [0, {bound}) for the current "
+                        f"{gap} outside [0, {self._sampler.max_staleness_versions}) for the current "
                         "max_staleness_versions. Resume with "
                         "checkpointing.load_replay_buffer=false to regenerate buffered prompts."
                     )
@@ -489,7 +488,7 @@ class RolloutRestorer(_UsesRolloutParts):
                 canonical_group_ids = {
                     group["group_id"] for group in canonical_state["groups"]
                 }
-                if isinstance(self._sampler, QueueRecycleSampler):
+                if self._buffer.queue_recycle_enabled:
                     canonical_group_ids.update(self._buffer.training_owned_group_ids())
                     canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
                 recovery_ledger.discard_canonical_groups(cut, canonical_group_ids)

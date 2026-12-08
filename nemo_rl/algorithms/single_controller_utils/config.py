@@ -2485,9 +2485,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         algo_cfg.num_prompts_per_step,
         min_groups_for_streaming_train=async_config.min_groups_for_streaming_train,
     )
-    if required_capacity is None and uses_queue_recycling:
-        # Custom configs omit capacity until their selection policy is resolved.
-        required_capacity = 1
     validate_sampler_buffer_capacity(
         async_config,
         required_capacity=required_capacity,

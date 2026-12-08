@@ -51,6 +51,7 @@ from nemo_rl.algorithms.forest_utils.logical_advantage import (
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.schema import (
+    READY_WEIGHT_VERSION_TAG,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_FIELD,
@@ -62,10 +63,7 @@ from nemo_rl.experience.interfaces import (
     RETAINED_TASK_INDICES_KEY,
     PromptGroupRecord,
 )
-from nemo_rl.experience.metric_utils import (
-    READY_WEIGHT_VERSION_TAG,
-    resolve_rollout_category,
-)
+from nemo_rl.experience.metric_utils import resolve_rollout_category
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
 from nemo_rl.experience.rollout_recovery import PromptRef
 from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
@@ -81,16 +79,19 @@ QUEUE_READY_SEQUENCE = "queue_ready_sequence"
 QUEUE_PROMPT_REF = "queue_prompt_ref"
 QUEUE_TRAIN_VERSION = "queue_train_version"
 QUEUE_DEQUEUE_VERSION = "queue_dequeue_version"
-_QUEUE_MANIFEST_PREFIX = "queue-v2:"
 
 
 class RecycledPromptState(TypedDict):
+    """Checkpoint representation of a discarded group's source prompt."""
+
     group_id: str
     sample_id: str
     task_name: Optional[str]
 
 
 class QueueRecycleState(TypedDict):
+    """Next completion sequence and pending prompts in retry order."""
+
     next_sequence: int
     recycled_prompts: list[RecycledPromptState]
 
@@ -111,6 +112,13 @@ class RecycledPrompt:
 
     @classmethod
     def from_state_dict(cls, state: Mapping[str, Any]) -> "RecycledPrompt":
+        """Rebuild the source identity of a discarded group.
+
+        Raises:
+            ValueError: If the fields differ from ``RecycledPromptState``, the
+                group ID is empty, the sample ID is not a canonical dataset
+                index, or the task name is neither a string nor None.
+        """
         if set(state) != {"group_id", "sample_id", "task_name"}:
             raise ValueError("Invalid recycled-prompt reference fields")
         group_id, sample_id, task_name = (
@@ -309,12 +317,21 @@ def _canonical_manifest_extra_info(value: Any, *, path: str) -> Any:
     return _canonical_manifest_value(value, path=path)
 
 
+def is_queue_prefetch_for(group: TQReplayGroupMetadata, train_version: int) -> bool:
+    """Return whether this claim was prefetched one update before its train version."""
+    info = group["meta"].extra_info
+    return (
+        info.get(QUEUE_TRAIN_VERSION) == train_version
+        and info.get(QUEUE_DEQUEUE_VERSION) == train_version - 1
+    )
+
+
 def replay_manifest_digest(
     groups: list[TQReplayGroupMetadata],
     *,
     queue_recycle: QueueRecycleState | None = None,
 ) -> str:
-    """Bind the replay rows and, for queue-v2, the ordered retry FIFO to TQ."""
+    """Bind the replay rows and any ordered retry FIFO to the native TQ checkpoint."""
     digest_input = [
         {
             "group_id": group["group_id"],
@@ -355,8 +372,7 @@ def replay_manifest_digest(
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
-    digest = hashlib.sha256(encoded).hexdigest()
-    return _QUEUE_MANIFEST_PREFIX + digest if queue_recycle is not None else digest
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class DataPlaneMutationCut:
@@ -1291,6 +1307,11 @@ class TQReplayBuffer:
         self._queue_sequence = 0
         self._recycled_prompts: deque[RecycledPrompt] = deque()
 
+    @property
+    def queue_recycle_enabled(self) -> bool:
+        """Whether the buffer owns a bounded completion queue and a retry FIFO."""
+        return self._queue_capacity is not None
+
     def enable_queue_recycle(self, capacity: int) -> None:
         """Bound completed groups, independently of generation and train claims."""
         if capacity < 1 or self._queue_capacity is not None:
@@ -1898,20 +1919,25 @@ class TQReplayBuffer:
         """Return stable IDs currently owned by the open train step."""
         return set(self._training_claims)
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
-        """Release checkpoint ownership after consumed TQ rows are cleared."""
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int | None = None
+    ) -> None:
+        """Release all claims except the completed step's next prefetched batch."""
         if len(group_ids) != len(set(group_ids)):
             raise ValueError("training claim release contains duplicate group IDs")
-        claimed_group_ids = set(self._training_claims)
+        expected = set(self._training_claims)
+        if self.queue_recycle_enabled and completed_version is not None:
+            expected.difference_update(
+                group_id
+                for group_id, group in self._training_claims.items()
+                if is_queue_prefetch_for(group, completed_version + 1)
+            )
         released_group_ids = set(group_ids)
-        unknown = sorted(released_group_ids - claimed_group_ids)
-        unreleased = sorted(claimed_group_ids - released_group_ids)
-        # Queue recycling also owns the NEXT prefetched batch. Its rows must
-        # survive cleanup of the current optimizer step.
-        if unknown or (unreleased and self._queue_capacity is None):
+        if released_group_ids != expected:
             raise ValueError(
                 "training claim release does not match current ownership: "
-                f"unknown={unknown!r}, unreleased={unreleased!r}"
+                f"unknown={sorted(released_group_ids - expected)!r}, "
+                f"unreleased={sorted(expected - released_group_ids)!r}"
             )
         for group_id in group_ids:
             del self._training_claims[group_id]
@@ -2251,15 +2277,7 @@ class TQReplayBuffer:
                 seen_sample_ids.add(sid)
 
         queue_state = state.get("queue_recycle")
-        # Unprefixed native digests predate queue-state binding.
-        if expected_manifest_digest.startswith(_QUEUE_MANIFEST_PREFIX):
-            if queue_state is None:
-                raise ValueError(
-                    "Native queue manifest digest requires queue_recycle state"
-                )
-            actual_digest = replay_manifest_digest(groups, queue_recycle=queue_state)
-        else:
-            actual_digest = replay_manifest_digest(groups)
+        actual_digest = replay_manifest_digest(groups, queue_recycle=queue_state)
         if state["manifest_digest"] != actual_digest:
             raise ValueError(
                 "Replay-buffer metadata digest does not match its contents"

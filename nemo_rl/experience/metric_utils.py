@@ -28,8 +28,6 @@ from nemo_rl.environments.nemo_gym_task import (
 
 # Fixed scalar buckets match the miles telemetry convention.
 _STALENESS_HISTOGRAM_MAX = 40
-ROLLOUT_CATEGORY_TAG = "rollout_category"
-READY_WEIGHT_VERSION_TAG = "ready_weight_version"
 
 
 def resolve_rollout_category(
@@ -183,14 +181,6 @@ def calculate_staleness_metrics(
             # "a%2Fb" still have distinct metric keys.
             prefix = f"staleness/category/{quote(category, safe='/')}"
             values = [train_weight_version - group_versions[g] for g in group_ids]
-            # Keep legacy aliases only for flat labels. A hierarchical alias
-            # for "math/total" would overwrite "math"'s canonical total keys.
-            if "/" not in category:
-                metrics.update(
-                    _summarize_staleness(
-                        values, prefix=prefix, include_buckets=include_buckets
-                    )
-                )
             metrics.update(
                 _summarize_staleness(
                     values, prefix=f"{prefix}/total", include_buckets=include_buckets

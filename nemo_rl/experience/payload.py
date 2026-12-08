@@ -34,12 +34,12 @@ from nemo_rl.data_plane.schema import (
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
     PROMPT_IDX_TAG,
+    ROLLOUT_CATEGORY_TAG,
     ROUTED_EXPERTS_FIELD,
     TRUNCATED,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.interfaces import PromptGroupRecord
-from nemo_rl.experience.metric_utils import ROLLOUT_CATEGORY_TAG
 
 VIOLATION_TAG_KEYS = (
     "num_invalid_tool_calls",

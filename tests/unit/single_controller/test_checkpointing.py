@@ -71,6 +71,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
+    QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
     WindowedSamplerConfig,
@@ -533,6 +534,9 @@ class _FakeDPClient:
         self.save_error = save_error
         self.sample_ids = list(sample_ids or [])
 
+    def put_samples(self, *, sample_ids, **kwargs) -> None:
+        self.sample_ids.extend(sample_ids)
+
     def list_sample_ids(self, partition_id: str) -> list[str]:
         if partition_id == _PARTITION_ID:
             return sorted(self.sample_ids)
@@ -866,6 +870,8 @@ class _FakeRolloutManager:
 class _FakeTQBuffer:
     """TQReplayBuffer stand-in for the SC save/restore integration tests."""
 
+    queue_recycle_enabled = False
+
     def __init__(
         self,
         metadata_state: Optional[dict[str, Any]] = None,
@@ -943,7 +949,9 @@ class _FakeTQBuffer:
     def training_owned_group_ids(self) -> set[str]:
         return {group["group_id"] for group in self.training_claims}
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int
+    ) -> None:
         claimed = {group["group_id"] for group in self.training_claims}
         assert len(group_ids) == len(set(group_ids))
         assert set(group_ids) == claimed
@@ -2142,6 +2150,59 @@ class TestFinalizerStateRelease:
 
 
 class TestPeriodicRolloutCheckpoint:
+    @pytest.mark.parametrize(
+        ("train", "dequeue"),
+        [(2, 1), (1, 0), (3, 2), (2, 2)],
+        ids=["prefetched", "past", "future", "bootstrap"],
+    )
+    def test_full_checkpoint_only_persists_next_prefetch(
+        self, tmp_path, train, dequeue
+    ):
+        actor = self._actor(tmp_path)
+        actor._sampler = QueueRecycleSampler(actor._buffer, max_staleness_versions=8)
+        actor._buffer.queue_recycle_enabled = True
+        actor._buffer.recycled_prompt_group_ids = set()
+        actor._trainer_version = 2
+        actor._train_steps = 2
+        meta = KVBatchMeta(
+            partition_id=_PARTITION_ID,
+            task_name=None,
+            sample_ids=["owned_g0"],
+            sequence_lengths=[1],
+            tags=[{"weight_version": 1, GROUP_ID_TAG: "owned"}],
+            extra_info={QUEUE_TRAIN_VERSION: train, QUEUE_DEQUEUE_VERSION: dequeue},
+        )
+        actor._buffer.training_claims = [
+            {
+                "group_id": "owned",
+                "meta": meta,
+                "start_weight": 1,
+                "end_weight": 1,
+                "target_step": None,
+            }
+        ]
+        actor._dp_client.sample_ids = list(meta.sample_ids)
+        attach_rollout_checkpointing(actor)
+        try:
+            save = actor._save_checkpoint(
+                {}, is_policy_training_step=True, is_final_checkpoint=False
+            )
+            if (train, dequeue) == (2, 1):
+                asyncio.run(save)
+                state = torch.load(
+                    tmp_path
+                    / "checkpoints"
+                    / "step_2"
+                    / REPLAY_BUFFER_METADATA_FILENAME,
+                    weights_only=False,
+                )
+                assert [g["group_id"] for g in state["groups"]] == ["owned"]
+            else:
+                with pytest.raises(RuntimeError, match="owns streamed training rows"):
+                    asyncio.run(save)
+        finally:
+            actor._checkpointer.shutdown()
+
     def test_release_timeout_retains_unpublished_files_and_stops_checkpointing(
         self, tmp_path: Path
     ) -> None:

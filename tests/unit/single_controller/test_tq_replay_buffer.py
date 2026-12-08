@@ -1344,7 +1344,7 @@ class TestReplayManifestDigest:
             _load(restored, state, expected_manifest_digest=expected_digest)
         assert restored.peek_recycled_prompt() is None
 
-    def test_reads_legacy_rows_only_recycle_manifest(self) -> None:
+    def test_rows_only_digest_rejects_an_unbound_retry_queue(self) -> None:
         state = _make_metadata_envelope([])
         state["queue_recycle"] = {
             "next_sequence": 1,
@@ -1354,8 +1354,9 @@ class TestReplayManifestDigest:
         }
         restored = _make_buffer(FakeDataPlaneClient())
         restored.enable_queue_recycle(1)
-        assert _load(restored, state) == 0
-        assert restored.peek_recycled_prompt().prompt_ref.sample_id == "7"
+        with pytest.raises(ValueError, match="digest"):
+            _load(restored, state)
+        assert restored.peek_recycled_prompt() is None
 
     def test_rejects_non_json_metadata_with_field_path(self):
         group = _make_group_entry("group-1", weight=1)
@@ -1389,6 +1390,29 @@ class TestReplayManifestDigest:
 
 
 class TestTQReplayBufferStateDict:
+    @pytest.mark.parametrize(
+        ("train", "dequeue"),
+        [(2, 1), (4, 3), (3, 3)],
+        ids=["same-step", "future-step", "bootstrap"],
+    )
+    def test_release_rejects_leftovers_outside_next_prefetch(self, train, dequeue):
+        buf = _make_buffer(FakeDataPlaneClient())
+        buf.enable_queue_recycle(1)
+        for group, train_at, dequeued_at in [
+            ("consumed", 2, 1),
+            ("leftover", train, dequeue),
+        ]:
+            buf.reserve(group_id=group, weight_version=1)
+            _run(buf.commit(group, _make_record(), 1, 1))
+            _run(
+                buf.claim_queue_group(
+                    group, train_version=train_at, dequeue_version=dequeued_at
+                )
+            )
+        with pytest.raises(ValueError, match="leftover"):
+            buf.release_training_claims(["consumed"], completed_version=2)
+        assert buf.training_owned_group_ids() == {"consumed", "leftover"}
+
     def test_queue_capacity_excludes_prefetched_claims_on_restore(self) -> None:
         async def exercise() -> None:
             dp = FakeDataPlaneClient()

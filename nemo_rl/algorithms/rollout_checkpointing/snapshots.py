@@ -55,8 +55,8 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneMutationCut,
     TQReplayGroupMetadata,
     TQReplayMetadataState,
+    is_queue_prefetch_for,
 )
-from nemo_rl.algorithms.async_utils.staleness_sampler import QueueRecycleSampler
 from nemo_rl.algorithms.metric_utils import (
     ROLLOUT_CHECKPOINT_ATTEMPT_DURATION_KEY,
     ROLLOUT_CHECKPOINT_ATTEMPT_OUTCOMES,
@@ -609,10 +609,13 @@ class RolloutSnapshotter(_UsesRolloutParts):
         data_plane_capture: CheckpointCapture | None = None
         if snapshot or self._master_config.checkpointing.save_data_plane:
             training_owned_groups = self._buffer.training_owned_replay_groups()
-            if (
-                training_owned_groups
-                and not snapshot
-                and not isinstance(self._sampler, QueueRecycleSampler)
+            progress = self._read_progress()
+            # A full save follows the version increment. Only the batch
+            # prefetched before that update can still own canonical rows.
+            if not snapshot and any(
+                not self._buffer.queue_recycle_enabled
+                or not is_queue_prefetch_for(group, progress.trainer_version)
+                for group in training_owned_groups
             ):
                 raise RuntimeError(
                     "full trainer checkpoint still owns streamed training rows: "
@@ -625,9 +628,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 )
             data_plane_metadata: dict[str, Any] = dict(
                 self._data_plane_checkpoint_metadata(
-                    train_steps=self._read_progress().train_steps,
-                    trainer_version=self._read_progress().trainer_version,
-                    current_epoch=self._read_progress().current_epoch,
+                    train_steps=progress.train_steps,
+                    trainer_version=progress.trainer_version,
+                    current_epoch=progress.current_epoch,
                     replay_metadata=replay_metadata,
                 )
             )
@@ -654,7 +657,7 @@ class RolloutSnapshotter(_UsesRolloutParts):
                     if replay_metadata is not None
                     else set()
                 )
-                if isinstance(self._sampler, QueueRecycleSampler):
+                if self._buffer.queue_recycle_enabled:
                     canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
                 phases["recovery_state"] = asyncio.to_thread(
                     build_rollout_recovery_state,

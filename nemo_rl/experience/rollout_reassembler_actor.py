@@ -80,7 +80,7 @@ class ReassemblyRequest:
     # Taskset or flat-agent attribution, persisted with sealed receipts.
     attribution_key: Optional[str] = None
 
-    # Optional for compatibility with requests created before category telemetry.
+    # A missing category tag counts toward the "unknown" group in staleness metrics.
     rollout_category: str | None = None
 
     @property

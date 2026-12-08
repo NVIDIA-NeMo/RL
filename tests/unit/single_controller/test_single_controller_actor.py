@@ -2537,6 +2537,8 @@ class _SequenceSampler(_EmptySampler):
 
 
 class _EmptyBuffer:
+    queue_recycle_enabled = False
+
     def __len__(self) -> int:
         return 0
 
@@ -2547,7 +2549,9 @@ class _EmptyBuffer:
     def training_owned_group_ids(self) -> set[str]:
         return set()
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int
+    ) -> None:
         assert not group_ids
 
 
@@ -3826,10 +3830,9 @@ def test_train_pump_logs_group_staleness_before_the_weight_update(
     assert metrics["staleness/total/num_groups"] == 2
     assert metrics["staleness/total/count_0"] == 1
     assert metrics["staleness/total/count_2"] == 1
-    assert metrics["staleness/category/ifbench/count_0"] == 1
-    assert metrics["staleness/category/ifbench/num_groups"] == 1
-    assert metrics["staleness/category/code/count_2"] == 1
-    assert metrics["staleness/category/code/num_groups"] == 1
+    assert metrics["staleness/category/ifbench/total/count_0"] == 1
+    assert metrics["staleness/category/ifbench/total/num_groups"] == 1
+    assert metrics["staleness/category/code/total/num_groups"] == 1
     assert metrics["staleness/pre_queue/count_0"] == 1
     assert metrics["staleness/pre_queue/count_1"] == 1
     assert metrics["staleness/in_queue/count_0"] == 1
@@ -5314,6 +5317,8 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
     ]
 
     class ClaimBuffer:
+        queue_recycle_enabled = False
+
         def __init__(self) -> None:
             self.meta_list: list[KVBatchMeta] = []
             self.target_step_list: list[int] = []
@@ -5338,7 +5343,9 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
         def training_owned_group_ids(self) -> set[str]:
             return set(self.owned)
 
-        def release_training_claims(self, group_ids: list[str]) -> None:
+        def release_training_claims(
+            self, group_ids: list[str], *, completed_version: int
+        ) -> None:
             assert set(group_ids) == self.owned
             assert "critic.finish_training" in calls
             self.owned.clear()

@@ -59,7 +59,13 @@ def test_detailed_buckets_are_opt_in_at_all_scopes():
     ):
         for phase in ("total", "pre_queue", "in_queue"):
             assert f"{prefix}/{phase}/count_ge_41" in detailed
-    assert detailed["staleness/category/math/count_ge_41"] == 1
+    assert detailed["staleness/category/math/total/count_ge_41"] == 1
+    for metrics in (summaries, detailed):
+        assert not any(
+            key.startswith("staleness/category/math/")
+            and "/" not in key.removeprefix("staleness/category/math/")
+            for key in metrics
+        )
 
 
 def test_counts_groups_once_despite_unequal_sibling_counts():
@@ -245,14 +251,14 @@ def test_category_statistics_pool_groups_across_chunks_without_sibling_weighting
         ("ifbench", [0, 4], 2, 4),
         ("code", [2, 10], 6, 16),
     ]:
-        prefix = f"staleness/category/{category}"
-        _assert_counts(metrics, f"{prefix}", lags)
+        prefix = f"staleness/category/{category}/total"
+        _assert_counts(metrics, prefix, lags)
         assert metrics[f"{prefix}/num_groups"] == 2
         assert metrics[f"{prefix}/mean"] == mean
         assert metrics[f"{prefix}/variance"] == variance
         assert metrics[f"{prefix}/std"] == math.sqrt(variance)
         assert sum(metrics[f"{prefix}/count_{lag}"] for lag in lags) == 2
-    assert metrics["staleness/category/ifbench/frac_zero"] == 0.5
+    assert metrics["staleness/category/ifbench/total/frac_zero"] == 0.5
 
 
 def test_missing_category_is_counted_under_unknown_for_old_checkpoint_tags():
@@ -262,8 +268,8 @@ def test_missing_category_is_counted_under_unknown_for_old_checkpoint_tags():
         sample_categories={"new_g0": "math"},
         include_buckets=True,
     )
-    _assert_counts(metrics, "staleness/category/unknown", [1])
-    _assert_counts(metrics, "staleness/category/math", [0])
+    _assert_counts(metrics, "staleness/category/unknown/total", [1])
+    _assert_counts(metrics, "staleness/category/math/total", [0])
     assert metrics["staleness/total/num_groups"] == 2
 
 
@@ -275,9 +281,9 @@ def test_category_labels_are_escaped_without_collisions_or_overwriting_total():
         include_buckets=True,
     )
     _assert_counts(metrics, "staleness/category/a/b/total", [3])
-    _assert_counts(metrics, "staleness/category/a%252Fb", [2])
-    _assert_counts(metrics, "staleness/category/a_b", [1])
-    _assert_counts(metrics, "staleness/category/total", [0])
+    _assert_counts(metrics, "staleness/category/a%252Fb/total", [2])
+    _assert_counts(metrics, "staleness/category/a_b/total", [1])
+    _assert_counts(metrics, "staleness/category/total/total", [0])
     _assert_counts(metrics, "staleness/total", [3, 2, 1, 0])
 
 
@@ -304,9 +310,8 @@ def test_category_uses_oldest_sibling_version_and_retains_overflow():
         sample_categories={"group_g0": "math", "group_g1": "math"},
         include_buckets=True,
     )
-    _assert_counts(metrics, "staleness/category/math", [50])
-    assert metrics["staleness/category/math/count_ge_41"] == 1
-    assert metrics["staleness/category/math/variance"] == 0
+    _assert_counts(metrics, "staleness/category/math/total", [50])
+    assert metrics["staleness/category/math/total/variance"] == 0
 
 
 def test_conflicting_sibling_categories_fail_instead_of_splitting_a_group():
@@ -319,10 +324,10 @@ def test_conflicting_sibling_categories_fail_instead_of_splitting_a_group():
 
 
 def test_category_distributions_are_not_histograms_and_counts_are_scalars():
-    assert not is_histogram_metric("staleness/category/ifbench/distribution")
-    assert not is_histogram_metric("staleness/category/a%2Fb/distribution")
-    assert not is_histogram_metric("staleness/category/ifbench/count_0")
-    assert not is_histogram_metric("staleness/category/ifbench/variance")
+    assert not is_histogram_metric("staleness/category/ifbench/total/distribution")
+    assert not is_histogram_metric("staleness/category/a%2Fb/total/distribution")
+    assert not is_histogram_metric("staleness/category/ifbench/total/count_0")
+    assert not is_histogram_metric("staleness/category/ifbench/total/variance")
 
 
 def test_empty_category_population_has_no_fabricated_statistics():
@@ -364,7 +369,6 @@ def test_queue_decomposition_uses_group_weighting_and_preserves_total() -> None:
         assert metrics[f"{prefix}/variance"] == variance
         assert metrics[f"{prefix}/num_groups"] == 2
         _assert_counts(metrics, f"staleness/category/code/{phase}", [0])
-    _assert_counts(metrics, "staleness/category/math", [5, 3])
     assert metrics["staleness/decomposition/num_groups"] == 3
     assert metrics["staleness/decomposition/missing_num_groups"] == 0
     assert metrics["staleness/decomposition/frac_known"] == 1

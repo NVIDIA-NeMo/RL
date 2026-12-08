@@ -386,7 +386,7 @@ All SC async-RL runtime knobs live under `async_rl:` in the master config. The m
 
 ### Sampler modes
 
-Pick a sampler with `sampler.name`. Each mode takes its own knobs, listed below — a knob from one mode has no effect under another:
+Pick a sampler with `sampler.name` and use the settings listed for that mode. `queue_recycle` rejects unknown settings, including `max_lookahead_versions` inherited from an `in_order` recipe.
 
 ![Sampler modes: same buffer, four different training batches](../assets/sc-sampler-modes.png)
 
@@ -423,7 +423,7 @@ The following examples show how to size the buffer for common sampler modes.
 
 Field definitions:
 
-- `max_buffered_rollouts` — hard cap on unconsumed rollout groups buffered in the data plane. Validated at setup against the gated sampler's required capacity; a value too small deadlocks the rollout pump, so setup raises instead of silently blocking. Sized from the widest window the run ever uses, so `warmup_lookahead_versions` rather than `max_lookahead_versions` when it is set.
+- `max_buffered_rollouts` — limits unconsumed groups in the data plane. For gated samplers, setup checks that the cap can hold the widest admission window, including `warmup_lookahead_versions` when set. For `queue_recycle`, the cap applies only to completed groups waiting in the FIFO. See [FIFO prompt recycling](#fifo-prompt-recycling) for sizing.
 - `min_groups_for_streaming_train` — minimum ready groups the trainer waits for before dispatching a chunk; the sampler may select more. Set to `num_prompts_per_step` for full-batch execution; lower for streaming. PPO streaming requires `ppo.ppo_epochs: 1`: value/policy/reference forwards, GAE and policy backward run per chunk, followed by one policy optimizer update and refit. Each critic epoch is one optimizer update over the same samples, assembled for `whole_batch` or replayed chunk by chunk for `split`. The minimum must be at least the setup-computed policy/value prompt-group multiple; static batching includes both training and inference microbatch sizes. Full-batch PPO also permits multiple policy epochs.
 - `max_groups_for_streaming_train` — optional ceiling on the prompt groups dispatched in one training chunk; `null` (the default) means no ceiling. Set it to bound the host memory one dispatch materializes: on a generation-bound run a full buffer otherwise hands the trainer a whole step's rows at once. It must be at least `min_groups_for_streaming_train`, so lower the floor too; a value at or above `num_prompts_per_step` has no effect. Below the step size, setup rejects a ceiling whose full chunk would not split evenly across the training ranks; this checks the full-cap chunk only, so a shorter chunk can still be unaligned. For streaming PPO, a floor close to the ceiling waits for a full chunk. It does not bound the data plane — consumed groups stay claimed until the step closes either way, so size `max_buffered_rollouts` as before — and each extra chunk costs a logprob pass, so take the largest ceiling that fits the memory budget. Check chunk sizes in the `train_pump: step ... chunk ...` and `closing on ... chunk(s)` logs.
 - `sampler.warmup_lookahead_versions` (PPO, `in_order` only) — lookahead used while `ppo.policy_training_start_step` critic warmup is in progress, shrinking back to `max_lookahead_versions` afterwards. The SC equivalent of `ppo.async_ppo.warmup_generation_lead_steps`.
@@ -436,6 +436,8 @@ Field definitions:
 
 Each training step reports one observation per selected prompt group, pooled across all chunks in the step. When sibling responses have different start versions, the oldest start version represents the group. The three lag measurements use policy versions.
 
+For lag per retained rollout, see `train/weight_version_lag_*`. A prompt with four retained responses contributes four observations to those metrics and one to `staleness/total/*`.
+
 | Measurement | Calculation |
 | --- | --- |
 | `total` | Trainer version before the optimizer update minus the group's rollout start version |
@@ -443,6 +445,8 @@ Each training step reports one observation per selected prompt group, pooled acr
 | `in_queue` | Trainer version before the optimizer update minus the version when the group became selectable |
 
 For start, ready, and train versions of 10, 12, and 15, the three lags are 5, 2, and 3. Find the summaries at `staleness/<measurement>/<statistic>` and `staleness/category/<category>/<measurement>/<statistic>`. An older checkpoint may lack the ready version. Such groups contribute to total lag, and `staleness/decomposition/frac_known` reports the fraction that also contributes to the other two measurements.
+
+Materialized NeMo-Gym tasks use `task_id.taskset` as their category. Other prompts use the first nonempty value among `task_source`, `agent_ref.name`, `attribution_key`, and the task name, falling back to `unknown`. Flat Gym rows without a `task_source` therefore share a category when they share an agent.
 
 Set `async_rl.log_staleness_buckets: true` to add scalar counts `count_0` through `count_40` and `count_ge_41` to each distribution. The default logs summaries and group counts. For each distribution with buckets enabled, the counts sum to its `num_groups`.
 
@@ -470,6 +474,8 @@ checkpointing:
 ```
 
 The sampler examines completed groups in FIFO order. With the bound above, a gap of 7 at dequeue admits the group. A gap of 8 sends its original prompt back for generation. Prefetch can admit the next batch before the current update finishes, so a group admitted at a gap of 7 can train at a gap of 8. `train/queue_recycle/recycled_groups` counts recycling events since the last report and `train/queue_recycle/pending_prompts` measures prompts awaiting regeneration.
+
+When sizing replay storage, allow for up to `max_buffered_rollouts + 2 × num_prompts_per_step` completed groups. A group frees its FIFO slot at dequeue, while its rows can remain in the data plane for the current training batch or the prefetched next batch.
 
 With data-plane checkpointing, completed groups retain their queue order, selected groups retain their batch assignments, and pending prompts retain their source dataset identity. Unfinished rollouts run again after resume and may finish in a different order.
 

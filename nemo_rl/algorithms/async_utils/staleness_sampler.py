@@ -543,14 +543,12 @@ class QueueRecycleSampler(WindowedSampler):
         buffer: TQReplayBuffer,
         *,
         max_staleness_versions: int,
-        min_groups_for_streaming_train: Optional[int] = None,
     ) -> None:
         if max_staleness_versions < 1:
             raise ValueError("queue_recycle requires max_staleness_versions >= 1")
         super().__init__(
             buffer,
             max_staleness_versions=max_staleness_versions,
-            min_groups_for_streaming_train=min_groups_for_streaming_train,
         )
         self._prefetch_task: Optional[asyncio.Task[None]] = None
         self._recycled_groups = 0
@@ -609,6 +607,10 @@ class QueueRecycleSampler(WindowedSampler):
         ]
         return meta, len(groups)
 
+    def admits_dequeue_gap(self, gap: int) -> bool:
+        """Check a group's age at the dequeue version used to admit its batch."""
+        return 0 <= gap < self.max_staleness_versions
+
     async def _drain(
         self, *, dequeue_version: int, train_version: int, num_groups: int
     ) -> None:
@@ -637,7 +639,7 @@ class QueueRecycleSampler(WindowedSampler):
             gap = dequeue_version - self._buffer.start_weight_list[idx]
             if gap < 0:
                 raise RuntimeError("Completed group is newer than the dequeue clock")
-            if gap >= self.max_staleness_versions:
+            if not self.admits_dequeue_gap(gap):
                 await self._buffer.recycle_queue_group(group_id)
                 self._recycled_groups += 1
                 continue
@@ -672,6 +674,7 @@ class QueueRecycleSampler(WindowedSampler):
             self._prefetch_task = None
 
     def drain_metrics(self) -> dict[str, float]:
+        """Return and reset recycle events, alongside the current pending-prompt count."""
         metrics = {
             "queue_recycle/recycled_groups": float(self._recycled_groups),
             "queue_recycle/pending_prompts": float(
@@ -1054,6 +1057,8 @@ def required_buffer_capacity_for_config(
     min_groups_for_streaming_train: int,
 ) -> Optional[int]:
     """Return a sampler config's required capacity without constructing it."""
+    if sampler_uses_queue_recycling(cfg):
+        return 1
     if isinstance(cfg, ReadyFirstSamplerConfig):
         return _gated_required_buffer_capacity(
             groups_per_step,
@@ -1069,8 +1074,6 @@ def required_buffer_capacity_for_config(
             groups_per_step,
             gate_window=cfg.peak_lookahead_versions,
         )
-    if isinstance(cfg, QueueRecycleSamplerConfig):
-        return 1
     if isinstance(cfg, WindowedSamplerConfig):
         return min_groups_for_streaming_train
     return None
@@ -1246,7 +1249,6 @@ def create_sampler(
         sampler = sampler_cls(
             buffer,
             max_staleness_versions=cfg.max_staleness_versions,
-            min_groups_for_streaming_train=min_groups_for_streaming_train,
         )
     elif isinstance(cfg, ReadyFirstSamplerConfig):
         sampler = sampler_cls(

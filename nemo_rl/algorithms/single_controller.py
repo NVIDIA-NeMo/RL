@@ -181,7 +181,7 @@ from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import (
 )
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.checkpoint import checkpoint_io
-from nemo_rl.data_plane.grouping import prompt_group_ids
+from nemo_rl.data_plane.grouping import prompt_group_ids, row_owner_group_ids
 from nemo_rl.data_plane.mooncake_storage_unit import stop_storage_units
 from nemo_rl.data_plane.observability import (
     backend_health_metrics,
@@ -191,6 +191,8 @@ from nemo_rl.data_plane.observability import (
 from nemo_rl.data_plane.schema import (
     DP_CALIB_INPUT_FIELDS,
     DP_VALUE_TRAIN_FIELDS,
+    READY_WEIGHT_VERSION_TAG,
+    ROLLOUT_CATEGORY_TAG,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTER_EXCLUDED_ROWS,
@@ -204,11 +206,7 @@ from nemo_rl.environments.checkpointing.interfaces import (
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
-from nemo_rl.experience.metric_utils import (
-    READY_WEIGHT_VERSION_TAG,
-    ROLLOUT_CATEGORY_TAG,
-    calculate_staleness_metrics,
-)
+from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
@@ -347,11 +345,7 @@ def _selected_group_staleness_metrics(
     group_ids: dict[str, str] = {}
     for meta in metas:
         tags = meta.tags or []
-        owners = (
-            [tag["dispatch_group_id"] for tag in tags]
-            if has_logical_owners(meta)
-            else row_group_ids(meta)
-        )
+        owners = row_owner_group_ids(meta)
         for sample_id, tag, group_id in zip(meta.sample_ids, tags, owners, strict=True):
             versions.append((sample_id, tag["weight_version"]))
             categories[sample_id] = tag.get(ROLLOUT_CATEGORY_TAG)
@@ -1962,11 +1956,10 @@ class SingleControllerActor:
             async with source_lock:
                 recycled = self._buffer.peek_recycled_prompt()
                 if recycled is not None:
-                    # commit publishes before the rollout manager releases its
-                    # unfinished ledger row. Let that transition finish before
-                    # replacing the durable retry owner with a new reservation.
+                    # Wait for the original ledger owner to close before reserving
+                    # the retry under a new group ID.
                     while recycled.group_id in self._rollout_manager.recovery_ledger:
-                        await asyncio.sleep(0)
+                        await asyncio.sleep(0.005)
                     prompt = await self._rollout_restorer.load_recycled_prompt(recycled)
                     async with self._data_plane_checkpoint_barrier.mutation(
                         "prompt_reservations"
@@ -3232,7 +3225,7 @@ class SingleControllerActor:
                         )
                         if train_meta is not None:
                             selected_group_ids = prompt_group_ids(train_meta)
-                            if isinstance(self._sampler, QueueRecycleSampler):
+                            if self._buffer.queue_recycle_enabled:
                                 if (
                                     not set(selected_group_ids)
                                     <= training_claim_ids_after
@@ -3750,6 +3743,12 @@ class SingleControllerActor:
                     raise ValueError(
                         "Forest optimizer step requires complete retained logical groups"
                     )
+                queue_recycle_metrics = {}
+                if isinstance(self._sampler, QueueRecycleSampler):
+                    # Keep rollout snapshots available while waiting for the next batch.
+                    with self._timer.time("queue_prefetch_wait"):
+                        await self._sampler.finish_prefetch()
+                    queue_recycle_metrics = self._sampler.drain_metrics()
                 if skipped_step:
                     if step_open:
                         await asyncio.to_thread(self._trainer.abort_train_step)
@@ -3923,7 +3922,10 @@ class SingleControllerActor:
                     "sample_clears"
                 ) as cut:
                     await self._cleanup_consumed_metas_unlocked(cut, consumed_metas)
-                    self._buffer.release_training_claims(consumed_training_claim_ids)
+                    self._buffer.release_training_claims(
+                        consumed_training_claim_ids,
+                        completed_version=version_during_step,
+                    )
                     # Same cut as the claim release: a snapshot between them would
                     # re-persist groups whose prefixes are gone.
                     if self._privilege_store is not None:
@@ -3935,7 +3937,7 @@ class SingleControllerActor:
                         self._rollout_runtime.finalizer_rewards_by_group.pop(
                             group_id, None
                         )
-                if not isinstance(self._sampler, QueueRecycleSampler):
+                if not self._buffer.queue_recycle_enabled:
                     for _ in range(consumed_group_count):
                         self._buffer_capacity.release()
                 step_metrics.update(
@@ -4032,10 +4034,7 @@ class SingleControllerActor:
                 if self._teacher_coordinator is not None:
                     step_metrics.update(self._teacher_coordinator.drain_metrics())
 
-                if isinstance(self._sampler, QueueRecycleSampler):
-                    with self._timer.time("queue_prefetch_wait"):
-                        await self._sampler.finish_prefetch()
-                    step_metrics.update(self._sampler.drain_metrics())
+                step_metrics.update(queue_recycle_metrics)
 
                 if self._train_data_dump is not None:
                     with self._timer.time("train_data_dump"):

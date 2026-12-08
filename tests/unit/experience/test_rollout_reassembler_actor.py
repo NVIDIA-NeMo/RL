@@ -128,8 +128,8 @@ def test_finalize_forwards_loss_multiplier_and_category_to_reassembler() -> None
     )
 
 
+@pytest.mark.nemo_gym
 def test_finalizer_publishes_category_even_for_masked_placeholders(monkeypatch) -> None:
-    pytest.importorskip("nemo_gym.token_id_capture.staging")
     finalizer = RolloutReassembler(
         object(),
         partition_id="canonical",
