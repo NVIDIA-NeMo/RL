@@ -90,6 +90,14 @@ class SDPOLossConfig(BaseModel, extra="allow"):
     #   zero_outside_topk is ignored in this mode — the bucket replaces the
     #   tail correction.
     tail_mode: str = "legacy"
+    # How per-token losses are averaged over a mini-batch.
+    # "token-mean": one mean over all response tokens of the mini-batch, so a
+    #   long response weighs more than a short one.
+    # "seq-mean-token-mean": token mean per rollout, then the mean over the
+    #   valid rollouts of the mini-batch (rollouts without a teacher count as
+    #   zero). This is what the reference implementation computes with its
+    #   micro-batch of one rollout.
+    loss_agg_mode: str = "token-mean"
 
 
 class SDPOLossDataDict(TypedDict):
@@ -148,7 +156,13 @@ class SDPOLossFn(LossFunction):
             cfg.rollout_importance_sampling_clip
         )
         self.tail_mode: str = cfg.tail_mode
+        self.loss_agg_mode: str = cfg.loss_agg_mode
 
+        if self.loss_agg_mode not in {"token-mean", "seq-mean-token-mean"}:
+            raise ValueError(
+                "SDPOLossFn: loss_agg_mode must be 'token-mean' or "
+                f"'seq-mean-token-mean', got {self.loss_agg_mode!r}"
+            )
         if self.tail_mode not in {"legacy", "k_plus_one"}:
             raise ValueError(
                 f"SDPOLossFn: tail_mode must be 'legacy' or 'k_plus_one', got {self.tail_mode!r}"
@@ -362,11 +376,18 @@ class SDPOLossFn(LossFunction):
             token_mask * sdpo_mask.unsqueeze(-1).float() * sample_mask.unsqueeze(-1)
         )
 
-        loss = masked_mean(
-            per_token_kl,
-            effective_mask,
-            global_normalization_factor=global_valid_toks,
-        )
+        if self.loss_agg_mode == "seq-mean-token-mean":
+            per_seq_tokens = effective_mask.sum(dim=-1)
+            per_seq_loss = (per_token_kl * effective_mask).sum(
+                dim=-1
+            ) / per_seq_tokens.clamp(min=1.0)
+            loss = per_seq_loss.sum() / (global_valid_seqs + 1e-8)
+        else:
+            loss = masked_mean(
+                per_token_kl,
+                effective_mask,
+                global_normalization_factor=global_valid_toks,
+            )
 
         # Token-averaged diagnostics are logged as additive numerator /
         # denominator pairs ("<name>/num", "<name>/den"). The policy worker sums

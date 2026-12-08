@@ -112,15 +112,11 @@ def _build_functional_harness(
         import json, sys, traceback
         try:
             # LCB LeetCode tests pass each function argument as a JSON value on
-            # its own line, e.g. "[6,8]\\n5" -> args = [[6,8], 5].
-            # Fall back to spreading a single top-level list (some tests use a
-            # bare JSON list "[2, 3]" to mean args=(2, 3)).
+            # its own line, e.g. "[6,8]\\n5" -> args = [[6,8], 5]. A single line
+            # is a single argument, also when it is a list ("[3,0,-3]" ->
+            # args = [[3,0,-3]]), as in the reference harness.
             raw_in = sys.stdin.read()
-            parsed = [json.loads(line) for line in raw_in.splitlines() if line.strip()]
-            if len(parsed) == 1 and isinstance(parsed[0], list):
-                args = parsed[0]
-            else:
-                args = parsed
+            args = [json.loads(line) for line in raw_in.splitlines() if line.strip()]
             try:
                 target = Solution().{function_name}
             except NameError:

@@ -5,8 +5,9 @@
 #   - 131 LCB problems released Feb-May 2025
 #   - Training reward from a random 50% of each problem's private tests;
 #     validation on all private tests
-#   - Teacher conditions on a successful peer rollout and, for failed
-#     rollouts, the runtime/test feedback (feedback_source: combined)
+#   - Teacher conditions on another successful rollout of the same group, or
+#     on the runtime/test feedback when the group has none (the settings of
+#     the reference implementation, github.com/lasgroup/SDPO)
 
 sdpo:
   num_prompts_per_step: 32           # paper Table 12: question batch size 32
@@ -14,7 +15,7 @@ sdpo:
   max_rollout_turns: 1
   max_num_epochs: 100                # epochs over the 131-problem set
   max_num_steps: 90                  # paper trains ~80-90 steps
-  val_period: 10
+  val_period: 5                    # validation every 5 steps, as in the reference run
   val_at_start: true             # step-0 baseline: measures the base model on this harness before any update
   val_at_end: true
   max_val_samples: 131
@@ -30,6 +31,10 @@ sdpo:
   topk_source: "student"             # paper §2.2: top-K indices from the STUDENT forward, teacher gathered at those indices ("teacher" = legacy teacher-selected top-k; Automodel backend only)
   remove_thinking_from_demo: true    # strip <think>...</think> from peer demos so {solution} slot stays content-only
   feedback_source: "combined"        # paper Table 2: peer-rollout demo + env feedback
+  dont_reprompt_on_self_success: true       # reference default: a rollout never gets its own response as the demo
+  env_feedback_only_without_solution: true  # reference default: env feedback only when the group has no successful rollout
+  shuffle_rollouts_across_prompts: true     # each update mixes rollouts of several questions (reference balance_batch)
+  refresh_teacher_every_update: true        # recompute student top-k and teacher targets before every update (reference behaviour; slower)
   log_sample_every_n_steps: 1        # dump one fail + one pass per step (stdout + W&B Table)
   log_sample_max_chars: 8000         # raise for inspection so it doesn't trail behind env's 12K max_feedback_chars
 
@@ -40,6 +45,7 @@ loss_fn:
   zero_outside_topk: true            # ignored when tail_mode="k_plus_one" (the bucket replaces the tail correction)
   tail_mode: "k_plus_one"            # paper A.3 / ref core_algos: append log(1-sum p) remainder buckets to BOTH true-log-prob distributions; KL over K+1 categories ("legacy" = old teacher-renormalize + -100 tail)
   rollout_importance_sampling_clip: 2  # paper Table 12 (Section 4): truncated IS over rollout prefixes, needed with mini-batch (off-policy) updates
+  loss_agg_mode: "seq-mean-token-mean" # reference: token mean per rollout, then mean over the mini-batch's rollouts
   reference_policy_kl_penalty: 0.00  # additive student-side anchor to the frozen-init policy (grad-carrying since 53d01e7c); complements sdpo.teacher_regularization, which anchors the TARGET
   reference_policy_kl_type: "k3"
 
@@ -272,9 +278,11 @@ data:
   use_multiple_dataloader: false
   train:
     dataset_name: livecodebench_v6
+    starter_code_prompt: "signature"   # plain function signature, as in the reference dataset ("starter_code": the full starter code block)
     split: "train"
   validation:
     dataset_name: livecodebench_v6
+    starter_code_prompt: "signature"   # plain function signature, as in the reference dataset ("starter_code": the full starter code block)
     split: "validation"
   default:
     prompt_file: null

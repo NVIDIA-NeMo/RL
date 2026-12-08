@@ -39,6 +39,10 @@ sdpo:
   topk_source: "student"             # paper §2.2: top-K indices from the STUDENT forward, teacher gathered at those indices ("teacher" = legacy teacher-selected top-k; Automodel backend only). Pair with tail_mode k_plus_one — at K=20 student-topk + legacy tail underperformed in the A/B
   remove_thinking_from_demo: true    # strip <think>...</think> from peer demos so {solution} slot stays content-only
   feedback_source: "combined"        # paper Table 2: peer-rollout demo + env feedback
+  dont_reprompt_on_self_success: true       # reference default: a rollout never gets its own response as the demo
+  env_feedback_only_without_solution: true  # reference default: env feedback only when the group has no successful rollout
+  shuffle_rollouts_across_prompts: false    # true: each update mixes rollouts of several questions (reference balance_batch)
+  refresh_teacher_every_update: false       # true: recompute student top-k and teacher targets before every update (reference behaviour; slower)
   log_sample_every_n_steps: 1        # dump one fail + one pass per step (stdout + W&B Table)
   log_sample_max_chars: 8000         # raise for inspection so it doesn't trail behind env's 12K max_feedback_chars
   # GRPO advantage estimator for the hybrid's policy-gradient term.
@@ -62,6 +66,7 @@ loss_fn:
     zero_outside_topk: true          # ignored when tail_mode="k_plus_one" (the bucket replaces the tail correction)
     tail_mode: "k_plus_one"          # paper A.3 / ref core_algos: log(1-sum p) remainder buckets on BOTH true-log-prob distributions
     rollout_importance_sampling_clip: 2  # paper Table 12: required with mini-batch (off-policy) updates — pairs with train_global_batch_size: 8
+    loss_agg_mode: "seq-mean-token-mean" # reference: token mean per rollout, then mean over the mini-batch's rollouts
     reference_policy_kl_penalty: 0.0 # student-side ref-KL off (not in paper Table 12); the teacher anchor is sdpo.teacher_regularization
     reference_policy_kl_type: "k3"
   grpo:
@@ -316,9 +321,11 @@ data:
   use_multiple_dataloader: false
   train:
     dataset_name: livecodebench_v6
+    starter_code_prompt: "starter_code"   # "signature": plain function signature only, as in the reference dataset
     split: "train"
   validation:
     dataset_name: livecodebench_v6
+    starter_code_prompt: "starter_code"   # "signature": plain function signature only, as in the reference dataset
     split: "validation"
   default:
     prompt_file: null

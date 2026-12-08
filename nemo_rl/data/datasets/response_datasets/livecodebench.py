@@ -28,6 +28,7 @@ import base64
 import json
 import pickle
 import random
+import re
 import zlib
 from datetime import date
 from typing import Any
@@ -138,14 +139,33 @@ _CODE_PROMPT_PREAMBLE = (
 )
 
 
-def _build_user_prompt(question: str, starter_code: str | None) -> str:
+def _parse_signature(starter_code: str) -> str:
+    """The starter code's method signature as a plain function (no ``self``).
+
+    Matches the prompts of the reference dataset (lasgroup/SDPO
+    datasets/lcb_v6), e.g. ``def maxDifference(s: str) -> int:``.
+    """
+    signature = "def " + starter_code.split("def ")[1].split("Input\n")[0].strip()
+    return re.sub(r"\(\s*self\s*,?\s*", "(", signature, count=1)
+
+
+def _build_user_prompt(
+    question: str, starter_code: str | None, starter_code_prompt: str = "starter_code"
+) -> str:
     parts = [_CODE_PROMPT_PREAMBLE, question.strip()]
-    # Kept beyond the reference prompt: our functional harness calls
-    # Solution().<method>, so LeetCode-style problems need the signature.
     if starter_code and starter_code.strip():
-        parts.append(
-            f"Use the following starter code:\n\n```python\n{starter_code.strip()}\n```"
-        )
+        if starter_code_prompt == "signature":
+            # Reference prompt (lasgroup/SDPO data/utils/livecodebench.py):
+            # only the method signature, without the `class Solution` wrapper.
+            # The harness accepts a bare function as well as Solution().<method>.
+            parts.append(
+                "Your solution should have the following signature: "
+                f"```python\n{_parse_signature(starter_code)}\n```"
+            )
+        else:
+            parts.append(
+                f"Use the following starter code:\n\n```python\n{starter_code.strip()}\n```"
+            )
     return "\n\n".join(parts)
 
 
@@ -159,6 +179,10 @@ class LiveCodeBenchDataset(RawDataset):
             to e.g. "release_latest" to get a newer LCB cut and re-filter on
             contest_date.
         test_split_seed: Seed used when choosing each problem's training half.
+        starter_code_prompt: How LeetCode-style problems show their interface.
+            "starter_code" (default) gives the full `class Solution` starter
+            code; "signature" gives only the method signature, as the SDPO
+            reference implementation does.
     """
 
     def __init__(
@@ -166,8 +190,14 @@ class LiveCodeBenchDataset(RawDataset):
         split: str = "train",
         version_tag: str = "release_v6",
         test_split_seed: int = 42,
+        starter_code_prompt: str = "starter_code",
         **kwargs,
     ) -> None:
+        if starter_code_prompt not in ("starter_code", "signature"):
+            raise ValueError(
+                "starter_code_prompt must be 'starter_code' or 'signature', "
+                f"got {starter_code_prompt!r}"
+            )
         self.task_name = "livecodebench_v6"
         self.split = split
 
@@ -210,7 +240,9 @@ class LiveCodeBenchDataset(RawDataset):
             }
 
             user_prompt = _build_user_prompt(
-                row.get("question_content") or "", row.get("starter_code") or ""
+                row.get("question_content") or "",
+                row.get("starter_code") or "",
+                starter_code_prompt,
             )
             records.append(
                 {
@@ -239,8 +271,6 @@ def _infer_function_name(starter_code: str) -> str | None:
     ``class Solution:\n    def methodName(self, ...)``; we want ``methodName``.
     Returns None for stdin-style problems (empty/non-class starter).
     """
-    import re
-
     if not starter_code:
         return None
     m = re.search(r"def\s+(\w+)\s*\(", starter_code)

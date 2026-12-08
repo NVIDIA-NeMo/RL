@@ -201,6 +201,98 @@ def test_combined_mode_falls_back_to_env_only_when_no_peer():
     assert "Correct solution" not in rendered  # no peer demo available
 
 
+def test_only_success_in_group_gets_no_teacher_by_default():
+    """A rollout is not shown its own response (reference dont_reprompt_on_self_success)."""
+    msg_logs = [
+        _make_msg_log("solve this", "ONLY_GOOD"),
+        _make_msg_log("solve this", "BAD", env_feedback="ERR"),
+    ]
+    rewards = torch.tensor([1.0, 0.0])
+
+    _, sdpo_mask = build_sdpo_teacher_data(
+        message_logs=msg_logs,
+        rewards=rewards,
+        num_generations=2,
+        tokenizer=_StubTokenizer(),
+        success_reward_threshold=1.0,
+        feedback_source="combined",
+    )
+    assert sdpo_mask.tolist() == [False, True]
+
+    _, sdpo_mask = build_sdpo_teacher_data(
+        message_logs=msg_logs,
+        rewards=rewards,
+        num_generations=2,
+        tokenizer=_StubTokenizer(),
+        success_reward_threshold=1.0,
+        feedback_source="combined",
+        dont_reprompt_on_self_success=False,
+    )
+    assert sdpo_mask.tolist() == [True, True]
+
+
+def test_success_gets_another_rollouts_response_as_demo():
+    msg_logs = [
+        _make_msg_log("solve this", "GOOD_A"),
+        _make_msg_log("solve this", "GOOD_B"),
+    ]
+    rewards = torch.tensor([1.0, 1.0])
+
+    tokenizer = _StubTokenizer()
+    build_sdpo_teacher_data(
+        message_logs=msg_logs,
+        rewards=rewards,
+        num_generations=2,
+        tokenizer=tokenizer,
+        success_reward_threshold=1.0,
+        feedback_source="peer_rollout",
+    )
+    # The last rendered teacher is for sample 1: it sees sample 0's response.
+    rendered = tokenizer.last_rendered[0]["content"]
+    assert "GOOD_A" in rendered
+    assert "GOOD_B" not in rendered
+
+
+def test_env_feedback_only_without_solution():
+    """Failed rollout with a successful peer: solution alone, no env output."""
+    msg_logs = [
+        _make_msg_log("solve this", "PEER_GOOD"),
+        _make_msg_log("solve this", "BAD", env_feedback="ENV_ERROR_DETAIL"),
+    ]
+    rewards = torch.tensor([1.0, 0.0])
+
+    tokenizer = _StubTokenizer()
+    build_sdpo_teacher_data(
+        message_logs=msg_logs,
+        rewards=rewards,
+        num_generations=2,
+        tokenizer=tokenizer,
+        success_reward_threshold=1.0,
+        feedback_source="combined",
+        env_feedback_only_without_solution=True,
+    )
+    rendered = tokenizer.last_rendered[0]["content"]
+    assert "PEER_GOOD" in rendered
+    assert "ENV_ERROR_DETAIL" not in rendered
+
+    # No solution in the group: the env output is still used.
+    tokenizer = _StubTokenizer()
+    _, sdpo_mask = build_sdpo_teacher_data(
+        message_logs=[
+            _make_msg_log("solve this", "BAD1", env_feedback="ERR1"),
+            _make_msg_log("solve this", "BAD2", env_feedback="ERR2"),
+        ],
+        rewards=torch.tensor([0.0, 0.0]),
+        num_generations=2,
+        tokenizer=tokenizer,
+        success_reward_threshold=1.0,
+        feedback_source="combined",
+        env_feedback_only_without_solution=True,
+    )
+    assert sdpo_mask.tolist() == [True, True]
+    assert "ERR2" in tokenizer.last_rendered[0]["content"]
+
+
 def test_env_feedback_mode_skips_successes():
     """Regression: env_feedback mode only signals on failures."""
     msg_logs = [
@@ -308,7 +400,9 @@ def test_pre_rendered_prompt_is_not_chat_templated_twice():
         reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
     )
 
-    assert sdpo_mask.tolist() == [True, True]
+    # The failed rollout gets the peer's solution; the only success gets no
+    # teacher (it is not shown its own response).
+    assert sdpo_mask.tolist() == [True, False]
     expected = (
         "<|im_start|>system\nbe brief<|im_end|>\n"
         "<|im_start|>user\nWhat is 2+2?\n\nCorrect solution:\n\nfour<|im_end|>\n"
@@ -335,7 +429,7 @@ def test_raw_prompt_still_goes_through_chat_template():
         success_reward_threshold=1.0,
         reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
     )
-    assert sdpo_mask.tolist() == [True, True]
+    assert sdpo_mask.tolist() == [True, False]
     assert _teacher_prompt_text(teacher_data, 0) == (
         "<|im_start|>user\nWhat is 2+2?\n\nCorrect solution:\n\nfour<|im_end|>\n"
         "<|im_start|>assistant\n"
@@ -596,6 +690,8 @@ def test_teacher_longer_than_max_total_sequence_length_gets_no_signal():
         tokenizer=tok,
         success_reward_threshold=1.0,
         reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
+        # Give the successful rollout a teacher too, so both lengths are checked.
+        dont_reprompt_on_self_success=False,
     )
 
     teacher_data, sdpo_mask = build_sdpo_teacher_data(

@@ -78,19 +78,23 @@ Main `sdpo.*` keys:
 |---|---|
 | `success_reward_threshold` | Reward at or above which a rollout counts as solved. |
 | `feedback_source` | `peer_rollout` (default), `env_feedback` or `combined`. |
+| `dont_reprompt_on_self_success` | `true` (default): a rollout never gets its own response as the solution; a group's only success gets no teacher. |
+| `env_feedback_only_without_solution` | With `combined`: `true` gives a failed rollout the environment output only when its group has no solution (reference implementation). `false` (default) gives both. |
+| `shuffle_rollouts_across_prompts` | `true` shuffles the step's rollouts before they are split into mini-batches, so each update mixes several questions. `false` (default) keeps one question per update. |
+| `refresh_teacher_every_update` | `true` recomputes the student top-K indices and the teacher targets before every optimizer update, from the weights at that point. `false` (default) computes them once per rollout step. |
 | `topk_logits_k`, `topk_source` | K, and whether the ids come from the `teacher` (default) or the `student` (paper). |
 | `teacher_regularization`, `teacher_mix_coef` | `none` (default) or `trust_region`, and the weight of the current policy in the mix (paper: 0.01). |
 | `max_reprompt_len` | Token limit of the teacher prompt. |
 
-Main `loss_fn.*` keys: `kl_type` (`reverse`, `forward`, `js`, `mixed`), `tail_mode` (`legacy` or `k_plus_one`), `rollout_importance_sampling_clip`, `reference_policy_kl_penalty`.
+Main `loss_fn.*` keys: `kl_type` (`reverse`, `forward`, `js`, `mixed`), `tail_mode` (`legacy` or `k_plus_one`), `rollout_importance_sampling_clip`, `reference_policy_kl_penalty`, `loss_agg_mode` (`token-mean`, or `seq-mean-token-mean` as in the reference implementation: token mean per rollout, then mean over the mini-batch).
 
 ## Differences From the Paper
 
 - The EMA teacher is not implemented. The trust-region teacher is used instead.
 - The trust-region teacher uses the policy weights from the start of the rollout step, and its mixed log-probs are not renormalized. Both effects vanish as `teacher_mix_coef` goes to 0.
 - The hybrid mixes the two losses, not the two advantages. The expected gradient is the same apart from PPO clipping.
-- With `feedback_source: "combined"`, a failed rollout that has a successful peer gets both the solution and the environment output. The paper uses the environment output only when no solution exists.
-- The first successful rollout of a group is given its own response as the solution. The reference implementation excludes it.
+- The teacher's logits and the student's top-K ids are computed once per rollout step. The reference implementation recomputes them at every mini-batch.
+- One mini-batch holds the 8 rollouts of one question. In the reference implementation it holds 2 rollouts of each of 4 questions.
 
 ## Tests
 

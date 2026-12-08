@@ -189,6 +189,28 @@ class SDPOConfig(TypedDict):
         str
     ]  # placeholders: {prompt}, {solution}, {environment_output}
     combined_success_template: NotRequired[str]  # placeholders: {prompt}, {solution}
+    # True (default; reference `dont_reprompt_on_self_success`): a successful
+    # rollout is never shown its own response as the demonstration. It gets
+    # another successful rollout of its group, or no teacher when it is the
+    # only success. A teacher that sees the rollout's own answer copies it,
+    # which only sharpens the student onto its own sample.
+    dont_reprompt_on_self_success: NotRequired[bool]
+    # "combined" mode only. True (reference
+    # `environment_feedback_only_without_solution`): a failed rollout gets the
+    # environment output only when its group has no successful rollout;
+    # otherwise the teacher sees the solution alone. False (default): solution
+    # and environment output together (the paper's template text).
+    env_feedback_only_without_solution: NotRequired[bool]
+    # True: shuffle the step's rollouts before they are split into
+    # mini-batches, so each optimizer update mixes rollouts of several
+    # questions (the reference implementation's balance_batch has this
+    # effect). False (default): each update holds the rollouts of one question.
+    shuffle_rollouts_across_prompts: NotRequired[bool]
+    # True: recompute the student top-k indices and the teacher targets before
+    # every optimizer update, from the weights at that point (the reference
+    # implementation runs the teacher forward inside each update). False
+    # (default): compute them once per rollout step, before the first update.
+    refresh_teacher_every_update: NotRequired[bool]
     # Trust-region anchor to the frozen-init policy: adds
     # beta * KL(student || ref) to the loss summed over response positions.
     # 0 disables (no ref-policy forward pass; ref model is not initialized).
@@ -259,8 +281,31 @@ def _extract_last_assistant_content(msg_log: list) -> str:
     return ""
 
 
-def _render_teacher_prompt_for_logging(
-    msg_log: list,
+def _find_peer_demo(
+    group_logs: list,
+    success_indices: list[int],
+    sample_index: int,
+    dont_reprompt_on_self_success: bool,
+    remove_thinking_from_demo: bool,
+) -> Optional[str]:
+    """Response of the first successful rollout in the group usable as a demo.
+
+    ``success_indices`` and ``sample_index`` are positions within the group.
+    With ``dont_reprompt_on_self_success`` the rollout's own response is
+    skipped, so a group's only success gets no demonstration.
+    """
+    for demo_idx in success_indices:
+        if dont_reprompt_on_self_success and demo_idx == sample_index:
+            continue
+        for m in reversed(group_logs[demo_idx]):
+            if m["role"] == "assistant":
+                demo = str(m.get("content", ""))
+                return _strip_thinking(demo) if remove_thinking_from_demo else demo
+    return None
+
+
+def _select_teacher_template(
+    *,
     sample_failed: bool,
     feedback_source: str,
     reprompt_template: str,
@@ -269,42 +314,44 @@ def _render_teacher_prompt_for_logging(
     combined_success_template: str,
     peer_demo: Optional[str],
     env_feedback: Optional[str],
-) -> str:
-    """Re-render the same teacher template `build_sdpo_teacher_data` would have used.
+    env_feedback_only_without_solution: bool,
+) -> tuple[Optional[str], dict[str, str]]:
+    """Pick the teacher template and its fields; (None, {}) means no teacher."""
+    if feedback_source == "peer_rollout":
+        if peer_demo is not None:
+            return reprompt_template, {"solution": peer_demo}
+    elif feedback_source == "env_feedback":
+        if env_feedback is not None:
+            return env_feedback_template, {"environment_output": env_feedback}
+    elif feedback_source == "combined":
+        if not sample_failed:
+            if peer_demo is not None:
+                return combined_success_template, {"solution": peer_demo}
+        elif peer_demo is not None and env_feedback is not None:
+            if env_feedback_only_without_solution:
+                return combined_success_template, {"solution": peer_demo}
+            return combined_template, {
+                "solution": peer_demo,
+                "environment_output": env_feedback,
+            }
+        elif env_feedback is not None:
+            return env_feedback_template, {"environment_output": env_feedback}
+        elif peer_demo is not None:
+            return reprompt_template, {"solution": peer_demo}
+    return None, {}
 
-    Used purely for stdout / W&B inspection — does not affect training.
-    """
+
+def _render_teacher_prompt_for_logging(
+    msg_log: list,
+    tpl: Optional[str],
+    tpl_kwargs: dict[str, str],
+) -> str:
+    """Render the teacher template `build_sdpo_teacher_data` used, for logging."""
     original_prompt = ""
     for m in msg_log:
         if m.get("role") == "user":
             original_prompt = str(m.get("content", ""))
             break
-
-    tpl: Optional[str] = None
-    tpl_kwargs: dict[str, str] = {}
-    if feedback_source == "peer_rollout":
-        if peer_demo is not None:
-            tpl = reprompt_template
-            tpl_kwargs = {"solution": peer_demo}
-    elif feedback_source == "env_feedback":
-        if env_feedback is not None:
-            tpl = env_feedback_template
-            tpl_kwargs = {"environment_output": env_feedback}
-    elif feedback_source == "combined":
-        if sample_failed:
-            if peer_demo is not None and env_feedback is not None:
-                tpl = combined_template
-                tpl_kwargs = {"solution": peer_demo, "environment_output": env_feedback}
-            elif env_feedback is not None:
-                tpl = env_feedback_template
-                tpl_kwargs = {"environment_output": env_feedback}
-            elif peer_demo is not None:
-                tpl = reprompt_template
-                tpl_kwargs = {"solution": peer_demo}
-        else:
-            if peer_demo is not None:
-                tpl = combined_success_template
-                tpl_kwargs = {"solution": peer_demo}
 
     if tpl is None:
         return "<no teacher signal for this sample>"
@@ -331,6 +378,9 @@ def _log_env_feedback_sample(
     combined_success_template: str,
     max_chars: int,
     metrics: dict,
+    dont_reprompt_on_self_success: bool = True,
+    env_feedback_only_without_solution: bool = False,
+    remove_thinking_from_demo: bool = False,
 ) -> None:
     """Pick one fail + one pass sample and dump response/env-feedback/teacher-prompt.
 
@@ -360,27 +410,34 @@ def _log_env_feedback_sample(
         response = _extract_last_assistant_content(msg_log)
         env_feedback = _extract_environment_output(msg_log)
 
-        # Find a peer demo (successful peer in the same prompt group; a
-        # successful sample may use its own attempt).
+        # Same demo and template choice as build_sdpo_teacher_data.
         group_start = (idx // num_generations) * num_generations
+        success_indices = [
+            g
+            for g in range(num_generations)
+            if rewards[group_start + g].item() >= success_threshold
+        ]
         peer_demo: Optional[str] = None
-        for j in range(group_start, group_start + num_generations):
-            if rewards[j].item() >= success_threshold:
-                peer_demo = _extract_last_assistant_content(message_logs[j])
-                if peer_demo:
-                    break
-
-        teacher_prompt = _render_teacher_prompt_for_logging(
-            msg_log,
-            sample_failed,
-            feedback_source,
-            reprompt_template,
-            env_feedback_template,
-            combined_template,
-            combined_success_template,
-            peer_demo,
-            env_feedback,
+        if feedback_source in ("peer_rollout", "combined"):
+            peer_demo = _find_peer_demo(
+                message_logs[group_start : group_start + num_generations],
+                success_indices,
+                idx - group_start,
+                dont_reprompt_on_self_success,
+                remove_thinking_from_demo,
+            )
+        tpl, tpl_kwargs = _select_teacher_template(
+            sample_failed=sample_failed,
+            feedback_source=feedback_source,
+            reprompt_template=reprompt_template,
+            env_feedback_template=env_feedback_template,
+            combined_template=combined_template,
+            combined_success_template=combined_success_template,
+            peer_demo=peer_demo,
+            env_feedback=env_feedback if sample_failed else None,
+            env_feedback_only_without_solution=env_feedback_only_without_solution,
         )
+        teacher_prompt = _render_teacher_prompt_for_logging(msg_log, tpl, tpl_kwargs)
 
         resp_t = _truncate(response, max_chars)
         fb_t = _truncate(env_feedback or "<no env feedback>", max_chars)
@@ -537,6 +594,8 @@ def build_sdpo_teacher_data(
     combined_template: str = _DEFAULT_COMBINED_TEMPLATE,
     combined_success_template: str = _DEFAULT_COMBINED_SUCCESS_TEMPLATE,
     max_total_sequence_length: Optional[int] = None,
+    dont_reprompt_on_self_success: bool = True,
+    env_feedback_only_without_solution: bool = False,
 ) -> tuple[BatchedDataDict, torch.Tensor]:
     """Build teacher-input sequences for SDPO self-distillation.
 
@@ -559,7 +618,13 @@ def build_sdpo_teacher_data(
       feedback (``combined_template``). Successful rollouts get a teacher
       conditioned on a successful peer rollout alone
       (``combined_success_template``). Falls back to env-only or peer-only
-      when one piece is missing.
+      when one piece is missing. With
+      ``env_feedback_only_without_solution`` a failed rollout whose group
+      has a success gets the solution alone.
+
+    With ``dont_reprompt_on_self_success`` (default) the demonstration is
+    always another rollout's response; a group's only successful rollout
+    then has no demonstration and gets no teacher.
 
     Both modes build the teacher input as
     ``[reprompted_prompt_tokens | original_response_tokens]``, so teacher and
@@ -641,49 +706,28 @@ def build_sdpo_teacher_data(
             sample_failed = group_rewards[i].item() < success_reward_threshold
 
             if feedback_source in ("peer_rollout", "combined"):
-                if len(success_indices) > 0:
-                    for demo_idx in success_indices:
-                        for m in reversed(group_logs[demo_idx]):
-                            if m["role"] == "assistant":
-                                peer_demo = m.get("content", "")
-                                break
-                        if peer_demo is not None:
-                            break
-                    if peer_demo is not None and remove_thinking_from_demo:
-                        peer_demo = _strip_thinking(peer_demo)
+                peer_demo = _find_peer_demo(
+                    group_logs,
+                    success_indices,
+                    i,
+                    dont_reprompt_on_self_success,
+                    remove_thinking_from_demo,
+                )
 
             if feedback_source in ("env_feedback", "combined") and sample_failed:
                 env_feedback = _extract_environment_output(msg_log)
 
-            # Pick a template based on mode + which pieces we have.
-            tpl: Optional[str] = None
-            tpl_kwargs: dict[str, str] = {}
-            if feedback_source == "peer_rollout":
-                if peer_demo is not None:
-                    tpl = reprompt_template
-                    tpl_kwargs = {"solution": peer_demo}
-            elif feedback_source == "env_feedback":
-                if env_feedback is not None:
-                    tpl = env_feedback_template
-                    tpl_kwargs = {"environment_output": env_feedback}
-            elif feedback_source == "combined":
-                if sample_failed:
-                    if peer_demo is not None and env_feedback is not None:
-                        tpl = combined_template
-                        tpl_kwargs = {
-                            "solution": peer_demo,
-                            "environment_output": env_feedback,
-                        }
-                    elif env_feedback is not None:
-                        tpl = env_feedback_template
-                        tpl_kwargs = {"environment_output": env_feedback}
-                    elif peer_demo is not None:
-                        tpl = reprompt_template
-                        tpl_kwargs = {"solution": peer_demo}
-                else:
-                    if peer_demo is not None:
-                        tpl = combined_success_template
-                        tpl_kwargs = {"solution": peer_demo}
+            tpl, tpl_kwargs = _select_teacher_template(
+                sample_failed=sample_failed,
+                feedback_source=feedback_source,
+                reprompt_template=reprompt_template,
+                env_feedback_template=env_feedback_template,
+                combined_template=combined_template,
+                combined_success_template=combined_success_template,
+                peer_demo=peer_demo,
+                env_feedback=env_feedback,
+                env_feedback_only_without_solution=env_feedback_only_without_solution,
+            )
 
             if tpl is None:
                 # No usable teacher signal — flat fallback (no distillation).
@@ -978,6 +1022,133 @@ def project_student_topk_to_teacher(
 # ============================================================================
 # Validation
 # ============================================================================
+
+
+def compute_teacher_targets(
+    policy: ColocatablePolicyInterface,
+    train_data: BatchedDataDict[Any],
+    teacher_data: BatchedDataDict[Any],
+    *,
+    topk_source: str,
+    topk_logits_k: int,
+    tail_buckets: bool,
+    teacher_regularization: str,
+    teacher_mix_coef: float,
+    timer: Timer,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Distillation targets for ``train_data`` under the policy's current weights.
+
+    Runs the student top-k forward (when ``topk_source == "student"``), the
+    teacher forward, the trust-region blend with the frozen init policy, and
+    the alignment to student positions. The policy must be in logprob-inference
+    mode. ``teacher_data`` gains a ``topk_gather_indices`` entry.
+
+    Returns:
+        (teacher_topk_logits, teacher_topk_indices), aligned to the student
+        sequence positions of ``train_data``.
+    """
+    # ── Student-selected top-k indices (paper §2.2) ──────────────
+    # "only computing the top-K logits of the student and the
+    # corresponding logits of the teacher": take the current
+    # policy's top-k on the STUDENT input and evaluate the teacher
+    # forward at those vocab indices (gather-at-indices mode).
+    # With reverse KL this keeps exactly the tokens where the
+    # student still has mass — the region the gradient most needs
+    # — instead of the teacher's own top-k.
+    if topk_source == "student":
+        print("Computing student top-k indices...", flush=True)
+        with timer.time("student_topk_indices"):
+            student_topk_data = BatchedDataDict(
+                {
+                    "input_ids": train_data["input_ids"],
+                    "input_lengths": train_data["input_lengths"],
+                }
+            )
+            student_topk = policy.get_topk_logits(
+                student_topk_data,
+                k=topk_logits_k,
+                timer=timer,
+            )
+            teacher_data["topk_gather_indices"] = project_student_topk_to_teacher(
+                student_topk_indices=student_topk["topk_indices"].to(torch.long).cpu(),
+                student_token_mask=train_data["token_mask"].cpu(),
+                teacher_token_mask=teacher_data["token_mask"].cpu(),
+            )
+            del student_topk_data, student_topk
+
+    print("Computing teacher top-k logits...", flush=True)
+    with timer.time("teacher_topk_logits"):
+        teacher_topk = policy.get_topk_logits(
+            teacher_data,
+            k=topk_logits_k,
+            timer=timer,
+            return_logsumexp=tail_buckets,
+        )
+        teacher_topk_logits_raw = teacher_topk["topk_logits"]
+        teacher_topk_indices_raw = teacher_topk["topk_indices"]
+        if tail_buckets:
+            # K+1 buckets need TRUE log-probs so the remainder
+            # bucket 1 - sum(p) is meaningful downstream.
+            teacher_topk_logits_raw = teacher_topk_logits_raw.to(
+                torch.float32
+            ) - teacher_topk["logsumexp"].unsqueeze(-1)
+
+    # ── Trust-region teacher (paper §2.3; reference repo's
+    # TrustRegionTeacher). Blend the frozen init policy into the
+    # distillation target so the teacher cannot follow the student
+    # into self-amplifying drift, evaluated at the distillation
+    # indices — the student's top-k when topk_source="student"
+    # (exactly where the student has mass, which reverse KL
+    # needs), else the teacher's own top-k (a current-policy
+    # approximation of the same).
+    # Legacy tail: lerp raw logits (equivalent to Eq. 10 under the
+    # loss's top-k renormalization). K+1 buckets: lerp TRUE
+    # log-probs — exactly Eq. 10's unnormalized geometric mixture;
+    # its missing normalizer Z <= 1 lands in the teacher's
+    # remainder bucket, keeping a valid categorical.
+    if teacher_regularization == "trust_region":
+        print("Computing trust-region reference teacher logits...", flush=True)
+        with timer.time("teacher_trust_region_ref_logits"):
+            ref_gather_data = BatchedDataDict(
+                {
+                    "input_ids": teacher_data["input_ids"],
+                    "input_lengths": teacher_data["input_lengths"],
+                    "topk_gather_indices": teacher_topk_indices_raw.to(torch.long),
+                }
+            )
+            ref_topk = policy.get_reference_policy_topk_logits(
+                ref_gather_data,
+                k=topk_logits_k,
+                timer=timer,
+                return_logsumexp=tail_buckets,
+            )
+            ref_logits_at_idx = ref_topk["topk_logits"].to(
+                device=teacher_topk_logits_raw.device,
+                dtype=teacher_topk_logits_raw.dtype,
+            )
+            if tail_buckets:
+                ref_logits_at_idx = ref_logits_at_idx - ref_topk["logsumexp"].to(
+                    device=ref_logits_at_idx.device,
+                    dtype=ref_logits_at_idx.dtype,
+                ).unsqueeze(-1)
+            teacher_topk_logits_raw = torch.lerp(
+                ref_logits_at_idx,
+                teacher_topk_logits_raw,
+                teacher_mix_coef,
+            )
+            del ref_gather_data, ref_topk, ref_logits_at_idx
+
+    # Align teacher top-k tensors to student sequence positions
+    with timer.time("teacher_topk_alignment"):
+        student_seq_len = train_data["input_ids"].shape[1]
+        teacher_topk_logits_aligned, teacher_topk_indices_aligned = align_teacher_topk(
+            teacher_topk_logits=teacher_topk_logits_raw.cpu(),
+            teacher_topk_indices=teacher_topk_indices_raw.cpu(),
+            teacher_token_mask=teacher_data["token_mask"].cpu(),
+            student_seq_len=student_seq_len,
+            student_token_mask=train_data["token_mask"].cpu(),
+        )
+    return teacher_topk_logits_aligned, teacher_topk_indices_aligned
 
 
 def _run_validation(
@@ -1321,6 +1492,10 @@ def sdpo_train(
         "combined_success_template", _DEFAULT_COMBINED_SUCCESS_TEMPLATE
     )
     make_div_by = policy_cfg.get("make_sequence_length_divisible_by", 1)
+    dont_reprompt_on_self_success = sdpo_cfg.get("dont_reprompt_on_self_success", True)
+    env_feedback_only_without_solution = sdpo_cfg.get(
+        "env_feedback_only_without_solution", False
+    )
 
     teacher_regularization = sdpo_cfg.get("teacher_regularization", "none")
     teacher_mix_coef = float(
@@ -1342,6 +1517,9 @@ def sdpo_train(
         )
 
     topk_source = sdpo_cfg.get("topk_source", "teacher")
+    refresh_teacher_every_update = bool(
+        sdpo_cfg.get("refresh_teacher_every_update", False)
+    )
     if topk_source not in ("teacher", "student"):
         raise ValueError(
             f"sdpo.topk_source must be 'teacher' or 'student', got {topk_source!r}"
@@ -1407,6 +1585,10 @@ def sdpo_train(
             total_steps,
             master_config,
         )
+        # Put the generation engine to sleep / reset its prefix cache, as grpo_train
+        # does. Without this the engine keeps prompt KV entries computed with
+        # earlier weights and reuses them after the next weight refit.
+        policy_generation.finish_generation()
         # validate() returns bare keys ("accuracy", "pass_k", ...) since the
         # main merge; log them under the val: prefix that dashboards and
         # checkpointing.metric_name ("val:accuracy") reference.
@@ -1479,6 +1661,11 @@ def sdpo_train(
                             greedy=False,
                         )
 
+                # Put the generation engine to sleep / reset its prefix cache, as grpo_train
+                # does. Without this the engine keeps prompt KV entries computed with
+                # earlier weights and reuses them after the next weight refit.
+                policy_generation.finish_generation()
+
                 metrics.update(rollout_metrics)
 
                 # ── Evaluate rewards ─────────────────────────────────────────
@@ -1541,6 +1728,8 @@ def sdpo_train(
                         max_total_sequence_length=policy_cfg[
                             "max_total_sequence_length"
                         ],
+                        dont_reprompt_on_self_success=dont_reprompt_on_self_success,
+                        env_feedback_only_without_solution=env_feedback_only_without_solution,
                     )
                     teacher_data.to("cpu")
                     # Not a model input: keep it out of the teacher forward.
@@ -1581,6 +1770,9 @@ def sdpo_train(
                         combined_success_template=combined_success_template,
                         max_chars=sdpo_cfg.get("log_sample_max_chars", 2000),
                         metrics=metrics,
+                        dont_reprompt_on_self_success=dont_reprompt_on_self_success,
+                        env_feedback_only_without_solution=env_feedback_only_without_solution,
+                        remove_thinking_from_demo=remove_thinking,
                     )
 
                 # ── Compute teacher top-k logits ──────────────────────────────
@@ -1588,131 +1780,22 @@ def sdpo_train(
                 with timer.time("logprob_inference_prep"):
                     policy.prepare_for_lp_inference()
 
-                # ── Student-selected top-k indices (paper §2.2) ──────────────
-                # "only computing the top-K logits of the student and the
-                # corresponding logits of the teacher": take the current
-                # policy's top-k on the STUDENT input and evaluate the teacher
-                # forward at those vocab indices (gather-at-indices mode).
-                # With reverse KL this keeps exactly the tokens where the
-                # student still has mass — the region the gradient most needs
-                # — instead of the teacher's own top-k.
-                if topk_source == "student":
-                    print("Computing student top-k indices...", flush=True)
-                    with timer.time("student_topk_indices"):
-                        student_topk_data = BatchedDataDict(
-                            {
-                                "input_ids": train_data["input_ids"],
-                                "input_lengths": train_data["input_lengths"],
-                            }
-                        )
-                        student_topk = policy.get_topk_logits(
-                            student_topk_data,
-                            k=topk_logits_k,
-                            timer=timer,
-                        )
-                        teacher_data["topk_gather_indices"] = (
-                            project_student_topk_to_teacher(
-                                student_topk_indices=student_topk["topk_indices"]
-                                .to(torch.long)
-                                .cpu(),
-                                student_token_mask=train_data["token_mask"].cpu(),
-                                teacher_token_mask=teacher_data["token_mask"].cpu(),
-                            )
-                        )
-                        del student_topk_data, student_topk
-
-                print("Computing teacher top-k logits...", flush=True)
-                with timer.time("teacher_topk_logits"):
-                    teacher_topk = policy.get_topk_logits(
-                        teacher_data,
-                        k=topk_logits_k,
-                        timer=timer,
-                        return_logsumexp=tail_buckets,
-                    )
-                    teacher_topk_logits_raw = teacher_topk["topk_logits"]
-                    teacher_topk_indices_raw = teacher_topk["topk_indices"]
-                    if tail_buckets:
-                        # K+1 buckets need TRUE log-probs so the remainder
-                        # bucket 1 - sum(p) is meaningful downstream.
-                        teacher_topk_logits_raw = teacher_topk_logits_raw.to(
-                            torch.float32
-                        ) - teacher_topk["logsumexp"].unsqueeze(-1)
-
-                # ── Trust-region teacher (paper §2.3; reference repo's
-                # TrustRegionTeacher). Blend the frozen init policy into the
-                # distillation target so the teacher cannot follow the student
-                # into self-amplifying drift, evaluated at the distillation
-                # indices — the student's top-k when topk_source="student"
-                # (exactly where the student has mass, which reverse KL
-                # needs), else the teacher's own top-k (a current-policy
-                # approximation of the same).
-                # Legacy tail: lerp raw logits (equivalent to Eq. 10 under the
-                # loss's top-k renormalization). K+1 buckets: lerp TRUE
-                # log-probs — exactly Eq. 10's unnormalized geometric mixture;
-                # its missing normalizer Z <= 1 lands in the teacher's
-                # remainder bucket, keeping a valid categorical.
-                if teacher_regularization == "trust_region":
-                    print(
-                        "Computing trust-region reference teacher logits...", flush=True
-                    )
-                    with timer.time("teacher_trust_region_ref_logits"):
-                        ref_gather_data = BatchedDataDict(
-                            {
-                                "input_ids": teacher_data["input_ids"],
-                                "input_lengths": teacher_data["input_lengths"],
-                                "topk_gather_indices": teacher_topk_indices_raw.to(
-                                    torch.long
-                                ),
-                            }
-                        )
-                        ref_topk = policy.get_reference_policy_topk_logits(
-                            ref_gather_data,
-                            k=topk_logits_k,
-                            timer=timer,
-                            return_logsumexp=tail_buckets,
-                        )
-                        ref_logits_at_idx = ref_topk["topk_logits"].to(
-                            device=teacher_topk_logits_raw.device,
-                            dtype=teacher_topk_logits_raw.dtype,
-                        )
-                        if tail_buckets:
-                            ref_logits_at_idx = ref_logits_at_idx - ref_topk[
-                                "logsumexp"
-                            ].to(
-                                device=ref_logits_at_idx.device,
-                                dtype=ref_logits_at_idx.dtype,
-                            ).unsqueeze(-1)
-                        teacher_topk_logits_raw = torch.lerp(
-                            ref_logits_at_idx,
-                            teacher_topk_logits_raw,
-                            teacher_mix_coef,
-                        )
-                        del ref_gather_data, ref_topk, ref_logits_at_idx
-
-                # Align teacher top-k tensors to student sequence positions
-                with timer.time("teacher_topk_alignment"):
-                    student_seq_len = train_data["input_ids"].shape[1]
-                    teacher_topk_logits_aligned, teacher_topk_indices_aligned = (
-                        align_teacher_topk(
-                            teacher_topk_logits=teacher_topk_logits_raw.cpu(),
-                            teacher_topk_indices=teacher_topk_indices_raw.cpu(),
-                            teacher_token_mask=teacher_data["token_mask"].cpu(),
-                            student_seq_len=student_seq_len,
-                            student_token_mask=train_data["token_mask"].cpu(),
-                        )
-                    )
-
-                train_data["teacher_topk_logits"] = teacher_topk_logits_aligned
-                train_data["teacher_topk_indices"] = teacher_topk_indices_aligned
-                train_data["sdpo_mask"] = sdpo_mask.float()
-                del (
-                    teacher_data,
-                    teacher_topk,
-                    teacher_topk_logits_raw,
-                    teacher_topk_indices_raw,
-                    teacher_topk_logits_aligned,
-                    teacher_topk_indices_aligned,
+                teacher_target_kwargs: dict[str, Any] = dict(
+                    topk_source=topk_source,
+                    topk_logits_k=topk_logits_k,
+                    tail_buckets=tail_buckets,
+                    teacher_regularization=teacher_regularization,
+                    teacher_mix_coef=teacher_mix_coef,
+                    timer=timer,
                 )
+                if not refresh_teacher_every_update:
+                    (
+                        train_data["teacher_topk_logits"],
+                        train_data["teacher_topk_indices"],
+                    ) = compute_teacher_targets(
+                        policy, train_data, teacher_data, **teacher_target_kwargs
+                    )
+                train_data["sdpo_mask"] = sdpo_mask.float()
 
                 # ── prev / reference logprobs ─────────────────────────────────
                 # Two consumers need these:
@@ -1791,6 +1874,16 @@ def sdpo_train(
                             train_data["advantages"][adv_mask.bool()].mean().item()
                         )
 
+                if sdpo_cfg.get("shuffle_rollouts_across_prompts", False):
+                    shuffle_gen = torch.Generator().manual_seed(
+                        int(sdpo_cfg["seed"]) + total_steps
+                    )
+                    shuffle_perm = torch.randperm(
+                        train_data["input_ids"].shape[0], generator=shuffle_gen
+                    )
+                    train_data = train_data.select_indices(shuffle_perm)
+                    teacher_data = teacher_data.select_indices(shuffle_perm)
+
                 # ── Train ────────────────────────────────────────────────────
                 print("Preparing for training...", flush=True)
                 with timer.time("training_prep"):
@@ -1798,12 +1891,44 @@ def sdpo_train(
                     POLICY_GENERATION_STALE = True
 
                 print("Training policy (SDPO)...", flush=True)
-                with timer.time("policy_training"):
-                    train_results = policy.train(
-                        train_data,
-                        loss_fn,
-                        timer=timer,
-                    )
+                if not refresh_teacher_every_update:
+                    with timer.time("policy_training"):
+                        train_results = policy.train(
+                            train_data,
+                            loss_fn,
+                            timer=timer,
+                        )
+                else:
+                    # One policy.train() call per optimizer update, each with
+                    # targets recomputed from the weights left by the previous
+                    # update.
+                    update_size = policy_cfg["train_global_batch_size"]
+                    num_rollouts = train_data["input_ids"].shape[0]
+                    train_results = {"loss": [], "grad_norm": [], "all_mb_metrics": {}}
+                    for start in range(0, num_rollouts - update_size + 1, update_size):
+                        chunk = train_data.slice(start, start + update_size)
+                        teacher_chunk = teacher_data.slice(start, start + update_size)
+                        with timer.time("teacher_refresh"):
+                            policy.prepare_for_lp_inference(keep_train_buffers=True)
+                            (
+                                chunk["teacher_topk_logits"],
+                                chunk["teacher_topk_indices"],
+                            ) = compute_teacher_targets(
+                                policy, chunk, teacher_chunk, **teacher_target_kwargs
+                            )
+                            policy.prepare_for_training()
+                        with timer.time("policy_training"):
+                            chunk_results = policy.train(chunk, loss_fn, timer=timer)
+                        for key in ("loss", "grad_norm"):
+                            train_results[key].extend(
+                                torch.as_tensor(chunk_results[key]).reshape(-1).tolist()
+                            )
+                        for key, values in chunk_results["all_mb_metrics"].items():
+                            train_results["all_mb_metrics"].setdefault(key, []).extend(
+                                values
+                            )
+                        del chunk, teacher_chunk
+                del teacher_data
 
                 # ── Metrics & logging ────────────────────────────────────────
                 # train_results["loss"] / ["grad_norm"] are per-GLOBAL-BATCH
@@ -1860,6 +1985,10 @@ def sdpo_train(
                         total_steps,
                         master_config,
                     )
+                    # Put the generation engine to sleep / reset its prefix cache, as grpo_train
+                    # does. Without this the engine keeps prompt KV entries computed with
+                    # earlier weights and reuses them after the next weight refit.
+                    policy_generation.finish_generation()
                     # validate() returns bare keys ("accuracy", "pass_k", ...)
                     # since the main merge; keep val_metrics bare for the
                     # checkpoint metric lookup below (it splits "val:accuracy"

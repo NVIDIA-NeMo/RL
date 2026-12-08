@@ -19,7 +19,7 @@ grpo:
   use_leave_one_out_baseline: false
   max_num_epochs: 100
   max_num_steps: 90
-  val_period: 10
+  val_period: 5                    # validation every 5 steps, as in the reference run
   val_at_start: true
   val_at_end: true
   max_val_samples: 131
@@ -85,10 +85,12 @@ data:
   max_input_seq_length: ${policy.max_total_sequence_length}
   train:
     dataset_name: livecodebench_v6
+    starter_code_prompt: "signature"   # plain function signature, as in the reference dataset ("starter_code": the full starter code block)
     split: "train"
     split_validation_size: 0         # validation is its own split below
   validation:
     dataset_name: livecodebench_v6
+    starter_code_prompt: "signature"   # plain function signature, as in the reference dataset ("starter_code": the full starter code block)
     split: "validation"
   default:
     prompt_file: null

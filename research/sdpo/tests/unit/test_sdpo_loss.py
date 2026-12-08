@@ -713,3 +713,53 @@ def test_sdpo_k_plus_one_finite_on_deterministic_tokens():
     loss, _ = _bucket_loss_fn("reverse")(s_grad, t, None, data, torch.tensor(2.0), gvt)
     loss.backward()
     assert torch.isfinite(s_grad.grad).all()
+
+
+def test_sdpo_seq_mean_token_mean_matches_manual():
+    """Token mean per rollout, then mean over valid rollouts (reference aggregation).
+
+    Rollouts have different lengths and one has no teacher: it adds zero to
+    the sum but still counts in the denominator.
+    """
+    token_mask = torch.tensor(
+        [
+            [0, 1, 1, 1, 1, 1],
+            [0, 1, 1, 0, 0, 0],
+            [0, 1, 1, 1, 0, 0],
+        ],
+        dtype=torch.float32,
+    )
+    sdpo_mask = torch.tensor([1.0, 1.0, 0.0])
+    s, t, H, data, gvt = _build_inputs(
+        batch_size=3,
+        seq_len=6,
+        topk=3,
+        vocab_size=12,
+        token_mask=token_mask,
+        sdpo_mask=sdpo_mask,
+    )
+    global_valid_seqs = torch.tensor(3.0)
+    loss, _ = _bucket_loss_fn("reverse", loss_agg_mode="seq-mean-token-mean")(
+        s, t, None, data, global_valid_seqs, gvt
+    )
+
+    # Per-token KL from the token-mean mode on single-rollout inputs.
+    token_mean_fn = _bucket_loss_fn("reverse")
+    per_rollout = []
+    for i in range(2):
+        row = {k: v[i : i + 1] for k, v in data.items()}
+        n_tok = token_mask[i, 1:].sum()
+        row_loss, _ = token_mean_fn(
+            s[i : i + 1], t[i : i + 1], None, row, torch.tensor(1.0), n_tok
+        )
+        per_rollout.append(row_loss)
+    expected = (per_rollout[0] + per_rollout[1]) / 3.0
+    assert torch.allclose(loss, expected, atol=1e-6), (loss.item(), expected.item())
+
+    token_mean_loss, _ = token_mean_fn(s, t, None, data, global_valid_seqs, gvt)
+    assert not torch.allclose(loss, token_mean_loss, atol=1e-4)
+
+
+def test_sdpo_loss_agg_mode_invalid_raises():
+    with pytest.raises(ValueError, match="loss_agg_mode"):
+        _bucket_loss_fn("reverse", loss_agg_mode="seq-sum")
