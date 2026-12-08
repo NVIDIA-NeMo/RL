@@ -531,6 +531,9 @@ policy:
       precision: ${policy.precision}
       # MXFP8 + Megatron only: quantize on trainer and stream E4M3 values plus scales.
       refit_prequantize: false
+      # Opt into vLLM sleep level 2 at safe lifecycle boundaries. Keep false
+      # unless host-memory pressure from level-1 weight backups is measured.
+      discard_weights_on_sleep: false
       # auto, fp8, fp8_e4m3, fp8_ds_mla, or fp8_per_token_head.
       # fp8_per_token_head requires precision=fp8 and a compatible backend (TRITON_ATTN).
       kv_cache_dtype: "auto"
@@ -560,10 +563,7 @@ policy:
       reset_encoder_cache_after_weight_update: false # Invalidate cached multimodal encoder outputs after a successful async refit. Only safe when generation is quiesced (grpo.async_grpo.in_flight_weight_updates=false).
       http_refit_server_port: null # Optional fixed port for Kubernetes targetPorts.
       zmq_refit_server_port: null # Optional fixed ZeroMQ relay port for Kubernetes targetPorts.
-      # Opt into vLLM sleep level 2 at safe lifecycle boundaries. Keep false
-      # unless host-memory pressure from level-1 weight backups is measured.
-      discard_weights_on_sleep: false
-    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
     vllm_kwargs: {}
     colocated:
       # true: generation shares training GPUs
