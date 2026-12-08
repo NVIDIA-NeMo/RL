@@ -4667,13 +4667,14 @@ def _grpo_train_impl(
                         # Exit at the end of this step, after checkpointing.
                         print(early_stop_message, flush=True)
 
-                # Get flat advantages and token mask for masked metrics computation
+                # Advantage metrics cover the tokens the loss trains on, so rows
+                # removed by sample_mask (e.g. overlong filtering) are excluded.
                 flat_advantages = train_data["advantages"]
-                flat_token_mask = flat_messages["token_loss_mask"]
-
-                # Filter advantages using token mask (only valid response tokens)
+                loss_token_mask = train_data["token_mask"] * train_data[
+                    "sample_mask"
+                ].unsqueeze(-1)
                 response_advantages = torch.masked_select(
-                    flat_advantages, flat_token_mask.bool()
+                    flat_advantages, loss_token_mask.bool()
                 )
 
                 memory_tracker.snapshot_start_of_stage("Metrics", dir())
@@ -6619,16 +6620,18 @@ def async_grpo_train(
                         if early_stop_message is None:
                             # Resume trajectory collection after validation
                             trajectory_collector.resume.remote()
-                # Get flat advantages and token mask for masked metrics computation
+                # Advantage metrics cover the tokens the loss trains on, so rows
+                # removed by sample_mask (e.g. overlong filtering) are excluded.
                 flat_advantages = train_data["advantages"]
-                flat_token_mask = flat_messages["token_loss_mask"]
+                loss_token_mask = train_data["token_mask"] * train_data[
+                    "sample_mask"
+                ].unsqueeze(-1)
                 # Save content for logging before deleting flat_messages
                 flat_messages_content = flat_messages.get("content", [])
                 del flat_messages
 
-                # Filter advantages using token mask (only valid response tokens)
                 response_advantages = torch.masked_select(
-                    flat_advantages, flat_token_mask.bool()
+                    flat_advantages, loss_token_mask.bool()
                 )
 
                 metrics = {

@@ -5993,6 +5993,36 @@ def test_grpo_train_preserves_advantages_when_clipping_disabled(
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
+def test_grpo_train_advantage_metrics_skip_filtered_samples(
+    mock_grpo_components, train_func, monkeypatch
+):
+    """advantages/{mean,max,min} skip a row that overlong filtering drops from the loss."""
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    mock_batch["truncated"] = torch.tensor([True])
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.overlong_filtering = True
+    master_config.grpo.advantage_clip_low = None
+    master_config.grpo.advantage_clip_high = None
+    mock_adv_estimator = MagicMock()
+    mock_adv_estimator.compute_advantage.return_value = torch.tensor([[-10.0, 15.0]])
+    monkeypatch.setattr(
+        "nemo_rl.algorithms.grpo._create_advantage_estimator",
+        lambda _cfg: mock_adv_estimator,
+    )
+
+    _run_single_grpo_train_step(mock_grpo_components, train_func, monkeypatch)
+
+    train_data = mock_grpo_components["policy"].train.call_args.args[0]
+    assert torch.equal(train_data["sample_mask"], torch.zeros(1))
+    metrics = _logged_train_metrics_with_key(
+        mock_grpo_components["logger"], "advantages/mean"
+    )
+    assert metrics["advantages/mean"] == 0.0
+    assert metrics["advantages/max"] == 0.0
+    assert metrics["advantages/min"] == 0.0
+
+
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 @pytest.mark.parametrize("policy", ["exclude", "include"])
 @pytest.mark.parametrize(
     ("mask_sample", "loss_multiplier", "expected_valid"),
