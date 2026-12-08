@@ -53,16 +53,16 @@ Loss normalization uses the selected batch's global valid-token/sample counts. A
 
 Maintained recipes and matching nightly drivers:
 
-- [Qwen2.5 Math 1.5B, dense DP2](../../examples/configs/recipes/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-automodel-single-controller-dynamicbatch.yaml): two training GPUs and two generation GPUs; GBS6/MBS2.
-- [Qwen3.5 35B A3B, EP16](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch.yaml): inherits the existing 16-training/8-generation layout and zero auxiliary loss.
+- [Qwen2.5 Math 1.5B, dense DP4](../../examples/configs/recipes/llm/grpo-qwen2.5-math-1.5b-instruct-1n8g-automodel-single-controller-dynamicbatch.yaml): inherits the static SC recipe's four-training/four-generation layout and workload; its nightly checks all 450 updates, reward and step time as in the static nightly, plus dynamic-shape metrics.
+- [Qwen3.5 35B A3B, EP16](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch.yaml): inherits the existing 16-training/8-generation layout and zero auxiliary loss; its nightly checks 20 updates, reward, logprob agreement and checkpoint artifacts as in the static nightly, plus dynamic-shape metrics.
 
-Run the four-GPU generation/train/refit/checkpoint/resume smoke:
+Run the two-GPU generation/train/refit/checkpoint/resume smoke:
 
 ```bash
 bash tests/functional/automodel_sc_dynamic_batching_smoke.sh
 ```
 
-It reuses the fixed full-batch smoke's checkpoint and finite-metric assertions and requires at least two training shapes to have executed after resume. A run that happens to produce uniform lengths does not satisfy that assertion. The fixed full-batch and streaming smokes remain regression checks.
+It is registered in `L1_Functional_Tests_AutoModel.sh` for both L1 and Lfast, separately from the recipe-backed nightlies. It reuses the fixed full-batch smoke's checkpoint and finite-metric assertions and requires at least two training shapes to have executed after resume. A run that happens to produce uniform lengths does not satisfy that assertion. The fixed full-batch and streaming smokes remain regression checks; DP2 and EP2 numerical parity use the distributed worker tests.
 
 SC logs `train/dynamic_batching/microbatches` and `train/dynamic_batching/padded_tokens` summed across DP ranks, plus `train/dynamic_batching/shapes_per_rank` averaged across ranks. These are collected from consumed model inputs and reported only after successful full-batch execution. Use them with existing timing/GPU-memory metrics to compare a fixed workload; no universal speedup threshold is asserted.
 

@@ -1,0 +1,12 @@
+defaults: ./grpo-qwen2.5-math-1.5b-instruct-1n8g-automodel-single-controller.yaml
+policy:
+  dynamic_batching:
+    enabled: true
+    train_mb_tokens: 2048
+    logprob_mb_tokens: 2048
+checkpointing:
+  checkpoint_dir: results/grpo-qwen2.5-math-1.5b-instruct-1n8g-automodel-single-controller-dynamicbatch
+logger:
+  log_dir: logs/grpo-qwen2.5-math-1.5b-instruct-1n8g-automodel-single-controller-dynamicbatch
+  wandb:
+    name: grpo-qwen2.5-math-1.5b-instruct-1n8g-automodel-single-controller-dynamicbatch
