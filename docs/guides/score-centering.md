@@ -152,7 +152,6 @@ uv run --no-sync bash tests/functional/grpo_score_centering_gym_single_controlle
 ```
 
 The test adapts the existing SingleController Gym token-capture smoke. It requires two GPUs, the Gym dependencies, model/data access, and `HF_TOKEN` for the Workplace Assistant data preparation. It runs three training steps each with IS off, untruncated IS, TIS, ICEPOP, and adaptive-ppo-clip, using Qwen3-0.6B, Megatron, and async vLLM. TIS, ICEPOP, and adaptive-ppo-clip enable internal packing with `fuse_loss=true`; the other two modes use unpacked preparation.
-It is registered in the full `L1_Functional_Tests_SingleController_3.sh` suite.
 
 The checks require three loss/head-mass records, finite loss and gradient norms, positive valid-token counts, head mass in `(0, 1.0001]`, finalizer activity, and zero invalid-row and poisoned-rollout metrics. The `train/score_centering_head_mass` metric proves the score-centering loss path executed. The adaptive-ppo-clip run also requires three `train/cur_adaptive_ppo_clip_k` records, one per step, from its controller.
 This smoke does not establish convergence, large-K performance, or TP/CP correctness. Separate packed TP/CP unit tests compare values and gradients against an unpacked, full-vocabulary reference.

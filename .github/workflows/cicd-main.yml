@@ -68,6 +68,9 @@ env:
 jobs:
   pre-flight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       test_level: ${{ steps.evaluate.outputs.test_level }}
       image_tag: ${{ steps.evaluate.outputs.image_tag }}
@@ -98,12 +101,15 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine base and head references
         id: base-head-ref
         env:
           IS_PULL_REQUEST_REF: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
           PR_INFO_JSON: ${{ steps.get-pr-info.outputs.pr-info }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
           cache_scope=""
           if [[ "$IS_PULL_REQUEST_REF" == "true" && -n "$PR_INFO_JSON" ]]; then
@@ -122,15 +128,15 @@ jobs:
             fi
           else
             # Runs on the release branch itself (push after a merge) own that branch's caches and image tag.
-            if [[ "${{ github.ref_name }}" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              cache_scope="${{ github.ref_name }}"
+            if [[ "$REF_NAME" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              cache_scope="$REF_NAME"
             fi
             base_ref="HEAD~1"
             base_sha=$(git rev-parse HEAD~1)
             head_ref="HEAD"
-            head_sha="${{ github.sha }}"
-            test_sha="${{ github.sha }}"
-            head_label="${{ github.ref_name }}"
+            head_sha="$EVENT_SHA"
+            test_sha="$EVENT_SHA"
+            head_label="$REF_NAME"
             ci_label=""
             has_skip_cicd="false"
           fi
@@ -403,10 +409,20 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: "recursive"
+          persist-credentials: false
+      - name: Read uv version from Dockerfile
+        id: uv-version
+        run: |
+          uv_version="$(sed -nE 's/^ARG[[:space:]]+UV_VERSION=([^[:space:]#]+).*$/\1/p' docker/Dockerfile)"
+          if [[ ! "$uv_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid UV_VERSION from docker/Dockerfile: $uv_version" >&2
+            exit 1
+          fi
+          echo "version=$uv_version" >> "$GITHUB_OUTPUT"
       - name: Install uv
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
-          version: "0.11.28"
+          version: ${{ steps.uv-version.outputs.version }}
           enable-cache: true
           prune-cache: false
       # Faster than uv python install since it caches python alongside runner
@@ -445,6 +461,8 @@ jobs:
 
   prepare-megatron-lock:
     name: Prepare Megatron lockfile
+    permissions:
+      contents: read
     needs: [pre-flight, cicd-wait-in-queue]
     if: >-
       ${{
@@ -466,10 +484,12 @@ jobs:
         with:
           ref: ${{ needs.pre-flight.outputs.test_sha }}
           submodules: recursive
+          persist-credentials: false
 
       - name: Override Megatron-LM commit
         env:
           MEGATRON_LM_COMMIT: ${{ needs.pre-flight.outputs.megatron_lm_commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           megatron_lm_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
           bash .github/scripts/checkout-megatron-lm-commit.sh "$megatron_lm_dir" "$MEGATRON_LM_COMMIT"
@@ -526,6 +546,8 @@ jobs:
           if-no-files-found: error
 
   sphinx-build:
+    permissions:
+      contents: read
     needs: [pre-flight, cicd-wait-in-queue]
     if: >-
       ${{
@@ -584,8 +606,6 @@ jobs:
         BUILD_DYNAMO=1
         TRTLLM_BUILD_JOBS=24
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
-    secrets:
-      APPTAINER_GITHUB_TOKEN: ${{ secrets.APPTAINER_GITHUB_TOKEN }}
 
   build-container-gb200:
     name: Build GB200/GCP container
@@ -634,8 +654,6 @@ jobs:
         MAX_JOBS=4
         TRTLLM_BUILD_JOBS=8
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
-    secrets:
-      APPTAINER_GITHUB_TOKEN: ${{ secrets.APPTAINER_GITHUB_TOKEN }}
 
   # CPU-only config and test-suite checks (recipe configs resolve, nightly GPU-hour
   # budget, schema validation). They are the most frequent cause of red unit runs and
@@ -745,6 +763,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         env:
@@ -784,6 +804,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.pre-flight.outputs.test_sha }}
+          persist-credentials: false
 
       - name: Verify unit test planner coverage
         run: |
@@ -829,6 +850,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.pre-flight.outputs.test_sha }}
+          persist-credentials: false
 
       - name: Verify functional test planner coverage
         run: |
@@ -890,6 +912,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         env:
@@ -944,6 +968,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         env:
@@ -988,6 +1014,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         env:
@@ -1099,7 +1127,7 @@ jobs:
           TEST_LEVEL: ${{ needs.pre-flight.outputs.test_level }}
         run: |
           SUMMARY=$(echo $JOB_RESULTS | jq 'to_entries[] | .key + ": " + .value.result' | tr -d '"')
-          echo '🤖: CICD Result for test level: ${{ needs.pre-flight.outputs.test_level }}' >> $GITHUB_STEP_SUMMARY
+          echo "🤖: CICD Result for test level: $TEST_LEVEL" >> $GITHUB_STEP_SUMMARY
           echo "$SUMMARY" >> $GITHUB_STEP_SUMMARY
 
           if [[ "$TEST_LEVEL" == "none" ]]; then
@@ -1165,6 +1193,9 @@ jobs:
 
   Coverage:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     needs:
       - CI_QA_Gate
       - cicd-unit-tests
@@ -1181,6 +1212,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Download coverage reports of current branch
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

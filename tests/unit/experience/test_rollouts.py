@@ -2123,6 +2123,7 @@ def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(
 
     def _postprocess_group(**kwargs):
         assert kwargs["log_full_result_tables"] is False
+        assert kwargs["policy_failure_kinds"] == frozenset({"agent_timeout"})
         assert all(
             row["agent_ref"] == {"name": "agent"} for row in kwargs["nemo_gym_rows"]
         )
@@ -2191,6 +2192,7 @@ def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(
             },
             num_generations=2,
             log_full_result_tables=False,
+            policy_failure_kinds=frozenset({"agent_timeout"}),
             deduplicate_multimodal_data=True,
             debug_payload_metrics=True,
             skip_token_capture=skip_token_capture,
@@ -2855,6 +2857,7 @@ def test_run_nemo_gym_rollout_sync_separates_collection_and_identity_groups(
         assert kwargs["log_full_result_tables"] is False
         assert kwargs["deduplicate_multimodal_data"] is True
         assert kwargs["debug_payload_metrics"] is True
+        assert kwargs["policy_failure_kinds"] == frozenset({"agent_timeout"})
         assert kwargs["skip_token_capture"] is True
         yield expected
 
@@ -2868,6 +2871,7 @@ def test_run_nemo_gym_rollout_sync_separates_collection_and_identity_groups(
         generation_config={},
         log_full_result_tables=False,
         num_generations_per_prompt=2,
+        policy_failure_kinds=frozenset({"agent_timeout"}),
         deduplicate_multimodal_data=True,
         debug_payload_metrics=True,
         skip_token_capture=True,
@@ -3025,9 +3029,11 @@ def test_rollout_manager_consumes_stream_and_restores_input_order():
     manager._tokenizer = None
     manager._effort_config = None
     manager._length_penalty_config = None
-    manager._results_to_completions = lambda results: (
+    manager._mask_sample_rules = ()
+    manager._results_to_completions = lambda results, **_: (
         [result["value"] for result in results],
         {},
+        ({}, 0),
     )
     manager._compute_reward_penalty_metrics = lambda counts, num_results: {}
     manager._compute_rollout_metrics = lambda completions, agent, **_kwargs: {
@@ -3499,7 +3505,12 @@ def test_rollout_manager_rotates_replicas_and_reports_group_share():
             )
 
     manager._stream_rows = fake_stream_rows
-    manager._results_to_completions = lambda _results: ([object()], {})
+    manager._mask_sample_rules = ()
+    manager._results_to_completions = lambda _results, **_: (
+        [object()],
+        {},
+        ({}, 0),
+    )
     manager._compute_rollout_metrics = lambda *_args, **_kwargs: {}
     manager._compute_reward_penalty_metrics = lambda *_args: {}
 
@@ -3865,6 +3876,7 @@ def test_restored_turn_is_dispatched_to_its_checkpoint_owner():
     impl._tokenizer = None
     impl._effort_config = None
     impl._length_penalty_config = None
+    impl._mask_sample_rules = ()
 
     async def fake_stream_rows(environment, pending, results, shaping, *_a, **_k):
         selected.append(environment)
@@ -3878,7 +3890,7 @@ def test_restored_turn_is_dispatched_to_its_checkpoint_owner():
             )
 
     impl._stream_rows = fake_stream_rows
-    impl._results_to_completions = lambda _results: ([object()], {})
+    impl._results_to_completions = lambda _results, **_: ([object()], {}, ({}, 0))
     impl._compute_rollout_metrics = lambda *_args, **_kwargs: {}
     impl._compute_reward_penalty_metrics = lambda *_args: {}
     owner = GymCheckpointInstance("tools", 1).instance_id
@@ -3894,3 +3906,106 @@ def test_restored_turn_is_dispatched_to_its_checkpoint_owner():
         )
 
     assert selected == [second, second, second]
+
+
+def test_infra_failure_flags_keep_only_policy_caused_masks():
+    """An env-masked sample is an infrastructure failure unless its top-level
+    ``failure_kind`` is a listed policy kind; a mask with no kind is one too
+    (OSWorld masks evaluator errors without a kind). Unmasked samples never
+    are, whatever kind they name."""
+    flags = rollouts_mod.infra_failure_flags(
+        [
+            {"mask_sample": False, "failure_kind": "judge_failed"},
+            {"mask_sample": True},
+            {"mask_sample": True, "failure_kind": "verifier_error"},
+            {"mask_sample": True, "failure_kind": "agent_timeout"},
+            {"instance_config": {"mask_sample": True}, "failure_kind": "judge_failed"},
+            {"mask_sample": True, "failure_kind": "critpt:response_incomplete"},
+            {},
+            None,
+        ],
+        frozenset({"agent_timeout", "critpt:response_incomplete"}),
+    )
+    assert flags.tolist() == [False, True, True, False, True, False, False, False]
+
+
+@pytest.mark.parametrize(
+    "policy_failure_kinds, mask_env_flagged_samples, expected_weights",
+    [
+        # grpo.masked_reward_policy=exclude_infra: only the infrastructure
+        # failure loses its dataset weight; the policy-caused mask keeps it.
+        (frozenset({"agent_timeout"}), True, [1.0, 1.0, 0.0, 1.0]),
+        # include/exclude pass None: weights untouched.
+        (None, True, [1.0, 1.0, 1.0, 1.0]),
+        # env.should_mask_flagged_samples=false: nothing is masked, so
+        # nothing is an infrastructure failure either.
+        (frozenset({"agent_timeout"}), False, [1.0, 1.0, 1.0, 1.0]),
+    ],
+)
+def test_postprocess_nemo_gym_group_zeroes_infra_failure_weights(
+    policy_failure_kinds, mask_env_flagged_samples, expected_weights
+):
+    rows = [{"agent_ref": {"name": "agent"}} for _ in range(4)]
+    full_results = [
+        {"reward": 1.0},
+        {"reward": 0.0},
+        # OSWorld evaluator error: masked, no failure_kind.
+        {"reward": 0.0, "mask_sample": True},
+        {"reward": 0.0, "mask_sample": True, "failure_kind": "agent_timeout"},
+    ]
+    results = []
+    for full_result in full_results:
+        input_message = {
+            "role": "user",
+            "content": "prompt",
+            "token_ids": torch.tensor([1, 2]),
+        }
+        results.append(
+            {
+                "input_message_log": [input_message],
+                "message_log": [
+                    input_message,
+                    {
+                        "role": "assistant",
+                        "content": "answer",
+                        "token_ids": torch.tensor([3, 4]),
+                        "generation_logprobs": torch.tensor([-0.1, -0.1]),
+                    },
+                ],
+                "full_result": {
+                    **full_result,
+                    "response": {"status": "completed", "output": []},
+                },
+            }
+        )
+    dataset_weights = torch.ones(4)
+
+    rollout_result = rollouts_mod._postprocess_single_nemo_gym_group(
+        nemo_gym_rows=rows,
+        results=results,
+        timer=rollouts_mod.Timer(),
+        timer_prefix="timing/rollout",
+        policy_generation=type(
+            "_PolicyGeneration",
+            (),
+            {"cfg": {"vllm_cfg": {"max_model_len": 128}}},
+        )(),
+        input_batch=BatchedDataDict({"loss_multiplier": dataset_weights}),
+        tokenizer=type("_Tokenizer", (), {"pad_token_id": 0})(),
+        log_full_result_tables=False,
+        mask_env_flagged_samples=mask_env_flagged_samples,
+        policy_failure_kinds=policy_failure_kinds,
+    )
+
+    final_batch = rollout_result.final_batch
+    assert final_batch["loss_multiplier"].tolist() == expected_weights
+    # The input batch's dataset weights are not rewritten in place.
+    assert dataset_weights.tolist() == [1.0, 1.0, 1.0, 1.0]
+    if mask_env_flagged_samples:
+        assert final_batch["mask_sample"].tolist() == [False, False, True, True]
+    else:
+        assert "mask_sample" not in final_batch
+    if policy_failure_kinds is not None and mask_env_flagged_samples:
+        assert rollout_result.rollout_metrics["infra_failure_sample_rate"] == 0.25
+    else:
+        assert "infra_failure_sample_rate" not in rollout_result.rollout_metrics
