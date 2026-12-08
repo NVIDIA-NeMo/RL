@@ -450,10 +450,10 @@ def test_engines_register_the_block_size_and_rank_of_their_kv_events(
     assert (source.endpoint, source.dp_rank) == (subscribed, rank)
     assert engine.component_metrics_dp_ranks() == [rank]
     # The frontend's chat engine renders with what the engine publishes, and
-    # admits as many logprobs per call as the engine does.
+    # the frontend takes its logprobs limit (at most 255) from it.
     assert config.runtime_data == {
         **vllm_adapter.chat_runtime_data(host),
-        "max_logprobs": published,
+        vllm_adapter._MAX_LOGPROBS_KEY: published,
     }
 
 
@@ -875,17 +875,29 @@ def test_vllm_binds_a_data_parallel_engines_kv_endpoint_above_rank_zero(
     assert host == "127.0.0.1" and int(port) > 0
 
 
-def test_main_attention_kinds_match_dynamos() -> None:
+@pytest.mark.parametrize(
+    ("module", "name", "ours"),
+    [
+        (
+            "dynamo.vllm.cache_info",
+            "MAIN_ATTENTION_KV_CACHE_KINDS",
+            {kind.value for kind in vllm_adapter._MAIN_ATTENTION_KINDS},
+        ),
+        (
+            "dynamo.vllm.capacity",
+            "MAX_LOGPROBS_RUNTIME_KEY",
+            vllm_adapter._MAX_LOGPROBS_KEY,
+        ),
+    ],
+)
+def test_values_copied_from_dynamo_match_dynamos(module, name, ours) -> None:
     # Read from source: importing dynamo.vllm would import Dynamo's vLLM integration.
-    spec = importlib.util.find_spec("dynamo.vllm.cache_info")
+    spec = importlib.util.find_spec(module)
     tree = ast.parse(Path(spec.origin).read_text())
     (dynamos,) = [
         ast.literal_eval(node.value)
         for node in tree.body
         if isinstance(node, ast.Assign)
-        and any(
-            getattr(t, "id", None) == "MAIN_ATTENTION_KV_CACHE_KINDS"
-            for t in node.targets
-        )
+        and any(getattr(t, "id", None) == name for t in node.targets)
     ]
-    assert {kind.value for kind in vllm_adapter._MAIN_ATTENTION_KINDS} == dynamos
+    assert ours == dynamos

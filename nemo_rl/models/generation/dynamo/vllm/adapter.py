@@ -107,12 +107,17 @@ if TYPE_CHECKING:
 
 # vLLM's main-attention kinds, as Dynamo's own vLLM backend counts them
 # (dynamo/vllm/cache_info.py MAIN_ATTENTION_KV_CACHE_KINDS, which NeMo RL may
-# not import); test_main_attention_kinds_match_dynamos checks the copy.
+# not import); test_values_copied_from_dynamo_match_dynamos checks the copy.
 _MAIN_ATTENTION_KINDS = (
     KVCacheSpecKind.FULL_ATTENTION,
     KVCacheSpecKind.MLA_ATTENTION,
     KVCacheSpecKind.SINK_FULL_ATTENTION,
 )
+
+# The runtime_data key Dynamo's frontend reads an engine's logprobs limit from
+# (dynamo/vllm/capacity.py MAX_LOGPROBS_RUNTIME_KEY, which NeMo RL may not
+# import); test_values_copied_from_dynamo_match_dynamos checks the copy.
+_MAX_LOGPROBS_KEY = "max_logprobs"
 
 
 def dynamo_kv_events_config(
@@ -309,7 +314,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 break
         model = self._host.model_name
         # The frontend allows a call 20 logprobs unless its engines publish their
-        # own limit. vLLM's -1 means the whole vocabulary.
+        # own limit, and never more than 255. vLLM's -1 means the whole vocabulary.
         max_logprobs = vllm_config.model_config.max_logprobs
         if max_logprobs == -1:
             max_logprobs = vllm_config.model_config.get_vocab_size()
@@ -318,7 +323,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             served_model_name=model,
             runtime_data={
                 **chat_runtime_data(self._host),
-                "max_logprobs": max_logprobs,
+                _MAX_LOGPROBS_KEY: max_logprobs,
             },
             # No token budget: the engine owns overflow (dynamo-integration.md).
             llm=LlmRegistration(
