@@ -160,6 +160,8 @@ from nemo_rl.utils.timer import Timer
 TokenizerType = PreTrainedTokenizerBase
 RolloutCompletionCallback = Callable[[int, Completion], Awaitable[None]]
 
+# Follow Gym's osworld_agent/trajectory.py (the resolver and its caller fields)
+# when updating the Gym pin; keep the dataset preparation cleanup list in sync too.
 _OSWORLD_LEGACY_IDENTITY_FIELDS = (
     "context_compaction_contract_version",
     "context_compaction_rollout_id",

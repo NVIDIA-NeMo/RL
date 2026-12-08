@@ -30,6 +30,7 @@ import json
 import tempfile
 import uuid
 import weakref
+from collections.abc import AsyncIterator
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -68,8 +69,13 @@ from nemo_rl.experience.interfaces import (
     PromptGroupRecord,
 )
 from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
-from nemo_rl.experience.reward_penalties import RewardLogContext
+from nemo_rl.experience.reward_penalties import (
+    FinalizedReward,
+    RewardLogContext,
+    aggregate_capture_reward_metrics,
+)
 from nemo_rl.experience.rollout_manager import (
+    _OSWORLD_LEGACY_IDENTITY_FIELDS,
     AsyncNemoGymRolloutImpl,
     AsyncRolloutImpl,
     RolloutManager,
@@ -111,6 +117,7 @@ from tests.unit.experience.test_rollouts import (
     rollout_cluster,  # noqa: F401
     rollout_tokenizer,  # noqa: F401
 )
+from tests.unit.osworld_gym_contract import GYM_ROOT, load_legacy_identity_contract
 from tests.unit.test_envs import MultiStepCalcMetadata
 
 
@@ -1436,6 +1443,94 @@ def test_streamed_receipt_callback_uses_current_completion_conversion(
         assert context.full_result_json is None
 
 
+@pytest.mark.nemo_gym
+def test_osworld_episode_end_metrics_survive_without_full_result_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Import the pinned component only in the Gym lane; no desktop is started.
+    monkeypatch.syspath_prepend(str(GYM_ROOT))
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from responses_api_agents.osworld_agent.app import (
+        OSWorldRunRequest,
+        _build_response,
+    )
+    from responses_api_agents.osworld_agent.client import EPISODE_END_KINDS
+
+    agent_ref = {"name": "osworld_nano_omni_agent"}
+    request = OSWorldRunRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        verifier_metadata={"task_id": "task-1"},
+    )
+    episode_ends = (*EPISODE_END_KINDS, None)
+    full_results = [
+        _build_response(
+            request,
+            {"reward": 0.0, "mask_sample": False, "episode_end": episode_end},
+            "test-policy",
+            1.0,
+            0.9,
+        ).model_dump(mode="json")
+        for episode_end in episode_ends
+    ]
+
+    async def stream() -> AsyncIterator[asyncio.Future]:
+        for index, full_result in enumerate(full_results):
+            rollout_id = f"rollout-{index}"
+            result = {
+                **_mask_gate_receipt_result(),
+                "rollout_id": rollout_id,
+                "receipt": {"capture_key": rollout_id, "manifest": []},
+                "full_result": full_result,
+            }
+            ref = asyncio.get_running_loop().create_future()
+            ref.set_result((index, agent_ref, result, None))
+            yield ref
+
+    run_rollouts = Mock()
+    run_rollouts.options.return_value.remote.return_value = stream()
+    env = SimpleNamespace(run_rollouts=run_rollouts)
+    count = len(full_results)
+    results = [None] * count
+    impl = _nemo_gym_impl(False, log_full_result_tables=False)
+    _run(
+        impl._stream_rows(
+            env,
+            [{"_rowidx": index} for index in range(count)],
+            results,
+            [None] * count,
+            count,
+            "timing/test",
+        )
+    )
+
+    observations = []
+    for index, (result, episode_end) in enumerate(
+        zip(results, episode_ends, strict=True)
+    ):
+        context = result["reward_log_context"]
+        if episode_end is None:
+            assert context.full_result_json is None
+        else:
+            assert json.loads(context.full_result_json) == {
+                f"episode_end_{kind}": float(kind == episode_end)
+                for kind in EPISODE_END_KINDS
+            }
+        observations.append(
+            FinalizedReward(
+                sample_id=f"sample-{index}",
+                rollout_id=result["rollout_id"],
+                reward=result["full_result"]["reward"],
+                log_context=context,
+            )
+        )
+    metrics = aggregate_capture_reward_metrics({}, observations)
+    assert metrics["finalize/reward_count"] == count
+    for kind in EPISODE_END_KINDS:
+        assert metrics[f"{agent_ref['name']}/episode_end_{kind}"] == pytest.approx(
+            1 / len(EPISODE_END_KINDS)
+        )
+
+
 def test_streamed_receipt_names_a_mixed_taskset_reward_by_harness():
     class _RunRolloutsRemote:
         def options(self, *, num_returns):
@@ -2227,13 +2322,15 @@ def _osworld_sample() -> dict:
     }
 
 
-def test_nemo_gym_build_inputs_stamps_osworld_trajectory_identity():
+def test_nemo_gym_build_inputs_stamps_osworld_trajectory_identity() -> None:
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 2
+    sample = _osworld_sample()
+    resolve_identity, legacy_identity = load_legacy_identity_contract("task-7")
+    assert legacy_identity.keys() <= set(_OSWORLD_LEGACY_IDENTITY_FIELDS)
+    sample["extra_env_info"].update(legacy_identity)
 
-    rows = impl._build_inputs(
-        _osworld_sample(), task_index=0, rollout_ids=["owner-0", "owner-1"]
-    )
+    rows = impl._build_inputs(sample, task_index=0, rollout_ids=["owner-0", "owner-1"])
 
     assert [row["trajectory_identity"] for row in rows] == [
         {
@@ -2246,9 +2343,18 @@ def test_nemo_gym_build_inputs_stamps_osworld_trajectory_identity():
         }
         for index in range(2)
     ]
-    assert all(
-        not any(key.startswith("context_compaction_") for key in row) for row in rows
-    )
+    for row in rows:
+        assert legacy_identity.keys().isdisjoint(row)
+        identity = resolve_identity(
+            request_extra=row,
+            verifier_metadata=row["verifier_metadata"],
+            model_name="policy",
+        )
+        assert identity == {
+            key: value
+            for key, value in row["trajectory_identity"].items()
+            if key != "schema_version"
+        } | {"identity_source": "caller"}
 
 
 def test_nemo_gym_build_inputs_leaves_osworld_rows_without_capture_unstamped():

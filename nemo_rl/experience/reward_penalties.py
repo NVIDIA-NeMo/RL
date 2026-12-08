@@ -645,7 +645,8 @@ def capture_token_penalty_counts(
 CAPTURE_PENALTY_METRICS = {spec.name: spec.metric for spec in CAPTURE_PENALTIES}
 
 # Gym one-hot fields describing how an episode ended (e.g. OSWorld's
-# ``episode_end_forced_fail``); logged per step as rates over valid rows.
+# ``episode_end_forced_fail``); logged over each agent's reporting rows.
+# Check Gym's osworld_agent/app.py (_build_response) when updating the Gym pin.
 EPISODE_END_METRIC_PREFIX = "episode_end_"
 
 
@@ -657,7 +658,9 @@ def aggregate_capture_reward_metrics(
 
     ``metrics`` holds the per-group finalizer metrics of the consumed groups;
     ``observations`` holds one retained reward per valid row of those groups.
-    Rates are computed over valid rows, never averaged across groups.
+    Rates are pooled over each metric's applicable rows, never averaged
+    across groups. For each agent, each numeric episode-end field is averaged
+    only over that agent's valid rows that report the field.
     """
     count = len(observations)
     if not count:
