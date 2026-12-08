@@ -20,7 +20,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_ROOT=$(realpath "$SCRIPT_DIR/../..")
 
-NUM_GPUS=$(nvidia-smi --list-gpus 2>/dev/null | wc -l || echo 0)
+NUM_GPUS=$(nvidia-smi --list-gpus 2>/dev/null | wc -l) || NUM_GPUS=0
 if (( NUM_GPUS < 3 )); then
     echo "SKIP: automodel_sc_cp_smoke requires >= 3 GPUs (2 train CP=2 + 1 rollout); found ${NUM_GPUS}"
     exit 0
