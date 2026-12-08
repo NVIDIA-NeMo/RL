@@ -60,6 +60,10 @@ from megatron.bridge.training.setup import (
 )
 from megatron.bridge.training.state import GlobalState, TrainState
 from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
+from megatron.bridge.training.utils.optimizer_utils import (
+    uses_distributed_optimizer,
+    uses_layer_wise_optimizer,
+)
 from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
@@ -2808,6 +2812,10 @@ def setup_model_and_optimizer(
         mixed_precision_wrapper=mixed_precision_wrapper,
         pg_collection=pg_collection,
         wrap_with_ddp=load_optimizer,
+        use_layer_wise_distributed_optimizer=uses_layer_wise_optimizer(
+            megatron_cfg.optimizer
+        ),
+        use_layer_wise_param_layout=megatron_cfg.optimizer.use_layer_wise_param_layout,
     )
 
     if load_optimizer:
@@ -3331,8 +3339,10 @@ def finalize_megatron_setup(
         hf_model_name, trust_remote_code=True
     )
 
+    # The layer-wise optimizer gathers through the same overlapped forward
+    # pre-hooks, though it leaves use_distributed_optimizer false.
     should_disable_forward_pre_hook = (
-        config["megatron_cfg"]["optimizer"]["use_distributed_optimizer"]
+        uses_distributed_optimizer(megatron_cfg.optimizer)
         and config["megatron_cfg"]["distributed_data_parallel_config"][
             "overlap_param_gather"
         ]

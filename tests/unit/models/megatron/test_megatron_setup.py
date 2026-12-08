@@ -4825,6 +4825,80 @@ class TestSetupModelAndOptimizer:
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
+    @pytest.mark.parametrize(
+        ("optimizer_kwargs", "layer_wise", "layer_wise_param_layout"),
+        [
+            ({}, False, False),
+            ({"optimizer": "dist_muon"}, True, False),
+            (
+                {
+                    "optimizer": "muon",
+                    "use_layer_wise_distributed_optimizer": True,
+                    "use_layer_wise_param_layout": True,
+                },
+                True,
+                True,
+            ),
+        ],
+    )
+    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
+    @patch("nemo_rl.models.megatron.setup.GlobalState")
+    @patch("nemo_rl.models.megatron.setup.initialize_megatron")
+    @patch("nemo_rl.models.megatron.setup.set_jit_fusion_options")
+    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
+    @patch("nemo_rl.models.megatron.setup.build_tokenizer")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.setup_optimizer")
+    @patch("nemo_rl.models.megatron.setup.checkpoint_exists", return_value=False)
+    @patch("nemo_rl.models.megatron.setup.MoEFloat16Module")
+    @patch("torch.distributed.all_reduce")
+    @patch("torch.distributed.barrier")
+    @patch("torch.tensor")
+    def test_model_is_built_for_the_layer_wise_optimizer(
+        self,
+        mock_tensor,
+        mock_barrier,
+        mock_all_reduce,
+        mock_float16_module,
+        mock_checkpoint_exists,
+        mock_setup_optimizer,
+        mock_get_model,
+        mock_build_tokenizer,
+        mock_init_ckpt_context,
+        mock_set_jit,
+        mock_init_megatron,
+        mock_global_state,
+        mock_pg_collection,
+        optimizer_kwargs,
+        layer_wise,
+        layer_wise_param_layout,
+    ):
+        """get_model gets the layer-wise DDP layout the optimizer config asks for."""
+        from megatron.bridge.training.config import OptimizerConfig
+
+        from nemo_rl.models.megatron.setup import setup_model_and_optimizer
+
+        mock_global_state.return_value = MagicMock(start_time=0.0)
+        mock_tensor.return_value.item.return_value = 0.0
+        megatron_cfg = MagicMock()
+        megatron_cfg.ft = None
+        megatron_cfg.peft = None
+        megatron_cfg.checkpoint.load = None
+        megatron_cfg.checkpoint.pretrained_checkpoint = None
+        megatron_cfg.optimizer = OptimizerConfig(**optimizer_kwargs)
+        mock_get_model.return_value = [MagicMock()]
+        mock_setup_optimizer.return_value = (MagicMock(), MagicMock())
+
+        setup_model_and_optimizer(
+            policy_cfg={"megatron_cfg": {"freeze_moe_router": False}},
+            megatron_cfg=megatron_cfg,
+            load_optimizer=True,
+        )
+
+        call_kwargs = mock_get_model.call_args.kwargs
+        assert call_kwargs["use_layer_wise_distributed_optimizer"] is layer_wise
+        assert call_kwargs["use_layer_wise_param_layout"] is layer_wise_param_layout
+
 
 @pytest.mark.mcore
 class TestSetupReferenceModelState:
@@ -5038,6 +5112,73 @@ class TestFinalizeMegatronSetup:
         mock_auto_bridge.from_hf_pretrained.assert_called_once_with(
             "test-model", trust_remote_code=True
         )
+
+    @pytest.mark.parametrize(
+        ("optimizer_kwargs", "overlap_param_gather", "expected"),
+        [
+            ({"use_distributed_optimizer": True}, True, True),
+            ({"use_distributed_optimizer": False}, True, False),
+            ({"optimizer": "dist_muon"}, True, True),
+            (
+                {"optimizer": "muon", "use_layer_wise_distributed_optimizer": True},
+                True,
+                True,
+            ),
+            (
+                {"optimizer": "muon", "use_layer_wise_distributed_optimizer": True},
+                False,
+                False,
+            ),
+        ],
+    )
+    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
+    @patch("nemo_rl.models.megatron.setup._update_model_config_funcs")
+    @patch("nemo_rl.models.megatron.setup.build_tokenizer")
+    @patch("nemo_rl.models.megatron.setup.AutoBridge")
+    @patch("nemo_rl.models.megatron.setup.get_model_config")
+    def test_forward_pre_hook_is_disabled_for_overlapped_param_gather(
+        self,
+        mock_get_model_config,
+        mock_auto_bridge,
+        mock_build_tokenizer,
+        mock_update_model_config,
+        mock_pg_collection,
+        optimizer_kwargs,
+        overlap_param_gather,
+        expected,
+    ):
+        """Both distributed optimizers gather through the overlapped forward pre-hooks."""
+        from megatron.bridge.training.config import OptimizerConfig
+
+        from nemo_rl.models.megatron.setup import finalize_megatron_setup
+
+        megatron_cfg = MagicMock()
+        megatron_cfg.model.make_vocab_size_divisible_by = 128
+        megatron_cfg.optimizer = OptimizerConfig(**optimizer_kwargs)
+        worker_sharding = MagicMock()
+        worker_sharding.get_axis_size.return_value = 1
+        config = {
+            "megatron_cfg": {
+                "tensor_model_parallel_size": 1,
+                "optimizer": {
+                    "use_distributed_optimizer": megatron_cfg.optimizer.use_distributed_optimizer
+                },
+                "distributed_data_parallel_config": {
+                    "overlap_param_gather": overlap_param_gather,
+                },
+            }
+        }
+
+        _, _, should_disable_hook, _ = finalize_megatron_setup(
+            config=config,
+            megatron_cfg=megatron_cfg,
+            hf_model_name="test-model",
+            worker_sharding_annotations=worker_sharding,
+            model=MagicMock(),
+            optimizer=MagicMock(),
+        )
+
+        assert should_disable_hook is expected
 
 
 @pytest.mark.mcore
