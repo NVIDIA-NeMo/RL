@@ -3894,10 +3894,13 @@ class TestStepRewardMetrics:
         assert mgr._step_rewards == {}
 
 
-@pytest.mark.parametrize("capture", [False, True])
-def test_length_penalty_runs_after_group_collection_or_is_saved_for_capture(capture):
+@pytest.mark.parametrize("mode", ["flat", "capture", "forest"])
+def test_length_penalty_runs_after_group_collection_or_is_saved_for_capture(mode):
+    from nemo_rl.experience.rollout_reassembler import RolloutSelection
     from nemo_rl.utils.length_penalty import LengthPenaltyConfig, LengthPenaltyParams
     from nemo_rl.utils.timer import Timer
+
+    capture = mode != "flat"
 
     class Remote:
         def options(self, **kwargs):
@@ -3908,14 +3911,15 @@ def test_length_penalty_runs_after_group_collection_or_is_saved_for_capture(capt
                 index = row["_rowidx"]
                 result = _mask_gate_receipt_result() if capture else _mask_gate_result()
                 result["input_message_log"] = [{"role": "user", "token_ids": [9]}]
-                result["full_result"]["response"] = {
-                    "output": [
-                        {
-                            "type": "message",
-                            "content": [{"text": "x" * (index + 1) * 10}],
-                        }
-                    ]
-                }
+                answer = "x" * (index + 1) * 10
+                if mode == "forest":
+                    # Forest results carry the scored text, not the response.
+                    result["logical_selection"] = RolloutSelection((), ())
+                    result["scored_length_text"] = ("", answer)
+                else:
+                    result["full_result"]["response"] = {
+                        "output": [{"type": "message", "content": [{"text": answer}]}]
+                    }
                 return index, {"name": "agent"}, result, None
 
             async def stream():
@@ -3925,6 +3929,7 @@ def test_length_penalty_runs_after_group_collection_or_is_saved_for_capture(capt
             return stream()
 
     impl = _nemo_gym_impl(True)
+    impl._forest_training = mode == "forest"
     impl._length_penalty_config = LengthPenaltyConfig(
         default=LengthPenaltyParams(
             length_type="chars", group_total_length_penalty_coeff=0.2

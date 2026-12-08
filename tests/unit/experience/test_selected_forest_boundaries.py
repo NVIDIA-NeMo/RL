@@ -20,6 +20,7 @@ pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 from responses_api_models.vllm_model.tests import test_framework_context as gym
 
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.forest_utils.logical_advantage import build_logical_owner_batch
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import RewardPenaltyConfig
 from nemo_rl.data_plane.privilege_prefix import (
@@ -47,6 +48,12 @@ from nemo_rl.experience.rollout_reassembler_actor import (
 )
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.capture_context import decide_capture_input
+from nemo_rl.utils.length_penalty import (
+    LengthPenaltyConfig,
+    LengthPenaltyParams,
+    prepare_length_penalty_input,
+)
+from nemo_rl.utils.rpc_guard import assert_metadata_only
 from tests.unit.algorithms.test_privileged_value import _store
 from tests.unit.experience.test_forest_dispatch import _env
 from tests.unit.experience.test_logical_owner_finalization import PublicationDataPlane
@@ -902,14 +909,13 @@ def test_unattributed_terminal_falls_back_or_masks(
 
 
 @pytest.mark.parametrize("final_text,empty", [("Done.", False), ("", True)])
-def test_forest_text_checks_read_the_scored_response(forest, final_text, empty):
-    # Forest results keep scalar fields only, so the text checks must be taken
-    # from the scored response before it is dropped.
+def test_forest_reward_checks_read_the_scored_response(forest, final_text, empty):
     records, replies = forest.capture([None, 0])
     env = _env(forest.harness)
     env._selection_policy = "all_captured"
     result = ordinary(replies)
     result["reward"] = 1.0
+    result["reward_components"] = {"accuracy": 1.0}
     result["response"]["output"].append(
         {
             "type": "message",
@@ -920,11 +926,29 @@ def test_forest_text_checks_read_the_scored_response(forest, final_text, empty):
     processed = asyncio.run(
         env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, result)
     )
+    # Forest results stay metadata-only, so the checks are taken from the
+    # scored response before it is dropped.
     assert "response" not in processed["full_result"]
+    assert_metadata_only(processed)
     assert processed["scored_text_checks"] == (False, empty)
     checks = compute_reward_checks({}, None, processed["scored_text_checks"])
     assert checks.empty_final_answer is empty
     assert not checks.duplicated_reasoning
+    # grpo.length_penalty measures the same text as with the response present.
+    config = LengthPenaltyConfig(
+        default=LengthPenaltyParams(
+            length_type="chars", group_total_length_penalty_coeff=0.2
+        )
+    )
+    row = {"agent_ref": {"name": "agent"}}
+    measured = prepare_length_penalty_input(
+        processed, row, config, None, scored_text=processed["scored_length_text"]
+    )
+    assert measured == prepare_length_penalty_input(
+        {"full_result": result}, row, config, None
+    )
+    assert measured.answer_length > 0
+    assert measured.has_reward_components
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -1633,6 +1657,90 @@ def test_forest_penalty_scope_combines_segment_token_checks(
         )
     # Counted once per owner, however many segments hit.
     assert result.metrics["finalize/penalty_count/unwanted_token"] == float(penalized)
+
+
+def test_forest_length_penalty_counts_each_rollout_once(forest: ForestCapture) -> None:
+    # Rollout 0 forks after its first call: two rows share the prompt and call 0,
+    # whose token trains in the first row only. Ordinary capture trains the same
+    # rollout lengths (3, 1 and 2 generated tokens) as one row each.
+    config = LengthPenaltyConfig(
+        default=LengthPenaltyParams(
+            length_type="all_generated_tokens", group_total_length_penalty_coeff=0.2
+        )
+    )
+    forest.finalizer._length_penalty_config = config
+    length_input = prepare_length_penalty_input(
+        {"full_result": {"reward": 1.0}}, {"agent_ref": {"name": "agent"}}, config, None
+    )
+
+    def run(group: str, shapes: list[list[int | None]], forest_training: bool) -> Any:
+        owners = [f"{group}-{index}" for index in range(len(shapes))]
+        captured = [
+            forest.capture(parents, owner=owner)[0]
+            for owner, parents in zip(owners, shapes, strict=True)
+        ]
+        return forest.finalizer.finalize_group(
+            group,
+            owners,
+            [
+                {**receipt(records, terminal=records[-1]), "capture_key": owner}
+                for owner, records in zip(owners, captured, strict=True)
+            ],
+            [1.0] * len(owners),
+            mask_sample=[False] * len(owners),
+            fallback_weight_version=7,
+            prompt_idx=99,
+            canonical_sample_ids=[f"{group}_g{index}" for index in range(len(owners))],
+            logical_selections=(
+                [selection(records) for records in captured]
+                if forest_training
+                else None
+            ),
+            reward_checks=[RewardChecks(False, False, False, length_input)]
+            * len(owners),
+        )
+
+    tree = run("forest", [[None, 0, 0], [None], [None, 0]], forest_training=True)
+    flat = run("flat", [[None, 0, 1], [None], [None, 0]], forest_training=False)
+
+    slots = [tag["logical_slot"] for tag in tree.meta.tags]
+    assert slots == [0, 0, 1, 2]
+    assert tree.token_metrics["mean_gen_tokens_per_sample"] == 2.0
+    assert flat.token_metrics["mean_gen_tokens_per_sample"] == 2.0
+    expected = [observation.reward for observation in flat.reward_observations]
+    assert len(set(expected)) == 3
+    assert [
+        observation.reward for observation in tree.reward_observations
+    ] == pytest.approx(expected)
+    # Every row of a rollout carries the rollout's one adjusted reward.
+    rewards = torch.tensor(
+        [
+            forest.plane.rows["canonical", key]["total_reward"].item()
+            for key in tree.meta.sample_ids
+        ]
+    )
+    assert rewards.tolist() == pytest.approx([expected[slot] for slot in slots])
+    length_metrics = [
+        name for name in flat.metrics if name.startswith("finalize/length_penalty/")
+    ]
+    assert length_metrics
+    assert [tree.metrics[name] for name in length_metrics] == pytest.approx(
+        [flat.metrics[name] for name in length_metrics]
+    )
+    # The advantage stage accepts the rows: one reward and one prompt per rollout.
+    owners = build_logical_owner_batch(
+        tree.meta,
+        prompt_ids=torch.cat(
+            [
+                forest.plane.rows["canonical", key]["prompt_ids_for_adv"]
+                for key in tree.meta.sample_ids
+            ]
+        ),
+        rewards=rewards,
+        sample_mask=torch.ones(len(slots)),
+        expected_group_size=3,
+    )
+    assert owners.row_owner.tolist() == slots
 
 
 @pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])

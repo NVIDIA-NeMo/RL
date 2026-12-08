@@ -388,11 +388,25 @@ def length_profile_fields(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def scored_length_text(gym_result: dict[str, Any]) -> tuple[str, str]:
+    """Return the reasoning and answer text that length penalties measure.
+
+    Args:
+        gym_result: Gym rollout result holding the scored ``response``.
+
+    Returns:
+        The scored response's reasoning text and assistant answer text.
+    """
+    return _extract_reasoning_and_answer_text({"full_result": gym_result})
+
+
 def prepare_length_penalty_input(
     result: dict[str, Any],
     row: dict[str, Any],
     config: LengthPenaltyConfig,
     tokenizer: Any,
+    *,
+    scored_text: tuple[str, str] | None = None,
 ) -> LengthPenaltyInput:
     """Measure scored text before discarding the response envelope.
 
@@ -401,6 +415,9 @@ def prepare_length_penalty_input(
         row: Original task row carrying attribution and profile metadata.
         config: Length settings used to resolve the agent's measurement unit.
         tokenizer: Policy tokenizer for text token counts; None uses character counts.
+        scored_text: :func:`scored_length_text` of a result whose ``full_result``
+            no longer holds the response (Forest training); None reads the
+            response in ``result``.
 
     Returns:
         Token-free text lengths and profile data. All-generated-token totals are
@@ -417,7 +434,9 @@ def prepare_length_penalty_input(
         reasoning_length, answer_length = 0, 0
     else:
         reasoning_length, answer_length = _scored_text_lengths(
-            _extract_reasoning_and_answer_text(result),
+            _extract_reasoning_and_answer_text(result)
+            if scored_text is None
+            else scored_text,
             length_type=length_type,
             tokenizer=tokenizer,
         )

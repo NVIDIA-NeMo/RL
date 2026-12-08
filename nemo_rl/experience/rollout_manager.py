@@ -1595,6 +1595,10 @@ class AsyncNemoGymRolloutImpl:
                                 inputs_by_rowidx[rowidx],
                                 self._length_penalty_config,
                                 self._tokenizer,
+                                # Forest results drop the response.
+                                scored_text=result["scored_length_text"]
+                                if self._forest_training
+                                else None,
                             ),
                         )
                     result["reward_log_context"] = RewardLogContext(

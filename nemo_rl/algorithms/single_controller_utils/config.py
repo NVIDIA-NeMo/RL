@@ -2513,12 +2513,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "forest training does not support message-level advantage overrides"
             )
-        # _validate_algo_settings already rejects ppo.length_penalty on every SingleController PPO run.
-        if (
-            master_config.grpo is not None
-            and master_config.grpo.length_penalty is not None
-        ):
-            raise ValueError("Forest training does not support grpo.length_penalty")
         if token_capture_config.defer_routed_experts_to_policy:
             raise ValueError("forest training requires direct routed-expert assembly")
         validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
