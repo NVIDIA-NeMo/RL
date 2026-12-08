@@ -165,13 +165,21 @@ def _controller(
         )
     else:
         settings["num_generations_per_prompt"] = 3
-    config = GRPOConfig(**(settings | (grpo or {})))
+    config = (
+        grpo
+        if isinstance(grpo, GRPOConfig)
+        else GRPOConfig(**(settings | (grpo or {})))
+    )
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
     ctrl._dp_client = _DataPlane(meta, data)
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._advantage_cfg = AdvantageConfig()
-    loss_cfg = ClippedPGLossConfig(**(loss or {}))
+    loss_cfg = (
+        loss
+        if isinstance(loss, ClippedPGLossConfig)
+        else ClippedPGLossConfig(**(loss or {}))
+    )
     ctrl._advantage_estimator = create_advantage_estimator(
         config.adv_estimator, loss_cfg
     )
@@ -1261,19 +1269,22 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
     assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
 
 
-def _forest_reinforce_pp_settings() -> tuple[dict, dict]:
+def _forest_reinforce_pp_settings() -> tuple[GRPOConfig, ClippedPGLossConfig]:
     return (
-        {
-            "adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": True},
-            "masked_reward_policy": "include",
-        },
-        {
-            "use_importance_sampling_correction": True,
-            "truncated_importance_sampling_type": "seq-mask-tis",
-            "truncated_importance_sampling_ratio_min": 0.999,
-            "truncated_importance_sampling_ratio": 1.002,
-            "force_on_policy_ratio": True,
-        },
+        GRPOConfig(
+            num_generations_per_prompt=2,
+            adv_estimator=AdvEstimatorConfig(
+                name="reinforce_plus_plus", minus_baseline=True
+            ),
+            masked_reward_policy="include",
+        ),
+        ClippedPGLossConfig(
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            truncated_importance_sampling_ratio_min=0.999,
+            truncated_importance_sampling_ratio=1.002,
+            force_on_policy_ratio=True,
+        ),
     )
 
 
@@ -1304,7 +1315,7 @@ def test_forest_reinforce_plus_plus_matches_token_weighted_baseline_whitening() 
     # for whitening, and receives advantage 0.
     data["mask_sample"][4] = True
 
-    validate_forest_objective(GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg))
+    validate_forest_objective(grpo_cfg, loss_cfg)
     ctrl = _controller(meta, data, grpo=grpo_cfg, loss=loss_cfg)
     assert not ctrl._advantage_stage_config.shardable
 
@@ -1355,7 +1366,11 @@ def test_forest_reinforce_plus_plus_never_shards_across_actors() -> None:
     "grpo_override,loss_override,expected_error",
     [
         (
-            {"adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": False}},
+            {
+                "adv_estimator": AdvEstimatorConfig(
+                    name="reinforce_plus_plus", minus_baseline=False
+                )
+            },
             {},
             "grpo.adv_estimator.minus_baseline",
         ),
@@ -1393,12 +1408,11 @@ def test_forest_reinforce_plus_plus_objective_guards(
     grpo_override, loss_override, expected_error
 ) -> None:
     grpo_cfg, loss_cfg = _forest_reinforce_pp_settings()
-    grpo_cfg = {**grpo_cfg, **grpo_override}
-    loss_cfg = {**loss_cfg, **loss_override}
+    # Exercise only the Forest cross-field guard on an otherwise valid config.
+    grpo_cfg = grpo_cfg.model_copy(update=grpo_override)
+    loss_cfg = loss_cfg.model_copy(update=loss_override)
     with pytest.raises(ValueError, match=expected_error):
-        validate_forest_objective(
-            GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg)
-        )
+        validate_forest_objective(grpo_cfg, loss_cfg)
 
 
 def _with_failure_scope(ctrl, scope: str, *, uncontinued_roots: bool = False):
