@@ -466,13 +466,13 @@ class RolloutRestorer(_UsesRolloutParts):
                     parsed_state.steps_allowed_short
                 )
                 canonical_state = self._buffer.metadata_state_dict(
-                    saved_capacity=self._async_cfg.max_buffered_rollouts,
-                    already_claimed_groups=self._buffer.training_owned_replay_groups(),
+                    saved_capacity=self._async_cfg.max_buffered_rollouts
                 )
                 canonical_group_ids = {
                     group["group_id"] for group in canonical_state["groups"]
                 }
                 if isinstance(self._sampler, QueueRecycleSampler):
+                    canonical_group_ids.update(self._buffer.training_owned_group_ids())
                     canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
                 recovery_ledger.discard_canonical_groups(cut, canonical_group_ids)
                 self._rollout_runtime.finalizer_metrics_by_group = {
