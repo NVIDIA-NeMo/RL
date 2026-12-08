@@ -14,6 +14,7 @@
 
 """Policy worker that runs the model through Megatron-Bridge's TrainingEngine."""
 
+import copy
 import math
 import os
 from collections import defaultdict
@@ -31,6 +32,12 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.numa_utils import bind_to_gpu_numa
 from nemo_rl.distributed.refit_watchdog import RefitAborted, RefitAbortWatchdog
+from nemo_rl.experience.route_assembly import RouteLayout
+from nemo_rl.models.megatron.data import _get_pack_sequence_parameters_for_megatron
+from nemo_rl.models.megatron.router_replay import (
+    _install_missing_route_fallback_patch,
+    router_replay_layout,
+)
 from nemo_rl.models.megatron.setup import setup_distributed
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import (
@@ -43,6 +50,7 @@ from nemo_rl.models.policy.training_engine_adapter.engine import (
     build_recipe,
     check_supported_loss,
     clipped_pg_loss_of_scores,
+    loss_needs_logits,
 )
 from nemo_rl.models.policy.utils import (
     get_runtime_env_for_policy_worker,
@@ -201,7 +209,21 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
         recipe = build_recipe(engine_config)
         checkpoint_path = engine_config["checkpoint_path"]
         sample_pad_multiple = config["make_sequence_length_divisible_by"]
-        hooks = [_freeze_moe_routers] if megatron_cfg["freeze_moe_router"] else []
+        # The packed row's padding, from the function the Megatron policy takes it from.
+        _, pack_pad_multiple, _ = _get_pack_sequence_parameters_for_megatron(
+            megatron_cfg, sample_pad_multiple, engine_config["seq_length"]
+        )
+        if recipe.router_replay_allow_missing:
+            # Lets Megatron's router choose for a token without a recorded route. The
+            # Megatron policy installs it when it arms its routers; the engine arms its own.
+            _install_missing_route_fallback_patch()
+        # A recipe that freezes its routers leaves the MTP head's router trainable; the
+        # hook freezes every router.
+        hooks = (
+            [_freeze_moe_routers]
+            if megatron_cfg["freeze_moe_router"] and not recipe.freeze_moe_router
+            else []
+        )
         # As for the Megatron policy: saves block unless checkpoint.async_save is set.
         checkpoint_cfg = megatron_cfg.get("checkpoint") or {}
         self._async_save = bool(
@@ -211,16 +233,19 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
         self.engine = NeMoRLTrainingEngine.from_recipe(
             recipe,
             sample_pad_multiple=sample_pad_multiple,
+            pack_pad_multiple=pack_pad_multiple,
             checkpoint_path=checkpoint_path,
             trainable=init_optimizer,
             hooks=hooks,
             spawn_async_save_worker=self._async_save,
         )
+        self._mtp_enabled = (recipe.model.mtp_num_layers or 0) > 0
         self.reference_engine: Optional[TrainingEngine] = None
         if init_reference_model:
             self.reference_engine = NeMoRLTrainingEngine.from_recipe(
                 recipe,
                 sample_pad_multiple=sample_pad_multiple,
+                pack_pad_multiple=pack_pad_multiple,
                 checkpoint_path=checkpoint_path,
                 trainable=False,
                 # Never saved.
@@ -253,6 +278,17 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
         worker's tensor-parallel and context-parallel partners.
         """
         return self.engine.process_groups.tp_cp
+
+    def _routed_experts_layout(self) -> RouteLayout:
+        """The route layout of the engine's model, for the data plane's route columns."""
+        layout = router_replay_layout(self.engine.recipe.model)
+        engine_layers = [layer + 1 for layer in self.engine.router_replay_layers]
+        if list(layout.moe_layer_numbers) != engine_layers:
+            raise ValueError(
+                f"NeMo RL places the model's MoE layers at {layout.moe_layer_numbers}, "
+                f"the engine replays routes at layers {engine_layers}."
+            )
+        return layout
 
     # ---- scoring ----
 
@@ -298,6 +334,10 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
             raise RuntimeError(
                 "The reference model was not built (init_reference_model=False)."
             )
+        # As in the Megatron policy, the reference model routes by itself: the engine
+        # replays the routes a batch carries, so the rollout's are left out.
+        data = copy.copy(data)
+        data.pop("routed_experts", None)
         return BatchedDataDict[ReferenceLogprobOutputSpec](
             reference_logprobs=self._score(self.reference_engine, data)
         )
@@ -392,6 +432,12 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
         local_gbs = gbs // self.engine.parallel_info["dp_size"]
         if eval_mode:
             check_supported_loss(loss_fn)
+            if loss_needs_logits(loss_fn):
+                # TODO: evaluation scores with forward_only, which returns no logits.
+                raise NotImplementedError(
+                    "The TrainingEngine policy cannot evaluate a loss that reads the "
+                    "model's logits (score_centering)."
+                )
             return self._train_result(
                 [
                     self._evaluate(data.get_batch(index, local_gbs), loss_fn)
@@ -473,7 +519,12 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
         output = self.engine.forward_backward(
             data,
             loss_fn="clipped_pg_loss",
-            loss_kwargs={"loss_fn": state.loss_fn, "extrema": state.extrema},
+            loss_kwargs={
+                "loss_fn": state.loss_fn,
+                "extrema": state.extrema,
+                "logprob_chunk_size": self.cfg.get("logprob_chunk_size", None),
+            },
+            return_logits=loss_needs_logits(state.loss_fn),
         )
         state.loss_sum += output.loss_sum
         state.num_loss_tokens += output.num_loss_tokens
@@ -481,6 +532,7 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
             state.metric_sums[name] += total
         loss_mask = data["token_mask"] * data["sample_mask"].unsqueeze(-1)
         state.num_local_loss_seqs += int(loss_mask[:, 1:].bool().any(dim=-1).sum())
+        self._empty_unused_memory(1)
 
     def finish_train_step(self) -> dict[str, Any]:
         """Apply the open update and advance the learning-rate schedule by one.
@@ -527,8 +579,45 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
         )
         update["update_successful"] = step["update_successful"]
         update["grad_norm"] = step["grad_norm"]
+        # Reported for a detached MTP head when the optimizer clips.
+        if "mtp_grad_norm" in step:
+            update["mtp_grad_norm"] = step["mtp_grad_norm"]
         update.update(_reduced_extrema(state.extrema))
+        self._empty_unused_memory(2)
         return update
+
+    def _empty_unused_memory(self, level: int) -> None:
+        """Release cached GPU memory, as policy.megatron_cfg.empty_unused_memory_level asks.
+
+        The levels are the Megatron policy's: from 1 after every chunk of an update,
+        from 2 also after the update. Without it the allocator's cache grows to the
+        whole device, and what allocates outside of it (the weight transfer's
+        communicators) finds no room.
+        """
+        if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= level:
+            torch.cuda.empty_cache()
+
+    def _mtp_metrics(self, grad_norms: list[float]) -> dict[str, float]:
+        """Each MTP head's loss and acceptance rate since the last report.
+
+        Megatron records them during the training forward passes, and they are returned
+        under the Megatron policy's names. Every rank must call this together: reading
+        them is a collective.
+
+        Args:
+            grad_norms: The MTP head's gradient norm of each update, when the engine
+                reports it; the last one is logged as "grad_norm".
+        """
+        # Imported here, as in the Megatron worker: as a module global, cloudpickle
+        # pulls an unpicklable torch object into the actor's serialization.
+        from nemo_rl.models.megatron.common import get_mtp_metrics
+
+        # The engine trains with per-token losses, which Megatron logs as sums and
+        # counts: the mean needs no further scale.
+        metrics = get_mtp_metrics()
+        if grad_norms:
+            metrics["grad_norm"] = grad_norms[-1]
+        return metrics
 
     def _sum_over_replicas(self, values: list[float]) -> list[float]:
         """Add up per-replica values over the data-parallel replicas."""
@@ -544,6 +633,7 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
                 metrics[name].append(value)
         # Absent after an evaluation, which does not step the optimizer.
         grad_norms = metrics.pop("grad_norm", [])
+        mtp_grad_norms = metrics.pop("mtp_grad_norm", [])
         losses = metrics["loss"]
         # The metrics are already totals over all ranks, and the driver adds up what the
         # replicas report, so only the first replica reports them. The ratio extrema are
@@ -554,11 +644,14 @@ class TrainingEnginePolicyWorkerImpl(TQWorkerMixin, AbstractPolicyWorker):
                 for name, values in metrics.items()
                 if name in RATIO_EXTREMA
             }
-        return {
+        result = {
             "global_loss": torch.tensor(sum(losses) / len(losses)),
             "grad_norm": torch.tensor(grad_norms),
             "all_mb_metrics": dict(metrics),
         }
+        if self._mtp_enabled and grad_norms:
+            result["mtp_metrics"] = self._mtp_metrics(mtp_grad_norms)
+        return result
 
     # ---- model residency ----
     # The colocated generation engine shares this GPU, so only what the next call needs

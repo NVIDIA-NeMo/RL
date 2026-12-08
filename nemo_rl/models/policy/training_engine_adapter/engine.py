@@ -14,6 +14,7 @@
 
 """TrainingEngine subclass that runs on NeMo RL's microbatch processing and loss."""
 
+from functools import partial
 from typing import Any
 
 import megatron.bridge.engine.recipes as engine_recipes
@@ -28,7 +29,7 @@ from megatron.bridge.training.utils.packed_seq_utils import (
     get_thd_cp_partition_indices,
 )
 
-from nemo_rl.algorithms.loss import ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn, prepare_packed_loss_input
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossType
 from nemo_rl.algorithms.loss.wrapper import SequencePackingFusionLossWrapper
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -100,7 +101,6 @@ def check_supported_loss(loss_fn: LossFunction) -> None:
         "truncated_importance_sampling_type=seq-mask-tis": (
             loss_fn.truncated_importance_sampling_type == "seq-mask-tis"
         ),
-        "score_centering": loss_fn.score_centering,
         "opd_full": loss_fn.opd_full is not None,
         "positive_example_nll_weight": loss_fn.positive_example_nll_weight > 0,
     }
@@ -108,10 +108,19 @@ def check_supported_loss(loss_fn: LossFunction) -> None:
     if enabled:
         # TODO: the loss sees whole sequences, but these divide by something other than
         # the token count the engine normalizes with (sequences, filter survivors, a
-        # second term's own tokens), or need the model's logits.
+        # second term's own tokens), or need a teacher's logits.
         raise NotImplementedError(
             f"The TrainingEngine policy does not support loss_fn options: {', '.join(enabled)}."
         )
+
+
+def loss_needs_logits(loss_fn: ClippedPGLossFn) -> bool:
+    """Whether the loss reads more of the model's output than the target token's logprob.
+
+    Score centering scores the sampler's candidate tokens at every position, which
+    takes the logits.
+    """
+    return bool(loss_fn.score_centering)
 
 
 def _additive_metrics(
@@ -198,14 +207,23 @@ class NeMoRLTrainingEngine(TrainingEngine):
     # Each sample is padded to this multiple when packed. It is the policy's
     # make_sequence_length_divisible_by, which the driver's plan rounds with too.
     sample_pad_multiple: int
+    # Each packed row is padded to this multiple, as the Megatron policy pads it: 1, or
+    # what a quantized recipe's kernels need every rank's share of the row to divide by.
+    pack_pad_multiple: int
 
     @classmethod
     def from_recipe(
-        cls, recipe: TrainingRecipe, *, sample_pad_multiple: int, **kwargs: Any
+        cls,
+        recipe: TrainingRecipe,
+        *,
+        sample_pad_multiple: int,
+        pack_pad_multiple: int,
+        **kwargs: Any,
     ) -> "NeMoRLTrainingEngine":
-        """Build the engine as ``TrainingEngine.from_recipe`` does and set its sample padding."""
+        """Build the engine as ``TrainingEngine.from_recipe`` does and set its data options."""
         engine = super().from_recipe(recipe, **kwargs)
         engine.sample_pad_multiple = sample_pad_multiple
+        engine.pack_pad_multiple = pack_pad_multiple
         return engine
 
     def preprocess(
@@ -229,6 +247,7 @@ class NeMoRLTrainingEngine(TrainingEngine):
                 rows,
                 seq_length_key="input_lengths",
                 pad_individual_seqs_to_multiple_of=self.sample_pad_multiple,
+                pad_packed_seq_to_multiple_of=self.pack_pad_multiple,
                 pad_full_seq_to=(
                     model.seq_length if self.recipe.pad_to_max_length else None
                 ),
@@ -249,6 +268,8 @@ class NeMoRLTrainingEngine(TrainingEngine):
         NeMo RL's packing gives the model inputs. The engine scores targets inside the
         model and counts loss tokens itself, so this adds ``target_ids`` and
         ``loss_mask``, packed and context-parallel split exactly like the input tokens.
+        The rollout's expert routes are handed on as NeMo RL packed them, reduced to the
+        layers the engine replays.
 
         Shapes (B samples in the microbatch, S their padded width, T tokens once packed):
 
@@ -261,7 +282,11 @@ class NeMoRLTrainingEngine(TrainingEngine):
         - ``packed.input_ids_cp_sharded``, ``packed.position_ids`` and
           ``packed.padding_mask`` are [1, T // CP]: the part of that row this
           context-parallel rank holds.
-        - Every field of the returned microbatch is [1, T // CP].
+        - ``packed.routed_experts_cp_sharded``, when the batch carries routes, is
+          [1, T // CP, L, K]: K expert ids per position for L layers, either every
+          decoder layer or only the MoE layers; -1 where no route was recorded.
+        - Every field of the returned microbatch is [1, T // CP]; ``routed_experts``
+          keeps its layer and expert dimensions, with one layer per replayed MoE layer.
 
         Args:
             rows: One planned microbatch as NeMo RL holds it.
@@ -314,6 +339,14 @@ class NeMoRLTrainingEngine(TrainingEngine):
             loss_mask = selected.flatten()[source].to(torch.float32) * has_target
         else:
             loss_mask = has_target.to(torch.float32)
+        routed_experts = None
+        if packed.routed_experts_cp_sharded is not None:
+            routed_experts = packed.routed_experts_cp_sharded
+            replayed_layers = self.router_replay_layers
+            # A generation backend that records every decoder layer: keep the MoE layers.
+            if routed_experts.shape[2] != len(replayed_layers):
+                routed_experts = routed_experts[:, :, replayed_layers]
+            routed_experts = routed_experts.to(torch.int64).contiguous()
         # mcore-contract: All predefined tensor fields in PreparedMicrobatch are CP sharded
         return PreparedMicrobatch(
             input_ids=input_ids,
@@ -322,6 +355,7 @@ class NeMoRLTrainingEngine(TrainingEngine):
             loss_mask=loss_mask.unsqueeze(0),
             padding_mask=packed.padding_mask,
             packed_seq_params=packed.packed_seq_params,
+            routed_experts=routed_experts,
             # Not packed and not split: the loss and the score gathering read NeMo RL's
             # own microbatch. One entry for the whole microbatch, not one per sample.
             sample_inputs=[rows],
@@ -371,11 +405,13 @@ class NeMoRLTrainingEngine(TrainingEngine):
         *,
         loss_fn: ClippedPGLossFn,
         extrema: dict[str, list[float]],
+        logprob_chunk_size: int | None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Token-level clipped policy-gradient loss, summed over the microbatch.
 
         ``extrema`` receives the microbatch's ratio extrema, which the engine's summed
-        metrics cannot carry.
+        metrics cannot carry. ``logprob_chunk_size`` is the policy's setting of that
+        name: how many positions of the logits are scored at a time.
 
 
         Runs as in NeMo RL's Megatron policy: its packed loss wrapper first gathers the
@@ -384,19 +420,39 @@ class NeMoRLTrainingEngine(TrainingEngine):
         adds their gradients up, so the loss and metrics are divided by the number of
         those ranks. Global counts of 1 turn the loss's means into sums; the engine
         divides the accumulated gradient by the global token count once per update.
+
+        The model output is the target logprobs, or this rank's logits when the engine
+        was called with ``return_logits=True`` (``loss_needs_logits``). Logits go
+        through the Megatron policy's own prepare step, which also scores what the loss
+        reads besides the target token.
         """
         rows, cu_seqlens_padded = _unpacked(batch)
         cp_group = self.process_groups.cp
-        whole_sequence_loss = SequencePackingFusionLossWrapper(
-            loss_fn=loss_fn,
-            prepare_fn=prepare_packed_logprobs,
-            cu_seqlens_q=cu_seqlens_padded,
-            cu_seqlens_q_padded=cu_seqlens_padded,
-            context_parallel_group=cp_group,
-        )
-        device = output.logprobs.device
+        if output.logits is None:
+            model_output = output.logprobs
+            whole_sequence_loss = SequencePackingFusionLossWrapper(
+                loss_fn=loss_fn,
+                prepare_fn=prepare_packed_logprobs,
+                cu_seqlens_q=cu_seqlens_padded,
+                cu_seqlens_q_padded=cu_seqlens_padded,
+                context_parallel_group=cp_group,
+            )
+        else:
+            model_output = output.logits
+            whole_sequence_loss = SequencePackingFusionLossWrapper(
+                loss_fn=loss_fn,
+                prepare_fn=partial(
+                    prepare_packed_loss_input, chunk_size=logprob_chunk_size
+                ),
+                cu_seqlens_q=to_cpu_int_tuple(batch.packed_seq_params.cu_seqlens_q),
+                cu_seqlens_q_padded=cu_seqlens_padded,
+                vocab_parallel_rank=self.parallel_info["tp_rank"],
+                vocab_parallel_group=self.process_groups.tp,
+                context_parallel_group=cp_group,
+            )
+        device = model_output.device
         one = torch.ones((), device=device)
-        loss, metrics = whole_sequence_loss(output.logprobs, rows, one, one)
+        loss, metrics = whole_sequence_loss(model_output, rows, one, one)
         cp_size = 1 if cp_group is None else cp_group.size()
         _record_extrema(metrics, extrema)
         sums = {

@@ -60,10 +60,20 @@ def _recipe_layout() -> dict:
     }
 
 
+def _recipe_settings(**router_settings: bool) -> dict:
+    """What the driver learns about the recipe: its layout and its router settings."""
+    return {
+        **_recipe_layout(),
+        "router_replay": False,
+        "freeze_moe_router": False,
+        **router_settings,
+    }
+
+
 def test_policy_config_takes_the_layout_and_token_budget_from_the_recipe():
     config = _policy_config()
 
-    apply_recipe_layout(config, _recipe_layout(), sample_pad_multiple=16)
+    apply_recipe_layout(config, _recipe_settings(), sample_pad_multiple=16)
 
     assert config["megatron_cfg"] == {"enabled": True, **_recipe_layout()}
     assert config["sequence_packing"] == {
@@ -90,13 +100,46 @@ def test_policy_config_rejects_what_the_recipe_cannot_decide(path, value, match)
         target = target[key]
     target[path[-1]] = value
     with pytest.raises(ValueError, match=match):
-        apply_recipe_layout(config, _recipe_layout(), sample_pad_multiple=16)
+        apply_recipe_layout(config, _recipe_settings(), sample_pad_multiple=16)
 
 
 def test_policy_config_rejects_a_recipe_with_pipeline_parallelism():
-    layout = {**_recipe_layout(), "pipeline_model_parallel_size": 2}
+    layout = {**_recipe_settings(), "pipeline_model_parallel_size": 2}
     with pytest.raises(NotImplementedError, match="pipeline"):
         apply_recipe_layout(_policy_config(), layout, sample_pad_multiple=16)
+
+
+@pytest.mark.parametrize(
+    "policy_replays, recipe_replays", [(True, False), (False, True)]
+)
+def test_policy_config_rejects_router_replay_on_one_side_only(
+    policy_replays, recipe_replays
+):
+    config = _policy_config()
+    config["router_replay"] = {"enabled": policy_replays}
+    with pytest.raises(ValueError, match="router_replay"):
+        apply_recipe_layout(
+            config,
+            _recipe_settings(router_replay=recipe_replays),
+            sample_pad_multiple=16,
+        )
+
+
+def test_policy_config_accepts_router_replay_on_both_sides():
+    config = _policy_config()
+    config["router_replay"] = {"enabled": True}
+    apply_recipe_layout(
+        config, _recipe_settings(router_replay=True), sample_pad_multiple=16
+    )
+
+
+def test_policy_config_rejects_trainable_routers_with_a_recipe_that_freezes_them():
+    config = _policy_config()
+    config["megatron_cfg"]["freeze_moe_router"] = False
+    with pytest.raises(ValueError, match="freeze_moe_router"):
+        apply_recipe_layout(
+            config, _recipe_settings(freeze_moe_router=True), sample_pad_multiple=16
+        )
 
 
 def _training_batch() -> BatchedDataDict:
@@ -161,9 +204,10 @@ def test_clipped_pg_loss_sums_to_the_native_loss():
     loss_sum, sums = NeMoRLTrainingEngine.clipped_pg_loss(
         engine,
         batch,
-        SimpleNamespace(logprobs=logprobs.unsqueeze(0)),
+        SimpleNamespace(logprobs=logprobs.unsqueeze(0), logits=None),
         loss_fn=loss_fn,
         extrema=extrema,
+        logprob_chunk_size=None,
     )
 
     assert loss_sum / num_tokens == pytest.approx(float(native_loss), abs=1e-5)
@@ -180,7 +224,84 @@ def test_clipped_pg_loss_sums_to_the_native_loss():
     ]
 
 
-def _engine_without_model(seq_length: int = 16, pad_multiple: int = 4):
+@pytest.mark.mcore
+def test_clipped_pg_loss_scores_logits_with_the_megatron_prepare_step(monkeypatch):
+    """Logits go through NeMo RL's packed prepare step, on this rank's vocabulary slice."""
+    from types import SimpleNamespace
+
+    import nemo_rl.models.policy.training_engine_adapter.engine as adapter
+
+    loss_fn = _loss_fn()
+    data = _training_batch()
+    current = -torch.rand(2, 5)
+    num_tokens = (data["token_mask"] * data["sample_mask"].unsqueeze(-1)).sum()
+    native_loss, _ = loss_fn(
+        next_token_logprobs=current,
+        data=data,
+        global_valid_seqs=torch.tensor(2.0),
+        global_valid_toks=num_tokens,
+    )
+    call = {}
+
+    def prepare(**kwargs):
+        call.update(kwargs)
+        return {"next_token_logprobs": current}, kwargs["data"]
+
+    monkeypatch.setattr(adapter, "prepare_packed_loss_input", prepare)
+
+    # Samples of 6 and 4 tokens, padded to 8 and 4 in the packed row.
+    logits = torch.zeros(1, 12, 3)
+    tp_group = object()
+    batch = SimpleNamespace(
+        sample_inputs=[data],
+        packed_seq_params=SimpleNamespace(
+            cu_seqlens_q=torch.tensor([0, 6, 10]),
+            cu_seqlens_q_padded=torch.tensor([0, 8, 12]),
+        ),
+    )
+    engine = SimpleNamespace(
+        process_groups=SimpleNamespace(cp=None, tp=tp_group),
+        parallel_info={"tp_rank": 1},
+    )
+    loss_sum, _ = adapter.NeMoRLTrainingEngine.clipped_pg_loss(
+        engine,
+        batch,
+        SimpleNamespace(logprobs=None, logits=logits),
+        loss_fn=loss_fn,
+        extrema=defaultdict(list),
+        logprob_chunk_size=4,
+    )
+
+    assert loss_sum / num_tokens == pytest.approx(float(native_loss), abs=1e-5)
+    assert call["logits"] is logits
+    assert call["cu_seqlens_q"] == (0, 6, 10)
+    assert call["cu_seqlens_q_padded"] == (0, 8, 12)
+    assert call["vocab_parallel_rank"] == 1
+    assert call["vocab_parallel_group"] is tp_group
+    assert call["context_parallel_group"] is None
+    assert call["chunk_size"] == 4
+
+
+@pytest.mark.mcore
+def test_score_centering_is_supported_and_asks_for_logits():
+    from nemo_rl.models.policy.training_engine_adapter.engine import (
+        check_supported_loss,
+        loss_needs_logits,
+    )
+
+    score_centered = _score_centered_loss_fn()
+
+    check_supported_loss(score_centered)
+    assert loss_needs_logits(score_centered)
+    assert not loss_needs_logits(_loss_fn())
+
+
+def _engine_without_model(
+    seq_length: int = 16,
+    pad_multiple: int = 4,
+    pack_pad_multiple: int = 1,
+    replayed_layers: tuple[int, ...] = (),
+):
     """The adapter engine with only what its data hooks read: no model, one rank."""
     from types import SimpleNamespace
 
@@ -190,10 +311,15 @@ def _engine_without_model(seq_length: int = 16, pad_multiple: int = 4):
 
     engine = NeMoRLTrainingEngine.__new__(NeMoRLTrainingEngine)
     engine._recipe = SimpleNamespace(
-        model=SimpleNamespace(seq_length=seq_length), pad_to_max_length=False
+        model=SimpleNamespace(seq_length=seq_length),
+        pad_to_max_length=False,
+        router_replay=bool(replayed_layers),
+        router_replay_layer_index=None,
     )
     engine._runtime = SimpleNamespace(pg_collection=SimpleNamespace(cp=None))
+    engine._router_replay = SimpleNamespace(layer_indices=list(replayed_layers))
     engine.sample_pad_multiple = pad_multiple
+    engine.pack_pad_multiple = pack_pad_multiple
     return engine
 
 
@@ -273,6 +399,59 @@ def test_engine_takes_the_training_loss_mask_from_the_batch(monkeypatch):
 
 
 @pytest.mark.mcore
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the engine packs on the GPU")
+def test_engine_pads_each_packed_row_to_the_pack_multiple(monkeypatch):
+    _without_context_parallelism(monkeypatch)
+    engine = _engine_without_model(pack_pad_multiple=8)
+    data = _with_plan(_scoring_batch(), [[[0, 2], [2, 3]]])
+
+    first, second = engine.preprocess(data, training=False)
+
+    # 4 + 8 tokens fill a row of 16, and 4 tokens a row of 8. The added positions are
+    # padding: no target, no loss.
+    assert first.input_ids.shape == (1, 16)
+    assert second.input_ids.shape == (1, 8)
+    assert first.padding_mask.tolist() == [[False] * 10 + [True] * 6]
+    assert first.loss_mask.tolist() == [[1, 1, 1, 0, 1, 1, 1, 1, 1] + [0] * 7]
+
+
+def _routes(num_layers: int) -> torch.Tensor:
+    """Two expert ids per token and layer of ``_scoring_batch`` that name their own place."""
+    sample, position, layer, slot = torch.meshgrid(
+        torch.arange(3),
+        torch.arange(6),
+        torch.arange(num_layers),
+        torch.arange(2),
+        indexing="ij",
+    )
+    return sample * 1000 + position * 100 + layer * 10 + slot
+
+
+@pytest.mark.mcore
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the engine packs on the GPU")
+@pytest.mark.parametrize("recorded_layers, kept", [(3, [0, 2]), (2, [0, 1])])
+def test_engine_hands_the_routes_of_the_replayed_layers_to_the_model(
+    monkeypatch, recorded_layers, kept
+):
+    """Routes recorded for every decoder layer are reduced; MoE-only routes pass as they are."""
+    _without_context_parallelism(monkeypatch)
+    engine = _engine_without_model(replayed_layers=(0, 2))
+    data = _scoring_batch()
+    data["routed_experts"] = _routes(recorded_layers)
+    data = _with_plan(data, [[[0, 2], [2, 3]]])
+
+    first, _ = engine.preprocess(data, training=False)
+
+    routes = first.routed_experts
+    assert routes.shape == (1, 12, 2, 2)
+    assert routes.dtype == torch.int64
+    # Packed position 5 is token 1 of sample 1.
+    assert routes[0, 5].tolist() == [
+        [1100 + 10 * layer, 1100 + 10 * layer + 1] for layer in kept
+    ]
+
+
+@pytest.mark.mcore
 def test_engine_rejects_an_empty_planned_microbatch():
     data = _with_plan(_scoring_batch(), [[[0, 0], [0, 3]]])
     with pytest.raises(ValueError, match="no samples"):
@@ -302,10 +481,16 @@ class _FakeEngine:
         self.calls = []
         self.saved = None
         self.parallel_info = {"dp_rank": dp_rank, "dp_size": 1}
+        self.return_logits = None
+        self.logprob_chunk_size = None
+        # The gradient norm of a detached MTP head, which only such a model reports.
+        self.mtp_grad_norm = None
 
-    def forward_backward(self, data, loss_fn, loss_kwargs):
+    def forward_backward(self, data, loss_fn, loss_kwargs, return_logits):
         from types import SimpleNamespace
 
+        self.return_logits = return_logits
+        self.logprob_chunk_size = loss_kwargs["logprob_chunk_size"]
         loss_mask = data["token_mask"] * data["sample_mask"].unsqueeze(-1)
         tokens = int(loss_mask[:, 1:].sum())
         self.calls.append(
@@ -322,7 +507,10 @@ class _FakeEngine:
 
     def optim_step(self, adam_params):
         self.calls.append(("optim_step", adam_params.learning_rate))
-        return {"update_successful": True, "grad_norm": 0.25}
+        step = {"update_successful": True, "grad_norm": 0.25}
+        if self.mtp_grad_norm is not None:
+            step["mtp_grad_norm"] = self.mtp_grad_norm
+        return step
 
     def zero_grad(self):
         self.calls.append(("zero_grad",))
@@ -351,9 +539,12 @@ def _worker(dp_rank: int = 0):
     worker.engine = _FakeEngine(dp_rank)
     # One replica: its values are the totals.
     worker._sum_over_replicas = lambda values: values
+    worker._mtp_enabled = False
     worker.cfg = {
         "train_global_batch_size": 2,
+        "logprob_chunk_size": 2048,
         "megatron_cfg": {
+            "empty_unused_memory_level": 0,
             "optimizer": {
                 "lr": 1.0,
                 "min_lr": 0.1,
@@ -403,6 +594,100 @@ def test_streaming_train_step_adds_chunks_into_one_update():
     assert result["grad_norm"].tolist() == [0.25]
     assert worker._train_calls == 1
     assert worker._train_state is None
+    # The default loss reads the target logprobs only.
+    assert worker.engine.return_logits is False
+    assert "mtp_metrics" not in result
+
+
+def _score_centered_loss_fn():
+    from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+
+    return ClippedPGLossFn(
+        ClippedPGLossConfig(score_centering=True, reference_policy_kl_penalty=0.0)
+    )
+
+
+@pytest.mark.mcore
+def test_train_step_asks_the_engine_for_logits_when_the_loss_reads_them():
+    worker = _worker()
+
+    worker.begin_train_step(loss_fn=_score_centered_loss_fn())
+    worker.train_microbatch(data=_with_plan(_training_batch(), [[[0, 2]]]))
+
+    assert worker.engine.return_logits is True
+    assert worker.engine.logprob_chunk_size == 2048
+
+
+@pytest.mark.mcore
+def test_eval_mode_rejects_a_loss_that_reads_logits():
+    worker = _worker()
+    data = _with_plan(_training_batch(), [[[0, 2]]])
+    with pytest.raises(NotImplementedError, match="logits"):
+        worker.train(data, _score_centered_loss_fn(), eval_mode=True)
+
+
+@pytest.mark.mcore
+def test_train_step_reports_the_mtp_heads_as_the_megatron_policy_does(monkeypatch):
+    import nemo_rl.models.megatron.common as megatron_common
+
+    monkeypatch.setattr(
+        megatron_common,
+        "get_mtp_metrics",
+        lambda: {"mtp_1_loss": 1.5, "mtp_1_acceptance_rate": 40.0},
+    )
+    worker = _worker()
+    worker._mtp_enabled = True
+    worker.engine.mtp_grad_norm = 0.75
+
+    worker.begin_train_step(loss_fn=_loss_fn())
+    worker.train_microbatch(data=_with_plan(_training_batch(), [[[0, 2]]]))
+    result = worker.finish_train_step()
+
+    assert result["mtp_metrics"] == {
+        "mtp_1_loss": 1.5,
+        "mtp_1_acceptance_rate": 40.0,
+        "grad_norm": 0.75,
+    }
+    assert "mtp_grad_norm" not in result["all_mb_metrics"]
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("level, releases", [(0, 0), (1, 1), (2, 2)])
+def test_train_step_releases_cached_memory_at_the_configured_level(
+    monkeypatch, level, releases
+):
+    released = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: released.append(level))
+    worker = _worker()
+    worker.cfg["megatron_cfg"]["empty_unused_memory_level"] = level
+
+    worker.begin_train_step(loss_fn=_loss_fn())
+    worker.train_microbatch(data=_with_plan(_training_batch(), [[[0, 2]]]))
+    worker.finish_train_step()
+
+    # From level 1 after the chunk, from level 2 after the update as well.
+    assert len(released) == releases
+
+
+@pytest.mark.mcore
+def test_route_layout_follows_the_layers_the_engine_replays(monkeypatch):
+    from types import SimpleNamespace
+
+    import nemo_rl.models.policy.workers.training_engine_policy_worker as worker_module
+    from nemo_rl.experience.route_assembly import RouteLayout
+
+    layout = RouteLayout(moe_layer_numbers=(2, 4), total_num_layers=4, top_k=2)
+    monkeypatch.setattr(worker_module, "router_replay_layout", lambda model: layout)
+    worker = _worker()
+    worker.engine.recipe = SimpleNamespace(model=None)
+
+    # The engine numbers layers from 0, NeMo RL from 1.
+    worker.engine.router_replay_layers = [1, 3]
+    assert worker._routed_experts_layout() is layout
+
+    worker.engine.router_replay_layers = [0, 1]
+    with pytest.raises(ValueError, match="MoE layers"):
+        worker._routed_experts_layout()
 
 
 @pytest.mark.mcore
@@ -583,6 +868,7 @@ class _ScoringEngine:
 
     def forward_only(self, data, gather_output):
         self.plan = [end - start for start, end in data.micro_batch_indices[0]]
+        self.has_routes = "routed_experts" in data
         scores = data["input_ids"].float()
         scores[:, 0] = 0.0
         return scores
@@ -593,12 +879,19 @@ def test_scoring_follows_the_plan_and_keeps_the_row_order():
     worker = _worker()
     worker.engine = _ScoringEngine()
     worker.reference_engine = _ScoringEngine()
-    data = _with_plan(_scoring_batch(), [[[0, 2], [2, 3]]])
+    data = _scoring_batch()
+    data["routed_experts"] = torch.zeros(3, 6, 2, 2, dtype=torch.int64)
+    data = _with_plan(data, [[[0, 2], [2, 3]]])
 
     logprobs = worker.get_logprobs(data=data)["logprobs"]
     reference = worker.get_reference_policy_logprobs(data=data, micro_batch_size=None)
 
     assert worker.engine.plan == [2, 1]
+    assert worker.reference_engine.plan == [2, 1]
+    # The policy replays the rollout's routes; the reference model routes by itself.
+    assert worker.engine.has_routes
+    assert not worker.reference_engine.has_routes
+    assert "routed_experts" in data
     assert logprobs.tolist() == [
         [0.0, 11.0, 12.0, 13.0, 0.0, 0.0],
         [0.0, 21.0, 22.0, 23.0, 24.0, 25.0],

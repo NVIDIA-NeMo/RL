@@ -25,7 +25,11 @@ How the path is put together:
     the packed input tokens, sequence boundaries, positions and padding mask for this
     context-parallel rank. The override adds the two things the engine needs beyond the model
     inputs, because it scores targets inside the model and counts loss tokens itself: each
-    position's target token and loss mask, in the same layout.
+    position's target token and loss mask, in the same layout. Each packed row is padded as the
+    Megatron policy pads it (`_get_pack_sequence_parameters_for_megatron`), which a quantized
+    recipe needs. When the batch carries the rollout's expert routes, `process_microbatch` packs
+    them too and the override hands them to the engine, reduced to the layers the engine replays
+    (`engine.router_replay_layers`) if the batch has a column for every decoder layer.
   - `clipped_pg_loss` runs the loss the way the Megatron policy does: through NeMo RL's packed
     loss wrapper (`SequencePackingFusionLossWrapper`), which calls a prepare function and then
     the loss on NeMo RL's own microbatch. The Megatron policy's prepare function turns logits
@@ -35,7 +39,10 @@ How the path is put together:
     row. Every context-parallel rank then computes the same loss and the gather adds their
     gradients up, so the loss and metrics are divided by the number of those ranks, as the
     Megatron policy's `cp_normalize` does. The per-token loss inputs (advantages, the logprob
-    fields) are never packed.
+    fields) are never packed. A loss that reads more than the target token's logprob (score
+    centering) makes the worker call the engine with `return_logits=True`; the same loss method
+    then runs the Megatron policy's own prepare function, `prepare_packed_loss_input`, on this
+    rank's logits.
   - `postprocess_forward_only` gathers the scores with the same `prepare_packed_logprobs` and
     returns them in NeMo RL's `[B, S]` layout (token `i`'s logprob at position `i`), in the
     order the samples came in. The engine's own reassembly blocks and its microbatch mapping
@@ -53,10 +60,11 @@ How the path is put together:
 - The worker includes `TQWorkerMixin`, which adds the data-plane entry points (`*_presharded`):
   fetch this replica's samples from the data plane, call the worker's own method, write scores back.
 
-What works today: GRPO with `ClippedPGLossFn` (token-level loss), text input, sequence packing, a
-vLLM generation engine refit over IPC (colocated) or by NCCL broadcast (own GPUs), a frozen
-reference model, constant learning rate with linear warmup, checkpoint save and resume, and a
-streaming train step. See "Verified" below for which of these a run has confirmed.
+What works today: GRPO with `ClippedPGLossFn` (token-level loss, with or without score centering),
+text input, sequence packing, router replay, a vLLM generation engine refit over IPC (colocated)
+or by NCCL broadcast (own GPUs), a frozen reference model, constant learning rate with linear
+warmup, checkpoint save and resume, and a streaming train step. See "Verified" below for which of
+these a run has confirmed.
 
 ## 1. Gaps to feature parity with the Megatron policy
 
@@ -68,9 +76,13 @@ clear error; "absent" means the worker has no such method, so the call fails by 
 | Gap | State | What is needed |
 |---|---|---|
 | Losses other than `ClippedPGLossFn` (NLL, DPO, distillation, ...) | Raises in `check_supported_loss` (worker `begin_train_step`) | A loss method on `NeMoRLTrainingEngine` per loss. |
-| `ClippedPGLossFn` options: sequence-level loss, `sequence_level_importance_ratios`, `seq_logprob_error_in_loss`, `seq-mask-tis`, `score_centering`, `opd_full`, `positive_example_nll_weight > 0` | Raises in `check_supported_loss` | The loss now sees whole sequences, so what is left is normalization and logits. The adapter passes global counts of 1 and the engine divides the gradient once by its own token count; the Megatron policy passes the real global counts into the loss. Per option: `seq-mask-tis` keeps the token count as divisor, so the gradient needs only a verification run; its `is_oob_ratio` metric is a mean over sequences and needs the sequence count. Sequence-level loss and `sequence_level_importance_ratios` divide by the number of valid sequences: select the engine's per-sample normalization and report valid sequences from `postprocess_forward_backward`. `seq_logprob_error_in_loss` divides by the tokens that survive the in-loss filter (the Megatron worker rescales gradients in `_normalize_in_loss_seq_filter`): report the loss's survivor count as the token count from `postprocess_forward_backward`. `positive_example_nll_weight` adds a term with its own per-microbatch divisor, which one engine divisor cannot express: pass real global counts and call `optim_step(normalize_gradients=False)`. `score_centering` and `opd_full` read the model's logits, which the engine does not return yet (its `requires_logits` path). |
+| `ClippedPGLossFn` options: sequence-level loss, `sequence_level_importance_ratios`, `seq_logprob_error_in_loss`, `seq-mask-tis`, `opd_full`, `positive_example_nll_weight > 0` | Raises in `check_supported_loss` | The loss now sees whole sequences, so what is left is normalization and logits. The adapter passes global counts of 1 and the engine divides the gradient once by its own token count; the Megatron policy passes the real global counts into the loss. Per option: `seq-mask-tis` keeps the token count as divisor, so the gradient needs only a verification run; its `is_oob_ratio` metric is a mean over sequences and needs the sequence count. Sequence-level loss and `sequence_level_importance_ratios` divide by the number of valid sequences: select the engine's per-sample normalization and report valid sequences from `postprocess_forward_backward`. `seq_logprob_error_in_loss` divides by the tokens that survive the in-loss filter (the Megatron worker rescales gradients in `_normalize_in_loss_seq_filter`): report the loss's survivor count as the token count from `postprocess_forward_backward`. `positive_example_nll_weight` adds a term with its own per-microbatch divisor, which one engine divisor cannot express: pass real global counts and call `optim_step(normalize_gradients=False)`. `opd_full` needs a teacher's logits next to the model's. |
+| `score_centering` with `train(eval_mode=True)` | Raises in worker `train`. Training supports it: the loss runs on the engine's logits (`loss_needs_logits`) | Evaluation scores with `forward_only`, which returns no logits; call it with `return_logits=True` and run the loss method without gradients. |
+| Sampling settings of `policy.generation` other than temperature 1 without top-k and top-p | Ignored silently: `forward_only` scores with the model's plain log-softmax, and the loss on logits is prepared without sampling parameters. The Megatron policy applies them in both places | Reject them in `apply_recipe_layout`, or apply them: pass `TrainingSamplingParams` to `prepare_packed_loss_input` and score through the logits path. |
 | PPO critic (`TQValue`, `get_values_presharded`) | Absent: no engine-backed value worker in NeMo RL, and `Value.__init__` picks its worker from `megatron_cfg.enabled` only. The engine itself builds a value head (`from_recipe(output_head="value")`, the same `LinearForLastLayer` head NeMo RL installs); on the merged Megatron-Bridge that needs the head to accept `output_dtype`, a fix not merged yet | A value worker next to `MegatronValueWorker`, selected by `value.training_engine`; a loss method that runs NeMo RL's `MseValueLossFn` through the packed loss wrapper with a prepare step that gathers the values across context-parallel ranks and shifts them right by one, as `_value_loss_prepare_fn` does; `get_values` in the same `[B, S]` layout. On the policy side PPO needs nothing new for training; `finish_inference` is called only with colocated generation. There is no Megatron PPO recipe for Qwen3.5 to compare with yet. |
-| Router replay (routed experts from the rollout) | Not passed: `process_microbatch` packs `routed_experts` when the batch has it, but `preprocess` does not hand it to the engine, and the worker does not provide `_routed_experts_layout`. The engine can replay routing, but with a stricter rule than NeMo RL: it accepts the missing-route value (-1) at padding only and replaces it with a placeholder route. NeMo RL has -1 at real tokens (a sample's last token, messages generation recorded no routes for) and routes those tokens natively, through a patch of Megatron's `RouterReplay.get_replay_topk` | Engine: route natively where a real token's route is missing (or the adapter installs NeMo RL's patch and the engine lets -1 through). Layer numbering is settled on the engine side: `engine.router_replay_layers` gives the HF layer of each MoE layer (the Qwen3.5 recipe's `router_replay_layer_index`), which is what vLLM records under. Adapter: pass `routed_experts_cp_sharded` into the `PreparedMicrobatch` for the policy's scoring and training, not for the reference; `_routed_experts_layout` from the recipe's model config; require `policy.router_replay.enabled` and the recipe's `router_replay` to agree in `align_policy_config_with_recipe`. |
+| Router replay with a recipe that does not allow missing routes | The engine then accepts the missing-route value (-1) at padding only. NeMo RL has -1 at real tokens (a sample's last token, messages generation recorded no routes for), so such a batch fails the engine's microbatch check. With the recipe's `router_replay_allow_missing` the engine lets them through and the worker installs NeMo RL's patch of Megatron's `RouterReplay.get_replay_topk`, which routes those tokens natively | Engine: route natively where a real token's route is missing, so the patch is not needed. |
+| Router replay where NeMo RL and the engine number the MoE layers differently (Qwen3.5: two Megatron layers per Hugging Face layer) | Raises in worker `_routed_experts_layout`: the layout the data plane reduces routes with comes from NeMo RL's `router_replay_layout` on the recipe's model config, and must name the layers of `engine.router_replay_layers` | A route layout built from the engine's layer list and the generation backend's layer count. |
+| Router replay for the reference model | Not replayed, as in the Megatron policy (`get_reference_policy_logprobs` there scores with `require_router_replay=False`): the worker leaves `routed_experts` out of the batch it hands the reference engine | Nothing, unless the Megatron policy changes. |
 | SFT v2 (`train_placed_microbatches`) | Not tried | Needs a loss method for its loss first. |
 | Weighted (non 0/1) token or sample masks | Raises in the engine's microbatch check (`loss_mask must be a binary float32 mask`) | A binary loss mask for the engine's token count, with the weights left to NeMo RL's loss. |
 | Metrics `num_valid_samples`, `positive_nll_loss` | Dropped silently (`_NOT_ADDITIVE` in `engine.py`, a hand-written list). The ratio extrema are reported: every replica reports its own and the driver takes the min or max | Give them their own denominators. The loss's own `metric_normalizations` table says how each metric is normalized and could drive this. |
@@ -114,8 +126,9 @@ clear error; "absent" means the worker has no such method, so the call fails by 
 | Pipeline parallelism | Raises in `align_policy_config_with_recipe` | Engine support for PP. |
 | Multimodal input (images) | Only token ids reach the engine | Pass image inputs through `preprocess`; the engine's model call does not take them yet either. |
 | `worker_extension_cls_fqn` or `quant_cfg` together with `policy.training_engine` | Raises in `Policy.__init__` | |
-| `megatron_cfg` fields other than the layout, the Adam values, the schedule and `freeze_moe_router` | Ignored silently: the recipe decides the model, the precision and the rest of the optimizer. Today the two sides differ in `grad_reduce_in_fp32` (recipe true, baseline false), `use_precision_aware_optimizer` (baseline true), `overlap_grad_reduce` / `overlap_param_gather` (baseline true), recompute (recipe selective, baseline full), the MoE dispatcher (recipe flex with the HybridEP backend, baseline all-to-all) and the fused router and Gated DeltaNet kernels (recipe on, baseline off). `clip_grad` is 1.0 on both sides only by coincidence: `policy.max_grad_norm` does not reach the engine | Either override these from the recipe and print them, as for the layout, or reject values that differ. The dispatcher and the fusions change per-token scores (see "Numeric differences between the backends"); gradient precision moves the gradient norm by 0.01 to 0.09 percent only. |
-| Multi-token-prediction head and MoE auxiliary loss | Not wired: the run turns both off in the recipe overrides, as the baseline does. The Megatron worker sets `mtp_grad_scale_func` / `moe_grad_scale_func` per update and reports their metrics; this worker does not | Set the scale functions from the worker and report the metrics. |
+| `megatron_cfg` fields other than the layout, the Adam values, the schedule, `freeze_moe_router` and `empty_unused_memory_level` | Ignored silently: the recipe decides the model, the precision and the rest of the optimizer. Today the two sides differ in `grad_reduce_in_fp32` (recipe true, baseline false), `use_precision_aware_optimizer` (baseline true), `overlap_grad_reduce` / `overlap_param_gather` (baseline true), recompute (recipe selective, baseline full), the MoE dispatcher (recipe flex with the HybridEP backend, baseline all-to-all) and the fused router and Gated DeltaNet kernels (recipe on, baseline off). `clip_grad` is 1.0 on both sides only by coincidence: `policy.max_grad_norm` does not reach the engine | Either override these from the recipe and print them, as for the layout, or reject values that differ. The dispatcher and the fusions change per-token scores (see "Numeric differences between the backends"); gradient precision moves the gradient norm by 0.01 to 0.09 percent only. |
+| MoE auxiliary loss | Not wired. The Megatron worker sets `moe_grad_scale_func` per update and reports `moe_metrics`; this worker does not | Set the scale function from the worker and report the metrics. |
+| Multi-token-prediction head | The worker reports `mtp_metrics` (each head's loss and acceptance rate from Megatron's tracker, and the head's gradient norm). The engine normalizes a detached head's gradient itself, by the head's token count over the whole update; the Megatron worker sets `mtp_grad_scale_func` and weights each microbatch by its own count | Nothing for a detached head. A head that is not detached needs `mtp_grad_scale_func` from the worker. |
 | Entry points with other losses (SFT, DPO, distillation) | Not wired | Their loss methods. |
 | Worker utilities: `finish_inference`, `check_tensor_parallel_attributes`, `validate_forest_execution_padding`, `move_model`, `move_optimizer` | Absent | Add each when a caller needs it. |
 
@@ -185,6 +198,7 @@ What has been run and passed is in the appendix ("Verified").
   as two Megatron layers per Hugging Face layer, so the checkpoint was converted again and the
   run passes it as `policy.training_engine.checkpoint_path`; a checkpoint converted before that
   layout does not load. The Megatron policy does not run on this tree (see "Verified").
+- **Workaround: Megatron-Bridge's source first on `PYTHONPATH` with a Megatron-LM that has its own `megatron.bridge`.** Megatron-LM `main` hosts a partial `megatron.bridge` package since the model conversion code was ported into it (2026-11). `nemo_rl/__init__.py` appends the Megatron-LM repository to `sys.path`, so a process that imports `nemo_rl` first, as every Ray worker does, resolves `megatron.bridge` to that partial package and the engine fails to import (`No module named 'megatron.bridge.utils.common_utils'`). The Nano 3.5 runs set `PYTHONPATH` to Megatron-Bridge's `src` for the policy workers (`policy.megatron_cfg.env_vars`). Long-term fix: one home for `megatron.bridge`, or `nemo_rl/__init__.py` adding only the Megatron-LM packages it needs.
 
 ### Open investigations
 
@@ -241,6 +255,16 @@ Qwen3.5-35B-A3B, 16 training GPUs, engine recipe TP1 CP8 EP16, Megatron policy T
 | Fixed batch, production recipe, every advantage 1 (the loss is the mean NLL) | none | 2.0523 / 101.851 | 2.04708 / 101.743, 0.25% and 0.11% apart (job 5619210) |
 | Checkpoint save and resume | colocated vLLM | | save run 4 steps (job 5591078); resume continues at step 5 with the expected learning rate (job 5591086) |
 | Adapter unit tests | none | | passed (job 5590256) |
+
+Nemotron 3.5 Nano, MXFP8, recipe `nano35_text_rl_16gpu_mxfp8` (TP4 CP4 EP16, 16 GPUs), 2026-12-07. These runs used this path's files on an older NeMo RL tree (the one the workload's Megatron baseline ran on), with Megatron-Bridge `nano35-engine` (`135befcb` plus an uncommitted working tree) and Megatron-LM `079f1d4ad`; no workflow with generation has run yet.
+
+| Test | What ran | Engine |
+|---|---|---|
+| Worker gate, synthetic chunks | The 16 workers without generation: scoring, score-centered loss on logits with router replay, three chunks in one update with scoring in between, two updates, refit metadata | passed, 9 of 9 checks (job 9741932). A loss without score centering gives the same loss sum through the engine's target logprobs and through its logits |
+| Checkpoint | Save after one update (429 GiB, 26 s), restore in a new process | passed (job 9741091): no weight and no optimizer master copy differs after the restore; the next update uses the next learning rate |
+| Adapter unit tests | `test_training_engine_adapter.py` on a GPU node, without and with `--mcore-only` | passed, 11 and 26 tests (job 9742458) |
+
+Two measurements from these runs: per-token scores of one chunk differ between two processes that hold identical weights (0.07 on average, up to 0.9, sums equal to 2e-5), and peak memory per GPU was 35 GiB on the first training pass, 40 GiB after the first update and 53 GiB after the second.
 
 ### Closed investigations
 
@@ -318,10 +342,19 @@ worker's environment that builds the recipe and returns its layout. Then it:
   built); `max_total_sequence_length > training_engine.seq_length`; `seq_length` inside
   `recipe_kwargs`; `make_sequence_length_divisible_by` not a multiple of what the recipe's layout
   needs every sample padded to (the same rule the Megatron worker asserts);
+  `policy.router_replay.enabled` different from the recipe's `router_replay`;
+  `megatron_cfg.freeze_moe_router=false` with a recipe that freezes its routers
+  (`freeze_moe_router`);
 - raises NotImplementedError for a recipe with pipeline parallelism.
 
-`megatron_cfg` still supplies the optimizer, the learning-rate schedule, `train_iters` and
-`freeze_moe_router`; the recipe has no scheduler.
+`megatron_cfg` still supplies the optimizer, the learning-rate schedule, `train_iters`,
+`freeze_moe_router` and `empty_unused_memory_level` (when the worker releases cached GPU memory:
+from 1 after every chunk of an update, from 2 also after the update, as in the Megatron worker);
+the recipe has no scheduler. A recipe that freezes its routers does it
+itself (the main model's routers only, the MTP head's stays trainable); otherwise
+`megatron_cfg.freeze_moe_router` freezes every router through a hook of the worker. The padding of
+a packed row comes from `megatron_cfg`'s layout and quantization fields (`fp8_cfg`), as for the
+Megatron policy, so those must describe the recipe's precision.
 
 The worker checks nothing against the config. Like the Megatron worker, it relies on NeMo RL's
 worker grid and Megatron's process groups numbering the ranks the same way (TP fastest, then CP,

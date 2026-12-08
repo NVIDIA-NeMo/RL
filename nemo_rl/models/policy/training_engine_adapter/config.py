@@ -48,25 +48,29 @@ class TrainingEngineConfig(TypedDict):
 
 @ray.remote(num_cpus=1)
 def _recipe_layout(engine_config: TrainingEngineConfig) -> tuple[dict[str, Any], int]:
-    """Build the recipe and return its parallel layout.
+    """Build the recipe and return its parallel layout and router settings.
 
     Runs as a task in the engine worker's environment: the driver's cannot import the
     engine.
 
     Returns:
-        The recipe's value for each of the megatron_cfg layout fields, and the multiple
+        The recipe's value for each of the megatron_cfg layout fields and for its
+        router settings (``router_replay``, ``freeze_moe_router``), and the multiple
         every sample's length must be padded to for that layout.
     """
     from megatron.bridge.engine.batching import sequence_pad_multiple
 
     from nemo_rl.models.policy.training_engine_adapter.engine import build_recipe
 
-    model = build_recipe(engine_config).model
+    recipe = build_recipe(engine_config)
+    model = recipe.model
     layout = {
         "tensor_model_parallel_size": model.tensor_model_parallel_size,
         "context_parallel_size": model.context_parallel_size or 1,
         "pipeline_model_parallel_size": model.pipeline_model_parallel_size,
         "sequence_parallel": bool(model.sequence_parallel),
+        "router_replay": bool(recipe.router_replay),
+        "freeze_moe_router": bool(recipe.freeze_moe_router),
     }
     sample_pad_multiple = sequence_pad_multiple(
         cp_size=layout["context_parallel_size"],
@@ -89,7 +93,11 @@ def align_policy_config_with_recipe(policy_config: dict[str, Any]) -> None:
     register_worker_environment()
     layout, sample_pad_multiple = ray.get(
         _recipe_layout.options(
-            runtime_env=make_actor_runtime_env(TRAINING_ENGINE_WORKER_FQN)
+            runtime_env=make_actor_runtime_env(
+                TRAINING_ENGINE_WORKER_FQN,
+                # The task runs in the workers' environment, so it gets their variables.
+                extra_env_vars=policy_config["megatron_cfg"].get("env_vars"),
+            )
         ).remote(policy_config["training_engine"])
     )
     apply_recipe_layout(policy_config, layout, sample_pad_multiple)
@@ -102,9 +110,13 @@ def apply_recipe_layout(
 
     Args:
         policy_config: The policy config, changed in place.
-        layout: The recipe's value for each megatron_cfg layout field.
+        layout: The recipe's value for each megatron_cfg layout field and for its
+            router settings.
         sample_pad_multiple: The multiple the layout needs every sample padded to.
     """
+    # Imported here to break a circular import: nemo_rl.models.policy imports this module.
+    from nemo_rl.models.megatron.router_replay import router_replay_enabled
+
     engine_config = policy_config["training_engine"]
     megatron_cfg = policy_config["megatron_cfg"]
     packing = policy_config["sequence_packing"]
@@ -147,6 +159,17 @@ def apply_recipe_layout(
             f"policy.make_sequence_length_divisible_by={plan_multiple} must be a "
             f"multiple of {sample_pad_multiple}, which the recipe's layout needs every "
             "sample padded to."
+        )
+    if router_replay_enabled(policy_config) != layout["router_replay"]:
+        raise ValueError(
+            f"policy.router_replay.enabled={router_replay_enabled(policy_config)} "
+            f"but the recipe's router_replay={layout['router_replay']}: the rollout's "
+            "expert routes are replayed only when both are on."
+        )
+    if layout["freeze_moe_router"] and not megatron_cfg["freeze_moe_router"]:
+        raise ValueError(
+            "The recipe freezes the MoE routers of the main model, but "
+            "policy.megatron_cfg.freeze_moe_router=false."
         )
     if policy_config["max_total_sequence_length"] > seq_length:
         raise ValueError(
