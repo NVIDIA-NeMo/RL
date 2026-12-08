@@ -104,6 +104,10 @@ When the overridden venv has a Triton wheel with its own `ptxas-blackwell`, the 
 --build-arg MCORE_VENV_PACKAGE_OVERRIDES=triton==3.9.0
 ```
 
+`AUTOMODEL_VENV_PACKAGE_OVERRIDES` does the same for the worker venvs that carry the `automodel` extra. It is also empty by default.
+
+None of the three arguments changes a venv that carries the `modelopt` extra. The NVFP4 quantization kernels in ModelOpt call a Triton API that Triton 3.9 removed, so those venvs keep the locked packages and do not run on Rubin.
+
 The overridden venvs no longer match `uv.lock`. Anything that rebuilds them from the lock restores the locked packages: `uv sync`, `uv run --extra vllm`, `NRL_FORCE_REBUILD_VENVS=true`, or a `NEMO_RL_VENV_DIR` that points away from the prebuilt venvs.
 
 ## Stripping the uv Cache

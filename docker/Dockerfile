@@ -768,6 +768,8 @@ ARG VLLM_VENV_PACKAGE_OVERRIDES=
 # whose compiler knows a GPU newer than the one the locked torch's Triton targets:
 #   --build-arg MCORE_VENV_PACKAGE_OVERRIDES=triton==3.9.0
 ARG MCORE_VENV_PACKAGE_OVERRIDES=
+# The same for the worker venvs that carry the automodel extra.
+ARG AUTOMODEL_VENV_PACKAGE_OVERRIDES=
 ARG VLLM_VENV_PACKAGE_OVERRIDES_INDEX=https://download.pytorch.org/whl/cu134
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
@@ -828,6 +830,11 @@ override_venv_packages() {
         if [[ " $extras " != *" ${extra} "* ]]; then
             continue
         fi
+        # modelopt's NVFP4 kernels call a Triton API that Triton 3.9 removed.
+        if [[ " $extras " == *" modelopt "* ]]; then
+            echo "venv override [${extra}]: skipping ${venv_name} (modelopt extra)"
+            continue
+        fi
         venv_python="${NEMO_RL_VENV_DIR}/${venv_name}/bin/python"
         UV_LINK_MODE=hardlink uv pip install --no-config \
             --python "${venv_python}" \
@@ -851,6 +858,7 @@ override_venv_packages() {
 }
 override_venv_packages vllm "${VLLM_VENV_PACKAGE_OVERRIDES:-}" ", vllm, transformers.audio_utils"
 override_venv_packages mcore "${MCORE_VENV_PACKAGE_OVERRIDES:-}" ""
+override_venv_packages automodel "${AUTOMODEL_VENV_PACKAGE_OVERRIDES:-}" ""
 # The editable installs, wrapper metadata, and build-backend wheels added above are new in
 # this layer; hand only those to the runtime UID so it can re-sync the venvs offline. Stays
 # unconditional even when STRIP_UV_CACHE is set -- see the dependency layer's chown above
