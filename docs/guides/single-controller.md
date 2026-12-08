@@ -18,7 +18,7 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, full-batch CP>=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
 Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
@@ -63,7 +63,7 @@ Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
 `train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
 
-Streaming retains the full-batch restrictions above and additionally requires `policy.automodel_cfg.context_parallel_size: 1`, `loss_fn.positive_example_nll_weight: 0`, and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
+Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
 Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
 FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
 This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.

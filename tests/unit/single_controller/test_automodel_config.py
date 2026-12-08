@@ -152,12 +152,9 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
         _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
-def test_context_parallel_supported_full_batch_only(config: dict[str, Any]) -> None:
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> None:
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
     validate_single_controller_config(MasterConfig(**config))
-
-    config["async_rl"]["min_groups_for_streaming_train"] = 1
-    with pytest.raises(
-        ValueError, match=r"Unsupported: .*policy\.automodel_cfg\.context_parallel_size"
-    ):
-        _validate_automodel_single_controller_config(MasterConfig(**config))

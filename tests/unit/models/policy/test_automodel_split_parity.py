@@ -231,8 +231,25 @@ def _dispatch_batch(policy: Policy, data: BatchedDataDict) -> None:
     )
 
 
+def _slice_to_seq_len(data: BatchedDataDict, seq_len: int) -> BatchedDataDict:
+    """Trim sequence-axis tensors to ``seq_len`` to vary sequence lengths across chunks."""
+    trimmed = {}
+    for key, value in data.items():
+        if isinstance(value, torch.Tensor) and value.ndim >= 2:
+            trimmed[key] = value[:, :seq_len].clone()
+        elif key == "input_lengths":
+            trimmed[key] = value.clamp(max=seq_len).clone()
+        else:
+            trimmed[key] = value.clone() if isinstance(value, torch.Tensor) else value
+    return BatchedDataDict(trimmed)
+
+
 def _run_split(
-    policy: Policy, data: BatchedDataDict, *, partial_dispatch: bool = False
+    policy: Policy,
+    data: BatchedDataDict,
+    *,
+    partial_dispatch: bool = False,
+    varying_chunk_seqlen: bool = False,
 ) -> list[dict[str, Any]]:
     """Drive the worker split API the way TQPolicy does, minus the TQ data plane.
 
@@ -245,11 +262,19 @@ def _run_split(
     policy.prepare_for_training()
     results = []
     midpoint = data.size // 2
-    batches = (
-        (data.slice(0, midpoint), data.slice(midpoint, data.size))
-        if partial_dispatch
-        else (data,)
-    )
+    if partial_dispatch:
+        first_chunk = data.slice(0, midpoint)
+        second_chunk = data.slice(midpoint, data.size)
+        if varying_chunk_seqlen:
+            # Trim the first chunk to a shorter aligned length so streaming
+            # dispatches exercise changing sequence lengths under CP=2.
+            first_seq_len = (
+                (int(first_chunk["input_lengths"].max().item()) + 31) // 32
+            ) * 32
+            first_chunk = _slice_to_seq_len(first_chunk, first_seq_len)
+        batches: tuple[BatchedDataDict, ...] = (first_chunk, second_chunk)
+    else:
+        batches = (data,)
     for loss_fn in _loss_fns():
         for step in range(NUM_STEPS):
             for abort in [True, False] if step == 0 else [False]:
@@ -530,4 +555,70 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
     # accumulation tolerance and sort per-microbatch metrics across DP layouts.
     _assert_step_metrics_match(
         cp1_results, cp2_results, partial_dispatch=True, rtol=1e-2, atol=1e-3
+    )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
+def test_streaming_split_cp2_matches_full_batch_cp2(
+    request, expert_parallel_size: int
+) -> None:
+    """Streaming SC with CP=2 matches full-batch SC with CP=2 across changing seqlens."""
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(
+        request.getfixturevalue(
+            "tiny_fp32_model_path"
+            if expert_parallel_size == 1
+            else "tiny_moe_model_path"
+        )
+    )
+    case = f"ep{expert_parallel_size}"
+
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cp2-full-{case}",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=None,
+        context_parallel_size=2,
+    )
+    data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+    # Make the first chunk strictly shorter than the second chunk so streaming
+    # dispatches exercise changing sequence lengths under CP=2.
+    midpoint = data.size // 2
+    data["input_lengths"][:midpoint] = torch.tensor(
+        [30, 27][:midpoint], dtype=torch.int32
+    )
+    data["attention_mask"] = (
+        torch.arange(SEQ_LEN)[None, :] < data["input_lengths"][:, None]
+    ).float()
+    data["token_mask"] = data["attention_mask"].clone()
+    data["token_mask"][:, :8] = 0
+    try:
+        _add_logprobs(policy, data)
+        full_results = _run_split(policy, data, partial_dispatch=False)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cp2-stream-{case}",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=None,
+        context_parallel_size=2,
+    )
+    try:
+        stream_results = _run_split(
+            policy, data, partial_dispatch=True, varying_chunk_seqlen=True
+        )
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert all(result["grad_norm"] > 0 for result in full_results)
+    # Streaming accumulates unnormalized gradients across chunks and rescales
+    # once at finish_train_step, changing bf16 rounding vs full-batch.
+    _assert_step_metrics_match(
+        full_results, stream_results, partial_dispatch=True, rtol=1e-2, atol=1e-3
     )
