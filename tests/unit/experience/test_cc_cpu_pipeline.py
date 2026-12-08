@@ -25,6 +25,7 @@ from nemo_gym.token_id_capture.staging.records import RolloutManifest, StageResu
 from nemo_rl.algorithms.async_utils.replay_buffer import TQReplayBuffer
 from nemo_rl.algorithms.async_utils.staleness_sampler import InOrderSampler
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
+from nemo_rl.data_plane.schema import ROUTER_EXCLUDED_ROWS
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler
 from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
@@ -217,9 +218,9 @@ def test_mixed_cc_snapshot_restores_segmented_replay_and_owner_advantages(
     # Corrupt a committed child while retaining sound original prompt evidence.
     key = failed["manifest"].records[-1].staging_key
     plane._partitions["staged"].rows[key]["digest_bytes"][0] ^= 1
-    result = finalize(finalizer, [healthy, [failed]], execution_row_multiple=3)
+    result = finalize(finalizer, [healthy, [failed]])
     meta = result.meta
-    assert meta.size == 6
+    assert meta.size == 4
     if mask_all:
         # Loss filtering does not remove the verified physical input layouts.
         plane.put_samples(
@@ -263,7 +264,7 @@ def test_mixed_cc_snapshot_restores_segmented_replay_and_owner_advantages(
             pad_value_dict={"token_ids": 0},
             include_message_violation_fields=False,
         )
-        # Two logical owners, six physical rows, and capacity for one group.
+        # Two logical owners, four physical rows, and capacity for one group.
         count = await restored_buffer.load_state_dict(
             state,
             max_groups=1,
@@ -299,7 +300,7 @@ def test_mixed_cc_snapshot_restores_segmented_replay_and_owner_advantages(
 
 
 @pytest.mark.parametrize("logprobs", [False, True])
-def test_mixed_failed_owner_padding_replay_and_controller(
+def test_mixed_failed_owner_replay_and_controller(
     pipeline: tuple,
     monkeypatch: pytest.MonkeyPatch,
     logprobs: bool,
@@ -310,13 +311,11 @@ def test_mixed_failed_owner_padding_replay_and_controller(
     # Corrupt a committed child while retaining sound original prompt evidence.
     key = failed["manifest"].records[-1].staging_key
     plane._partitions["staged"].rows[key]["digest_bytes"][0] ^= 1
-    result = finalize(finalizer, [healthy, [failed]], execution_row_multiple=3)
+    result = finalize(finalizer, [healthy, [failed]])
     meta = result.meta
-    assert meta.size == 6 and result.valid_row_count == 3
-    assert [tag["uses_borrowed_input"] for tag in meta.tags] == [False] * 3 + [True] * 3
-    assert [tag["is_execution_padding"] for tag in meta.tags] == [False] * 4 + [
-        True
-    ] * 2
+    assert meta.size == 4 and result.valid_row_count == 3
+    assert [tag["uses_borrowed_input"] for tag in meta.tags] == [False] * 3 + [True]
+    assert [tag["is_execution_padding"] for tag in meta.tags] == [False] * 4
     assert plane.list_sample_ids("staged") == []
 
     async def exercise() -> None:
@@ -333,11 +332,19 @@ def test_mixed_failed_owner_padding_replay_and_controller(
             data = plane.get_samples(
                 batch.sample_ids,
                 "train",
-                ["total_reward", "sample_mask", "token_mask", "advantages"],
+                [
+                    "total_reward",
+                    "sample_mask",
+                    "token_mask",
+                    "advantages",
+                    ROUTER_EXCLUDED_ROWS,
+                ],
             )
-            assert data["total_reward"].tolist() == [1, 1, 1, 2, 0, 0]
-            assert data["sample_mask"].tolist() == [1, 1, 1, 0, 0, 0]
-            for index in range(6):
+            assert data["total_reward"].tolist() == [1, 1, 1, 2]
+            assert data["sample_mask"].tolist() == [1, 1, 1, 0]
+            # The failed owner's row borrows input; routers skip it.
+            assert data[ROUTER_EXCLUDED_ROWS].tolist() == [False] * 3 + [True]
+            for index in range(4):
                 mask = data["token_mask"][index].bool()
                 if index < 3:
                     # Only the healthy owner votes: reward and baseline are
