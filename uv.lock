@@ -67,7 +67,7 @@ constraints = [
 overrides = [
     { package = { name = "megatron-bridge" }, dependencies = [{ name = "hydra-core", specifier = ">=1.3.4,<1.5" }] },
     { package = { name = "tensorrt-llm" }, dependencies = [{ name = "apache-tvm-ffi", specifier = "==0.1.11" }, { name = "nvidia-cudnn-frontend", specifier = "==1.25" }] },
-    { name = "aisimulate", marker = "sys_platform == 'never'" },
+    { name = "aisim", marker = "sys_platform == 'never'" },
     { name = "av", marker = "sys_platform == 'never'" },
     { name = "decord2", marker = "sys_platform == 'never'" },
     { name = "deep-ep", git = "https://github.com/deepseek-ai/DeepEP.git?rev=17cfb817bccec3a9c247013360cc550c2bac441e" },
@@ -198,7 +198,7 @@ wheels = [
 
 [[package]]
 name = "ai-dynamo"
-version = "1.8.0.dev20261117"
+version = "1.9.0.dev20261208"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ai-dynamo-runtime" },
@@ -214,20 +214,20 @@ dependencies = [
     { name = "zstandard" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e3/7f/69ae9a91b91bdc6c9a326486f252d2e29526818fdb327f15a9ce466e945d/ai_dynamo-1.8.0.dev20261117-py3-none-any.whl", hash = "sha256:23386f5538c441d412c47568ea8e4ca0b845b7b7f2f946aca51ffee47d7d7425", size = 5273261, upload-time = "2026-11-17T11:32:37.919Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/2f/62ae554a463778bbcc42fea03e5200173768c9719efc5f8ae6506640d1cf/ai_dynamo-1.9.0.dev20261208-py3-none-any.whl", hash = "sha256:d403e5719fe1487ddc1171d40213c5ccb8631a2845520cf253072bb2a2e12e1f", size = 5682755, upload-time = "2026-12-08T12:41:51.269Z" },
 ]
 
 [[package]]
 name = "ai-dynamo-runtime"
-version = "1.8.0.dev20261117"
+version = "1.9.0.dev20261208"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "uvloop" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/45/7d/b66068294c486500420fc0e9bda2c578c1fa504b0a898f6fd16cb60007f1/ai_dynamo_runtime-1.8.0.dev20261117-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:5cf75c9ceda32e638d6986a25b9d3b5ab163a6e80faaf0fcec7188c2ad2dc3bb", size = 84888795, upload-time = "2026-11-17T11:34:00.931Z" },
-    { url = "https://files.pythonhosted.org/packages/40/39/7a96952f3ad68c44c993e93875720bd2bf46ad4008fea93febb3d7795ef0/ai_dynamo_runtime-1.8.0.dev20261117-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:82fa1e218d63365e74ea85692c0933116fe8b330578aaf3df44a0cbe4fbf26fe", size = 86257163, upload-time = "2026-11-17T11:34:32.366Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/c6/91aa7896a0d555764ee36d683bc07555ed97b05ec7ac43dc0b1529a0cfce/ai_dynamo_runtime-1.9.0.dev20261208-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:d8450fc81cdded7ecf0ecd8adaff5c4178a792d8003450de537e74b03322d1cb", size = 97326529, upload-time = "2026-12-08T12:42:39.951Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/d6/00e3f2523758b6a0b881346caffba9a30041ea7e3af0243f58340db17260/ai_dynamo_runtime-1.9.0.dev20261208-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:98660bbf8eff1d3e8db11dd0239e84608bc07690266edd40c0b3d13f871d82aa", size = 97785353, upload-time = "2026-12-08T12:43:14.864Z" },
 ]
 
 [[package]]

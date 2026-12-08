@@ -95,4 +95,4 @@ What a Dynamo upgrade has to re-check:
 The one vLLM↔Dynamo wire coupling is vLLM's KV-event msgpack, which Dynamo's router decodes. A change there degrades routing, not serving. The managed runtime logs the router's applied-event counts at shutdown, and the Dynamo functional overlays fail if the engines published events but none were applied (`tests/functional/check_dynamo_overlay.sh`).
 
 ai-dynamo's own dependency bounds (`ai-dynamo-runtime` caps pydantic, for example) can still block a vLLM bump, and the import guard does not see them.
-Until a Dynamo release lifts a bound, override it under `[tool.uv] override-dependencies` (as `aisimulate` and `kubernetes` are), and let the vLLM-lane Dynamo unit tests catch a real break.
+Until a Dynamo release lifts a bound, override it under `[tool.uv] override-dependencies` (as `aisim` and `kubernetes` are), and let the vLLM-lane Dynamo unit tests catch a real break.
