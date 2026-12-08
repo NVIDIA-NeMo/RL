@@ -349,10 +349,14 @@ class NeMoRLOpenAIServingMixin:
             )
 
         ended = None
+        reasoning_parser_kwargs = None
         if isinstance(request, ChatCompletionRequest):
+            parser, reasoning_parser_kwargs = self._request_parser(
+                request, render_kwargs
+            )
             ended = reasoning_ended(
                 request,
-                self._request_parser(request, render_kwargs),
+                parser,
                 engine_prompt["prompt_token_ids"],
             )
 
@@ -422,28 +426,37 @@ class NeMoRLOpenAIServingMixin:
             rewritten_history=rewritten_history,
             request_max_tokens=request_max_tokens,
             reasoning_ended=ended,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
             conversation=conversation,
             engine_prompt=engine_prompt,
         )
 
-    def _request_parser(self, request, render_kwargs: dict[str, Any]) -> Any:
-        """The call's parser, built as vLLM's chat serving builds its own.
+    def _request_parser(
+        self, request: Any, render_kwargs: dict[str, Any]
+    ) -> tuple[Any, Optional[dict[str, Any]]]:
+        """The call's parser and its engine kwargs, built as vLLM's chat serving builds them.
 
-        None when no reasoning parser is configured: nothing reads it then.
+        ``(None, None)`` when no reasoning parser is configured: nothing reads them then.
         """
         parser_cls = render_kwargs["parser"]
         if parser_cls is None or parser_cls.reasoning_parser_cls is None:
-            return None
+            return None, None
         chat_params = request.build_chat_params(
             render_kwargs["default_template"],
             render_kwargs["default_template_content_format"],
         ).with_defaults(render_kwargs["default_template_kwargs"])
-        return parser_cls(
+        parser = parser_cls(
             self.renderer.get_tokenizer(),
             request.tools,
             chat_template_kwargs=chat_params.chat_template_kwargs,
             model_config=self.model_config,
         )
+        parser_kwargs = (
+            {"chat_template_kwargs": chat_params.chat_template_kwargs}
+            if parser.reasoning_parser is not None
+            else None
+        )
+        return parser, parser_kwargs
 
     # vLLM 0.25 moved chat preprocessing to
     # OnlineRenderer.preprocess_chat (tool_parser/reasoning_parser were
@@ -481,9 +494,6 @@ class NeMoRLOpenAIServingMixin:
             ),
             admission=admission,
         )
-        if isinstance(request, NeMoRLChatCompletionRequest):
-            # The request's SamplingParams carry it to the engine client.
-            request._template_reasoning_ended = rendered.reasoning_ended
         plan = await prepare_prompt(
             rendered,
             resolve_prefix=host._resolve_admission_prefix,
@@ -495,13 +505,22 @@ class NeMoRLOpenAIServingMixin:
             measure_only=not isinstance(request, NeMoRLChatCompletionRequest),
             tokenizer=self.renderer.tokenizer,
         )
-        await start_capture(
+        resumed_reasoning_ended = await start_capture(
             host,
             request,
             rendered.engine_prompt,
             plan,
             max_model_len=self.model_config.max_model_len,
+            reasoning_ended=rendered.reasoning_ended,
+            reasoning_parser_kwargs=rendered.reasoning_parser_kwargs,
         )
+        if isinstance(request, NeMoRLChatCompletionRequest):
+            # The request's SamplingParams carry it to the engine client.
+            request._template_reasoning_ended = (
+                rendered.reasoning_ended
+                if resumed_reasoning_ended is None
+                else resumed_reasoning_ended
+            )
         return rendered.conversation, [rendered.engine_prompt]
 
 
@@ -527,6 +546,7 @@ class RenderedChat:
     request_max_tokens: Optional[int]
     # Whether reasoning is over before the call generates (reasoning_ended).
     reasoning_ended: Optional[bool]
+    reasoning_parser_kwargs: Optional[dict[str, Any]]
     conversation: list[Any]
     # The full render, multimodal inputs included; its ids are the template's.
     engine_prompt: dict[str, Any]

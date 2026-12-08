@@ -43,6 +43,7 @@ from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
 )
 from vllm.exceptions import GracefulHTTPError, VLLMClientError, VLLMValidationError
+from vllm.reasoning.abs_reasoning_parsers import ReasoningParserManager
 
 from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.models.generation.capture_context import SystemMessageReordered
@@ -423,6 +424,42 @@ async def prepare_prompt(
     )
 
 
+def _resumed_reasoning_ended(
+    host: Any,
+    request: Any,
+    template_token_ids: list[int],
+    saved_output_token_ids: list[int],
+    *,
+    initial_reasoning_ended: Optional[bool],
+    reasoning_parser_kwargs: Optional[dict[str, Any]],
+) -> Optional[bool]:
+    """Recompute ``reasoning_ended`` for a resumed call when the engine has a reasoning parser."""
+    if (
+        initial_reasoning_ended is True
+        or not getattr(request, "include_reasoning", True)
+        or getattr(request, "_grammar_from_parser", False)
+    ):
+        return None
+    llm = getattr(host, "llm", None)
+    vllm_config = getattr(llm, "vllm_config", None)
+    model_config = getattr(vllm_config, "model_config", None)
+    if getattr(model_config, "skip_tokenizer_init", False):
+        return None
+    structured_cfg = getattr(vllm_config, "structured_outputs_config", None)
+    parser_name = getattr(structured_cfg, "reasoning_parser", None)
+    if not parser_name:
+        return None
+    plugin = getattr(structured_cfg, "reasoning_parser_plugin", None)
+    if plugin and parser_name not in ReasoningParserManager.list_registered():
+        ReasoningParserManager.import_reasoning_parser(plugin)
+    parser_cls = ReasoningParserManager.get_reasoning_parser(parser_name)
+    parser = parser_cls(
+        tokenizer=llm.renderer.get_tokenizer(),
+        **(reasoning_parser_kwargs or {}),
+    )
+    return parser.is_reasoning_end(list(template_token_ids) + saved_output_token_ids)
+
+
 async def start_capture(
     host: Any,
     request: Any,
@@ -430,14 +467,18 @@ async def start_capture(
     plan: PreparedPrompt,
     *,
     max_model_len: int,
-) -> None:
+    template_token_ids: Optional[list[int]] = None,
+    reasoning_ended: Optional[bool] = None,
+    reasoning_parser_kwargs: Optional[dict[str, Any]] = None,
+) -> Optional[bool]:
     """Take a prepared prompt to the start of its capture, on the engine's worker.
 
     In order: resolve a restore from a checkpoint cut (its saved rows replace
-    the prepared prompt), set the output budget, snapshot the call's media for
-    capture, make ``engine_prompt`` the final prompt (its media placeholders
-    moved with the splice), begin the call's capture, and have the engine
-    answer a restored call that had already finished.
+    the prepared prompt), recompute ``reasoning_ended`` when a resumed call
+    runs under an engine reasoning parser, set the output budget, snapshot the
+    call's media for capture, make ``engine_prompt`` the final prompt (its
+    media placeholders moved with the splice), begin the call's capture, and
+    have the engine answer a restored call that had already finished.
 
     Args:
         host: The vLLM worker; it owns token capture.
@@ -446,6 +487,15 @@ async def start_capture(
             coordinates; updated in place.
         plan: The call's prepared prompt.
         max_model_len: The engine's context length.
+        template_token_ids: The call's template token ids before any splice;
+            defaults to ``engine_prompt["prompt_token_ids"]``.
+        reasoning_ended: The template-level ``reasoning_ended`` decision.
+        reasoning_parser_kwargs: Per-request kwargs passed to the engine's
+            reasoning parser.
+
+    Returns:
+        The recomputed ``reasoning_ended`` for a resumed call under an engine
+        reasoning parser, or None to keep the caller's value.
     """
     admission = plan.admission
     serving_admission = plan.serving_admission
@@ -459,6 +509,7 @@ async def start_capture(
     max_tokens = plan.max_tokens
     restored = None
     terminal = None
+    resumed_reasoning_ended = None
     if serving_admission is not None:
         # A cut this worker cannot use comes back as None: the prepared prompt
         # stands, and the call regenerates.
@@ -475,6 +526,19 @@ async def start_capture(
             admission = resolved_admission
         serving_admission = resolved_admission
     if restored is not None:
+        template_ids = (
+            engine_prompt["prompt_token_ids"]
+            if template_token_ids is None
+            else template_token_ids
+        )
+        resumed_reasoning_ended = _resumed_reasoning_ended(
+            host,
+            request,
+            template_ids,
+            restored.resumed_generation_token_ids,
+            initial_reasoning_ended=reasoning_ended,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
+        )
         # The saved rows are the exact engine prompt at the cut: never spliced or
         # truncated again (test_vllm_progress_read_layout.py).
         splice = None
@@ -556,6 +620,7 @@ async def start_capture(
         serve_restored_terminal(
             request, engine_prompt, terminal, admission, max_model_len=max_model_len
         )
+    return resumed_reasoning_ended
 
 
 async def save_capture(host: Any, request: Any, content: dict) -> dict:
