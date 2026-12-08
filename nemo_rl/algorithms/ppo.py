@@ -35,6 +35,7 @@ from nemo_rl.algorithms.grpo import (
     _raise_if_single_controller_masking_options_set,
     aggregate_rollout_metrics,
     compute_and_apply_seq_logprob_error_masking,
+    create_async_replay_buffer,
     extract_initial_prompt_messages,
     refit_policy_generation,
     scale_rewards,
@@ -2364,7 +2365,7 @@ def async_ppo_train(
             )
 
     # Import async utilities only when needed (heavy Ray actors).
-    from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector, ReplayBuffer
+    from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector
 
     timer = Timer(context={"worker": "driver"})
     training_wall_start = time.perf_counter()
@@ -2484,12 +2485,8 @@ def async_ppo_train(
     print(f"   - warmup_generation_lead_steps: {warmup_generation_lead_steps}")
     print(f"   - optimal_buffer_size: {optimal_buffer_size}")
 
-    replay_buffer = ReplayBuffer.options(
-        runtime_env=make_actor_runtime_env(
-            "nemo_rl.algorithms.async_utils.ReplayBuffer"
-        )
-    ).remote(
-        max_size=optimal_buffer_size,
+    replay_buffer = create_async_replay_buffer(
+        optimal_buffer_size,
         drop_incomplete_targets_on_restore=(
             async_config.drop_incomplete_targets_on_restore
         ),

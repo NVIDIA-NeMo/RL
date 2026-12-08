@@ -27,6 +27,7 @@ import numpy as np
 import ray
 import torch
 from pydantic import BaseModel, Field, model_validator
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -220,6 +221,34 @@ from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_supp
 # Configuration
 # ===============================================================================
 TokenizerType = TypeVar("TokenizerType", bound=PreTrainedTokenizerBase)
+
+
+def create_async_replay_buffer(
+    max_size: int, *, drop_incomplete_targets_on_restore: bool
+) -> Any:
+    """Start the async replay buffer actor on the driver's node.
+
+    The actor writes ``replay_buffer.pt`` into the checkpoint directory the
+    driver creates and reads it back from the one the driver resumes from, so
+    it must see the driver's filesystem: a ``checkpointing.checkpoint_dir`` on
+    node-local disk exists only on the driver's node, and Ray may place an
+    unpinned actor on any node. It holds no CPU, so it can also be placed on a
+    driver node that advertises none.
+    """
+    from nemo_rl.algorithms.async_utils import ReplayBuffer
+
+    return ReplayBuffer.options(
+        runtime_env=make_actor_runtime_env(
+            "nemo_rl.algorithms.async_utils.ReplayBuffer"
+        ),
+        num_cpus=0,
+        scheduling_strategy=NodeAffinitySchedulingStrategy(
+            node_id=ray.get_runtime_context().get_node_id(), soft=False
+        ),
+    ).remote(
+        max_size=max_size,
+        drop_incomplete_targets_on_restore=drop_incomplete_targets_on_restore,
+    )
 
 
 def _maybe_restore_async_replay_buffer_checkpoint(
@@ -5533,7 +5562,7 @@ def async_grpo_train(
             )
 
     # Import async utilities only when needed
-    from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector, ReplayBuffer
+    from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector
 
     timer = Timer(context={"worker": "driver"})
     _telemetry = get_telemetry_handle()
@@ -5601,10 +5630,6 @@ def async_grpo_train(
     print(f"   - train_global_batch_size: {train_gbs}")
     print(f"   - min_trajectories_needed: {min_trajectories_needed} (async mode)")
 
-    _replay_runtime_env = make_actor_runtime_env(
-        "nemo_rl.algorithms.async_utils.ReplayBuffer"
-    )
-
     # Calculate optimal buffer size based on generation limits to prevent length bias
     # Each weight version generates exactly num_prompts_per_step trajectories
     # With max_age_steps, we keep trajectories from multiple weight versions
@@ -5614,9 +5639,8 @@ def async_grpo_train(
         num_prompts_per_step * max_trajectory_age_steps * late_arrival_slack
     )
 
-    replay_buffer = ReplayBuffer.options(runtime_env=_replay_runtime_env).remote(
-        max_size=optimal_buffer_size,
-        drop_incomplete_targets_on_restore=False,
+    replay_buffer = create_async_replay_buffer(
+        optimal_buffer_size, drop_incomplete_targets_on_restore=False
     )
 
     last_checkpoint_path = checkpointer.get_latest_checkpoint_path()

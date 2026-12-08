@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+import nemo_rl.algorithms.grpo as grpo_mod
 import nemo_rl.algorithms.ppo as ppo_mod
 from nemo_rl.algorithms.advantage_estimator import (
     GAEConfig,
@@ -1081,6 +1082,7 @@ def _run_mock_ppo_train(
         monkeypatch.setattr(async_utils, "ReplayBuffer", replay_type)
         monkeypatch.setattr(async_utils, "AsyncTrajectoryCollector", collector_type)
         monkeypatch.setattr(ppo_mod, "make_actor_runtime_env", lambda _actor: {})
+        monkeypatch.setattr(grpo_mod, "make_actor_runtime_env", lambda _actor: {})
         monkeypatch.setattr(ppo_mod.ray, "get", lambda value, **_kwargs: value)
         monkeypatch.setattr(ppo_mod.ray, "kill", lambda _actor: None)
 
@@ -3000,11 +3002,12 @@ def test_async_ppo_initial_refit_failure_cleans_up_actors(monkeypatch):
     collector_type.options.return_value.remote.return_value = collector_actor
     monkeypatch.setattr(async_utils, "ReplayBuffer", replay_type)
     monkeypatch.setattr(async_utils, "AsyncTrajectoryCollector", collector_type)
-    monkeypatch.setattr(
-        ppo,
-        "make_actor_runtime_env",
-        lambda _actor: {"py_executable": "/tmp/fake-venv/bin/python"},
-    )
+    for module in (ppo, grpo_mod):
+        monkeypatch.setattr(
+            module,
+            "make_actor_runtime_env",
+            lambda _actor: {"py_executable": "/tmp/fake-venv/bin/python"},
+        )
     monkeypatch.setattr(
         ppo,
         "refit_policy_generation",
