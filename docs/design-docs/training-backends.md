@@ -177,5 +177,6 @@ policy:
 ```
 
 - Only Megatron `torch_dist` loads from a filesystem path use it; `msc://` checkpoints and the Automodel backend keep PyTorch's reader.
-- Peak host memory per rank grows to about 1 GiB of read-ahead plus twice the largest checkpoint item.
-- It replaces PyTorch's `FileSystemReader.read_data`, checked against the version in torch 2.11 to 2.13. If a torch upgrade changes that function, setup fails with a message to set `parallel_read_threads: 1` or update `nemo_rl/models/megatron/ckpt_parallel_read.py`.
+- Each tensor's bytes are read straight into its destination when that is a contiguous CPU tensor of the saved dtype and shape. Any other destination (a GPU tensor, another dtype, a strided view) gets them through a host tensor of the saved dtype first, with up to about 1 GiB, or one item where that is more, staged at a time. Byte items and items with storage transforms load with PyTorch's own code.
+- A destination that is a tensor subclass, such as an FP8 parameter, is read alone, because its planner may keep state between `resolve_tensor` and `commit_tensor`.
+- It replaces PyTorch's `FileSystemReader.read_data`, checked against the version in torch 2.11 to 2.13. It also needs a little-endian host and a meta-device `torch.load` that gives each storage's offset in the file. If a torch upgrade changes either, setup fails with a message to set `parallel_read_threads: 1` or update `nemo_rl/models/megatron/ckpt_parallel_read.py`.
