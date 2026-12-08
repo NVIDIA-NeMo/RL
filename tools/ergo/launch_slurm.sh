@@ -23,8 +23,12 @@
 #   ... launch_slurm.sh tiny-vllm-async  # first 4 layers, 3 nodes: async GRPO, Automodel on 2
 #                                 # nodes + vLLM TP4/EP4 on 1 (needs a CONTAINER whose vLLM
 #                                 # serves Ergo, vllm-project/vllm#71117)
+#   ... launch_slurm.sh tiny-vllm-r3  # first 4 layers, 2 nodes: colocated vLLM TP4/EP4 with
+#                                 # Router Replay (same CONTAINER requirement)
 #   ... launch_slurm.sh full64    # full model, 64 nodes, EP64 + HybridEP in 16-node rack
 #                                 # segments, 8 SGLang TP32/EP32 engines
+#   ... launch_slurm.sh full64-vllm-r3  # full64 with SGLang swapped for 8 colocated vLLM
+#                                 # TP32/EP32 engines and Router Replay
 #   ... launch_slurm.sh full80-vllm-async  # full model, async: Automodel EP64 on 64 nodes +
 #                                 # 2 vLLM TP32/EP32 engines on 16 (normal QOS: > 64 nodes)
 #   ... launch_slurm.sh full32    # 32 nodes, 4 TP32/EP32 engines; OOMs in training
@@ -50,7 +54,7 @@
 # so a run continues across time limits; a failed job stops the chain. All jobs of a
 # checkpoint dir log to one W&B run (id kept in <checkpoint dir>/wandb_run_id).
 set -euo pipefail
-MODE=${1:?tiny|tiny-hep|tiny-vllm-async|full32|full64|full80-vllm-async}
+MODE=${1:?tiny|tiny-hep|tiny-vllm-async|tiny-vllm-r3|full32|full64|full64-vllm-r3|full80-vllm-async}
 : "${ACCOUNT:?set ACCOUNT}" "${CONTAINER:?set CONTAINER}" "${WORKDIR:?set WORKDIR}"
 PARTITION=${PARTITION:-batch}
 RL=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)  # NeMo RL tree: nemo_rl mount, recipes, ray.sub
@@ -75,6 +79,10 @@ case $MODE in
     RECIPE=$RECIPES/grpo-ergo-4layer-3n4g-automodel-vllm-async.yaml
     NODES=3; QOS=interactive; TIME=01:00:00; EXTRA=""
     ;;
+  tiny-vllm-r3)
+    RECIPE=$RECIPES/grpo-ergo-4layer-2n4g-automodel-vllm-r3.yaml
+    NODES=2; QOS=interactive; TIME=01:00:00; EXTRA=""
+    ;;
   full32)
     RECIPE=$RECIPES/grpo-ergo-32n4g-gb200-automodel-sglang.yaml
     NODES=32; QOS=normal; TIME=04:00:00; SEGMENT=16
@@ -88,6 +96,11 @@ case $MODE in
     ;;
   full64)
     RECIPE=$RECIPES/grpo-ergo-64n4g-gb200-automodel-sglang.yaml
+    NODES=64; QOS=normal; TIME=04:00:00; SEGMENT=16
+    EXTRA="logger.wandb_enabled=true"
+    ;;
+  full64-vllm-r3)
+    RECIPE=$RECIPES/grpo-ergo-64n4g-gb200-automodel-vllm-r3.yaml
     NODES=64; QOS=normal; TIME=04:00:00; SEGMENT=16
     EXTRA="logger.wandb_enabled=true"
     ;;

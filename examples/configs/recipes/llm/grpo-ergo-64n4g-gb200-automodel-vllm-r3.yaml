@@ -1,0 +1,173 @@
+# Full Ergo (Amazon-FMR/Ergo-bf16, 64 layers, 256 experts top-8, ~2.2 TB BF16) GRPO on
+# 64 GB200 nodes (185 GB/GPU), colocated Automodel training + vLLM BF16 serving
+# (vllm-project/vllm#71117) with Router Replay (R3). Launch with
+# tools/ergo/launch_slurm.sh full64-vllm-r3.
+#
+# Same run as grpo-ergo-64n4g-gb200-automodel-sglang.yaml with SGLang swapped for vLLM:
+# training, data, loss, schedule, validation and checkpointing are unchanged.
+#
+# - Generation: 8 colocated vLLM engines of TP32/EP32 over 8 nodes each (Ergo shards
+#   routed experts by EP when TP > 1), ~69 GB/GPU of BF16 weights, the same layout as the
+#   SGLang engines. Dummy load; the first refit fills the weights. BF16 experts run on
+#   Triton (vllm_kwargs.moe_backend): on Blackwell vLLM otherwise picks FlashInfer
+#   TRT-LLM BF16 MoE, which has no hook for Ergo's per-expert output norm. Between
+#   rollouts vLLM sleeps (level 1), backing its weights up to host memory.
+# - Router Replay: vLLM returns each token's top-8 experts at every MoE layer
+#   (routed_experts) and the Automodel policy replays them in its logprob and training
+#   forwards, so routing flips between vLLM and the trainer no longer show up as
+#   train/serve log-probability mismatch. R3 needs prefix caching on (vLLM returns the
+#   routes of cached prefix tokens from the prefix-cache blocks) and sequence packing,
+#   context parallelism and sequence parallelism off. See docs/guides/router-replay.md.
+defaults: ../../grpo_math_1B.yaml
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 8
+  max_num_steps: 500
+  val_period: 10
+  val_at_start: false
+  val_at_end: false
+  max_val_samples: 256
+  val_batch_size: 256
+loss_fn:
+  token_level_loss: false
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+checkpointing:
+  # Weights + optimizer, ~13 TB per checkpoint. tools/ergo/launch_slurm.sh sets a fixed
+  # checkpoint_dir per mode (so the next job resumes from its latest step) and
+  # checkpoint_must_save_by = job time limit - SAVE_MARGIN_MIN, so the job saves and
+  # exits cleanly before Slurm kills it. Kept: the latest checkpoint and the best
+  # save_period-aligned one by val:accuracy.
+  enabled: true
+  checkpoint_dir: results/grpo-ergo-64n4g-gb200-automodel-vllm-r3
+  save_period: 50
+  keep_top_k: 1
+policy:
+  model_name: /path/to/Ergo-bf16
+  # Ergo's published chat template (default system prompt, Assistant<ctrl0><ctrl1> opener);
+  # EOS <ctrl100>.
+  tokenizer:
+    name: ${policy.model_name}
+  precision: bfloat16
+  # Activations in BF16 to match the BF16 FSDP params (Ergo's compute_dtype otherwise
+  # follows config.dtype, giving float != BFloat16 matmuls).
+  hf_config_overrides:
+    compute_dtype: bfloat16
+  refit_buffer_size_gb: 2
+  train_global_batch_size: 256
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  # Ergo's 262k vocabulary: unchunked training keeps full FP32 logits and log_softmax
+  # (~4.3 GB each at 4096 tokens) alive for backward. The 64-node run OOMed in step 4
+  # backward (156 GB allocated, 5.6 GB short); chunks are recomputed in backward.
+  logprob_chunk_size: 1024
+  max_total_sequence_length: 4096
+  make_sequence_length_divisible_by: 64
+  offload_optimizer_for_logprob: true
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    name: torch.optim.AdamW
+    kwargs:
+      lr: 1.0e-06
+      weight_decay: 0.1
+      betas: [0.9, 0.95]
+      eps: 1.0e-08
+      foreach: false
+      fused: false
+  scheduler:
+  - name: torch.optim.lr_scheduler.LinearLR
+    kwargs:
+      start_factor: 0.01
+      end_factor: 1.0
+      total_iters: 5
+  - name: torch.optim.lr_scheduler.ConstantLR
+    kwargs:
+      factor: 1.0
+      total_iters: 10000000000
+  - milestones:
+    - 5
+  automodel_cfg:
+    # 256 experts / 64 ranks = 4 experts per GPU, FSDP-sharded 4-way across racks.
+    expert_parallel_size: 64
+    activation_checkpointing: true
+    moe_parallelizer:
+      # Free each block's all-gathered weights after its forward. Automodel's MoE default
+      # (False) keeps every layer's unsharded weights until backward: 79 GiB/GPU in the
+      # 64-node run's first training step, which then ran out of memory.
+      reshard_after_forward: true
+    checkpoint:
+      # Resume through host memory (~275 GB of 920 GB per node): loading the optimizer
+      # otherwise builds a full FP32 copy of its state on each GPU and runs out of memory
+      # (seen with Inkling 2 Small).
+      resume_on_cpu: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: sdpa
+        linear: torch
+        rms_norm: torch
+        experts: torch_mm
+        dispatcher: hybridep
+        # Presize HybridEP buffers so they never regrow mid-run ("Failed to create QP").
+        dispatcher_hybridep_max_tokens_per_rank: 4096
+        rope_fusion: false
+    # Policy workers only; see grpo-inkling2-32n4g-gb200-automodel-sglang.yaml.
+    # Cap PyTorch's cache at 0.88 x 184 GB (~162 GiB) and start returning cached blocks
+    # above 80% of that (~130 GiB), leaving ~22 GiB for vLLM's resident memory, the
+    # CUDA context, NCCL and HybridEP. Uncapped, the first training step reserved 169 GiB
+    # with only 27.5 GiB allocated, and NCCL could not allocate.
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: max_split_size_mb:512,garbage_collection_threshold:0.8,per_process_memory_fraction:0.88
+  router_replay:
+    enabled: true
+  generation:
+    max_new_tokens: 3072
+    vllm_cfg:
+      async_engine: false
+      tensor_parallel_size: 32
+      expert_parallel_size: 32
+      load_format: dummy
+      # At refit the policy shard is still resident next to vLLM's resumed weights
+      # (SGLang's mem_fraction_static in the SGLang recipe).
+      gpu_memory_utilization: 0.6
+      max_model_len: 4096
+      # Router Replay reads routes through the prefix cache.
+      enable_prefix_caching: true
+    vllm_kwargs:
+      moe_backend: triton
+    colocated:
+      enabled: true
+data:
+  max_input_seq_length: 1024
+  train:
+    dataset_name: DAPOMath17K
+  validation:
+    dataset_name: DAPOMathAIME2024
+  default:
+    prompt_file: null
+env:
+  math:
+    num_workers: 16
+    math_verify_impl: dapo_math_verify
+logger:
+  log_dir: logs/grpo-ergo-64n4g-gb200-automodel-vllm-r3
+  wandb_enabled: true
+  tensorboard_enabled: true
+  num_val_samples_to_print: 2
+  num_train_samples_to_print: 2
+  wandb:
+    name: grpo-ergo-64n4g-gb200-automodel-vllm-r3
+    # Set by tools/ergo/launch_slurm.sh (full*) so resumed jobs log to one W&B run.
+    id: null
+    resume: null
+cluster:
+  gpus_per_node: 4
+  num_nodes: 64
+  # Place workers by 16-node NVLink segment so each EP64 group stays in one rack.
+  segment_size: 16

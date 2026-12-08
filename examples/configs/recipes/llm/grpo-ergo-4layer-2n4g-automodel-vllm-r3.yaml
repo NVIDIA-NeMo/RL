@@ -1,0 +1,93 @@
+# First 4 layers of Ergo (a view made by tools/ergo/make_layer_view.py): colocated
+# Automodel training + vLLM BF16 serving (vllm-project/vllm#71117) with Router Replay (R3)
+# on 2 GB200 nodes. Smoke test for grpo-ergo-64n4g-gb200-automodel-vllm-r3.yaml; launch
+# with tools/ergo/launch_slurm.sh tiny-vllm-r3.
+defaults: ../../grpo_math_1B.yaml
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 4
+  max_num_steps: 3
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+checkpointing:
+  enabled: false
+  checkpoint_dir: results/grpo-ergo-4layer-2n4g-automodel-vllm-r3
+policy:
+  model_name: /path/to/ergo-bf16-4layers
+  tokenizer:
+    name: ${policy.model_name}
+  precision: bfloat16
+  # NeMo RL keeps FP32 master weights with BF16 FSDP params; Ergo casts branch inputs to
+  # compute_dtype (defaults to config.dtype = FP32), so pin it to BF16 like the Ergo SFT recipes.
+  hf_config_overrides:
+    compute_dtype: bfloat16
+  train_global_batch_size: 32
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 1024
+  make_sequence_length_divisible_by: 1
+  refit_buffer_size_gb: 2
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    name: torch.optim.AdamW
+    kwargs:
+      lr: 1.0e-06
+      weight_decay: 0.1
+      betas: [0.9, 0.95]
+      eps: 1.0e-08
+      foreach: false
+      fused: false
+  automodel_cfg:
+    expert_parallel_size: 8   # 256 experts / 8 ranks
+    activation_checkpointing: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: sdpa
+        linear: torch
+        experts: torch_mm
+        dispatcher: torch
+        rope_fusion: false
+  router_replay:
+    enabled: true
+  generation:
+    max_new_tokens: 512
+    vllm_cfg:
+      async_engine: false
+      tensor_parallel_size: 4   # one engine per node
+      expert_parallel_size: 4
+      load_format: dummy
+      gpu_memory_utilization: 0.6
+      max_model_len: 1536
+      enable_prefix_caching: true   # Router Replay reads routes through the prefix cache
+    vllm_kwargs:
+      moe_backend: triton
+    colocated:
+      enabled: true
+data:
+  max_input_seq_length: 512
+  train:
+    dataset_name: OpenMathInstruct-2
+  validation: null
+  default:
+    prompt_file: examples/prompts/cot.txt
+env:
+  math:
+    math_verify_impl: hf_math_verify
+logger:
+  log_dir: logs/grpo-ergo-4layer-2n4g-automodel-vllm-r3
+  wandb_enabled: false
+  tensorboard_enabled: true
+cluster:
+  gpus_per_node: 4
+  num_nodes: 2
