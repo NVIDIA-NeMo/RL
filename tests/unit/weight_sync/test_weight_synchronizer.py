@@ -1574,16 +1574,61 @@ class TestFactory:
         )
         assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
-    def test_non_colocated_sglang_rejects_automodel_at_setup(self):
-        with pytest.raises(
-            NotImplementedError, match="Megatron policy backend.*issues/3745"
-        ):
-            create_weight_synchronizer(
-                policy=_mock_policy(),
-                generation=_mock_generation(),
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+    def test_non_colocated_sglang_returns_sglang_disaggregated_for_automodel(self):
+        sync = create_weight_synchronizer(
+            policy=_mock_policy(),
+            generation=_mock_generation(),
+            generation_backend=SGLANG_BACKEND,
+            colocated=False,
+        )
+        assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
+
+
+def test_connect_sglang_rollout_engines_distributed_lifecycle():
+    """Only rank 0 owns the SGLang NCCL group; reconnect tears down the stale group."""
+    from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
+
+    worker = object.__new__(AbstractPolicyWorker)
+    worker.rank = 1
+    with patch(
+        "nemo_rl.models.policy.workers.base_policy_worker.connect_rollout_engines_from_distributed"
+    ) as mock_connect:
+        worker.connect_sglang_rollout_engines_distributed(
+            rollout_engines=[MagicMock()],
+            engine_gpu_counts=[2],
+        )
+        mock_connect.assert_not_called()
+
+    worker.rank = 0
+    first_engine, second_engine = MagicMock(), MagicMock()
+    first_group, second_group = MagicMock(name="g1"), MagicMock(name="g2")
+    with (
+        patch(
+            "nemo_rl.models.policy.workers.base_policy_worker.connect_rollout_engines_from_distributed",
+            side_effect=[first_group, second_group],
+        ) as mock_connect,
+        patch(
+            "nemo_rl.models.policy.workers.base_policy_worker.disconnect_rollout_engines_from_distributed"
+        ) as mock_disconnect,
+    ):
+        worker.connect_sglang_rollout_engines_distributed(
+            rollout_engines=[first_engine],
+            engine_gpu_counts=[2],
+        )
+        mock_disconnect.assert_not_called()
+        assert worker._refit_transport_state("sglang_dist")["group"] is first_group
+
+        worker.connect_sglang_rollout_engines_distributed(
+            rollout_engines=[second_engine],
+            engine_gpu_counts=[2],
+        )
+        mock_disconnect.assert_called_once_with(
+            group_name="nemo_rl_sglang",
+            model_update_group=first_group,
+            rollout_engines=[first_engine],
+        )
+        assert worker._refit_transport_state("sglang_dist")["group"] is second_group
+        assert mock_connect.call_count == 2
 
     def test_non_colocated_missing_clusters_raises(self):
         policy = _mock_policy()

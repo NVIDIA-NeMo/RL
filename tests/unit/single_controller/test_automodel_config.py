@@ -134,6 +134,21 @@ def test_disabled_opd_block_supported(config):
     )
 
 
+def test_sglang_disaggregated_supported_and_colocated_rejected(config):
+    generation = config["policy"]["generation"]
+    generation["backend"] = "sglang"
+    del generation["vllm_cfg"]
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+    generation["colocated"]["enabled"] = True
+    with pytest.raises(ValueError, match=r"policy\.generation\.colocated\.enabled"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
 def test_megatron_unchanged(config):
     config["policy"]["automodel_cfg"]["enabled"] = False
     config["policy"]["megatron_cfg"]["enabled"] = True
