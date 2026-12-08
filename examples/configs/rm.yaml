@@ -22,6 +22,7 @@ checkpointing:
   save_period: ${rm.val_period}
   checkpoint_must_save_by: null
   save_optimizer: true
+  # load_optimizer: true  # Shared default; only used by legacy GRPO.
   publish_hooks: []
 
 policy:
