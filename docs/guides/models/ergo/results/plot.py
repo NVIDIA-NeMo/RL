@@ -28,7 +28,7 @@ from matplotlib.ticker import PercentFormatter
 # Categorical slots 1 and 2; identity is also carried by the legend and line style.
 STYLES = {
     "sglang-bf16-sync": {"color": "#2a78d6", "linestyle": "-", "marker": "o"},
-    "vllm-bf16-async": {"color": "#eb6834", "linestyle": "--", "marker": "s"},
+    "vllm-bf16-sync-r3": {"color": "#eb6834", "linestyle": "--", "marker": "s"},
 }
 VAL_TIME = "timing/validation/total_validation_time"
 PANELS = [
@@ -159,7 +159,7 @@ def plot_step_time(data: dict, directory: Path, xmax: int) -> None:
     fig.text(
         0.055,
         0.03,
-        "SGLang BF16, synchronous: 64 GB200 nodes (256 GPUs), colocated training and generation.",
+        "Both experiments: 64 GB200 nodes (256 GPUs), synchronous, colocated training and generation.",
         color="#475569",
         fontsize=10,
     )
@@ -228,8 +228,8 @@ def main() -> None:
     fig.text(
         0.055,
         0.018,
-        "Raw logged values, no smoothing; the experiment is a chain of 2 h jobs resumed from checkpoints.\n"
-        "AIME: 256 of the 960 rows, one response each, every 10 steps; step 0 from a separate evaluation-only job.",
+        "Raw logged values, no smoothing; each experiment is a chain of 2 h jobs resumed from checkpoints.\n"
+        "AIME: 256 of the 960 rows, one response each, every 10 steps; step 0 (SGLang) from a separate evaluation-only job.",
         color="#475569",
         fontsize=10,
         linespacing=1.6,
