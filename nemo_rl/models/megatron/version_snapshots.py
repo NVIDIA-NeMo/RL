@@ -83,9 +83,6 @@ class VersionSnapshots:
         self._invalidate_weight_caches = invalidate_weight_caches
         self.snapshots: dict[int, list[torch.Tensor]] = {}
         self._saved_current: list[torch.Tensor] = []
-        # GPU buffers for the saved current shards, reused across steps: re-allocating
-        # them every step (after the allocator released its cache) cost more than the copy.
-        self._current_buffers: list[torch.Tensor] = []
         self._held: int | None = None
 
     def _host_copy(self, t: torch.Tensor) -> torch.Tensor:
@@ -164,13 +161,9 @@ class VersionSnapshots:
             return
         shards = self.local_shards()
         if not self._saved_current:
-            if [(b.shape, b.dtype, b.device) for b in self._current_buffers] != [
-                (t.shape, t.dtype, t.device) for t in shards
-            ]:
-                self._current_buffers = [torch.empty_like(t) for t in shards]
-            for buffer, shard in zip(self._current_buffers, shards, strict=True):
-                buffer.copy_(shard)
-            self._saved_current = list(self._current_buffers)
+            # Freed again in release(): keeping it across steps would hold 1/DP of the
+            # parameters on the GPU for the whole step (15 GB per rank at Qwen3-30B-A3B).
+            self._saved_current = [shard.clone() for shard in shards]
         # Mark the buffers as modified before the copy, so a failed copy still restores.
         self._held = version
         for shard, saved in zip(shards, self.snapshots[version], strict=True):

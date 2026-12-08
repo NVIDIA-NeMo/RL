@@ -865,11 +865,8 @@ def test_held_token_version_passes_switch_directly_and_restore_once(Worker, abor
     assert _bits_equal(model.flat, current)
     assert snapshots.held_version() is None and not snapshots._saved_current
     assert state["version_point_swap_s"] > 0
-    # The next step reuses the buffers that saved the current weights.
-    buffers = [b.data_ptr() for b in snapshots._current_buffers]
     with snapshots.swapped_in(1):
         assert _bits_equal(model.flat, seen[1])
-    assert [b.data_ptr() for b in snapshots._current_buffers] == buffers
     assert _bits_equal(model.flat, current)
 
 
