@@ -84,6 +84,9 @@ class VersionSnapshots:
         self.snapshots: dict[int, list[torch.Tensor]] = {}
         self._saved_current: list[torch.Tensor] = []
         self._held: int | None = None
+        # Version whose snapshot equals the current weights (the newest snapshot, until the
+        # optimizer steps again); None when unknown.
+        self._current_version: int | None = None
 
     def _host_copy(self, t: torch.Tensor) -> torch.Tensor:
         pin = torch.cuda.is_available()  # pageable only in CPU-only unit tests
@@ -112,6 +115,7 @@ class VersionSnapshots:
             )
             if not same:
                 del self.snapshots[version]
+            self._current_version = version if same else None
             return same
         reuse: list[torch.Tensor] | None = None
         if len(self.snapshots) >= self.keep_versions and version > min(self.snapshots):
@@ -128,7 +132,12 @@ class VersionSnapshots:
             self.snapshots[version] = reuse
         for old in sorted(self.snapshots)[: -self.keep_versions]:
             del self.snapshots[old]
+        self._current_version = version
         return True
+
+    def weights_changed(self) -> None:
+        """Note that the current weights moved past the newest snapshot (an optimizer step)."""
+        self._current_version = None
 
     def has(self, version: int) -> bool:
         return version in self.snapshots
@@ -161,9 +170,14 @@ class VersionSnapshots:
             return
         shards = self.local_shards()
         if not self._saved_current:
-            # Freed again in release(): keeping it across steps would hold 1/DP of the
-            # parameters on the GPU for the whole step (15 GB per rank at Qwen3-30B-A3B).
-            self._saved_current = [shard.clone() for shard in shards]
+            current = self._current_version
+            if current is not None and current in self.snapshots:
+                # The newest snapshot already holds the current weights: restore from it.
+                self._saved_current = self.snapshots[current]
+            else:
+                # Freed again in release() (keeping it would hold 1/DP of the parameters on
+                # the GPU between steps: 15 GB per rank at Qwen3-30B-A3B).
+                self._saved_current = [shard.clone() for shard in shards]
         # Mark the buffers as modified before the copy, so a failed copy still restores.
         self._held = version
         for shard, saved in zip(shards, self.snapshots[version], strict=True):
@@ -178,7 +192,7 @@ class VersionSnapshots:
             self._held = None
             return
         for shard, saved in zip(self.local_shards(), self._saved_current, strict=True):
-            shard.copy_(saved)
+            shard.copy_(saved, non_blocking=saved.is_pinned())
         self._saved_current = []
         self._held = None
         self.sync()
@@ -210,3 +224,4 @@ class VersionSnapshots:
         self.snapshots[version] = [self._host_copy(t) for t in tensors]
         for old in sorted(self.snapshots)[: -self.keep_versions]:
             del self.snapshots[old]
+        self._current_version = None

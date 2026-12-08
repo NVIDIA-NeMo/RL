@@ -65,16 +65,31 @@ class _FlatModel(torch.nn.Module):
         return self.fc2(torch.tanh(self.fc1(x)))
 
 
-def _snapshots(model, keep_versions=3):
-    """Two local "shards" of the flat buffer; the all-gather is a no-op on one process."""
+def _snapshots(model, keep_versions=3, tracks_steps=False):
+    """Two local "shards" of the flat buffer; the all-gather is a no-op on one process.
+
+    The tests move the weights directly instead of through an optimizer step. Unless
+    ``tracks_steps``, every snapshot is followed by ``weights_changed()``, so the current
+    weights are saved on the device as when the newest snapshot is unknown.
+    """
     half = model.flat.numel() // 2
     shards = [model.flat[:half], model.flat[half:]]
-    return VersionSnapshots(
+    snapshots = VersionSnapshots(
         local_shards=lambda: shards,
         sync=lambda: None,
         keep_versions=keep_versions,
         invalidate_weight_caches=lambda: None,
     )
+    if not tracks_steps:
+        take = snapshots.snapshot
+
+        def snapshot(version):
+            result = take(version)
+            snapshots.weights_changed()
+            return result
+
+        snapshots.snapshot = snapshot
+    return snapshots
 
 
 def _fake_worker(Worker, snapshots, rank=0):
@@ -888,3 +903,31 @@ def test_snapshot_reuses_the_evicted_versions_host_buffers():
     assert _bits_equal(torch.cat(snapshots.snapshots[2]), current)
     # The local shards are current after the optimizer step: no all-gather is needed.
     assert syncs == []
+
+
+def test_current_weights_come_back_from_the_newest_snapshot_without_a_device_copy():
+    model = _FlatModel()
+    _set_specials(model.flat)
+    snapshots = _snapshots(model, tracks_steps=True)
+    snapshots.snapshot(0)
+    old = model.flat.clone()
+    with torch.no_grad():
+        model.flat[4:].add_(0.5)  # optimizer step
+    snapshots.weights_changed()
+    snapshots.snapshot(1)  # the weights the generator receives: the current weights
+    current = model.flat.clone()
+    snapshots.hold(0)
+    # The restore source is the newest snapshot itself, not a device copy of the shards.
+    assert snapshots._saved_current is snapshots.snapshots[1]
+    assert _bits_equal(model.flat, old)
+    snapshots.release()
+    assert _bits_equal(model.flat, current)
+    # After an optimizer step the newest snapshot is stale: the shards are saved instead.
+    with torch.no_grad():
+        model.flat[4:].mul_(-2.0)
+    snapshots.weights_changed()
+    stepped = model.flat.clone()
+    with snapshots.swapped_in(0):
+        assert snapshots._saved_current is not snapshots.snapshots[1]
+        assert _bits_equal(model.flat, old)
+    assert _bits_equal(model.flat, stepped)
