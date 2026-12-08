@@ -475,6 +475,8 @@ checkpointing:
 
 The sampler examines completed groups in FIFO order. With the bound above, a gap of 7 at dequeue admits the group. A gap of 8 sends its original prompt back for generation. Prefetch can admit the next batch before the current update finishes, so a group admitted at a gap of 7 can train at a gap of 8. `train/queue_recycle/recycled_groups` counts recycling events since the last report and `train/queue_recycle/pending_prompts` measures prompts awaiting regeneration.
 
+The staleness bound applies to each completed group. A prompt that repeatedly takes several policy updates to finish can be recycled multiple times. There is no per-prompt retry limit or guarantee that the prompt will contribute to training before the run ends. Completion order can therefore change which prompts train within a fixed step budget. Compare reward and response length with `in_order` on your workload when choosing a bound.
+
 When sizing replay storage, allow for up to `max_buffered_rollouts + 2 × num_prompts_per_step` completed groups. A group frees its FIFO slot at dequeue, while its rows can remain in the data plane for the current training batch or the prefetched next batch.
 
 With data-plane checkpointing, completed groups retain their queue order, selected groups retain their batch assignments, and pending prompts retain their source dataset identity. Unfinished rollouts run again after resume and may finish in a different order.
