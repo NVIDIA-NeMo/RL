@@ -21,6 +21,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
+from nemo_rl.environments.nemo_gym_task import (
+    get_nemo_gym_attribution_key,
+    is_nemo_gym_task,
+)
+
 # Fixed scalar buckets match the miles telemetry convention.
 _STALENESS_HISTOGRAM_MAX = 40
 ROLLOUT_CATEGORY_TAG = "rollout_category"
@@ -30,17 +35,25 @@ READY_WEIGHT_VERSION_TAG = "ready_weight_version"
 def resolve_rollout_category(
     *, extra_env_info: Mapping[str, Any] | None, task_name: str | None
 ) -> str:
-    """Resolve a telemetry category from task source, agent name, or task name.
+    """Use the taskset for materialized Gym tasks and source labels for flat rows.
 
-    Missing/empty labels fall back to the next source, then ``unknown``.
-    Non-string labels raise ValueError rather than merging unrelated categories.
+    Flat rows use the first nonempty task source, agent name, saved attribution
+    key, or task name. Rows without any of these labels belong to ``unknown``.
     """
     candidates = []
     if extra_env_info is not None:
+        if is_nemo_gym_task(extra_env_info):
+            taskset = get_nemo_gym_attribution_key(extra_env_info)
+            if taskset is None or not taskset.strip():
+                raise ValueError(
+                    "materialized Gym prompt must have a non-empty task_id.taskset"
+                )
+            return taskset.strip()
         candidates.append(extra_env_info.get("task_source"))
         agent_ref = extra_env_info.get("agent_ref")
         if isinstance(agent_ref, Mapping):
             candidates.append(agent_ref.get("name"))
+        candidates.append(extra_env_info.get("attribution_key"))
     candidates.append(task_name)
     for value in candidates:
         if value is None:

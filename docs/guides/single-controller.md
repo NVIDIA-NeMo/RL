@@ -450,13 +450,22 @@ Set `async_rl.log_staleness_buckets: true` to add scalar counts `count_0` throug
 
 Use `queue_recycle` for GRPO with separate generation and training workers, full prompt batches, and both token capture and GRPO dynamic sampling disabled. Set `grpo.max_num_epochs: null` and a positive `grpo.max_num_steps` so the source dataset can cycle. Both rollout drop budgets must be zero.
 
+Save this example beside `examples/configs/grpo_math_1B_megatron_single_controller.yaml`. The parent selects `in_order` and supplies `max_lookahead_versions`, which belongs to that sampler. The top-level `_override_` replaces the parent's entire `async_rl` block. When adapting another parent, carry over any async settings you need in the replacement block.
+
 ```yaml
+defaults: grpo_math_1B_megatron_single_controller.yaml
+grpo:
+  max_num_epochs: null
+  max_num_steps: 100
 async_rl:
+  _override_: true
   sampler:
     name: queue_recycle
     max_staleness_versions: 8
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
 checkpointing:
+  enabled: true
   save_data_plane: true
 ```
 

@@ -57,6 +57,9 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DATA_PLANE_CHECKPOINT_DIR,
+    QUEUE_DEQUEUE_VERSION,
+    QUEUE_PROMPT_REF,
+    QUEUE_TRAIN_VERSION,
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     REPLAY_BUFFER_METADATA_STORAGE,
@@ -6101,10 +6104,45 @@ class TestReplayBufferPersistence:
             }
         ]
 
-    @pytest.mark.parametrize("dataset_idx", [99, True])
-    def test_replay_free_restore_rejects_changed_prompt_identity(self, dataset_idx):
+    @pytest.mark.parametrize(
+        ("dataset_idx", "extra_info", "expected_error"),
+        [
+            (99, {}, "different prompt identity"),
+            (True, {}, "different prompt identity"),
+            (
+                1,
+                {
+                    QUEUE_PROMPT_REF: {
+                        "group_id": "g0",
+                        "sample_id": "1",
+                        "task_name": "old",
+                    }
+                },
+                "resolved task_name",
+            ),
+            (
+                1,
+                {
+                    QUEUE_PROMPT_REF: {
+                        "group_id": "g0",
+                        "sample_id": "1",
+                        "task_name": "old",
+                    },
+                    QUEUE_DEQUEUE_VERSION: 2,
+                    QUEUE_TRAIN_VERSION: 3,
+                },
+                "resolved task_name",
+            ),
+        ],
+        ids=["different-index", "boolean-index", "queued-task", "prefetched-task"],
+    )
+    def test_replay_free_restore_rejects_changed_prompt_identity(
+        self, dataset_idx, extra_info, expected_error
+    ):
         actor = object.__new__(_ACTOR_CLS)
-        actor._dataloader = _FakeDataloader(dataset=[{"idx": 0}, {"idx": dataset_idx}])
+        actor._dataloader = _FakeDataloader(
+            dataset=[{"idx": 0}, {"idx": dataset_idx, "task_name": "new"}]
+        )
         actor._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         actor._rollout_manager = _FakeRolloutManager()
         attach_rollout_checkpointing(actor)
@@ -6115,6 +6153,7 @@ class TestReplayBufferPersistence:
                     task_name=None,
                     sample_ids=["g0-0", "g0-1"],
                     tags=[{"prompt_idx": 1}, {"prompt_idx": 1}],
+                    extra_info=extra_info,
                 ),
                 "target_step": 3,
                 "group_id": "g0",
@@ -6126,7 +6165,7 @@ class TestReplayBufferPersistence:
                 attach_rollout_checkpointing(actor)
                 await actor._rollout_restorer._queue_replay_groups_for_regeneration(cut)
 
-        with pytest.raises(ValueError, match="prompt"):
+        with pytest.raises(ValueError, match=expected_error):
             asyncio.run(regenerate())
         assert actor._rollout_manager.reserved_prompts == []
 

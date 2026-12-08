@@ -177,6 +177,17 @@ def test_histogram_routing_does_not_treat_scalar_buckets_as_histograms():
         ({"task_source": "ifbench", "agent_ref": {"name": "agent"}}, "gym", "ifbench"),
         ({"task_source": "  ", "agent_ref": {"name": "agent"}}, "gym", "agent"),
         ({"agent_ref": {"name": "agent"}}, "gym", "agent"),
+        (
+            {
+                "task_id": {"taskset": "usersim:train"},
+                "task_input": {},
+                "task_source": "legacy-source",
+                "agent_ref": {"name": "legacy-agent"},
+            },
+            "gym",
+            "usersim:train",
+        ),
+        ({"attribution_key": "usersim:train"}, "gym", "usersim:train"),
         ({"agent_ref": {"name": ""}}, "math", "math"),
         (None, "math", "math"),
         ({}, None, "unknown"),
@@ -198,6 +209,15 @@ def test_resolve_rollout_category(extra_env_info, task_name, expected):
 def test_invalid_category_labels_fail(extra_env_info, task_name):
     with pytest.raises(ValueError, match="category must be a string"):
         resolve_rollout_category(extra_env_info=extra_env_info, task_name=task_name)
+
+
+@pytest.mark.parametrize("taskset", [None, " ", 42])
+def test_materialized_category_requires_a_taskset(taskset):
+    with pytest.raises(ValueError, match="task_id.taskset"):
+        resolve_rollout_category(
+            extra_env_info={"task_id": {"taskset": taskset}, "task_input": {}},
+            task_name="gym",
+        )
 
 
 def test_category_statistics_pool_groups_across_chunks_without_sibling_weighting():

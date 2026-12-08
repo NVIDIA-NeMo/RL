@@ -30,6 +30,8 @@ from pydantic import ValidationError
 from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     CustomSamplerConfig,
+    QueueRecycleSampler,
+    QueueRecycleSamplerConfig,
     SamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
@@ -97,11 +99,57 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
     )
 
 
-def test_queue_recycle_rejects_dynamic_filtering() -> None:
-    cfg = _master_config(sampler={"name": "queue_recycle"})
+class InheritedQueueRecycleSampler(QueueRecycleSampler):
+    """Custom sampler using the built-in FIFO selection and prefetch policy."""
+
+
+@pytest.fixture(
+    params=[
+        QueueRecycleSamplerConfig(),
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=8,
+        ),
+        CustomSamplerConfig(
+            target=f"{__name__}:InheritedQueueRecycleSampler", max_staleness_versions=8
+        ),
+    ],
+    ids=["built-in", "custom-target", "custom-subclass"],
+)
+def queue_sampler(request: pytest.FixtureRequest) -> SamplerConfig:
+    return request.param
+
+
+def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
     cfg.grpo.max_num_epochs = None
     cfg.grpo.use_dynamic_sampling = True
     with pytest.raises(ValueError, match="queue_recycle.*use_dynamic_sampling"):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_cycling_and_full_batches(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = 1
+    with pytest.raises(ValueError, match="queue_recycle uses a cycling dataset"):
+        validate_single_controller_config(cfg)
+    cfg.grpo.max_num_epochs = None
+    validate_single_controller_config(cfg)
+    cfg.async_rl.min_groups_for_streaming_train = 1
+    with pytest.raises(
+        ValueError, match="queue_recycle requires complete prompt batches"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_space_for_one_waiting_group(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler, max_buffered_rollouts=0)
+    cfg.grpo.max_num_epochs = None
+    with pytest.raises(ValueError, match="max_buffered_rollouts.*required capacity"):
         validate_single_controller_config(cfg)
 
 
@@ -782,10 +830,10 @@ class TestADropBudgetIsAcceptedUnderEverySampler:
     @pytest.mark.parametrize(
         "budget", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
     )
-    def test_queue_recycle_requires_fail_fast_rollout_failures(self, budget):
-        cfg = _master_config(
-            sampler={"name": "queue_recycle"}, rollout_failure={budget: 1}
-        )
+    def test_queue_recycle_requires_fail_fast_rollout_failures(
+        self, budget, queue_sampler
+    ):
+        cfg = _master_config(sampler=queue_sampler, rollout_failure={budget: 1})
         cfg.grpo.max_num_epochs = None
         with pytest.raises(ValueError, match="queue_recycle requires fail-fast"):
             validate_single_controller_config(cfg)

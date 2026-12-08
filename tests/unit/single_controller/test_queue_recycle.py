@@ -52,6 +52,7 @@ from nemo_rl.experience.interfaces import PromptGroupRecord
 from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.rollout_manager import RolloutOutcome
 from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
+from nemo_rl.telemetry.instrumentation import in_per_prompt_scope
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
@@ -154,24 +155,35 @@ def test_config_and_factory_keep_windowed_as_parent():
 
 @pytest.mark.parametrize("use_nemo_gym", [False, True])
 def test_full_recipe_schema_supports_cycling_and_guards_partial_batches(
+    tmp_path: Path,
     use_nemo_gym: bool,
 ) -> None:
     register_omegaconf_resolvers()
-    config = load_config(
-        str(
-            Path(__file__).resolve().parents[3]
-            / "examples/configs/grpo_math_1B_megatron_single_controller.yaml"
-        )
+    parent = (
+        Path(__file__).resolve().parents[3]
+        / "examples/configs/grpo_math_1B_megatron_single_controller.yaml"
     )
-    config.grpo.max_num_epochs = None
-    config.async_rl.sampler = {"name": "queue_recycle", "max_staleness_versions": 8}
-    config.async_rl.min_groups_for_streaming_train = config.grpo.num_prompts_per_step
-    config.policy.train_global_batch_size = (
-        config.grpo.num_prompts_per_step * config.grpo.num_generations_per_prompt
+    recipe = tmp_path / "queue.yaml"
+    OmegaConf.save(
+        OmegaConf.create(
+            {
+                "defaults": str(parent),
+                "grpo": {"max_num_epochs": None, "max_num_steps": 100},
+                "async_rl": {
+                    "_override_": True,
+                    "sampler": {"name": "queue_recycle", "max_staleness_versions": 8},
+                    "min_groups_for_streaming_train": "${grpo.num_prompts_per_step}",
+                },
+                "loss_fn": {
+                    "force_on_policy_ratio": True,
+                    "use_importance_sampling_correction": True,
+                },
+            }
+        ),
+        recipe,
     )
-    config.loss_fn.force_on_policy_ratio = True
-    config.loss_fn.use_importance_sampling_correction = True
-    master = MasterConfig(**OmegaConf.to_container(config, resolve=True))
+    config = load_config(recipe)
+    master = MasterConfig.model_validate(OmegaConf.to_container(config, resolve=True))
     master.env["should_use_nemo_gym"] = use_nemo_gym
     master.policy["generation"]["vllm_cfg"]["expose_http_server"] = use_nemo_gym
     validate_single_controller_config(master)
@@ -477,7 +489,9 @@ async def test_controller_prefetches_before_refit_and_logs_training_gap_eight(
 
 
 @pytest.mark.asyncio
-async def test_controller_regenerates_original_prompt_before_next_fresh_prompt():
+async def test_controller_regenerates_original_prompt_before_next_fresh_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     buffer, sampler, _ = buffer_and_sampler()
     await publish(buffer, "old", 9, idx=0)
     await buffer.recycle_queue_group("old")
@@ -495,19 +509,27 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt()
     ctrl._rollout_queue_wait_durations_s = deque()
     original = {"idx": 0, "task_name": "math", "message_log": ["original"]}
     fresh = {"idx": 1, "task_name": "math", "message_log": ["fresh"]}
+    second = {"idx": 2, "task_name": "math", "message_log": ["second"]}
 
     class Loader:
-        dataset = [original, fresh]
+        dataset = [original, fresh, second]
 
         def __iter__(self):
-            yield BatchedDataDict({key: [value] for key, value in fresh.items()})
+            yield BatchedDataDict({key: [fresh[key], second[key]] for key in fresh})
 
     ctrl._dataloader = Loader()
     ledger = RolloutRecoveryLedger()
     generated = []
+    prompt_scopes = []
+    paused = asyncio.Event()
     finished = asyncio.Event()
+    now = 10.0
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now))
 
     def reserve(cut, prompt, *, target_step):
+        if prompt["idx"] == 1:
+            ctrl._rollout_permitted.clear()
+            paused.set()
         return ledger.reserve_group(
             cut,
             prompt_id=str(prompt["idx"]),
@@ -518,13 +540,16 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt()
         ).group_id
 
     async def generate(prompt, *, lineage_group_id, **kwargs):
+        nonlocal now
         generated.append(prompt)
-        if len(generated) == 2:
+        prompt_scopes.append(in_per_prompt_scope())
+        now += 2.0
+        if len(generated) == 3:
             ctrl._rollout_permitted.clear()
         await publish(buffer, lineage_group_id, 17, idx=prompt["idx"])
         async with ctrl._data_plane_checkpoint_barrier.mutation() as cut:
             ledger.discard_group(cut, lineage_group_id)
-        if len(generated) == 2:
+        if len(generated) == 3:
             finished.set()
         return RolloutOutcome.COMMITTED
 
@@ -536,11 +561,17 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt()
     attach_rollout_checkpointing(ctrl)
     task = asyncio.create_task(ctrl._rollout_pump())
     try:
+        await asyncio.wait_for(paused.wait(), timeout=3)
+        now += 5.0
+        ctrl._rollout_permitted.set()
         await asyncio.wait_for(finished.wait(), timeout=3)
-        assert generated == [original, fresh]
+        assert generated == [original, fresh, second]
+        assert list(ctrl._rollout_queue_wait_durations_s) == [0.0, 5.0, 7.0]
+        assert list(ctrl._rollout_completion_durations_s) == [2.0] * 3
+        assert prompt_scopes == [True] * 3
         assert buffer.peek_recycled_prompt() is None
         assert len(ledger) == 0
-        assert len(buffer.ready_queue_indices()) == 2
+        assert len(buffer.ready_queue_indices()) == 3
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

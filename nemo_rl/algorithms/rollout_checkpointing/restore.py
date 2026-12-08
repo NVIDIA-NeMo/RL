@@ -44,6 +44,7 @@ from typing import (
 import torch
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
+    QUEUE_PROMPT_REF,
     REPLACEMENT_RESERVE_FILENAME,
     REPLAY_BUFFER_METADATA_FILENAME,
     DataPlaneMutationCut,
@@ -573,6 +574,12 @@ class RolloutRestorer(_UsesRolloutParts):
                     "replay-free resume resolved a different prompt identity: "
                     f"group={group['group_id']!r}, expected={prompt_index!r}, "
                     f"actual={restored_prompt_index!r}"
+                )
+            info = group["meta"].extra_info
+            if QUEUE_PROMPT_REF in info:
+                recycled = RecycledPrompt.from_state_dict(info[QUEUE_PROMPT_REF])
+                validate_prompt_identity(
+                    recycled.prompt_ref, prompt, group_id=group["group_id"]
                 )
             self._rollout_manager.reserve_prompt_group(
                 cut,

@@ -3155,6 +3155,9 @@ class TestGenerateForFinalizationFlow:
         )
         request, _ = _run(first.generate_for_finalization(prompt))
         assert request.attribution_key == attribution_key
+        assert request.rollout_category == (
+            "usersim:train" if materialized else "source-not-agent-name"
+        )
         assert request.resolved_agent_name == (
             None if materialized else "resolved-agent"
         )
@@ -3182,6 +3185,7 @@ class TestGenerateForFinalizationFlow:
             )
         )
         assert recovered.attribution_key == attribution_key
+        assert recovered.rollout_category == request.rollout_category
         assert recovered.resolved_agent_name == request.resolved_agent_name
         assert recovered.receipts == request.receipts
         assert restored._impl.seen_generation_indices is None

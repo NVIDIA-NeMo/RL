@@ -1939,7 +1939,7 @@ class SingleControllerActor:
         Only completed queue entries consume the buffer's queue capacity;
         prefetched batches and dataloader reservations have separate ownership.
         """
-        pending: deque[tuple[DatumSpec, str]] = deque()
+        pending: deque[tuple[DatumSpec, str, float]] = deque()
         source_lock = asyncio.Lock()
         iterator = iter(self._dataloader)
         self._rollout_exhausted.clear()
@@ -1951,13 +1951,13 @@ class SingleControllerActor:
                 raise ValueError(
                     "queue_recycle cannot restore stamped or unowned prompts"
                 )
-            pending.append((prompt, group_id))
+            pending.append((prompt, group_id, time.monotonic()))
 
         await self._rollout_restorer.redispatch_restored(
             restore_prompt, self._admit_reserved_prompt_groups
         )
 
-        async def next_prompt() -> tuple[DatumSpec, str]:
+        async def next_prompt() -> tuple[DatumSpec, str, float]:
             nonlocal iterator
             async with source_lock:
                 recycled = self._buffer.peek_recycled_prompt()
@@ -1978,7 +1978,7 @@ class SingleControllerActor:
                             raise RuntimeError(
                                 "Recycle FIFO ownership changed during dispatch"
                             )
-                    return prompt, group_id
+                    return prompt, group_id, time.monotonic()
                 if not pending:
                     async with self._data_plane_checkpoint_barrier.mutation(
                         "prompt_reservations"
@@ -2005,32 +2005,33 @@ class SingleControllerActor:
                             group_id = self._rollout_manager.reserve_prompt_group(
                                 cut, prompt, target_step=None
                             )
-                            pending.append((prompt, group_id))
+                            pending.append((prompt, group_id, time.monotonic()))
                 return pending.popleft()
 
         async def worker() -> None:
             while True:
                 await self._rollout_permitted.wait()
-                prompt, group_id = await next_prompt()
+                prompt, group_id, work_started = await next_prompt()
                 await self._rollout_permitted.wait()
                 task = asyncio.current_task()
                 assert task is not None
                 self._dispatched_rollouts.add(task)
                 self._inflight_rollouts += 1
-                started = time.monotonic()
+                dispatch_started = time.monotonic()
                 try:
-                    outcome = await self._rollout_manager.generate_and_push(
-                        prompt,
-                        target_step=None,
-                        lineage_group_id=group_id,
-                        inflight_registry=self._inflight_by_group_id,
-                    )
+                    with per_prompt_scope():
+                        outcome = await self._rollout_manager.generate_and_push(
+                            prompt,
+                            target_step=None,
+                            lineage_group_id=group_id,
+                            inflight_registry=self._inflight_by_group_id,
+                        )
                     if outcome is not RolloutOutcome.COMMITTED:
                         raise RuntimeError(
                             "queue_recycle requires failed prompts to raise, not silently skip"
                         )
                     self._record_rollout_timing(
-                        work_started=started, dispatch_started=started
+                        work_started=work_started, dispatch_started=dispatch_started
                     )
                 finally:
                     self._inflight_rollouts -= 1

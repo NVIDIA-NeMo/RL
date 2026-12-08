@@ -36,13 +36,13 @@ from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
-    QueueRecycleSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
     require_drop_accounting_members,
     required_buffer_capacity_for_config,
     sampler_requires_single_weight_batch,
     sampler_uses_pooled_replacements,
+    sampler_uses_queue_recycling,
 )
 from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
@@ -1764,11 +1764,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             )
         # Reached only for GRPO (PPO is rejected above); name the key accordingly.
         algo_prefix = "grpo"
-        if isinstance(async_config.sampler, QueueRecycleSamplerConfig):
-            raise ValueError(
-                "queue_recycle requires grpo.use_dynamic_sampling=false: a recycled "
-                "prompt must produce a completed group, but dynamic sampling can filter it."
-            )
         if sampler_requires_single_weight_batch(async_config.sampler):
             raise ValueError(
                 "grpo.use_dynamic_sampling cannot be combined with "
@@ -2285,17 +2280,19 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         positive_example_nll_weight=loss_config.positive_example_nll_weight,
         seq_logprob_error_in_loss=loss_config.seq_logprob_error_in_loss,
     )
-    _validate_algo_settings(master_config)
-    _validate_automodel_single_controller_config(master_config)
-    _validate_fused_linear_logprobs_config(master_config.policy)
-
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
 
-    if isinstance(async_config.sampler, QueueRecycleSamplerConfig):
+    uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)
+    if uses_queue_recycling:
         if is_ppo_run(master_config) or master_config.token_capture.enabled:
             raise ValueError(
                 "queue_recycle currently requires GRPO without token_capture"
+            )
+        if algo_cfg.use_dynamic_sampling:
+            raise ValueError(
+                "queue_recycle requires grpo.use_dynamic_sampling=false: a recycled "
+                "prompt must produce a completed group, but dynamic sampling can filter it."
             )
         if master_config.policy["generation"]["colocated"]["enabled"]:
             raise ValueError("queue_recycle prefetch requires non-colocated generation")
@@ -2314,6 +2311,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "queue_recycle requires fail-fast rollout failure budgets (both drop limits=0)"
             )
+
+    _validate_algo_settings(master_config)
+    _validate_automodel_single_controller_config(master_config)
+    _validate_fused_linear_logprobs_config(master_config.policy)
 
     # The sampler's drop-accounting members are read on the async SC path regardless
     # of dynamic sampling, so a custom sampler missing one must fail validation here.
@@ -2484,6 +2485,9 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         algo_cfg.num_prompts_per_step,
         min_groups_for_streaming_train=async_config.min_groups_for_streaming_train,
     )
+    if required_capacity is None and uses_queue_recycling:
+        # Custom configs omit capacity until their selection policy is resolved.
+        required_capacity = 1
     validate_sampler_buffer_capacity(
         async_config,
         required_capacity=required_capacity,

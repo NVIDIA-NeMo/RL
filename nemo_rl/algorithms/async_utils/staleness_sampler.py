@@ -1110,6 +1110,11 @@ def sampler_supports_transactional_admission(cfg: SamplerConfig) -> bool:
     return issubclass(_sampler_class_for_config(cfg), TransactionalAdmissionSampler)
 
 
+def sampler_uses_queue_recycling(cfg: SamplerConfig) -> bool:
+    """Whether the controller will use FIFO prefetch and prompt recycling."""
+    return issubclass(_sampler_class_for_config(cfg), QueueRecycleSampler)
+
+
 def sampler_requires_single_weight_batch(cfg: SamplerConfig) -> bool:
     """Read the resolved policy's selection requirement without constructing it.
 
