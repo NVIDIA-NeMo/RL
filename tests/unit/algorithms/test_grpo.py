@@ -47,8 +47,10 @@ from nemo_rl.algorithms.grpo import (
     _apply_configured_message_level_advantage_penalties,
     _apply_mask_sample_filter,
     _apply_message_level_advantage_penalties,
+    _attach_grpo_draft_sample_ids,
     _baseline_valid_mask,
     _binary_participation,
+    _draft_needs_sample_ids,
     _dynamic_sampling_valid_mask,
     _get_grpo_save_state,
     _initial_grpo_save_state,
@@ -57,6 +59,7 @@ from nemo_rl.algorithms.grpo import (
     _logprob_sample_mask,
     _maybe_restore_async_replay_buffer_checkpoint,
     _needs_hf_refit_handshake,
+    _preserve_draft_sample_ids,
     _raise_if_length_penalty_enabled_without_nemo_gym,
     _raise_if_reward_penalties_enabled_without_nemo_gym,
     _raise_if_single_controller_masking_options_set,
@@ -67,6 +70,7 @@ from nemo_rl.algorithms.grpo import (
     _shutdown_completed_nemo_gym_startup,
     _startup_pipeline_ready,
     _validate_fused_linear_logprobs_config,
+    _validate_draft_trainer_entrypoint,
     _validate_multimodal_dedup_capability,
     _validate_seq_logprob_error_in_loss,
     _validate_use_kl_in_reward_compat,
@@ -157,6 +161,89 @@ def test_save_async_replay_buffer_checkpoint(tmp_path):
     replay_buffer.save_to_path.remote.assert_called_once_with(
         str(tmp_path / "replay_buffer.pt")
     )
+
+
+def test_grpo_dflash_sample_ids_are_stable_across_prompt_group_order() -> None:
+    forward = BatchedDataDict(
+        {
+            "idx": [17, 17, 23, 23],
+            "task_name": ["math"] * 4,
+        }
+    )
+    reverse = BatchedDataDict(
+        {
+            "idx": [23, 23, 17, 17],
+            "task_name": ["math"] * 4,
+        }
+    )
+
+    _attach_grpo_draft_sample_ids(forward, num_generations_per_prompt=2)
+    _attach_grpo_draft_sample_ids(reverse, num_generations_per_prompt=2)
+
+    forward_ids = forward["draft_sample_ids"]
+    reverse_ids = reverse["draft_sample_ids"]
+    assert forward_ids.dtype == torch.int64
+    assert torch.equal(forward_ids, reverse_ids.roll(2))
+    assert torch.unique(forward_ids).numel() == 4
+
+
+def test_grpo_draft_sample_ids_match_for_list_and_tensor_idx() -> None:
+    as_list = BatchedDataDict({"idx": [17, 17, 23, 23], "task_name": ["math"] * 4})
+    as_tensor = BatchedDataDict(
+        {"idx": torch.tensor([17, 17, 23, 23]), "task_name": ["math"] * 4}
+    )
+
+    _attach_grpo_draft_sample_ids(as_list, num_generations_per_prompt=2)
+    _attach_grpo_draft_sample_ids(as_tensor, num_generations_per_prompt=2)
+
+    assert torch.equal(as_list["draft_sample_ids"], as_tensor["draft_sample_ids"])
+
+
+def _gym_style_rebuilt_batch(num_rows: int) -> BatchedDataDict:
+    """A Gym final_batch: rebuilt from result rows, draft columns dropped."""
+    return BatchedDataDict(
+        {
+            "message_log": [[] for _ in range(num_rows)],
+            "length": torch.arange(num_rows, dtype=torch.int64),
+            "loss_multiplier": torch.ones(num_rows),
+            "total_reward": torch.zeros(num_rows),
+            "truncated": torch.zeros(num_rows, dtype=torch.bool),
+        }
+    )
+
+
+def test_preserve_draft_sample_ids_survives_nemo_gym_batch_rebuild() -> None:
+    """Sync Gym replaces repeated_batch with a rebuild that has no draft IDs."""
+    repeated_batch = BatchedDataDict(
+        {
+            "idx": [17, 17, 23, 23],
+            "task_name": ["math"] * 4,
+        }
+    )
+    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
+    gym_final_batch = _gym_style_rebuilt_batch(4)
+    assert "draft_sample_ids" not in gym_final_batch
+
+    _preserve_draft_sample_ids(gym_final_batch, repeated_batch)
+
+    # Gym restores input row order, so the IDs carry over positionally.
+    assert torch.equal(
+        gym_final_batch["draft_sample_ids"], repeated_batch["draft_sample_ids"]
+    )
+
+
+def test_preserve_draft_sample_ids_rejects_row_count_mismatch() -> None:
+    """Silently relabelled rows would poison the draft plan; fail instead."""
+    repeated_batch = BatchedDataDict(
+        {
+            "idx": [17, 17, 23, 23],
+            "task_name": ["math"] * 4,
+        }
+    )
+    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
+
+    with pytest.raises(ValueError, match="draft_sample_ids carries 4 rows"):
+        _preserve_draft_sample_ids(_gym_style_rebuilt_batch(3), repeated_batch)
 
 
 def test_restore_async_replay_buffer_checkpoint_by_default(tmp_path):
@@ -1593,6 +1680,81 @@ def test_multimodal_dedup_rejects_unqualified_transfer_paths(
     master_config.grpo.deduplicate_multimodal_data = False
     master_config.policy["generation"]["backend"] = "sglang"
     _validate_multimodal_dedup_capability(master_config)
+
+
+def _block_draft_config(speculator_type: str) -> Any:
+    from nemo_rl.models.policy.draft_config import (
+        MegatronDFlashDraftConfig,
+        MegatronDSparkDraftConfig,
+    )
+
+    common = dict(
+        enabled=True,
+        anchors_per_sample=1,
+        mask_token_id=0,
+        target_hidden_state_layer_ids=[0],
+    )
+    if speculator_type == "dflash":
+        return MegatronDFlashDraftConfig(gamma=2, **common)
+    return MegatronDSparkDraftConfig(block_size=3, **common)
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+def test_draft_needs_sample_ids_for_block_drafts(speculator_type: str) -> None:
+    assert _draft_needs_sample_ids({"draft": _block_draft_config(speculator_type)})
+
+
+@pytest.mark.parametrize(
+    "draft", [None, {"enabled": False}, Eagle3DraftConfig(enabled=True)]
+)
+def test_draft_needs_sample_ids_skips_other_drafts(draft: Any) -> None:
+    assert not _draft_needs_sample_ids({"draft": draft})
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+@pytest.mark.parametrize(
+    ("cp_size", "data_plane", "async_enabled", "error"),
+    [
+        (1, False, False, None),
+        (1, True, False, None),
+        (1, True, True, None),
+        (2, True, False, None),
+        (2, False, False, "synchronous TransferQueue trainer"),
+        (2, True, True, "synchronous TransferQueue trainer"),
+        (1, False, True, None),
+    ],
+)
+def test_draft_trainer_entrypoint_fails_at_setup(
+    mock_grpo_components: dict[str, Any],
+    speculator_type: str,
+    cp_size: int,
+    data_plane: bool,
+    async_enabled: bool,
+    error: str | None,
+) -> None:
+    master_config = mock_grpo_components["master_config"]
+    master_config.policy["draft"] = _block_draft_config(speculator_type)
+    master_config.policy["megatron_cfg"] = {"context_parallel_size": cp_size}
+    master_config.data_plane = {"enabled": data_plane}
+    master_config.grpo.async_grpo.enabled = async_enabled
+
+    if error is None:
+        _validate_draft_trainer_entrypoint(master_config)
+    else:
+        with pytest.raises(ValueError, match=error):
+            _validate_draft_trainer_entrypoint(master_config)
+
+
+def test_draft_trainer_entrypoint_ignores_disabled_draft(
+    mock_grpo_components: dict[str, Any],
+) -> None:
+    master_config = mock_grpo_components["master_config"]
+    master_config.policy["draft"] = {"enabled": False}
+    master_config.policy["megatron_cfg"] = {"context_parallel_size": 2}
+    master_config.data_plane = None
+    master_config.grpo.async_grpo.enabled = True
+
+    _validate_draft_trainer_entrypoint(master_config)
 
 
 # ============================================================================
@@ -5465,6 +5627,147 @@ def test_grpo_train_collects_generation_logger_and_seq_metrics(
         and call.kwargs.get("prefix") == "refit"
         for call in mock_grpo_components["logger"].log_metrics.call_args_list
     )
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+def test_sync_nemo_gym_draft_ids_reach_training_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_grpo_components: dict[str, Any],
+    speculator_type: str,
+) -> None:
+    """Exercise the Gym rebuild through real draft batch-plan construction."""
+    from nemo_rl.algorithms import grpo as grpo_mod
+    from nemo_rl.experience.rollouts import NemoGymRolloutResult
+    from nemo_rl.models.megatron.draft.training import resolve_draft_speculator
+    from nemo_rl.models.policy.draft_config import (
+        MegatronDFlashDraftConfig,
+        MegatronDSparkDraftConfig,
+    )
+
+    if speculator_type == "dflash":
+        draft_config = MegatronDFlashDraftConfig(
+            enabled=True,
+            gamma=2,
+            anchors_per_sample=1,
+            mask_token_id=0,
+            target_hidden_state_layer_ids=[0],
+            max_cp_boundary_exclusion_fraction=1.0,
+        )
+    else:
+        draft_config = MegatronDSparkDraftConfig(
+            enabled=True,
+            block_size=3,
+            anchors_per_sample=1,
+            mask_token_id=0,
+            target_hidden_state_layer_ids=[0],
+            max_cp_boundary_exclusion_fraction=1.0,
+        )
+    provider = resolve_draft_speculator(draft_config)
+    assert provider is not None
+
+    fake_flat = BatchedDataDict(
+        {
+            "token_ids": torch.arange(8).reshape(1, 8),
+            "advantages": torch.zeros(1, 8),
+            "generation_logprobs": torch.zeros(1, 8),
+            "token_loss_mask": torch.ones(1, 8),
+            "content": ["ok"],
+        }
+    )
+    fake_lengths = torch.tensor([8])
+    expected_ids: torch.Tensor | None = None
+
+    def run_gym_rollout(**kwargs: Any) -> NemoGymRolloutResult:
+        nonlocal expected_ids
+        rollout_input = kwargs["input_batch"]
+        expected_ids = rollout_input["draft_sample_ids"].clone()
+        rebuilt_batch = _gym_style_rebuilt_batch(rollout_input.size)
+        assert "draft_sample_ids" not in rebuilt_batch
+        return NemoGymRolloutResult(
+            input_ids=fake_flat["token_ids"],
+            final_batch=rebuilt_batch,
+            rollout_metrics={"mean_gen_tokens_per_sample": 1.0},
+            task_index=None,
+        )
+
+    policy = mock_grpo_components["policy"]
+    train_result = policy.train.return_value
+    prepared_plan: object | None = None
+
+    def train_with_draft_provider(
+        train_data: BatchedDataDict[Any], *_args: Any, **_kwargs: Any
+    ) -> Any:
+        nonlocal prepared_plan
+        assert expected_ids is not None
+        prepared_plan = provider.prepare_batch(train_data, optimizer_step=9)
+        torch.testing.assert_close(train_data["draft_sample_ids"], expected_ids)
+        return train_result
+
+    policy.train.side_effect = train_with_draft_provider
+    policy.get_logprobs.return_value = {"logprobs": torch.zeros(1, 8)}
+    policy.get_reference_policy_logprobs.return_value = {
+        "reference_logprobs": torch.zeros(1, 8)
+    }
+    monkeypatch.setattr(
+        grpo_mod,
+        "batched_message_log_to_flat_message",
+        lambda *_args, **_kwargs: (fake_flat, fake_lengths),
+    )
+    monkeypatch.setattr(grpo_mod, "run_nemo_gym_rollout_sync", run_gym_rollout)
+    monkeypatch.setattr(
+        grpo_mod,
+        "calculate_baseline_and_std_per_prompt",
+        lambda *_args, **_kwargs: (
+            torch.tensor([0.0]),
+            torch.tensor([1.0]),
+            torch.tensor([False]),
+        ),
+    )
+    monkeypatch.setattr(
+        grpo_mod, "refit_policy_generation", lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        grpo_mod, "print_performance_metrics", lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        grpo_mod, "maybe_gpu_profile_step", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        grpo_mod,
+        "compute_and_apply_seq_logprob_error_masking",
+        lambda *_args, **_kwargs: _mock_seq_logprob_error_result(),
+    )
+
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 1
+    master_config.grpo.max_num_epochs = 1
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    master_config.grpo.use_dynamic_sampling = False
+    master_config.policy["draft"] = draft_config
+    master_config.policy["generation"]["vllm_cfg"]["expose_http_server"] = True
+    master_config.logger.wandb_enabled = False
+    master_config.env = {"should_use_nemo_gym": True}
+
+    grpo_mod.grpo_train(
+        policy,
+        _mock_policy_generation(),
+        mock_grpo_components["train_dataloader"],
+        mock_grpo_components["val_dataloader"],
+        mock_grpo_components["tokenizer"],
+        mock_grpo_components["loss_fn"],
+        mock_grpo_components["task_to_env"],
+        mock_grpo_components["val_task_to_env"],
+        mock_grpo_components["logger"],
+        mock_grpo_components["checkpointer"],
+        _initial_grpo_save_state(),
+        master_config,
+    )
+
+    assert prepared_plan is not None
+    policy.train.assert_called_once()
 
 
 def test_grpo_train_shutdown_on_epoch_completion(mock_grpo_components, tmp_path):
