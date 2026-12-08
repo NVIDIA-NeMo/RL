@@ -36,6 +36,7 @@ def _capture_env() -> NemoGym:
     env_cls = NemoGym.__ray_metadata__.modified_class
     env = object.__new__(env_cls)
     env._forest_training = False
+    env._max_rows_per_rollout = None
     return env
 
 
@@ -434,6 +435,39 @@ def test_receipt_assembly_ignores_uncommitted_call_failures_off_the_terminal_cha
                 "model_call_id": "c3",
                 "reason": "request_finished_without_staged_coordinates",
             }
+        ],
+    }
+    receipt = env._assemble_receipt(
+        "r0", manifest, terminal_response_id="resp-c2", reward=1.0
+    )
+    assert receipt["capture_poisoned"] is False
+    assert receipt["failure_reason"] is None
+    assert receipt["terminal_model_call_id"] == "c2"
+
+
+def test_receipt_assembly_ignores_every_unserved_call_reason_gym_names() -> None:
+    """Gym lists the failure reasons of a call that served no completion in
+    ``UNSERVED_CALL_FAILURE_REASONS``, among them the inference engine's
+    refusal of a prompt that no longer fits the context window. No such call
+    can be a lineage parent, so none of these rows poisons the verified chain."""
+    # Deferred: collection also runs in shards without nemo_gym.
+    from nemo_gym.token_id_capture import (
+        ENGINE_REFUSED_CALL_REASON,
+        UNSERVED_CALL_FAILURE_REASONS,
+    )
+
+    # The engine's refusal stays under test whatever else the set holds.
+    assert ENGINE_REFUSED_CALL_REASON in UNSERVED_CALL_FAILURE_REASONS
+    env = _capture_env()
+    manifest = {
+        "capture_key": "r0",
+        "records": [
+            _manifest_record("c1"),
+            _manifest_record("c2", parent="c1"),
+        ],
+        "failures": [
+            {"model_call_id": f"unserved-{index}", "reason": reason}
+            for index, reason in enumerate(sorted(UNSERVED_CALL_FAILURE_REASONS))
         ],
     }
     receipt = env._assemble_receipt(
@@ -1146,3 +1180,67 @@ def test_forest_failed_pending_was_already_masked(policy: str) -> None:
     receipt = result["receipt"]
     assert receipt["capture_poisoned"] and receipt["pending_call_ids"] == ["c1"]
     assert _receipt_staging_keys(receipt) == []
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_forest_full_result_keeps_the_mask_rule_fields(configured: bool) -> None:
+    from nemo_rl.experience.mask_sample_rules import (
+        matching_rules,
+        parse_mask_sample_rules,
+    )
+
+    rules = parse_mask_sample_rules(
+        {
+            "mask_sample_rules": [
+                {
+                    "field": "response.metadata.ng_termination_reason",
+                    "equals": "incomplete_reasoning",
+                }
+            ]
+        }
+    )
+    env = _capture_env()
+    env._forest_training, env._selection_policy = True, "returned_history"
+    env.cfg = (
+        {"mask_sample_rule_fields": tuple(rule.field for rule in rules)}
+        if configured
+        else {}
+    )
+    # A poisoned capture still builds full_result; a clean one would need a
+    # full selectable manifest.
+    env._control = AsyncMock(
+        return_value={
+            "capture_key": "r0",
+            "records": [],
+            "failures": [
+                {
+                    "model_call_id": "c1",
+                    "reason": "request_finished_without_staged_coordinates",
+                }
+            ],
+            "attempted_call_ids": ["c1"],
+            "pending_call_ids": ["c1"],
+        }
+    )
+    gym_result = {
+        "reward": 0.0,
+        "response": {
+            "output": [],
+            "metadata": {"ng_termination_reason": "incomplete_reasoning"},
+        },
+    }
+    result = asyncio.run(
+        env._postprocess_receipt_mode({"_ng_rollout_id": "r0"}, gym_result)
+    )
+    full_result = result["full_result"]
+    assert full_result["reward"] == 0.0
+    if configured:
+        assert full_result["response"] == {
+            "metadata": {"ng_termination_reason": "incomplete_reasoning"}
+        }
+        assert matching_rules(full_result, rules) == [
+            "response_metadata_ng_termination_reason"
+        ]
+    else:
+        assert "response" not in full_result
+        assert matching_rules(full_result, rules) == []

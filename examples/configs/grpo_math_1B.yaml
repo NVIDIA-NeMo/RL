@@ -45,6 +45,8 @@ grpo:
     overlong_buffer_penalty: 1
     max_response_length: ${policy.max_total_sequence_length}
     stop_properly_penalty_coef: null
+    clamp_overlong_penalty: false
+    combine_stop_properly_and_overlong: false
 
   # Advantage Estimator Configuration
   # Options: "grpo" (default) or "reinforce_plus_plus"
@@ -185,7 +187,7 @@ policy:
   offload_policy_before_refit: false
   # Move optimizer state to CPU when the refit offload lifecycle runs.
   offload_optimizer_for_refit: true
-  worker_extension_cls_fqn: null # optional registered policy-worker subclass; mutually exclusive with quant_cfg
+  worker_extension_cls_fqn: null # optional registered policy-worker subclass; quantization requires the exact backend ModelOpt worker (null auto-selects it)
 
   automodel_cfg:
     enabled: true
@@ -556,10 +558,11 @@ policy:
     lora_refit_mode: native
     # vLLM backend only - sglang/megatron/trtllm require this to remain null.
     # Selects the NeMo-RL Ray actor class, NOT vLLM's own `worker_extension_cls`.
-    worker_extension_cls_fqn: null # optional registered vLLM generation-worker subclass; mutually exclusive with quant_cfg
-    # Keep real-quant export tensors on CPU by default. Set false only for
-    # colocated CUDA-IPC refit to avoid a GPU -> CPU -> GPU round trip.
-    real_quant_export_cpu_offload: true
+    worker_extension_cls_fqn: null # optional registered vLLM generation-worker subclass; quantization (quant_cfg or real_quant) requires the exact backend ModelOpt worker (null auto-selects it)
+    # Keep packed real-quant export tensors on GPU: colocated CUDA-IPC and non-colocated
+    # collective refit consume them there. Set true to copy them to CPU first, which
+    # lowers transient GPU memory and slows every refit.
+    real_quant_export_cpu_offload: false
     refit_cfg:
       nixl:
         update_weights_bucket_memory_ratio: 0.05
@@ -638,7 +641,7 @@ policy:
       reset_encoder_cache_after_weight_update: false # Invalidate cached multimodal encoder outputs after a successful async refit. Only safe when generation is quiesced (grpo.async_grpo.in_flight_weight_updates=false).
       http_refit_server_port: null # Optional fixed port for Kubernetes targetPorts.
       zmq_refit_server_port: null # Optional fixed ZeroMQ relay port for Kubernetes targetPorts.
-    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
     vllm_kwargs: {}
     colocated:
       # true: generation shares training GPUs
@@ -735,10 +738,9 @@ cluster:
   master_port_range_high: 1999
   segment_size: null  # Nodes per NVLink domain segment for topology-aware alignment; null to disable
 
-# TransferQueue-mediated data plane for sync GRPO.
-# Off by default — the legacy grpo_train trainer never engages this.
-# Flip enabled=true and run grpo_train_sync to use TQ-mediated bulk
-# transfer between rollout and train. See nemo_rl/data_plane/README.md.
+# TransferQueue-mediated data plane, used by the SingleController path only.
+# Off by default — the legacy grpo_train trainer rejects enabled=true.
+# See nemo_rl/data_plane/README.md.
 data_plane:
   enabled: false
   impl: transfer_queue
@@ -810,6 +812,8 @@ data_plane:
     op_timeout_s: null               # deadline of one put / get (all its waits); null: 2 x transfer_timeout_s
     graveyard_max_bytes: 4294967296  # memory unfinished transfers may retain before fatal
     debug_check_finite: false        # debug: report non-finite floats / all-False masks on put and get
+    async_checkpoint: false          # optional stable-view capture API; a clear or update of a captured key keeps the cut
+    checkpoint_io_timeout_s: 600.0   # RPC budget per held-cut capture/persist/release
     ssd:                             # SSD tier, on: a put the put area cannot take goes to disk;
       enabled: true                  # the first spill logs a warning (reads of spilled blobs wait
       path: null                     # for the SSD). null: node NVMe (/raid, else /tmp); or an absolute dir
