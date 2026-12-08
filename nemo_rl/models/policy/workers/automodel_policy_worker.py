@@ -37,11 +37,12 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
     LossFunction,
     MetricNormalizer,
     get_objective_reduction,
 )
-from nemo_rl.algorithms.loss.utils import metric_normalizer_scales
+from nemo_rl.algorithms.loss.utils import metric_normalizer_scales, pop_curr_logprobs
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -894,6 +895,7 @@ class AutomodelPolicyWorkerImpl(
 
             losses = []
             all_mb_metrics = []
+            curr_logprob_rows: list[torch.Tensor] = []
             for gb_idx in range(num_global_batches):
                 # Process global batch and compute normalization factors
                 gb_result = process_global_batch(
@@ -955,6 +957,7 @@ class AutomodelPolicyWorkerImpl(
                 for mb_idx, (loss, loss_metrics) in enumerate(mb_results):
                     # Only process valid (non-dummy) batches for metrics
                     if mb_idx < iterator_len:
+                        curr_logprob_rows.extend(pop_curr_logprobs([loss_metrics]))
                         num_valid_samples = loss_metrics["num_valid_samples"]
                         loss_metrics[LEARNING_RATE_KEY] = self.optimizer.param_groups[
                             0
@@ -1011,8 +1014,10 @@ class AutomodelPolicyWorkerImpl(
                 losses.append(torch.tensor(mb_losses).sum().item())
 
             if self.pipeline is not None:
-                losses, all_mb_metrics = broadcast_object_from_last_stage(
-                    self.pipeline, (losses, all_mb_metrics)
+                losses, all_mb_metrics, curr_logprob_rows = (
+                    broadcast_object_from_last_stage(
+                        self.pipeline, (losses, all_mb_metrics, curr_logprob_rows)
+                    )
                 )
 
             # release gradient memory before rollouts
@@ -1039,6 +1044,9 @@ class AutomodelPolicyWorkerImpl(
                 metrics["draft_grad_norm"] = torch.tensor(
                     draft_grad_norm, device="cpu", dtype=torch.float32
                 )
+
+            if curr_logprob_rows:
+                metrics[CURR_LOGPROBS_KEY] = curr_logprob_rows
 
             self.timer.stop("train")
             return metrics
