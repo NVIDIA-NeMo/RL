@@ -293,6 +293,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # automodel training
     if automodel_enabled:
+        dapo = grpo is not None and grpo.use_dynamic_sampling
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
@@ -301,7 +302,17 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled
             ),
-            "grpo.use_dynamic_sampling": grpo is not None and grpo.use_dynamic_sampling,
+            "grpo.use_dynamic_sampling with policy.dynamic_batching.enabled": (
+                dapo and policy["dynamic_batching"]["enabled"]
+            ),
+            "policy.automodel_cfg.pipeline_parallel_size": (
+                dapo and automodel["pipeline_parallel_size"] != 1
+            ),
+            "policy.automodel_cfg.context_parallel_size": (
+                dapo and automodel["context_parallel_size"] != 1
+            ),
+            "policy.generation.backend": dapo and backend != "vllm",
+            "grpo.use_dynamic_sampling with streaming": dapo and streaming,
             "token_capture.enabled": token_capture.enabled,
             "async_rl.sampler.name": async_rl.sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
@@ -314,7 +325,10 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using SingleController with Automodel",
-                suggestion="use GRPO with in_order sampling and no prompt drops, or switch to Megatron.",
+                suggestion=(
+                    "use GRPO with in_order sampling and no prompt drops, or switch to Megatron. "
+                    "AutoModel DAPO requires fixed microbatches, CP=PP=1 and vLLM."
+                ),
             )
 
     # streaming ppo
