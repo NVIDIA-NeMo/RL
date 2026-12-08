@@ -430,6 +430,37 @@ def test_moe_routed_experts_patch_is_idempotent(patched_moe_source, monkeypatch)
     assert patched_moe_source.read_text() == before
 
 
+def test_moe_routed_experts_patch_handles_elif_monolithic_branch(monkeypatch, tmp_path):
+    """Newer vLLM puts a precomputed-routing branch first; the monolithic one is an elif."""
+    moe_source = tmp_path / "moe_runner.py"
+    moe_source.write_text(
+        "class MoERunner:\n"
+        "    def _apply_quant_method(self, hidden_states, router_logits, input_ids):\n"
+        "        if False:\n"
+        "            fused_out = None\n"
+        "        elif self.routed_experts.quant_method.is_monolithic:\n"
+        "            # Monolithic kernels: pass router_logits to routed_experts\n"
+        "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
+        "            fused_out = self.routed_experts.forward_monolithic(\n"
+        "                x=hidden_states,\n"
+        "                router_logits=router_logits,\n"
+        "            )\n"
+        "        return fused_out\n"
+    )
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(moe_source))
+
+    assert patches._patch_vllm_moe_routed_experts_capture(
+        logging.getLogger(__name__), required=True
+    )
+    content = moe_source.read_text()
+    assert _MOE_MARKER in content
+    assert "        elif self.routed_experts.quant_method.is_monolithic:\n" in content
+    assert content.index("self.router.select_experts(") < content.index(
+        "fused_out = self.routed_experts.forward_monolithic("
+    )
+    ast.parse(content)
+
+
 def test_moe_routed_experts_patch_fails_closed_when_required(monkeypatch, tmp_path):
     moe_source = tmp_path / "moe_runner.py"
     moe_source.write_text("class MoERunner:\n    pass\n")

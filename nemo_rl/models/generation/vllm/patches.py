@@ -979,35 +979,43 @@ def _patch_vllm_moe_routed_experts_capture(logger, *, required: bool = False) ->
         return False
 
     marker = "NeMo-RL patch (routed-experts capture for router replay)"
-    old_snippet = (
-        "        if self.routed_experts.quant_method.is_monolithic:\n"
-        "            # Monolithic kernels: pass router_logits to routed_experts\n"
-        "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
-        "            fused_out = self.routed_experts.forward_monolithic("
-    )
-    new_snippet = (
-        "        if self.routed_experts.quant_method.is_monolithic:\n"
-        "            # Monolithic kernels: pass router_logits to routed_experts\n"
-        "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
-        "            # NeMo-RL patch (routed-experts capture for router replay): "
-        "monolithic MoE kernels compute top-k routing\n"
-        "            # inside the fused kernel and never call router.select_experts,\n"
-        "            # so the RoutedExpertsCapturer hook never fires and returned\n"
-        "            # routes are all-zero. Fire it explicitly when capture is on.\n"
-        '            if getattr(self.router, "capture_fn", None) is not None:\n'
-        "                self.router.select_experts(\n"
-        "                    hidden_states=hidden_states,\n"
-        "                    router_logits=router_logits,\n"
-        "                    topk_indices_dtype=self._quant_method.topk_indices_dtype,\n"
-        "                    input_ids=input_ids,\n"
-        "                )\n"
-        "            fused_out = self.routed_experts.forward_monolithic("
-    )
+
+    # Newer vLLM puts a precomputed-routing branch first, so the monolithic branch is
+    # an ``elif``; the inserted capture call is the same for both.
+    def snippets(keyword: str) -> tuple[str, str]:
+        old_snippet = (
+            f"        {keyword} self.routed_experts.quant_method.is_monolithic:\n"
+            "            # Monolithic kernels: pass router_logits to routed_experts\n"
+            "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
+            "            fused_out = self.routed_experts.forward_monolithic("
+        )
+        new_snippet = (
+            f"        {keyword} self.routed_experts.quant_method.is_monolithic:\n"
+            "            # Monolithic kernels: pass router_logits to routed_experts\n"
+            "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
+            "            # NeMo-RL patch (routed-experts capture for router replay): "
+            "monolithic MoE kernels compute top-k routing\n"
+            "            # inside the fused kernel and never call router.select_experts,\n"
+            "            # so the RoutedExpertsCapturer hook never fires and returned\n"
+            "            # routes are all-zero. Fire it explicitly when capture is on.\n"
+            '            if getattr(self.router, "capture_fn", None) is not None:\n'
+            "                self.router.select_experts(\n"
+            "                    hidden_states=hidden_states,\n"
+            "                    router_logits=router_logits,\n"
+            "                    topk_indices_dtype=self._quant_method.topk_indices_dtype,\n"
+            "                    input_ids=input_ids,\n"
+            "                )\n"
+            "            fused_out = self.routed_experts.forward_monolithic("
+        )
+        return old_snippet, new_snippet
 
     with _locked_file_patch(file_to_patch) as (content, write_back):
         if marker in content:
             logger.info("MoE routed-experts capture patch already applied.")
             return True
+        old_snippet, new_snippet = snippets("if")
+        if old_snippet not in content:
+            old_snippet, new_snippet = snippets("elif")
         if old_snippet not in content:
             message = (
                 "Could not apply MoE routed-experts capture patch: expected "
