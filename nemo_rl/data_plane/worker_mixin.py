@@ -891,7 +891,7 @@ class TQWorkerMixin:
         data: BatchedDataDict[Any],
         meta: "KVBatchMeta",
     ) -> BatchedDataDict[Any]:
-        """Trust driver-supplied packing metadata or re-derive locally.
+        """Attach the shared plan, requiring it for dynamic dispatches.
 
         When the driver pre-balanced packing across DP ranks it ships
         ``micro_batch_indices`` / ``micro_batch_lengths`` (and optionally
@@ -899,6 +899,7 @@ class TQWorkerMixin:
         re-packing produces variable bin counts across DP groups and
         desyncs Megatron's per-microbatch collectives — trust the driver
         when it provided the metadata.
+        Dynamic dispatches require both plan fields to preserve the DP schedule.
         """
         return self._attach_or_repack_with_order(data, meta)[0]
 
@@ -909,6 +910,21 @@ class TQWorkerMixin:
     ) -> tuple[BatchedDataDict[Any], Optional[list[int]]]:
         """:meth:`_attach_or_repack_pack_metadata` plus the local row permutation."""
         extra = meta.extra_info or {}
+        cfg = getattr(self, "cfg", None)
+        dynamic = cfg.get("dynamic_batching") if cfg is not None else None
+        if (
+            dynamic is not None
+            and dynamic["enabled"]
+            and (
+                extra.get(MICRO_BATCH_INDICES) is None
+                or extra.get(MICRO_BATCH_LENGTHS) is None
+            )
+        ):
+            raise RuntimeError(
+                "SingleController dynamic batching requires driver-provided "
+                "micro_batch_indices and micro_batch_lengths; local worker planning "
+                "can desynchronize data-parallel collectives."
+            )
         if MICRO_BATCH_INDICES in extra and MICRO_BATCH_LENGTHS in extra:
             data.micro_batch_indices = extra[MICRO_BATCH_INDICES]
             data.micro_batch_lengths = extra[MICRO_BATCH_LENGTHS]

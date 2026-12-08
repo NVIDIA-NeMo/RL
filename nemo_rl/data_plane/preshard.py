@@ -23,8 +23,9 @@ first cross-DP collective.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import torch
 
@@ -38,7 +39,66 @@ from nemo_rl.data_plane.schema import (
     MICRO_BATCH_LENGTHS,
     SAMPLE_MASK,
 )
-from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDict
+
+
+def validate_dynamic_batch_plan(
+    sequence_lengths: Sequence[int],
+    micro_batch_indices: Optional[list[list[list[int]]]],
+    micro_batch_lengths: Optional[list[list[int]]],
+    *,
+    rows_per_batch: int,
+    sequence_length_round: int,
+    max_tokens_per_microbatch: int,
+) -> None:
+    """Validate a rank's shared dynamic schedule before dispatching workers.
+
+    Intervals are relative to each logical batch. Every row must be covered
+    exactly once, without truncating tokens or exceeding the padded budget.
+    """
+    if (
+        rows_per_batch <= 0
+        or not sequence_lengths
+        or len(sequence_lengths) % rows_per_batch
+        or sequence_length_round <= 0
+        or max_tokens_per_microbatch <= 0
+        or any(length <= 0 for length in sequence_lengths)
+    ):
+        raise ValueError("Dynamic batching requires positive lengths, rows and budgets")
+    num_batches = len(sequence_lengths) // rows_per_batch
+    if (
+        micro_batch_indices is None
+        or micro_batch_lengths is None
+        or len(micro_batch_indices) != num_batches
+        or len(micro_batch_lengths) != num_batches
+    ):
+        raise ValueError("Dynamic batching requires a complete driver-provided plan")
+    for batch_idx, (intervals, widths) in enumerate(
+        zip(micro_batch_indices, micro_batch_lengths, strict=True)
+    ):
+        if not intervals or len(intervals) != len(widths):
+            raise ValueError(
+                "Dynamic batch intervals and widths must be nonempty and match"
+            )
+        covered = 0
+        offset = batch_idx * rows_per_batch
+        for interval, width in zip(intervals, widths, strict=True):
+            if len(interval) != 2:
+                raise ValueError("Dynamic batch intervals must contain start and end")
+            start, end = interval
+            if start != covered or not start < end <= rows_per_batch:
+                raise ValueError("Dynamic batch intervals must cover rows contiguously")
+            if width <= 0 or width % sequence_length_round:
+                raise ValueError(
+                    "Dynamic batch width must satisfy sequence_length_round"
+                )
+            if width < max(sequence_lengths[offset + start : offset + end]):
+                raise ValueError("Dynamic batch width would truncate valid tokens")
+            if (end - start) * width > max_tokens_per_microbatch:
+                raise ValueError("Dynamic batch exceeds max_tokens_per_microbatch")
+            covered = end
+        if covered != rows_per_batch:
+            raise ValueError("Dynamic batch plan does not cover every row")
 
 
 def shard_meta_for_dp(
@@ -107,6 +167,27 @@ def shard_meta_for_dp(
     input_ids_seqlen = 1
     if dynamic_batching_args is not None:
         input_ids_seqlen = int(dynamic_batching_args["max_tokens_per_microbatch"])
+        sequence_length_round = int(dynamic_batching_args["sequence_length_round"])
+        if (
+            input_ids_seqlen <= 0
+            or sequence_length_round <= 0
+            or any(length <= 0 for length in seq_lens)
+        ):
+            raise ValueError("Dynamic batching requires positive lengths and budgets")
+        padded_max = (
+            (max(seq_lens) + sequence_length_round - 1)
+            // sequence_length_round
+            * sequence_length_round
+        )
+        if padded_max > input_ids_seqlen:
+            raise ValueError(
+                f"Padded sequence length {padded_max} exceeds dynamic token budget "
+                f"{input_ids_seqlen}; samples cannot be truncated to fit"
+            )
+        if dp_world <= 0 or n % dp_world:
+            raise ValueError(
+                "Dynamic batching requires equal positive rows per DP rank"
+            )
     skeleton = BatchedDataDict(
         {
             INPUT_IDS: torch.zeros(n, input_ids_seqlen, dtype=torch.int64),
@@ -134,6 +215,28 @@ def shard_meta_for_dp(
         sharded = skeleton.shard_by_batch_size(dp_world, batch_size=batch_size)
 
     base_extra: dict[str, Any] = dict(meta.extra_info or {})
+    if dynamic_batching_args is not None:
+        for key in (MICRO_BATCH_INDICES, MICRO_BATCH_LENGTHS, ELEM_COUNTS_PER_GB):
+            base_extra.pop(key, None)
+        rows_per_batch = (n if batch_size is None else batch_size) // dp_world
+        dynamic_shards = cast(list[SlicedDataDict], sharded)
+        for shard in dynamic_shards:
+            validate_dynamic_batch_plan(
+                shard[INPUT_LENGTHS].tolist(),
+                shard.micro_batch_indices,
+                shard.micro_batch_lengths,
+                rows_per_batch=rows_per_batch,
+                sequence_length_round=int(
+                    dynamic_batching_args["sequence_length_round"]
+                ),
+                max_tokens_per_microbatch=input_ids_seqlen,
+            )
+            if (
+                shard.size != n // dp_world
+                or shard.micro_batch_indices != dynamic_shards[0].micro_batch_indices
+                or shard.micro_batch_lengths != dynamic_shards[0].micro_batch_lengths
+            ):
+                raise ValueError("Dynamic batch schedules must agree across DP ranks")
     out: list[KVBatchMeta] = []
     flat_idx: list[int] = []
     for shard in sharded:
