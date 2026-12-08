@@ -168,6 +168,12 @@ policy: &POLICY_BASE
         distributed_timeout_minutes: null
         gradient_accumulation_fusion: false
         use_fused_weighted_squared_relu: false
+        # Import path of a Megatron Bridge OptimizerConfig subclass for `optimizer`, for an optimizer with fields of its own; null builds Bridge's OptimizerConfig.
+        optimizer_config_class: null
+        # Import path of a Megatron Bridge OptimizerConfigOverrideProvider subclass for per-parameter optimizer overrides; null keeps Bridge's default (or the draft model's).
+        optimizer_config_override_provider: null
+        # Import paths of functions run on the trained model chunks before DDP wraps them, after NeMo RL's own hooks.
+        model_pre_wrap_hooks: []
         optimizer:
             optimizer: "adam"
             lr: 2.00001e-5

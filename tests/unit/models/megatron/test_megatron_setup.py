@@ -3050,6 +3050,41 @@ class TestValidateOptimizerConfig:
         ):
             _validate_optimizer_config(config)
 
+    @staticmethod
+    def _config_with_override_provider(draft: Any) -> dict[str, Any]:
+        return {
+            "megatron_cfg": {
+                "optimizer": {
+                    "optimizer_cpu_offload": False,
+                    "optimizer_offload_fraction": 0.0,
+                },
+                "optimizer_config_override_provider": (
+                    "tests.unit.models.megatron.optimizer_config_targets."
+                    "CustomOverrideProvider"
+                ),
+            },
+            "draft": draft,
+        }
+
+    def test_override_provider_rejects_a_draft_optimizer(self):
+        """A custom override provider would replace the draft optimizer's provider."""
+        from nemo_rl.models.megatron.setup import _validate_optimizer_config
+        from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+
+        draft = Eagle3DraftConfig(enabled=True, optimizer={"lr": 1.0e-5})
+
+        with pytest.raises(ValueError, match="optimizer_config_override_provider"):
+            _validate_optimizer_config(self._config_with_override_provider(draft))
+
+    def test_override_provider_accepts_a_draft_without_optimizer(self):
+        """A draft without its own optimizer schedule sets no overrides."""
+        from nemo_rl.models.megatron.setup import _validate_optimizer_config
+        from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+
+        _validate_optimizer_config(
+            self._config_with_override_provider(Eagle3DraftConfig(enabled=True))
+        )
+
 
 @pytest.mark.mcore
 class TestValidateChunkingConfig:
@@ -3618,6 +3653,112 @@ def _dist_config_passed_to_container(config: dict[str, Any]) -> Any:
         )
 
     return mock_container.call_args.kwargs["dist"]
+
+
+_OPTIMIZER_TARGETS = "tests.unit.models.megatron.optimizer_config_targets"
+
+
+def _optimizer_passed_to_container(config: dict[str, Any]) -> Any:
+    """Return the optimizer config _create_megatron_config hands to ConfigContainer."""
+    # Megatron is optional outside the mcore test lane.
+    from nemo_rl.models.megatron.setup import _create_megatron_config
+
+    with (
+        patch("nemo_rl.models.megatron.setup.ConfigContainer") as mock_container,
+        patch("nemo_rl.models.megatron.setup.TrainingConfig"),
+        patch("nemo_rl.models.megatron.setup.DistributedDataParallelConfig"),
+        patch("nemo_rl.models.megatron.setup.SchedulerConfig"),
+        patch("nemo_rl.models.megatron.setup.TokenizerConfig"),
+        patch("nemo_rl.models.megatron.setup.LoggerConfig"),
+    ):
+        _create_megatron_config(
+            model_cfg=MagicMock(),
+            checkpoint_config=MagicMock(),
+            config=config,
+            hf_model_name="test-model",
+            dtype=torch.bfloat16,
+        )
+
+    return mock_container.call_args.kwargs["optimizer"]
+
+
+@pytest.mark.mcore
+class TestOptimizerConfigTargets:
+    """policy.megatron_cfg names the optimizer config class and override provider."""
+
+    def test_optimizer_config_class_defaults_to_bridge_optimizer_config(self):
+        from megatron.bridge.training.config import OptimizerConfig
+
+        optimizer = _optimizer_passed_to_container(_megatron_config())
+
+        assert type(optimizer) is OptimizerConfig
+
+    def test_optimizer_config_class_takes_fields_of_its_own(self):
+        from tests.unit.models.megatron.optimizer_config_targets import (
+            CustomOptimizerConfig,
+        )
+
+        optimizer = _optimizer_passed_to_container(
+            _megatron_config(
+                optimizer={"use_distributed_optimizer": False, "custom_momentum": 0.9},
+                optimizer_config_class=f"{_OPTIMIZER_TARGETS}.CustomOptimizerConfig",
+            )
+        )
+
+        assert type(optimizer) is CustomOptimizerConfig
+        assert optimizer.custom_momentum == 0.9
+
+    def test_optimizer_config_class_rejects_another_class(self):
+        with pytest.raises(TypeError, match="optimizer_config_class"):
+            _optimizer_passed_to_container(
+                _megatron_config(
+                    optimizer_config_class=f"{_OPTIMIZER_TARGETS}.NotAnOptimizerConfig"
+                )
+            )
+
+    def test_override_provider_is_built_from_its_class(self):
+        from nemo_rl.models.megatron.setup import _optimizer_config_override_provider
+        from tests.unit.models.megatron.optimizer_config_targets import (
+            CustomOverrideProvider,
+        )
+
+        provider = _optimizer_config_override_provider(
+            _megatron_config(
+                optimizer_config_override_provider=(
+                    f"{_OPTIMIZER_TARGETS}.CustomOverrideProvider"
+                )
+            )
+        )
+
+        assert type(provider) is CustomOverrideProvider
+
+    def test_override_provider_rejects_another_class(self):
+        from nemo_rl.models.megatron.setup import _optimizer_config_override_provider
+
+        with pytest.raises(TypeError, match="optimizer_config_override_provider"):
+            _optimizer_config_override_provider(
+                _megatron_config(
+                    optimizer_config_override_provider=(
+                        f"{_OPTIMIZER_TARGETS}.NotAnOptimizerConfig"
+                    )
+                )
+            )
+
+    def test_override_provider_unset_keeps_the_draft_provider(self):
+        from nemo_rl.models.megatron.draft.optimizer import (
+            DraftOptimizerConfigOverrideProvider,
+        )
+        from nemo_rl.models.megatron.setup import _optimizer_config_override_provider
+        from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+
+        config = _megatron_config()
+        assert _optimizer_config_override_provider(config) is None
+
+        config["draft"] = Eagle3DraftConfig(enabled=True, optimizer={"lr": 1.0e-5})
+        assert isinstance(
+            _optimizer_config_override_provider(config),
+            DraftOptimizerConfigOverrideProvider,
+        )
 
 
 @pytest.mark.mcore
@@ -4824,6 +4965,75 @@ class TestSetupModelAndOptimizer:
         assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
+    @patch("nemo_rl.models.megatron.setup.GlobalState")
+    @patch("nemo_rl.models.megatron.setup.initialize_megatron")
+    @patch("nemo_rl.models.megatron.setup.set_jit_fusion_options")
+    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
+    @patch("nemo_rl.models.megatron.setup.build_tokenizer")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.setup_optimizer")
+    @patch("nemo_rl.models.megatron.setup.checkpoint_exists", return_value=False)
+    @patch("nemo_rl.models.megatron.setup.MoEFloat16Module")
+    @patch("torch.distributed.all_reduce")
+    @patch("torch.distributed.barrier")
+    @patch("torch.tensor")
+    def test_configured_pre_wrap_hooks_and_override_provider_are_used(
+        self,
+        mock_tensor,
+        mock_barrier,
+        mock_all_reduce,
+        mock_float16_module,
+        mock_checkpoint_exists,
+        mock_setup_optimizer,
+        mock_get_model,
+        mock_build_tokenizer,
+        mock_init_ckpt_context,
+        mock_set_jit,
+        mock_init_megatron,
+        mock_global_state,
+        mock_pg_collection,
+    ):
+        """model_pre_wrap_hooks run last, and the named provider reaches setup_optimizer."""
+        from nemo_rl.models.megatron.setup import setup_model_and_optimizer
+        from tests.unit.models.megatron.optimizer_config_targets import (
+            CustomOverrideProvider,
+            identity_pre_wrap_hook,
+        )
+
+        mock_global_state.return_value = MagicMock(start_time=0.0)
+        mock_tensor.return_value.item.return_value = 0.0
+        megatron_cfg = MagicMock()
+        megatron_cfg.ft = None
+        megatron_cfg.checkpoint.load = None
+        megatron_cfg.checkpoint.pretrained_checkpoint = None
+        mock_get_model.return_value = [MagicMock()]
+        mock_setup_optimizer.return_value = (MagicMock(), MagicMock())
+
+        setup_model_and_optimizer(
+            policy_cfg={
+                "megatron_cfg": {
+                    "freeze_moe_router": True,
+                    "model_pre_wrap_hooks": [
+                        f"{_OPTIMIZER_TARGETS}.identity_pre_wrap_hook"
+                    ],
+                    "optimizer_config_override_provider": (
+                        f"{_OPTIMIZER_TARGETS}.CustomOverrideProvider"
+                    ),
+                }
+            },
+            megatron_cfg=megatron_cfg,
+            load_optimizer=True,
+        )
+
+        pre_wrap_hooks = mock_get_model.call_args.kwargs["pre_wrap_hook"]
+        assert len(pre_wrap_hooks) > 1
+        assert pre_wrap_hooks[-1] is identity_pre_wrap_hook
+        provider = mock_setup_optimizer.call_args.kwargs[
+            "optimizer_config_override_provider"
+        ]
+        assert type(provider) is CustomOverrideProvider
 
 
 @pytest.mark.mcore
