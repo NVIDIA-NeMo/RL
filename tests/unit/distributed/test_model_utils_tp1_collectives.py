@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -208,10 +208,9 @@ def test_hidden_state_logprob_skips_all_gather_all_reduce_and_reduce_scatter_tp1
     ).squeeze(-1)
     torch.testing.assert_close(actual, expected)
 
-    actual.sum().backward()
-
-    assert hidden_states.grad is not None
-    assert output_weight.grad is not None
+    actual_grads = torch.autograd.grad(actual.sum(), (hidden_states, output_weight))
+    expected_grads = torch.autograd.grad(expected.sum(), (hidden_states, output_weight))
+    torch.testing.assert_close(actual_grads, expected_grads)
 
 
 def test_hidden_state_logprob_keeps_collectives_for_world_size_two(monkeypatch):
