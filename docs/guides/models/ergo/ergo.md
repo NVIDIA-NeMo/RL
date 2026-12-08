@@ -145,18 +145,20 @@ each job resumes from the previous job's checkpoint. They log to W&B project
 
 - **SGLang BF16, sync:** run
   [`ergo-full64-20261204-023536`](https://wandb.ai/nvidia/GRPO-Ergo/runs/ergo-full64-20261204-023536),
-  100 steps. The step-0 AIME point comes from a separate evaluation-only job
-  (`grpo.val_at_start=true`, `grpo.max_num_steps=0`) on the untrained
-  checkpoint, logged to its own W&B run.
+  100 steps.
 - **vLLM BF16, sync, R3:** run
   [`ergo-full64-vllm-r3-20261207-202234`](https://wandb.ai/nvidia/GRPO-Ergo/runs/ergo-full64-vllm-r3-20261207-202234),
   in progress; the plots below cover steps 1–53.
+
+Both experiments start from the same untrained checkpoint, so they share one
+step-0 AIME point from a separate evaluation-only job
+(`grpo.val_at_start=true`, `grpo.max_num_steps=0`), logged to its own W&B run.
 
 ![Nine panels comparing the SGLang BF16 sync and vLLM BF16 sync Router Replay experiments: AIME evaluation and length, generation KL, policy KL, approximate entropy, training response length, loss, reward, and truncation.](results/ergo-nine-panels.png)
 
 | Measurement | SGLang BF16, sync | vLLM BF16, sync + R3 |
 | --- | --- | --- |
-| AIME 2024 accuracy, step 0 (untrained) | 28.12% | Same starting checkpoint |
+| AIME 2024 accuracy, step 0 (untrained) | 28.12% | 28.12% (shared baseline) |
 | AIME 2024 accuracy, steps 10 / 20 / 30 / 40 / 50 | 29.30% / 33.20% / 38.28% / 39.45% / 46.09% | 31.25% / 33.20% / 38.67% / 38.67% / 44.14% |
 | AIME 2024 accuracy, steps 60 / 70 / 80 / 90 / 100 | 52.73% / 56.64% / **60.16%** / 58.20% / 58.59% | Not reached yet |
 | AIME mean response length, step 10 → 50 | 2,675 → 2,330 tokens (2,034 at step 100) | 2,654 → 2,393 tokens |
