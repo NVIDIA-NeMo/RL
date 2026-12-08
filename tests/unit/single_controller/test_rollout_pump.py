@@ -182,9 +182,9 @@ class _RecordingBuffer:
         ready_list: list[bool] | None = None,
     ) -> None:
         self.target_step_list: list[int | None] = list(target_step_list or [])
-        self.post_rollout_enabled = False
+        self.train_data_prep_enabled = False
         self.slots = [
-            ReplaySlot(GroupState.READY if ready else GroupState.RESERVED)
+            ReplaySlot(GroupState.READY_FOR_TRAIN if ready else GroupState.RESERVED)
             for ready in (
                 ready_list
                 if ready_list is not None

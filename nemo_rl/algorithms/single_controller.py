@@ -609,10 +609,10 @@ class SingleControllerActor:
         # Rollout state the pumps and checkpoints share; restore fills it before
         # the pumps start.
         self._rollout_runtime = RolloutRuntimeState()
-        self._post_rollout_processors: list[
+        self._train_data_prep_processors: list[
             Callable[[KVBatchMeta, dict[str, Any] | None], Awaitable[KVBatchMeta]]
         ] = []
-        self._post_rollout_token_counts: dict[str, dict[int, int]] = {}
+        self._train_data_prep_token_counts: dict[str, dict[int, int]] = {}
         teacher_worker_groups = getattr(actor_args, "teacher_worker_groups", None) or {}
         if teacher_worker_groups:
             self._teacher_coordinator: Optional[
@@ -625,14 +625,14 @@ class SingleControllerActor:
                 ),
                 on_policy_distillation_cfg=opd_module._opd_cfg(master_config),
             )
-            self.register_post_rollout_processor(self._teacher_coordinator.enrich)
+            self.register_train_data_prep_processor(self._teacher_coordinator.enrich)
         else:
             self._teacher_coordinator = None
         # Privileged value: stamp each group with its reference-block prefix
         # before it becomes selectable.
         self._privilege_store = getattr(actor_args, "privilege_store", None)
         if self._privilege_store is not None:
-            self.register_post_rollout_processor(self._privilege_store.enrich)
+            self.register_train_data_prep_processor(self._privilege_store.enrich)
         if self._value is not None:
             self._trainer.add_data_plane_snapshot_fn(
                 _worker_group_snapshots(self._value.worker_group)
@@ -932,41 +932,41 @@ class SingleControllerActor:
         # try/finally as a path that can fall off the end of the function.
         return result
 
-    def register_post_rollout_processor(
+    def register_train_data_prep_processor(
         self,
         processor: Callable[
             [KVBatchMeta, dict[str, Any] | None], Awaitable[KVBatchMeta]
         ],
     ) -> None:
         """Register a processor in publication order during controller setup."""
-        self._post_rollout_processors.append(processor)
-        self._buffer.post_rollout_enabled = True
+        self._train_data_prep_processors.append(processor)
+        self._buffer.train_data_prep_enabled = True
 
-    async def _process_post_rollout(
+    async def _process_train_data_prep(
         self, group_id: str, meta: KVBatchMeta, env_info: dict[str, Any] | None
     ) -> None:
-        self._rollout_trace.emit("post_rollout_claimed", group_id=group_id)
-        for processor in self._post_rollout_processors:
+        self._rollout_trace.emit("train_data_prep_claimed", group_id=group_id)
+        for processor in self._train_data_prep_processors:
             try:
                 meta = await processor(meta, env_info)
             except Exception as exc:
                 raise PostWriteEnrichmentError(
                     f"post-write enrichment failed for group_id={group_id!r}"
                 ) from exc
-        await self._buffer.complete_post_rollout(group_id, meta)
+        await self._buffer.complete_train_data_prep(group_id, meta)
         self._rollout_trace.emit(
             "group_published",
             group_id=group_id,
             fields=meta.fields,
-            tokens_by_version=self._post_rollout_token_counts.pop(group_id, {}),
+            tokens_by_version=self._train_data_prep_token_counts.pop(group_id, {}),
         )
 
-    async def _post_rollout_pump(self, producer_done: asyncio.Event) -> None:
+    async def _train_data_prep_pump(self, producer_done: asyncio.Event) -> None:
         async with asyncio.TaskGroup() as work:
             while True:
-                item = self._buffer.claim_post_rollout()
+                item = self._buffer.claim_train_data_prep()
                 if item is not None:
-                    work.create_task(self._process_post_rollout(*item))
+                    work.create_task(self._process_train_data_prep(*item))
                 elif producer_done.is_set():
                     return
                 else:
@@ -974,26 +974,26 @@ class SingleControllerActor:
 
     async def _produce_ready_groups(self) -> None:
         self._rollout_trace.emit(
-            "post_rollout_configured",
+            "train_data_prep_configured",
             processors=[
                 getattr(p, "__qualname__", type(p).__qualname__)
-                for p in self._post_rollout_processors
+                for p in self._train_data_prep_processors
             ]
             if self._rollout_trace.enabled
             else [],
         )
-        if not self._post_rollout_processors:
+        if not self._train_data_prep_processors:
             await self._rollout_pump()
         else:
             producer_done = asyncio.Event()
             try:
                 async with asyncio.TaskGroup() as pumps:
-                    pumps.create_task(self._post_rollout_pump(producer_done))
+                    pumps.create_task(self._train_data_prep_pump(producer_done))
                     await self._rollout_pump(defer_exhaustion=True)
                     producer_done.set()
             finally:
-                count = await self._buffer.discard_pending_post_rollouts()
-                self._post_rollout_token_counts.clear()
+                count = await self._buffer.discard_pending_train_data_prep()
+                self._train_data_prep_token_counts.clear()
                 for _ in range(count):
                     self._buffer_capacity.release()
                 if self._privilege_store is not None:
@@ -1849,13 +1849,13 @@ class SingleControllerActor:
                     # group; keep only unfinished work in the lineage sidecar.
                     ledger.discard_group(cut, request.group_id)
                     if (
-                        self._buffer.post_rollout_enabled
+                        self._buffer.train_data_prep_enabled
                         and self._rollout_trace.enabled
                     ):
                         self._rollout_trace.emit(
                             "finalizer_handoff", group_id=request.group_id
                         )
-                        self._post_rollout_token_counts[request.group_id] = (
+                        self._train_data_prep_token_counts[request.group_id] = (
                             tokens_by_version
                         )
                     else:

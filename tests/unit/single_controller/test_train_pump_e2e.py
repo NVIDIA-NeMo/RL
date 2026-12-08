@@ -150,7 +150,7 @@ def _prepopulate_buffer(
     buffer: TQReplayBuffer, meta: KVBatchMeta, *, weight_version: int
 ) -> None:
     """Insert a ready slot into TQReplayBuffer, mirroring what commit() sets."""
-    buffer.slots.append(ReplaySlot(GroupState.READY, meta))
+    buffer.slots.append(ReplaySlot(GroupState.READY_FOR_TRAIN, meta))
     buffer.start_weight_list.append(int(weight_version))
     buffer.end_weight_list.append(int(weight_version))
     buffer.target_step_list.append(None)

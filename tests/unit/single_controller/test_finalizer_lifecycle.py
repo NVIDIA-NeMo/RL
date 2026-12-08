@@ -123,8 +123,8 @@ def _request(
 def _controller(actor: object) -> Any:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
-    ctrl._post_rollout_processors = []
-    ctrl._post_rollout_token_counts = {}
+    ctrl._train_data_prep_processors = []
+    ctrl._train_data_prep_token_counts = {}
     ctrl._rollout_runtime = RolloutRuntimeState()
     ctrl._available_finalizers = asyncio.Queue()
     ctrl._available_finalizers.put_nowait(actor)
@@ -148,7 +148,7 @@ def _controller(actor: object) -> Any:
     )
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._buffer = MagicMock()
-    ctrl._buffer.post_rollout_enabled = False
+    ctrl._buffer.train_data_prep_enabled = False
     ctrl._buffer.commit_finalized = AsyncMock()
     ctrl._dp_client = _DataPlaneClient()
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
@@ -397,7 +397,7 @@ def test_captured_group_waits_for_teacher_before_readiness_or_cleanup(
                 "strict_agent_name_match": True,
             },
         )
-        ctrl.register_post_rollout_processor(coordinator.enrich)
+        ctrl.register_train_data_prep_processor(coordinator.enrich)
         finalized = await ctrl._finalize_with_actor(
             _request(None if outcome == "missing_route" else "image_agent"),
             {},
@@ -405,9 +405,9 @@ def test_captured_group_waits_for_teacher_before_readiness_or_cleanup(
             replacements_used=0,
         )
         assert finalized is result
-        item = ctrl._buffer.claim_post_rollout()
+        item = ctrl._buffer.claim_train_data_prep()
         assert item is not None
-        task = asyncio.create_task(ctrl._process_post_rollout(*item))
+        task = asyncio.create_task(ctrl._process_train_data_prep(*item))
         try:
             if outcome != "missing_route":
                 await asyncio.wait_for(teacher_started.wait(), timeout=2)
@@ -450,7 +450,7 @@ def test_captured_group_waits_for_teacher_before_readiness_or_cleanup(
                 )
                 with pytest.raises(expected_error):
                     await asyncio.wait_for(task, timeout=2)
-                assert await ctrl._buffer.discard_pending_post_rollouts() == 1
+                assert await ctrl._buffer.discard_pending_train_data_prep() == 1
                 assert ctrl._buffer.group_ids == ()
                 assert ctrl._dp_client.clear_calls == [
                     {"sample_ids": ["group_g0"], "partition_id": "canonical"},
@@ -543,7 +543,7 @@ def test_below_threshold_group_never_becomes_selectable() -> None:
     async def _enrich(meta: KVBatchMeta, extra_env_info: Any) -> None:
         enricher_calls.append(meta.sample_ids[0])
 
-    ctrl.register_post_rollout_processor(_enrich)
+    ctrl.register_train_data_prep_processor(_enrich)
     ctrl._buffer.reserve(weight_version=3, target_step=3, group_id="group")
 
     outcome = asyncio.run(
@@ -877,7 +877,7 @@ def _privileged(ctrl: Any, env_info: dict[str, Any]) -> None:
     ctrl._buffer.set_data_plane_checkpoint_barrier(ctrl._data_plane_checkpoint_barrier)
     ctrl._buffer.reserve(weight_version=3, group_id="group")
     ctrl._privilege_store = _privilege_store()
-    ctrl.register_post_rollout_processor(ctrl._privilege_store.enrich)
+    ctrl.register_train_data_prep_processor(ctrl._privilege_store.enrich)
     ctrl._rollout_restorer = SimpleNamespace(
         load_recovery_prompt=AsyncMock(
             return_value={"idx": 17, "extra_env_info": env_info}
@@ -922,7 +922,7 @@ def test_privileged_value_stamps_finalized_rows_before_readiness() -> None:
     )
 
     assert ctrl._buffer.ready_list == [False]
-    asyncio.run(ctrl._process_post_rollout(*ctrl._buffer.claim_post_rollout()))
+    asyncio.run(ctrl._process_train_data_prep(*ctrl._buffer.claim_train_data_prep()))
     assert outcome is result
     ctrl._rollout_restorer.load_recovery_prompt.assert_awaited_once_with(
         group_id="group", sample_id="17"
@@ -945,8 +945,10 @@ def test_privileged_value_without_a_block_cleans_up_and_never_commits() -> None:
 
     _finalize_for_step_3(ctrl)
     with pytest.raises(PostWriteEnrichmentError) as error:
-        asyncio.run(ctrl._process_post_rollout(*ctrl._buffer.claim_post_rollout()))
-    assert asyncio.run(ctrl._buffer.discard_pending_post_rollouts()) == 1
+        asyncio.run(
+            ctrl._process_train_data_prep(*ctrl._buffer.claim_train_data_prep())
+        )
+    assert asyncio.run(ctrl._buffer.discard_pending_train_data_prep()) == 1
 
     assert "empty block" in str(error.value.__cause__)
     assert ctrl._buffer.group_ids == ()

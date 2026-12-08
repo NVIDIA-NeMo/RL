@@ -324,7 +324,7 @@ class DataPlaneCheckpointBarrier:
     def __init__(self) -> None:
         self._condition = asyncio.Condition()
         self._checkpoint_active = False
-        self._post_rollout_handoffs: set[str] = set()
+        self._train_data_prep_handoffs: set[str] = set()
         self._active_mutations = 0
         self._section_holders: set[asyncio.Task[Any]] = set()
         self._mutation_version = 0
@@ -350,12 +350,12 @@ class DataPlaneCheckpointBarrier:
         """Return a monotonic marker for completed outer mutation sections."""
         return self._mutation_version
 
-    def defer_post_rollout(self, cut: DataPlaneMutationCut, group_id: str) -> None:
+    def defer_train_data_prep(self, cut: DataPlaneMutationCut, group_id: str) -> None:
         """Keep a written group inside the checkpoint boundary across task handoff."""
         cut.require_live()
-        if group_id in self._post_rollout_handoffs:
-            raise RuntimeError(f"Duplicate post-rollout handoff: {group_id!r}")
-        self._post_rollout_handoffs.add(group_id)
+        if group_id in self._train_data_prep_handoffs:
+            raise RuntimeError(f"Duplicate train-data-prep handoff: {group_id!r}")
+        self._train_data_prep_handoffs.add(group_id)
 
     @asynccontextmanager
     async def mutation(
@@ -371,9 +371,9 @@ class DataPlaneCheckpointBarrier:
             task = self._current_task()
             wait_started: Optional[float] = None
             if resume_group is not None:
-                if resume_group not in self._post_rollout_handoffs:
+                if resume_group not in self._train_data_prep_handoffs:
                     raise ValueError(
-                        f"No outstanding post-rollout handoff: {resume_group!r}"
+                        f"No outstanding train-data-prep handoff: {resume_group!r}"
                     )
             elif self._checkpoint_active:
                 wait_started = time.monotonic()
@@ -395,7 +395,7 @@ class DataPlaneCheckpointBarrier:
         try:
             yield cut
             if resume_group is not None:
-                self._post_rollout_handoffs.remove(resume_group)
+                self._train_data_prep_handoffs.remove(resume_group)
         finally:
             cut._invalidate()
             async with self._condition:
@@ -436,7 +436,7 @@ class DataPlaneCheckpointBarrier:
             try:
                 await self._condition.wait_for(
                     lambda: self._active_mutations == 0
-                    and not self._post_rollout_handoffs
+                    and not self._train_data_prep_handoffs
                 )
             except BaseException:
                 self._checkpoint_active = False
@@ -1191,15 +1191,15 @@ class ReplayBuffer(ReplayBufferImpl):
 
 class GroupState(Enum):
     RESERVED = auto()
-    ROLLOUT_WRITTEN = auto()
-    READY = auto()
+    READY_FOR_TRAIN_DATA_PREP = auto()
+    READY_FOR_TRAIN = auto()
 
 
 @dataclass
 class ReplaySlot:
     state: GroupState = GroupState.RESERVED
     meta: KVBatchMeta | None = None
-    post_rollout_work_available: bool = False
+    train_data_prep_work_available: bool = False
     extra_env_info: dict[str, Any] | None = None
 
 
@@ -1234,7 +1234,7 @@ class TQReplayBuffer:
         self._staging_partition_id = staging_partition_id
         self._require_routed_experts = require_routed_experts
         self.slots: list[ReplaySlot] = []
-        self.post_rollout_enabled = False
+        self.train_data_prep_enabled = False
         self.start_weight_list: list[int] = []
         self.end_weight_list: list[int] = []
         # Per-slot target training step (set when force_in_order=True, else None).
@@ -1278,17 +1278,17 @@ class TQReplayBuffer:
     @property
     def ready_list(self) -> list[bool]:
         """Readiness snapshot for replay inspection and custom samplers."""
-        return [slot.state is GroupState.READY for slot in self.slots]
+        return [slot.state is GroupState.READY_FOR_TRAIN for slot in self.slots]
 
     def _mark_ready(self, group_id: str, meta: KVBatchMeta) -> None:
         slot = self.slots[self._group_ids.index(group_id)]
         if (
-            slot.state is not GroupState.ROLLOUT_WRITTEN
-            or slot.post_rollout_work_available
+            slot.state is not GroupState.READY_FOR_TRAIN_DATA_PREP
+            or slot.train_data_prep_work_available
         ):
             raise RuntimeError(f"Group {group_id!r} cannot be published")
         slot.meta = meta
-        slot.state = GroupState.READY
+        slot.state = GroupState.READY_FOR_TRAIN
 
     def _finish_write(
         self,
@@ -1301,50 +1301,50 @@ class TQReplayBuffer:
         slot = self.slots[idx]
         if slot.state is not GroupState.RESERVED:
             raise RuntimeError(f"Group {group_id!r} already written")
-        if self.post_rollout_enabled:
-            self.data_plane_checkpoint_barrier.defer_post_rollout(cut, group_id)
+        if self.train_data_prep_enabled:
+            self.data_plane_checkpoint_barrier.defer_train_data_prep(cut, group_id)
         slot.meta = meta
-        slot.state = GroupState.ROLLOUT_WRITTEN
-        if self.post_rollout_enabled:
+        slot.state = GroupState.READY_FOR_TRAIN_DATA_PREP
+        if self.train_data_prep_enabled:
             slot.extra_env_info = extra_env_info
-            slot.post_rollout_work_available = True
+            slot.train_data_prep_work_available = True
         else:
             self._mark_ready(group_id, meta)
 
-    def claim_post_rollout(
+    def claim_train_data_prep(
         self,
     ) -> tuple[str, KVBatchMeta, dict[str, Any] | None] | None:
         for group_id, slot in zip(self._group_ids, self.slots, strict=True):
             if (
-                slot.state is GroupState.ROLLOUT_WRITTEN
-                and slot.post_rollout_work_available
+                slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP
+                and slot.train_data_prep_work_available
             ):
                 assert slot.meta is not None
                 item = group_id, slot.meta, slot.extra_env_info
-                slot.post_rollout_work_available = False
+                slot.train_data_prep_work_available = False
                 slot.extra_env_info = None
                 return item
         return None
 
-    async def complete_post_rollout(self, group_id: str, meta: KVBatchMeta) -> None:
+    async def complete_train_data_prep(self, group_id: str, meta: KVBatchMeta) -> None:
         async with self.data_plane_checkpoint_barrier.mutation(
             "group_commits", resume_group=group_id
         ):
             self._mark_ready(group_id, meta)
 
-    async def discard_pending_post_rollouts(self) -> int:
+    async def discard_pending_train_data_prep(self) -> int:
         """Clear outstanding rows after producers and processor tasks have stopped."""
         pending = [
             gid
             for gid, slot in zip(self._group_ids, self.slots, strict=True)
-            if slot.state is GroupState.ROLLOUT_WRITTEN
+            if slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP
         ]
         for gid in pending:
             async with self.data_plane_checkpoint_barrier.mutation(
                 "group_removals", resume_group=gid
             ) as cut:
                 await self._remove_groups_unlocked(
-                    cut, [gid], clear_data_plane=True, discard_post_rollout=True
+                    cut, [gid], clear_data_plane=True, discard_train_data_prep=True
                 )
         return len(pending)
 
@@ -1781,7 +1781,7 @@ class TQReplayBuffer:
         *,
         clear_data_plane: bool,
         retain_training_claims: bool = False,
-        discard_post_rollout: bool = False,
+        discard_train_data_prep: bool = False,
     ) -> int:
         """Remove stable groups while the caller owns a live mutation cut."""
         cut.require_live()
@@ -1797,11 +1797,12 @@ class TQReplayBuffer:
         ]
         if missing_group_ids:
             raise ValueError(f"unknown group_ids={missing_group_ids!r}")
-        if not discard_post_rollout and any(
-            self.slots[index_by_group_id[gid]].state is GroupState.ROLLOUT_WRITTEN
+        if not discard_train_data_prep and any(
+            self.slots[index_by_group_id[gid]].state
+            is GroupState.READY_FOR_TRAIN_DATA_PREP
             for gid in group_ids
         ):
-            raise RuntimeError("Cannot remove rows owned by post-rollout processing")
+            raise RuntimeError("Cannot remove rows owned by train data prep")
         dropped_sample_ids: list[str] = []
         dropped_staging_keys: list[str] = []
         for group_id in group_ids:
@@ -1847,7 +1848,10 @@ class TQReplayBuffer:
             for group_id in group_ids:
                 i = index_by_group_id[group_id]
                 meta = self.slots[i].meta
-                if meta is None or self.slots[i].state is not GroupState.READY:
+                if (
+                    meta is None
+                    or self.slots[i].state is not GroupState.READY_FOR_TRAIN
+                ):
                     raise RuntimeError(
                         "only ready replay groups may be claimed for training"
                     )
@@ -1933,7 +1937,7 @@ class TQReplayBuffer:
             append_group(copy.deepcopy(group))
 
         for i, slot in enumerate(self.slots):
-            if slot.state is not GroupState.READY:
+            if slot.state is not GroupState.READY_FOR_TRAIN:
                 continue
             meta = self.slots[i].meta
             assert meta is not None  # commit sets meta before ready=True
@@ -2139,7 +2143,7 @@ class TQReplayBuffer:
                     tags=meta.tags,
                 )
                 meta = meta.with_fields(["is_placeholder"])
-            self.slots.append(ReplaySlot(GroupState.READY, meta))
+            self.slots.append(ReplaySlot(GroupState.READY_FOR_TRAIN, meta))
             self.start_weight_list.append(group["start_weight"])
             self.end_weight_list.append(group["end_weight"])
             self.target_step_list.append(group["target_step"])
@@ -2202,7 +2206,7 @@ class TQReplayBuffer:
             if (
                 target is None
                 or target <= to_target_step
-                or self.slots[i].state is not GroupState.READY
+                or self.slots[i].state is not GroupState.READY_FOR_TRAIN
             ):
                 continue
             if lender_target is None or target > lender_target:

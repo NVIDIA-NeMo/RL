@@ -570,11 +570,11 @@ class TestTQReplayBufferReserveCommit:
     @pytest.mark.parametrize(
         "env_info", [None, {}, {"agent_ref": {"name": "image_agent"}}]
     )
-    def test_post_rollout_handoff_and_checkpoint_drain(self, env_info):
+    def test_train_data_prep_handoff_and_checkpoint_drain(self, env_info):
         async def exercise():
             dp = FakeDataPlaneClient()
             buf = _make_buffer(dp)
-            buf.post_rollout_enabled = True
+            buf.train_data_prep_enabled = True
             record = _make_record()
             record.extra_env_info = env_info
             gid = buf.reserve(weight_version=3)
@@ -589,11 +589,11 @@ class TestTQReplayBufferReserveCommit:
             save = asyncio.create_task(snapshot())
             await asyncio.sleep(0)
             assert not save.done()
-            assert buf.claim_post_rollout() == (gid, raw, env_info)
-            assert buf.claim_post_rollout() is None
+            assert buf.claim_train_data_prep() == (gid, raw, env_info)
+            assert buf.claim_train_data_prep() is None
             assert not buf.abort(gid)
             assert not save.done()
-            await buf.complete_post_rollout(
+            await buf.complete_train_data_prep(
                 gid, raw.with_fields(["teacher_reference_logprobs"])
             )
             await asyncio.wait_for(save, 1)
@@ -613,8 +613,8 @@ class TestTQReplayBufferReserveCommit:
             ctrl._buffer = buf
             ctrl._buffer_capacity = asyncio.Semaphore(capacity)
             ctrl._rollout_exhausted = asyncio.Event()
-            ctrl._post_rollout_processors = []
-            ctrl._post_rollout_token_counts = {}
+            ctrl._train_data_prep_processors = []
+            ctrl._train_data_prep_token_counts = {}
             ctrl._privilege_store = None
             started = asyncio.Event()
             release_a = asyncio.Event()
@@ -661,8 +661,8 @@ class TestTQReplayBufferReserveCommit:
                 return meta
 
             ctrl._rollout_pump = produce
-            ctrl.register_post_rollout_processor(score)
-            ctrl.register_post_rollout_processor(inspect_fields)
+            ctrl.register_train_data_prep_processor(score)
+            ctrl.register_train_data_prep_processor(inspect_fields)
             task = asyncio.create_task(ctrl._produce_ready_groups())
             await started.wait()
             assert wrote_a.is_set()
@@ -682,12 +682,12 @@ class TestTQReplayBufferReserveCommit:
             await task
             assert ctrl._rollout_exhausted.is_set()
             assert all(buf.ready_list)
-            assert buf.claim_post_rollout() is None
+            assert buf.claim_train_data_prep() is None
 
         _run(asyncio.wait_for(exercise(), timeout=5))
 
     @pytest.mark.parametrize("mode", ["fail", "cancel"])
-    def test_post_rollout_failure_or_cancel_cleans_pending_groups(self, mode):
+    def test_train_data_prep_failure_or_cancel_cleans_pending_groups(self, mode):
         async def exercise():
             dp = FakeDataPlaneClient()
             buf = _make_buffer(dp)
@@ -696,8 +696,8 @@ class TestTQReplayBufferReserveCommit:
             ctrl._buffer = buf
             ctrl._buffer_capacity = asyncio.Semaphore(3)
             ctrl._rollout_exhausted = asyncio.Event()
-            ctrl._post_rollout_processors = []
-            ctrl._post_rollout_token_counts = {"A": {0: 4}, "B": {0: 4}}
+            ctrl._train_data_prep_processors = []
+            ctrl._train_data_prep_token_counts = {"A": {0: 4}, "B": {0: 4}}
             retained_snapshots: list[set[str]] = []
 
             class _FakePrivilegeStore:
@@ -765,9 +765,9 @@ class TestTQReplayBufferReserveCommit:
                 return meta
 
             ctrl._rollout_pump = produce
-            ctrl.register_post_rollout_processor(privilege_store.enrich)
-            ctrl.register_post_rollout_processor(score)
-            ctrl.register_post_rollout_processor(track_ready)
+            ctrl.register_train_data_prep_processor(privilege_store.enrich)
+            ctrl.register_train_data_prep_processor(score)
+            ctrl.register_train_data_prep_processor(track_ready)
 
             task = asyncio.create_task(ctrl._produce_ready_groups())
             if mode == "fail":
@@ -791,7 +791,7 @@ class TestTQReplayBufferReserveCommit:
             assert buf.ready_list == [True]
             assert dp.depth() == _N_GENS
             assert ctrl._buffer_capacity._value == 2
-            assert ctrl._post_rollout_token_counts == {}
+            assert ctrl._train_data_prep_token_counts == {}
             assert retained_snapshots == [{"R"}]
             assert privilege_store.live == {"R"}
             async with buf.data_plane_checkpoint_barrier.checkpoint():
@@ -2451,15 +2451,15 @@ class TestTQReplayBufferTokenCaptureMode:
                 sample_ids=[f"{target}_g0"],
                 fields=["input_ids"],
             )
-            buf.post_rollout_enabled = True
+            buf.train_data_prep_enabled = True
             assert await _commit_finalized(buf, target, meta, 2, 3) is meta
-            assert buf.claim_post_rollout() == (target, meta, None)
+            assert buf.claim_train_data_prep() == (target, meta, None)
             if evict_target:
                 assert not buf.abort(target)
             else:
                 assert buf.abort(previous)
             enriched = meta.with_fields(["teacher_reference_logprobs"])
-            await buf.complete_post_rollout(target, enriched)
+            await buf.complete_train_data_prep(target, enriched)
             assert buf.meta_list[-1] is enriched
             assert buf.ready_list[-1]
 

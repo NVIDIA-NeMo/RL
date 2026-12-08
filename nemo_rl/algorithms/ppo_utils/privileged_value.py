@@ -91,7 +91,7 @@ def _only_group_id(meta: KVBatchMeta) -> str:
 class PrivilegePrefixStore:
     """Controller-side cache of one tokenized reference block per prompt.
 
-    Registered with the controller post-rollout pump, so every group is
+    Registered with the controller train-data-prep pump, so every group is
     stamped before it becomes selectable. Sibling rollouts of a prompt share one
     byte-identical prefix: the privilege is constant within a prompt group, so
     it cannot introduce a within-group confound. A prefix is dropped once no
@@ -161,7 +161,7 @@ class PrivilegePrefixStore:
     ) -> KVBatchMeta:
         """Cache the group's prefix and stamp every row tag with its key and length.
 
-        The controller's post-rollout pump passes the original prompt context
+        The controller's train-data-prep pump passes the original prompt context
         for both ordinary and token-capture groups.
 
         Raises:
