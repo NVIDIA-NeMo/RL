@@ -15,7 +15,6 @@
 import copy
 import json
 import re
-import runpy
 import shlex
 import subprocess
 import sys
@@ -29,6 +28,7 @@ from examples.nemo_gym.prepare_osworld_stable_cc_split import (
     is_stable_train_task,
 )
 from nemo_rl.utils.config import load_config
+from tests.unit.osworld_gym_contract import load_legacy_identity_contract
 
 
 def _row(task_id: str = "task-1", **metadata):
@@ -140,13 +140,13 @@ def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
         assert "trajectory_identity" not in row
 
 
-def test_prepared_eval_rows_use_gym_derived_trajectory_identity():
-    gym = Path(__file__).resolve().parents[2] / "3rdparty/Gym-workspace/Gym"
-    trajectory = runpy.run_path(
-        str(gym / "responses_api_agents/osworld_agent/trajectory.py")
-    )
+def test_prepared_eval_rows_use_gym_derived_trajectory_identity() -> None:
+    task_id = "task-1"
+    resolve_identity, legacy_identity = load_legacy_identity_contract(task_id)
+    assert legacy_identity.keys() <= prepare._LEGACY_TRACE_FIELDS
+
     [row] = prepare.prepare_osworld_rows(
-        [_row()],
+        [_row(task_id) | legacy_identity],
         num_repeats=1,
         agent_name="osworld_nano_omni_agent",
         max_output_tokens=2048,
@@ -154,13 +154,14 @@ def test_prepared_eval_rows_use_gym_derived_trajectory_identity():
         top_p=0.95,
     )
 
-    identity = trajectory["resolve_trajectory_identity"](
+    assert legacy_identity.keys().isdisjoint(row)
+    identity = resolve_identity(
         request_extra=row,
         verifier_metadata=row["verifier_metadata"],
         model_name="policy",
     )
     assert identity["identity_source"] == "derived"
-    assert identity["task_id"] == prepare.task_id(row)
+    assert identity["task_id"] == task_id
 
 
 def test_prepare_rows_preserves_canonical_gym_metadata():

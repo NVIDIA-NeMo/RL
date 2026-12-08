@@ -39,6 +39,8 @@ _FRAMEWORK_OWNED_FIELDS = frozenset(
 
 # Gym reserves these fields for caller-stamped trajectory identities. Prepared
 # datasets do not own those identities, even when the source is an older export.
+# Follow Gym's osworld_agent/trajectory.py (the resolver and its caller fields)
+# when updating the Gym pin; keep the runtime cleanup list in sync too.
 _LEGACY_TRACE_FIELDS = frozenset(
     {
         "context_compaction_attempt_index",
