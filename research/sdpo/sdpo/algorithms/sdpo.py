@@ -100,19 +100,8 @@ _DEFAULT_ENV_FEEDBACK_TEMPLATE = (
     "Correctly solve the original question."
 )
 
-# Combined teacher template for failed code rollouts:
-# peer-rollout demo AND env feedback. Placeholders: {prompt}, {solution},
-# {environment_output}.
-_DEFAULT_COMBINED_TEMPLATE = (
-    "{prompt}\n\n"
-    "Correct solution:\n\n{solution}\n\n"
-    "The following is feedback from your unsuccessful earlier attempt:\n\n"
-    "{environment_output}\n\n"
-    "Correctly solve the original question."
-)
-
-# Combined teacher template for *successful* rollouts: peer demo only, no env
-# feedback line (the attempt didn't fail). Placeholders: {prompt}, {solution}.
+# Teacher template of "combined" mode when the group has a successful rollout.
+# Placeholders: {prompt}, {solution}.
 _DEFAULT_COMBINED_SUCCESS_TEMPLATE = (
     "{prompt}\n\n"
     "Correct solution:\n\n{solution}\n\n"
@@ -141,74 +130,28 @@ class SDPOConfig(TypedDict):
     success_reward_threshold: float  # reward >= this counts as "successful"
     max_reprompt_len: int  # max tokens in teacher prompt
     topk_logits_k: int  # K in top-k logit distillation
-    # Teacher regularization (paper §2.3; reference repo's TrustRegionTeacher).
-    # "none" (default): teacher = current policy conditioned on feedback —
-    #   paper Table 4 shows this eventually diverges.
-    # "trust_region": teacher logits = lerp(ref, current, teacher_mix_coef)
-    #   at the distillation top-k indices (see topk_source), where ref is the
-    #   frozen init policy. Blending the target toward init denies
-    #   self-amplifying drift a self-consistent teacher without penalizing
-    #   genuine improvement.
+    # Teacher regularization (paper §2.3).
+    # "none" (default): the teacher is the current policy conditioned on
+    #   feedback; the paper's ablation shows that this eventually diverges.
+    # "trust_region": the teacher's log-probs at the distillation ids are
+    #   blended with those of the frozen initial policy:
+    #   (1 - teacher_mix_coef) * log p_init + teacher_mix_coef * log p_teacher.
     teacher_regularization: NotRequired[str]
-    # Paper A.2 Eq. 10's alpha: weight of the CURRENT policy in the lerp
-    # (0 = pure init teacher, 1 = unregularized). Paper Table 4 uses 0.01
-    # (the default). Lerping raw logits instead of Eq. 10's log-probs is
-    # equivalent: the difference is a per-position additive constant that
-    # cancels under the loss's top-k log_softmax renormalization.
-    # Only read when teacher_regularization="trust_region".
+    # Weight of the current policy in the blend (paper Eq. 10's alpha;
+    # default 0.01). Only read with teacher_regularization="trust_region".
     teacher_mix_coef: NotRequired[float]
-    # Which distribution's top-k defines the K distillation indices.
-    # "teacher" (default): the teacher's own top-k, computed in the teacher
-    #   forward. For reverse KL this drops exactly the tokens where the
-    #   student keeps mass the teacher wants suppressed.
-    # "student" (paper §2.2): the current policy's top-k on the STUDENT input;
-    #   the teacher (and trust-region reference) logits are gathered at those
-    #   indices via the gather-at-indices mode. Costs one extra no-grad
-    #   student forward per rollout step; requires the Automodel backend.
-    topk_source: NotRequired[str]
     reprompt_template: NotRequired[str]  # uses {prompt} and {solution} placeholders
     remove_thinking_from_demo: NotRequired[bool]  # strip <think>…</think> from demos
-    # "peer_rollout" (default): teacher conditions on a successful peer rollout.
-    # "env_feedback": teacher conditions on the failed attempt's env feedback.
-    # "combined": peer rollout + env feedback together
-    #   (failed rollouts) and peer rollout alone (successful rollouts).
+    # What the teacher is shown. A rollout is never shown its own response.
+    # "peer_rollout" (default): another successful rollout of the same group.
+    # "env_feedback": the environment's feedback on the failed attempt.
+    # "combined": another successful rollout when the group has one,
+    #   otherwise the environment's feedback (failed rollouts only).
     feedback_source: NotRequired[str]
     env_feedback_template: NotRequired[
         str
     ]  # placeholders: {prompt}, {environment_output}
-    combined_template: NotRequired[
-        str
-    ]  # placeholders: {prompt}, {solution}, {environment_output}
     combined_success_template: NotRequired[str]  # placeholders: {prompt}, {solution}
-    # True (default; reference `dont_reprompt_on_self_success`): a successful
-    # rollout is never shown its own response as the demonstration. It gets
-    # another successful rollout of its group, or no teacher when it is the
-    # only success. A teacher that sees the rollout's own answer copies it,
-    # which only sharpens the student onto its own sample.
-    dont_reprompt_on_self_success: NotRequired[bool]
-    # "combined" mode only. True (reference
-    # `environment_feedback_only_without_solution`): a failed rollout gets the
-    # environment output only when its group has no successful rollout;
-    # otherwise the teacher sees the solution alone. False (default): solution
-    # and environment output together (the paper's template text).
-    env_feedback_only_without_solution: NotRequired[bool]
-    # True: shuffle the step's rollouts before they are split into
-    # mini-batches, so each optimizer update mixes rollouts of several
-    # questions (the reference implementation's balance_batch has this
-    # effect). False (default): each update holds the rollouts of one question.
-    shuffle_rollouts_across_prompts: NotRequired[bool]
-    # True: recompute the student top-k indices and the teacher targets before
-    # every optimizer update, from the weights at that point (the reference
-    # implementation runs the teacher forward inside each update). False
-    # (default): compute them once per rollout step, before the first update.
-    refresh_teacher_every_update: NotRequired[bool]
-    # Trust-region anchor to the frozen-init policy: adds
-    # beta * KL(student || ref) to the loss summed over response positions.
-    # 0 disables (no ref-policy forward pass; ref model is not initialized).
-    reference_policy_kl_penalty: NotRequired[float]  # beta; default 0.0
-    reference_policy_kl_type: NotRequired[
-        str
-    ]  # "k1" | "k2" | "k3" (Schulman); default "k3"
     # Per-step env-feedback sample logging.
     # 0 = never log samples; 1 = every step; N = every N steps.
     log_sample_every_n_steps: NotRequired[int]
@@ -268,17 +211,17 @@ def _find_peer_demo(
     group_logs: list,
     success_indices: list[int],
     sample_index: int,
-    dont_reprompt_on_self_success: bool,
     remove_thinking_from_demo: bool,
 ) -> Optional[str]:
-    """Response of the first successful rollout in the group usable as a demo.
+    """Response of the first other successful rollout in the group.
 
     ``success_indices`` and ``sample_index`` are positions within the group.
-    With ``dont_reprompt_on_self_success`` the rollout's own response is
-    skipped, so a group's only success gets no demonstration.
+    The rollout's own response is never used: a teacher that sees it copies
+    it, which only sharpens the student onto its own sample. A group's only
+    success therefore gets no demonstration.
     """
     for demo_idx in success_indices:
-        if dont_reprompt_on_self_success and demo_idx == sample_index:
+        if demo_idx == sample_index:
             continue
         for m in reversed(group_logs[demo_idx]):
             if m["role"] == "assistant":
@@ -293,11 +236,9 @@ def _select_teacher_template(
     feedback_source: str,
     reprompt_template: str,
     env_feedback_template: str,
-    combined_template: str,
     combined_success_template: str,
     peer_demo: Optional[str],
     env_feedback: Optional[str],
-    env_feedback_only_without_solution: bool,
 ) -> tuple[Optional[str], dict[str, str]]:
     """Pick the teacher template and its fields; (None, {}) means no teacher."""
     if feedback_source == "peer_rollout":
@@ -311,12 +252,8 @@ def _select_teacher_template(
             if peer_demo is not None:
                 return combined_success_template, {"solution": peer_demo}
         elif peer_demo is not None and env_feedback is not None:
-            if env_feedback_only_without_solution:
-                return combined_success_template, {"solution": peer_demo}
-            return combined_template, {
-                "solution": peer_demo,
-                "environment_output": env_feedback,
-            }
+            # The environment's feedback is used only when there is no solution.
+            return combined_success_template, {"solution": peer_demo}
         elif env_feedback is not None:
             return env_feedback_template, {"environment_output": env_feedback}
         elif peer_demo is not None:
@@ -357,12 +294,9 @@ def _log_env_feedback_sample(
     feedback_source: str,
     reprompt_template: str,
     env_feedback_template: str,
-    combined_template: str,
     combined_success_template: str,
     max_chars: int,
     metrics: dict,
-    dont_reprompt_on_self_success: bool = True,
-    env_feedback_only_without_solution: bool = False,
     remove_thinking_from_demo: bool = False,
 ) -> None:
     """Pick one fail + one pass sample and dump response/env-feedback/teacher-prompt.
@@ -406,7 +340,6 @@ def _log_env_feedback_sample(
                 message_logs[group_start : group_start + num_generations],
                 success_indices,
                 idx - group_start,
-                dont_reprompt_on_self_success,
                 remove_thinking_from_demo,
             )
         tpl, tpl_kwargs = _select_teacher_template(
@@ -414,11 +347,9 @@ def _log_env_feedback_sample(
             feedback_source=feedback_source,
             reprompt_template=reprompt_template,
             env_feedback_template=env_feedback_template,
-            combined_template=combined_template,
             combined_success_template=combined_success_template,
             peer_demo=peer_demo,
             env_feedback=env_feedback if sample_failed else None,
-            env_feedback_only_without_solution=env_feedback_only_without_solution,
         )
         teacher_prompt = _render_teacher_prompt_for_logging(msg_log, tpl, tpl_kwargs)
 
@@ -574,11 +505,8 @@ def build_sdpo_teacher_data(
     make_seq_len_divisible_by: int = 1,
     feedback_source: str = "peer_rollout",
     env_feedback_template: str = _DEFAULT_ENV_FEEDBACK_TEMPLATE,
-    combined_template: str = _DEFAULT_COMBINED_TEMPLATE,
     combined_success_template: str = _DEFAULT_COMBINED_SUCCESS_TEMPLATE,
     max_total_sequence_length: Optional[int] = None,
-    dont_reprompt_on_self_success: bool = True,
-    env_feedback_only_without_solution: bool = False,
 ) -> tuple[BatchedDataDict, torch.Tensor]:
     """Build teacher-input sequences for SDPO self-distillation.
 
@@ -596,20 +524,16 @@ def build_sdpo_teacher_data(
       ``{environment_output}``). Successful rollouts get no signal in this
       mode.
 
-    - ``"combined"``: Failed rollouts get a teacher
-      conditioned on BOTH a successful peer rollout AND this attempt's env
-      feedback (``combined_template``). Successful rollouts get a teacher
-      conditioned on a successful peer rollout alone
-      (``combined_success_template``). Falls back to env-only or peer-only
-      when one piece is missing. With
-      ``env_feedback_only_without_solution`` a failed rollout whose group
-      has a success gets the solution alone.
+    - ``"combined"``: every rollout whose group has another successful
+      rollout gets a teacher conditioned on that rollout's response
+      (``combined_success_template``). A failed rollout whose group has no
+      success gets a teacher conditioned on its own environment feedback
+      (``env_feedback_template``).
 
-    With ``dont_reprompt_on_self_success`` (default) the demonstration is
-    always another rollout's response; a group's only successful rollout
-    then has no demonstration and gets no teacher.
+    The demonstration is always another rollout's response; a group's only
+    successful rollout has no demonstration and gets no teacher.
 
-    Both modes build the teacher input as
+    All modes build the teacher input as
     ``[reprompted_prompt_tokens | original_response_tokens]``, so teacher and
     student response tokens align positionally for the top-k KL.
 
@@ -693,7 +617,6 @@ def build_sdpo_teacher_data(
                     group_logs,
                     success_indices,
                     i,
-                    dont_reprompt_on_self_success,
                     remove_thinking_from_demo,
                 )
 
@@ -705,11 +628,9 @@ def build_sdpo_teacher_data(
                 feedback_source=feedback_source,
                 reprompt_template=reprompt_template,
                 env_feedback_template=env_feedback_template,
-                combined_template=combined_template,
                 combined_success_template=combined_success_template,
                 peer_demo=peer_demo,
                 env_feedback=env_feedback,
-                env_feedback_only_without_solution=env_feedback_only_without_solution,
             )
 
             if tpl is None:
@@ -1012,23 +933,23 @@ def compute_teacher_targets(
     train_data: BatchedDataDict[Any],
     teacher_data: BatchedDataDict[Any],
     *,
-    topk_source: str,
     topk_logits_k: int,
-    tail_buckets: bool,
     teacher_regularization: str,
     teacher_mix_coef: float,
     timer: Timer,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Distillation targets for ``train_data`` under the policy's current weights.
 
-    Runs the student top-k forward (when ``topk_source == "student"``), the
-    teacher forward, the trust-region blend with the frozen init policy, and
-    the alignment to student positions. The policy must be in logprob-inference
-    mode.
+    The ids are the student's top-k at every position (paper §2.2: "only
+    computing the top-K logits of the student and the corresponding logits of
+    the teacher"). The targets are the teacher's log-probs over the full
+    vocabulary at those ids, optionally blended with the frozen initial
+    policy's, and aligned to student positions. The policy must be in
+    logprob-inference mode.
 
     Returns:
         (teacher_topk_logits, teacher_topk_indices), aligned to the student
-        sequence positions of ``train_data``.
+        sequence positions of ``train_data``. The first holds log-probs.
     """
     teacher_inputs = BatchedDataDict(
         {
@@ -1037,77 +958,45 @@ def compute_teacher_targets(
         }
     )
 
-    # ── Token ids to distil over ─────────────────────────────────
-    # Paper §2.2: "only computing the top-K logits of the student and the
-    # corresponding logits of the teacher". With reverse KL the student's
-    # top-k is exactly where the student has mass, which is where the
-    # gradient needs the teacher. "teacher" keeps the teacher's own top-k.
-    teacher_values: Optional[torch.Tensor] = None
-    if topk_source == "student":
-        print("Computing student top-k indices...", flush=True)
-        with timer.time("student_topk_indices"):
-            student_topk = policy.get_topk_logits(
-                BatchedDataDict(
-                    {
-                        "input_ids": train_data["input_ids"],
-                        "input_lengths": train_data["input_lengths"],
-                    }
-                ),
-                k=topk_logits_k,
-                timer=timer,
-            )
-            teacher_indices = project_student_topk_to_teacher(
-                student_topk_indices=student_topk["topk_indices"].to(torch.long).cpu(),
-                student_token_mask=train_data["token_mask"].cpu(),
-                teacher_token_mask=teacher_data["token_mask"].cpu(),
-            )
-            del student_topk
-    else:
-        print("Computing teacher top-k logits...", flush=True)
-        with timer.time("teacher_topk_logits"):
-            teacher_topk = policy.get_topk_logits(
-                teacher_data, k=topk_logits_k, timer=timer
-            )
-            teacher_indices = teacher_topk["topk_indices"].to(torch.long)
-            teacher_values = teacher_topk["topk_logits"].to(torch.float32)
+    print("Computing student top-k indices...", flush=True)
+    with timer.time("student_topk_indices"):
+        student_topk = policy.get_topk_logits(
+            BatchedDataDict(
+                {
+                    "input_ids": train_data["input_ids"],
+                    "input_lengths": train_data["input_lengths"],
+                }
+            ),
+            k=topk_logits_k,
+            timer=timer,
+        )
+        teacher_indices = project_student_topk_to_teacher(
+            student_topk_indices=student_topk["topk_indices"].to(torch.long).cpu(),
+            student_token_mask=train_data["token_mask"].cpu(),
+            teacher_token_mask=teacher_data["token_mask"].cpu(),
+        )
+        del student_topk
 
-    # ── Teacher values at those ids ──────────────────────────────
-    # K+1 tail buckets need full-vocabulary log-probs, so that the remainder
-    # bucket 1 - sum(p) is meaningful downstream. get_topk_logits returns no
-    # logsumexp, so teacher-selected ids with tail buckets cost one more
-    # teacher forward.
-    if teacher_values is None or tail_buckets:
-        print("Computing teacher logits at the distillation indices...", flush=True)
-        with timer.time("teacher_logits_at_indices"):
-            teacher_values = _distillation_values(
-                policy.get_logits_at_indices(
-                    teacher_inputs,
-                    teacher_indices,
-                    timer=timer,
-                    return_logsumexp=tail_buckets,
-                ),
-                full_vocab_logprobs=tail_buckets,
+    print("Computing teacher log-probs at the student's top-k...", flush=True)
+    with timer.time("teacher_logits_at_indices"):
+        teacher_values = _full_vocab_logprobs(
+            policy.get_logits_at_indices(
+                teacher_inputs, teacher_indices, timer=timer, return_logsumexp=True
             )
+        )
 
-    # ── Trust-region teacher (paper §2.3; reference repo's
-    # TrustRegionTeacher). Blend the frozen init policy, evaluated at the
-    # same ids, into the distillation target so the teacher cannot follow
-    # the student into self-amplifying drift.
-    # Legacy tail: lerp raw logits (equivalent to Eq. 10 under the loss's
-    # top-k renormalization). K+1 buckets: lerp log-probs, exactly Eq. 10's
-    # unnormalized geometric mixture; its missing normalizer Z <= 1 lands in
-    # the teacher's remainder bucket, keeping a valid categorical.
+    # Trust-region teacher (paper §2.3): blend the frozen initial policy,
+    # evaluated at the same ids, into the target, so that the teacher cannot
+    # follow the student into self-amplifying drift. The blend of log-probs is
+    # Eq. 10's unnormalized geometric mixture; its missing normalizer Z <= 1
+    # ends up in the loss's remainder bucket.
     if teacher_regularization == "trust_region":
-        print("Computing trust-region reference teacher logits...", flush=True)
+        print("Computing trust-region reference log-probs...", flush=True)
         with timer.time("teacher_trust_region_ref_logits"):
-            reference_values = _distillation_values(
+            reference_values = _full_vocab_logprobs(
                 policy.get_reference_policy_logits_at_indices(
-                    teacher_inputs,
-                    teacher_indices,
-                    timer=timer,
-                    return_logsumexp=tail_buckets,
-                ),
-                full_vocab_logprobs=tail_buckets,
+                    teacher_inputs, teacher_indices, timer=timer, return_logsumexp=True
+                )
             )
             teacher_values = torch.lerp(
                 reference_values, teacher_values, teacher_mix_coef
@@ -1127,18 +1016,10 @@ def compute_teacher_targets(
     return teacher_topk_logits_aligned, teacher_topk_indices_aligned
 
 
-def _distillation_values(
-    logits_at_indices: BatchedDataDict[Any], *, full_vocab_logprobs: bool
-) -> torch.Tensor:
-    """The values a distillation target is built from, as float32.
-
-    Raw logits at the ids, or with ``full_vocab_logprobs`` log-probabilities
-    over the full vocabulary (logits minus the full-vocabulary logsumexp).
-    """
-    values = logits_at_indices["logits"].to(torch.float32)
-    if full_vocab_logprobs:
-        values = values - logits_at_indices["logsumexp"].to(torch.float32).unsqueeze(-1)
-    return values
+def _full_vocab_logprobs(logits_at_indices: BatchedDataDict[Any]) -> torch.Tensor:
+    """Log-probs over the full vocabulary: logits minus the logsumexp, float32."""
+    logits = logits_at_indices["logits"].to(torch.float32)
+    return logits - logits_at_indices["logsumexp"].to(torch.float32).unsqueeze(-1)
 
 
 def _run_validation(
@@ -1255,33 +1136,20 @@ def setup(
         "batch_multiplier": 1,
     }
 
-    # GRPO loss_fn stub. grpo.setup builds ClippedPGLossFn from it (which we
-    # discard) — but since the main merge it ALSO derives
-    # init_reference_model from this stub's reference_policy_kl_penalty
-    # (grpo.py: `init_reference_model = loss_config.reference_policy_kl_penalty
-    # > 0`). Hard-coding 0.0 meant the worker never snapshotted reference
-    # weights, and any SDPO run with its own KL anchor died at
-    # get_reference_policy_logprobs with reference_model_state_dict=None.
-    # Derive the effective penalty from the ACTUAL loss config so the worker
-    # loads the reference model iff the loss needs it.
-    _ref_kl_penalty = float(loss_config.reference_policy_kl_penalty or 0.0)
-    # The trust-region teacher needs the frozen reference weights snapshotted
-    # even when no ref-KL penalty is configured. grpo.setup loads the
-    # reference model iff this stub's penalty > 0, so nudge it with an
-    # epsilon nothing else reads: sdpo_train derives need_ref_logprobs from
-    # the ACTUAL loss config, not this stub.
-    if (
+    # GRPO loss_fn stub. grpo.setup builds ClippedPGLossFn from it (which is
+    # discarded), and loads the frozen reference model iff the stub's
+    # reference_policy_kl_penalty is positive. The trust-region teacher needs
+    # that model, so the stub carries a tiny penalty that nothing else reads.
+    needs_reference_model = (
         sdpo_config.get("teacher_regularization", "none") == "trust_region"
-        and _ref_kl_penalty == 0.0
-    ):
-        _ref_kl_penalty = 1e-12
-    # grpo.setup asserts that skip_reference_policy_logprobs_calculation=True
-    # is only combined with penalty == 0, so keep the stub flag consistent.
-    # The flag only gates grpo's OWN train loop, which SDPO never runs —
-    # sdpo_train computes prev/reference logprobs itself.
-    grpo_config_stub["skip_reference_policy_logprobs_calculation"] = (
-        _ref_kl_penalty == 0.0
     )
+    _ref_kl_penalty = 1e-12 if needs_reference_model else 0.0
+    # grpo.setup asserts that skip_reference_policy_logprobs_calculation=True
+    # is only combined with penalty == 0. The flag only gates grpo's own train
+    # loop, which SDPO never runs.
+    grpo_config_stub[
+        "skip_reference_policy_logprobs_calculation"
+    ] = not needs_reference_model
     grpo_loss_fn_stub = {
         "reference_policy_kl_penalty": _ref_kl_penalty,
         "reference_policy_kl_type": "k3",
@@ -1465,15 +1333,10 @@ def sdpo_train(
     env_feedback_template = sdpo_cfg.get(
         "env_feedback_template", _DEFAULT_ENV_FEEDBACK_TEMPLATE
     )
-    combined_template = sdpo_cfg.get("combined_template", _DEFAULT_COMBINED_TEMPLATE)
     combined_success_template = sdpo_cfg.get(
         "combined_success_template", _DEFAULT_COMBINED_SUCCESS_TEMPLATE
     )
     make_div_by = policy_cfg.get("make_sequence_length_divisible_by", 1)
-    dont_reprompt_on_self_success = sdpo_cfg.get("dont_reprompt_on_self_success", True)
-    env_feedback_only_without_solution = sdpo_cfg.get(
-        "env_feedback_only_without_solution", False
-    )
 
     teacher_regularization = sdpo_cfg.get("teacher_regularization", "none")
     teacher_mix_coef = float(
@@ -1490,33 +1353,7 @@ def sdpo_train(
         )
     if teacher_regularization == "trust_region":
         print(
-            f"  ✓ Trust-region teacher: logits = lerp(ref, current, {teacher_mix_coef})",
-            flush=True,
-        )
-
-    topk_source = sdpo_cfg.get("topk_source", "teacher")
-    refresh_teacher_every_update = bool(
-        sdpo_cfg.get("refresh_teacher_every_update", False)
-    )
-    if topk_source not in ("teacher", "student"):
-        raise ValueError(
-            f"sdpo.topk_source must be 'teacher' or 'student', got {topk_source!r}"
-        )
-    if topk_source == "student":
-        print(
-            "  ✓ Student-selected top-k distillation indices (paper §2.2)",
-            flush=True,
-        )
-
-    # K+1 tail buckets (paper A.3): the teacher tensor shipped to the loss
-    # must hold full-vocabulary log-probs, so the teacher forwards also return
-    # the logsumexp and the trust-region mix happens in log-prob space
-    # (Eq. 10's geometric mixture; its missing normalizer lands in the tail
-    # bucket). Read from the loss fn so config validation lives in one place.
-    tail_buckets = loss_fn.full_vocab_topk_logprobs
-    if tail_buckets:
-        print(
-            "  ✓ K+1 tail buckets (paper A.3): teacher shipped as true log-probs",
+            f"  ✓ Trust-region teacher: log-probs = lerp(ref, current, {teacher_mix_coef})",
             flush=True,
         )
 
@@ -1674,13 +1511,10 @@ def sdpo_train(
                         make_seq_len_divisible_by=make_div_by,
                         feedback_source=feedback_source,
                         env_feedback_template=env_feedback_template,
-                        combined_template=combined_template,
                         combined_success_template=combined_success_template,
                         max_total_sequence_length=policy_cfg[
                             "max_total_sequence_length"
                         ],
-                        dont_reprompt_on_self_success=dont_reprompt_on_self_success,
-                        env_feedback_only_without_solution=env_feedback_only_without_solution,
                     )
                     teacher_data.to("cpu")
                     # Not a model input: keep it out of the teacher forward.
@@ -1717,113 +1551,63 @@ def sdpo_train(
                         feedback_source=feedback_source,
                         reprompt_template=reprompt_template,
                         env_feedback_template=env_feedback_template,
-                        combined_template=combined_template,
                         combined_success_template=combined_success_template,
                         max_chars=sdpo_cfg.get("log_sample_max_chars", 2000),
                         metrics=metrics,
-                        dont_reprompt_on_self_success=dont_reprompt_on_self_success,
-                        env_feedback_only_without_solution=env_feedback_only_without_solution,
                         remove_thinking_from_demo=remove_thinking,
                     )
 
-                # ── Compute teacher top-k logits ──────────────────────────────
-                print("Preparing for logprob inference...", flush=True)
-                with timer.time("logprob_inference_prep"):
-                    policy.prepare_for_lp_inference()
-
-                teacher_target_kwargs: dict[str, Any] = dict(
-                    topk_source=topk_source,
-                    topk_logits_k=topk_logits_k,
-                    tail_buckets=tail_buckets,
-                    teacher_regularization=teacher_regularization,
-                    teacher_mix_coef=teacher_mix_coef,
-                    timer=timer,
-                )
-                if not refresh_teacher_every_update:
-                    (
-                        train_data["teacher_topk_logits"],
-                        train_data["teacher_topk_indices"],
-                    ) = compute_teacher_targets(
-                        policy, train_data, teacher_data, **teacher_target_kwargs
-                    )
                 train_data["sdpo_mask"] = sdpo_mask.float()
 
-                # ── Reference logprobs ───────────────────────────────────────
-                # With reference_policy_kl_penalty > 0 the loss adds
-                # beta*KL(student||ref). Its student side comes from the
-                # grad-carrying training forward (see prepare_loss_input), so
-                # only the reference logprobs are computed here.
-                if loss_fn.reference_policy_kl_penalty > 0.0:
-                    print("Computing reference logprobs...", flush=True)
-                    with timer.time("reference_policy_logprobs"):
-                        train_data["reference_policy_logprobs"] = (
-                            policy.get_reference_policy_logprobs(
-                                BatchedDataDict(
-                                    {
-                                        "input_ids": train_data["input_ids"],
-                                        "input_lengths": train_data["input_lengths"],
-                                        "token_mask": train_data["token_mask"],
-                                        "sample_mask": train_data["sample_mask"],
-                                    }
-                                ),
-                                timer=timer,
-                            )["reference_logprobs"]
-                        )
-
-                if sdpo_cfg.get("shuffle_rollouts_across_prompts", False):
-                    shuffle_gen = torch.Generator().manual_seed(
-                        int(sdpo_cfg["seed"]) + total_steps
-                    )
-                    shuffle_perm = torch.randperm(
-                        train_data["input_ids"].shape[0], generator=shuffle_gen
-                    )
-                    train_data = train_data.select_indices(shuffle_perm)
-                    teacher_data = teacher_data.select_indices(shuffle_perm)
+                # Shuffle the step's rollouts, so that each optimizer update
+                # mixes rollouts of several questions.
+                shuffle_gen = torch.Generator().manual_seed(
+                    int(sdpo_cfg["seed"]) + total_steps
+                )
+                shuffle_perm = torch.randperm(
+                    train_data["input_ids"].shape[0], generator=shuffle_gen
+                )
+                train_data = train_data.select_indices(shuffle_perm)
+                teacher_data = teacher_data.select_indices(shuffle_perm)
 
                 # ── Train ────────────────────────────────────────────────────
-                print("Preparing for training...", flush=True)
-                with timer.time("training_prep"):
-                    policy.prepare_for_training()
-                    POLICY_GENERATION_STALE = True
-
+                # One policy.train() call per optimizer update. Before each,
+                # the student's top-k ids and the teacher targets are
+                # recomputed from the weights the previous update left.
                 print("Training policy (SDPO)...", flush=True)
-                if not refresh_teacher_every_update:
-                    with timer.time("policy_training"):
-                        train_results = policy.train(
-                            train_data,
-                            loss_fn,
+                POLICY_GENERATION_STALE = True
+                update_size = policy_cfg["train_global_batch_size"]
+                num_rollouts = train_data["input_ids"].shape[0]
+                train_results = {"loss": [], "grad_norm": [], "all_mb_metrics": {}}
+                for start in range(0, num_rollouts - update_size + 1, update_size):
+                    chunk = train_data.slice(start, start + update_size)
+                    teacher_chunk = teacher_data.slice(start, start + update_size)
+                    with timer.time("teacher_targets"):
+                        policy.prepare_for_lp_inference(keep_train_buffers=start > 0)
+                        (
+                            chunk["teacher_topk_logits"],
+                            chunk["teacher_topk_indices"],
+                        ) = compute_teacher_targets(
+                            policy,
+                            chunk,
+                            teacher_chunk,
+                            topk_logits_k=topk_logits_k,
+                            teacher_regularization=teacher_regularization,
+                            teacher_mix_coef=teacher_mix_coef,
                             timer=timer,
                         )
-                else:
-                    # One policy.train() call per optimizer update, each with
-                    # targets recomputed from the weights left by the previous
-                    # update.
-                    update_size = policy_cfg["train_global_batch_size"]
-                    num_rollouts = train_data["input_ids"].shape[0]
-                    train_results = {"loss": [], "grad_norm": [], "all_mb_metrics": {}}
-                    for start in range(0, num_rollouts - update_size + 1, update_size):
-                        chunk = train_data.slice(start, start + update_size)
-                        teacher_chunk = teacher_data.slice(start, start + update_size)
-                        with timer.time("teacher_refresh"):
-                            policy.prepare_for_lp_inference(keep_train_buffers=True)
-                            (
-                                chunk["teacher_topk_logits"],
-                                chunk["teacher_topk_indices"],
-                            ) = compute_teacher_targets(
-                                policy, chunk, teacher_chunk, **teacher_target_kwargs
-                            )
-                            policy.prepare_for_training()
-                        with timer.time("policy_training"):
-                            chunk_results = policy.train(chunk, loss_fn, timer=timer)
-                        for key in ("loss", "grad_norm"):
-                            train_results[key].extend(
-                                torch.as_tensor(chunk_results[key]).reshape(-1).tolist()
-                            )
-                        for key, values in chunk_results["all_mb_metrics"].items():
-                            train_results["all_mb_metrics"].setdefault(key, []).extend(
-                                values
-                            )
-                        del chunk, teacher_chunk
+                        policy.prepare_for_training()
+                    with timer.time("policy_training"):
+                        chunk_results = policy.train(chunk, loss_fn, timer=timer)
+                    for key in ("loss", "grad_norm"):
+                        train_results[key].extend(
+                            torch.as_tensor(chunk_results[key]).reshape(-1).tolist()
+                        )
+                    for key, values in chunk_results["all_mb_metrics"].items():
+                        train_results["all_mb_metrics"].setdefault(key, []).extend(
+                            values
+                        )
+                    del chunk, teacher_chunk
                 del teacher_data
 
                 # ── Metrics & logging ────────────────────────────────────────

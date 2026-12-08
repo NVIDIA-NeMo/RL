@@ -489,23 +489,18 @@ def prepare_loss_input(
             "teacher_topk_logprobs": teacher_topk_logprobs,
             "H_all": H_all,
         }
-        # A distillation loss with a reference-policy KL needs grad-carrying
-        # current logprobs at the sampled tokens as its student side; detached
-        # tensors from the data dict would contribute no gradient. A rollout
-        # IS clip also needs current logprobs (detached inside the loss) to
-        # form the pi_theta/pi_rollout ratio. DistillationLossFn has neither
-        # knob, hence the getattrs.
-        if (
-            getattr(loss_fn, "reference_policy_kl_penalty", 0.0) > 0.0
-            or getattr(loss_fn, "rollout_importance_sampling_clip", None) is not None
-        ):
+        # A distillation loss with a rollout importance-sampling clip needs the
+        # current logprobs at the sampled tokens (detached inside the loss) to
+        # form the pi_theta / pi_rollout ratio. DistillationLossFn has no such
+        # knob, hence the getattr.
+        if getattr(loss_fn, "rollout_importance_sampling_clip", None) is not None:
             loss_input["next_token_logprobs"] = get_next_token_logprobs_from_logits(
                 input_ids=data["input_ids"],
                 next_token_logits=logits,
                 vocab_parallel_rank=vocab_parallel_rank,
                 vocab_parallel_group=vocab_parallel_group,
                 context_parallel_group=context_parallel_group,
-                sampling_params=None,  # unfiltered, consistent with ref logprobs
+                sampling_params=None,  # unfiltered, like the rollout logprobs
                 chunk_size=chunk_size,
                 cp_sharder=cp_sharder,
             )

@@ -151,31 +151,6 @@ def test_combined_mode_signals_both_successes_and_failures():
     assert sdpo_mask.tolist() == [True, True, True, True]
 
 
-def test_combined_mode_failed_sample_renders_peer_and_env():
-    """Failed sample with a peer success and env feedback uses combined template."""
-    msg_logs = [
-        _make_msg_log("solve this", "PEER_GOOD"),  # success peer
-        _make_msg_log("solve this", "BAD", env_feedback="ENV_ERROR_DETAIL"),  # failed
-    ]
-    rewards = torch.tensor([1.0, 0.0])
-
-    tokenizer = _StubTokenizer()
-    build_sdpo_teacher_data(
-        message_logs=msg_logs,
-        rewards=rewards,
-        num_generations=2,
-        tokenizer=tokenizer,
-        success_reward_threshold=1.0,
-        feedback_source="combined",
-    )
-    # The last call rendered the teacher for sample index 1 (the failed one).
-    rendered = tokenizer.last_rendered[0]["content"]
-    assert "PEER_GOOD" in rendered
-    assert "ENV_ERROR_DETAIL" in rendered
-    assert "Correct solution" in rendered
-    assert "unsuccessful earlier attempt" in rendered
-
-
 def test_combined_mode_falls_back_to_env_only_when_no_peer():
     """No successful peer + env feedback present -> falls back to env-only."""
     msg_logs = [
@@ -201,8 +176,8 @@ def test_combined_mode_falls_back_to_env_only_when_no_peer():
     assert "Correct solution" not in rendered  # no peer demo available
 
 
-def test_only_success_in_group_gets_no_teacher_by_default():
-    """A rollout is not shown its own response (reference dont_reprompt_on_self_success)."""
+def test_only_success_in_group_gets_no_teacher():
+    """A rollout is never shown its own response."""
     msg_logs = [
         _make_msg_log("solve this", "ONLY_GOOD"),
         _make_msg_log("solve this", "BAD", env_feedback="ERR"),
@@ -218,17 +193,6 @@ def test_only_success_in_group_gets_no_teacher_by_default():
         feedback_source="combined",
     )
     assert sdpo_mask.tolist() == [False, True]
-
-    _, sdpo_mask = build_sdpo_teacher_data(
-        message_logs=msg_logs,
-        rewards=rewards,
-        num_generations=2,
-        tokenizer=_StubTokenizer(),
-        success_reward_threshold=1.0,
-        feedback_source="combined",
-        dont_reprompt_on_self_success=False,
-    )
-    assert sdpo_mask.tolist() == [True, True]
 
 
 def test_success_gets_another_rollouts_response_as_demo():
@@ -253,7 +217,7 @@ def test_success_gets_another_rollouts_response_as_demo():
     assert "GOOD_B" not in rendered
 
 
-def test_env_feedback_only_without_solution():
+def test_combined_mode_uses_env_feedback_only_without_a_solution():
     """Failed rollout with a successful peer: solution alone, no env output."""
     msg_logs = [
         _make_msg_log("solve this", "PEER_GOOD"),
@@ -269,7 +233,6 @@ def test_env_feedback_only_without_solution():
         tokenizer=tokenizer,
         success_reward_threshold=1.0,
         feedback_source="combined",
-        env_feedback_only_without_solution=True,
     )
     rendered = tokenizer.last_rendered[0]["content"]
     assert "PEER_GOOD" in rendered
@@ -287,7 +250,6 @@ def test_env_feedback_only_without_solution():
         tokenizer=tokenizer,
         success_reward_threshold=1.0,
         feedback_source="combined",
-        env_feedback_only_without_solution=True,
     )
     assert sdpo_mask.tolist() == [True, True]
     assert "ERR2" in tokenizer.last_rendered[0]["content"]
@@ -685,13 +647,12 @@ def test_teacher_longer_than_max_total_sequence_length_gets_no_signal():
     student_len = len(logs[0][0]["token_ids"]) + len(logs[0][1]["token_ids"])
     kwargs = dict(
         message_logs=logs,
-        rewards=torch.tensor([0.0, 1.0]),
+        # Two successes, so that each has the other's response as its teacher.
+        rewards=torch.tensor([1.0, 1.0]),
         num_generations=2,
         tokenizer=tok,
         success_reward_threshold=1.0,
         reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
-        # Give the successful rollout a teacher too, so both lengths are checked.
-        dont_reprompt_on_self_success=False,
     )
 
     teacher_data, sdpo_mask = build_sdpo_teacher_data(
@@ -798,9 +759,7 @@ def _targets(policy, train_data, teacher_data, **overrides):
     from nemo_rl.utils.timer import Timer
 
     kwargs = {
-        "topk_source": "student",
         "topk_logits_k": 3,
-        "tail_buckets": True,
         "teacher_regularization": "none",
         "teacher_mix_coef": 0.01,
         "timer": Timer(),
@@ -846,30 +805,3 @@ def test_trust_region_blends_the_reference_at_the_same_ids():
     teacher = torch.log_softmax(policy.teacher_logits, dim=-1)[0, 4, ids]
     reference = torch.log_softmax(policy.reference_logits, dim=-1)[0, 4, ids]
     assert torch.allclose(values[0, 2], 0.75 * reference + 0.25 * teacher, atol=1e-6)
-
-
-def test_legacy_tail_uses_raw_logits_without_logsumexp():
-    policy, train_data, teacher_data = _teacher_target_fixture()
-
-    values, indices = _targets(policy, train_data, teacher_data, tail_buckets=False)
-
-    assert policy.calls == ["student_topk", ("teacher_at_indices", False)]
-    assert torch.equal(values[0, 2], policy.teacher_logits[0, 4, indices[0, 2]])
-
-
-def test_teacher_selected_ids_need_a_second_forward_only_for_tail_buckets():
-    policy, train_data, teacher_data = _teacher_target_fixture()
-    _targets(
-        policy, train_data, teacher_data, topk_source="teacher", tail_buckets=False
-    )
-    assert policy.calls == ["teacher_topk"]
-
-    policy, train_data, teacher_data = _teacher_target_fixture()
-    values, indices = _targets(policy, train_data, teacher_data, topk_source="teacher")
-    assert policy.calls == ["teacher_topk", ("teacher_at_indices", True)]
-    teacher_topk = torch.topk(policy.teacher_logits, 3, dim=-1)
-    assert torch.equal(indices[0, 2], teacher_topk.indices[0, 4])
-    teacher_logprobs = torch.log_softmax(policy.teacher_logits, dim=-1)
-    assert torch.allclose(
-        values[0, 2], teacher_logprobs[0, 4, teacher_topk.indices[0, 4]], atol=1e-6
-    )

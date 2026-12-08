@@ -15,9 +15,11 @@ L(θ) = Σ_t KL( π_θ(· | x, y_<t)  ‖  stopgrad π_θ(· | x, f, y_<t) )
 Each training step:
 
 1. **Rollout**: sample `sdpo.num_generations_per_prompt` responses per prompt with vLLM and score them with the environment.
-2. **Teacher prompt**: for each rollout build the reprompted input (`build_sdpo_teacher_data`). The feedback is a successful rollout from the same group, the environment's textual output for a failed rollout, or both (`sdpo.feedback_source`). Rollouts with no feedback are excluded from the loss.
-3. **Teacher log-probs**: take the student's top-K token ids at every response position and evaluate the teacher at those ids (`sdpo.topk_source: "student"`). With `sdpo.teacher_regularization: "trust_region"` the teacher is mixed with the frozen initial policy (paper A.2).
-4. **Train**: top-K KL with a tail bucket on both sides (`loss_fn.tail_mode: "k_plus_one"`, paper A.3), optionally with clipped rollout importance weights.
+2. **Teacher prompt**: for each rollout build the reprompted input (`build_sdpo_teacher_data`). With `sdpo.feedback_source: "combined"` the feedback is another successful rollout of the same group, or the environment's textual output when the group has none. A rollout is never shown its own response; rollouts with no feedback are excluded from the loss.
+3. **Updates**: shuffle the step's rollouts and split them into mini-batches of `policy.train_global_batch_size`. Before every optimizer update, with the weights at that point:
+   - take the student's top-K token ids at every response position and evaluate the teacher's log-probs at those ids;
+   - with `sdpo.teacher_regularization: "trust_region"`, mix them with the log-probs of the frozen initial policy (paper A.2);
+   - minimize the divergence over the K ids plus one remainder bucket on both sides (paper A.3), with clipped rollout importance weights. The loss is the token mean per rollout, averaged over the mini-batch.
 
 ## Components
 
@@ -66,31 +68,27 @@ Any config value can be overridden on the command line, for example `sdpo.max_nu
 |---|---|---|---|
 | `sdpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | Follows the paper's hyperparameter table for the rich-feedback setting. |
 | `grpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | GRPO baseline with the paper's GRPO settings. Run from the repository root with `examples/run_grpo.py`. |
-| `sdpo_gsm8k_1B.yaml` | GSM8K | Qwen2.5-1.5B-Instruct | Small example. Not a paper setting: unregularized teacher, legacy tail. |
+| `sdpo_gsm8k_1B.yaml` | GSM8K | Qwen2.5-1.5B-Instruct | Small example on one GPU. Not a paper setting: unregularized teacher, solutions as the only feedback, one update per step. |
 
 Main `sdpo.*` keys:
 
 | Key | Meaning |
 |---|---|
 | `success_reward_threshold` | Reward at or above which a rollout counts as solved. |
-| `feedback_source` | `peer_rollout` (default), `env_feedback` or `combined`. |
-| `dont_reprompt_on_self_success` | `true` (default): a rollout never gets its own response as the solution; a group's only success gets no teacher. |
-| `env_feedback_only_without_solution` | With `combined`: `true` gives a failed rollout the environment output only when its group has no solution (reference implementation). `false` (default) gives both. |
-| `shuffle_rollouts_across_prompts` | `true` shuffles the step's rollouts before they are split into mini-batches, so each update mixes several questions. `false` (default) keeps one question per update. |
-| `refresh_teacher_every_update` | `true` recomputes the student top-K indices and the teacher targets before every optimizer update, from the weights at that point. `false` (default) computes them once per rollout step. |
-| `topk_logits_k`, `topk_source` | K, and whether the ids come from the `teacher` (default) or the `student` (paper). |
+| `feedback_source` | What the teacher is shown: `peer_rollout` (default; another successful rollout), `env_feedback` (the environment's output for a failed rollout) or `combined` (another successful rollout, else the environment's output). |
+| `topk_logits_k` | K, the number of token ids per position in the loss. |
 | `teacher_regularization`, `teacher_mix_coef` | `none` (default) or `trust_region`, and the weight of the current policy in the mix (paper: 0.01). |
 | `max_reprompt_len` | Token limit of the teacher prompt. |
 
-Main `loss_fn.*` keys: `kl_type` (`reverse`, `forward`, `js`, `mixed`), `tail_mode` (`legacy` or `k_plus_one`), `rollout_importance_sampling_clip`, `reference_policy_kl_penalty`, `loss_agg_mode` (`token-mean`, or `seq-mean-token-mean` as in the reference implementation: token mean per rollout, then mean over the mini-batch).
+Main `loss_fn.*` keys: `kl_type` (`reverse`, the paper's setting with feedback; `js`, its setting without feedback; or `forward`) and `rollout_importance_sampling_clip`.
 
 ## Differences From the Paper
 
 - The EMA teacher is not implemented. The trust-region teacher is used instead.
 - The SDPO+GRPO hybrid from the paper is not included.
-- The trust-region teacher uses the policy weights from the start of the rollout step, and its mixed log-probs are not renormalized. Both effects vanish as `teacher_mix_coef` goes to 0.
-- The teacher's logits and the student's top-K ids are computed once per rollout step. The reference implementation recomputes them at every mini-batch.
-- One mini-batch holds the 8 rollouts of one question. In the reference implementation it holds 2 rollouts of each of 4 questions.
+- The trust-region mix of log-probs is not renormalized; its missing mass goes into the remainder bucket. The effect vanishes as `teacher_mix_coef` goes to 0.
+- With `feedback_source: "combined"`, a failed rollout whose group has a solution is shown the solution alone, as in the reference implementation. The template printed in the paper shows the solution and the environment output together.
+- Only `kl_type: "reverse"` has been run end to end. `js`, the paper's divergence for its experiments without feedback, is covered by unit tests only, and no config for that setting is included.
 
 ## Tests
 
