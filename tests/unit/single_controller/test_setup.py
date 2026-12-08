@@ -21,6 +21,7 @@ import copy
 import dataclasses
 import json
 import math
+import os
 import threading
 import warnings
 from pathlib import Path
@@ -111,6 +112,7 @@ from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
+from nemo_rl.experience.mask_sample_rules import MaskSampleRule
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
@@ -390,19 +392,19 @@ def test_build_generation_passes_sglang_config():
 
 
 def test_build_generation_merges_vllm_hf_overrides():
-    """Generation-only vLLM HF overrides survive; the policy's win on shared keys."""
+    """Generation-only vLLM HF overrides survive next to the policy's."""
     master_config = _make_master_config()
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
-    master_config.policy["hf_config_overrides"] = {"shared": "policy"}
+    master_config.policy["hf_config_overrides"] = {"rope_theta": 10000}
     master_config.policy["generation"]["vllm_kwargs"] = {
-        "hf_overrides": {"generation_only": 1, "shared": "generation"}
+        "hf_overrides": {"generation_only": 1}
     }
 
     with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
         sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
 
     vllm_kwargs = mock_vllm.call_args.kwargs["config"]["vllm_kwargs"]
-    assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "shared": "policy"}
+    assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "rope_theta": 10000}
 
 
 def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
@@ -1481,6 +1483,7 @@ class TestSetup:
             )
 
         assert mock_spinup.call_args.kwargs["turn_checkpointing_enabled"] is False
+        assert mock_spinup.call_args.kwargs["checkpoint_state_root"] is None
 
     @pytest.mark.parametrize(
         ("target_level", "generation_prefix_cuts"),
@@ -1509,8 +1512,43 @@ class TestSetup:
         kwargs = mock_spinup.call_args.kwargs
         assert kwargs["turn_checkpointing_enabled"] is True
         assert kwargs["generation_prefix_cuts_enabled"] is generation_prefix_cuts
+        # One per run, kept across restarts: inside the run's checkpoint_dir.
+        assert kwargs["checkpoint_state_root"] == os.path.join(
+            os.path.abspath(mc.checkpointing.checkpoint_dir), "gym_checkpoint_state"
+        )
         # The flag is a typed keyword, not an undeclared key in the capture config.
         assert "generation_prefix_cuts_enabled" not in kwargs["token_capture"]
+
+    @pytest.mark.parametrize(
+        "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
+    )
+    def test_gym_spinup_rejects_an_msc_checkpoint_dir(
+        self, target_level: RecoveryTargetLevel
+    ):
+        """abspath of an msc:// URL would give Gym a local, per-node folder."""
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.policy["generation"]["model_name"] = "test-model"
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = target_level
+        mc.checkpointing.checkpoint_dir = "msc://bucket/run/checkpoints"
+
+        with (
+            patch.object(
+                sc_setup_mod, "build_nemo_gym_actors", return_value=MagicMock()
+            ) as mock_spinup,
+            pytest.raises(
+                ValueError,
+                match="needs checkpointing.checkpoint_dir on a local or shared",
+            ),
+        ):
+            sc_setup_mod._spinup_gym(
+                mc,
+                ["http://generation"],
+                MagicMock(name="tokenizer"),
+                policy_api_key=None,
+            )
+
+        mock_spinup.assert_not_called()
 
     @pytest.mark.parametrize(
         "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
@@ -1537,6 +1575,53 @@ class TestSetup:
             ),
         ):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    @pytest.mark.parametrize("save_data_plane", [False, True])
+    @pytest.mark.parametrize(
+        ("target_level", "snapshot_attempt_interval_s", "cause"),
+        [
+            (RecoveryTargetLevel.TURN, None, "rollout_recovery.target_level='turn'"),
+            (
+                RecoveryTargetLevel.PREFIX,
+                None,
+                "rollout_recovery.target_level='prefix'",
+            ),
+            (
+                RecoveryTargetLevel.SIBLING,
+                60.0,
+                "rollout_checkpointing.snapshot_attempt_interval_s",
+            ),
+        ],
+    )
+    def test_rollout_snapshots_reject_an_msc_checkpoint_dir(
+        self,
+        target_level: RecoveryTargetLevel,
+        snapshot_attempt_interval_s: float | None,
+        cause: str,
+        save_data_plane: bool,
+    ):
+        """One error naming the cause, not two that each ask for what the other forbids."""
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.policy["generation"]["vllm_cfg"] = {
+            "async_engine": True,
+            "expose_http_server": True,
+        }
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = target_level
+        mc.rollout_checkpointing = RolloutCheckpointConfig(
+            snapshot_attempt_interval_s=snapshot_attempt_interval_s
+        )
+        mc.checkpointing.enabled = True
+        mc.checkpointing.checkpoint_dir = "msc://bucket/run/checkpoints"
+        mc.checkpointing.save_data_plane = save_data_plane
+
+        with pytest.raises(
+            ValueError,
+            match="needs rollout snapshots, which an msc:// checkpointing.checkpoint_dir",
+        ) as raised:
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert str(raised.value).startswith(f"{cause} needs rollout snapshots")
 
     # Every feature `prefix` cannot do yet; the PR that adds one deletes its case.
     @pytest.mark.parametrize(
@@ -2487,6 +2572,40 @@ class TestSetup:
             low_weight=1.0, low_penalty=2.0, low_ub=500, low_string="<budget>"
         )
 
+    def test_mask_sample_rules_reach_the_rollout_manager(self, patched_factories):
+        """env.mask_sample_rules is parsed into RolloutManager's kwarg."""
+        mc = _make_master_config(
+            env={
+                "mask_sample_rules": [
+                    {"field": "evaluation_completed", "equals": False}
+                ]
+            }
+        )
+
+        mc.policy["generation"]["model_name"] = "test-model"
+        patched_factories["setup_response_data"].return_value = (
+            list(range(8)),
+            None,
+        )
+
+        with (
+            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
+            patch.object(
+                sc_setup_mod, "build_nemo_gym_actors", return_value=MagicMock()
+            ),
+            patch.object(sc_setup_mod, "RolloutManager") as mock_rollout_manager,
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        _, call_kwargs = mock_rollout_manager.call_args
+        assert call_kwargs["mask_sample_rules"] == (
+            MaskSampleRule(
+                name="evaluation_completed",
+                field="evaluation_completed",
+                equals=False,
+            ),
+        )
+
     @pytest.mark.parametrize("policy", ["exclude_infra", "include", "exclude"])
     def test_policy_failure_kinds_reach_both_payload_paths(
         self, policy: str, patched_factories
@@ -3027,6 +3146,8 @@ class TestSetup:
             # The vLLM server's bearer token, handed to the Gym model server.
             policy_api_key=patched_factories["fake_gen"].http_server_api_key,
             token_capture=None,
+            # No Gym state directory without turn or prefix recovery.
+            checkpoint_state_root=None,
         )
         mock_validate.assert_called_once_with(
             fake_gym_shards,
@@ -3548,6 +3669,7 @@ class TestSetup:
         assert setup_kwargs["prefix_write_max_tokens"] == 4096
         assert setup_kwargs["prefix_writers"] == 1
         assert setup_kwargs["prefix_read_max_rows"] == 5
+        assert setup_kwargs["invalidate_rewritten_history"] is False
 
     @pytest.mark.parametrize("with_overrides", [False, True])
     def test_finalizers_stamp_agent_names_only_with_agent_overrides(
@@ -4238,6 +4360,22 @@ class TestSetup:
         assert finalizer_config.defer_routed_experts_to_policy is False
         assert actor_args.tq_buffer._require_routed_experts is True
 
+    def test_mask_sample_rules_require_nemo_gym(self, patched_factories):
+        """env.mask_sample_rules read Gym response fields; the native path must refuse them."""
+        mc = _make_master_config(
+            env={
+                "mask_sample_rules": [
+                    {"field": "evaluation_completed", "equals": False}
+                ]
+            }
+        )
+        with (
+            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=False),
+            pytest.raises(ValueError, match="mask_sample_rules"),
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        patched_factories["_build_clusters"].assert_not_called()
+
     @pytest.mark.parametrize("backend", ["sglang"])
     def test_nemo_gym_rejects_non_vllm_backend(self, patched_factories, backend):
         """SC nemo-gym wiring supports vllm and megatron; every other backend must raise."""
@@ -4427,7 +4565,13 @@ def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None
         vllm_cfg={"async_engine": True},
     )
     mc.token_capture = TokenCaptureConfig(
-        enabled=True, forest=ForestConfig(enabled=True, penalty_scope="all_segments")
+        enabled=True,
+        forest=ForestConfig(
+            enabled=True,
+            penalty_scope="all_segments",
+            owner_failure_scope="row",
+            mask_uncontinued_roots=True,
+        ),
     )
     mc.async_rl.rollout_failure.min_step_batch_fraction = 1
     trainer = patched_factories["fake_policy"]
@@ -4447,7 +4591,10 @@ def test_forest_step_row_multiple_follows_consumer_dp(patched_factories) -> None
     ):
         actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
     assert actor_args.forest_step_row_multiple == 4
-    assert create_finalizers.call_args.args[1].forest_penalty_scope == "all_segments"
+    finalizer_config = create_finalizers.call_args.args[1]
+    assert finalizer_config.forest_penalty_scope == "all_segments"
+    assert finalizer_config.owner_failure_scope == "row"
+    assert finalizer_config.mask_uncontinued_roots
 
 
 def test_forest_ppo_validates_policy_and_critic_before_rollout_manager(
@@ -5726,6 +5873,84 @@ def test_setup_and_advantage_share_logprob_requirements(
 def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
     forest_config.async_rl.rollout_failure.min_step_batch_fraction = fraction
     validate_single_controller_config(forest_config)
+
+
+@pytest.mark.parametrize("guard", [False, True])
+@pytest.mark.parametrize(
+    "agent,settings,conflict",
+    [
+        ("browsecomp_agent", {"keep_rounds": 1, "max_steps": 6}, "keep_rounds"),
+        ("browsecomp_agent", {"keep_rounds": 0, "max_steps": 6}, "keep_rounds"),
+        ("browsecomp_agent", {"keep_rounds": 1}, "keep_rounds"),
+        ("browsecomp_agent", {"keep_rounds": 1, "max_steps": 1}, "keep_rounds"),
+        ("browsecomp_agent", {"max_steps": 6}, None),
+        (
+            "simple_agent_with_compaction",
+            {"context_history": {"enabled": True}},
+            "context_history.enabled",
+        ),
+        (
+            "simple_agent_with_compaction",
+            {"context_history": {"enabled": False}},
+            None,
+        ),
+        (
+            "simple_agent_with_compaction",
+            {"context_history": {"enabled": True, "policy": {"type": "identity"}}},
+            None,
+        ),
+    ],
+)
+def test_rewritten_history_guard_rejects_explicit_compaction(
+    forest_config, guard, agent, settings, conflict
+):
+    forest_config.token_capture.forest.invalidate_rewritten_history = guard
+    forest_config.policy["generation"]["backend"] = "vllm"
+    forest_config.env["nemo_gym"] = {
+        "config_paths": ["agent.yaml"],
+        "custom_agent": {"responses_api_agents": {agent: settings}},
+    }
+    if guard and conflict is not None:
+        with pytest.raises(
+            ValueError, match=f"invalidate_rewritten_history.*{conflict}"
+        ):
+            validate_single_controller_config(forest_config)
+    else:
+        validate_single_controller_config(forest_config)
+
+
+def test_rewritten_history_defers_sharded_overrides_to_actor_builder(forest_config):
+    forest_config.token_capture.forest.invalidate_rewritten_history = True
+    forest_config.policy["generation"]["backend"] = "vllm"
+    forest_config.env["nemo_gym"] = {
+        "agent": {"responses_api_agents": {"browsecomp_agent": {"keep_rounds": 1}}},
+        "shards": [
+            {
+                "name": "tools",
+                "config_paths": ["agent.yaml"],
+                "inherited_overlays": ["agent"],
+                "overrides": {
+                    "agent": {
+                        "responses_api_agents": {
+                            "browsecomp_agent": {"keep_rounds": None}
+                        }
+                    }
+                },
+            }
+        ],
+    }
+    validate_single_controller_config(forest_config)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "megatron"])
+def test_forest_rewritten_history_invalidation_requires_vllm(forest_config, backend):
+    forest_config.token_capture.forest.invalidate_rewritten_history = True
+    forest_config.policy["generation"]["backend"] = backend
+    if backend == "vllm":
+        validate_single_controller_config(forest_config)
+        return
+    with pytest.raises(ValueError, match="requires the vllm generation backend"):
+        validate_single_controller_config(forest_config)
 
 
 @pytest.mark.parametrize(

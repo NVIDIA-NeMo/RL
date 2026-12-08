@@ -79,7 +79,10 @@ from nemo_rl.models.automodel.router_replay import (
     require_automodel_moe_model,
     validate_automodel_router_replay_config,
 )
-from nemo_rl.models.automodel.utils import resolve_model_class
+from nemo_rl.models.automodel.utils import (
+    reference_model_state_items,
+    resolve_model_class,
+)
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import (
@@ -495,25 +498,23 @@ def validate_and_prepare_config(
 
 
 def setup_reference_model_state(
-    model: torch.nn.Module,
+    model: torch.nn.Module, *, lora_enabled: bool = False
 ) -> dict[str, torch.Tensor]:
-    """Set up reference model state dict by creating a CPU copy of the model's state dict.
-
-    This creates a reference copy of the model weights on CPU with pinned memory
-    for efficient CPU-GPU transfers. The reference model is typically used to
-    compute reference log probabilities during RL training.
+    """Copy the state that reference scoring swaps to pinned CPU memory.
 
     Args:
-        model: The model to create a reference copy from
+        model: The model to snapshot.
+        lora_enabled: If True, skip frozen parameters, because the policy and the
+            reference share them. Trainable parameters and buffers are still copied.
 
     Returns:
-        Dictionary mapping parameter names to CPU tensors with pinned memory
-
-    Example:
-        >>> model = setup_model(...)
-        >>> reference_model_state_dict = setup_reference_model_state(model)
+        A dict mapping state-dict keys to pinned CPU tensors. With ``lora_enabled`` this
+        is a partial state dict: frozen parameters are absent.
     """
-    return get_cpu_state_dict(model.state_dict().items(), pin_memory=True)
+    return get_cpu_state_dict(
+        reference_model_state_items(model, lora_enabled=lora_enabled),
+        pin_memory=True,
+    )
 
 
 def setup_distributed(

@@ -431,6 +431,7 @@ def test_record_to_train_batch_zeroes_infra_failure_weights(
     )
 
     assert train_batch["sample_mask"].tolist() == expected
+    assert train_batch["is_placeholder"].tolist() == [False] * 4
     # The raw environment flag is carried unchanged either way.
     assert train_batch["mask_sample"].tolist() == [False, True, True, True]
 
