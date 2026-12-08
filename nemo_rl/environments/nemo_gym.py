@@ -634,7 +634,7 @@ def _is_transient_webarena_seed_failure(status: int, body: object) -> bool:
     ``f"WebArena seed failed: {exc!r}"``. When ``/seed_session`` returns HTTP 5xx,
     ``aiohttp.ClientResponseError.__repr__`` retains ``status=5xx`` while omitting the
     inner response body, so inner 5xx follows ``http_status_is_infra`` and uses the
-    bounded ``max_attempts_per_prompt`` retry budget unless ``initial_setup failed`` is
+    bounded ``max_infra_attempts_per_prompt`` retry budget unless ``initial_setup failed`` is
     explicitly surfaced; 4xx responses and schema errors stay data failures.
     """
     if status != 422 or not isinstance(body, str):
