@@ -960,16 +960,16 @@ GDPO also runs on the Single-Controller path, for multi-reward native environmen
 
 #### Per-reward weights
 
-The aggregation weights \\( w_n \\) in \\( A^{(i,j)} = \sum_{n=1}^{N} w_n A_n^{(i,j)} \\) are configurable via `reward_weights`, an optional list with one entry per reward component, ordered alphabetically by component name (matching the sorted `reward/<name>` keys). When omitted, all weights default to `1.0` (equal weighting). For example, to down-weight the second and third rewards:
-```
+Set `reward_weights` by component name when training on multiple environments. Use the names returned by the verifier, without the `reward/` prefix. GDPO uses the configured weight for each component present in the current batch. A component with no configured weight raises a `ValueError`.
+
+```yaml
 grpo:
   adv_estimator:
-    name: "gdpo"
-    normalize_rewards: true
-    use_leave_one_out_baseline: false
-    reward_weights: [1.0, 0.5, 0.25]
+    name: gdpo
+    reward_weights: {correctness: 1.0, format: 0.5, schema_valid: 0.25}
 ```
-The number of weights must equal the number of reward components, or a `ValueError` is raised.
+
+Omitting `reward_weights` gives every component weight 1.0. A list such as `[1.0, 0.5, 0.25]` binds weights in alphabetical order and must match the number of components. An estimator using unequal positional weights rejects a change in the component names across batches.
 
 #### Comparing GDPO against a GRPO baseline
 

@@ -7520,6 +7520,36 @@ def test_gdpo_advantage_estimator_reward_weights():
         run([1.0])
 
 
+def test_gdpo_reward_weights_across_environments():
+    prompt_ids = torch.zeros(3, 1, dtype=torch.long)
+    mask = torch.ones(3, 2)
+    a = torch.tensor([1.0, 0.0, 1.0])
+    b = torch.tensor([1.0, 1.0, 0.0])
+    first = {"reward/format": b, "reward/correctness": a}
+    second = {"reward/safety": a, "reward/latency": b}
+
+    def estimator(weights):
+        return GDPOAdvantageEstimator(
+            AdvEstimatorConfig(name="gdpo", reward_weights=weights),
+            ClippedPGLossConfig(),
+        )
+
+    positional = estimator([1.0, 0.0])
+    expected = positional.compute_advantage(prompt_ids, None, mask, first)
+    with pytest.raises(ValueError, match="Configure weights by component name"):
+        positional.compute_advantage(prompt_ids, None, mask, second)
+
+    named = estimator({"correctness": 1, "format": 0, "latency": 0, "safety": 1})
+    for batch in (first, second):
+        torch.testing.assert_close(
+            named.compute_advantage(prompt_ids, None, mask, batch), expected
+        )
+    with pytest.raises(ValueError, match="missing weights.*speed"):
+        named.compute_advantage(
+            prompt_ids, None, mask, {"reward/speed": a, "reward/safety": b}
+        )
+
+
 def test_gdpo_advantage_estimator_skips_trivial_leave_one_out_normalization():
     """A zero-signal GDPO component must not drown out the other components."""
     estimator_config = AdvEstimatorConfig.model_construct(
