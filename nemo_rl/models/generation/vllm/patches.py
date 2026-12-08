@@ -1552,7 +1552,9 @@ def _patch_vllm_dflash2_nonfinite_draft_fallback(logger) -> None:
     proposal.
     """
     try:
-        file_to_patch = _get_vllm_file("v1/worker/gpu/spec_decode/dflash2/speculator.py")
+        file_to_patch = _get_vllm_file(
+            "v1/worker/gpu/spec_decode/dflash2/speculator.py"
+        )
     except RuntimeError:
         logger.info("vLLM has no DFlash2 speculator; skipping NaN-draft patch.")
         return

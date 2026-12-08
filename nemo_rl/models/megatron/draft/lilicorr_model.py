@@ -25,12 +25,11 @@ import dataclasses
 import json
 import os
 from types import SimpleNamespace
-
-import torch
-from torch import Tensor
 from typing import TYPE_CHECKING, Any
 
+import torch
 from megatron.core.transformer.module import MegatronModule
+from torch import Tensor
 
 from nemo_rl.models.megatron.draft.dflash import DFlashBody, DFlashBodyConfig
 from nemo_rl.models.megatron.draft.lilicorr import (
