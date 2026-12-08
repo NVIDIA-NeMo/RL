@@ -2262,8 +2262,6 @@ def get_distillation_topk_logprobs_from_logits(
             "topk=0 is not supported as it would result in empty tensor operations."
         )
 
-    # Ensure float32 for stability
-    student_logits = student_logits.to(torch.float32)
     # Move teacher topk indices to the same device as student logits
     teacher_topk_indices = teacher_topk_indices.to(student_logits.device)
 
@@ -2299,6 +2297,11 @@ def get_distillation_topk_logprobs_from_logits(
     else:
         student_logits = student_logits
         parallel_group = None
+
+    # zero_outside_topk takes a full-vocab log_softmax and the TP/CP paths keep their
+    # fp32 input; only the plain gather below can upcast just its K columns.
+    if zero_outside_topk or parallel_group is not None or cp_size > 1:
+        student_logits = student_logits.to(torch.float32)
 
     # Automodel owns the sequence layout: shard the teacher indices into the model's
     # local layout, then gather back to canonical order through the sharder once the
@@ -2387,9 +2390,11 @@ def get_distillation_topk_logprobs_from_logits(
 
         # Non-distributed processing
         else:
+            # Gather-then-upcast is bitwise equal to upcast-then-gather because the
+            # loss masks the padded positions, whose duplicate index 0 accumulates.
             student_topk_logits = student_logits.gather(
                 dim=-1, index=indices_for_logits
-            )
+            ).to(torch.float32)
 
         student_topk_logprobs = torch.nn.functional.log_softmax(
             student_topk_logits, dim=-1
