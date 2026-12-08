@@ -27,13 +27,17 @@ identity preserved across shards).
 
 from __future__ import annotations
 
+from copy import deepcopy
+
+import pytest
 import torch
 
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
 from nemo_rl.data_plane.column_io import kv_first_write, read_columns
-from nemo_rl.data_plane.preshard import shard_meta_for_dp
+from nemo_rl.data_plane.preshard import shard_meta_for_dp, validate_dynamic_batch_plan
 from nemo_rl.data_plane.schema import DP_TRAIN_FIELDS
+from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 from ._rollout_shapes import (
@@ -184,6 +188,191 @@ def test_shard_meta_for_dp_unsorted_round_trip():
     aggregated = torch.tensor([_meta(n).sample_ids.index(k) for k in flat])
     restored = aggregated[torch.tensor(unsorted)]
     assert restored.tolist() == list(range(n))
+
+
+@pytest.mark.parametrize(
+    "lengths,budget",
+    [([8] * 6, 16), ([3, 4, 7, 8, 11, 12], 16), ([1, 1, 1, 1, 15, 16], 16)],
+)
+def test_dynamic_plan_preserves_identity_and_padded_budget(lengths, budget):
+    meta = _meta(len(lengths))
+    meta.sequence_lengths = lengths[::-1]
+    meta.tags = [{"owner": sample_id} for sample_id in meta.sample_ids]
+    args = {
+        "input_key": "input_ids",
+        "input_lengths_key": "input_lengths",
+        "sequence_length_round": 4,
+        "max_tokens_per_microbatch": budget,
+    }
+    metas, inverse = shard_meta_for_dp(meta, dp_world=2, dynamic_batching_args=args)
+    flat_ids = [sample_id for shard in metas for sample_id in shard.sample_ids]
+    assert sorted(flat_ids) == sorted(meta.sample_ids)
+    assert [flat_ids[position] for position in inverse] == meta.sample_ids
+    assert metas[0].extra_info == metas[1].extra_info
+    for shard in metas:
+        assert [tag["owner"] for tag in shard.tags] == shard.sample_ids
+        assert shard.sequence_lengths == [
+            meta.sequence_lengths[meta.sample_ids.index(sample_id)]
+            for sample_id in shard.sample_ids
+        ]
+        intervals = shard.extra_info["micro_batch_indices"][0]
+        widths = shard.extra_info["micro_batch_lengths"][0]
+        assert [row for start, end in intervals for row in range(start, end)] == list(
+            range(3)
+        )
+        for (start, end), width in zip(intervals, widths, strict=True):
+            assert (end - start) * width <= budget
+            assert width % 4 == 0
+            assert width >= max(shard.sequence_lengths[start:end])
+
+
+@pytest.mark.parametrize("length", [0, -1, 17, 18])
+def test_dynamic_plan_rejects_invalid_or_oversized_sample(length):
+    meta = _meta(2)
+    meta.sequence_lengths = [1, length]
+    with pytest.raises(ValueError, match="positive|exceeds"):
+        shard_meta_for_dp(
+            meta,
+            dp_world=2,
+            dynamic_batching_args={
+                "input_key": "input_ids",
+                "input_lengths_key": "input_lengths",
+                "sequence_length_round": 4,
+                "max_tokens_per_microbatch": 18,
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "indices,widths,error",
+    [
+        (None, [[8, 12]], "complete"),
+        ([[[0, 2], [2, 3]]], None, "complete"),
+        ([[[0, 2], [2, 3]]], [[8]], "match"),
+        ([[[0, 2], [1, 3]]], [[8, 12]], "contiguously"),
+        ([[[0, 1], [2, 3]]], [[8, 12]], "contiguously"),
+        ([[[0, 2]]], [[8]], "every row"),
+        ([[[0, 0], [0, 3]]], [[8, 12]], "contiguously"),
+        ([[[0, 4]]], [[12]], "contiguously"),
+        ([[[0, 2], [2, 3]]], [[4, 12]], "truncate"),
+        ([[[0, 2], [2, 3]]], [[7, 12]], "sequence_length_round"),
+        ([[[0, 3]]], [[12]], "exceeds"),
+    ],
+)
+def test_dynamic_plan_validation_rejects_corruption(indices, widths, error):
+    with pytest.raises(ValueError, match=error):
+        validate_dynamic_batch_plan(
+            [3, 7, 11],
+            indices,
+            widths,
+            rows_per_batch=3,
+            sequence_length_round=4,
+            max_tokens_per_microbatch=16,
+        )
+
+
+def test_dynamic_plan_validated_before_driver_returns(monkeypatch):
+    original = BatchedDataDict.shard_by_batch_size
+
+    def corrupt_plan(data, *args, **kwargs):
+        shards, order = original(data, *args, **kwargs)
+        shards[-1].micro_batch_indices = [[[0, 1]]]
+        shards[-1].micro_batch_lengths = [[16]]
+        return shards, order
+
+    monkeypatch.setattr(BatchedDataDict, "shard_by_batch_size", corrupt_plan)
+    with pytest.raises(ValueError, match="every row"):
+        shard_meta_for_dp(
+            _meta(4),
+            dp_world=2,
+            dynamic_batching_args={
+                "input_key": "input_ids",
+                "input_lengths_key": "input_lengths",
+                "sequence_length_round": 4,
+                "max_tokens_per_microbatch": 32,
+            },
+        )
+
+
+def test_dynamic_rank_schedules_must_match(monkeypatch):
+    original = BatchedDataDict.shard_by_batch_size
+
+    def desynchronize(data, *args, **kwargs):
+        shards, order = original(data, *args, **kwargs)
+        shards[-1].micro_batch_lengths = [[32]]
+        return shards, order
+
+    monkeypatch.setattr(BatchedDataDict, "shard_by_batch_size", desynchronize)
+    with pytest.raises(ValueError, match="schedules must agree"):
+        shard_meta_for_dp(
+            _meta(4),
+            dp_world=2,
+            dynamic_batching_args={
+                "input_key": "input_ids",
+                "input_lengths_key": "input_lengths",
+                "sequence_length_round": 4,
+                "max_tokens_per_microbatch": 64,
+            },
+        )
+
+
+def test_dynamic_plan_replaces_stale_metadata_without_crossing_batches():
+    meta = _meta(12)
+    meta.sequence_lengths = [3, 4, 7, 8, 11, 12] * 2
+    meta.extra_info = {
+        "micro_batch_indices": [[[0, 12]]],
+        "micro_batch_lengths": [[1]],
+        "elem_counts_per_gb": [12],
+    }
+    original = deepcopy(meta.extra_info)
+    metas, _ = shard_meta_for_dp(
+        meta,
+        dp_world=2,
+        batch_size=6,
+        dynamic_batching_args={
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "sequence_length_round": 4,
+            "max_tokens_per_microbatch": 16,
+        },
+    )
+    assert meta.extra_info == original
+    for shard in metas:
+        assert shard.extra_info["micro_batch_indices"] == [[[0, 2], [2, 3]]] * 2
+        assert shard.extra_info["micro_batch_lengths"] == [[8, 12]] * 2
+        assert "elem_counts_per_gb" not in shard.extra_info
+        assert all(int(sample_id[1:]) < 6 for sample_id in shard.sample_ids[:3])
+        assert all(int(sample_id[1:]) >= 6 for sample_id in shard.sample_ids[3:])
+
+
+@pytest.mark.parametrize(
+    "missing", ["micro_batch_indices", "micro_batch_lengths", "both"]
+)
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "train_microbatch_presharded",
+        "get_logprobs_presharded",
+        "get_reference_policy_logprobs_presharded",
+    ],
+)
+def test_dynamic_workers_require_driver_plan(monkeypatch, missing, entrypoint):
+    worker = TQWorkerMixin()
+    worker.cfg = {"dynamic_batching": {"enabled": True}}
+    meta = _meta(2)
+    meta.extra_info = {"micro_batch_indices": [[[0, 2]]], "micro_batch_lengths": [[16]]}
+    if missing == "both":
+        meta.extra_info.clear()
+    else:
+        meta.extra_info.pop(missing)
+    monkeypatch.setattr(worker, "_fetch", lambda meta: _final_batch(2))
+
+    def no_local_planning(*args):
+        pytest.fail("SC dynamic dispatch must never invoke local planning")
+
+    monkeypatch.setattr(worker, "_apply_packing_prep_with_order", no_local_planning)
+    with pytest.raises(RuntimeError, match="requires driver-provided"):
+        getattr(worker, entrypoint)(meta)
 
 
 # ── meta utility helpers ──────────────────────────────────────────────
