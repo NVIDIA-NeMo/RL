@@ -25,7 +25,6 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
-
 from sdpo.algorithms.loss import SDPOLossFn
 
 
@@ -647,25 +646,6 @@ def test_sdpo_k_plus_one_invalid_tail_mode_raises():
                 "tail_mode": "buckets",
             }
         )
-
-
-def test_full_vocab_logsumexp_matches_torch():
-    """Non-distributed branch of the top-k post-processor's logsumexp helper."""
-    from nemo_rl.models.automodel.train import TopkLogitsPostProcessor
-
-    torch.manual_seed(0)
-    proc = TopkLogitsPostProcessor(
-        cfg={},
-        tp_mesh=None,
-        k=3,
-        enable_seq_packing=False,
-        return_logsumexp=True,
-    )
-    logits = torch.randn(2, 2500, 64)  # > one 1024 seq chunk
-    lse = proc._full_vocab_logsumexp(logits)
-    assert torch.allclose(
-        lse, torch.logsumexp(logits.to(torch.float32), dim=-1), atol=1e-5
-    )
 
 
 def test_sdpo_k_plus_one_finite_on_deterministic_tokens():

@@ -2244,6 +2244,10 @@ def gather_logits_at_global_indices(
     return gathered_logits
 
 
+# Largest value a log-probability may reach through floating-point rounding.
+_MAX_LOGPROB_ROUNDING = 1e-4
+
+
 def get_distillation_topk_logprobs_from_logits(
     student_logits: torch.Tensor,
     teacher_topk_logits: torch.Tensor,
@@ -2258,11 +2262,9 @@ def get_distillation_topk_logprobs_from_logits(
 ):
     """Compute top-k log probabilities from logits.
 
-    When ``teacher_is_logprobs=True``, ``teacher_topk_logits`` already holds
-    TRUE full-vocab log-probs (SDPO K+1 tail buckets: topk_logits - logsumexp,
-    possibly geometrically mixed with the reference for the trust-region
-    teacher) and is passed through instead of being renormalized within the
-    top-k.
+    With ``teacher_is_logprobs=True``, ``teacher_topk_logits`` already holds
+    log-probabilities over the full vocabulary and is passed through instead
+    of being renormalized within the top-k. Positive values are rejected.
     """
     if teacher_topk_indices.shape[-1] <= 0:
         raise ValueError(
@@ -2415,8 +2417,14 @@ def get_distillation_topk_logprobs_from_logits(
         student_topk_logprobs.device, dtype=student_topk_logprobs.dtype
     )
     if teacher_is_logprobs:
-        # Already true log-probs; clamp guards tiny positive values from the
-        # trust-region log-prob lerp in reduced precision.
+        max_logprob = float(teacher_topk_logits.max())
+        if max_logprob > _MAX_LOGPROB_ROUNDING:
+            raise ValueError(
+                "teacher_is_logprobs=True, but teacher_topk_logits has a positive "
+                f"value ({max_logprob:.4g}); log-probabilities are expected, not "
+                "raw logits."
+            )
+        # Remove positive rounding residue so that exp() stays within [0, 1].
         teacher_topk_logprobs = teacher_topk_logits.clamp(max=0.0)
     else:
         teacher_topk_logprobs = torch.nn.functional.log_softmax(

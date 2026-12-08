@@ -975,10 +975,10 @@ def project_student_topk_to_teacher(
     Inverse position mapping of ``align_teacher_topk``: the prediction OF the
     j-th response token is produced by logits at ``resp_start + j - 1`` in
     each frame, so student prediction position ``S_prompt + j - 1`` pairs with
-    teacher prediction position ``T_prompt + j - 1``. The result is passed to
-    the teacher forward as ``topk_gather_indices`` so the teacher's logits are
-    evaluated at the student's top-k (paper §2.2), and ``align_teacher_topk``
-    then maps the gathered logits back to student positions.
+    teacher prediction position ``T_prompt + j - 1``. The teacher's logits are
+    then evaluated at these ids (``Policy.get_logits_at_indices``), i.e. at the
+    student's top-k (paper §2.2), and ``align_teacher_topk`` maps the gathered
+    logits back to student positions.
 
     Positions that are not response-token predictions are filled with vocab
     index 0 (a valid id, so the gather stays well-defined); the teacher logits
@@ -1041,114 +1041,121 @@ def compute_teacher_targets(
     Runs the student top-k forward (when ``topk_source == "student"``), the
     teacher forward, the trust-region blend with the frozen init policy, and
     the alignment to student positions. The policy must be in logprob-inference
-    mode. ``teacher_data`` gains a ``topk_gather_indices`` entry.
+    mode.
 
     Returns:
         (teacher_topk_logits, teacher_topk_indices), aligned to the student
         sequence positions of ``train_data``.
     """
-    # ── Student-selected top-k indices (paper §2.2) ──────────────
-    # "only computing the top-K logits of the student and the
-    # corresponding logits of the teacher": take the current
-    # policy's top-k on the STUDENT input and evaluate the teacher
-    # forward at those vocab indices (gather-at-indices mode).
-    # With reverse KL this keeps exactly the tokens where the
-    # student still has mass — the region the gradient most needs
-    # — instead of the teacher's own top-k.
+    teacher_inputs = BatchedDataDict(
+        {
+            "input_ids": teacher_data["input_ids"],
+            "input_lengths": teacher_data["input_lengths"],
+        }
+    )
+
+    # ── Token ids to distil over ─────────────────────────────────
+    # Paper §2.2: "only computing the top-K logits of the student and the
+    # corresponding logits of the teacher". With reverse KL the student's
+    # top-k is exactly where the student has mass, which is where the
+    # gradient needs the teacher. "teacher" keeps the teacher's own top-k.
+    teacher_values: Optional[torch.Tensor] = None
     if topk_source == "student":
         print("Computing student top-k indices...", flush=True)
         with timer.time("student_topk_indices"):
-            student_topk_data = BatchedDataDict(
-                {
-                    "input_ids": train_data["input_ids"],
-                    "input_lengths": train_data["input_lengths"],
-                }
-            )
             student_topk = policy.get_topk_logits(
-                student_topk_data,
+                BatchedDataDict(
+                    {
+                        "input_ids": train_data["input_ids"],
+                        "input_lengths": train_data["input_lengths"],
+                    }
+                ),
                 k=topk_logits_k,
                 timer=timer,
             )
-            teacher_data["topk_gather_indices"] = project_student_topk_to_teacher(
+            teacher_indices = project_student_topk_to_teacher(
                 student_topk_indices=student_topk["topk_indices"].to(torch.long).cpu(),
                 student_token_mask=train_data["token_mask"].cpu(),
                 teacher_token_mask=teacher_data["token_mask"].cpu(),
             )
-            del student_topk_data, student_topk
+            del student_topk
+    else:
+        print("Computing teacher top-k logits...", flush=True)
+        with timer.time("teacher_topk_logits"):
+            teacher_topk = policy.get_topk_logits(
+                teacher_data, k=topk_logits_k, timer=timer
+            )
+            teacher_indices = teacher_topk["topk_indices"].to(torch.long)
+            teacher_values = teacher_topk["topk_logits"].to(torch.float32)
 
-    print("Computing teacher top-k logits...", flush=True)
-    with timer.time("teacher_topk_logits"):
-        teacher_topk = policy.get_topk_logits(
-            teacher_data,
-            k=topk_logits_k,
-            timer=timer,
-            return_logsumexp=tail_buckets,
-        )
-        teacher_topk_logits_raw = teacher_topk["topk_logits"]
-        teacher_topk_indices_raw = teacher_topk["topk_indices"]
-        if tail_buckets:
-            # K+1 buckets need TRUE log-probs so the remainder
-            # bucket 1 - sum(p) is meaningful downstream.
-            teacher_topk_logits_raw = teacher_topk_logits_raw.to(
-                torch.float32
-            ) - teacher_topk["logsumexp"].unsqueeze(-1)
+    # ── Teacher values at those ids ──────────────────────────────
+    # K+1 tail buckets need full-vocabulary log-probs, so that the remainder
+    # bucket 1 - sum(p) is meaningful downstream. get_topk_logits returns no
+    # logsumexp, so teacher-selected ids with tail buckets cost one more
+    # teacher forward.
+    if teacher_values is None or tail_buckets:
+        print("Computing teacher logits at the distillation indices...", flush=True)
+        with timer.time("teacher_logits_at_indices"):
+            teacher_values = _distillation_values(
+                policy.get_logits_at_indices(
+                    teacher_inputs,
+                    teacher_indices,
+                    timer=timer,
+                    return_logsumexp=tail_buckets,
+                ),
+                full_vocab_logprobs=tail_buckets,
+            )
 
     # ── Trust-region teacher (paper §2.3; reference repo's
-    # TrustRegionTeacher). Blend the frozen init policy into the
-    # distillation target so the teacher cannot follow the student
-    # into self-amplifying drift, evaluated at the distillation
-    # indices — the student's top-k when topk_source="student"
-    # (exactly where the student has mass, which reverse KL
-    # needs), else the teacher's own top-k (a current-policy
-    # approximation of the same).
-    # Legacy tail: lerp raw logits (equivalent to Eq. 10 under the
-    # loss's top-k renormalization). K+1 buckets: lerp TRUE
-    # log-probs — exactly Eq. 10's unnormalized geometric mixture;
-    # its missing normalizer Z <= 1 lands in the teacher's
-    # remainder bucket, keeping a valid categorical.
+    # TrustRegionTeacher). Blend the frozen init policy, evaluated at the
+    # same ids, into the distillation target so the teacher cannot follow
+    # the student into self-amplifying drift.
+    # Legacy tail: lerp raw logits (equivalent to Eq. 10 under the loss's
+    # top-k renormalization). K+1 buckets: lerp log-probs, exactly Eq. 10's
+    # unnormalized geometric mixture; its missing normalizer Z <= 1 lands in
+    # the teacher's remainder bucket, keeping a valid categorical.
     if teacher_regularization == "trust_region":
         print("Computing trust-region reference teacher logits...", flush=True)
         with timer.time("teacher_trust_region_ref_logits"):
-            ref_gather_data = BatchedDataDict(
-                {
-                    "input_ids": teacher_data["input_ids"],
-                    "input_lengths": teacher_data["input_lengths"],
-                    "topk_gather_indices": teacher_topk_indices_raw.to(torch.long),
-                }
+            reference_values = _distillation_values(
+                policy.get_reference_policy_logits_at_indices(
+                    teacher_inputs,
+                    teacher_indices,
+                    timer=timer,
+                    return_logsumexp=tail_buckets,
+                ),
+                full_vocab_logprobs=tail_buckets,
             )
-            ref_topk = policy.get_reference_policy_topk_logits(
-                ref_gather_data,
-                k=topk_logits_k,
-                timer=timer,
-                return_logsumexp=tail_buckets,
+            teacher_values = torch.lerp(
+                reference_values, teacher_values, teacher_mix_coef
             )
-            ref_logits_at_idx = ref_topk["topk_logits"].to(
-                device=teacher_topk_logits_raw.device,
-                dtype=teacher_topk_logits_raw.dtype,
-            )
-            if tail_buckets:
-                ref_logits_at_idx = ref_logits_at_idx - ref_topk["logsumexp"].to(
-                    device=ref_logits_at_idx.device,
-                    dtype=ref_logits_at_idx.dtype,
-                ).unsqueeze(-1)
-            teacher_topk_logits_raw = torch.lerp(
-                ref_logits_at_idx,
-                teacher_topk_logits_raw,
-                teacher_mix_coef,
-            )
-            del ref_gather_data, ref_topk, ref_logits_at_idx
+            del reference_values
 
     # Align teacher top-k tensors to student sequence positions
     with timer.time("teacher_topk_alignment"):
         student_seq_len = train_data["input_ids"].shape[1]
         teacher_topk_logits_aligned, teacher_topk_indices_aligned = align_teacher_topk(
-            teacher_topk_logits=teacher_topk_logits_raw.cpu(),
-            teacher_topk_indices=teacher_topk_indices_raw.cpu(),
+            teacher_topk_logits=teacher_values.cpu(),
+            teacher_topk_indices=teacher_indices.cpu(),
             teacher_token_mask=teacher_data["token_mask"].cpu(),
             student_seq_len=student_seq_len,
             student_token_mask=train_data["token_mask"].cpu(),
         )
     return teacher_topk_logits_aligned, teacher_topk_indices_aligned
+
+
+def _distillation_values(
+    logits_at_indices: BatchedDataDict[Any], *, full_vocab_logprobs: bool
+) -> torch.Tensor:
+    """The values a distillation target is built from, as float32.
+
+    Raw logits at the ids, or with ``full_vocab_logprobs`` log-probabilities
+    over the full vocabulary (logits minus the full-vocabulary logsumexp).
+    """
+    values = logits_at_indices["logits"].to(torch.float32)
+    if full_vocab_logprobs:
+        values = values - logits_at_indices["logsumexp"].to(torch.float32).unsqueeze(-1)
+    return values
 
 
 def _run_validation(
@@ -1531,12 +1538,12 @@ def sdpo_train(
         )
 
     # K+1 tail buckets (paper A.3): the teacher tensor shipped to the loss
-    # must be TRUE log-probs, so the teacher forwards also return the
-    # full-vocab logsumexp and the trust-region mix happens in log-prob space
+    # must hold full-vocabulary log-probs, so the teacher forwards also return
+    # the logsumexp and the trust-region mix happens in log-prob space
     # (Eq. 10's geometric mixture; its missing normalizer lands in the tail
     # bucket). Read from the loss fn so config validation lives in one place.
     _sdpo_leg = loss_fn.sdpo_loss if isinstance(loss_fn, SDPOHybridLossFn) else loss_fn
-    tail_buckets = getattr(_sdpo_leg, "tail_mode", "legacy") == "k_plus_one"
+    tail_buckets = _sdpo_leg.full_vocab_topk_logprobs
     if tail_buckets:
         print(
             "  ✓ K+1 tail buckets (paper A.3): teacher shipped as true log-probs",

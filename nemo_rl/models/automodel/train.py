@@ -27,7 +27,7 @@ from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable, Iterator, Optional, Tuple, Union
+from typing import Any, Callable, Iterator, NamedTuple, Optional, Tuple, Union
 
 import torch
 from nemo_automodel.components.distributed.context_parallel import (
@@ -74,6 +74,7 @@ from nemo_rl.models.automodel.router_replay import (
     microbatch_replay_context,
 )
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy.interfaces import LOGIT_INDICES_KEY
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
 # Union type for any post-processing function
@@ -81,6 +82,7 @@ PostProcessingFunction = Union[
     "LossPostProcessor",
     "LogprobsPostProcessor",
     "TopkLogitsPostProcessor",
+    "LogitsAtIndicesPostProcessor",
     "FullLogitsPostProcessor",
     "ScorePostProcessor",
 ]
@@ -433,6 +435,7 @@ def post_process_logits(
             LossPostProcessor,
             LogprobsPostProcessor,
             TopkLogitsPostProcessor,
+            LogitsAtIndicesPostProcessor,
             FullLogitsPostProcessor,
         ),
     ):
@@ -467,13 +470,19 @@ def post_process_logits(
         )
         if isinstance(post_processing_fn, LogprobsPostProcessor):
             metrics = {"logprobs": result}
-        elif len(result) == 3:
-            # TopkLogitsPostProcessor with return_logsumexp=True
-            vals, idx, lse = result
-            metrics = {"topk_logits": vals, "topk_indices": idx, "logsumexp": lse}
         else:
             vals, idx = result
             metrics = {"topk_logits": vals, "topk_indices": idx}
+    elif isinstance(post_processing_fn, LogitsAtIndicesPostProcessor):
+        result = post_processing_fn(
+            logits=logits,
+            data_dict=data_dict,
+            processed_inputs=processed_inputs,
+            cp_sharder=cp_sharder,
+        )
+        metrics = {"logits": result.logits}
+        if result.logsumexp is not None:
+            metrics["logsumexp"] = result.logsumexp
     elif isinstance(post_processing_fn, FullLogitsPostProcessor):
         result = post_processing_fn(
             logits=logits,
@@ -1094,7 +1103,6 @@ class TopkLogitsPostProcessor:
         tp_mesh: Any,
         k: int,
         enable_seq_packing: bool = False,
-        return_logsumexp: bool = False,
     ):
         """Initialize TopkLogitsPostProcessor.
 
@@ -1105,17 +1113,11 @@ class TopkLogitsPostProcessor:
                 ``cp_sharder``.
             k: Number of top logits to return
             enable_seq_packing: Whether sequence packing is enabled
-            return_logsumexp: Also return the per-position full-vocab
-                logsumexp [B, S], so callers can convert the returned raw
-                top-k logits into TRUE log-probs (needed by the SDPO K+1
-                tail-bucket construction, where 1 − Σ p over the top-k must
-                be meaningful).
         """
         self.cfg = cfg
         self.tp_mesh = tp_mesh
         self.k = k
         self.enable_seq_packing = enable_seq_packing
-        self.return_logsumexp = return_logsumexp
 
     def __call__(
         self,
@@ -1145,35 +1147,7 @@ class TopkLogitsPostProcessor:
         """
         input_lengths = data_dict["input_lengths"]
 
-        # Gather-at-indices mode: when the microbatch carries
-        # "topk_gather_indices" [b, S, k], evaluate the logits at those global
-        # vocab indices instead of computing top-k. Used by SDPO: the
-        # trust-region teacher evaluates the reference policy at the
-        # distillation indices, and topk_source="student" evaluates the
-        # teacher forward at the student's top-k (paper §2.2).
-        lse: Optional[torch.Tensor] = None
-        if self.return_logsumexp:
-            if cp_sharder is not None:
-                raise NotImplementedError(
-                    "return_logsumexp does not support context parallelism yet"
-                )
-            # Computed on the raw (possibly packed / microbatch-trimmed)
-            # logits so it shares vals' layout at this point; the packing
-            # unpack below handles it alongside vals/idx.
-            lse = self._full_vocab_logsumexp(logits)
-
-        if "topk_gather_indices" in data_dict:
-            if cp_sharder is not None:
-                raise NotImplementedError(
-                    "topk_gather_indices does not support context parallelism yet"
-                )
-            vals, idx = self._gather_at_indices(
-                logits,
-                data_dict["topk_gather_indices"],
-                processed_inputs,
-                input_lengths,
-            )
-        elif cp_sharder is not None:
+        if cp_sharder is not None:
             # Deal with TP first; the logits are already this rank's CP shard.
             local_logits = to_local_if_dtensor(logits)  # [B, S_cp, V_tp]
 
@@ -1238,16 +1212,6 @@ class TopkLogitsPostProcessor:
             )
             input_lengths_cpu = to_cpu_int_tuple(input_lengths)
 
-            unpacked_lse = (
-                torch.zeros(
-                    (original_batch_size, original_seq_len),
-                    dtype=lse.dtype,
-                    device=lse.device,
-                )
-                if lse is not None
-                else None
-            )
-
             for i in range(original_batch_size):
                 start = cu_seqlens_cpu[i]
                 end = cu_seqlens_cpu[i + 1]
@@ -1257,106 +1221,189 @@ class TopkLogitsPostProcessor:
                 # Note: vals and idx are [1, packed_seq_len, k] due to packing
                 unpacked_vals[i, :seq_len_actual, :] = vals[0, start:end, :]
                 unpacked_idx[i, :seq_len_actual, :] = idx[0, start:end, :]
-                if unpacked_lse is not None:
-                    unpacked_lse[i, :seq_len_actual] = lse[0, start:end]
 
             vals = unpacked_vals
             idx = unpacked_idx
-            lse = unpacked_lse
 
-        if self.return_logsumexp:
-            return vals, idx, lse
         return vals, idx
 
-    def _full_vocab_logsumexp(self, logits: torch.Tensor) -> torch.Tensor:
-        """Per-position logsumexp over the FULL vocab, TP-aware, seq-chunked.
 
-        Returns [B, S] float32 in the same (possibly packed) layout as
-        ``logits``. Chunked along the sequence dim to bound the fp32 working
-        set on long packed sequences.
+class LogitsAtIndices(NamedTuple):
+    """What LogitsAtIndicesPostProcessor returns for one microbatch."""
+
+    logits: torch.Tensor  # [B, S, k], float32
+    logsumexp: Optional[torch.Tensor]  # [B, S], float32; None unless requested
+
+
+class LogitsAtIndicesPostProcessor:
+    """Post-processor that evaluates the logits at caller-given token ids.
+
+    The ids come with the microbatch as ``data_dict[LOGIT_INDICES_KEY]``
+    ([B, S, k], global vocabulary ids), so they follow the same batching and
+    sequence packing as the inputs. With ``return_logsumexp`` the result also
+    holds the logsumexp over the full vocabulary, which turns the logits into
+    log-probabilities: ``logits - logsumexp[..., None]``.
+
+    Context parallelism is not supported.
+    """
+
+    def __init__(
+        self,
+        tp_mesh: Any,
+        enable_seq_packing: bool = False,
+        return_logsumexp: bool = False,
+    ):
+        """Initialize LogitsAtIndicesPostProcessor.
+
+        Args:
+            tp_mesh: Tensor parallel mesh, used when the vocabulary is sharded.
+            enable_seq_packing: Whether sequence packing is enabled
+            return_logsumexp: Also return the full-vocabulary logsumexp
         """
-        chunk = 1024
+        self.tp_mesh = tp_mesh
+        self.enable_seq_packing = enable_seq_packing
+        self.return_logsumexp = return_logsumexp
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        data_dict: BatchedDataDict[Any],
+        processed_inputs: ProcessedInputs,
+        *,
+        cp_sharder: Optional[ContextParallelSharder],
+    ) -> LogitsAtIndices:
+        """Gather the logits at the microbatch's token ids.
+
+        Args:
+            logits: Model output logits, [B, S, V] or [1, T, V] when packed
+            data_dict: Microbatch data with ``LOGIT_INDICES_KEY`` [B, S, k]
+            processed_inputs: Processed inputs
+            cp_sharder: Must be None; context parallelism is not supported.
+
+        Returns:
+            Logits [B, S, k] at the given ids and, if requested, the
+            full-vocabulary logsumexp [B, S]. Positions beyond a sequence's
+            length hold zeros when sequence packing is enabled.
+        """
+        if cp_sharder is not None:
+            raise NotImplementedError(
+                "LogitsAtIndicesPostProcessor does not support context parallelism"
+            )
+        indices = data_dict[LOGIT_INDICES_KEY]
+        batch_size, seq_len, _ = indices.shape
+        indices = indices.to(
+            device=to_local_if_dtensor(logits).device, dtype=torch.long
+        )
+
+        if self.enable_seq_packing:
+            cu_seqlens = to_cpu_int_tuple(
+                processed_inputs.flash_attn_kwargs.cu_seqlens_q
+            )
+            lengths = to_cpu_int_tuple(data_dict["input_lengths"])
+            indices = _pack_sequences(
+                indices, cu_seqlens, lengths, packed_len=int(logits.shape[1])
+            )
+        else:
+            # The forward may trim the microbatch to its own longest sequence.
+            indices = indices[:, : int(logits.shape[1])]
+
         if isinstance(logits, DTensor):
             local_logits = logits.to_local()  # [B, S, V_local]
             tp_group = self.tp_mesh.get_group()
-            out = []
-            for s0 in range(0, local_logits.shape[1], chunk):
-                piece = local_logits[:, s0 : s0 + chunk, :].to(torch.float32)
-                m = piece.max(dim=-1).values
-                torch.distributed.all_reduce(
-                    m, op=torch.distributed.ReduceOp.MAX, group=tp_group
-                )
-                s = (piece - m.unsqueeze(-1)).exp().sum(dim=-1)
-                torch.distributed.all_reduce(
-                    s, op=torch.distributed.ReduceOp.SUM, group=tp_group
-                )
-                out.append(m + s.log())
-            return torch.cat(out, dim=1)
-        out = []
-        for s0 in range(0, logits.shape[1], chunk):
-            out.append(
-                torch.logsumexp(logits[:, s0 : s0 + chunk, :].to(torch.float32), dim=-1)
-            )
-        return torch.cat(out, dim=1)
-
-    def _gather_at_indices(
-        self,
-        logits: torch.Tensor,
-        gather_indices: torch.Tensor,
-        processed_inputs: ProcessedInputs,
-        input_lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Evaluate logits at caller-provided global vocab indices.
-
-        Returns (values, indices) in the same packed/unpacked format the top-k
-        path produces at this point, so the sequence-packing unpack step in
-        __call__ applies unchanged. Differentiability is not needed here (the
-        teacher forward runs under no_grad).
-        """
-        assert gather_indices.shape[-1] == self.k, (
-            f"topk_gather_indices last dim ({gather_indices.shape[-1]}) must equal k ({self.k})"
-        )
-        device = to_local_if_dtensor(logits).device
-        gi = gather_indices.to(device=device, dtype=torch.long)
-
-        if self.enable_seq_packing:
-            # Pack [b, S, k] -> [1, T_packed, k]: the inverse of the unpack
-            # loop in __call__. Positions beyond each sequence's real length
-            # (and the packed padding tail) stay 0; the unpack step never
-            # reads them.
-            cu_seqlens = processed_inputs.flash_attn_kwargs.cu_seqlens_q
-            packed_len = int(logits.shape[1])
-            gi_packed = torch.zeros(
-                (1, packed_len, self.k), dtype=torch.long, device=device
-            )
-            for i in range(gi.shape[0]):
-                start = int(cu_seqlens[i].item())
-                seq_len_actual = int(input_lengths[i].item())
-                gi_packed[0, start : start + seq_len_actual, :] = gi[
-                    i, :seq_len_actual, :
-                ]
-            gi = gi_packed
-        else:
-            # The forward may trim the microbatch to its own max length; the
-            # provided indices are padded to the full-batch S.
-            gi = gi[:, : int(logits.shape[1]), :]
-
-        if isinstance(logits, DTensor):
-            local_logits = logits.to_local()
-            tp_group = self.tp_mesh.get_group()
             tp_rank = torch.distributed.get_rank(tp_group)
-            v_local = int(local_logits.shape[-1])
-            vals = gather_logits_at_global_indices(
+            vocab_local = int(local_logits.shape[-1])
+            values = gather_logits_at_global_indices(
                 local_logits,
-                gi,
+                indices,
                 tp_group=tp_group,
                 cp_group=None,
-                vocab_start_index=tp_rank * v_local,
-                vocab_end_index=(tp_rank + 1) * v_local,
+                vocab_start_index=tp_rank * vocab_local,
+                vocab_end_index=(tp_rank + 1) * vocab_local,
+            )
+            logsumexp = (
+                _vocab_parallel_logsumexp(local_logits, tp_group)
+                if self.return_logsumexp
+                else None
             )
         else:
-            vals = torch.gather(logits.to(torch.float32), dim=-1, index=gi)
-        return vals, gi
+            full_logits = logits.to(torch.float32)
+            values = torch.gather(full_logits, dim=-1, index=indices)
+            logsumexp = (
+                torch.logsumexp(full_logits, dim=-1) if self.return_logsumexp else None
+            )
+
+        if self.enable_seq_packing:
+            values = _unpack_sequences(values, cu_seqlens, lengths, batch_size, seq_len)
+            if logsumexp is not None:
+                logsumexp = _unpack_sequences(
+                    logsumexp, cu_seqlens, lengths, batch_size, seq_len
+                )
+
+        return LogitsAtIndices(logits=values, logsumexp=logsumexp)
+
+
+def _pack_sequences(
+    padded: torch.Tensor,
+    cu_seqlens: tuple[int, ...],
+    lengths: tuple[int, ...],
+    *,
+    packed_len: int,
+) -> torch.Tensor:
+    """Lay padded per-sequence rows [B, S, ...] out as one packed row [1, T, ...].
+
+    Sequence ``i`` occupies ``[cu_seqlens[i], cu_seqlens[i] + lengths[i])``;
+    every other packed position is zero.
+    """
+    packed = padded.new_zeros((1, packed_len, *padded.shape[2:]))
+    for i, (start, length) in enumerate(zip(cu_seqlens, lengths)):
+        packed[0, start : start + length] = padded[i, :length]
+    return packed
+
+
+def _unpack_sequences(
+    packed: torch.Tensor,
+    cu_seqlens: tuple[int, ...],
+    lengths: tuple[int, ...],
+    batch_size: int,
+    seq_len: int,
+) -> torch.Tensor:
+    """Inverse of ``_pack_sequences``: [1, T, ...] to zero-padded [B, S, ...]."""
+    padded = packed.new_zeros((batch_size, seq_len, *packed.shape[2:]))
+    for i, (start, length) in enumerate(zip(cu_seqlens, lengths)):
+        padded[i, :length] = packed[0, start : start + length]
+    return padded
+
+
+def _vocab_parallel_logsumexp(
+    local_logits: torch.Tensor,
+    tp_group: torch.distributed.ProcessGroup,
+    chunk_size: int = 1024,
+) -> torch.Tensor:
+    """Logsumexp over a vocabulary that is sharded across a tensor-parallel group.
+
+    Args:
+        local_logits: This rank's vocabulary shard, [B, S, V_local]
+        tp_group: The tensor-parallel process group
+        chunk_size: Sequence positions per chunk, to bound float32 memory
+
+    Returns:
+        [B, S] float32 logsumexp over the full vocabulary, equal on all ranks.
+    """
+    chunks = []
+    for start in range(0, local_logits.shape[1], chunk_size):
+        chunk = local_logits[:, start : start + chunk_size, :].to(torch.float32)
+        # Two reductions keep it stable: the global max, then the sum of
+        # exp(logit - max) over all shards.
+        global_max = chunk.max(dim=-1).values
+        torch.distributed.all_reduce(
+            global_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
+        )
+        total = (chunk - global_max.unsqueeze(-1)).exp().sum(dim=-1)
+        torch.distributed.all_reduce(
+            total, op=torch.distributed.ReduceOp.SUM, group=tp_group
+        )
+        chunks.append(global_max + total.log())
+    return torch.cat(chunks, dim=1)
 
 
 class FullLogitsPostProcessor:

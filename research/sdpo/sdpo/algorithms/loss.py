@@ -29,8 +29,8 @@ from nemo_rl.algorithms.loss.interfaces import (
     LossType,
 )
 from nemo_rl.algorithms.utils import calculate_kl
-from nemo_rl.utils.tensor_ops import masked_mean
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.utils.tensor_ops import masked_mean
 
 # ============================================================================
 # SDPO Loss
@@ -84,9 +84,10 @@ class SDPOLossConfig(BaseModel, extra="allow"):
     # "legacy": teacher renormalized within its top-k + a -100 student tail
     #   term (the original approximation; internally inconsistent).
     # "k_plus_one": append a (K+1)-th remainder bucket log(1 - sum p) to BOTH
-    #   distributions built from TRUE log-probs and take the KL over K+1
-    #   categories. Requires teacher log-probs from sdpo_train
-    #   (get_topk_logits with return_logsumexp=True; Automodel backend only).
+    #   distributions built from full-vocabulary log-probs and take the KL
+    #   over K+1 categories. Requires teacher log-probs from sdpo_train
+    #   (get_logits_at_indices with return_logsumexp=True; Automodel backend
+    #   only).
     #   zero_outside_topk is ignored in this mode — the bucket replaces the
     #   tail correction.
     tail_mode: str = "legacy"
@@ -167,6 +168,9 @@ class SDPOLossFn(LossFunction):
             raise ValueError(
                 f"SDPOLossFn: tail_mode must be 'legacy' or 'k_plus_one', got {self.tail_mode!r}"
             )
+        # Contract with prepare_loss_input (see LossFunction): with the K+1
+        # buckets both sides must be full-vocabulary log-probs at the k ids.
+        self.full_vocab_topk_logprobs: bool = self.tail_mode == "k_plus_one"
         if self.kl_type not in {"forward", "reverse", "mixed", "js"}:
             raise ValueError(
                 f"SDPOLossFn: kl_type must be one of forward/reverse/mixed/js, got {self.kl_type}"
@@ -220,8 +224,8 @@ class SDPOLossFn(LossFunction):
             (loss, metrics)
         """
         # K+1 tail buckets (paper A.3; reference core_algos.py:1112-1131):
-        # both tensors hold TRUE log-probs here (student from the full-vocab
-        # gather, teacher from topk_logits - logsumexp in sdpo_train, possibly
+        # both tensors hold full-vocabulary log-probs here (student from the
+        # full-vocab gather, teacher from logits - logsumexp in sdpo_train, possibly
         # geometrically mixed with the reference — the mixture's missing
         # normalizer Z <= 1 lands in the teacher's remainder bucket, keeping
         # it a valid categorical). Append log(1 - sum p) to both and run the

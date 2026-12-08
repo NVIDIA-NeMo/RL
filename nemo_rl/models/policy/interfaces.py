@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict
 
 import ray
 import torch
@@ -49,6 +49,20 @@ class TopkLogitsOutputSpec(TypedDict):
 
     topk_logits: torch.Tensor
     topk_indices: torch.Tensor
+
+
+# Input field that carries the token ids for ``get_logits_at_indices``:
+# [B, S, k] global vocabulary ids, aligned with ``input_ids`` positions.
+LOGIT_INDICES_KEY = "logit_indices"
+
+
+class LogitsAtIndicesOutputSpec(TypedDict):
+    """Per-position logits at caller-given global token indices."""
+
+    logits: torch.Tensor  # [B, S, k]
+    # [B, S] logsumexp over the full vocabulary; logits - logsumexp[..., None]
+    # are log-probabilities. Present when requested.
+    logsumexp: NotRequired[torch.Tensor]
 
 
 class TeacherFullPayloadOutputSpec(TypedDict):

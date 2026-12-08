@@ -22,12 +22,12 @@ a rollout message log.
 from __future__ import annotations
 
 import torch
-
 from sdpo.algorithms.sdpo import (
     _aggregate_loss_metrics,
     _extract_environment_output,
     align_teacher_topk,
     build_sdpo_teacher_data,
+    compute_teacher_targets,
     project_student_topk_to_teacher,
 )
 
@@ -723,3 +723,153 @@ def test_aggregate_loss_metrics_divides_token_averages():
     assert out["sdpo/rollout_is_ratio_mean"] == 1.0
     assert abs(out["hybrid/loss_sdpo"] - 0.3) < 1e-12
     assert "loss" not in out and "sdpo/rollout_is_ratio_mean/den" not in out
+
+
+# ── compute_teacher_targets: which forwards run, and what they are given ─────
+
+
+class _RecordingPolicy:
+    """Policy stub with fixed student, teacher and reference logits."""
+
+    def __init__(self, student_logits, teacher_logits, reference_logits):
+        self.student_logits = student_logits
+        self.teacher_logits = teacher_logits
+        self.reference_logits = reference_logits
+        self.calls = []
+
+    def get_topk_logits(self, data, k, timer=None):
+        is_student = data["input_ids"].shape[1] == self.student_logits.shape[1]
+        self.calls.append("student_topk" if is_student else "teacher_topk")
+        logits = self.student_logits if is_student else self.teacher_logits
+        values, indices = torch.topk(logits, k, dim=-1)
+        return {"topk_logits": values, "topk_indices": indices}
+
+    def _at_indices(self, name, logits, indices, return_logsumexp):
+        self.calls.append((name, return_logsumexp))
+        out = {"logits": torch.gather(logits, -1, indices)}
+        if return_logsumexp:
+            out["logsumexp"] = torch.logsumexp(logits, dim=-1)
+        return out
+
+    def get_logits_at_indices(self, data, indices, timer=None, return_logsumexp=False):
+        return self._at_indices(
+            "teacher_at_indices", self.teacher_logits, indices, return_logsumexp
+        )
+
+    def get_reference_policy_logits_at_indices(
+        self, data, indices, timer=None, return_logsumexp=False
+    ):
+        return self._at_indices(
+            "reference_at_indices", self.reference_logits, indices, return_logsumexp
+        )
+
+
+def _teacher_target_fixture():
+    """One sample: student response at [3, 4, 5], teacher response at [5, 6, 7]."""
+    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+    torch.manual_seed(0)
+    V = 12
+    student_mask = torch.tensor([[0, 0, 0, 1, 1, 1, 0]])
+    teacher_mask = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 0]])
+    train_data = BatchedDataDict(
+        {
+            "input_ids": torch.zeros(1, 7, dtype=torch.long),
+            "input_lengths": torch.tensor([7]),
+            "token_mask": student_mask,
+        }
+    )
+    teacher_data = BatchedDataDict(
+        {
+            "input_ids": torch.zeros(1, 9, dtype=torch.long),
+            "input_lengths": torch.tensor([9]),
+            "token_mask": teacher_mask,
+        }
+    )
+    policy = _RecordingPolicy(
+        student_logits=torch.randn(1, 7, V),
+        teacher_logits=torch.randn(1, 9, V),
+        reference_logits=torch.randn(1, 9, V),
+    )
+    return policy, train_data, teacher_data
+
+
+def _targets(policy, train_data, teacher_data, **overrides):
+    from nemo_rl.utils.timer import Timer
+
+    kwargs = {
+        "topk_source": "student",
+        "topk_logits_k": 3,
+        "tail_buckets": True,
+        "teacher_regularization": "none",
+        "teacher_mix_coef": 0.01,
+        "timer": Timer(),
+    }
+    kwargs.update(overrides)
+    return compute_teacher_targets(policy, train_data, teacher_data, **kwargs)
+
+
+def test_teacher_targets_are_teacher_logprobs_at_the_students_topk():
+    policy, train_data, teacher_data = _teacher_target_fixture()
+
+    values, indices = _targets(policy, train_data, teacher_data)
+
+    assert policy.calls == ["student_topk", ("teacher_at_indices", True)]
+    assert "logit_indices" not in teacher_data
+    # Student logit position 2 predicts the first response token; the teacher
+    # predicts it at its position 4.
+    student_topk = torch.topk(policy.student_logits, 3, dim=-1).indices
+    assert torch.equal(indices[0, 2], student_topk[0, 2])
+    teacher_logprobs = torch.log_softmax(policy.teacher_logits, dim=-1)
+    assert torch.allclose(
+        values[0, 2], teacher_logprobs[0, 4, student_topk[0, 2]], atol=1e-6
+    )
+
+
+def test_trust_region_blends_the_reference_at_the_same_ids():
+    policy, train_data, teacher_data = _teacher_target_fixture()
+
+    values, indices = _targets(
+        policy,
+        train_data,
+        teacher_data,
+        teacher_regularization="trust_region",
+        teacher_mix_coef=0.25,
+    )
+
+    assert policy.calls == [
+        "student_topk",
+        ("teacher_at_indices", True),
+        ("reference_at_indices", True),
+    ]
+    ids = indices[0, 2]
+    teacher = torch.log_softmax(policy.teacher_logits, dim=-1)[0, 4, ids]
+    reference = torch.log_softmax(policy.reference_logits, dim=-1)[0, 4, ids]
+    assert torch.allclose(values[0, 2], 0.75 * reference + 0.25 * teacher, atol=1e-6)
+
+
+def test_legacy_tail_uses_raw_logits_without_logsumexp():
+    policy, train_data, teacher_data = _teacher_target_fixture()
+
+    values, indices = _targets(policy, train_data, teacher_data, tail_buckets=False)
+
+    assert policy.calls == ["student_topk", ("teacher_at_indices", False)]
+    assert torch.equal(values[0, 2], policy.teacher_logits[0, 4, indices[0, 2]])
+
+
+def test_teacher_selected_ids_need_a_second_forward_only_for_tail_buckets():
+    policy, train_data, teacher_data = _teacher_target_fixture()
+    _targets(
+        policy, train_data, teacher_data, topk_source="teacher", tail_buckets=False
+    )
+    assert policy.calls == ["teacher_topk"]
+
+    policy, train_data, teacher_data = _teacher_target_fixture()
+    values, indices = _targets(policy, train_data, teacher_data, topk_source="teacher")
+    assert policy.calls == ["teacher_topk", ("teacher_at_indices", True)]
+    teacher_topk = torch.topk(policy.teacher_logits, 3, dim=-1)
+    assert torch.equal(indices[0, 2], teacher_topk.indices[0, 4])
+    teacher_logprobs = torch.log_softmax(policy.teacher_logits, dim=-1)
+    assert torch.allclose(
+        values[0, 2], teacher_logprobs[0, 4, teacher_topk.indices[0, 4]], atol=1e-6
+    )
