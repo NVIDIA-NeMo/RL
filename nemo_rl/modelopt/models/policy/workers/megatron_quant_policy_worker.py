@@ -680,6 +680,8 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                     "ModelOpt real-quant refit does not support filtered conversion tasks"
                 )
             yield from self._iter_real_quant_refit_params(kv_scales)
+            if include_draft:
+                yield from self._draft_weights_for_refit()
             return
 
         class _FoldedTask:
