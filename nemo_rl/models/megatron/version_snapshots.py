@@ -99,10 +99,14 @@ class VersionSnapshots:
         A version that already has a snapshot (restored from a checkpoint) is compared
         instead: if the current weights differ in any bit, the version is dropped (its batches
         take the IS path) and False is returned.
+
+        The local shards are what the distributed optimizer just stepped, so no all-gather is
+        needed first. Once ``keep_versions`` snapshots are held, the evicted version's pinned
+        host buffers take the new copy: allocating pinned memory every step cost more than the
+        copy itself (about 1.3 s for a 15 GB shard).
         """
         if self._saved_current:
             raise RuntimeError("snapshot() while a version is swapped in.")
-        self.sync()
         shards = self.local_shards()
         if version in self.snapshots:
             same = all(
@@ -112,7 +116,19 @@ class VersionSnapshots:
             if not same:
                 del self.snapshots[version]
             return same
-        self.snapshots[version] = [self._host_copy(shard) for shard in shards]
+        reuse: list[torch.Tensor] | None = None
+        if len(self.snapshots) >= self.keep_versions and version > min(self.snapshots):
+            reuse = self.snapshots.pop(min(self.snapshots))
+            if [(t.shape, t.dtype) for t in reuse] != [(t.shape, t.dtype) for t in shards]:
+                reuse = None
+        if reuse is None:
+            self.snapshots[version] = [self._host_copy(shard) for shard in shards]
+        else:
+            for buffer, shard in zip(reuse, shards, strict=True):
+                buffer.copy_(shard, non_blocking=buffer.is_pinned())
+            if torch.cuda.is_available():
+                torch.cuda.current_stream().synchronize()
+            self.snapshots[version] = reuse
         for old in sorted(self.snapshots)[: -self.keep_versions]:
             del self.snapshots[old]
         return True

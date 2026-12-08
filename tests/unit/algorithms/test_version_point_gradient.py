@@ -871,3 +871,23 @@ def test_held_token_version_passes_switch_directly_and_restore_once(Worker, abor
         assert _bits_equal(model.flat, seen[1])
     assert [b.data_ptr() for b in snapshots._current_buffers] == buffers
     assert _bits_equal(model.flat, current)
+
+
+def test_snapshot_reuses_the_evicted_versions_host_buffers():
+    model = _FlatModel()
+    _set_specials(model.flat)
+    snapshots = _snapshots(model, keep_versions=2)
+    syncs = []
+    snapshots.sync = lambda: syncs.append(1)
+    for version in range(2):
+        snapshots.snapshot(version)
+        with torch.no_grad():
+            model.flat[4:].add_(0.5)
+    evicted = [t.data_ptr() for t in snapshots.snapshots[0]]
+    current = model.flat.clone()
+    snapshots.snapshot(2)
+    assert snapshots.versions() == [1, 2]
+    assert [t.data_ptr() for t in snapshots.snapshots[2]] == evicted
+    assert _bits_equal(torch.cat(snapshots.snapshots[2]), current)
+    # The local shards are current after the optimizer step: no all-gather is needed.
+    assert syncs == []
