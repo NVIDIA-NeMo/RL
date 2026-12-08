@@ -851,7 +851,9 @@ def test_held_token_version_passes_switch_directly_and_restore_once(Worker, abor
     # One all-gather per switch: 0, 1, then current; no extra gather before saving.
     assert syncs == [0, 1, None]
     # Held old version at the end of the passes: finish/abort restores it once.
-    Worker.train_microbatch(worker, {"version": 2}, version_point=2, hold_version_point=True)
+    Worker.train_microbatch(
+        worker, {"version": 2}, version_point=2, hold_version_point=True
+    )
     assert _bits_equal(model.flat, seen[2])
     if abort:
         Worker.abort_train_step(worker)

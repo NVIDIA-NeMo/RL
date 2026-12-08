@@ -3705,7 +3705,9 @@ def validate_version_point_config(master_config: MasterConfig) -> None:
         and megatron.get("gradient_accumulation_fusion")
     ):
         # TE's quantized first-microbatch flag overwrites main_grad on each version pass.
-        problems.append("gradient_accumulation_fusion=false for quantized tokenwise VPG")
+        problems.append(
+            "gradient_accumulation_fusion=false for quantized tokenwise VPG"
+        )
     if async_cfg.max_trajectory_age_steps < 1:
         problems.append("max_trajectory_age_steps >= 1")
     if megatron.get("cuda_graph_impl") not in (None, "none"):

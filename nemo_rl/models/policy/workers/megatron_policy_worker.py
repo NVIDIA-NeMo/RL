@@ -5537,8 +5537,10 @@ class MegatronPolicyWorkerImpl(
     def _hold_version_point(
         self, state: Optional[dict[str, Any]], version: Optional[int]
     ) -> None:
-        """Put ``version`` (None: the current weights) into the param buffers, switching
-        directly from any version already held."""
+        """Put ``version`` (None: the current weights) into the param buffers.
+
+        Switches directly from any version already held.
+        """
         snapshots = self._version_snapshots
         if snapshots is None or snapshots.held_version() == version:
             return
