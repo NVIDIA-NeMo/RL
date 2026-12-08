@@ -80,7 +80,9 @@ class LiLiCorrLayer(nn.Module):
     slot/rank embeddings and the relative-slot bias.
     """
 
-    def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float, rms_norm_eps: float):
+    def __init__(
+        self, hidden_size: int, num_heads: int, mlp_ratio: float, rms_norm_eps: float
+    ):
         """Build the pre-norm attention and MLP sublayers."""
         super().__init__()
         if hidden_size % num_heads != 0:
@@ -88,7 +90,9 @@ class LiLiCorrLayer(nn.Module):
                 f"LiLiCorr hidden_size={hidden_size} must be divisible by num_heads={num_heads}."
             )
         self.attn_norm = _NORM_CLS(hidden_size, eps=rms_norm_eps)
-        self.attn = nn.MultiheadAttention(hidden_size, num_heads, batch_first=True, dropout=0.0)
+        self.attn = nn.MultiheadAttention(
+            hidden_size, num_heads, batch_first=True, dropout=0.0
+        )
         self.mlp_norm = _NORM_CLS(hidden_size, eps=rms_norm_eps)
         self.mlp = nn.Sequential(
             nn.Linear(hidden_size, int(hidden_size * mlp_ratio)),
@@ -96,7 +100,9 @@ class LiLiCorrLayer(nn.Module):
             nn.Linear(int(hidden_size * mlp_ratio), hidden_size),
         )
 
-    def forward(self, hidden_states: torch.Tensor, attention_bias: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, attention_bias: torch.Tensor
+    ) -> torch.Tensor:
         """Pre-norm attention with an additive bias, then the MLP."""
         attn_input = self.attn_norm(hidden_states)
         if attn_input.shape[0] == 0:
@@ -110,7 +116,11 @@ class LiLiCorrLayer(nn.Module):
             attn_output = attn_input + 0.0 * tie
         else:
             attn_output, _ = self.attn(
-                attn_input, attn_input, attn_input, attn_mask=attention_bias, need_weights=False
+                attn_input,
+                attn_input,
+                attn_input,
+                attn_mask=attention_bias,
+                need_weights=False,
             )
         hidden_states = hidden_states + attn_output
         return hidden_states + self.mlp(self.mlp_norm(hidden_states))
@@ -150,15 +160,21 @@ class LiLiCorrHead(nn.Module):
         if block_size < 2:
             raise ValueError(f"LiLiCorr block_size must be >= 2, got {block_size}.")
         if candidate_topk < 1:
-            raise ValueError(f"LiLiCorr candidate_topk must be >= 1, got {candidate_topk}.")
+            raise ValueError(
+                f"LiLiCorr candidate_topk must be >= 1, got {candidate_topk}."
+            )
         if num_layers <= 0:
             raise ValueError(f"LiLiCorr num_layers must be positive, got {num_layers}.")
         if factor_dim <= 0:
             raise ValueError(f"LiLiCorr factor_dim must be positive, got {factor_dim}.")
         if not 0.0 < vector_eps < 0.5:
-            raise ValueError(f"LiLiCorr vector_eps must be in (0, 0.5), got {vector_eps}.")
+            raise ValueError(
+                f"LiLiCorr vector_eps must be in (0, 0.5), got {vector_eps}."
+            )
         if logit_scale <= 0.0:
-            raise ValueError(f"LiLiCorr logit_scale must be positive, got {logit_scale}.")
+            raise ValueError(
+                f"LiLiCorr logit_scale must be positive, got {logit_scale}."
+            )
 
         self.block_size = int(block_size)
         self.num_candidate_slots = self.block_size - 1
@@ -188,8 +204,12 @@ class LiLiCorrHead(nn.Module):
         )
         # Rank-ordered, so its first `topk` rows are exactly the rows that apply to
         # ranks 0..topk-1. That is what lets a head trained at K serve any k <= K.
-        self.rank_embedding = nn.Parameter(torch.zeros(1, 1, 1, self.candidate_topk, hidden_size))
-        self.relative_slot_bias = nn.Parameter(torch.zeros(num_heads, 2 * self.block_size - 1))
+        self.rank_embedding = nn.Parameter(
+            torch.zeros(1, 1, 1, self.candidate_topk, hidden_size)
+        )
+        self.relative_slot_bias = nn.Parameter(
+            torch.zeros(num_heads, 2 * self.block_size - 1)
+        )
         self.same_slot_bias = nn.Parameter(torch.zeros(num_heads))
         # The anchor is a row of the target hidden state, hence model_hidden_size
         # wide. One row has no sequence to position, so it carries no position
@@ -240,7 +260,10 @@ class LiLiCorrHead(nn.Module):
         may become, since a cosine in ``[-1, 1]`` is too flat to commit on. fp32 because
         the decode's argmax runs on these values.
         """
-        return self.logit_scale * start_scores.float(), self.logit_scale * pair_scores.float()
+        return (
+            self.logit_scale * start_scores.float(),
+            self.logit_scale * pair_scores.float(),
+        )
 
     def _attention_bias(
         self, batch_blocks: int, *, device: torch.device, dtype: torch.dtype, topk: int
@@ -275,9 +298,9 @@ class LiLiCorrHead(nn.Module):
         # coincides with rel == 0, which relative_slot_bias already covers, but it carries
         # its own learned scalar per head.
         same_slot = slot_ids.view(-1, 1) == slot_ids.view(1, -1)
-        bias = bias + same_slot.unsqueeze(0).to(dtype=bias.dtype) * self.same_slot_bias.view(
-            -1, 1, 1
-        )
+        bias = bias + same_slot.unsqueeze(0).to(
+            dtype=bias.dtype
+        ) * self.same_slot_bias.view(-1, 1, 1)
         bias = bias.to(device=device, dtype=dtype)
         # [batch_blocks * num_heads, S, S] is the layout nn.MultiheadAttention wants.
         return (
@@ -391,10 +414,14 @@ class LiLiCorrHead(nn.Module):
             ).expand_as(log_probs)
         is_top1 = torch.zeros_like(log_probs)
         is_top1[..., 0] = 1.0
-        features = torch.stack([log_probs, probs, logprob_gap, rank_frac, is_top1], dim=-1)
+        features = torch.stack(
+            [log_probs, probs, logprob_gap, rank_frac, is_top1], dim=-1
+        )
 
         hidden_states = token_states + pass_states
-        hidden_states = hidden_states + self.feature_mlp(features.to(dtype=token_states.dtype))
+        hidden_states = hidden_states + self.feature_mlp(
+            features.to(dtype=token_states.dtype)
+        )
         hidden_states = hidden_states + self.slot_embedding.to(
             device=token_states.device, dtype=token_states.dtype
         )
@@ -406,10 +433,16 @@ class LiLiCorrHead(nn.Module):
         )
 
         anchor_state = self._project_anchor(
-            anchor_hidden=anchor_hidden, anchor_valid=anchor_valid, bsz=bsz, n_blocks=n_blocks
+            anchor_hidden=anchor_hidden,
+            anchor_valid=anchor_valid,
+            bsz=bsz,
+            n_blocks=n_blocks,
         )
         attention_bias = self._attention_bias(
-            bsz * n_blocks, device=hidden_states.device, dtype=hidden_states.dtype, topk=topk
+            bsz * n_blocks,
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+            topk=topk,
         )
         for layer in self.layers:
             hidden_states = layer(hidden_states, attention_bias=attention_bias)
@@ -418,9 +451,13 @@ class LiLiCorrHead(nn.Module):
         hidden_states = self.output_norm(hidden_states).reshape(
             bsz, n_blocks, n_slots, topk, self.hidden_size
         )
-        anchor_state = self.anchor_norm(anchor_state).reshape(bsz, n_blocks, self.hidden_size)
+        anchor_state = self.anchor_norm(anchor_state).reshape(
+            bsz, n_blocks, self.hidden_size
+        )
 
-        anchor_for_candidate = anchor_state[:, :, None, None, :].expand_as(hidden_states)
+        anchor_for_candidate = anchor_state[:, :, None, None, :].expand_as(
+            hidden_states
+        )
         factor_hidden = F.silu(
             self.factor_input_proj(
                 torch.cat(
@@ -440,10 +477,12 @@ class LiLiCorrHead(nn.Module):
         # near-uniform operating point instead of saturating there.
         out_vec = F.normalize(self.out_head(factor_hidden), dim=-1, eps=self.vector_eps)
         in_vec = F.normalize(self.in_head(factor_hidden), dim=-1, eps=self.vector_eps)
-        anchor_out = F.normalize(self.anchor_out_head(anchor_state), dim=-1, eps=self.vector_eps)
+        anchor_out = F.normalize(
+            self.anchor_out_head(anchor_state), dim=-1, eps=self.vector_eps
+        )
 
         start_scores = (anchor_out[:, :, None, :] * in_vec[:, :, 0, :, :]).sum(dim=-1)
-        pair_scores = (out_vec[:, :, :-1, :, None, :] * in_vec[:, :, 1:, None, :, :]).sum(dim=-1)
+        pair_scores = (
+            out_vec[:, :, :-1, :, None, :] * in_vec[:, :, 1:, None, :, :]
+        ).sum(dim=-1)
         return start_scores, pair_scores
-
-

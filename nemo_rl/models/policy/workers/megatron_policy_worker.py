@@ -1753,9 +1753,11 @@ class MegatronPolicyWorkerImpl(
                             )
                         )
                     else:
-                        draft_normalization_counts = draft_provider.normalization_counts(
-                            batch,
-                            optimizer_step=int(self.scheduler.num_steps),
+                        draft_normalization_counts = (
+                            draft_provider.normalization_counts(
+                                batch,
+                                optimizer_step=int(self.scheduler.num_steps),
+                            )
                         )
                         if draft_normalization_counts is not None:
                             draft_normalization_counts = (
@@ -2616,7 +2618,6 @@ class MegatronPolicyWorkerImpl(
         return result
 
     def _finish_train_step_body(self, state: dict[str, Any]) -> dict[str, Any]:
-
         # Policy rows are replicated across CP, while draft windows are owned by
         # exactly one CP rank. Reduce their denominators over the corresponding
         # replica groups without multiplying either count.

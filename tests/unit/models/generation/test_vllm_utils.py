@@ -1130,7 +1130,6 @@ def test_compute_spec_decode_metrics():
     assert math.isclose(metrics["vllm/spec_acceptance_rate"], 0.8, rel_tol=1e-6)
 
 
-
 def test_compute_spec_decode_metrics_empty_window_omits_ratios():
     """A window with no drafts reports counts but no acceptance ratios."""
     counters = {
@@ -1148,6 +1147,7 @@ def test_compute_spec_decode_metrics_empty_window_omits_ratios():
     assert "vllm/spec_acceptance_length" not in metrics
     assert "vllm/spec_acceptance_rate" not in metrics
     assert "vllm/spec_acceptance_rate-pos-0" not in metrics
+
 
 def _engine_snapshot(
     prompt_tokens: float,

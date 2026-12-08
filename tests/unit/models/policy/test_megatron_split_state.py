@@ -980,7 +980,9 @@ class TestFinish:
         assert len(reduce_calls) == 3
         policy_counts = reduce_calls[0].args[0]
         draft_counts = reduce_calls[1].args[0]
-        assert torch.equal(policy_counts, policy_counts.new_tensor([8.0, 2048.0, policy_count]))
+        assert torch.equal(
+            policy_counts, policy_counts.new_tensor([8.0, 2048.0, policy_count])
+        )
         assert torch.equal(draft_counts, draft_counts.new_tensor([1024.0]))
         dp_group_calls = mock_module_symbols[
             "pstate"
@@ -1158,7 +1160,9 @@ class TestFinish:
         assert len(reduce_calls) == 3
         policy_counts = reduce_calls[0].args[0]
         draft_counts = reduce_calls[1].args[0]
-        assert torch.equal(policy_counts, policy_counts.new_tensor([16.0, 4096.0, 4096.0]))
+        assert torch.equal(
+            policy_counts, policy_counts.new_tensor([16.0, 4096.0, 4096.0])
+        )
         assert torch.equal(draft_counts, draft_counts.new_tensor([20.0]))
         assert draft_param.main_grad.item() == pytest.approx(614.4)
         metrics = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]

@@ -14,8 +14,8 @@
 
 from __future__ import annotations
 
-import os
 import json
+import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
