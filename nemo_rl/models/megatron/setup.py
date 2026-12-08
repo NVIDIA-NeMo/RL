@@ -1005,7 +1005,12 @@ def validate_megatron_config(megatron_cfg: Any, config: Mapping[str, Any]) -> No
         megatron_cfg.model.moe_hybridep_pad_uneven_dispatch_inputs = False
 
 
-_BUILDER_CKPT_NUMERIC_FIELDS = ("layernorm_epsilon", "rotary_base", "rotary_percent")
+_BUILDER_CKPT_NUMERIC_FIELDS = (
+    "layernorm_epsilon",
+    "rotary_base",
+    "rotary_percent",
+    "qk_layernorm",
+)
 _MISSING = object()
 
 

@@ -4255,6 +4255,7 @@ class TestSetupModelConfig:
         model_cfg.layernorm_epsilon = 1e-5
         model_cfg.rotary_base = 10000
         model_cfg.rotary_percent = 1.0
+        model_cfg.qk_layernorm = False
         return model_cfg
 
     @staticmethod
@@ -4274,6 +4275,7 @@ class TestSetupModelConfig:
         iter_dir: Path,
         *,
         layernorm_epsilon: float = 1e-5,
+        qk_layernorm: bool = False,
         **model_kwargs: Any,
     ) -> None:
         """Write a serialized builder-format BridgeGPTModelConfig run_config.yaml."""
@@ -4289,6 +4291,7 @@ class TestSetupModelConfig:
                 hidden_size=16,
                 num_attention_heads=2,
                 layernorm_epsilon=layernorm_epsilon,
+                qk_layernorm=qk_layernorm,
             ),
             vocab_size=128,
             **model_kwargs,
@@ -4967,6 +4970,147 @@ class TestSetupModelConfig:
                 hf_model_name="test-model",
                 pretrained_path=str(tmp_path),
             )
+
+    def test_megatron_bridge_builder_checkpoint_warns_on_qk_layernorm_mismatch(
+        self, tmp_path, request
+    ):
+        """Builder checkpoints with qk_layernorm=True warn when rebuilt provider has False, and stay quiet with model_overrides."""
+        from megatron.bridge.models.gpt_provider import GPTModelProvider
+
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        self._write_builder_run_config(tmp_path, qk_layernorm=True)
+
+        def make_provider():
+            return GPTModelProvider(
+                num_layers=2,
+                hidden_size=16,
+                num_attention_heads=2,
+                vocab_size=128,
+            )
+
+        mock_bridge = MagicMock()
+        mock_bridge.to_megatron_provider.side_effect = (
+            lambda load_weights=False: make_provider()
+        )
+        base_ckpt = {"format": "megatron_bridge", "path": str(tmp_path)}
+
+        with (
+            patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            pytest.warns(
+                UserWarning,
+                match=r"qk_layernorm: checkpoint=True, policy=False",
+            ),
+        ):
+            mock_ab.from_hf_config.return_value = mock_bridge
+            setup_model_config(
+                {"pretrained_checkpoint": base_ckpt, "megatron_cfg": {}},
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        with (
+            patch("nemo_rl.models.megatron.setup.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab,
+            warnings.catch_warnings(),
+        ):
+            warnings.filterwarnings(
+                "error", message="Builder checkpoint config", category=UserWarning
+            )
+            mock_ab.from_hf_config.return_value = mock_bridge
+            _, merged_model_cfg = setup_model_config(
+                {
+                    "pretrained_checkpoint": base_ckpt,
+                    "megatron_cfg": {"model_overrides": {"qk_layernorm": True}},
+                },
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        assert merged_model_cfg.qk_layernorm is True
+
+    @pytest.mark.parametrize(
+        ("hf_config_cls", "extra_hf_kwargs", "expected_qk_layernorm"),
+        [
+            ("LlamaConfig", {"architectures": ["LlamaForCausalLM"]}, False),
+            (
+                "Qwen3Config",
+                {"architectures": ["Qwen3ForCausalLM"], "head_dim": 8},
+                True,
+            ),
+        ],
+    )
+    def test_megatron_bridge_builder_checkpoint_quiet_on_plain_hf_conversion(
+        self,
+        tmp_path,
+        request,
+        hf_config_cls,
+        extra_hf_kwargs,
+        expected_qk_layernorm,
+    ):
+        """Plain HF-to-builder conversions stay quiet when rebuilt through the same model bridge."""
+        import transformers
+        from megatron.bridge import AutoBridge
+        from megatron.bridge.training.config import ConfigContainer
+
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+        cfg_cls = getattr(transformers, hf_config_cls)
+        hf_cfg = cfg_cls(
+            num_hidden_layers=2,
+            hidden_size=16,
+            intermediate_size=32,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            vocab_size=128,
+            **extra_hf_kwargs,
+        )
+        builder_cfg = AutoBridge.from_hf_config(hf_cfg).get_model_config()
+        ConfigContainer(
+            model=builder_cfg,
+            train=None,
+            optimizer=None,
+            scheduler=None,
+            dataset=None,
+            logger=None,
+            tokenizer=None,
+            checkpoint=None,
+        ).to_yaml(str(tmp_path / "run_config.yaml"))
+
+        config = {
+            "pretrained_checkpoint": {
+                "format": "megatron_bridge",
+                "path": str(tmp_path),
+            },
+            "megatron_cfg": {},
+        }
+
+        with (
+            patch(
+                "nemo_rl.models.megatron.setup.AutoConfig.from_pretrained",
+                return_value=hf_cfg,
+            ),
+            warnings.catch_warnings(),
+        ):
+            warnings.filterwarnings(
+                "error", message="Builder checkpoint config", category=UserWarning
+            )
+            _, returned_model_cfg = setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path=str(tmp_path),
+            )
+
+        assert returned_model_cfg.qk_layernorm is expected_qk_layernorm
 
     def test_megatron_bridge_unrecognized_model_config_raises_type_error(
         self, tmp_path, request
