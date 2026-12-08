@@ -384,6 +384,7 @@ async def start_capture(
         prompt_token_ids,
         admission=admission,
         prefix_token_ids=plan.begin_call_prefix_token_ids,
+        rewritten_history=plan.rewritten_history,
         media=media,
         generation_cut=None if restored is None else restored.saved,
         generation_cut_routed_experts=(

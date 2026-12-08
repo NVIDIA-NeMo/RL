@@ -19,16 +19,16 @@ engine's sampled token IDs and log-probabilities come back in the response, so
 the output matches what the engine would return to a direct ``generate_async``.
 """
 
-import asyncio
-import json
-import logging
 from typing import Any, Optional
 
-import aiohttp
 import torch
 
 from nemo_rl.data.multimodal_utils import VLLM_PROMPT_KEYS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.generation.dynamo.rollout_client import (
+    format_error,
+    post_json_with_retries,
+)
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationOutputSpec,
@@ -36,77 +36,8 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
 
-LOGGER = logging.getLogger(__name__)
-
-_HTTP_MAX_ATTEMPTS = 3
-_HTTP_RETRY_DELAY_S = 1.0
-_RETRYABLE_HTTP_STATUS_CODES = {408, 429}
-# The frontend caps the stop strings of one request.
+# The frontend refuses more stop strings per request (Dynamo MAX_STOP_SEQUENCES).
 _MAX_STOP_STRINGS = 32
-
-
-def _decode_json_object(body: bytes) -> dict[str, Any]:
-    try:
-        decoded = json.loads(body)
-    except json.JSONDecodeError:
-        return {
-            "status": "error",
-            "json_decode_error": True,
-            "raw": body.decode("utf-8", "replace"),
-        }
-    if not isinstance(decoded, dict):
-        return {"status": "error", "raw": repr(decoded)}
-    return decoded
-
-
-async def async_http_post_json(
-    url: str, payload: dict[str, Any], timeout_s: Optional[float]
-) -> dict[str, Any]:
-    """POST JSON without blocking the rollout actor's event loop.
-
-    Returns the decoded object, or an error object with ``status: error`` and
-    one of ``http_status``, ``transport_error`` or ``json_decode_error``.
-    """
-    timeout = aiohttp.ClientTimeout(total=timeout_s)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload) as response:
-                body = await response.read()
-                if response.status >= 400:
-                    return {
-                        "status": "error",
-                        "http_status": response.status,
-                        "raw": body.decode("utf-8", "replace"),
-                    }
-    except (aiohttp.ClientError, TimeoutError) as error:
-        return {
-            "status": "error",
-            "transport_error": f"{type(error).__name__}: {error}",
-        }
-    return _decode_json_object(body)
-
-
-def format_error(response: dict[str, Any]) -> str:
-    """Format an error object returned by :func:`async_http_post_json`."""
-    if "http_status" in response:
-        return f"HTTP {response['http_status']}: {response.get('raw', '')}"
-    if "transport_error" in response:
-        return str(response["transport_error"])
-    if "raw" in response:
-        return str(response["raw"])
-    return str(response)
-
-
-def is_retryable(response: Any) -> bool:
-    """Whether an error object represents a transient failure."""
-    if not isinstance(response, dict):
-        return False
-    if "transport_error" in response or response.get("json_decode_error") is True:
-        return True
-    status = response.get("http_status")
-    return isinstance(status, int) and (
-        status in _RETRYABLE_HTTP_STATUS_CODES or 500 <= status < 600
-    )
 
 
 def parse_completion_response(
@@ -180,20 +111,10 @@ def parse_completion_response(
 async def post_completion(
     url: str, payload: dict[str, Any], timeout_s: Optional[float]
 ) -> tuple[list[int], list[float], bool]:
-    """POST one completion, retrying transient failures a few times."""
-    response: dict[str, Any] = {}
-    for attempt in range(1, _HTTP_MAX_ATTEMPTS + 1):
-        response = await async_http_post_json(url, payload, timeout_s)
-        if not is_retryable(response) or attempt == _HTTP_MAX_ATTEMPTS:
-            break
-        LOGGER.warning(
-            "Dynamo completion attempt %d/%d failed; retrying in %.1fs: %s",
-            attempt,
-            _HTTP_MAX_ATTEMPTS,
-            _HTTP_RETRY_DELAY_S,
-            format_error(response),
-        )
-        await asyncio.sleep(_HTTP_RETRY_DELAY_S)
+    """POST one completion, retrying transient failures; parse the sampled tokens."""
+    response = await post_json_with_retries(
+        url, payload, timeout_s, request_kind="completion"
+    )
     return parse_completion_response(response, request_url=url)
 
 

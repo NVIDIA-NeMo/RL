@@ -201,6 +201,7 @@ class VllmRenderer:
             admission=rendered.admission,
             serving_admission=rendered.serving_admission,
             verify_retained_media=rendered.verify_retained_media,
+            rewritten_history=rendered.rewritten_history,
             has_media=bool(rendered.engine_prompt.get("mm_kwargs")),
             request=chat.model_dump(mode="json", exclude={"messages"}),
             request_max_tokens=rendered.request_max_tokens,

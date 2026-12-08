@@ -266,9 +266,9 @@ the fleet standing in for one dedicated engine:
   decode use different tensor-parallel sizes, because each engine reports its
   layout at its own ranks in the group. Like the aggregated native refit, it
   needs `async_rl.generation_fleet_health.refit_timeout_s: null`.
-- Shutdown stops decode engines first, confirms their termination to every
-  prefill coordinator so pinned blocks are released, then stops prefill, then
-  the frontend, NATS and etcd.
+- Shutdown stops every engine at once, then the frontend, NATS and etcd. No
+  role order is needed: stopping a prefill engine releases the KV blocks it
+  keeps for decode.
 
 Limits:
 
@@ -278,8 +278,9 @@ Limits:
 - NeMo-Gym through the frontend needs a Megatron-LM with `ChatRenderer` (NVIDIA/Megatron-LM#9579). The Megatron-LM pinned through Megatron-Bridge does not have it yet; the render workers fail to start until that pin is bumped.
 - Token capture (`token_capture.enabled`) reads each call's prefix from TQ in the frontend and stages the call on the decode engine that generated it, from that engine's rank zero. The engines get none of Megatron-LM's engine-side capture hooks (prompt preparer, payload stager), so no call carries `offload_params`; prefill engines open no TQ client. Text capture only: no media, no sampler top-k (`top_logprobs`), and no generation cuts (`rollout_recovery.target_level: prefix`).
 - A NeMo-Gym call's omitted `temperature`, `top_p` or `top_k` takes `policy.generation`'s, as Megatron-LM's endpoint does; a call that sets them keeps its own. Calls that ask for `top_logprobs` are refused.
-- Text prompts only (`policy.is_vlm` false); no router replay.
-- Each engine fits on one node; `refit_transport` must be null or `mcore`
+- Text prompts only (`policy.is_vlm` false); no router replay; no
+  `policy.quant_cfg`; no `policy.generation.ignore_eos`.
+- `refit_transport` must be null or `mcore`
   (with `refit_backend` `nccl` or `gloo`);
   `recompute_kv_cache_after_weight_updates` must be false (the engines keep
   their caches, mode `persist`); setup rejects these otherwise.
@@ -287,15 +288,14 @@ Limits:
   (`storage_unit_placement: all` or `[inference]`): the engines reserve those
   GPUs through their own clusters. Place them on `train`.
 - The Megatron environment needs the `nixl` package for the KV handoff and a
-  Megatron-LM with the Dynamo integration
-  (`megatron/inference/integrations/dynamo`). etcd and nats-server are looked
-  up in `NEMO_RL_DYNAMO_BIN_DIR` when it is set (only there); otherwise on
-  `PATH`, then in the image's Dynamo virtual environment.
+  Megatron-LM whose `InferenceConfig` has `disaggregation_role`. etcd and
+  nats-server come from `NEMO_RL_DYNAMO_BIN_DIR` when it is set, else from
+  `PATH`.
 
 The functional test is
 `tests/functional/grpo_dynamo_pd_megatron_single_controller.sh` (three GPUs:
 trainer, prefill, decode). It is not in the L1 Dynamo suite until the pinned
-Megatron-LM includes the Dynamo integration.
+Megatron-LM's `InferenceConfig` has `disaggregation_role`.
 
 ## Migrating from `backend: dynamo`
 

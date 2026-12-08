@@ -275,6 +275,7 @@ def test_the_chat_engine_routes_a_megatron_gym_call_with_its_plan(modules):
             admission=None,
             serving_admission=None,
             verify_retained_media=False,
+            rewritten_history=False,
             multimodal=None,
             request={"model": "model", "max_tokens": 20},
             request_max_tokens=20,
@@ -367,6 +368,7 @@ def _gym_request(modules, *, chat=None, admission=None, prefix_len=None):
                     "admission": admission,
                     "serving_admission": admission,
                     "verify_retained_media": False,
+                    "rewritten_history": False,
                 },
                 "request": chat
                 or {"model": "m", "temperature": 0.7, "top_p": 0.9, "top_k": -1},

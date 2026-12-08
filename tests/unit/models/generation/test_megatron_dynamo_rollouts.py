@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.generation.dynamo import rollout_client
 from nemo_rl.models.generation.megatron import dynamo_rollouts as rollouts
 
 pytestmark = pytest.mark.mcore
@@ -75,7 +76,7 @@ def test_generation_posts_token_ids_and_rebuilds_the_sample(monkeypatch) -> None
         requests.append((url, payload, timeout_s))
         return _completion_response([8, 9])
 
-    monkeypatch.setattr(rollouts, "async_http_post_json", fake_post)
+    monkeypatch.setattr(rollout_client, "_post_json", fake_post)
     output = asyncio.run(
         rollouts.generate_through_frontend(
             _cfg(),
@@ -119,7 +120,7 @@ def test_multimodal_prompt_columns_are_rejected(monkeypatch, prompt_key) -> None
     async def fake_post(*args):
         raise AssertionError("Multimodal prompts must not reach HTTP")
 
-    monkeypatch.setattr(rollouts, "async_http_post_json", fake_post)
+    monkeypatch.setattr(rollout_client, "_post_json", fake_post)
     data = _data()
     data[prompt_key] = ["prompt" if prompt_key == "vllm_content" else {"image": "img"}]
     with pytest.raises(NotImplementedError, match="token-ID prompts only"):
@@ -171,28 +172,12 @@ def test_completion_parser_accepts_an_empty_completion() -> None:
 
 
 @pytest.mark.parametrize(
-    ("response", "expected"),
-    [
-        ({"http_status": 408}, True),
-        ({"http_status": 429}, True),
-        ({"http_status": 503}, True),
-        ({"transport_error": "refused"}, True),
-        ({"json_decode_error": True}, True),
-        ({"http_status": 400}, False),
-        ({"http_status": 404}, False),
-        ("not a dict", False),
-    ],
-)
-def test_completion_retry_predicate(response, expected) -> None:
-    assert rollouts.is_retryable(response) is expected
-
-
-@pytest.mark.parametrize(
     ("statuses", "token_ids", "error", "attempts"),
     [
         pytest.param([503, None], [8], None, 2, id="recovers"),
         pytest.param([400], None, "HTTP 400", 1, id="nonretryable"),
         pytest.param([503, 503, 503], None, "HTTP 503", 3, id="exhausted"),
+        pytest.param(["timeout"], None, "request_timeout_s", 1, id="timeout_final"),
     ],
 )
 def test_completion_retries_transient_failures(
@@ -201,6 +186,8 @@ def test_completion_retries_transient_failures(
     responses = iter(
         _completion_response([8])
         if status is None
+        else {"status": "error", "timeout_error": "timed out"}
+        if status == "timeout"
         else {"status": "error", "http_status": status}
         for status in statuses
     )
@@ -213,8 +200,8 @@ def test_completion_retries_transient_failures(
     async def no_sleep(_):
         return None
 
-    monkeypatch.setattr(rollouts, "async_http_post_json", fake_post)
-    monkeypatch.setattr(rollouts.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(rollout_client, "_post_json", fake_post)
+    monkeypatch.setattr(rollout_client.asyncio, "sleep", no_sleep)
     if error is None:
         assert asyncio.run(rollouts.post_completion(_URL, {}, None))[0] == token_ids
     else:

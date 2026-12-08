@@ -43,6 +43,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 from nemo_rl.data_plane.interfaces import storage_unit_placement
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, _get_node_ip_local
+from nemo_rl.experience.failures import GenerationUnavailable
 from nemo_rl.models.generation.disagg_layout import ROLES, Role
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.dynamo.managed_runtime import (
@@ -487,6 +488,12 @@ class MegatronDynamoGeneration(GenerationInterface):
                 "needs mcore_generation_config.expose_http_server=true: the "
                 "Dynamo frontend serves NeMo-Gym's chat calls only when it is set."
             )
+        if policy_config["generation"].get("ignore_eos"):
+            raise ValueError(
+                "policy.generation.ignore_eos must be false with "
+                "policy.generation.dynamo=true: the Dynamo frontend's ignore_eos "
+                "also drops stop strings, unlike the direct Megatron path."
+            )
         if policy_config.get("is_vlm"):
             raise ValueError(
                 "policy.is_vlm=true is not supported with policy.generation.dynamo="
@@ -501,10 +508,8 @@ class MegatronDynamoGeneration(GenerationInterface):
         dp_config = master_config.data_plane
         placement = storage_unit_placement(dp_config)
         if placement is not None and (placement == "all" or "inference" in placement):
-            # Planning storage units materializes the named clusters' placement
-            # groups. The engines run on their own per-engine clusters, so a
-            # materialized inference cluster would book their GPUs a second
-            # time and the engines could never start.
+            # The engines own the inference GPUs through per-engine clusters;
+            # planning the inference cluster would book them a second time.
             raise ValueError(
                 f"data_plane.{dp_config['backend']}.storage_unit_placement="
                 f"{placement!r} must not include the 'inference' cluster with "
@@ -1270,17 +1275,21 @@ class MegatronDynamoGeneration(GenerationInterface):
     async def generate_async(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
-        """Post the batch to a frontend, one request per prompt; yield the assembled batch."""
+        """Post the one prompt to a frontend and yield its output (the SingleController sends one prompt per call)."""
         if len(data["input_ids"]) == 0:
             return
-        output = await generate_through_frontend(
-            self.cfg,
-            # Every frontend routes to the whole fleet; spread the batches.
-            frontend_url=random.choice(self._dynamo_frontend_urls),
-            data=data,
-            greedy=greedy,
-            request_timeout_s=self._dynamo_cfg.request_timeout_s,
-        )
+        try:
+            output = await generate_through_frontend(
+                self.cfg,
+                # Every frontend routes to the whole fleet; spread the batches.
+                frontend_url=random.choice(self._dynamo_frontend_urls),
+                data=data,
+                greedy=greedy,
+                request_timeout_s=self._dynamo_cfg.request_timeout_s,
+            )
+        except RuntimeError as error:
+            # Frontend/transport failures are infrastructure, not a bad prompt.
+            raise GenerationUnavailable(str(error)) from error
         output["gen_leader_worker_idx"] = [0]
         yield 0, output
 

@@ -2029,6 +2029,32 @@ def test_rank_offsets_continue_across_replicas(env):
     assert offsets[1:] == ends[:-1] and ends[-1] == 8 + 16
 
 
+def test_frontend_failure_is_generation_unavailable(env, monkeypatch):
+    from nemo_rl.experience.failures import GenerationUnavailable
+    from nemo_rl.models.generation.dynamo import rollout_client
+
+    generation = env.started(generation_config=_serving_config())
+
+    async def fake_post(url, payload, timeout_s):
+        return {"status": "error", "http_status": 503}
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(rollout_client, "_post_json", fake_post)
+    monkeypatch.setattr(rollout_client.asyncio, "sleep", no_sleep)
+    data = BatchedDataDict(
+        {"input_ids": torch.tensor([[1, 2, 3]]), "input_lengths": torch.tensor([3])}
+    )
+
+    async def collect():
+        return [item async for item in generation.generate_async(data)]
+
+    # Retried transport failures are infrastructure, not a bad prompt.
+    with pytest.raises(GenerationUnavailable, match="HTTP 503"):
+        asyncio.run(collect())
+
+
 def test_refit_membership_must_be_every_engine(env):
     generation = env.started()
     generation.set_refit_membership(
@@ -2062,9 +2088,9 @@ def test_rollouts_go_through_the_frontend(env, monkeypatch):
             "nvext": {"completion_token_ids": [8]},
         }
 
-    from nemo_rl.models.generation.megatron import dynamo_rollouts
+    from nemo_rl.models.generation.dynamo import rollout_client
 
-    monkeypatch.setattr(dynamo_rollouts, "async_http_post_json", fake_post)
+    monkeypatch.setattr(rollout_client, "_post_json", fake_post)
     data = BatchedDataDict(
         {"input_ids": torch.tensor([[1, 2, 3, 0]]), "input_lengths": torch.tensor([3])}
     )
@@ -2210,6 +2236,33 @@ def test_validate_settings(settings, match) -> None:
     else:
         with pytest.raises((ValueError, NotImplementedError), match=match):
             MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("set_key", "match"),
+    [
+        pytest.param(
+            lambda policy: policy["generation"].update(ignore_eos=True),
+            "ignore_eos must be false",
+            id="ignore_eos",
+        ),
+        pytest.param(
+            lambda policy: policy.update(router_replay={"enabled": True}),
+            "router_replay.enabled must be false",
+            id="router_replay",
+        ),
+        pytest.param(
+            lambda policy: policy.update(quant_cfg={}),
+            "quant_cfg must be unset",
+            id="quant_cfg",
+        ),
+    ],
+)
+def test_validate_settings_refuses_policy_features(set_key, match) -> None:
+    master_config = _master_config()
+    set_key(master_config.policy)
+    with pytest.raises(ValueError, match=match):
+        MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("token_capture", [False, True])
