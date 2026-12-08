@@ -134,6 +134,9 @@ def _make_policy(
     if packed:
         config["train_global_batch_size"] = 8
         config["make_sequence_length_divisible_by"] = 1
+        # SGD lets the parameter delta reflect the gradient directly. A first
+        # Adam update amplifies even small BF16 rounding around zero.
+        config["optimizer"] = {"name": "torch.optim.SGD", "kwargs": {"lr": 0.05}}
         config["sequence_packing"] = {
             "enabled": True,
             "train_mb_tokens": 64,
@@ -534,8 +537,8 @@ def test_packed_streaming_matches_full_batch(tiny_fp32_model_path) -> None:
     ):
         for name in initial:
             torch.testing.assert_close(
-                streaming_rank[name] - initial[name],
-                full_rank[name] - initial[name],
+                streaming_rank[name].float() - initial[name].float(),
+                full_rank[name].float() - initial[name].float(),
                 atol=2e-6,
                 rtol=2e-2,
                 msg=f"Packed optimizer update differs for {name}",

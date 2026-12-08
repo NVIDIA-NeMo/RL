@@ -84,6 +84,7 @@ from nemo_rl.models.automodel.train import (
     TopkLogitsPostProcessor,
     aggregate_training_statistics,
     automodel_forward_backward,
+    configure_qwen35_packed_attention,
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
@@ -739,11 +740,12 @@ class AutomodelPolicyWorkerImpl(
             module for module in self.model.modules() if isinstance(module, Gate)
         )
 
-    def validate_packed_moe_gates(self) -> None:
-        """Check the loaded routers before the initial rollout."""
+    def configure_sequence_packing(self) -> None:
+        """Check the loaded routers and configure model-specific packed attention."""
         _validate_packed_moe_gates(
             module for module in self.model.modules() if isinstance(module, Gate)
         )
+        configure_qwen35_packed_attention(self.model)
 
     def _update_moe_gate_bias_if_supported(self) -> None:
         """Update the non-gradient MoE routing bias after the optimizer step."""
