@@ -415,7 +415,7 @@ def test_pre_rendered_prompt_is_not_chat_templated_twice():
 
 
 def test_raw_prompt_still_goes_through_chat_template():
-    # livecodebench_processor stores the raw problem text as content.
+    # A processor may store the raw problem text as content.
     tok = _ChatMLStubTokenizer()
     logs = [
         _make_msg_log("What is 2+2?", "five"),

@@ -293,7 +293,7 @@ data:
 env:
   livecodebench:
     num_workers: 16
-    timeout_per_test_seconds: 6.0
+    timeout_per_test_seconds: 6.0      # wall clock per test, interpreter start-up included; the prompt quotes the reference text ("1 second")
     # Feedback shape matched to the reference harness (lasgroup/SDPO
     # format_test_feedback): one error block XOR <=2 shortest wrong-answers,
     # 2000-char total cap, 250-char/8-line inputs. Concise, prioritized
@@ -302,7 +302,6 @@ env:
     max_failed_tests_in_feedback: 2
     max_input_chars_per_test: 250
     max_input_lines_per_test: 8
-    dense_train_rewards: false         # reference harness: all-or-nothing reward (compute_score(..., sparse_rewards=True))
 
 logger:
   log_dir: "logs/sdpo_lcbv6_8b"

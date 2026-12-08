@@ -526,16 +526,16 @@ def _reprompt_rendered_prompt(
 ) -> Optional[torch.Tensor]:
     """Teacher prompt token ids for a message log whose prompt is pre-rendered.
 
-    ``math_data_processor``, ``math_hf_data_processor`` and
-    ``multichoice_qa_processor`` store the chat-templated prompt (system
+    ``math_data_processor``, ``math_hf_data_processor``,
+    ``livecodebench_processor`` and ``multichoice_qa_processor`` store the chat-templated prompt (system
     prompt and generation prompt included) as the single user turn's content;
     ``eval.py`` sends that content to generation as-is. Applying the chat
     template to it again nests the chat markers and puts the feedback after an
     assistant marker. Here the feedback is inserted into the rendered prompt,
     before the end-of-user-turn suffix, which also keeps the system prompt.
 
-    Returns None when the prompt is not pre-rendered (raw user text, as from
-    ``livecodebench_processor``); the caller then applies the chat template.
+    Returns None when the prompt is not pre-rendered (raw user text); the
+    caller then applies the chat template.
     """
     prompt_msgs = [m for m in msg_log if m["role"] not in ("assistant", "environment")]
     if gen_suffix is None or len(prompt_msgs) != 1 or prompt_msgs[0]["role"] != "user":

@@ -11,18 +11,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Environment that scores Python solutions against LiveCodeBench unit tests.
 
-Used by the SDPO LCBv6 recipe: each rollout produces Python code; this env
-runs each test as a subprocess with a timeout, computes the reward (binary
-all-pass by default, as in the reference harness; optionally
-fraction-of-tests-passed on the train split with dense_train_rewards), and
-returns a textual
-feedback string in the reference's LeetCode style — one runtime-error block,
-or the shortest wrong-answer blocks — suitable for SDPO's env-feedback
-teacher. Responses without a fenced code block are graded INCORRECT_FORMAT
-rather than executed.
+Each response is graded on its longest fenced code block. Every test runs in
+its own subprocess with a wall-clock timeout, a memory limit and a cap on the
+size of its output. The reward is 1 when all tests pass and 0 otherwise. The
+environment also returns textual feedback: one runtime-error block, one
+time-limit block, or the shortest wrong-answer blocks.
+
+Grading rules and the feedback format follow the SDPO paper
+(arXiv:2601.20802, Appendix F.3) and its reference implementation
+(github.com/lasgroup/SDPO).
+
+The subprocess is not a security sandbox: generated code runs with the
+permissions of the grading worker.
 """
 
 from __future__ import annotations
@@ -30,14 +32,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
-import textwrap
 from typing import Any, NotRequired, TypedDict
 
 import ray
 import torch
+from pydantic import BaseModel
 
 from nemo_rl.data.interfaces import LLMMessageLogType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -46,26 +49,27 @@ from nemo_rl.environments.interfaces import EnvironmentInterface, EnvironmentRet
 from nemo_rl.environments.utils import chunk_list_to_workers
 
 
-class LiveCodeBenchEnvConfig(TypedDict):
+class LiveCodeBenchEnvConfig(BaseModel, extra="forbid"):
     num_workers: int
-    timeout_per_test_seconds: NotRequired[float]
-    max_feedback_chars: NotRequired[int]
-    max_failed_tests_in_feedback: NotRequired[int]
-    # Per-test input-dump caps (applied inside _truncate_input_for_feedback).
-    # Prevent a single huge input (e.g. atcoder JSON-array) from consuming the
-    # entire aggregated feedback budget and pushing Output/Expected out of view.
-    max_input_chars_per_test: NotRequired[int]
-    max_input_lines_per_test: NotRequired[int]
-    # Optional: reward = fraction of tests passed on the TRAIN split
-    # (metadata["split"] == "train"), all-or-nothing elsewhere. Default False
-    # is all-or-nothing everywhere, which is what the reference harness uses
-    # (it calls compute_score with sparse_rewards=True).
-    dense_train_rewards: NotRequired[bool]
+    # Wall-clock limit of one test, including interpreter start-up.
+    timeout_per_test_seconds: float = 6.0
+    # Address-space limit of the process that runs one test. Importing numpy
+    # alone needs more than 1 GB of address space.
+    memory_limit_mb: int = 4096
+    # Total length of the feedback text of one response.
+    max_feedback_chars: int = 2000
+    # Number of wrong-answer blocks in the feedback (shortest first).
+    max_failed_tests_in_feedback: int = 2
+    # Caps on a test input quoted in the feedback, so that one large input
+    # cannot push the Output and Expected parts out of the feedback.
+    max_input_chars_per_test: int = 250
+    max_input_lines_per_test: int = 8
 
 
 class LiveCodeBenchEnvMetadata(TypedDict):
     tests: list[dict[str, str]]
-    # "train" | "validation"; gates dense_train_rewards (absent -> sparse).
+    # "train" | "validation". Validation needs no feedback, so grading stops
+    # at the first failed test there.
     split: NotRequired[str]
     starter_code: NotRequired[str]
     function_name: NotRequired[str]
@@ -74,24 +78,93 @@ class LiveCodeBenchEnvMetadata(TypedDict):
     environment_output: NotRequired[str]
 
 
-_FENCE_RE = re.compile(
-    r"```[a-zA-Z0-9_+\-]*[ \t]*\n?(.*?)```", re.DOTALL | re.IGNORECASE
-)
-
-
 INCORRECT_FORMAT_FEEDBACK = (
     "Incorrect Format: Put your code inside a ```python ... ``` block."
 )
 
+# A fence opens with an optional language tag. The tag must end its line, or
+# be a Python tag followed by a space, so that code on the opening line
+# ("```print(1)```") is not mistaken for a tag.
+_FENCE_RE = re.compile(
+    r"```(?:[a-zA-Z0-9_+\-]*[ \t]*\n|(?:python3?|py)[ \t]+)?(.*?)```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+# File name the solution is compiled under; it appears in its tracebacks.
+_SOLUTION_FILENAME = "Solution.py"
+_FRAME_RE = re.compile(
+    rf'File\s+"{re.escape(_SOLUTION_FILENAME)}",\s+line\s+(\d+),\s+in\s+(\S+)'
+)
+
+# Cap on each file the solution writes (stdout, stderr), enforced by the OS.
+_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+
+# Numeric libraries otherwise start one thread per core in every test process.
+_SINGLE_THREAD_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+}
+
+# Runs one test inside the subprocess: applies the resource limits, then
+# executes the solution. For function problems it calls the entry point and
+# writes what it returned to a result file; the expected value never enters
+# this process, and the parent does the comparison.
+_RUNNER = r"""
+import json, resource, sys, traceback
+
+mode, solution_path, memory_bytes, output_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
+resource.setrlimit(resource.RLIMIT_FSIZE, (output_bytes, output_bytes))
+with open(solution_path) as f:
+    code = compile(f.read(), "Solution.py", "exec")
+namespace = {"__name__": "__main__"}
+
+if mode == "stdin":
+    exec(code, namespace)
+    sys.exit(0)
+
+function_name, result_path = sys.argv[5], sys.argv[6]
+
+
+def to_jsonable(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): to_jsonable(v) for k, v in value.items()}
+    raise TypeError(type(value).__name__)
+
+
+# One JSON value per input line is one argument.
+args = [json.loads(line) for line in sys.stdin.read().splitlines() if line.strip()]
+try:
+    exec(code, namespace)
+    if "Solution" in namespace:
+        target = getattr(namespace["Solution"](), function_name)
+    else:
+        target = namespace[function_name]
+    returned = target(*args)
+    try:
+        result = {"status": "returned", "value": to_jsonable(returned)}
+    except TypeError:
+        result = {"status": "unsupported", "repr": repr(returned)[:1000]}
+except SystemExit:
+    result = {"status": "raised", "traceback": "SystemExit: the solution exited before returning"}
+except BaseException:
+    result = {"status": "raised", "traceback": traceback.format_exc()}
+with open(result_path, "w") as f:
+    json.dump(result, f)
+"""
+
 
 def extract_python_code(response: str) -> str | None:
-    """Pull the LONGEST fenced code block out of a model response.
+    """Return the longest fenced code block of a model response.
 
-    Mirrors the reference implementation (max(blocks, key=len)): a response
-    that ends with a short usage-example snippet is still graded on its main
-    solution block. Returns None when the response contains no fenced block —
-    the caller grades that as INCORRECT_FORMAT (reward 0 + explicit feedback)
-    instead of executing prose as Python.
+    Taking the longest block keeps a short usage example after the solution
+    from being graded instead of it. Returns None when the response has no
+    fenced block; the caller grades that as a format failure and runs nothing.
     """
     matches = _FENCE_RE.findall(response)
     if not matches:
@@ -99,84 +172,36 @@ def extract_python_code(response: str) -> str | None:
     return max(matches, key=len).strip()
 
 
-def _build_functional_harness(
-    user_code: str, function_name: str, test_input: str, test_output: str
-) -> str:
-    """Wrap user code with a harness that calls a function and compares output.
+def _truncate_input_for_feedback(text: str, max_lines: int, max_chars: int) -> str:
+    """Shorten a test input by lines, then by characters.
 
-    The harness reads JSON args from stdin, calls either Solution().<fn>(*args)
-    or a top-level <fn>(*args), and prints "PASS" / "FAIL: ...".
-    """
-    harness = textwrap.dedent(
-        f"""
-        import json, sys, traceback
-        try:
-            # LCB LeetCode tests pass each function argument as a JSON value on
-            # its own line, e.g. "[6,8]\\n5" -> args = [[6,8], 5]. A single line
-            # is a single argument, also when it is a list ("[3,0,-3]" ->
-            # args = [[3,0,-3]]), as in the reference harness.
-            raw_in = sys.stdin.read()
-            args = [json.loads(line) for line in raw_in.splitlines() if line.strip()]
-            try:
-                target = Solution().{function_name}
-            except NameError:
-                target = {function_name}
-            actual = target(*args)
-            expected = json.loads({json.dumps(test_output)})
-            if actual == expected:
-                print("__LCB_PASS__")
-            else:
-                print("__LCB_FAIL__")
-                print("EXPECTED:", json.dumps(expected))
-                print("ACTUAL:  ", json.dumps(actual))
-        except Exception:
-            print("__LCB_ERROR__")
-            traceback.print_exc()
-        """
-    )
-    return user_code + "\n\n" + harness
-
-
-_FRAME_RE = re.compile(r'File\s+"[^"]*",\s+line\s+(\d+),\s+in\s+(\S+)')
-
-
-def _truncate_input_for_feedback(
-    text: str, max_lines: int = 40, max_chars: int = 800
-) -> str:
-    """Truncate input by lines AND chars, per paper F.3 plus a single-line guard.
-
-    The line cap handles vertical inputs (paper Listing 5: `... (N more lines)`).
-    The char cap handles huge single-line JSON-array inputs common in atcoder
-    and LeetCode-style problems, where the line cap is a no-op and an
-    unbounded single-line input would consume the entire aggregated feedback
-    budget — pushing the Output / Expected sections out of view.
+    The line cap handles many-line inputs; the character cap handles a single
+    very long line, on which the line cap has no effect.
     """
     text = (text or "").rstrip()
     lines = text.splitlines()
     if len(lines) > max_lines:
         head = "\n".join(lines[:max_lines])
-        remaining = len(lines) - max_lines
-        text = f"{head}\n... ({remaining} more lines)"
+        text = f"{head}\n... ({len(lines) - max_lines} more lines)"
     if len(text) > max_chars:
-        remaining = len(text) - max_chars
-        text = f"{text[:max_chars]}\n... ({remaining} more chars)"
+        text = f"{text[:max_chars]}\n... ({len(text) - max_chars} more chars)"
     return text
 
 
 def _parse_traceback(stderr: str) -> tuple[str, list[str]]:
-    """Parse a Python traceback into (exception_line, paper-style frame lines).
+    """Split a Python traceback into its exception line and solution frames.
 
     Returns:
         exception_line: e.g. "ZeroDivisionError: division by zero"
-        frames: e.g. ["Line 91 in <module> (Solution.py)", "Line 25 in solve (Solution.py)"]
+        frames: frames inside the solution only, e.g.
+            ["Line 9 in <module> (Solution.py)", "Line 4 in solve (Solution.py)"]
     """
-    text = (stderr or "").strip()
-    lines = text.splitlines()
-    frames: list[str] = []
-    for line in lines:
-        m = _FRAME_RE.search(line)
-        if m:
-            frames.append(f"Line {m.group(1)} in {m.group(2)} (Solution.py)")
+    lines = (stderr or "").strip().splitlines()
+    frames = [
+        f"Line {m.group(1)} in {m.group(2)} ({_SOLUTION_FILENAME})"
+        for m in map(_FRAME_RE.search, lines)
+        if m
+    ]
     exc_line = ""
     for line in reversed(lines):
         if (
@@ -188,320 +213,268 @@ def _parse_traceback(stderr: str) -> tuple[str, list[str]]:
             break
     if not exc_line:
         exc_line = lines[-1].strip() if lines else "UnknownError:"
-    if exc_line and ":" not in exc_line:
-        exc_line = exc_line + ":"
+    if ":" not in exc_line:
+        exc_line += ":"
     return exc_line, frames
 
 
 def _format_wrong_answer(
-    test_index: int,
-    test_input: str,
-    actual: str,
-    expected: str,
-    max_lines: int = 40,
-    max_chars: int = 800,
+    test_index: int, shown_input: str, actual: str, expected: str
 ) -> str:
-    """Paper F.3 Listing 4 format."""
     return (
         f"Test Case {test_index}: Wrong Answer\n"
-        f"Input\n{_truncate_input_for_feedback(test_input, max_lines, max_chars)}\n"
+        f"Input\n{shown_input}\n"
         f"Output\n{(actual or '').rstrip() or '<empty>'}\n"
         f"Expected\n{(expected or '').rstrip()}"
     )
 
 
-def _format_runtime_error(
-    stderr: str,
-    test_input: str,
-    max_lines: int = 40,
-    max_chars: int = 800,
-) -> str:
-    """Paper F.3 Listing 5/6 format."""
+def _format_runtime_error(stderr: str, shown_input: str) -> str:
     exc_line, frames = _parse_traceback(stderr)
-    parts = ["Runtime Error", exc_line]
-    parts.extend(frames)
-    parts.append("Last Executed Input")
-    parts.append(_truncate_input_for_feedback(test_input, max_lines, max_chars))
-    return "\n".join(parts)
+    return "\n".join(
+        ["Runtime Error", exc_line, *frames, "Last Executed Input", shown_input]
+    )
 
 
-def _format_timeout(
-    test_index: int,
-    test_input: str,
-    timeout: float,
-    max_lines: int = 40,
-    max_chars: int = 800,
-) -> str:
-    """Paper-style Time Limit Exceeded block."""
+def _format_timeout(test_index: int, shown_input: str, timeout: float) -> str:
     return (
         f"Test Case {test_index}: Time Limit Exceeded\n"
-        f"Input\n{_truncate_input_for_feedback(test_input, max_lines, max_chars)}\n"
+        f"Input\n{shown_input}\n"
         f"Timeout: {timeout:.1f}s"
     )
 
 
 def _outputs_match(expected: str, actual: str) -> bool:
-    """Compare program outputs with per-line whitespace normalization.
+    """Compare program outputs token by token, ignoring all whitespace layout."""
+    return (expected or "").split() == (actual or "").split()
 
-    rstrip() of each line handles trailing spaces that don't matter for
-    most LCB grading; blank trailing lines are dropped.
+
+def _run_in_subprocess(
+    argv: list[str], stdin_path: str, workdir: str, timeout: float
+) -> tuple[bool, int | None, str, str]:
+    """Run ``argv`` with file-backed stdio and kill its whole process group.
+
+    Output goes to files of bounded size instead of pipes, so a solution that
+    prints without end cannot fill the grader's memory.
+
+    Returns:
+        (timed_out, returncode, stdout, stderr)
     """
+    stdout_path = os.path.join(workdir, "stdout.txt")
+    stderr_path = os.path.join(workdir, "stderr.txt")
+    with (
+        open(stdin_path, "rb") as stdin,
+        open(stdout_path, "wb") as stdout,
+        open(stderr_path, "wb") as stderr,
+    ):
+        proc = subprocess.Popen(
+            argv,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            cwd=workdir,
+            env={**os.environ, **_SINGLE_THREAD_ENV},
+            start_new_session=True,
+        )
+        try:
+            returncode: int | None = proc.wait(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            returncode, timed_out = None, True
+        finally:
+            # Also ends processes the solution started and left behind.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
 
-    def norm(s: str) -> list[str]:
-        return [ln.rstrip() for ln in (s or "").splitlines()]
+    def read(path: str) -> str:
+        with open(path, "rb") as f:
+            return f.read(_MAX_OUTPUT_BYTES).decode("utf-8", errors="replace")
 
-    e, a = norm(expected), norm(actual)
-    while e and not e[-1]:
-        e.pop()
-    while a and not a[-1]:
-        a.pop()
-    return e == a
+    return timed_out, returncode, read(stdout_path), read(stderr_path)
 
 
 def _run_one_test(
     code: str,
     test: dict[str, str],
     function_name: str | None,
-    timeout: float,
+    cfg: LiveCodeBenchEnvConfig,
     test_index: int = 1,
-    max_input_lines: int = 40,
-    max_input_chars: int = 800,
 ) -> tuple[bool, str, str]:
-    r"""Run a single test against the candidate code.
+    """Run a single test against the candidate code.
 
-    Returns (passed, kind, feedback_block) with kind in {"", "error",
-    "timeout", "wrong"}. When the test passes, kind and feedback_block are "".
-    On failure, feedback_block is a paper F.3-style formatted block:
-      - wrong answer  -> "Test Case N: Wrong Answer\nInput\n...\nOutput\n...\nExpected\n..."
-      - runtime error -> "Runtime Error\n<ExcType>: <msg>\nLine N in <fn> (Solution.py)\nLast Executed Input\n..."
-      - timeout       -> "Test Case N: Time Limit Exceeded\n..."
+    Returns:
+        (passed, kind, feedback_block) with kind in {"", "error", "timeout",
+        "wrong"}; kind and feedback_block are "" when the test passes.
     """
     testtype = (
         test.get("testtype")
         or test.get("type")
         or ("functional" if function_name else "stdin")
     )
+    functional = testtype == "functional" and bool(function_name)
     test_input = test.get("input", "")
     test_output = test.get("output", "")
-
-    if testtype == "functional" and function_name:
-        program = _build_functional_harness(
-            code, function_name, test_input, test_output
-        )
-        stdin_data = test_input
-    else:
-        program = code
-        stdin_data = test_input
+    shown_input = _truncate_input_for_feedback(
+        test_input, cfg.max_input_lines_per_test, cfg.max_input_chars_per_test
+    )
+    timeout = cfg.timeout_per_test_seconds
 
     with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "solution.py")
-        with open(path, "w") as f:
-            f.write(program)
+        solution_path = os.path.join(tmp, "solution.py")
+        runner_path = os.path.join(tmp, "runner.py")
+        stdin_path = os.path.join(tmp, "stdin.txt")
+        result_path = os.path.join(tmp, "result.json")
+        for path, text in (
+            (solution_path, code),
+            (runner_path, _RUNNER),
+            (stdin_path, test_input),
+        ):
+            with open(path, "w") as f:
+                f.write(text)
 
-        try:
-            proc = subprocess.run(
-                [sys.executable, path],
-                input=stdin_data,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=tmp,
-            )
-        except subprocess.TimeoutExpired:
-            return (
-                False,
-                "timeout",
-                _format_timeout(
-                    test_index, test_input, timeout, max_input_lines, max_input_chars
-                ),
-            )
+        argv = [
+            sys.executable,
+            runner_path,
+            "functional" if functional else "stdin",
+            solution_path,
+            str(cfg.memory_limit_mb * 1024 * 1024),
+            str(_MAX_OUTPUT_BYTES),
+        ]
+        if functional:
+            argv += [str(function_name), result_path]
+        timed_out, returncode, stdout, stderr = _run_in_subprocess(
+            argv, stdin_path, tmp, timeout
+        )
+        result: dict[str, Any] | None = None
+        if functional and not timed_out:
+            try:
+                with open(result_path) as f:
+                    result = json.load(f)
+            except (OSError, ValueError):
+                result = None
 
-    stdout = proc.stdout or ""
-    stderr = proc.stderr or ""
+    if timed_out:
+        return False, "timeout", _format_timeout(test_index, shown_input, timeout)
 
-    if testtype == "functional" and function_name:
-        if "__LCB_PASS__" in stdout:
+    if returncode == -signal.SIGXFSZ:
+        stderr = (
+            "OutputLimitExceeded: the solution wrote more than "
+            f"{_MAX_OUTPUT_BYTES // (1024 * 1024)} MB"
+        )
+    if not functional:
+        if returncode != 0:
+            return False, "error", _format_runtime_error(stderr, shown_input)
+        if _outputs_match(test_output, stdout):
             return True, "", ""
-        if "__LCB_ERROR__" in stdout:
-            tb = stdout.split("__LCB_ERROR__", 1)[-1].strip()
-            return (
-                False,
-                "error",
-                _format_runtime_error(
-                    tb or stderr, test_input, max_input_lines, max_input_chars
-                ),
-            )
-        if "__LCB_FAIL__" in stdout:
-            details = stdout.split("__LCB_FAIL__", 1)[-1].strip()
-            # Functional harness already printed "EXPECTED:" / "ACTUAL:" lines; extract them.
-            actual_match = re.search(r"ACTUAL:\s*(.+)", details)
-            expected_match = re.search(r"EXPECTED:\s*(.+)", details)
-            actual_v = actual_match.group(1).strip() if actual_match else "<unknown>"
-            expected_v = (
-                expected_match.group(1).strip() if expected_match else "<unknown>"
-            )
-            return (
-                False,
-                "wrong",
-                _format_wrong_answer(
-                    test_index,
-                    test_input,
-                    actual_v,
-                    expected_v,
-                    max_input_lines,
-                    max_input_chars,
-                ),
-            )
         return (
             False,
-            "error",
-            _format_runtime_error(
-                stderr or stdout, test_input, max_input_lines, max_input_chars
-            ),
+            "wrong",
+            _format_wrong_answer(test_index, shown_input, stdout, test_output),
         )
 
-    if proc.returncode != 0:
-        return (
-            False,
-            "error",
-            _format_runtime_error(stderr, test_input, max_input_lines, max_input_chars),
-        )
+    if not isinstance(result, dict) or result.get("status") == "raised":
+        # No result at all means the process died, e.g. on the memory limit.
+        trace = result["traceback"] if isinstance(result, dict) else stderr
+        return False, "error", _format_runtime_error(trace, shown_input)
 
-    if _outputs_match(test_output, stdout):
-        return True, "", ""
+    expected = json.loads(test_output)
+    if result.get("status") == "returned":
+        # The value went through JSON, so a returned tuple equals a list.
+        if result["value"] == expected:
+            return True, "", ""
+        actual_text = json.dumps(result["value"])
+    else:
+        # A value JSON cannot represent (a set, an object) is a wrong answer.
+        actual_text = str(result.get("repr"))
     return (
         False,
         "wrong",
         _format_wrong_answer(
-            test_index,
-            test_input,
-            stdout,
-            test_output,
-            max_input_lines,
-            max_input_chars,
+            test_index, shown_input, actual_text, json.dumps(expected)
         ),
     )
+
+
+def _grade_response(
+    response: str, meta: LiveCodeBenchEnvMetadata, cfg: LiveCodeBenchEnvConfig
+) -> tuple[float, str]:
+    code = extract_python_code(response)
+    if code is None:
+        return 0.0, INCORRECT_FORMAT_FEEDBACK
+    tests = meta.get("tests", [])
+    if not tests:
+        return 0.0, "no tests available"
+
+    function_name = meta.get("function_name") or None
+    needs_feedback = meta.get("split", "train") == "train"
+    failures: list[tuple[str, str]] = []  # (kind, block)
+    for i, test in enumerate(tests):
+        passed, kind, block = _run_one_test(
+            code, test, function_name, cfg, test_index=i + 1
+        )
+        if passed:
+            continue
+        failures.append((kind, block))
+        # The reward is already 0. Further tests can only change the feedback,
+        # and not after an error (it is the whole feedback) or a timeout
+        # (every later test would cost the full time limit again).
+        if not needs_feedback or kind in ("error", "timeout"):
+            break
+
+    if not failures:
+        return 1.0, f"All {len(tests)} tests passed."
+
+    # One error block, else one time-limit block, else the shortest
+    # wrong-answer blocks: short, prioritized feedback keeps the signal visible.
+    blocks = [block for kind, block in failures if kind == "error"][:1]
+    if not blocks:
+        blocks = [block for kind, block in failures if kind == "timeout"][:1]
+    if not blocks:
+        blocks = sorted((block for _, block in failures), key=len)[
+            : cfg.max_failed_tests_in_feedback
+        ]
+    feedback = "\n\n".join(blocks)
+    if len(feedback) > cfg.max_feedback_chars:
+        feedback = feedback[: cfg.max_feedback_chars] + "\n...[truncated]"
+    return 0.0, feedback
 
 
 def grade_batch(
     responses: list[str],
     metadata: list[LiveCodeBenchEnvMetadata],
-    timeout: float,
-    max_feedback_chars: int,
-    max_failed_in_feedback: int,
-    max_input_lines: int = 40,
-    max_input_chars: int = 800,
-    dense_train_rewards: bool = False,
+    cfg: LiveCodeBenchEnvConfig,
 ) -> list[tuple[float, str]]:
-    """Grade a batch of responses; module-level so unit tests can call it directly."""
-    results: list[tuple[float, str]] = []
-    for response, meta in zip(responses, metadata):
-        code = extract_python_code(response)
-        if code is None:
-            # Reference behavior: no fenced block is a format failure —
-            # never execute prose as Python.
-            results.append((0.0, INCORRECT_FORMAT_FEEDBACK))
-            continue
-        tests = meta.get("tests", [])
-        if not tests:
-            results.append((0.0, "no tests available"))
-            continue
-
-        function_name = meta.get("function_name") or None
-        failures: list[tuple[str, str]] = []  # (kind, block)
-        for i, test in enumerate(tests):
-            passed, kind, fb = _run_one_test(
-                code,
-                test,
-                function_name,
-                timeout,
-                test_index=i + 1,
-                max_input_lines=max_input_lines,
-                max_input_chars=max_input_chars,
-            )
-            if not passed:
-                failures.append((kind, fb))
-
-        if not failures:
-            # All tests passed: emit a short human-readable note. Combined-mode
-            # SDPO teacher doesn't read env_feedback for successful rollouts.
-            feedback = f"All {len(tests)} tests passed."
-            reward = 1.0
-        else:
-            # Reference feedback selection: if any runtime error exists,
-            # show exactly ONE error block (errors before timeouts);
-            # otherwise show the shortest wrong-answer blocks first, up to
-            # max_failed_in_feedback. Concise, prioritized feedback is the
-            # teacher's input — long redundant dumps bury the signal.
-            error_block = next((fb for k, fb in failures if k == "error"), None)
-            timeout_block = next((fb for k, fb in failures if k == "timeout"), None)
-            if error_block is not None:
-                blocks = [error_block]
-            elif timeout_block is not None:
-                blocks = [timeout_block]
-            else:
-                blocks = sorted((fb for _, fb in failures), key=len)[
-                    :max_failed_in_feedback
-                ]
-            feedback = "\n\n".join(blocks)
-
-            # Optional dense train reward: fraction of tests passed on the
-            # train split, all-or-nothing elsewhere. The SDPO success gate is unaffected:
-            # reward hits success_reward_threshold=1.0 only when all tests
-            # pass in either mode.
-            is_train = meta.get("split", "") == "train"
-            if dense_train_rewards and is_train:
-                reward = (len(tests) - len(failures)) / len(tests)
-            else:
-                reward = 0.0
-
-        if len(feedback) > max_feedback_chars:
-            feedback = feedback[:max_feedback_chars] + "\n...[truncated]"
-
-        results.append((reward, feedback))
-    return results
+    """Grade responses; returns one (reward, feedback) pair per response."""
+    return [
+        _grade_response(response, meta, cfg)
+        for response, meta in zip(responses, metadata)
+    ]
 
 
 @ray.remote  # pragma: no cover
 class LiveCodeBenchWorker:
-    """Worker that scores rollouts against LCB unit tests in subprocesses."""
+    """Worker that scores rollouts against LiveCodeBench tests in subprocesses."""
 
     def grade(
         self,
         responses: list[str],
         metadata: list[LiveCodeBenchEnvMetadata],
-        timeout: float,
-        max_feedback_chars: int,
-        max_failed_in_feedback: int,
-        max_input_lines: int = 40,
-        max_input_chars: int = 800,
-        dense_train_rewards: bool = False,
+        cfg: LiveCodeBenchEnvConfig,
     ) -> list[tuple[float, str]]:
-        return grade_batch(
-            responses,
-            metadata,
-            timeout,
-            max_feedback_chars,
-            max_failed_in_feedback,
-            max_input_lines,
-            max_input_chars,
-            dense_train_rewards,
-        )
+        return grade_batch(responses, metadata, cfg)
 
 
 @ray.remote(max_restarts=-1, max_task_retries=-1)  # pragma: no cover
 class LiveCodeBenchEnvironment(EnvironmentInterface[LiveCodeBenchEnvMetadata]):
     """Run candidate code against LiveCodeBench unit tests."""
 
-    def __init__(self, cfg: LiveCodeBenchEnvConfig):
-        self.cfg = cfg
-        self.num_workers = cfg["num_workers"]
-        self.timeout = cfg.get("timeout_per_test_seconds", 6.0)
-        self.max_feedback_chars = cfg.get("max_feedback_chars", 2000)
-        self.max_failed_in_feedback = cfg.get("max_failed_tests_in_feedback", 2)
-        self.dense_train_rewards = cfg.get("dense_train_rewards", False)
-        self.max_input_lines = cfg.get("max_input_lines_per_test", 40)
-        self.max_input_chars = cfg.get("max_input_chars_per_test", 800)
+    def __init__(self, cfg: LiveCodeBenchEnvConfig | dict[str, Any]):
+        # MasterConfig.env is a plain dict, so validate where it is consumed.
+        self.cfg = LiveCodeBenchEnvConfig.model_validate(cfg)
+        self.num_workers = self.cfg.num_workers
         self.workers = [
             LiveCodeBenchWorker.options(
                 runtime_env={"py_executable": PY_EXECUTABLES.SYSTEM}
@@ -515,61 +488,39 @@ class LiveCodeBenchEnvironment(EnvironmentInterface[LiveCodeBenchEnvMetadata]):
         metadata: list[LiveCodeBenchEnvMetadata],
         return_extracted_answer: bool = False,
     ) -> EnvironmentReturn[LiveCodeBenchEnvMetadata]:
-        responses: list[str] = []
-        for conversation in message_log_batch:
-            assistant_chunks = [
+        responses = [
+            "".join(
                 str(turn["content"])
                 for turn in conversation
                 if turn["role"] == "assistant"
-            ]
-            responses.append("".join(assistant_chunks))
+            )
+            for conversation in message_log_batch
+        ]
 
         chunked_responses = chunk_list_to_workers(responses, self.num_workers)
         chunked_metadata = chunk_list_to_workers(list(metadata), self.num_workers)
-
         futures = [
-            self.workers[i].grade.remote(
-                resp_chunk,
-                meta_chunk,
-                self.timeout,
-                self.max_feedback_chars,
-                self.max_failed_in_feedback,
-                self.max_input_lines,
-                self.max_input_chars,
-                self.dense_train_rewards,
-            )
+            self.workers[i].grade.remote(resp_chunk, meta_chunk, self.cfg)
             for i, (resp_chunk, meta_chunk) in enumerate(
                 zip(chunked_responses, chunked_metadata)
             )
         ]
-        worker_results: list[list[tuple[float, str]]] = ray.get(futures)
+        graded = [pair for chunk in ray.get(futures) for pair in chunk]
+        feedbacks = [feedback for _, feedback in graded]
 
-        rewards_list: list[float] = []
-        feedbacks: list[str] = []
-        for chunk in worker_results:
-            for reward, feedback in chunk:
-                rewards_list.append(reward)
-                feedbacks.append(feedback)
-
-        rewards = torch.tensor(rewards_list, dtype=torch.float32)
-        terminateds = torch.ones_like(rewards, dtype=torch.bool)
-
-        observations = [{"role": "environment", "content": fb} for fb in feedbacks]
-
-        new_metadata: list[LiveCodeBenchEnvMetadata] = []
-        for meta, fb in zip(metadata, feedbacks):
-            updated = dict(meta)
-            updated["environment_output"] = fb
-            new_metadata.append(updated)  # type: ignore[arg-type]
-
-        next_stop_strings = [None] * len(message_log_batch)
-
+        rewards = torch.tensor([reward for reward, _ in graded], dtype=torch.float32)
+        new_metadata: list[LiveCodeBenchEnvMetadata] = [
+            {**meta, "environment_output": feedback}  # type: ignore[typeddict-item]
+            for meta, feedback in zip(metadata, feedbacks)
+        ]
         return EnvironmentReturn(
-            observations=observations,
+            observations=[
+                {"role": "environment", "content": feedback} for feedback in feedbacks
+            ],
             metadata=new_metadata,
-            next_stop_strings=next_stop_strings,
+            next_stop_strings=[None] * len(message_log_batch),
             rewards=rewards,
-            terminateds=terminateds,
+            terminateds=torch.ones_like(rewards, dtype=torch.bool),
             answers=None,
         )
 

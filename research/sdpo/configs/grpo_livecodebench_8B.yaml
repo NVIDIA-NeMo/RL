@@ -101,12 +101,11 @@ data:
 env:
   livecodebench:
     num_workers: 16
-    timeout_per_test_seconds: 6.0
+    timeout_per_test_seconds: 6.0      # wall clock per test, interpreter start-up included; the prompt quotes the reference text ("1 second")
     max_feedback_chars: 2000
     max_failed_tests_in_feedback: 2
     max_input_chars_per_test: 250
     max_input_lines_per_test: 8
-    dense_train_rewards: false       # reference harness: all-or-nothing reward
 
 logger:
   log_dir: "logs/grpo_lcbv6_8b"
