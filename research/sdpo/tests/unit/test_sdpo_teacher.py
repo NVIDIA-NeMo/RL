@@ -716,12 +716,12 @@ def test_aggregate_loss_metrics_divides_token_averages():
     mb = {
         "sdpo/rollout_is_ratio_mean/num": [8 * 100 * 1.0 / 2] * 2,
         "sdpo/rollout_is_ratio_mean/den": [8 * 100 / 2] * 2,
-        "hybrid/loss_sdpo": [0.3 / 2] * 2,
+        "sdpo/loss": [0.3 / 2] * 2,
         "loss": [0.3 / 2] * 2,  # handled by the caller, not here
     }
     out = _aggregate_loss_metrics(mb)
     assert out["sdpo/rollout_is_ratio_mean"] == 1.0
-    assert abs(out["hybrid/loss_sdpo"] - 0.3) < 1e-12
+    assert abs(out["sdpo/loss"] - 0.3) < 1e-12
     assert "loss" not in out and "sdpo/rollout_is_ratio_mean/den" not in out
 
 

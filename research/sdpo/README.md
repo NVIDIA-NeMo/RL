@@ -1,6 +1,6 @@
 # SDPO: Self-Distillation Policy Optimization
 
-This project implements SDPO from [Reinforcement Learning via Self-Distillation](https://arxiv.org/abs/2601.20802) (Hübotter et al., 2026) on NeMo RL, together with the SDPO+GRPO hybrid from the same paper.
+This project implements SDPO from [Reinforcement Learning via Self-Distillation](https://arxiv.org/abs/2601.20802) (Hübotter et al., 2026) on NeMo RL.
 
 For foundational GRPO concepts (rollout groups, clipped policy gradients), see the [GRPO guide](../../docs/guides/grpo.md). SDPO keeps the GRPO rollout phase and replaces the scalar group-relative advantage with a logit-level distillation target.
 
@@ -19,14 +19,12 @@ Each training step:
 3. **Teacher log-probs**: take the student's top-K token ids at every response position and evaluate the teacher at those ids (`sdpo.topk_source: "student"`). With `sdpo.teacher_regularization: "trust_region"` the teacher is mixed with the frozen initial policy (paper A.2).
 4. **Train**: top-K KL with a tail bucket on both sides (`loss_fn.tail_mode: "k_plus_one"`, paper A.3), optionally with clipped rollout importance weights.
 
-The hybrid (`SDPOHybridLossFn`) adds the clipped policy-gradient loss: `grpo_weight · L_GRPO + (1 − grpo_weight) · L_SDPO`.
-
 ## Components
 
 | Component | Path |
 |---|---|
 | Training loop, teacher prompt construction, top-K alignment | `research/sdpo/sdpo/algorithms/sdpo.py` |
-| `SDPOLossFn`, `SDPOHybridLossFn` | `research/sdpo/sdpo/algorithms/loss.py` |
+| `SDPOLossFn` | `research/sdpo/sdpo/algorithms/loss.py` |
 | Policy-worker environment selection | `research/sdpo/sdpo/actor_environments.py` |
 | Entry point | `research/sdpo/run_sdpo.py` |
 | Configs | `research/sdpo/configs/` |
@@ -67,10 +65,8 @@ Any config value can be overridden on the command line, for example `sdpo.max_nu
 | Config | Task | Model | Notes |
 |---|---|---|---|
 | `sdpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | Follows the paper's hyperparameter table for the rich-feedback setting. |
-| `sdpo_grpo_hybrid_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | Hybrid with `grpo_weight: 0.9`. |
 | `grpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | GRPO baseline with the paper's GRPO settings. Run from the repository root with `examples/run_grpo.py`. |
 | `sdpo_gsm8k_1B.yaml` | GSM8K | Qwen2.5-1.5B-Instruct | Small example. Not a paper setting: unregularized teacher, legacy tail. |
-| `sdpo_grpo_hybrid_gsm8k_1B.yaml` | GSM8K | Qwen2.5-1.5B-Instruct | Small hybrid example. Not a paper setting. |
 
 Main `sdpo.*` keys:
 
@@ -91,8 +87,8 @@ Main `loss_fn.*` keys: `kl_type` (`reverse`, `forward`, `js`, `mixed`), `tail_mo
 ## Differences From the Paper
 
 - The EMA teacher is not implemented. The trust-region teacher is used instead.
+- The SDPO+GRPO hybrid from the paper is not included.
 - The trust-region teacher uses the policy weights from the start of the rollout step, and its mixed log-probs are not renormalized. Both effects vanish as `teacher_mix_coef` goes to 0.
-- The hybrid mixes the two losses, not the two advantages. The expected gradient is the same apart from PPO clipping.
 - The teacher's logits and the student's top-K ids are computed once per rollout step. The reference implementation recomputes them at every mini-batch.
 - One mini-batch holds the 8 rollouts of one question. In the reference implementation it holds 2 rollouts of each of 4 questions.
 

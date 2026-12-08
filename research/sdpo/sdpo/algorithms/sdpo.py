@@ -31,7 +31,7 @@ This module implements SDPO on NeMo-RL.  The key idea is:
 
 import os
 import re
-from typing import Any, NotRequired, Optional, TypedDict, TypeVar, Union
+from typing import Any, NotRequired, Optional, TypedDict, TypeVar
 
 import numpy as np
 import torch
@@ -39,10 +39,6 @@ from pydantic import BaseModel
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GRPOAdvantageEstimator,
-)
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     RewardPenaltyConfig,
@@ -78,12 +74,7 @@ from nemo_rl.utils.logger import (
 )
 from nemo_rl.utils.nsys import maybe_gpu_profile_step
 from nemo_rl.utils.timer import TimeoutChecker, Timer
-from sdpo.algorithms.loss import (
-    SDPOHybridLossConfig,
-    SDPOHybridLossFn,
-    SDPOLossConfig,
-    SDPOLossFn,
-)
+from sdpo.algorithms.loss import SDPOLossConfig, SDPOLossFn
 
 # ============================================================================
 # Configuration
@@ -222,11 +213,6 @@ class SDPOConfig(TypedDict):
     # 0 = never log samples; 1 = every step; N = every N steps.
     log_sample_every_n_steps: NotRequired[int]
     log_sample_max_chars: NotRequired[int]
-    # Advantage estimator config for the SDPO+GRPO hybrid. Only
-    # used when loss_fn carries grpo_weight. Keys: name ("grpo"),
-    # use_leave_one_out_baseline (bool), normalize_rewards (bool). Defaults to a
-    # leave-one-out, reward-normalized GRPO estimator.
-    adv_estimator: NotRequired[dict[str, Any]]
 
 
 class SDPOSaveState(TypedDict):
@@ -251,10 +237,7 @@ def _default_sdpo_save_state() -> SDPOSaveState:
 
 class MasterConfig(BaseModel, extra="allow"):
     policy: PolicyConfig
-    # SDPOLossConfig for pure SDPO; SDPOHybridLossConfig (carrying grpo_weight,
-    # nested sdpo/grpo blocks) for the SDPO+GRPO hybrid. The two are disambiguated
-    # by their required fields (success_reward_threshold vs grpo_weight).
-    loss_fn: Union[SDPOLossConfig, SDPOHybridLossConfig]
+    loss_fn: SDPOLossConfig
     env: dict[str, Any]
     data: DataConfig
     sdpo: SDPOConfig
@@ -1280,16 +1263,8 @@ def setup(
     # weights, and any SDPO run with its own KL anchor died at
     # get_reference_policy_logprobs with reference_model_state_dict=None.
     # Derive the effective penalty from the ACTUAL loss config so the worker
-    # loads the reference model iff some leg needs it.
-    if isinstance(loss_config, SDPOHybridLossConfig):
-        _ref_kl_penalty = max(
-            float(getattr(loss_config.sdpo, "reference_policy_kl_penalty", 0.0) or 0.0),
-            float(getattr(loss_config.grpo, "reference_policy_kl_penalty", 0.0) or 0.0),
-        )
-    else:
-        _ref_kl_penalty = float(
-            getattr(loss_config, "reference_policy_kl_penalty", 0.0) or 0.0
-        )
+    # loads the reference model iff the loss needs it.
+    _ref_kl_penalty = float(loss_config.reference_policy_kl_penalty or 0.0)
     # The trust-region teacher needs the frozen reference weights snapshotted
     # even when no ref-KL penalty is configured. grpo.setup loads the
     # reference model iff this stub's penalty > 0, so nudge it with an
@@ -1372,12 +1347,8 @@ def setup(
         _alias_to_group_alias,  # discard: companion alias map for the above
     ) = grpo_setup(grpo_master_config, tokenizer, dataset, val_dataset)
 
-    # Replace GRPO loss with SDPO loss (or the SDPO+GRPO hybrid when the
-    # loss_fn config is the hybrid variant carrying grpo_weight).
-    if isinstance(loss_config, SDPOHybridLossConfig):
-        loss_fn: LossFunction = SDPOHybridLossFn(loss_config)
-    else:
-        loss_fn = SDPOLossFn(loss_config)
+    # Replace the GRPO loss with the SDPO loss.
+    loss_fn: LossFunction = SDPOLossFn(loss_config)
 
     # Convert grpo save state to sdpo save state (same fields). GRPOSaveState
     # is a dataclass since the main merge (was a TypedDict), so read by
@@ -1412,7 +1383,7 @@ def setup(
 
 
 def _aggregate_loss_metrics(mb_metrics: dict[str, Any]) -> dict[str, float]:
-    """Reduce the SDPO / hybrid / GRPO loss metrics returned by policy.train().
+    """Reduce the SDPO loss metrics returned by policy.train().
 
     The worker divides every per-microbatch metric by num_global_batches and
     sums microbatches within a global batch. That suits additive metrics (loss
@@ -1423,7 +1394,7 @@ def _aggregate_loss_metrics(mb_metrics: dict[str, Any]) -> dict[str, float]:
     """
     out: dict[str, float] = {}
     for k, v in mb_metrics.items():
-        if not ("sdpo" in k or "hybrid" in k or k.startswith("grpo/")):
+        if "sdpo" not in k:
             continue
         if k.endswith("/den"):
             continue
@@ -1542,37 +1513,10 @@ def sdpo_train(
     # the logsumexp and the trust-region mix happens in log-prob space
     # (Eq. 10's geometric mixture; its missing normalizer lands in the tail
     # bucket). Read from the loss fn so config validation lives in one place.
-    _sdpo_leg = loss_fn.sdpo_loss if isinstance(loss_fn, SDPOHybridLossFn) else loss_fn
-    tail_buckets = _sdpo_leg.full_vocab_topk_logprobs
+    tail_buckets = loss_fn.full_vocab_topk_logprobs
     if tail_buckets:
         print(
             "  ✓ K+1 tail buckets (paper A.3): teacher shipped as true log-probs",
-            flush=True,
-        )
-
-    # SDPO+GRPO hybrid: build the GRPO advantage estimator used by
-    # the policy-gradient term. Only active when loss_fn is the hybrid.
-    is_hybrid = isinstance(loss_fn, SDPOHybridLossFn)
-    adv_estimator: Optional[GRPOAdvantageEstimator] = None
-    if is_hybrid:
-        adv_cfg = dict(sdpo_cfg.get("adv_estimator", {}))
-        adv_cfg.setdefault("name", "grpo")
-        adv_cfg.setdefault("use_leave_one_out_baseline", True)
-        adv_cfg.setdefault("normalize_rewards", True)
-        if adv_cfg["name"] != "grpo":
-            raise ValueError(
-                f"SDPO+GRPO hybrid only supports adv_estimator name 'grpo', "
-                f"got {adv_cfg['name']!r}."
-            )
-        # GRPOAdvantageEstimator reads the config by attribute since the main
-        # merge — wrap the raw sdpo.adv_estimator dict in the pydantic model.
-        adv_estimator = GRPOAdvantageEstimator(
-            AdvEstimatorConfig(**adv_cfg), master_config.loss_fn
-        )
-        print(
-            f"  ✓ SDPO+GRPO hybrid: grpo_weight={loss_fn.grpo_weight}, "
-            f"adv_estimator=grpo (loo={adv_cfg['use_leave_one_out_baseline']}, "
-            f"normalize={adv_cfg['normalize_rewards']})",
             flush=True,
         )
 
@@ -1804,81 +1748,26 @@ def sdpo_train(
                     )
                 train_data["sdpo_mask"] = sdpo_mask.float()
 
-                # ── prev / reference logprobs ─────────────────────────────────
-                # Two consumers need these:
-                #  • SDPO trust-region anchor to the frozen-init policy:
-                #    the SDPO term adds beta*KL(student||ref) when its
-                #    reference_policy_kl_penalty > 0. Its student side comes
-                #    from the grad-carrying training forward (see
-                #    prepare_loss_input), so only reference logprobs are
-                #    needed here.
-                #  • GRPO policy-gradient term (hybrid): always needs
-                #    prev_logprobs; needs reference logprobs when GRPO's KL
-                #    penalty is on.
-                if is_hybrid:
-                    sdpo_ref_penalty = loss_fn.sdpo_loss.reference_policy_kl_penalty
-                    grpo_ref_penalty = loss_fn.grpo_loss.reference_policy_kl_penalty
-                else:
-                    sdpo_ref_penalty = getattr(
-                        loss_fn, "reference_policy_kl_penalty", 0.0
-                    )
-                    grpo_ref_penalty = 0.0
-
-                need_prev_logprobs = is_hybrid
-                need_ref_logprobs = (sdpo_ref_penalty > 0.0) or (grpo_ref_penalty > 0.0)
-
-                if need_prev_logprobs or need_ref_logprobs:
-                    print("Computing prev + reference logprobs...", flush=True)
-                    logprob_data = BatchedDataDict(
-                        {
-                            "input_ids": train_data["input_ids"],
-                            "input_lengths": train_data["input_lengths"],
-                            "token_mask": train_data["token_mask"],
-                            "sample_mask": train_data["sample_mask"],
-                        }
-                    )
-                    if need_prev_logprobs:
-                        with timer.time("prev_logprobs"):
-                            train_data["prev_logprobs"] = policy.get_logprobs(
-                                logprob_data, timer=timer
-                            )["logprobs"]
-                    if need_ref_logprobs:
-                        with timer.time("reference_policy_logprobs"):
-                            train_data["reference_policy_logprobs"] = (
-                                policy.get_reference_policy_logprobs(
-                                    logprob_data, timer=timer
-                                )["reference_logprobs"]
-                            )
-                    del logprob_data
-
-                # ── GRPO advantages (hybrid) ──────────────────────
-                # Samples are prompt-major (repeat_interleave(num_generations)),
-                # so a synthetic per-group index groups the G rollouts of each
-                # prompt together. calculate_baseline_and_std_per_prompt expects
-                # a 2-D (b, s) tensor (it groups via torch.unique(dim=0) and
-                # reduces with .all(1)), so the index is shaped [B, 1].
-                if is_hybrid:
-                    assert adv_estimator is not None
-                    with timer.time("advantage_calculation"):
-                        batch_size = train_data["input_ids"].shape[0]
-                        num_prompts = batch_size // num_generations
-                        prompt_ids = (
-                            torch.arange(num_prompts)
-                            .repeat_interleave(num_generations)
-                            .unsqueeze(-1)
-                        )
-                        adv_mask = train_data["token_mask"] * train_data[
-                            "sample_mask"
-                        ].unsqueeze(-1)
-                        train_data["advantages"] = adv_estimator.compute_advantage(
-                            prompt_ids=prompt_ids,
-                            rewards=rewards,
-                            mask=adv_mask,
-                        )
-                    metrics["hybrid/grpo_weight"] = loss_fn.grpo_weight
-                    if adv_mask.bool().any():
-                        metrics["train/advantages_mean"] = (
-                            train_data["advantages"][adv_mask.bool()].mean().item()
+                # ── Reference logprobs ───────────────────────────────────────
+                # With reference_policy_kl_penalty > 0 the loss adds
+                # beta*KL(student||ref). Its student side comes from the
+                # grad-carrying training forward (see prepare_loss_input), so
+                # only the reference logprobs are computed here.
+                if loss_fn.reference_policy_kl_penalty > 0.0:
+                    print("Computing reference logprobs...", flush=True)
+                    with timer.time("reference_policy_logprobs"):
+                        train_data["reference_policy_logprobs"] = (
+                            policy.get_reference_policy_logprobs(
+                                BatchedDataDict(
+                                    {
+                                        "input_ids": train_data["input_ids"],
+                                        "input_lengths": train_data["input_lengths"],
+                                        "token_mask": train_data["token_mask"],
+                                        "sample_mask": train_data["sample_mask"],
+                                    }
+                                ),
+                                timer=timer,
+                            )["reference_logprobs"]
                         )
 
                 if sdpo_cfg.get("shuffle_rollouts_across_prompts", False):

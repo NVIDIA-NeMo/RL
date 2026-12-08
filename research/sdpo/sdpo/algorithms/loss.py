@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""SDPO loss functions (logit-level self-distillation, and the SDPO+GRPO hybrid).
+"""SDPO loss function (logit-level self-distillation).
 
 Reference: Hübotter et al. (2026) "Reinforcement Learning via Self-Distillation"
            arXiv:2601.20802
@@ -22,7 +22,6 @@ from typing import Any, NotRequired, Optional, TypedDict
 import torch
 from pydantic import BaseModel
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import (
     LossFunction,
     LossInputType,
@@ -62,11 +61,6 @@ class SDPOLossConfig(BaseModel, extra="allow"):
                                         rollout step. Requires data["generation_logprobs"].
     """
 
-    # success_reward_threshold is intentionally REQUIRED (no default): it is the
-    # discriminator that distinguishes a pure-SDPO loss_fn from a hybrid one in
-    # the MasterConfig.loss_fn union (SDPOHybridLossConfig has no top-level
-    # success_reward_threshold, but does require grpo_weight). Giving it a default
-    # would let a hybrid block match this model and silently drop grpo_weight.
     success_reward_threshold: float
     kl_type: str = "reverse"
     mixed_kl_weight: float = 0.5
@@ -430,138 +424,5 @@ class SDPOLossFn(LossFunction):
                 .item()
             )
             metrics["sdpo/rollout_is_clip_frac/den"] = n_tok
-
-        return loss, metrics
-
-
-# ============================================================================
-# SDPO + GRPO hybrid loss
-# ============================================================================
-
-
-class SDPOHybridLossConfig(BaseModel, extra="allow"):
-    """Configuration for the SDPO+GRPO hybrid loss.
-
-    The hybrid blends a clipped policy-gradient (GRPO) term with the SDPO
-    logit-level KL distillation term:
-
-        L(θ) = grpo_weight · L_GRPO(θ)  +  (1 − grpo_weight) · L_SDPO(θ)
-
-    Note on fidelity: the paper combines the two *advantages*
-    (A = λ·A_GRPO + (1−λ)·A_SDPO). Because this codebase realizes SDPO as a KL
-    distillation loss rather than an advantage, we blend at the *loss* level
-    instead. Mixing the losses mixes their gradients, which captures the same
-    bias/variance trade-off the paper describes, but is not bit-identical to
-    the advantage-space formula.
-
-    The two component configs are nested (rather than flattened) so the
-    `reference_policy_kl_penalty` key — which means different things for SDPO
-    (anchor to the frozen-init policy) and GRPO (KL penalty in the PG loss) —
-    does not collide.
-
-    Fields:
-        grpo_weight: λ ∈ [0, 1]. 0 ⇒ pure SDPO, 1 ⇒ pure GRPO clipped-PG.
-        sdpo: an SDPOLossConfig (see SDPOLossFn).
-        grpo: a ClippedPGLossConfig (see ClippedPGLossFn).
-    """
-
-    # grpo_weight is REQUIRED (no default) so it discriminates the hybrid from a
-    # pure SDPOLossConfig in the MasterConfig.loss_fn union.
-    grpo_weight: float
-    sdpo: SDPOLossConfig
-    grpo: ClippedPGLossConfig
-
-
-class SDPOHybridLossFn(LossFunction):
-    """SDPO+GRPO hybrid loss, blended at the loss level.
-
-    Composes an inner SDPOLossFn and ClippedPGLossFn and returns
-
-        grpo_weight · L_GRPO + (1 − grpo_weight) · L_SDPO
-
-    The combined training forward (LossInputType.DISTILLATION_AND_LOGPROB)
-    produces both the distillation top-k logprobs (for the SDPO term) and the
-    next-token logprobs (for the clipped-PG term); see
-    nemo_rl/algorithms/loss/loss_input.py:prepare_loss_input.
-
-    The SDPO term only affects samples that have a teacher demonstration
-    (sdpo_mask=1); the GRPO term affects every valid sample. This means even
-    demonstration-less samples still receive the policy-gradient signal.
-
-    References:
-        Hübotter et al. (2026) "Reinforcement Learning via Self-Distillation"
-        arXiv:2601.20802 §4.5
-    """
-
-    loss_type = LossType.TOKEN_LEVEL
-    input_type = LossInputType.DISTILLATION_AND_LOGPROB
-
-    def __init__(self, cfg: SDPOHybridLossConfig):
-        # Accept a plain dict (e.g. from unit tests) as well as a validated model.
-        if isinstance(cfg, dict):
-            cfg = SDPOHybridLossConfig(**cfg)
-        self.grpo_weight: float = float(cfg.grpo_weight)
-        if not 0.0 <= self.grpo_weight <= 1.0:
-            raise ValueError(
-                f"SDPOHybridLossFn: grpo_weight must be in [0, 1], got {self.grpo_weight}"
-            )
-        self.sdpo_loss = SDPOLossFn(cfg.sdpo)
-        self.grpo_loss = ClippedPGLossFn(cfg.grpo)
-        # Core prepare_loss_input reads these two generic attributes for
-        # LossInputType.DISTILLATION_AND_LOGPROB.
-        self.distillation_loss = self.sdpo_loss
-        self.logprob_loss = self.grpo_loss
-
-    def __call__(
-        self,
-        student_topk_logprobs: torch.Tensor,
-        teacher_topk_logprobs: torch.Tensor,
-        H_all: Optional[torch.Tensor],
-        next_token_logprobs: torch.Tensor,
-        data: BatchedDataDict,
-        global_valid_seqs: torch.Tensor,
-        global_valid_toks: torch.Tensor,
-        policy_support_mask: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
-        sdpo_loss, sdpo_metrics = self.sdpo_loss(
-            student_topk_logprobs,
-            teacher_topk_logprobs,
-            H_all,
-            data,
-            global_valid_seqs,
-            global_valid_toks,
-            next_token_logprobs=next_token_logprobs,
-        )
-        grpo_loss, grpo_metrics = self.grpo_loss(
-            next_token_logprobs,
-            data,
-            global_valid_seqs,
-            global_valid_toks,
-            # Current top-k/top-p support; supplied only with filtering.
-            policy_support_mask=policy_support_mask,
-        )
-
-        loss = self.grpo_weight * grpo_loss + (1.0 - self.grpo_weight) * sdpo_loss
-
-        metrics: dict[str, Any] = {
-            "loss": loss.item(),
-            # Both component losses mask by sample_mask, so either count works.
-            "num_valid_samples": grpo_metrics["num_valid_samples"],
-            # loss-like values aggregate correctly under the worker's
-            # divide-by-num_global_batches-then-sum scheme (like "loss").
-            # grpo_weight is a constant and would be corrupted by it, so it is
-            # logged once per step in sdpo_train instead.
-            "hybrid/loss_grpo": grpo_loss.item(),
-            "hybrid/loss_sdpo": sdpo_loss.item(),
-        }
-        # Namespace the GRPO component metrics; keep SDPO's (already sdpo/*).
-        for k, v in grpo_metrics.items():
-            if k in ("loss", "num_valid_samples"):
-                continue
-            metrics[f"grpo/{k}"] = v
-        for k, v in sdpo_metrics.items():
-            if k in ("loss", "num_valid_samples"):
-                continue
-            metrics[k] = v
 
         return loss, metrics
