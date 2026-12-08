@@ -1324,8 +1324,10 @@ class RolloutReassembler:
         """Adjust each verified rollout once before publishing any rows.
 
         ``row_slots`` maps each row to its rollout. A Forest rollout with several
-        rows is measured once, over the generated tokens of all its verified
-        rows, and every row of the rollout takes the same adjusted reward.
+        rows is measured once, over the generated tokens of its verified rows that
+        train, and every row of the rollout takes the same adjusted reward. Rows
+        with no loss do not count: a retried root that
+        ``token_capture.forest.mask_uncontinued_roots`` masks adds no length.
         """
         config = self._length_penalty_config
         if config is None:
@@ -1338,7 +1340,14 @@ class RolloutReassembler:
         if not rollout_rewards:
             return {}
         slots = sorted(rollout_rewards)
-        generated = _generated_tokens_by_slot(rows, row_slots, len(checks))
+        trained = [
+            (row, slot)
+            for row, slot in zip(rows, row_slots, strict=True)
+            if not row.loss_masked
+        ]
+        generated = _generated_tokens_by_slot(
+            [row for row, _ in trained], [slot for _, slot in trained], len(checks)
+        )
         inputs, bypass = [], []
         for slot in slots:
             evidence = checks[slot]

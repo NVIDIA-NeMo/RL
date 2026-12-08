@@ -1826,6 +1826,75 @@ def test_forest_length_penalty_skips_failed_rows_but_adjusts_them(
     )
 
 
+@pytest.mark.parametrize("mask_uncontinued_roots", [False, True])
+def test_forest_length_penalty_counts_only_trained_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, mask_uncontinued_roots: bool
+) -> None:
+    # Rollout 0 retries its first request: root A, retry A' with the same prompt,
+    # then A -> B. A masked A' has no loss, so rollout 0 counts only A and B.
+    forest = _forest(monkeypatch, tmp_path, root_prompt=[7, 8])
+    config = LengthPenaltyConfig(
+        default=LengthPenaltyParams(
+            length_type="all_generated_tokens", group_total_length_penalty_coeff=0.2
+        )
+    )
+    forest.finalizer._length_penalty_config = config
+    forest.finalizer._mask_uncontinued_roots = mask_uncontinued_roots
+    owners = [f"group-{index}" for index in range(3)]
+    prompt = [{"role": "user", "content": "retried request"}]
+    first = gym.assert_clean(forest.harness.post(owners[0], prompt))
+    gym.assert_clean(forest.harness.post(owners[0], prompt))
+    gym.assert_clean(
+        forest.harness.post(
+            owners[0],
+            prompt + first["output"] + [{"role": "user", "content": "observation"}],
+        )
+    )
+    captured = [
+        list(forest.harness.manifest(owners[0]).records),
+        forest.capture([None], owner=owners[1])[0],
+        forest.capture([None, 0, 1], owner=owners[2])[0],
+    ]
+    length_input = prepare_length_penalty_input(
+        {"full_result": {"reward": 1.0}}, {"agent_ref": {"name": "agent"}}, config, None
+    )
+    result = forest.finalizer.finalize_group(
+        "group",
+        owners,
+        [
+            {**receipt(records, terminal=records[-1]), "capture_key": owner}
+            for owner, records in zip(owners, captured, strict=True)
+        ],
+        [1.0] * 3,
+        mask_sample=[False] * 3,
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=[f"group_g{index}" for index in range(3)],
+        logical_selections=[selection(records) for records in captured],
+        reward_checks=[RewardChecks(False, False, False, length_input)] * 3,
+    )
+    lengths = [2 if mask_uncontinued_roots else 3, 1, 3]
+    expected, _ = apply_group_length_penalties_from_inputs(
+        [length_input] * 3,
+        [1.0] * 3,
+        generated_lengths=lengths,
+        low_effort=[False] * 3,
+        config=config,
+    )
+    assert len(set(expected)) == len(set(lengths))
+    assert [
+        observation.reward for observation in result.reward_observations
+    ] == pytest.approx(expected)
+    rows = [forest.plane.rows["canonical", key] for key in result.meta.sample_ids]
+    slots = [tag["logical_slot"] for tag in result.meta.tags]
+    assert slots == [0, 0, 1, 2]
+    # Row 1 is the retry A'; it keeps the rollout's reward either way.
+    assert rows[1]["sample_mask"].item() == (0.0 if mask_uncontinued_roots else 1.0)
+    assert [row["total_reward"].item() for row in rows] == pytest.approx(
+        [expected[slot] for slot in slots]
+    )
+
+
 @pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
 def test_corrupt_row_dropped_by_the_cap_masks_the_owner_when_checked(
     forest: ForestCapture, scope: str
