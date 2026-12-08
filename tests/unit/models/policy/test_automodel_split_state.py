@@ -119,6 +119,13 @@ def dispatch(worker):
     worker.train_microbatch(data)
 
 
+def test_begin_train_step_rejects_pipeline_parallel(worker):
+    worker.pipeline = object()
+    with pytest.raises(NotImplementedError, match="SingleController split training"):
+        worker.begin_train_step(Mock())
+    assert worker._train_step_state is None
+
+
 def test_single_commit_and_retained_gradients(worker):
     before = worker.model.weight.detach().clone()
     worker.begin_train_step(Mock())

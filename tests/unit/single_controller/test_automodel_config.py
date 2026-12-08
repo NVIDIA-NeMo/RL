@@ -75,6 +75,7 @@ def test_lookahead_supported(
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.context_parallel_size", 2),
+        ("policy.automodel_cfg.pipeline_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),

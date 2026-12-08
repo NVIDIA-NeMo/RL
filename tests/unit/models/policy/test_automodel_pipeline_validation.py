@@ -61,6 +61,12 @@ def test_accepts_valid_config():
     _validate(_config(), model_config=SimpleNamespace(tie_word_embeddings=False))
 
 
+def test_accepts_non_colocated_collective_generation():
+    config = _config()
+    config["generation"]["colocated"]["enabled"] = False
+    _validate(config, model_config=SimpleNamespace(tie_word_embeddings=False))
+
+
 @pytest.mark.parametrize("interval", [None, 0])
 def test_pipeline_accepts_disabled_periodic_cache_clearing(interval):
     _validate(_config(clear_cache_every_n_steps=interval))
@@ -162,10 +168,6 @@ def test_logprob_batch_size_must_match_train_micro_batch_size():
             "reward_model_cfg",
         ),
         (lambda c: c.update(quant_cfg="int4"), "quant_cfg"),
-        (
-            lambda c: c["generation"]["colocated"].update(enabled=False),
-            "generation.colocated.enabled=false",
-        ),
         (
             lambda c: c["generation"].update(refit_transport="nixl"),
             "refit_transport",

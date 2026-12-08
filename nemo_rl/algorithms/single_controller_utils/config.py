@@ -2197,6 +2197,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.automodel_cfg.context_parallel_size": (
             automodel["context_parallel_size"] != 1
         ),
+        "policy.automodel_cfg.pipeline_parallel_size": (
+            automodel["pipeline_parallel_size"] != 1
+        ),
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
         ),
@@ -2220,7 +2223,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
-            "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
+            "TP=CP=PP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"
         )
 

@@ -1050,6 +1050,7 @@ class AutomodelPolicyWorkerImpl(
         mbs: Optional[int] = None,
     ) -> None:
         """Open an SC step, retaining ownership until finish or abort."""
+        self._raise_if_pipeline_parallel("SingleController split training")
         if self._train_step_commit_failed:
             raise RuntimeError("SC commit failed; restart the run from a checkpoint")
         if self._train_step_state is not None:

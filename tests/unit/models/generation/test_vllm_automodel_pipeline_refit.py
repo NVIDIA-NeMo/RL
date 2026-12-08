@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Colocated vLLM refit from a pipeline-parallel Automodel policy."""
+"""Colocated and non-colocated vLLM refit from a pipeline-parallel Automodel policy."""
 
+import asyncio
 import os
 import shutil
 
@@ -28,6 +29,9 @@ from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.lm_policy import Policy
+from nemo_rl.weight_sync.collective_weight_synchronizer import (
+    CollectiveWeightSynchronizer,
+)
 from tests.unit.conftest import TEST_ASSETS_DIR
 
 pytestmark = pytest.mark.vllm
@@ -59,7 +63,9 @@ def tiny_untied_llama_path():
     yield model_path
 
 
-def _generation_config(model_path: str) -> dict:
+def _generation_config(
+    model_path: str, *, colocated: bool = True, async_engine: bool = False
+) -> dict:
     return {
         "backend": "vllm",
         "model_name": model_path,
@@ -81,15 +87,18 @@ def _generation_config(model_path: str) -> dict:
             "expert_parallel_size": 1,
             "gpu_memory_utilization": 0.3,
             "max_model_len": 256,
-            "async_engine": False,
+            "async_engine": async_engine,
             "skip_tokenizer_init": False,
             "load_format": "dummy",
             "enforce_eager": "True",
             "kv_cache_dtype": "auto",
         },
         "colocated": {
-            "enabled": True,
-            "resources": {"gpus_per_node": None, "num_nodes": None},
+            "enabled": colocated,
+            "resources": {
+                "gpus_per_node": None if colocated else 1,
+                "num_nodes": None if colocated else 1,
+            },
         },
         "vllm_kwargs": {},
     }
@@ -189,25 +198,128 @@ def test_colocated_refit_from_pipeline_parallel_policy(tiny_untied_llama_path):
         )
         generated = vllm_generation.generate(prompts, greedy=True)
         vllm_generation.finish_generation()
-
-        policy.prepare_for_lp_inference()
-        policy_logprobs = policy.get_logprobs(
-            BatchedDataDict(
-                {
-                    "input_ids": generated["output_ids"],
-                    "input_lengths": generated["unpadded_sequence_lengths"],
-                }
-            )
-        )["logprobs"]
-        mask = torch.zeros_like(generated["logprobs"], dtype=torch.bool)
-        for row, total_len in enumerate(generated["unpadded_sequence_lengths"]):
-            mask[row, 8:total_len] = True
-        abs_diff = (generated["logprobs"] - policy_logprobs).abs().masked_select(mask)
-        assert abs_diff.numel() > 0
-        assert torch.exp(abs_diff).mean() <= 1.05, abs_diff
+        _assert_vllm_matches_policy_logprobs(policy, generated, prompt_len=8)
     finally:
         if vllm_generation is not None:
             vllm_generation.shutdown()
         if policy is not None:
             policy.shutdown()
         cluster.shutdown()
+
+
+def _generate_async_batch(
+    vllm_generation: VllmGeneration, prompts: BatchedDataDict, pad_token_id: int
+) -> BatchedDataDict:
+    async def _run() -> list[BatchedDataDict]:
+        outputs: list[BatchedDataDict] = []
+        for item in prompts.make_microbatch_iterator(microbatch_size=1):
+            async for _, result in vllm_generation.generate_async(item, greedy=True):
+                outputs.append(result)
+        return outputs
+
+    return BatchedDataDict.from_batches(
+        asyncio.run(_run()),
+        pad_value_dict={"output_ids": pad_token_id, "logprobs": 0.0},
+    )
+
+
+def _assert_vllm_matches_policy_logprobs(
+    policy: Policy, generated: BatchedDataDict, prompt_len: int
+) -> None:
+    policy.prepare_for_lp_inference()
+    policy_logprobs = policy.get_logprobs(
+        BatchedDataDict(
+            {
+                "input_ids": generated["output_ids"],
+                "input_lengths": generated["unpadded_sequence_lengths"],
+            }
+        )
+    )["logprobs"]
+    mask = torch.zeros_like(generated["logprobs"], dtype=torch.bool)
+    for row, total_len in enumerate(generated["unpadded_sequence_lengths"]):
+        mask[row, prompt_len:total_len] = True
+    abs_diff = (generated["logprobs"] - policy_logprobs).abs().masked_select(mask)
+    assert abs_diff.numel() > 0
+    assert torch.exp(abs_diff).mean() <= 1.05, abs_diff
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 3,
+    reason="needs 3 GPUs (2 for PP=2 policy + 1 for disaggregated vLLM)",
+)
+@pytest.mark.timeout(900)
+def test_non_colocated_collective_refit_from_pipeline_parallel_policy(
+    tiny_untied_llama_path,
+):
+    """Disaggregated async vLLM receives updated PP weights over NCCL collective."""
+    tokenizer = get_tokenizer({"name": tiny_untied_llama_path})
+    generation_config = configure_generation_config(
+        _generation_config(tiny_untied_llama_path, colocated=False, async_engine=True),
+        tokenizer,
+    )
+    train_cluster = RayVirtualCluster(
+        name="pp_noncoloc_train",
+        bundle_ct_per_node_list=[2],
+        use_gpus=True,
+        num_gpus_per_node=2,
+        max_colocated_worker_groups=1,
+    )
+    inference_cluster = RayVirtualCluster(
+        name="pp_noncoloc_gen",
+        bundle_ct_per_node_list=[1],
+        use_gpus=True,
+        num_gpus_per_node=1,
+        max_colocated_worker_groups=1,
+    )
+    vllm_generation = None
+    policy = None
+    synchronizer = None
+    try:
+        policy = Policy(
+            cluster=train_cluster,
+            config=_policy_config(tiny_untied_llama_path, generation_config),
+            tokenizer=tokenizer,
+            init_reference_model=False,
+        )
+        vllm_generation = VllmGeneration(inference_cluster, generation_config)
+        synchronizer = CollectiveWeightSynchronizer(
+            policy=policy,
+            generation=vllm_generation,
+            train_cluster=train_cluster,
+            inference_cluster=inference_cluster,
+        )
+        synchronizer.init_communicator()
+
+        input_ids = torch.randint(0, 1000, (4, 16))
+        train_batch = BatchedDataDict(
+            {
+                "input_ids": input_ids,
+                "input_lengths": torch.full((4,), 16, dtype=torch.int32),
+                "token_mask": torch.ones(4, 16),
+                "sample_mask": torch.ones(4),
+            }
+        )
+        prompts = BatchedDataDict(
+            {
+                "input_ids": input_ids[:, :8],
+                "input_lengths": torch.full((4,), 8, dtype=torch.int32),
+            }
+        )
+        pad_token_id = vllm_generation.cfg.get("_pad_token_id", tokenizer.pad_token_id)
+
+        # Exercise two consecutive train -> collective refit -> generate cycles.
+        for _ in range(2):
+            policy.prepare_for_training()
+            policy.train(train_batch, NLLLossFn())
+            synchronizer.sync_weights()
+            generated = _generate_async_batch(vllm_generation, prompts, pad_token_id)
+            _assert_vllm_matches_policy_logprobs(policy, generated, prompt_len=8)
+    finally:
+        if synchronizer is not None:
+            synchronizer.shutdown()
+        if vllm_generation is not None:
+            vllm_generation.shutdown()
+        if policy is not None:
+            policy.shutdown()
+        inference_cluster.shutdown()
+        train_cluster.shutdown()

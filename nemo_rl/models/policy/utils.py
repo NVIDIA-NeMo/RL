@@ -238,8 +238,6 @@ def validate_automodel_pipeline_config(
         and config["reward_model_cfg"]["enabled"],
         "quant_cfg": config.get("quant_cfg") is not None,
         "multimodal (VLM) models": is_vlm,
-        "generation.colocated.enabled=false": generation_cfg is not None
-        and not generation_cfg["colocated"]["enabled"],
         "generation.refit_transport": generation_cfg is not None
         and generation_cfg.get("refit_transport") is not None,
     }
