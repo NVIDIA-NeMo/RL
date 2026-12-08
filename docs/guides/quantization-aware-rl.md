@@ -1,6 +1,6 @@
 # Quantization-Aware RL (QARL)
 
-Quantization-Aware RL (QARL) integrates [NVIDIA Model Optimizer (ModelOpt)](https://github.com/NVIDIA/Model-Optimizer) into the NeMo RL training loop, enabling quantization-aware training and generation for both GRPO and on-policy distillation workflows. QARL automatically quantizes a standard model at initialization, maintains quantizer state (amax values) throughout training, and transfers quantized state to vLLM during weight refit. By default, vLLM generation uses fake-quantized modules. For NVFP4 W4A16 rollout experiments, NeMo RL can instead stream packed real-quant ModelOpt NVFP4 weights into vLLM.
+Quantization-Aware RL (QARL) integrates [NVIDIA Model Optimizer (ModelOpt)](https://github.com/NVIDIA/Model-Optimizer) into the NeMo RL training loop, enabling quantization-aware training and generation for both GRPO and on-policy distillation workflows. QARL automatically quantizes a standard model at initialization, maintains quantizer state (amax values) throughout training, and transfers quantized state to vLLM during weight refit. By default, vLLM generation uses fake-quantized modules. Real-quant rollout instead exports the policy through ModelOpt's canonical Hugging Face schema and uses vLLM's native ModelOpt loader.
 
 ## Overview
 
@@ -9,13 +9,21 @@ In a standard NeMo RL loop, model weights are trained in full precision and refi
 There are two vLLM rollout modes:
 
 - **Fake-quant rollout**: vLLM receives folded full-precision weights and runs fake-quantized layers. This is the default when `policy.generation.quant_cfg` is set.
-- **Real-quant rollout**: vLLM is initialized with ModelOpt NVFP4 kernels and receives packed NVFP4 weights plus scale tensors during every refit. Enable this with `policy.generation.real_quant: true`.
+- **Real-quant rollout**: vLLM receives canonical packed weights and format-owned sidecars during every refit. Enable this with `policy.generation.real_quant: true`; `policy.quant_cfg` is the sole source of the rollout quantization format. ModelOpt owns packing and scale semantics, Megatron-Bridge owns distributed topology and Hugging Face naming, and vLLM selects the native runtime method.
 
-See [Verified Configurations](#verified-configurations) for the workflow + recipe combinations that have been empirically validated, and [Supported Quantization Formats](#supported-quantization-formats) for the full set of available formats. W4A4 (`NVFP4_DEFAULT_CFG`) converges for on-policy distillation but has been observed to have convergence issues on GRPO; W4A16 (NVFP4 weights, native-dtype activations) works for GRPO.
+Real-quant rollout is supported by the non-streaming GRPO and distillation entrypoints. PPO and SingleController do not yet initialize the policy before the rollout engine to obtain its deployment metadata; those entrypoints reject real-quant mode at setup. SingleController support is tracked in [#5415](https://github.com/NVIDIA-NeMo/RL/issues/5415). This restriction does not apply to fake quantization.
+
+See [Verified Configurations](#verified-configurations) for the workflow + recipe combinations that have been empirically validated, and [Supported Quantization Formats](#supported-quantization-formats) for the full set of available formats. Results are recipe- and model-specific: the generic W4A4 `NVFP4_DEFAULT_CFG` has known GRPO convergence issues, while the routed-expert Qwen3 W4A4 real-quant recipe below completed the documented single-seed campaign.
+
+## Worker Class Selection
+
+`policy.worker_extension_cls_fqn` and `policy.generation.worker_extension_cls_fqn` select the policy and vLLM workers. When `quant_cfg` or `policy.generation.real_quant` is set, the FQN must match the ModelOpt worker for the selected backend (Megatron, or synchronous/asynchronous vLLM). An incompatible FQN raises an error naming the required class before workers are allocated. Custom subclasses are not accepted with quantization.
+
+Existing recipes can continue to omit the field: initialization fills it into the config and warns with the selected FQN. Set that FQN explicitly to silence the warning; update it if you change backend or `vllm_cfg.async_engine`. Frozen non-colocated teachers clear the student's quantization and worker-extension settings and use the plain Megatron worker.
 
 ## Verified Configurations
 
-The following workflow + quantization recipe combinations have been validated end-to-end (Megatron training + NVFP4-quantized vLLM generation + held-out validation):
+The following table records prior recipe campaigns and the validation level reached. Real-quant results that predate the native vLLM loader migration require architecture-specific revalidation on the native path.
 
 | Workflow | Quantization | Recipe | Status | Example Config |
 |---|---|---|---|---|
@@ -24,18 +32,64 @@ The following workflow + quantization recipe combinations have been validated en
 | QA-GRPO | W4A4 | `NVFP4_DEFAULT_CFG` | ⚠️ Known convergence issue | `examples/modelopt/qa_grpo_math_megatron.yaml` |
 | QA-Distillation | W4A4 | `examples/modelopt/quant_configs/nano3_nvfp4_default.yaml` | ✅ Converges | `examples/modelopt/qa_distillation_nano3_megatron.yaml` |
 | QA-GRPO | W4A16 | `NVFP4_MLP_WEIGHT_ONLY_CFG` | ✅ Smoke tested on MoE | `examples/modelopt/qa_grpo_qwen3_30ba3b_megatron.yaml` |
-| QA-GRPO real quantization rollout | W4A16 | `examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml` with `policy.generation.real_quant: true` | ✅ Converges | `examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml` |
+| QA-GRPO real quantization rollout | W4A16 | `examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml` with `policy.generation.real_quant: true` | ✅ CI functional run (`tests/functional/modelopt_quant_rollout.sh`) | `examples/modelopt/qa_grpo_math_megatron.yaml` |
+| QA-GRPO real quantization rollout | Mixed MXFP8/W4A16 | `examples/modelopt/quant_configs/mxfp8_attention_nvfp4_mlp.yaml` with `policy.generation.real_quant: true` | ✅ Completed 150-step native-loader run (manual) | `examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-mxfp8-nvfp4-mixed.yaml` |
+| QA-GRPO real quantization rollout | Grouped-MoE W4A4 | `examples/modelopt/quant_configs/nvfp4_experts.yaml` with `policy.generation.real_quant: true` | ✅ Two-step Qwen3.5 native-loader run | `examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml` with TP1/CP1/EP16 policy and TP4 rollout overrides |
+| QA-GRPO real quantization rollout | W4A16 | `examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml` with `policy.generation.real_quant: true` | Historical convergence; native-loader revalidation pending | `examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml` |
+| QA-GRPO real quantization rollout | W4A16 | `examples/modelopt/quant_configs/nvfp4_experts_weightonly.yaml` with `policy.generation.real_quant: true` | Historical hybrid MoE/Mamba convergence; native-loader revalidation pending | `examples/configs/recipes/llm/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real.yaml` |
+| QA-GRPO real quantization rollout | W4A4 | `examples/modelopt/quant_configs/nvfp4_experts.yaml` with `policy.generation.real_quant: true` | Historical 300-step Qwen3-30B-A3B run; native-loader revalidation pending | `examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real.yaml` |
 
-The `nvfp4_a16.yaml` custom YAML enables NVFP4 e2m1 weight quantization (with dynamic e4m3 micro-block scales) and leaves activations unquantized; weights are still exercised through both Megatron training and vLLM generation. The `nvfp4_a16_mlp_only.yaml` recipe restricts W4A16 to MLP weights for real-quant rollout.
+The `nvfp4_a16.yaml` custom YAML enables NVFP4 e2m1 weight quantization (with dynamic e4m3 micro-block scales) and leaves activations unquantized; weights are still exercised through both Megatron training and vLLM generation. The `nvfp4_a16_mlp_only.yaml` recipe restricts W4A16 to MLP weights for real-quant rollout. The `nvfp4_experts_weightonly.yaml` recipe, used for Nano3 real-quant rollout, applies W4A16 to routed experts only and keeps Mamba, attention and shared experts in BF16.
+
+## Dynamic FP8 KV Cache
+
+For vLLM rollouts with FP8 precision (including MXFP8 weights), configure:
+
+```yaml
+policy:
+  generation:
+    vllm_cfg:
+      precision: fp8
+      kv_cache_dtype: fp8_per_token_head
+    vllm_kwargs:
+      attention_backend: TRITON_ATTN
+```
+
+K and V scales are computed independently for each token and KV head when writing the cache, and stored alongside the FP8 cache. Static policy KV scales are not synchronized during weight refits. This requires a vLLM build supporting `fp8_per_token_head`. Explicitly incompatible attention backends raise an error; when no backend is specified, vLLM selects or rejects the backend. NeMo RL does not override the configured backend.
+
+DeepSeek's specialized MLA cache and ModelOpt `real_quant` rollout are not supported. Mamba state caches are unaffected. This configures rollout cache storage; it does not change policy training attention.
+
+For command-line overrides, use `policy.generation.vllm_cfg.kv_cache_dtype=fp8_per_token_head` and `++policy.generation.vllm_kwargs.attention_backend=TRITON_ATTN`.
+The default `kv_cache_dtype: auto` preserves the existing cache behavior.
+
+## Simulated KV-Cache Quantization
+
+QARL can apply ModelOpt fake quantization to the attention K/V tensors in both the Megatron policy and the vLLM rollout model. Use the same quantization recipe for both workers so calibrated K/V amax values from the policy can be transferred to matching rollout quantizers during refit. The only supported exception is rollout-only FP8 K/V fake quantization with `use_constant_amax: true`; vLLM computes the constant amax locally, so no policy-side K/V quantization or amax transfer is required.
+
+```yaml
+policy:
+  quant_cfg: /absolute/path/to/examples/modelopt/quant_configs/kv_cache_fp8.yaml
+
+  generation:
+    backend: vllm
+    quant_cfg: /absolute/path/to/examples/modelopt/quant_configs/kv_cache_fp8.yaml
+```
+
+The KV-only examples are:
+
+- `kv_cache_fp8.yaml`: FP8 E4M3 K/V fake quantization with constant amax.
+- `kv_cache_nvfp4.yaml`: calibrated NVFP4 K/V fake quantization with dynamic per-block scales and a calibrated global amax.
+
+NVFP4 K/V quantization has shown training-quality degradation in current experiments. It is intended for studying QARL-based recovery of PTQ accuracy and alternative recipes, including mixed formats and quantizing K/V in only selected layers.
+
+These recipes enable only the attention K/V quantizers, isolating K/V fake quantization from weight and other activation quantization. To combine K/V quantization with other formats, define all required quantizers in a single recipe.
+
+This path does not enable vLLM's native FP8 KV-cache storage. Set neither `policy.generation.real_quant` nor a native vLLM KV-cache dtype for these simulated recipes.
 
 ## ModelOpt Layer Spec Toggle
 
 For QARL configs, try setting `policy.disable_modelopt_layer_spec=true` first.
-This keeps ModelOpt quantization enabled while using the standard Megatron layer
-specs instead of ModelOpt's custom layer specs. This is usually faster and works
-for most models, but it is not guaranteed for every architecture or recipe. If
-you encounter errors with the standard Megatron layer specs, leave it unset or
-set it to `false` to exercise ModelOpt's Megatron layer-spec path.
+This keeps ModelOpt quantization enabled while using the standard Megatron layer specs instead of ModelOpt's custom layer specs. This is usually faster and works for most models, but it is not guaranteed for every architecture or recipe. If you encounter errors with the standard Megatron layer specs, leave it unset or set it to `false` to exercise ModelOpt's Megatron layer-spec path.
 
 ## Quantization-Aware GRPO (QA-GRPO)
 
@@ -87,15 +141,19 @@ sbatch \
     ray.sub
 ```
 
-## Real-Quant NVFP4 Rollout (W4A16)
+## Real-Quant ModelOpt Rollout
 
-Real-quant rollout is intended for checking the deployment-style vLLM path during RL, not only the fake-quant training path. With `policy.generation.real_quant: true`, the Megatron policy worker exports ModelOpt QAT weights as packed NVFP4 tensors during refit, and the vLLM worker loads them into ModelOpt NVFP4 layers. This exercises vLLM's real FP4 kernel path during rollout while the policy training worker remains a QAT model.
+Real-quant rollout exercises deployment-style vLLM kernels during RL, not only the fake-quant training path. With `policy.generation.real_quant: true`, the Megatron policy worker exports canonical ModelOpt tensors through Megatron-Bridge, and vLLM loads them through its native ModelOpt checkpoint path. The policy training worker remains a QAT model.
 
-This path is validated for W4A16.
+NVFP4 W4A4 and W4A16 are supported recipe examples of this general path; see the validation matrix above for their current status. The policy recipe must select only formats and tensors supported by the target model and pinned vLLM loader; no separate generation-side recipe or ignore list is applied.
+
+`policy.generation.real_quant_ignore` has been removed and is rejected at startup, even when empty or null. Move its exclusions into the ModelOpt recipe selected by `policy.quant_cfg`, so training and real-quant rollout use the same selection. The shipped Nano3, Nemotron3 Super, and Qwen3 MoE real-quant recipes already use `nvfp4_experts_weightonly.yaml` (W4A16) or `nvfp4_experts.yaml` (W4A4). These recipes enable only routed-expert quantizers and explicitly exclude MTP; attention, shared experts, and other non-routed-expert paths remain in their native dtype.
+
+For NVFP4 MoE refit, the resolved vLLM backend must be `VLLM_CUTLASS`, `FLASHINFER_TRTLLM`, `FLASHINFER_CUTLASS`, `FLASHINFER_CUTEDSL_BATCHED`, or `MARLIN`. Other backends are rejected at model load because their CUDA-graph scale storage is not preserved by the refit integration. This restriction also applies when CUDA graphs are disabled.
 
 ### Minimal Configuration
 
-Start from a Megatron GRPO config and add the ModelOpt weight-only recipe to both the policy and generation sections:
+Start from a Megatron GRPO config, set the ModelOpt weight-only recipe on the policy, and enable real quantization for generation:
 
 ```yaml
 policy:
@@ -103,8 +161,36 @@ policy:
 
   generation:
     backend: vllm
-    quant_cfg: examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml
     real_quant: true
+```
+
+For routed-expert Qwen3 MoE W4A4, use the block-16 E2M1 policy recipe:
+
+```yaml
+policy:
+  quant_cfg: examples/modelopt/quant_configs/nvfp4_experts.yaml
+
+  generation:
+    backend: vllm
+    real_quant: true
+```
+
+ModelOpt derives the canonical configuration from `policy.quant_cfg`, and vLLM selects the corresponding native method. NeMo RL does not infer W4A4, W4A16, or another format from recipe names, and it does not translate unsupported schemas. Depending on vLLM, an unsupported format or fused-layer combination may be rejected or may select an unquantized fallback. Inspect representative native methods before treating a recipe as qualified.
+
+For the pinned vLLM 0.33.0 loader, see the [ModelOpt schema support table](../design-docs/modelopt-real-quant-architecture.md#formats). `FP8_PER_CHANNEL_PER_TOKEN` and `FP8_PB_WO` cover dense linear layers only in uniform schemas; inside mixed schemas, `FP8_PB_WO` also covers MoE when all block-FP8 MoE layers share one group size. ModelOpt can export MXFP4 beyond GPT-OSS; the limitation is consuming that schema through this real-quant rollout/refit path, not ModelOpt export itself. vLLM's separate GPT-OSS MXFP4 weight-only loader is not interchangeable with this path. Loader support is source-checked; only the validation matrix above describes empirically validated workflows.
+
+For Nano3 W4A16 real-quant rollout, use the routed-expert weight-only policy recipe. It quantizes only routed experts and leaves Mamba, attention and shared experts in BF16:
+
+```yaml
+policy:
+  quant_cfg: examples/modelopt/quant_configs/nvfp4_experts_weightonly.yaml
+
+  generation:
+    backend: vllm
+    real_quant: true
+    vllm_cfg:
+      gpu_memory_utilization: 0.35
+      enable_prefix_caching: false
 ```
 
 The ready-to-run 2-node DAPO long-context recipe is:
@@ -113,9 +199,22 @@ The ready-to-run 2-node DAPO long-context recipe is:
 examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml
 ```
 
-For a BF16 baseline, copy the recipe, remove `policy.quant_cfg`,
-`policy.generation.quant_cfg`, and `policy.generation.real_quant`, and use distinct
-checkpoint and log directories.
+The ready-to-run Nano3 4-node x 4-GPU smoke recipe is:
+
+```text
+examples/configs/recipes/llm/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real.yaml
+```
+
+The Qwen3-30B-A3B W4A4 real-quant recipe is:
+
+```text
+examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real.yaml
+```
+
+This recipe contains the 300-step, 256-example-validation campaign settings.
+The GB200 nightly driver overrides it to a two-step, 32-example smoke test.
+
+For a BF16 baseline, copy the recipe, remove `policy.quant_cfg`, `policy.generation.quant_cfg`, and `policy.generation.real_quant`, and use distinct checkpoint and log directories.
 
 ### Running the Example
 
@@ -127,11 +226,27 @@ uv run --extra mcore --extra modelopt --extra vllm \
   --config examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml
 ```
 
-For Slurm, wrap the same command in `ray.sub` as shown in [Running QA-GRPO](#running-qa-grpo). Keep the W4A16 and BF16 runs separate and use distinct checkpoint directories.
+For Nano3:
+
+```bash
+uv run --extra mcore --extra modelopt --extra vllm \
+  examples/run_grpo.py \
+  --config examples/configs/recipes/llm/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real.yaml
+```
+
+For Qwen3 MoE W4A4:
+
+```bash
+uv run --extra mcore --extra modelopt --extra vllm \
+  examples/run_grpo.py \
+  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real.yaml
+```
+
+For Slurm, wrap the same command in `ray.sub` as shown in [Running QA-GRPO](#running-qa-grpo). Keep each quantized and BF16 comparison arm separate and use distinct checkpoint directories.
 
 ### Checkpoints and Fresh Starts
 
-Real-quant rollout is sensitive to stale Megatron conversion checkpoints. For a clean first-step comparison, move aside or remove both the training checkpoint and the converted Megatron checkpoint before launching:
+For a clean first-step comparison, use a new, empty `checkpointing.checkpoint_dir`; NeMo RL resumes automatically from the highest `step_*` directory it finds. The Megatron policy path also uses a converted startup checkpoint, so move aside both the training checkpoint and the converted Megatron checkpoint before launching:
 
 ```bash
 # Training checkpoint: matches `checkpointing.checkpoint_dir` in your config.
@@ -144,7 +259,7 @@ MEGATRON_CKPT_ROOT="${NRL_MEGATRON_CHECKPOINT_DIR:-${HF_HOME:-$HOME/.cache/huggi
 mv "$MEGATRON_CKPT_ROOT/<hf-model-subdir>" "$MEGATRON_CKPT_ROOT/<hf-model-subdir>.old"
 ```
 
-If `NRL_MEGATRON_CHECKPOINT_DIR` is set, clear the subdirectory used by the run. On first startup, the log should show that iteration 0 was saved or loaded from a freshly generated conversion checkpoint.
+If `NRL_MEGATRON_CHECKPOINT_DIR` is set, move aside the subdirectory used by the run. On first startup, the log should show that iteration 0 was saved or loaded from a freshly generated conversion checkpoint.
 
 For long runs on queues with short wall times, enable periodic checkpointing and submit dependency jobs with `afterany` so the next job can resume from the checkpoint written by the previous job.
 
@@ -154,9 +269,11 @@ A healthy W4A16 real-rollout run should include these lines or equivalent vLLM l
 
 ```text
 quantization=modelopt_fp4
-Using NvFp4LinearBackend.MARLIN for NVFP4 GEMM
+Weight-only FP4 compression will be used leveraging the Marlin kernel
 MegatronQuantPolicyWorker[rank=0]: Packed ... groups of tensors
 ```
+
+A W4A4 run should show the same ModelOpt checkpoint/refit signals and an activation-quantizing native method. Backend selection and validation are owned by vLLM rather than a NeMo RL format-specific check.
 
 It should not include:
 
@@ -172,10 +289,11 @@ For an initial sanity check, compare the first `Generation KL Error` with the BF
 
 | Symptom | Likely Cause | Action |
 |---|---|---|
-| vLLM does not log `quantization=modelopt_fp4` | `policy.generation.real_quant` is not set or generation is not using vLLM | Check the YAML under `policy.generation` |
+| vLLM does not log `quantization=modelopt` | `policy.generation.real_quant` is not set or generation is not using vLLM | Check the YAML under `policy.generation` |
 | `Using rollout logprobs` appears | The run is bypassing policy/reference logprob computation | Do not use rollout logprobs for real-quant validation |
-| First-step W4A16 `Generation KL Error` is much higher than BF16 | Stale converted Megatron checkpoint or refit/export mismatch | Clear checkpoints and rerun; confirm packed tensors are streamed |
-| `negative scales` warning appears | Invalid or stale NVFP4 scale tensors reached vLLM | Clear checkpoints and verify `nvfp4_a16_mlp_only.yaml` is used for both policy and generation |
+| First-step W4A16 `Generation KL Error` is much higher than BF16 | Stale resume state, a stale converted Megatron checkpoint on the Megatron path, or a refit/export mismatch | Use a fresh training checkpoint directory; on Megatron also move aside the converted startup checkpoint; confirm packed tensors are streamed |
+| `negative scales` warning appears | Invalid or stale NVFP4 scale tensors reached vLLM | Use a fresh checkpoint directory and verify `policy.quant_cfg` resolves to a supported NVFP4 recipe |
+| Nano3 first-step KL is high while dense W4A16 is healthy | The policy recipe quantized a Nano3-sensitive path or the exported payload does not match the native vLLM layout | Use `nvfp4_experts_weightonly.yaml` as `policy.quant_cfg` and inspect the first refit |
 | CUDA invalid argument during refit or generation | vLLM consumed malformed packed tensors or stale IPC state | Restart from a fresh job and inspect the first real-quant refit logs |
 
 ## Quantization-Aware Distillation (On-Policy QAD)
@@ -220,15 +338,15 @@ These parameters are added under the `policy` section:
 | `quant_batch_size` | Batch size during calibration |
 | `quant_sequence_length` | Sequence length for calibration data |
 
-The `policy.generation.quant_cfg` should match `policy.quant_cfg` to ensure consistent quantization between training and generation.
+For fake-quant rollout, `policy.generation.quant_cfg` should match `policy.quant_cfg`. For real-quant rollout, leave `policy.generation.quant_cfg` unset or `null`; the canonical vLLM configuration is generated exclusively from `policy.quant_cfg` after policy initialization.
 
 Generation-specific parameters are added under `policy.generation`:
 
 | Parameter | Description |
 |---|---|
-| `quant_cfg` | Quantization config used by the vLLM generation worker. For QARL, this should normally match `policy.quant_cfg`. |
-| `real_quant` | When `true`, vLLM uses ModelOpt NVFP4 real kernels and receives packed quantized weights during refit. When unset or `false`, vLLM uses fake-quantized generation. |
-| `real_quant_ignore` | Optional list of vLLM parameter name patterns that should stay in native dtype during real-quant rollout. If omitted, NeMo RL uses the default ModelOpt NVFP4 ignore set for sensitive layers such as attention and output heads. |
+| `quant_cfg` | ModelOpt recipe used only for simulated/fake-quant vLLM generation. Set it to `null` for real-quant rollout. |
+| `real_quant` | When `true`, vLLM receives ModelOpt-packed weights and deployment scales during refit. `policy.quant_cfg` selects the format. Verify that the pinned vLLM selects the intended native method; unsupported schemas may be rejected or may fall back to an unquantized method. When unset or `false`, vLLM uses fake-quantized generation. |
+| `real_quant_export_cpu_offload` | Boolean required for real-quant rollout. Defaults to `false`: colocated CUDA-IPC and non-colocated collective refit consume the packed export tensors on GPU, and holding them there costs at most the largest exported parameter (for example the vocabulary matrix) for one group. Set to `true` to copy the packed export tensors to CPU before refit: this lowers that transient GPU memory, and the GPU -> CPU -> GPU round trip slows every refit (for example 33.3 s instead of 21.9 s per refit for Qwen3-30B-A3B NVFP4 W4A4 on 16 GPUs). |
 
 ## Megatron Checkpoint Directory
 
@@ -238,23 +356,24 @@ On first run, the HF model is automatically converted to a Megatron checkpoint. 
 export NRL_MEGATRON_CHECKPOINT_DIR="/path/to/your/megatron/checkpoints"
 ```
 
-## Differences from FP8 Training
+## Transformer Engine Training vs. ModelOpt QARL
 
-QARL (via ModelOpt) and NeMo RL's built-in [FP8 training](../fp8.md) (via TransformerEngine) serve different purposes:
+Low-precision training and deployment-matched QARL serve different purposes:
 
-- **TransformerEngine FP8** focuses on **speeding up pre-training and fine-tuning** using real quantization. It replaces linear layers with FP8-native implementations that compute directly in reduced precision for throughput gains.
+- **Transformer Engine (TE) FP8/FP4 training** uses native low-precision kernels and adaptive scales to reduce training cost while aiming for BF16-like learning. Enabling low-precision compute during RL is not, by itself, QARL: it does not ensure that training matches the final quantized inference recipe. See [FP8 training](../fp8.md) and the [TE training flow](https://docs.nvidia.com/deeplearning/transformer-engine/features/low_precision_training/introduction/introduction.html).
 
-- **ModelOpt QARL** focuses on **recovering accuracy under quantization** using quantization-aware training. The policy forward pass uses quantized weights and, depending on the recipe, quantized activations while the backward pass uses full-precision gradients, so the model learns to be robust to quantization error. vLLM generation can run fake-quantized layers for W4A8/W4A16 recipes.
-  W4A16 experiments can also use real ModelOpt NVFP4 kernels.
+- **ModelOpt QARL** trains the policy for its intended deployment quantization, including mixed formats across layers and calibrated scales where required. Simulated QAT uses QDQ in the forward pass and higher-precision backpropagation with STE; rollout can use fake quantization or native real-quant kernels. Export preserves the supported deployment recipe. See [ModelOpt QAT](https://nvidia.github.io/Model-Optimizer/guides/_basic_quantization.html#quantization-aware-training-qat-and-quantization-aware-distillation-qad).
+
+For calibrated ModelOpt NVFP4 QARL, "static" refers to the global scale: it is calibrated before QAT and held fixed, while block scales can still be computed dynamically. TE instead adapts its training scales to changing tensors for training efficiency; those scales are not calibrated for a fixed deployment recipe.
 
 ## Supported Quantization Formats
 
-- **Weight quantization**: per-tensor, per-channel, and block-wise formats are all supported. In fake-quant rollout, weights are pre-folded on the policy (Megatron) side before transfer to vLLM. In W4A16 real-quant rollout, weights are packed as NVFP4 tensors and streamed with their scale tensors.
-- **Input (activation) quantization**: only per-tensor is supported. The input quantizer amax is synced to vLLM as a per-tensor scalar.
+- **Weight quantization**: per-tensor, per-channel, and block-wise formats are supported by fake-quant rollout. Real-quant rollout accepts only formats supported by both ModelOpt functional export and the pinned vLLM. Static NVFP4 preserves calibrated per-block and global amax state through distributed reconstruction.
+- **Input (activation) quantization**: fake-quant rollout supports the existing ModelOpt recipes. Real-quant activation support is limited to canonical ModelOpt formats accepted by the pinned vLLM; required activation sidecars are emitted by ModelOpt and transported without format-specific NeMo RL handling.
 
-## Exporting Checkpoints
+## Exporting Megatron Checkpoints
 
-After quantization-aware training, the Megatron checkpoint contains BF16 weights alongside quantization metadata (amax values, scales). To export a trained checkpoint to a fully quantized HuggingFace format (with real low-precision weights), use the Megatron-Bridge export tool. The exported checkpoint is ready for deployment with inference engines like vLLM or TensorRT-LLM.
+After quantization-aware training, a Megatron checkpoint contains BF16 weights alongside quantization metadata (amax values, scales). To export it to a fully quantized HuggingFace format (with real low-precision weights), use the Megatron-Bridge export tool. The exported checkpoint is ready for deployment with inference engines like vLLM or TensorRT-LLM.
 
 From within the NeMo RL container:
 
@@ -280,7 +399,10 @@ uv run --extra mcore --extra modelopt \
 ## Limitations
 
 - **Generation**: Currently only vLLM is supported for generation.
-- **DTensor backend**: Quantization support for the DTensor policy worker is not yet implemented.
-- **Real-quant rollout**: W4A16 real rollout is supported for dense vLLM ModelOpt NVFP4 layers.
-- **Input quantization**: Only per-tensor input (activation) quantization is supported.
-- **Model support**: Dense Transformer, MoE (Mixture of Experts), and hybrid MoE/Mamba models are supported on the Megatron policy + vLLM generation path when Megatron-Bridge and ModelOpt support the model architecture and quantization recipe. MoE/Mamba support is currently covered by smoke-tested example configs rather than broad convergence guarantees.
+- **Automodel backend**: Quantization support for the Automodel policy worker is not yet implemented.
+- **Real-quant rollout**: The native-loader path has end-to-end functional coverage for dense W4A16 and two-step grouped-MoE W4A4 coverage. Other W4A4, MoE, and hybrid MoE/Mamba recipes still require architecture-specific validation. The policy recipe must leave unsupported or sensitive paths in BF16.
+- **Real-quant refit transport**: NIXL, custom checkpoint engines, `nccl_reshard`, and remote sparse-delta transports are not supported because they bypass vLLM's native layerwise reload lifecycle.
+- **Router Replay (R3)**: R3 is supported on the Megatron policy path.
+- **Real-quant activation formats**: Runtime support is the intersection of formats emitted by ModelOpt and complete fused-layer combinations accepted by the pinned vLLM. The architecture supports mixed formats without downstream format branches, but only entries in the validation table above should be treated as empirically validated.
+- **Pinned vLLM format limits**: The [vLLM 0.33.0 ModelOpt schema support table](../design-docs/modelopt-real-quant-architecture.md#formats) distinguishes uniform and mixed schemas, including dense-versus-MoE limits. MXFP4 export support and vLLM's separate GPT-OSS loader do not imply support through this ModelOpt rollout/refit path.
+- **Model support**: Dense Transformer, MoE (Mixture of Experts), and hybrid MoE/Mamba models are supported on the Megatron policy + vLLM generation path when Megatron-Bridge and ModelOpt support the model architecture and quantization recipe.

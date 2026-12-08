@@ -1,3 +1,5 @@
+defaults: ../legacy_environment_servers/super_rlvr.yaml
+
 checkpointing:
   enabled: true
   checkpoint_dir: "results/super_v3_prod_stage1"
@@ -6,14 +8,12 @@ checkpointing:
   keep_top_k: 1000000
   save_period: 10
   checkpoint_must_save_by: null
-  model_save_format: "safetensors"
-  save_consolidated: false
   save_optimizer: true
 
 grpo:
   num_prompts_per_step: 256
   num_generations_per_prompt: 16
-  num_val_generations_per_prompt: 2
+  val_num_generations_per_prompt: 2
   max_rollout_turns: 1
   max_num_epochs: 1
   max_num_steps: 1000000
@@ -22,10 +22,15 @@ grpo:
   advantage_clip_low: -50
   advantage_clip_high: 50
   val_period: -1
+  val_start_at: -1
   val_at_start: false
   val_at_end: false
   overlong_filtering: false
   max_val_samples: null
+  # Early stop once this metric (e.g. accuracy or pass_k) reaches the threshold; null disables.
+  stop_at_validation_metric: null
+  # Required when stop_at_validation_metric is set.
+  stop_at_validation_threshold: null
   val_batch_size: 256
   seed: 42
 
@@ -54,6 +59,7 @@ grpo:
   async_grpo:
     enabled: true
     max_trajectory_age_steps: 1
+    max_generation_failures: 3
     in_flight_weight_updates: true
     recompute_kv_cache_after_weight_updates: false
 
@@ -74,7 +80,7 @@ loss_fn:
   truncated_importance_sampling_ratio_min: null
   truncated_importance_sampling_type: tis
   sequence_level_importance_ratios: false
-  token_level_loss: true
+  normalization: global_token_mean
   force_on_policy_ratio: true
   use_kl_in_reward: false
 
@@ -92,9 +98,10 @@ policy:
   precision: "bfloat16"
   logprob_chunk_size: 2048
   offload_optimizer_for_logprob: false
+  offload_policy_before_refit: false
+  offload_optimizer_for_refit: true
 
-  dtensor_cfg:
-    _v2: true
+  automodel_cfg:
     enabled: false
     cpu_offload: False
     sequence_parallel: false
@@ -160,6 +167,7 @@ policy:
 
       optimizer_cpu_offload: false
       optimizer_offload_fraction: 0.0
+      overlap_cpu_optimizer_d2h_h2d: false
 
     scheduler:
       start_weight_decay: ${policy.megatron_cfg.optimizer.weight_decay}
@@ -189,6 +197,7 @@ policy:
     enabled: false
     model_name: null
     loss_weight: 0.1
+    speculator_type: "eagle3"
     num_layers: null
     aux_layer_indices: null
 
@@ -214,18 +223,22 @@ policy:
   scheduler: null
 
   generation:
-    port_range_low: 11001
-    port_range_high: 15000
+    port_range_low: 3000
+    port_range_high: 4999
     backend: "vllm"
     max_new_tokens: ${policy.max_total_sequence_length}
     temperature: 1.0
     top_p: 1.0
     top_k: null
+    val_temperature: ${.temperature}
+    val_top_p: ${.top_p}
+    val_top_k: ${.top_k}
     stop_token_ids: null
     stop_strings: null
     vllm_cfg:
       async_engine: true
       precision: ${policy.precision}
+      refit_with_reload_api: false
       kv_cache_dtype: "auto"
       tensor_parallel_size: 8
       pipeline_parallel_size: 1
@@ -278,12 +291,16 @@ data:
 
 env:
   should_use_nemo_gym: true
+  # true: skip expensive train_data_step*.jsonl (recommended for large Gym runs); false: write full jsonl.
+  should_log_nemo_gym_responses: true
+  # false: ignore env mask_sample flags so the loss trains on every sample.
+  should_mask_flagged_samples: true
   nemo_gym:
     uv_venv_dir: "${oc.env:PERSISTENT_CACHE}/gym_venvs"
     skip_venv_if_present: true
     num_gpu_nodes: 7
-    port_range_low: 15001
-    port_range_high: 20000
+    port_range_low: 5000
+    port_range_high: 5999
     invalid_tool_call_patterns:
       - "<tool_call>"
       - "</tool_call>"
@@ -296,6 +313,8 @@ env:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
     - resources_servers/code_gen/configs/code_gen.yaml
+    # code_gen grades in OpenSandbox. Set CODE_GEN_SANDBOX_IMAGE, OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
     - resources_servers/mcqa/configs/mcqa.yaml
     - resources_servers/instruction_following/configs/instruction_following.yaml
@@ -524,6 +543,7 @@ logger:
   wandb:
     project: "grpo-dev"
     name: "grpo-dev-logger"
+    log_nemo_gym_full_result_tables: false
   tensorboard: {}
   mlflow:
     experiment_name: "grpo-dev"

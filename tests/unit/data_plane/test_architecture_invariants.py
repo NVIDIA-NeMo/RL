@@ -13,61 +13,99 @@
 # limitations under the License.
 """Minimal behavioral invariants for the data-plane wiring.
 
-* ``examples/run_grpo._select_trainer`` dispatches the legacy trainer
-  when ``data_plane`` is absent and the sync trainer when enabled.
 * The ``DataPlaneClient`` ABC carries every method adapters depend on.
+* Only ``nemo_rl/data_plane`` imports ``transfer_queue``.
 """
 
 from __future__ import annotations
 
+import ast
+import importlib
 import pathlib
+from argparse import Namespace
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 
 
-def test_run_grpo_dispatches_both_trainers():
-    """``examples/run_grpo._select_trainer`` returns the TQ-mediated
-    ``grpo_train_sync`` iff ``data_plane.enabled`` is true, and the
-    legacy ``grpo_train`` otherwise."""
-    import sys
+@pytest.mark.parametrize("use_nemo_gym", [True, False], ids=["gym", "native"])
+@pytest.mark.parametrize("launcher", ["run_grpo", "run_vlm_grpo"])
+def test_generic_launchers_reject_nemo_gym_configs(
+    monkeypatch: pytest.MonkeyPatch, launcher: str, use_nemo_gym: bool
+) -> None:
+    """Reject Gym configs before Ray while allowing native configs through."""
+    module = importlib.import_module(f"examples.{launcher}")
+    calls: list[str] = []
 
-    sys.path.insert(0, str(REPO / "examples"))
-    try:
-        from run_grpo import _select_trainer
-    finally:
-        sys.path.pop(0)
-    from nemo_rl.algorithms.grpo import MasterConfig, grpo_train
-    from nemo_rl.algorithms.grpo_sync import grpo_train_sync
+    class ReachedRay(Exception):
+        pass
 
-    cfg_legacy = MasterConfig.model_construct(data_plane=None)
-    assert _select_trainer(cfg_legacy) is grpo_train
+    def reach_ray() -> None:
+        calls.append("init_ray")
+        raise ReachedRay
 
-    cfg_sync = MasterConfig.model_construct(data_plane={"enabled": True})
-    assert _select_trainer(cfg_sync) is grpo_train_sync
-
-
-def test_sync_trainer_rejects_message_level_advantage_penalties():
-    from nemo_rl.algorithms.grpo import MasterConfig
-    from nemo_rl.algorithms.grpo_sync import (
-        _raise_if_message_level_advantage_penalties_enabled,
+    config = SimpleNamespace(
+        policy={"generation": {}},
+        data={},
+        env={"should_use_nemo_gym": use_nemo_gym},
+        data_plane=None,
+        logger=SimpleNamespace(log_dir="logs"),
+        checkpointing=SimpleNamespace(enabled=False),
     )
+    common_fakes = {
+        "register_omegaconf_resolvers": lambda: None,
+        "parse_args": lambda: (Namespace(config="config.yaml"), []),
+        "load_config": lambda _: {},
+        "check_outdated_config": lambda _: None,
+        "MasterConfig": SimpleNamespace(model_validate=lambda _: config),
+        "log_container_init_timing": lambda: None,
+        "get_next_experiment_dir": lambda log_dir: log_dir,
+        "init_ray": reach_ray,
+    }
+    launcher_fakes = {
+        "run_grpo": {
+            "init_telemetry_driver": lambda *_, **__: None,
+            "shutdown_telemetry": lambda: None,
+            "startup_span": nullcontext,
+        },
+        "run_vlm_grpo": {"materialize_vllm_video_config": lambda *_: None},
+    }
+    for name, fake in {**common_fakes, **launcher_fakes[launcher]}.items():
+        monkeypatch.setattr(module, name, fake)
+    monkeypatch.setattr(module.OmegaConf, "to_container", lambda *_, **__: {})
 
-    cfg_disabled = MasterConfig.model_construct(grpo={})
-    _raise_if_message_level_advantage_penalties_enabled(cfg_disabled)
+    if use_nemo_gym:
+        with pytest.raises(ValueError, match="examples/nemo_gym/run_grpo_nemo_gym.py"):
+            module.main()
+        assert calls == []
+    else:
+        with pytest.raises(ReachedRay):
+            module.main()
+        assert calls == ["init_ray"]
 
-    cfg_enabled = MasterConfig.model_construct(
-        grpo={
-            "invalid_tool_call_advantage": -5.0,
-            "malformed_thinking_advantage": None,
-        }
+
+def test_grpo_trainer_wires_deduplicate_multimodal_data_into_repeat_interleave():
+    """``deduplicate_multimodal_data`` must not become a silent no-op.
+
+    ``enable_deduplication`` is reached only through
+    ``BatchedDataDict.repeat_interleave(..., share_immutable_media=True)``. A
+    trainer that omits the kwarg makes the flag do nothing: provenance is never
+    assigned, the deepcopy runs with an empty memo, and the user gets G
+    independent copies of every image in driver RAM with no warning.
+    """
+    import inspect
+
+    from nemo_rl.algorithms import grpo
+
+    source = inspect.getsource(grpo)
+    assert "share_immutable_media=" in source, (
+        "grpo calls repeat_interleave without share_immutable_media, so "
+        "grpo.deduplicate_multimodal_data is a silent no-op on that trainer."
     )
-    with pytest.raises(
-        NotImplementedError,
-        match="grpo.invalid_tool_call_advantage",
-    ):
-        _raise_if_message_level_advantage_penalties_enabled(cfg_enabled)
+    assert "deduplicate_multimodal_data" in source
 
 
 @pytest.mark.parametrize(
@@ -78,8 +116,11 @@ def test_sync_trainer_rejects_message_level_advantage_penalties():
         "get_data",
         "put_samples",
         "get_samples",
+        "list_sample_ids",
         "clear_samples",
         "check_consumption_status",
+        "save_checkpoint",
+        "load_checkpoint",
         "close",
     ],
 )
@@ -91,4 +132,28 @@ def test_data_plane_client_abc_method_present(method: str) -> None:
     assert hasattr(DataPlaneClient, method), (
         f"DataPlaneClient ABC is missing required method {method!r}. "
         "This is a breaking change for every adapter."
+    )
+
+
+def test_only_the_data_plane_imports_transfer_queue():
+    """Only ``nemo_rl/data_plane`` may import ``transfer_queue``.
+
+    So no other code can read TQ metadata, such as the nested label that
+    ``tq_controller_patch`` stops relabeling.
+    """
+    offenders = []
+    for path in sorted((REPO / "nemo_rl").rglob("*.py")):
+        if path.is_relative_to(REPO / "nemo_rl" / "data_plane"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            else:
+                continue
+            if any(n.split(".")[0] == "transfer_queue" for n in names):
+                offenders.append(f"{path.relative_to(REPO)}:{node.lineno}")
+    assert offenders == [], (
+        f"import transfer_queue outside nemo_rl/data_plane: {offenders}"
     )

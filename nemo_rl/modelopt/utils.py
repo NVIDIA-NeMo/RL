@@ -12,94 +12,86 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lightweight quantization config resolver usable by both Megatron and vLLM workers."""
+"""Lightweight ModelOpt helpers shared by Megatron and vLLM workers."""
 
 from __future__ import annotations
 
-from fnmatch import fnmatchcase
-from typing import Any, Iterator
+import copy
+from typing import TYPE_CHECKING, Any, cast
 
-_QUANT_IGNORE_NAME_SUFFIXES = (
-    ".weight",
-    ".weight_scale",
-    ".weight_scale_2",
-)
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.vllm.config import VllmConfig
+    from nemo_rl.models.policy import PolicyConfig
 
-# Layers kept in native dtype by the real-quant vLLM rollout. Shared between the
-# vLLM quantization_config and the Megatron export-side ignore patterns.
-DEFAULT_NVFP4_IGNORE = [
-    "lm_head",
-    "*output_layer*",
-    "*mlp.gate",
-    "*router*",
-    "*block_sparse_moe.gate*",
-    "*self_attention*",
-    "*self_attn*",
-]
+MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS = 600_000
 
 
-def _iter_quant_ignore_suffix_variants(name: str) -> Iterator[str]:
-    """Yield ``name`` and, if it ends in a known quant suffix, the stripped form."""
-    yield name
-    for suffix in _QUANT_IGNORE_NAME_SUFFIXES:
-        if name.endswith(suffix):
-            yield name[: -len(suffix)]
-            break
+def validate_real_quant_policy_config(policy_config: PolicyConfig) -> None:
+    """Reject unsupported real-quant combinations before any worker is allocated."""
+    if not (
+        "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]
+    ):
+        raise ValueError(
+            "policy.generation.real_quant=true requires "
+            "policy.megatron_cfg.enabled=true; DTensor real-quant export is unsupported"
+        )
+    if not policy_config.get("quant_cfg"):
+        raise ValueError(
+            "policy.quant_cfg must be set when policy.generation.real_quant=true"
+        )
+    generation_config = cast("VllmConfig", policy_config["generation"])
+    if generation_config.get("quant_cfg") is not None:
+        raise ValueError(
+            "policy.generation.quant_cfg must be null when "
+            "policy.generation.real_quant=true; policy.quant_cfg alone selects "
+            "the rollout format"
+        )
+    vllm_cfg = generation_config["vllm_cfg"]
+    vllm_kwargs = generation_config.get("vllm_kwargs") or {}
+    speculative_config = vllm_kwargs.get("speculative_config") or {}
+    if speculative_config.get("num_speculative_tokens", 0):
+        raise ValueError(
+            "policy.generation.real_quant=true does not support speculative "
+            "decoding: native real-quant refit never refits the drafter"
+        )
+    if vllm_cfg["kv_cache_dtype"] != "auto":
+        raise ValueError(
+            "policy.generation.real_quant=true requires "
+            "generation.vllm_cfg.kv_cache_dtype=auto"
+        )
+    if vllm_cfg.get("precision") == "fp8":
+        raise ValueError(
+            "policy.generation.real_quant=true cannot use "
+            "generation.vllm_cfg.precision=fp8; the policy-produced "
+            "quantization_config is the only quantization source"
+        )
+    if generation_config.get("refit_transport") is not None:
+        raise ValueError(
+            "policy.generation.real_quant=true requires the default CUDA-IPC or "
+            "collective refit; generation.refit_transport must be null"
+        )
+    if vllm_cfg.get("load_format", "dummy") != "dummy":
+        raise ValueError(
+            "policy.generation.real_quant=true requires "
+            "generation.vllm_cfg.load_format=dummy"
+        )
 
 
-def iter_quant_ignore_name_candidates(name: str) -> Iterator[str]:
-    """Yield name variants matched by ModelOpt real-quant ignore patterns."""
-    yield from _iter_quant_ignore_suffix_variants(name)
-
-    alternate = (
-        name.removeprefix("model.") if name.startswith("model.") else f"model.{name}"
+def prepare_real_quant_generation_config(
+    policy: Any, generation_config: VllmConfig
+) -> None:
+    """Inject the policy-produced canonical ModelOpt config into vLLM config."""
+    quantization_config = policy.get_real_quantization_config()
+    hf_overrides = generation_config.setdefault("vllm_kwargs", {}).setdefault(
+        "hf_overrides", {}
     )
-    if alternate == name:
-        return
-
-    yield from _iter_quant_ignore_suffix_variants(alternate)
-
-
-def matches_quant_ignore_pattern(name: str, patterns: list[str]) -> bool:
-    """Return whether ``name`` matches any ModelOpt real-quant ignore pattern."""
-    return any(
-        fnmatchcase(candidate, pattern)
-        for candidate in iter_quant_ignore_name_candidates(name)
-        for pattern in patterns
-    )
-
-
-def build_vllm_modelopt_nvfp4_config(
-    *,
-    ignore: list[str] | None = None,
-) -> dict[str, Any]:
-    """Build the HuggingFace quantization_config consumed by vLLM ModelOpt NVFP4.
-
-    NeMo-RL's ``quant_cfg`` recipes are ModelOpt PTQ/QAT configs consumed by
-    ``mtq.quantize``. vLLM expects the deployment/export-side
-    ``quantization_config`` shape instead.
-    """
-    return {
-        "quant_method": "modelopt",
-        "config_groups": {
-            "group_0": {
-                "input_activations": None,
-                "weights": {
-                    "dynamic": False,
-                    "num_bits": 4,
-                    "type": "float",
-                    "group_size": 16,
-                },
-                "targets": ["Linear"],
-            }
-        },
-        "ignore": ignore if ignore is not None else list(DEFAULT_NVFP4_IGNORE),
-        "quant_algo": "NVFP4",
-        "quant_mode": "w4a16_nvfp4",
-        "weight_only": True,
-        "group_size": 16,
-        "producer": {"name": "modelopt"},
-    }
+    existing = hf_overrides.get("quantization_config")
+    if existing is not None and existing != quantization_config:
+        raise ValueError(
+            "generation.vllm_kwargs.hf_overrides.quantization_config conflicts "
+            "with the policy-produced ModelOpt config"
+        )
+    hf_overrides["quantization_config"] = copy.deepcopy(quantization_config)
 
 
 def resolve_quant_cfg(quant_cfg: str) -> dict[str, Any]:

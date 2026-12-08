@@ -24,58 +24,83 @@
 
 set -eoux pipefail
 
+# Record job-start epoch so Python can measure pre-Python overhead
+export NRL_JOB_START_EPOCH=$(date +%s.%N)
+
+# Log a timestamped, seconds-since-job-start marker at each phase boundary.
+log_phase() {
+  echo "[NRL_PHASE][$(date '+%Y-%m-%dT%H:%M:%S%z')][+$(( $(date +%s) - ${NRL_JOB_START_EPOCH%.*} ))s] $*"
+}
+log_phase "ray.sub started (job=${SLURM_JOB_ID:-?} nodes=${SLURM_JOB_NUM_NODES:-?} partition=${SLURM_JOB_PARTITION:-?} node=$(hostname))"
+
+# Log a final marker on exit; trap TERM/HUP/INT too so a scancel/time-limit kill is still stamped.
+_nrl_log_exit() { local rc=$?; trap - EXIT; log_phase "ray.sub exiting (exit_code=$rc)"; exit $rc; }
+trap _nrl_log_exit EXIT TERM HUP INT
+
 ########################################################
 # Function to detect if SLURM cluster uses GRES
 ########################################################
 maybe_gres_arg() {
-  # Check if any nodes in the partition have GRES configured
-  # Assumes a homogeneous allocation (not a heterogeneous job)
-  if sinfo -p $SLURM_JOB_PARTITION -h -o "%G" | grep -q "gpu:"; then
-    # Do a quick assert here that gpus:8 == gpus:$GPUS_PER_NODE. It is probably a user error if someone isn't using GPUS_PER_NODE=8 on our clusters if it supports --gres=gpu:8 or gpu:a100:8
-    # Some clusters append socket specs like "(S:0-3)" to the GRES string.
-    if [[ $GPUS_PER_NODE -ne $(sinfo -p $SLURM_JOB_PARTITION -h -o "%G" | grep "gpu:" | cut -d'(' -f1 | awk -F: '{print $NF}') ]]; then
-      echo "Error: GPUS_PER_NODE=$GPUS_PER_NODE but GRES detected is $(sinfo -p $SLURM_JOB_PARTITION -h -o "%G" | grep "gpu:") meaning GPUS_PER_NODE is not set to fully claim the GPUs on the nodes." >&2
-      exit 1
-    fi
-    echo "--gres=gpu:${GPUS_PER_NODE}"
+  # Under "#SBATCH --exclusive" a job step is not handed the job's generic
+  # resources implicitly, so every srun step below must request its GPUs with
+  # --gres. The count is read from the nodes of this allocation, not from the
+  # whole partition: a partition may mix node types, and a step can only be
+  # placed when every allocated node has the GPUs the step asks for. A node's
+  # GRES string may list several types and carry a socket suffix
+  # ("gpu:8(S:0-3),shard:64"); only the gpu entry's count is read.
+  local gres_lines gres_counts
+  # -a: without it sinfo leaves out Hidden=YES partitions, so nodes that are
+  # only in one print nothing and the steps would run without GPUs.
+  gres_lines=$(sinfo -N -n "$SLURM_JOB_NODELIST" -a -h -o "%G" | grep "gpu:" || true)
+  if [[ -z "$gres_lines" ]]; then
+    # No GRES support detected
+    echo ""
     return
   fi
-  
-  # No GRES support detected
-  echo ""
+  gres_counts=$(printf '%s\n' "$gres_lines" | grep -o 'gpu:[^,(]*' | awk -F: '{print $NF}' | sort -un)
+  if [[ $(printf '%s\n' "$gres_counts" | wc -l) -gt 1 ]]; then
+    echo "Error: the allocated nodes advertise mixed GPU counts ($(printf '%s' "$gres_counts" | tr '\n' ' ')); NUM_ACTORS and worker_units assume GPUS_PER_NODE GPUs on every node. Request uniform nodes with sbatch --gres=gpu:$GPUS_PER_NODE. GRES lines: $(printf '%s' "$gres_lines" | tr '\n' ' ')" >&2
+    exit 1
+  fi
+  if [[ $GPUS_PER_NODE -ne $gres_counts ]]; then
+    echo "Error: GPUS_PER_NODE=$GPUS_PER_NODE but the allocated nodes advertise gpu:$gres_counts (GRES lines: $(printf '%s' "$gres_lines" | tr '\n' ' ')), meaning GPUS_PER_NODE is not set to fully claim the GPUs on the nodes." >&2
+    exit 1
+  fi
+  echo "--gres=gpu:${GPUS_PER_NODE}"
 }
 
 ########################################################
 # Function to detect the number of CPUs per node from SLURM
 ########################################################
 detect_cpus_per_node() {
-  # Query SLURM for the total number of CPUs (CPUTot) on every allocated node.
-  # With --exclusive whole-node allocations (the default for this script) this
-  # is the full CPU count of the node, which is what we want to claim per worker
-  # so Ray sees every CPU. We assert that all allocated nodes report the same
-  # CPUTot: a heterogeneous allocation breaks the single CPUS_PER_WORKER
-  # assumption and is treated as a user error. On any failure we exit (no
-  # heuristic fallback); set CPUS_PER_WORKER explicitly to override.
-  local node raw cpus expected_cpus=""
-  for node in $(scontrol show hostnames "$SLURM_JOB_NODELIST"); do
-    # Parse "CPUTot=<n>" out of the single-line (`-o`) node description using
-    # pure bash parameter expansion (no grep/awk pipeline) so we don't trip
-    # `set -e`/`pipefail` on a non-matching or short-circuited pipe.
-    raw=$(scontrol show node "$node" -o 2>/dev/null || true)
-    cpus=${raw#*CPUTot=}
-    cpus=${cpus%% *}
-    if ! [[ "$cpus" =~ ^[0-9]+$ ]] || [[ "$cpus" -le 0 ]]; then
-      echo "Error: Could not determine CPUTot for node '$node' from SLURM. Set CPUS_PER_WORKER explicitly to override." >&2
-      exit 1
-    fi
-    if [[ -z "$expected_cpus" ]]; then
-      expected_cpus=$cpus
-    elif [[ "$cpus" -ne "$expected_cpus" ]]; then
-      echo "Error: Heterogeneous CPU counts across allocated nodes (node '$node' reports CPUTot=$cpus but expected $expected_cpus). NeMo-RL assumes a homogeneous allocation; set CPUS_PER_WORKER explicitly to override." >&2
-      exit 1
-    fi
-  done
-  echo "$expected_cpus"
+  # Query SLURM for the total number of CPUs (CPUTot) on the first allocated
+  # node. With --exclusive whole-node allocations (the default for this script)
+  # this is the full CPU count of the node, which is what we want to claim per
+  # worker so Ray sees every CPU.
+  #
+  # ASSUMPTION: all allocated nodes have the same CPU count (homogeneous
+  # allocation), so reading a single node is sufficient. We deliberately do
+  # NOT query every node: each `scontrol show node` is an RPC to the SLURM
+  # controller, and issuing one per node across many jobs launched in a burst
+  # (e.g. CI) can overwhelm the controller. If your allocation is
+  # heterogeneous, set CPUS_PER_WORKER explicitly instead. On any failure we
+  # exit (no heuristic fallback); set CPUS_PER_WORKER explicitly to override.
+  local nodelist first_node raw cpus
+  # `scontrol show hostnames` expands the compressed nodelist string locally
+  # (no controller RPC). Take the first line with parameter expansion (no
+  # head/grep pipeline, to avoid `set -e`/`pipefail` foot-guns).
+  nodelist=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
+  first_node=${nodelist%%$'\n'*}
+  # Parse "CPUTot=<n>" out of the single-line (`-o`) node description using
+  # pure bash parameter expansion.
+  raw=$(scontrol show node "$first_node" -o 2>/dev/null || true)
+  cpus=${raw#*CPUTot=}
+  cpus=${cpus%% *}
+  if ! [[ "$cpus" =~ ^[0-9]+$ ]] || [[ "$cpus" -le 0 ]]; then
+    echo "Error: Could not determine CPUTot for node '$first_node' from SLURM. Set CPUS_PER_WORKER explicitly to override." >&2
+    exit 1
+  fi
+  echo "$cpus"
 }
 
 ########################################################
@@ -86,21 +111,28 @@ CONTAINER=$CONTAINER
 MOUNTS=$MOUNTS
 COMMAND=${COMMAND:-}  # This is a script relative to the SLURM_SUBMIT_DIR. If left empty, it will leave the cluster idle after it's brought up.
 SETUP_COMMAND=${SETUP_COMMAND:-}  # Setup commands to run on all nodes before starting Ray.
+NRL_MOUNT_HOST_ENROOT=${NRL_MOUNT_HOST_ENROOT:-}  # Set to 1 to bind-mount the compute node's enroot into the training container (see the block after GRES detection).
+case "$NRL_MOUNT_HOST_ENROOT" in
+  ""|0|1) ;;
+  *)
+    echo "Error: NRL_MOUNT_HOST_ENROOT must be unset, 0, or 1, got '$NRL_MOUNT_HOST_ENROOT'." >&2
+    exit 1
+    ;;
+esac
 ########################################################
 # Ports for all nodes (should be odd numbers since we place head/worker[0] on the same node) so all workers get the odd ports, but the head will get +1 the ports
-NODE_MANAGER_PORT=${NODE_MANAGER_PORT:-53001}
-OBJECT_MANAGER_PORT=${OBJECT_MANAGER_PORT:-53003}
-RUNTIME_ENV_AGENT_PORT=${RUNTIME_ENV_AGENT_PORT:-53005}
-DASHBOARD_AGENT_GRPC_PORT=${DASHBOARD_AGENT_GRPC_PORT:-53007}
-METRICS_EXPORT_PORT=${METRICS_EXPORT_PORT:-53009}
+NODE_MANAGER_PORT=${NODE_MANAGER_PORT:-1301}
+OBJECT_MANAGER_PORT=${OBJECT_MANAGER_PORT:-1303}
+RUNTIME_ENV_AGENT_PORT=${RUNTIME_ENV_AGENT_PORT:-1305}
+DASHBOARD_AGENT_GRPC_PORT=${DASHBOARD_AGENT_GRPC_PORT:-1307}
+METRICS_EXPORT_PORT=${METRICS_EXPORT_PORT:-1309}
 
-# Ports for the head node
-# GCS head port and client server port -- kept below ephemeral range (32768-60999).
-PORT=${PORT:-9900}
-RAY_CLIENT_SERVER_PORT=${RAY_CLIENT_SERVER_PORT:-9901}
+# Ports for the head node -- all below ephemeral floor (9000 on some GB200 nodes).
+PORT=${PORT:-1200}
+RAY_CLIENT_SERVER_PORT=${RAY_CLIENT_SERVER_PORT:-1201}
 #REDIT_SHARD_PORTS=${REDIT_SHARD_PORTS:-"random"} ??
 DASHBOARD_PORT=${DASHBOARD_PORT:-8265}  # Also used by debugger
-DASHBOARD_AGENT_LISTEN_PORT=${DASHBOARD_AGENT_LISTEN_PORT:-52365}
+DASHBOARD_AGENT_LISTEN_PORT=${DASHBOARD_AGENT_LISTEN_PORT:-1311}
 RAY_DEBUGGER_ARGS=
 if [ "${RAY_DEBUG:-}" = "legacy" ]; then
   RAY_DEBUGGER_ARGS="--ray-debugger-external"
@@ -111,47 +143,116 @@ fi
 # need to be compiled, so NeMo RL has an implementation in nemo_rl/utils/venv.py that does it once per node as opposed to once per task.
 export RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 
-# Setting ulimit is recommended by ray best practices page
-# @ https://docs.ray.io/en/latest/cluster/vms/user-guides/large-cluster-best-practices.html
-# It's session based and won't affect the system outside the script
-# Ensure that the soft limit isn't above the hard limit
-if [[ $(ulimit -Hn) == "unlimited" ]] || [[ 65535 -lt $(ulimit -Hn) ]]; then
-  ulimit -Sn 65535
-elif [[ $(ulimit -Hn) != "unlimited" ]] && [[ $(ulimit -Hn) -lt 65535 ]]; then
-  echo "[WARNING]: Cannot increase ulimit on file descriptors to 65535 according ray recommendation: https://docs.ray.io/en/latest/cluster/vms/user-guides/large-cluster-best-practices.html. Speak to cluster admins to increase, otherwise ray may crash unexpectedly."
+# Optional override for fastokens (Rust-backed BPE tokenizer, ~10x faster encode).
+# NRL_USE_FASTOKENS is the top-level NeMo-RL flag. When set, mirror it to
+# VLLM_USE_FASTOKENS so vLLM workers follow the same setting. VLLM_USE_FASTOKENS
+# alone remains a vLLM-only flag. Keep this in sync with normalize_fastokens_env().
+if [[ -n "${NRL_USE_FASTOKENS+set}" ]]; then
+  if [[ "${NRL_USE_FASTOKENS}" == "1" ]]; then
+    export VLLM_USE_FASTOKENS=1
+  else
+    export VLLM_USE_FASTOKENS=0
+  fi
+fi
+if [[ -n "${VLLM_USE_FASTOKENS+set}" ]]; then
+  export VLLM_USE_FASTOKENS
 fi
 
-# Worker port range must NOT overlap with the OS ephemeral range (32768-60999)
-# to prevent TOCTOU collisions.  Ray's Raylet uses a probe-and-release pattern
+# Setting ulimit is recommended by ray best practices page
+# @ https://docs.ray.io/en/latest/cluster/vms/user-guides/large-cluster-best-practices.html
+# It's session based and won't affect the system outside the script.
+#
+# 65535 is Ray's recommended FLOOR, not a target, and a connection pool sized
+# above it makes the descriptor ceiling the real limit, surfacing as
+# OSError: [Errno 24] mid-request instead of as backpressure. Raise the soft
+# limit to NRL_TARGET_NOFILE, or to the hard limit when that is lower.
+NRL_TARGET_NOFILE="${NRL_TARGET_NOFILE:-131072}"
+_hard_nofile="$(ulimit -Hn)"
+_soft_nofile="$(ulimit -Sn)"
+if [[ ${_soft_nofile} == "unlimited" ]] || [[ ${_soft_nofile} -ge ${NRL_TARGET_NOFILE} ]]; then
+  : # Already clears the target; raising a limit must never lower one.
+elif [[ ${_hard_nofile} == "unlimited" ]] || [[ ${_hard_nofile} -ge ${NRL_TARGET_NOFILE} ]]; then
+  ulimit -Sn "${NRL_TARGET_NOFILE}"
+elif [[ ${_hard_nofile} -ge 65535 ]]; then
+  # Below the target but at or above Ray's floor: take everything available.
+  ulimit -Sn "${_hard_nofile}"
+else
+  echo "[WARNING]: Cannot increase ulimit on file descriptors to 65535 according ray recommendation: https://docs.ray.io/en/latest/cluster/vms/user-guides/large-cluster-best-practices.html. Speak to cluster admins to increase, otherwise ray may crash unexpectedly."
+fi
+echo "[INFO] file descriptor limit: soft=$(ulimit -Sn) hard=${_hard_nofile}"
+
+# Worker port range must NOT overlap with the OS ephemeral range to prevent
+# TOCTOU collisions.  Ray's Raylet uses a probe-and-release pattern
 # (CheckPortFree) that can leave a window where the port is unguarded.
 # If the range overlaps with the ephemeral range, the kernel can assign the same
 # port as an ephemeral source port for outgoing TCP traffic during that window,
 # causing EADDRINUSE when the worker tries to bind.
 #
-# Port layout (all below ephemeral range):
-#   9900-9901    Ray GCS / client server (PORT, RAY_CLIENT_SERVER_PORT above)
-#   10002-11000  Ray worker gRPC (this setting)
-#   11001-15000  vLLM HTTP servers (policy.generation.port_range_low/high)
-#   15001-20000  NeMo Gym HTTP servers (env.nemo_gym.port_range_low/high)
-#   20001+       vLLM TP/DP rendezvous (VLLM_PORT env var, 100-port spacing per engine)
-#   25000-28000  Master address / TCPStore (cluster.master_port_range_low/high)
-MIN_WORKER_PORT=${MIN_WORKER_PORT:-10002}
-MAX_WORKER_PORT=${MAX_WORKER_PORT:-11000}
+# The ephemeral range is 9000-65000 on some DGX/GB200 nodes (32768-60999 on
+# stock Linux).  All service ports are pinned below 9000 to stay clear of even
+# the lowest observed ephemeral floor.
+#
+# Port layout (all below ephemeral floor at 9000). Python port-range bounds
+# are half-open: [low, high).
+#   1150-1199    Data plane: mooncake metadata server, master RPC, master metrics (driver-local allocation)
+#   1200-1201    Ray GCS + client server (head only)
+#   [1202, 1300) SingleController generation router (driver-local allocation)
+#   1301-1312    Ray management (node-mgr, obj-mgr, etc.; odd=worker, even=head)
+#   1313-1399    Dynamo etcd/NATS control plane (driver-local allocation), and the Dynamo frontends' HTTP endpoints on the generation nodes
+#   1400-1999    Master address / TCPStore (cluster.master_port_range_low/high)
+#   2000-2999    Ray worker gRPC (min/max-worker-port)
+#   [3000, 4999) Shared NeMo RL generation range (policy.generation.port_range_low/high)
+#   5000-5999    NeMo Gym HTTP servers (Gym global config port_range_low/high)
+#   6000         Sandbox Nginx (NEMO_SKILLS_SANDBOX_PORT)
+#   6001-6999    Sandbox uWSGI workers (SANDBOX_BASE_PORT)
+#   7000-8999    vLLM engine rendezvous (VLLM_PORT in vllm_worker.py)
+#   8265         Ray Dashboard (DASHBOARD_PORT; reserved carve-out inside the 7000-8999 band)
+#   [8300, 8556) PD-disagg frontends (carve-out inside the 7000-8999 band; generation.disaggregation.frontend_base_port)
+#   8600-8799    SGLang router (carve-out inside the 7000-8999 band; only one rollout backend runs)
+#   8800-8999    SGLang Prometheus metrics (carve-out inside the 7000-8999 band)
+MIN_WORKER_PORT=${MIN_WORKER_PORT:-2000}
+MAX_WORKER_PORT=${MAX_WORKER_PORT:-2999}
 ########################################################
 # Number seconds to sync logs from /tmp/ray/session_*/logs to $LOG_DIR/ray/
 RAY_LOG_SYNC_FREQUENCY=${RAY_LOG_SYNC_FREQUENCY:-}
+# Setting LOKI_PUSH_URL streams those same logs to Loki over the network instead
+# of copying them to the shared filesystem. Requires an image with Grafana Alloy.
 ########################################################
 
 # Unset UV_CACHE_DIR to avoid local cache directory interferring with the container cache
 unset UV_CACHE_DIR
 
+# The container's uv cache (UV_CACHE_DIR in docker/Dockerfile). Images built before the cache
+# moved out of /root ignore this mount and keep using their own /root/.cache/uv.
+CONTAINER_UV_CACHE_DIR=${CONTAINER_UV_CACHE_DIR:-/opt/nemo_rl_cache/uv}
 if [[ -n "${UV_CACHE_DIR_OVERRIDE:-}" ]]; then
   mkdir -p "$UV_CACHE_DIR_OVERRIDE"
   if [[ -n $MOUNTS ]]; then
-    MOUNTS+=",$UV_CACHE_DIR_OVERRIDE:/root/.cache/uv"
+    MOUNTS+=",$UV_CACHE_DIR_OVERRIDE:$CONTAINER_UV_CACHE_DIR"
   else
-    MOUNTS="$UV_CACHE_DIR_OVERRIDE:/root/.cache/uv"
+    MOUNTS="$UV_CACHE_DIR_OVERRIDE:$CONTAINER_UV_CACHE_DIR"
   fi
+fi
+
+# The node's NVMe for the data plane's SSD tiers: they default to /raid/<name>-<uid>
+# inside the container when /raid is mounted there, and to /tmp otherwise
+# (nemo_rl/data_plane/local_disk.py; the driver logs which one it took). The
+# mount source is a per-user directory, never the shared RAID root, so users on
+# one node cannot collide: NRL_NVME_DIR when set, else /raid/$USER (created when
+# this user owns /raid, as on a bare-metal DGX; or provided by the site). No
+# writable directory: no mount, and the tiers use /tmp.
+_nvme_dir=${NRL_NVME_DIR:-/raid/$USER}
+# A node-local disk: the directory must exist on every node before pyxis binds
+# it, or the container fails to start there. Create it where its parent lets us.
+srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --overlap \
+  bash -c "[[ -w '$(dirname "$_nvme_dir")' ]] && mkdir -p '$_nvme_dir'" 2>/dev/null || true
+if [[ -d "$_nvme_dir" && -w "$_nvme_dir" ]]; then
+  # Listed before the user's MOUNTS: a later bind at or under /raid (for example
+  # a /raid/scratch venv cache) is mounted on top of this one and stays visible.
+  MOUNTS="$_nvme_dir:/raid${MOUNTS:+,$MOUNTS}"
+  echo "[INFO] data-plane SSD tiers: $_nvme_dir mounted at /raid"
+elif [[ -n "${NRL_NVME_DIR:-}" ]]; then
+  echo "WARNING: NRL_NVME_DIR=$NRL_NVME_DIR is not a writable directory on $(hostname); the data plane's SSD tiers will use /tmp." >&2
 fi
 
 # Create logs directory
@@ -172,6 +273,7 @@ mkdir -p $LOG_DIR
 # containers check at startup: a node that can't see it isn't on the shared FS, so
 # we fail there immediately instead of hanging on signal files that never appear.
 echo "$SLURM_JOB_ID" > "$LOG_DIR/.shared_fs_canary"
+log_phase "shared-FS log dir ready ($LOG_DIR)"
 
 # Write setup commands to a file so they can be executed inside each container
 # without heredoc escaping surprises.
@@ -193,13 +295,47 @@ fi
 
 # Number of GPUs per worker node
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
+DEDICATED_RAY_HEAD=${DEDICATED_RAY_HEAD:-0}
+case "$DEDICATED_RAY_HEAD" in
+  0|1) ;;
+  *)
+    echo "Error: DEDICATED_RAY_HEAD must be 0 or 1, got '$DEDICATED_RAY_HEAD'." >&2
+    exit 1
+    ;;
+esac
 
 # Detect GRES support and set GRES_ARG
+log_phase "detecting GRES support (sinfo)"
 GRES_ARG=$(maybe_gres_arg)
 if [[ -n "$GRES_ARG" ]]; then
   echo "[INFO] GRES support detected. Using: $GRES_ARG"
 else
   echo "[INFO] No GRES support detected. Running without --gres flag."
+fi
+
+# NRL_MOUNT_HOST_ENROOT=1: a process inside the training container (for example
+# a NeMo Gym agent server that runs each agent in its own sandbox) starts
+# containers with the compute node's enroot, so the node's enroot binaries and
+# directories ride into the training container. Expanded here, on the compute
+# node, because the submit host may carry no enroot at all; enroot's runtime
+# exec's its sibling helpers by bare name (enroot-mount, enroot-nsenter, ...),
+# so every /usr/bin/enroot* file comes along, not just the launcher, and the
+# library, share, and configuration directories are mounted when present
+# (site packages install the libraries under /usr/lib, /usr/lib64 or
+# /usr/libexec). Unset (the default), nothing is mounted.
+if [[ "${NRL_MOUNT_HOST_ENROOT:-}" == "1" ]]; then
+  _enroot_bins=(/usr/bin/enroot*)
+  if [[ ! -e "${_enroot_bins[0]}" ]]; then
+    echo "ERROR: NRL_MOUNT_HOST_ENROOT=1 but /usr/bin/enroot* matches no file on $(hostname); the node has no enroot to mount into the training container." >&2
+    exit 1
+  fi
+  for _enroot_dir in /usr/lib/enroot /usr/lib64/enroot /usr/libexec/enroot /usr/share/enroot /etc/enroot; do
+    [[ -e "$_enroot_dir" ]] && MOUNTS="${MOUNTS:+$MOUNTS,}$_enroot_dir:$_enroot_dir"
+  done
+  for _enroot_bin in "${_enroot_bins[@]}"; do
+    MOUNTS="${MOUNTS:+$MOUNTS,}$_enroot_bin:$_enroot_bin"
+  done
+  echo "[INFO] NRL_MOUNT_HOST_ENROOT=1: bind-mounting $(hostname)'s enroot ($(enroot version 2>/dev/null || echo unknown version), ${#_enroot_bins[@]} binaries) into the training container."
 fi
 
 COMMON_SRUN_ARGS="$GRES_ARG"
@@ -214,13 +350,14 @@ COMMON_SRUN_ARGS+=" -A $SLURM_JOB_ACCOUNT"
 # Number of CPUs per worker node. If the user did not set CPUS_PER_WORKER
 # explicitly, auto-detect it from SLURM so we claim every CPU the node actually
 # has (instead of the old GPUS_PER_NODE * 16 heuristic, which under-claims on
-# nodes with more cores). Detection exits with an error if it cannot determine a
-# single consistent CPU count; set CPUS_PER_WORKER explicitly to override.
+# nodes with more cores). Detection queries a single node and assumes a
+# homogeneous allocation; set CPUS_PER_WORKER explicitly to override.
 if [[ -n "${CPUS_PER_WORKER:-}" ]]; then
   echo "[INFO] Using user-provided CPUS_PER_WORKER=$CPUS_PER_WORKER."
 else
+  log_phase "auto-detecting CPUs per node (scontrol show node)"
   CPUS_PER_WORKER=$(detect_cpus_per_node)
-  echo "[INFO] Auto-detected CPUS_PER_WORKER=$CPUS_PER_WORKER from SLURM (CPUTot of allocated nodes)."
+  echo "[INFO] Auto-detected CPUS_PER_WORKER=$CPUS_PER_WORKER from SLURM (CPUTot of first allocated node)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -247,9 +384,20 @@ fi
 # GB200/Grace).
 # gcs_server_rpc_server_thread_num: threads that poll for incoming gRPC requests.
 # num_server_call_thread: threads that send gRPC replies.
-# gcs_max_active_rpcs_per_handler auto-scales to rpc_thread_num * 100.
+# gcs_server_rpc_client_thread_num (default max(1, cores/4)): threads that poll
+#   replies to the GCS's own outbound RPCs to raylets/workers. Match it to the
+#   inbound server pool so the outbound reply path does not become the
+#   bottleneck once the request pool is widened.
 export RAY_gcs_server_rpc_server_thread_num="${RAY_gcs_server_rpc_server_thread_num:-$CPUS_PER_WORKER}"
 export RAY_num_server_call_thread="${RAY_num_server_call_thread:-$(( CPUS_PER_WORKER / 2 > 0 ? CPUS_PER_WORKER / 2 : 1 ))}"
+export RAY_gcs_server_rpc_client_thread_num="${RAY_gcs_server_rpc_client_thread_num:-$CPUS_PER_WORKER}"
+
+# --- GCS active RPC headroom ---
+# gcs_max_active_rpcs_per_handler (default gcs_server_rpc_server_thread_num*100):
+#   max concurrent in-flight RPCs per GCS handler. Give 2x the auto default so
+#   the handler queue does not cap out when thousands of actors register
+#   simultaneously without staggering.
+export RAY_gcs_max_active_rpcs_per_handler="${RAY_gcs_max_active_rpcs_per_handler:-$(( CPUS_PER_WORKER * 200 ))}"
 
 # --- Registration and RPC timeouts ---
 # With thread tuning, GCS should drain even the worst burst in ~60s. 120s gives
@@ -284,13 +432,79 @@ export RAY_task_events_report_interval_ms="${RAY_task_events_report_interval_ms:
 #   concurrent per node is plenty.
 export RAY_num_workers_soft_limit="${RAY_num_workers_soft_limit:-16}"
 
+# --- Reduce gRPC keepalive overhead ---
+# grpc_keepalive_time_ms (default 10s): interval at which the GCS gRPC server
+#   sends keepalive pings on its client connections (client->GCS pings are a
+#   separate knob, grpc_client_keepalive_time_ms, default 5min). At many nodes
+#   these pings are a steady GCS-side load; 60s cuts the rate 6x.
+# grpc_keepalive_timeout_ms (default 20s): keepalive ACK timeout. Keep it >= the
+#   ping interval so GCS load spikes don't trip false dead-connection detection.
+export RAY_grpc_keepalive_time_ms="${RAY_grpc_keepalive_time_ms:-60000}"
+export RAY_grpc_keepalive_timeout_ms="${RAY_grpc_keepalive_timeout_ms:-60000}"
+
+# --- Disable observability features not needed at scale ---
+# enable_timeline (default true): every actor/task creation emits a timeline
+#   event to GCS. Disabling removes thousands of GCS writes during init.
+# event_stats (default true): internal event-loop statistics collection.
+#   Disabling trims per-event overhead in the GCS event loop.
+export RAY_enable_timeline="${RAY_enable_timeline:-false}"
+export RAY_event_stats="${RAY_event_stats:-false}"
+
+# --- Reduce syncer, heartbeat, and health-check background traffic ---
+# ray_syncer_message_refresh_interval_ms (default 3s): periodic cross-node state
+#   refresh via ray_syncer. 10s reduces this 3x.
+# core_worker_internal_heartbeat_ms (default 1s): worker->raylet heartbeat.
+#   Thousands of workers at 1s add indirect GCS load via raylet aggregation;
+#   5s is sufficient.
+# health_check_period_ms (default 3s): GCS->node health probes. 10s applies for
+#   the whole job, not just init: with defaults (threshold 5, timeout 10s),
+#   dead-node detection slows ~3x (~15s -> ~50s; up to ~100s if probes hang to
+#   the timeout) — accepted in exchange for GCS headroom during the burst.
+export RAY_ray_syncer_message_refresh_interval_ms="${RAY_ray_syncer_message_refresh_interval_ms:-10000}"
+export RAY_core_worker_internal_heartbeat_ms="${RAY_core_worker_internal_heartbeat_ms:-5000}"
+export RAY_health_check_period_ms="${RAY_health_check_period_ms:-10000}"
+
+# ---------------------------------------------------------------------------
+# Reap a dead worker's orphaned child processes
+#
+# Not a scale knob — it is here because this is the last point before `ray start`.
+# The raylet reads process_group_cleanup_enabled when it forks a worker
+# (worker_pool.cc) and acts on it when it kills one (node_manager.cc), so it must
+# be in the raylet's environment, and the raylet starts here, long before any
+# recipe has been read. A driver that sets it after the fact changes nothing.
+#
+# What it buys: a vLLM generation worker spawns its EngineCore as a plain
+# multiprocessing child that owns the CUDA context and the KV cache. Every cleanup
+# path vLLM and Ray provide runs inside the dying process, so a SIGKILLed worker
+# leaves that child holding its GPU for the rest of the job — measured at 114.95
+# GiB still held on a GB200 after one shard was killed, which is enough that the
+# replacement cannot fit. Because the EngineCore never calls setsid it stays in the
+# worker's process group, which is exactly what this reaches.
+#
+# Unconditional here, unlike the driver-side scoping in
+# nemo_rl.models.generation.maybe_configure_engine_reaping_env: the raylet is up
+# before anything knows whether this run tolerates a dead shard. `:-` keeps an
+# operator's explicit 0 — someone debugging a wedged engine may want the corpse.
+export RAY_process_group_cleanup_enabled="${RAY_process_group_cleanup_enabled:-1}"
+
 # The head is retried a few times. Workers may need more attempts since they can
 # race the head's GCS coming up: `ray start --address` fails until GCS is listening.
 num_retries=3
 WORKER_NUM_RETRIES=20
 
-# Total Ray worker_units expected once every node has registered with the head.
-NUM_ACTORS=$((GPUS_PER_NODE * SLURM_JOB_NUM_NODES))
+# Total Ray worker_units expected once every schedulable GPU node has
+# registered. In dedicated-head mode the first physical node runs only the Ray
+# control plane and driver, and intentionally contributes no GPU worker units.
+NUM_RAY_GPU_NODES=$((SLURM_JOB_NUM_NODES - DEDICATED_RAY_HEAD))
+if (( NUM_RAY_GPU_NODES <= 0 )); then
+  echo "Error: dedicated Ray head requires at least one additional GPU worker node." >&2
+  exit 1
+fi
+NUM_ACTORS=$((GPUS_PER_NODE * NUM_RAY_GPU_NODES))
+if (( DEDICATED_RAY_HEAD == 1 )); then
+  echo "[INFO] DEDICATED_RAY_HEAD=1: $NUM_RAY_GPU_NODES of $SLURM_JOB_NUM_NODES allocated nodes are GPU compute nodes."
+  echo "[INFO] Size your driver COMMAND to $NUM_RAY_GPU_NODES nodes (cluster.num_nodes, plus env.nemo_gym.num_gpu_nodes when set); ray.sub cannot validate this for you."
+fi
 
 # Track backgrounded srun client PIDs for head and workers
 declare -A SRUN_PIDS
@@ -314,6 +528,7 @@ nodes=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
 nodes_array=($nodes)
 ip_addresses_array=()
 
+log_phase "resolving ${#nodes_array[@]} node hostname(s) to IPs"
 for node in $nodes; do
     # Try multiple methods to get IP address - ENHANCED VERSION v2.0
     echo "[DEBUG] Resolving hostname: $node using enhanced resolution methods"
@@ -388,7 +603,7 @@ ip_head=$head_node_ip:$PORT
 # TOPO_RANK: Topology-aware infrastructure rank.
 #   Fallback chain:
 #   1. SLURM_TOPOLOGY_ADDR (block.node format) -> block_num * 10^10 + node_num
-#   2. SLURM_PROCID (SLURM without topology plugin)
+#   2. SLURM_PROCID + 2 on workers, head pinned to 1 (SLURM without topology plugin)
 #   3. Hostname digits (non-SLURM fallback)
 #
 # TODO(ansubramania): Harden the SLURM_TOPOLOGY_ADDR digit-extraction logic for open source.
@@ -415,7 +630,14 @@ if [[ -n "\${SLURM_TOPOLOGY_ADDR:-}" && "\${SLURM_TOPOLOGY_ADDR_PATTERN:-}" == "
     TOPO_RANK=\$(( 10#\$_block_digits * 10000000000 + 10#\$_node_digits ))
   fi
 elif [[ -n "\${SLURM_PROCID:-}" ]]; then
-  TOPO_RANK=\$(( 10#\$SLURM_PROCID ))
+  # Head srun and worker srun each start their own SLURM_PROCID counter at 0.
+  # Head hardcoded to 1; workers get +2 so worker[0]=2, worker[62]=64 -- keeps
+  # all nodes at unique values >=1 (Ray drops value-0 custom resources).
+  if [[ "\$SLURMD_NODENAME" == "$head_node" ]]; then
+    TOPO_RANK=1
+  else
+    TOPO_RANK=\$(( 10#\$SLURM_PROCID + 2 ))
+  fi
 else
   _hostname_digits=\$(hostname | tr -dc '0-9')
   if [[ -n "\$_hostname_digits" ]]; then
@@ -423,16 +645,54 @@ else
   fi
 fi
 
+# Write GPU→cpulist mapping for NUMA binding.
+# IMPORTANT: The env var name NRL_GPU_CPU_AFFINITY_FILE and default path must stay
+# in sync with GPU_CPU_AFFINITY_PATH in nemo_rl/distributed/numa_utils.py.
+export NRL_GPU_CPU_AFFINITY_FILE="/tmp/nrl_gpu_cpu_affinity"
+# nvidia-smi topo -m's CPU Affinity column is unreliable on GB200 (empty for
+# GPUs not directly attached to the socket). Use NUMA Affinity (always
+# populated, at field NF-1 since GPU NUMA ID is last) and look up the
+# node-local CPU list from sysfs. On GB200 the NUMA Affinity column can be a
+# list like "0,2-17" (the GPU-local CPU NUMA node plus the GPU's HBM NUMA
+# nodes); take the first entry, which is the local CPU NUMA node.
+nvidia-smi topo -m 2>/dev/null | awk '/^GPU[0-9]/ {
+  gpu = \$1; sub(/GPU/, "", gpu)
+  numa = \$(NF-1)
+  sub(/[,-].*/, "", numa)
+  if (numa ~ /^[0-9]+\$/) print gpu, numa
+}' | while read -r _gpu _numa; do
+  _cpulist=\$(cat "/sys/devices/system/node/node\${_numa}/cpulist" 2>/dev/null)
+  if [[ -n "\$_cpulist" ]]; then
+    echo "\${_gpu}:\${_cpulist}"
+  fi
+done > "\$NRL_GPU_CPU_AFFINITY_FILE" || true
+if [[ -s "\$NRL_GPU_CPU_AFFINITY_FILE" ]]; then
+  echo "NUMA affinity map written to \$NRL_GPU_CPU_AFFINITY_FILE:"
+  cat "\$NRL_GPU_CPU_AFFINITY_FILE"
+else
+  echo "WARNING: Could not generate NUMA affinity map (nvidia-smi topo unavailable)"
+fi
+
 # Use \\\" so that when --resources="\$RAY_RESOURCES" expands, we pass valid JSON to ray
 # IMPORTANT: The key names "nvlink_domain_" and "topo_rank" below must stay in sync
 # with the constants NVLINK_DOMAIN_PREFIX and TOPO_RANK_KEY defined in
 # nemo_rl/distributed/virtual_cluster.py.
-RAY_RESOURCES='{\"worker_units\": '"$GPUS_PER_NODE"', \"slurm_managed_ray_cluster\": 1'
-if [[ -n "\$CLUSTER_UUID" ]]; then
-  RAY_RESOURCES+=', \"nvlink_domain_'\${CLUSTER_UUID}'\": 1'
-fi
-if [[ -n "\$TOPO_RANK" ]]; then
-  RAY_RESOURCES+=', \"topo_rank\": '\$TOPO_RANK
+# NRL_DEDICATED_RAY_HEAD=1 is exported only by the head under DEDICATED_RAY_HEAD=1.
+# That node runs the control plane and driver only, so it advertises no compute
+# resources: without worker_units and the topology keys, neither a GPU actor nor a
+# topology-constrained placement group can select it. Any new node-level key belongs
+# in the else branch unless the dedicated head should carry it too.
+RAY_RESOURCES='{\"slurm_managed_ray_cluster\": 1'
+if [[ "\${NRL_DEDICATED_RAY_HEAD:-0}" == "1" ]]; then
+  RAY_RESOURCES+=', \"ray_head\": 1'
+else
+  RAY_RESOURCES+=', \"worker_units\": '"$GPUS_PER_NODE"
+  if [[ -n "\$CLUSTER_UUID" ]]; then
+    RAY_RESOURCES+=', \"nvlink_domain_'\${CLUSTER_UUID}'\": 1'
+  fi
+  if [[ -n "\$TOPO_RANK" ]]; then
+    RAY_RESOURCES+=', \"topo_rank\": '\$TOPO_RANK
+  fi
 fi
 RAY_RESOURCES+='}'
 export RAY_RESOURCES
@@ -446,6 +706,101 @@ if [[ -n "${SANDBOX_CONTAINER:-}" ]] && [[ -n "${SANDBOX_COMMAND:-}" ]]; then
   SANDBOX_PORTS_DIR="$LOG_DIR/sandbox"
   mkdir -p "$SANDBOX_PORTS_DIR"
 fi
+
+# srun -o with %t produces per-task log files; zero-pad to the worker-count width
+# so ray-worker-*.log filenames sort naturally (e.g. ray-worker-007.log). Used
+# both by the worker srun below and by the Alloy sidecar, which has to name the
+# same file.
+_num_workers=$((SLURM_JOB_NUM_NODES - 1))
+_task_digits=${#_num_workers}
+
+# The sandbox sidecars send stdout and stderr to one file per node under
+# SANDBOX_PORTS_DIR. That directory is on the shared FS, so every node's Alloy
+# can see all of the files; only the head tails them, otherwise each file ships
+# once per node. Runs without a sandbox get a path that never exists.
+if [[ -n "$SANDBOX_PORTS_DIR" ]]; then
+  _sandbox_log_glob="$SANDBOX_PORTS_DIR/sandbox-*.log"
+else
+  _sandbox_log_glob=/tmp/no-sandbox.log
+fi
+
+# Alloy log export, sourced by both roles once RAY_NODE_ROLE is set. Kept in its
+# own file so the two generated container commands don't each need a copy.
+ALLOY_SIDECAR_FILE="$LOG_DIR/alloy_sidecar.sh"
+cat > "$ALLOY_SIDECAR_FILE" <<EOF
+[[ -n "\${LOKI_PUSH_URL:-}" ]] || return 0
+
+ALLOY_CONFIG="\${ALLOY_CONFIG:-$SLURM_SUBMIT_DIR/alloy/config.alloy}"
+# Alloy resolves the endpoint and certs itself and only reports failures to its
+# own log, so check them here instead: a missing export should say so in the
+# wrapper log rather than silently ship nothing.
+_alloy_missing=()
+[[ -x /usr/local/bin/alloy ]] || _alloy_missing+=(/usr/local/bin/alloy)
+[[ -r "\$ALLOY_CONFIG" ]] || _alloy_missing+=("\$ALLOY_CONFIG")
+command -v setsid >/dev/null || _alloy_missing+=(setsid)
+# Only the shipped config authenticates with mTLS; a custom ALLOY_CONFIG brings
+# its own auth, which Alloy validates itself.
+if [[ "\$ALLOY_CONFIG" == "$SLURM_SUBMIT_DIR/alloy/config.alloy" ]]; then
+  for _v in LOKI_CA_FILE LOKI_CERT_FILE LOKI_KEY_FILE; do
+    [[ -r "\${!_v:-}" ]] || _alloy_missing+=("\$_v=\${!_v:-unset}")
+  done
+fi
+if (( \${#_alloy_missing[@]} )); then
+  echo "[WARNING] Alloy log export disabled, unusable: \${_alloy_missing[*]}" >&2
+  return 0
+fi
+
+# Slurm names the cluster in every job, so the label is populated without the
+# user having to export anything.
+export CLUSTER_NAME="\${CLUSTER_NAME:-\${SLURM_CLUSTER_NAME:-}}"
+
+if [[ "\$RAY_NODE_ROLE" == head ]]; then
+  export RAY_WRAPPER_LOG_FILE="$LOG_DIR/ray-head.log"
+  export RAY_DRIVER_LOG_FILE="$LOG_DIR/ray-driver.log"
+  export RAY_SANDBOX_LOG_GLOB="$_sandbox_log_glob"
+else
+  printf -v RAY_WRAPPER_LOG_FILE '%s/ray-worker-%0*d.log' "$LOG_DIR" $_task_digits "\$SLURM_PROCID"
+  export RAY_WRAPPER_LOG_FILE
+  # Workers have no driver log; point that source at a path that never exists.
+  export RAY_DRIVER_LOG_FILE=/tmp/no-driver.log
+  # The sandbox files are shared; only the head ships them.
+  export RAY_SANDBOX_LOG_GLOB=/tmp/no-sandbox.log
+fi
+
+alloy_stop() {
+  local rc=\$?
+  trap - EXIT
+  sleep 5
+  kill -TERM "\$ALLOY_PID" 2>/dev/null || true
+  # Bounded drain: a backlogged Alloy must not hold the job open indefinitely.
+  local waited=0
+  while kill -0 "\$ALLOY_PID" 2>/dev/null && (( waited < 60 )); do
+    sleep 1
+    waited=\$((waited + 1))
+  done
+  kill -KILL "\$ALLOY_PID" 2>/dev/null || true
+  exit "\$rc"
+}
+
+# New session: teardown signals the wrapper's process group, and Alloy has to
+# outlive that to ship the final lines.
+# --disable-reporting: Alloy otherwise posts a usage report to stats.grafana.org
+# every few hours, from every node.
+setsid /usr/local/bin/alloy run "\$ALLOY_CONFIG" --storage.path=/tmp/alloy-state --disable-reporting > "$LOG_DIR/alloy-\$(hostname).log" 2>&1 &
+ALLOY_PID=\$!
+# Alloy exits within a second if it cannot bind its HTTP port or load the
+# config. Without this the line below would claim success and ship nothing.
+sleep 2
+if ! kill -0 "\$ALLOY_PID" 2>/dev/null; then
+  echo "[WARNING] Alloy exited at startup; see $LOG_DIR/alloy-\$(hostname).log" >&2
+  return 0
+fi
+echo "[INFO] Alloy started (pid \$ALLOY_PID)"
+trap alloy_stop EXIT
+# Without a TERM trap bash dies before EXIT runs, so a cancelled job loses
+# whatever Alloy had not yet shipped.
+trap 'exit 143' TERM
+EOF
 
 # First we start the head of the ray cluster on one of the physical nodes
 # Give the head node actual resources to make it schedulable
@@ -469,6 +824,14 @@ if [[ ! -f "$LOG_DIR/.shared_fs_canary" ]]; then
   touch "$LOG_DIR/ENDED" 2>/dev/null || true
   exit 1
 fi
+
+# Phase markers inside the container; reuse the propagated job-start epoch so the
+# elapsed counter shares the submit-side timeline.
+log_phase() { local t0="\${NRL_JOB_START_EPOCH:-0}"; echo "[NRL_PHASE][\$(date '+%Y-%m-%dT%H:%M:%S%z')][+\$(( \$(date +%s) - \${t0%.*} ))s] \$*"; }
+log_phase "head container started on \$(hostname)"
+
+export RAY_NODE_ROLE=head
+source "$ALLOY_SIDECAR_FILE"
 
 exit-dramatically() {
     # Use SIGTERM to forcefully terminate the srun process
@@ -544,12 +907,24 @@ ray-status-sidecar &
 # Patch nsight.py before starting Ray head
 sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' /opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py
 
+# Keeps model, generation, teacher, and Gym GPU actors off the Ray head. The
+# resource JSON itself is built by topology_probe.sh so head and workers keep a
+# single construction site.
+export NRL_DEDICATED_RAY_HEAD=$DEDICATED_RAY_HEAD
+
 source $LOG_DIR/topology_probe.sh
+
+HEAD_RAY_RESOURCE_ARGS=""
+if [[ "$DEDICATED_RAY_HEAD" == "1" ]]; then
+  HEAD_RAY_RESOURCE_ARGS="--num-gpus=0"
+  echo "[INFO] Dedicated Ray head enabled: advertising zero GPUs and no worker_units"
+fi
 
 # Start the head without --block. 'ray start --head' then returns as soon as the
 # GCS is listening, so we touch STARTED_RAY_HEAD only after the head is actually up.
 # Workers gate on that file, so they only try to connect once the GCS is accepting
 # connections.
+log_phase "head: starting Ray head"
 count=0
 while [[ \$count -lt $num_retries ]]; do
   # Clean up stale Ray state before every attempt. A timed-out attempt leaves a
@@ -566,12 +941,15 @@ while [[ \$count -lt $num_retries ]]; do
 ray start --head \
     --disable-usage-stats \
     --resources="\$RAY_RESOURCES" \
+    \$HEAD_RAY_RESOURCE_ARGS \
     --node-ip-address="$head_node_ip" \
     --port=${PORT} \
     --ray-client-server-port=${RAY_CLIENT_SERVER_PORT} \
     --dashboard-port=${DASHBOARD_PORT} \
     --dashboard-host="$head_node_ip" \
     --include-dashboard=True \
+    --min-worker-port=${MIN_WORKER_PORT} \
+    --max-worker-port=${MAX_WORKER_PORT} \
     \
     --node-manager-port=$((${NODE_MANAGER_PORT} + 1)) \
     --object-manager-port=$((${OBJECT_MANAGER_PORT} + 1)) \
@@ -595,6 +973,7 @@ fi
 
 # Signal workers and the submit host that the Ray head GCS is now listening.
 touch $LOG_DIR/STARTED_RAY_HEAD
+log_phase "head: Ray GCS listening (STARTED_RAY_HEAD written)"
 
 if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
   # Non-interactive: wait for all workers to connect and, if a sandbox is
@@ -611,18 +990,18 @@ if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
   while true; do
     if [[ "\$workers_ready" -eq 0 ]]; then
       worker_units=\$(ray status 2>/dev/null | grep "worker_units" | awk -F'[/. ]' '{print \$4}' || echo 0)
-      echo "[INFO] Number of actors online: \$worker_units/$NUM_ACTORS"
+      echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] Number of actors online: \$worker_units/$NUM_ACTORS"
       if [[ "\$worker_units" -eq "$NUM_ACTORS" ]]; then
         workers_ready=1
-        echo "All workers connected!"
+        echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] All workers connected!"
       fi
     fi
     if [[ "\$sandbox_ready" -eq 0 ]]; then
       ready_count=\$(ls -1 "$SANDBOX_PORTS_DIR"/SANDBOX_READY_* 2>/dev/null | wc -l)
-      echo "[INFO] Sandbox ready on \$ready_count/$SLURM_JOB_NUM_NODES nodes..."
+      echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] Sandbox ready on \$ready_count/$SLURM_JOB_NUM_NODES nodes..."
       if [[ "\$ready_count" -ge "$SLURM_JOB_NUM_NODES" ]]; then
         sandbox_ready=1
-        echo "[INFO] All $SLURM_JOB_NUM_NODES sandbox instances ready."
+        echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] All $SLURM_JOB_NUM_NODES sandbox instances ready."
       fi
     fi
     if [[ "\$workers_ready" -eq 1 ]] && [[ "\$sandbox_ready" -eq 1 ]]; then
@@ -641,6 +1020,11 @@ if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
     sleep 5
   done
 
+  # Record the wall-clock epoch when the Ray cluster became ready so the driver
+  # and training process can measure post-ready initialization timing.
+  export NRL_RAY_READY_EPOCH=\$(date +%s.%N)
+
+  log_phase "head: cluster ready, launching driver"
   set +e
   bash "$DRIVER_COMMAND_FILE" > "$LOG_DIR/ray-driver.log" 2>&1
   exit_code=\$?
@@ -669,6 +1053,13 @@ if [[ ! -f "$LOG_DIR/.shared_fs_canary" ]]; then
   echo "[ERROR] Worker \$SLURM_PROCID: $LOG_DIR/.shared_fs_canary not visible; LOG_DIR must be on a shared filesystem." >&2
   exit 1
 fi
+
+# Phase markers inside the container (see head container).
+log_phase() { local t0="\${NRL_JOB_START_EPOCH:-0}"; echo "[NRL_PHASE][\$(date '+%Y-%m-%dT%H:%M:%S%z')][+\$(( \$(date +%s) - \${t0%.*} ))s] \$*"; }
+log_phase "worker \$SLURM_PROCID container started on \$(hostname)"
+
+export RAY_NODE_ROLE=worker
+source "$ALLOY_SIDECAR_FILE"
 
 exit-dramatically() {
     # Use SIGTERM to forcefully terminate the srun process
@@ -731,7 +1122,7 @@ source $LOG_DIR/topology_probe.sh
 echo "[INFO] Worker \$SLURM_PROCID: waiting for Ray head GCS to be ready..."
 while true; do
   if [[ -f "$LOG_DIR/STARTED_RAY_HEAD" ]]; then
-    echo "[INFO] Worker \$SLURM_PROCID: Ray head GCS is ready, connecting."
+    log_phase "worker \$SLURM_PROCID connecting to Ray head"
     break
   fi
   if [[ -f "$LOG_DIR/ENDED" ]]; then
@@ -756,7 +1147,7 @@ while [[ \$count -lt $WORKER_NUM_RETRIES ]]; do
     echo "[INFO] Running setup command from $SETUP_COMMAND_FILE..."
     bash "$SETUP_COMMAND_FILE"
   fi
-  echo "[INFO] Worker \$SLURM_PROCID: starting Ray worker (attempt \$((count+1))/$WORKER_NUM_RETRIES)..."
+  echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] Worker \$SLURM_PROCID: starting Ray worker (attempt \$((count+1))/$WORKER_NUM_RETRIES)..."
   cat <<EOFINNER | bash
 ray start --address "$ip_head" \
           --disable-usage-stats \
@@ -796,18 +1187,19 @@ bash -n <(printf '%s' "$worker_cmd") || { echo "[FATAL] Worker script has syntax
 export SLURM_MASTER_NODE=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -n1)
 SANDBOX_PORT="${NEMO_SKILLS_SANDBOX_PORT:-6000}"
 
+SANDBOX_BASE_PORT="${SANDBOX_BASE_PORT:-6001}"
 if [[ -n "${SANDBOX_CONTAINER:-}" ]] && [[ -n "${SANDBOX_COMMAND:-}" ]]; then
   SANDBOX_MOUNTS="$SANDBOX_PORTS_DIR:$SANDBOX_PORTS_DIR"
   if [[ -n "${SANDBOX_EXTRA_MOUNTS:-}" ]]; then
     SANDBOX_MOUNTS="${SANDBOX_EXTRA_MOUNTS},${SANDBOX_MOUNTS}"
   fi
 
-  SANDBOX_EXPORTS="ALL,SANDBOX_PORTS_DIR=$SANDBOX_PORTS_DIR"
+  SANDBOX_EXPORTS="ALL,SANDBOX_PORTS_DIR=$SANDBOX_PORTS_DIR,SANDBOX_WORKER_BASE_PORT=$SANDBOX_BASE_PORT,NGINX_PORT=$SANDBOX_PORT"
   if [[ -n "${SANDBOX_ENV_VARS:-}" ]]; then
     SANDBOX_EXPORTS="${SANDBOX_EXPORTS},${SANDBOX_ENV_VARS}"
   fi
 
-  echo "[INFO] Starting sandbox sidecars on all allocated nodes (ports_dir=$SANDBOX_PORTS_DIR, port=$SANDBOX_PORT)..."
+  echo "[INFO] Starting sandbox sidecars on all allocated nodes (ports_dir=$SANDBOX_PORTS_DIR, port=$SANDBOX_PORT, base_port=$SANDBOX_BASE_PORT)..."
   srun --output "$SANDBOX_PORTS_DIR/sandbox-%t.log" \
     --error "$SANDBOX_PORTS_DIR/sandbox-%t.log" \
     --container-image="$SANDBOX_CONTAINER" \
@@ -848,6 +1240,7 @@ else
 fi
 
 # Start the Ray head.
+log_phase "launching Ray head + worker sruns"
 srun $COMMON_SRUN_ARGS --container-name=ray-head --nodes=1 --ntasks=1 --cpus-per-task=$CPUS_PER_WORKER -w "$head_node" -o $LOG_DIR/ray-head.log bash -x -c "$head_cmd" &
 SRUN_PIDS["ray-head"]=$!
 
@@ -855,11 +1248,7 @@ SRUN_PIDS["ray-head"]=$!
 # the number of srun/slurmctld RPCs stays constant regardless of node count. In
 # single-node mode there are no workers: the head already registers its GPUs as Ray
 # resources.
-_num_workers=$((SLURM_JOB_NUM_NODES - 1))
 if [[ $_num_workers -gt 0 ]]; then
-  # srun -o with %t produces per-task log files; zero-pad to the worker-count
-  # width so ray-worker-*.log filenames sort naturally (e.g. ray-worker-007.log).
-  _task_digits=${#_num_workers}
   srun $COMMON_SRUN_ARGS --container-name=ray-worker --exact \
     --nodes=$_num_workers \
     --ntasks=$_num_workers \
@@ -880,6 +1269,7 @@ while check_srun_processes && ! test -f "$LOG_DIR/STARTED_RAY_HEAD"; do
   echo "[INFO][$(date)] Waiting for Ray head GCS to be ready..."
   sleep 2
 done
+log_phase "Ray head GCS up (STARTED_RAY_HEAD observed)"
 
 if [[ -n "$COMMAND" ]]; then
   # Non-interactive: the head container polls for workers, gates on sandbox
@@ -912,7 +1302,7 @@ else
   RAY_STATUS_DEADLINE=$((SECONDS + 1800))
   while true; do
     worker_units=$(cat "$LOG_DIR/ray_worker_units" 2>/dev/null || echo -1)
-    echo "[INFO] Number of actors online: $worker_units/$NUM_ACTORS"
+    echo "[INFO][$(date '+%Y-%m-%dT%H:%M:%S%z')] Number of actors online: $worker_units/$NUM_ACTORS"
     if [[ "$worker_units" -eq "$NUM_ACTORS" ]]; then
       break
     fi
@@ -925,8 +1315,9 @@ else
     sleep 5
   done
 
-  echo "All workers connected!"
+  echo "[INFO][$(date '+%Y-%m-%dT%H:%M:%S%z')] All workers connected!"
 
+  log_phase "generating attach helper (scontrol show job)"
   CONTAINER_CWD=$(scontrol show job $SLURM_JOB_ID | grep -oP 'WorkDir=\K[^ ]+' | head -1)
   echo "[INFO]: Ray Cluster is idled, run this on the slurm head node to get a shell to the head node:"
   cat <<EOF >$SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh

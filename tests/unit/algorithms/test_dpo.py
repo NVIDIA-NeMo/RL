@@ -22,13 +22,82 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from nemo_rl.algorithms.dpo import (
     DPOConfig,
     MasterConfig,
+    _get_dpo_save_state,
     _initial_dpo_save_state,
     add_ref_logprobs_to_data,
     dpo_train,
+    setup,
 )
 from nemo_rl.algorithms.loss import PreferenceLossFn
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
+from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.timer import Timer
+
+
+def test_get_dpo_save_state_handles_legacy_checkpoint_and_filters_metrics():
+    assert _get_dpo_save_state({}) == _initial_dpo_save_state()
+
+    loaded_state = {
+        "epoch": 1,
+        "step": 3,
+        "total_steps": 13,
+        "consumed_samples": 32,
+        "val:accuracy": 0.75,
+    }
+
+    save_state = _get_dpo_save_state(loaded_state)
+
+    assert vars(save_state) == {
+        "epoch": 1,
+        "step": 3,
+        "total_steps": 13,
+        "consumed_samples": 32,
+        "total_valid_tokens": 0,
+    }
+    assert "total_valid_tokens" not in loaded_state
+
+
+def test_get_dpo_save_state_restores_mpo_reward_shift():
+    from nemo_rl.algorithms.mpo import MPOSaveState
+
+    def initial_state() -> MPOSaveState:
+        return MPOSaveState(
+            epoch=0,
+            step=0,
+            total_steps=0,
+            consumed_samples=0,
+            total_valid_tokens=0,
+            reward_shift=0.25,
+            reward_shift_num_updates=0,
+        )
+
+    save_state = _get_dpo_save_state(
+        {
+            "total_steps": 12,
+            "reward_shift": -1.5,
+            "reward_shift_num_updates": 12,
+            "val:accuracy": 0.75,
+        },
+        save_state_cls=MPOSaveState,
+        initial_save_state_fn=initial_state,
+    )
+
+    assert save_state == MPOSaveState(
+        epoch=0,
+        step=0,
+        total_steps=12,
+        consumed_samples=0,
+        total_valid_tokens=0,
+        reward_shift=-1.5,
+        reward_shift_num_updates=12,
+    )
 
 
 class MockPolicy:
@@ -199,15 +268,10 @@ def mock_dpo_components():
                 },
                 "train_micro_batch_size": 1,
             },
-            "checkpointing": {
-                "enabled": False,
-                "checkpoint_must_save_by": None,
-                "save_period": 10,
-            },
-            "cluster": {
-                "num_nodes": 1,
-                "gpus_per_node": 1,
-            },
+            "checkpointing": CheckpointingConfig.model_construct(
+                enabled=False, checkpoint_must_save_by=None, save_period=10
+            ),
+            "cluster": ClusterConfig(num_nodes=1, gpus_per_node=1),
         }
     )
 
@@ -245,6 +309,83 @@ def test_exit_on_max_steps(mock_dpo_components):
 
     # Verify we only trained for 12 steps.
     assert mock_dpo_components["policy"].train.call_count == 12
+    final_timing_call = [
+        call
+        for call in mock_dpo_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "timing/train"
+    ][-1]
+    assert final_timing_call.kwargs["step_finished"] is True
+
+
+def test_configured_stop_forces_checkpoint_without_shortening_run(
+    mock_dpo_components, capsys
+):
+    cfg = mock_dpo_components["master_config"]
+    cfg.dpo = DPOConfig.model_validate(
+        {
+            **cfg.dpo.model_dump(),
+            "max_num_steps": 100,
+            "max_num_epochs": 10,
+            "stop_after_step": 3,
+        }
+    )
+    cfg.checkpointing.enabled = True
+    cfg.checkpointing.save_period = 100
+    cfg.checkpointing.metric_name = None
+
+    checkpointer = mock_dpo_components["checkpointer"]
+    checkpointer.init_tmp_checkpoint.return_value = "/tmp/segment_ckpt/tmp_step"
+    dpo_save_state = _initial_dpo_save_state()
+
+    with patch("nemo_rl.algorithms.dpo.torch.save"):
+        dpo_train(
+            mock_dpo_components["policy"],
+            mock_dpo_components["train_dataloader"],
+            mock_dpo_components["val_dataloader"],
+            mock_dpo_components["tokenizer"],
+            mock_dpo_components["loss_fn"],
+            cfg,
+            mock_dpo_components["logger"],
+            checkpointer,
+            dpo_save_state,
+        )
+
+    assert cfg.dpo.max_num_steps == 100
+    assert mock_dpo_components["policy"].train.call_count == 3
+    assert [c.args[0] for c in checkpointer.init_tmp_checkpoint.call_args_list] == [3]
+    assert dpo_save_state.total_steps == 3
+    assert "Configured stop-after step 3 has been reached" in capsys.readouterr().out
+
+
+def test_configured_stop_already_reached_does_not_retrain(mock_dpo_components, capsys):
+    cfg = mock_dpo_components["master_config"]
+    cfg.dpo = DPOConfig.model_validate(
+        {
+            **cfg.dpo.model_dump(),
+            "max_num_steps": 100,
+            "max_num_epochs": 10,
+            "stop_after_step": 3,
+        }
+    )
+    dpo_save_state = _initial_dpo_save_state()
+    dpo_save_state.total_steps = 3
+
+    dpo_train(
+        mock_dpo_components["policy"],
+        mock_dpo_components["train_dataloader"],
+        mock_dpo_components["val_dataloader"],
+        mock_dpo_components["tokenizer"],
+        mock_dpo_components["loss_fn"],
+        cfg,
+        mock_dpo_components["logger"],
+        mock_dpo_components["checkpointer"],
+        dpo_save_state,
+    )
+
+    mock_dpo_components["policy"].train.assert_not_called()
+    mock_dpo_components["checkpointer"].init_tmp_checkpoint.assert_not_called()
+    assert dpo_save_state.total_steps == 3
+    assert "Configured stop-after step 3 was already reached" in capsys.readouterr().out
 
 
 def test_exit_on_max_epochs(mock_dpo_components):
@@ -272,16 +413,24 @@ def test_exit_on_max_epochs(mock_dpo_components):
     assert mock_dpo_components["policy"].train.call_count == 20
 
 
-def test_exit_on_timeout(mock_dpo_components, capsys):
+def test_exit_on_timeout(mock_dpo_components, capsys, tmp_path):
     """Test that training loop exits when timeout is reached"""
     # Set max steps and epochs to large numbers
     mock_dpo_components["master_config"].dpo.max_num_steps = 100
     mock_dpo_components["master_config"].dpo.max_num_epochs = 10
+    mock_dpo_components["master_config"].checkpointing.enabled = True
+    mock_dpo_components["master_config"].checkpointing.metric_name = None
+    mock_dpo_components["checkpointer"].init_tmp_checkpoint.return_value = str(
+        tmp_path / "tmp_step"
+    )
 
     dpo_save_state = _initial_dpo_save_state()
 
     # Mock TimeoutChecker to return False for first 7 checks, then True (timeout)
-    with patch("nemo_rl.algorithms.dpo.TimeoutChecker") as mock_timeout_class:
+    with (
+        patch("nemo_rl.algorithms.dpo.torch.save"),
+        patch("nemo_rl.algorithms.dpo.TimeoutChecker") as mock_timeout_class,
+    ):
         mock_timeout_instance = MagicMock()
         # Create a side_effect that returns False 7 times, then True
         check_results = [False] * 7 + [True]
@@ -303,6 +452,12 @@ def test_exit_on_timeout(mock_dpo_components, capsys):
 
         # Verify training stopped at 8 steps (when check_save returned True)
         assert mock_dpo_components["policy"].train.call_count == 8
+        assert (
+            mock_dpo_components["policy"].save_checkpoint.call_args.kwargs[
+                "is_final_checkpoint"
+            ]
+            is False
+        )
 
         # Verify the timeout message was printed and is near the end (not followed by more training)
         captured = capsys.readouterr()
@@ -323,3 +478,98 @@ def test_exit_on_timeout(mock_dpo_components, capsys):
             assert "Epoch" not in line or "Epoch 1/10" in line, (
                 f"Training continued to next epoch after timeout: {line}"
             )
+
+
+def test_ft_save_period_triggers_periodic_saves(mock_dpo_components):
+    """ft_save_period triggers checkpoint saves independent of save_period."""
+    cfg = mock_dpo_components["master_config"]
+    cfg.dpo.val_period = 0
+    cfg.dpo.max_num_steps = 5
+    cfg.dpo.max_num_epochs = 1
+    cfg.checkpointing.enabled = True
+    cfg.checkpointing.save_period = 100  # only the final step would save
+    cfg.checkpointing.ft_save_period = 2
+    cfg.checkpointing.metric_name = None
+
+    checkpointer = mock_dpo_components["checkpointer"]
+    checkpointer.init_tmp_checkpoint.return_value = "/tmp/ft_ckpt_test/tmp_step"
+
+    dpo_save_state = _initial_dpo_save_state()
+
+    with patch("nemo_rl.algorithms.dpo.torch.save"):
+        dpo_train(
+            mock_dpo_components["policy"],
+            mock_dpo_components["train_dataloader"],
+            mock_dpo_components["val_dataloader"],
+            mock_dpo_components["tokenizer"],
+            mock_dpo_components["loss_fn"],
+            cfg,
+            mock_dpo_components["logger"],
+            checkpointer,
+            dpo_save_state,
+        )
+
+    # ft_save_period=2 -> steps 2, 4; save_period=100 contributes only the last step (5).
+    saved_steps = [c.args[0] for c in checkpointer.init_tmp_checkpoint.call_args_list]
+    assert saved_steps == [2, 4, 5]
+
+
+def test_setup_rejects_automodel_pipeline_parallel(mock_dpo_components):
+    master_config = mock_dpo_components["master_config"]
+    master_config.data = {}
+    master_config.logger = {}
+    master_config.policy["automodel_cfg"] = {
+        "enabled": True,
+        "pipeline_parallel_size": 2,
+    }
+
+    with patch(
+        "nemo_rl.algorithms.dpo.Logger",
+        side_effect=AssertionError("setup continued into logger initialization"),
+    ):
+        with pytest.raises(ValueError, match="DPO does not support"):
+            setup(master_config, mock_dpo_components["tokenizer"], MagicMock(), {})
+
+
+def test_dpo_train_logs_the_flop_rates_over_the_policy_training_timer(
+    mock_dpo_components,
+):
+    """The FLOP rates reach the Logger, and over policy_training, not the step."""
+    mock_dpo_components["master_config"].dpo.max_num_steps = 1
+    mock_dpo_components["policy"].train.return_value = {
+        **mock_dpo_components["policy"].train.return_value,
+        TOTAL_FLOPS_KEY: 32e12,
+        "num_ranks": 2,
+        "theoretical_tflops": 80.0,
+    }
+
+    with patch.object(
+        Timer,
+        "get_timing_metrics",
+        side_effect=lambda *_args, **_kwargs: {
+            "policy_training": 4.0,
+            "total_step_time": 16.0,
+        },
+    ):
+        dpo_train(
+            mock_dpo_components["policy"],
+            mock_dpo_components["train_dataloader"],
+            mock_dpo_components["val_dataloader"],
+            mock_dpo_components["tokenizer"],
+            mock_dpo_components["loss_fn"],
+            mock_dpo_components["master_config"],
+            mock_dpo_components["logger"],
+            mock_dpo_components["checkpointer"],
+            _initial_dpo_save_state(),
+        )
+
+    train_metrics = [
+        call
+        for call in mock_dpo_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "train"
+    ][-1].args[0]
+
+    # 32e12 FLOP over 4s is 8 TFLOPS, so 4 per GPU across two ranks, and 10% of
+    # the 80 TFLOPS the two ranks peak at.
+    assert train_metrics[TRAIN_FLOPS_PER_GPU_KEY] == pytest.approx(4.0)
+    assert train_metrics[TRAIN_FP_UTILIZATION_KEY] == pytest.approx(0.1)

@@ -4,19 +4,10 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 
 ---
 
-## `test_architecture_invariants.py` (11 tests)
+## `test_architecture_invariants.py` (4 test functions)
 
-- `test_grpo_sync_engages_tq_policy` — Sync trainer must require a TQ-mediated policy.
-- `test_grpo_sync_requires_data_plane_enabled` — Sync trainer hard-fails when invoked without `data_plane.enabled=true`.
-- `test_no_feature_gate_pattern_in_either_trainer` — Catch the next "just one if branch" temptation in either trainer.
-- `test_factory_does_not_construct_noop` — Production factory must not return a NoOp client.
-- `test_factory_rejects_disabled_impl` — Factory must raise — not return None / NoOp — when disabled.
-- `test_run_grpo_dispatches_both_trainers` — `examples/run_grpo.py._select_trainer` returns legacy vs sync per config.
-- `test_legacy_does_not_import_sync` — Dependency direction: `grpo_sync.py` imports from `grpo.py`, not the reverse.
-- `test_pack_per_token_field_is_exported` — `pack_per_token_field` must be importable from `nemo_rl.data_plane.codec`.
-- `test_pack_per_token_field_is_wired_into_writeback` — **xfail.** At least one write-back call site must import it (wiring incomplete).
-- `test_abc_method_present` — Renaming an ABC method is a wire break — keep the swap surface stable.
-- `test_fp8_calib_filter_then_seqlen_check_no_crash` — End-to-end behavioral repro of the job 11920261 calib-vs-seqlen bug.
+- `test_grpo_trainer_wires_deduplicate_multimodal_data_into_repeat_interleave` — The legacy trainer passes the dedup flag through.
+- `test_data_plane_client_abc_method_present` — Parametrized: renaming an ABC method is a wire break — keep the swap surface stable.
 
 ## `test_codec_jagged.py` (9 tests)
 
@@ -30,10 +21,12 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_materialize_default_pad_value_is_zero` — No `pad_value_dict` → pad with 0.
 - `test_response_from_nested_extracts_response_slice` — Worker write-back: jagged (prompt+response) → response only.
 
-## `test_codec_mooncake.py` (4 tests)
+## `test_codec_mooncake.py`
 
-- `test_promote_1d_leaves_unsqueezes_1d` — `_promote_1d_leaves` turns 1D `(N,)` leaves into `(N, 1)` for mooncake wire.
-- `test_promote_1d_roundtrip_via_from_wire` — `_promote_1d_leaves` + `_from_wire` restores original `(N,)` shape and values.
+- `test_from_wire_densifies_uniform_nested_rows` — Uniform nested rows come back dense on the read side.
+- `test_from_wire_rejects_invalid_declared_field_shape` — Corrupt or incompatible scalar wire shapes fail at the data-plane boundary.
+- `test_put_samples_uses_schema_without_private_shape_tags` — The scalar-field schema patch does not add per-row adapter metadata to user tags.
+- `test_get_samples_uses_static_shape_schema` — Reads restore scalar fields by the shared schema while preserving genuine `(N, 1)` columns.
 - `test_pack_per_token_field_truncates_sp_padding` — pack_per_token_field slices each row to its own length, dropping SP padding.
 - `test_pack_per_token_field_exact_fit_matches_to_nested_by_length` — At exact fit, `pack_per_token_field` matches `to_nested_by_length`.
 
@@ -95,9 +88,10 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_tags_travel_with_subset_slice_concat` — Per-key tags follow keys through subset/slice/concat.
 - `test_tags_none_when_either_side_missing_in_concat` — concat drops tags if either side has none.
 
-## `test_leader_broadcast.py` (2 tests)
+## `test_leader_broadcast.py` (3 tests)
 
-- `test_leader_broadcast_round_trip` — 2-rank gloo broadcast of a BatchedDataDict round-trips.
+- `test_leader_broadcast_round_trip` — 2-rank gloo broadcast of a BatchedDataDict round-trips, including a `PackedTensor` with ragged rows and one media-free sample.
+- `test_leader_broadcast_keeps_media_free_packed_key` — An all-empty packed field keeps its key on both sides, so a media-free shard emits the same key set as the independent-fetch path.
 - `test_get_replica_group_default_is_none` — `TQWorkerMixin._get_replica_group` default is None.
 
 ## `test_local_node_ip.py` (5 tests)
@@ -108,19 +102,24 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_local_node_ip_returns_empty_on_exception` — DNS exception → returns empty string (no crash).
 - `test_mc_tcp_bind_address_overwrites_existing` — TQDataPlaneClient `__init__` uses direct assignment (not `setdefault`).
 
-## `test_message_log_decompose.py` (11 tests)
+## `test_mooncake_gdr.py` (4 tests)
 
-- `test_decompose_message_log_basic_shapes` — Basic shapes of decompose output.
-- `test_decompose_message_log_no_assistant_turn` — No-assistant case handled.
-- `test_decompose_message_log_picks_first_assistant` — Multiple assistant turns → first wins for `response_token_lengths`.
-- `test_decompose_message_log_jagged_turn_count` — Different turn counts pad `turn_lengths` with zeros.
-- `test_decompose_message_log_missing_role_raises` — Missing `role` raises KeyError loudly.
-- `test_reconstruct_message_log_roundtrip` — decompose → flatten → reconstruct equivalent message_log.
-- `test_reconstruct_message_log_returns_views` — Per-turn `token_ids` are views into local storage.
-- `test_reconstruct_message_log_attaches_generation_logprobs` — Attached only to assistant turns.
-- `test_attach_message_log_view_populates_batch` — `attach_message_log_view` populates batch view.
-- `test_attach_message_log_view_noop_when_fields_absent` — Without decomposed fields, attach is a no-op.
-- `test_attach_message_log_view_idempotent` — Calling twice produces same shape.
+- `test_init_tq_forwards_nested_gdr_config_and_keeps_rdma` — Nested GDR settings reach TransferQueue without changing #2935's RDMA/all-rail transport.
+- `test_cpu_only_client_may_attach_with_gdr_config` — A CPU-only producer may attach because GDR eligibility is client-local.
+- `test_gdr_tensor_put_is_confirmed_once_and_never_falls_back` — A CUDA client's tensor PUT raises rather than downgrading to CPU RDMA, and logs the GDR confirmation exactly once.
+- `test_gdr_receiver_requires_cuda_initialized` — A policy receiver must initialize CUDA before attaching its GDR client.
+
+## `test_mooncake_metrics_port.py` (9 tests)
+
+- `test_master_argv_gains_the_reserved_metrics_port` — The proxy appends `--metrics_port=<reserved>` to `mooncake_master`'s argv.
+- `test_flag_is_appended_so_gflags_takes_it_last` — The flag lands last, which is the occurrence gflags keeps.
+- `test_binary_is_matched_by_basename` — An absolute path to the master still matches.
+- `test_other_launches_pass_through_untouched` — The offload client's launch is left alone and does not mark the master as launched.
+- `test_unknown_attributes_delegate_to_the_real_module` — Everything but `Popen` delegates to the real `subprocess`.
+- `test_patch_covers_the_registry_entry_that_is_actually_called` — Re-registration reaches the bootstrap TQ resolves, not just the module attribute.
+- `test_reinstalling_repoints_the_port_without_stacking` — A second install keeps one wrapper and repoints it.
+- `test_bootstrap_that_skips_the_wrapped_popen_is_a_drift_error` — A bootstrap that launches the master by another route fails loudly instead of silently keeping 9003.
+- `test_init_tq_reserves_every_master_port_from_the_band` — Metadata, master RPC and metrics ports all come from the data-plane band, and no `metrics_port` config key is sent.
 
 ## `test_observability.py` (8 tests)
 
@@ -133,13 +132,15 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_close_propagates` — close() is forwarded to wrapped client.
 - `test_factory_wraps_when_observability_enabled` — factory.py uses the same MetricsDataPlaneClient.
 
-## `test_preshard_extras.py` (10 tests)
+## `test_preshard_extras.py` (13 tests)
 
 - `test_kv_first_write_writes_seed_fields` — Seed fields written to TQ.
 - `test_kv_first_write_carries_multimodal_extras` — VLM extras (pixel_values) ride along, no schema declaration needed.
 - `test_kv_first_write_keys_match_uids_x_ngen` — Keys round-trip: `f"{uid}_g{i}"` preserved.
 - `test_shard_meta_for_dp_partitions_keys_disjointly` — Sum of shards == total, disjoint.
 - `test_shard_meta_for_dp_preserves_partition_id` — partition_id preserved across DP shards.
+- `test_shard_meta_for_dp_permutes_tags_with_sample_ids` — Each shard's row-shape tags stay paired with their own `sample_id` under the length-sort permutation.
+- `test_shard_meta_for_dp_leaves_tags_none_when_absent` — Text-only runs keep `tags=None` rather than a list of empty dicts.
 - `test_shard_meta_for_dp_unsorted_round_trip` — `unsorted_indices` reconstructs input order from concat.
 - `test_kvbatchmeta_subset_filters_keys_and_seqlens` — `subset` filters keys + seq_lengths.
 - `test_kvbatchmeta_concat_joins_keys_and_seqlens` — `concat` joins.
@@ -152,25 +153,18 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 - `test_dynbatch_legacy_equals_tq[simple|mooncake_cpu]` — Same claim for dynamic batching.
 - `test_no_packing_legacy_equals_tq[simple|mooncake_cpu]` — Sanity: lossless transport even without packing/dynbatch.
 
-## `test_smoke.py` (5 tests)
+## `test_smoke.py` (2 tests)
 
-- `test_sync_utils_module_imports` — Catches FQN drift after `algorithms.sync_utils` consolidation.
-- `test_sync_rollout_actor_registered_under_vllm_tier` — Multinode dep: tensordict must be on the vLLM tier.
 - `test_kvbatchmeta_schema_unchanged` — Schema-pin: KVBatchMeta is the cross-process boundary.
 - `test_dataplane_client_abc_surface` — Catches accidental ABC method removal/rename.
-- `test_async_and_sync_actors_share_env_tier` — Sync mirrors async's env tier (both drive vLLM).
 
-## `test_sync_one_hop.py` (9 tests)
+## `test_sync_one_hop.py` (6 tests)
 
 - `test_write_columns_lands_in_tq` — write_columns lands fields in TQ.
 - `test_read_columns_returns_only_requested_fields` — read_columns honors `select_fields`.
 - `test_write_then_read_roundtrip_after_train_window` — Full lifecycle: rollout puts → driver deltas → read deltas back.
 - `test_meta_keys_identity_across_dp_shards` — `shard_meta_for_dp` must NOT mint new keys.
 - `test_kv_clear_uses_meta_keys_minted_at_rollout` — Step-end clear targets the SAME keys rollout minted.
-- `test_apply_dynamic_sampling_filters_zero_std` — Drops zero-std uids and clears their TQ payload.
-- `test_apply_dynamic_sampling_completes_when_train_size_reached` — When cache hits train_prompts_size, is_complete=True.
-- `test_apply_dynamic_sampling_overflow_slices_and_clears` — Overflow: slice + clear discards.
-- `test_apply_dynamic_sampling_raises_on_max_gen_batches` — Exceeding max_gen_batches raises loudly.
 
 ## `test_tq_lifecycle.py` (5 tests, some ×2 backends)
 
@@ -193,7 +187,7 @@ Generated audit of every test function under `tests/unit/data_plane/` with a one
 | `kv_first_write_carries_multimodal_extras` | `test_correctness.py::test_kv_first_write_carries_multimodal_extras_through_tq` + `test_preshard_extras.py::test_kv_first_write_carries_multimodal_extras` | Pure dup. Keep `test_preshard_extras.py`. |
 | ABC surface checks | `test_smoke.py::test_dataplane_client_abc_surface` + `test_architecture_invariants.py::test_abc_method_present` + `test_interface_contract.py` (covers same surface end-to-end) | Three angles on the same invariant. Keep `test_architecture_invariants.py` (most explicit); drop the smoke one. |
 | Codec tests across 3 files | `test_codec_jagged.py` (9), `test_codec_mooncake.py` (4), `test_codec_wire_stripped.py` (5) | Distinct paths but small files — could merge into a single `test_codec.py` with `# ── jagged ──` / `# ── mooncake ──` / `# ── wire_stripped ──` sections. Saves 2 file headers. |
-| `test_smoke.py` — 5 narrow checks | various | These are best as a single fast "import-this-stuff" smoke test, not 5 separate ones. Consider folding into a parametrized `test_imports_unchanged`. |
+| `test_smoke.py` — 2 narrow checks | various | These are best as a single fast "import-this-stuff" smoke test, not 2 separate ones. Consider folding into a parametrized `test_imports_unchanged`. |
 
 ### Likely to drop
 
@@ -213,7 +207,7 @@ If you want a one-pass cull, the safest deletes are:
 
 - Merge `test_codec_{jagged,mooncake,wire_stripped}.py` → `test_codec.py` (3 files → 1, same 18 tests)
 - Merge `test_factory.py` into `test_interface_contract.py` (or vice-versa) since they share scope
-- `test_smoke.py` is just 5 import/registration checks — could move into `test_architecture_invariants.py`
+- `test_smoke.py` is just 2 import/registration checks — could move into `test_architecture_invariants.py`
 
 ### File-count target
 

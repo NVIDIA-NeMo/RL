@@ -16,6 +16,7 @@ import os
 import random
 import time
 import unittest.mock
+from collections.abc import Iterator
 from datetime import datetime
 from io import StringIO
 from typing import Callable, TypedDict
@@ -64,6 +65,12 @@ def pytest_addoption(parser):
         help="Run ONLY sglang tests",
     )
     parser.addoption(
+        "--trtllm-only",
+        action="store_true",
+        default=False,
+        help="Run ONLY TensorRT-LLM tests",
+    )
+    parser.addoption(
         "--nemo-gym-only",
         action="store_true",
         default=False,
@@ -78,6 +85,7 @@ def pytest_collection_modifyitems(config, items):
     run_automodel_only = config.getoption("--automodel-only")
     run_vllm_only = config.getoption("--vllm-only")
     run_sglang_only = config.getoption("--sglang-only")
+    run_trtllm_only = config.getoption("--trtllm-only")
     run_nemo_gym_only = config.getoption("--nemo-gym-only")
 
     # Check for mutually exclusive options
@@ -86,11 +94,17 @@ def pytest_collection_modifyitems(config, items):
         run_automodel_only,
         run_vllm_only,
         run_sglang_only,
+        run_trtllm_only,
         run_nemo_gym_only,
     ]
-    if sum(exclusive_options) > 1:
+    combined_vllm_gym = (
+        run_vllm_only and run_nemo_gym_only and sum(exclusive_options) == 2
+    )
+    if sum(exclusive_options) > 1 and not combined_vllm_gym:
         raise ValueError(
-            "--mcore-only, --automodel-only, --vllm-only, --sglang-only, and --nemo-gym-only are mutually exclusive"
+            "--mcore-only, --automodel-only, --vllm-only, --sglang-only, "
+            "--trtllm-only, and --nemo-gym-only are mutually exclusive, except "
+            "--vllm-only --nemo-gym-only selects tests requiring both dependencies"
         )
 
     marker_expr = config.getoption("-m", default="")
@@ -178,6 +192,21 @@ def pytest_collection_modifyitems(config, items):
             item for item in new_items if not item.get_closest_marker("sglang")
         ]
 
+    # Filter by TensorRT-LLM marker
+    if run_trtllm_only:
+        try:
+            import tensorrt_llm  # noqa: F401
+        except ImportError:
+            raise ImportError(
+                "Cannot run TensorRT-LLM tests: tensorrt_llm is not available.\n"
+                "Please run tests with: uv run --extra trtllm --group test pytest ..."
+            )
+        new_items = [item for item in new_items if item.get_closest_marker("trtllm")]
+    else:
+        new_items = [
+            item for item in new_items if not item.get_closest_marker("trtllm")
+        ]
+
     # Filter by nemo_gym marker
     if run_nemo_gym_only:
         # Validate that nemo_gym is available
@@ -222,6 +251,26 @@ class UnitTestData(TypedDict):
 ###################################
 # Meta Session Fixtures and Hooks #
 ###################################
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _mm_coding_recipe_env() -> Iterator[None]:
+    """Provide deterministic bases and paths when any unit test loads coding recipes."""
+    repo_root = os.path.dirname(os.path.dirname(dir_path))
+    values = {
+        "MM_CODING_BASE_CONFIG": os.path.join(
+            repo_root,
+            "examples/configs/recipes/vlm",
+            "vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml",
+        ),
+        "MM_CODING_TRAIN_DATA": "/path/to/mm-coding-train.jsonl",
+        "MM_CODING_VALIDATION_DATA": "/path/to/mm-coding-validation.jsonl",
+    }
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.delenv("MM_CODING_MAX_NEW_TOKENS", raising=False)
+        for name, value in values.items():
+            patcher.setenv(name, value)
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -357,6 +406,15 @@ def pytest_sessionstart(session):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    # run_unit.sh treats exit 5 as success for ordinary shards. The common lane
+    # must fail if every dependency test was deselected or skipped at import.
+    if (
+        session.config.getoption("--vllm-only")
+        and session.config.getoption("--nemo-gym-only")
+        and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+    ):
+        exitstatus = session.exitstatus = pytest.ExitCode.USAGE_ERROR
+        print("The combined vLLM + Gym shard collected no tests")
     if not hasattr(session.config, "_unit_test_data"):
         return
 
@@ -523,7 +581,7 @@ def mock_2gpu_distributed_env():
     tp_mesh.device_type = "cuda"
     tp_mesh.size.return_value = 2  # Set tp_size to match your test case
 
-    # Create the 2D mesh that acts like a dictionary (this is so we can test DTensorPolicyWorker with TP > 1)
+    # Create the 2D mesh that acts like a dictionary (this is so we can test the Automodel policy worker with TP > 1)
     mesh_2d = unittest.mock.MagicMock()
     mesh_2d.__getitem__.side_effect = lambda key: (
         dp_mesh if key == "dp" else tp_mesh if key == "tp" else None

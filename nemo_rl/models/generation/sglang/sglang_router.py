@@ -14,20 +14,32 @@
 
 import logging
 import multiprocessing
-import random
 import time
 
 import ray
 
+from nemo_rl.distributed.virtual_cluster import (
+    DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_HIGH,
+    DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_LOW,
+    DEFAULT_SGLANG_ROUTER_PORT_RANGE_HIGH,
+    DEFAULT_SGLANG_ROUTER_PORT_RANGE_LOW,
+    _get_free_port_local,
+)
 from nemo_rl.models.generation.sglang.config import SGLangRouterConfig
 from nemo_rl.models.generation.sglang.utils.ip_port_utils import _wrap_ipv6
-from nemo_rl.models.generation.sglang.utils.ray_utils import (
-    find_available_port,
-    get_host_info,
-)
+from nemo_rl.models.generation.sglang.utils.ray_utils import get_host_info
 from nemo_rl.utils.venvs import make_actor_runtime_env
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_router_retry_options(router_cfg: SGLangRouterConfig) -> None:
+    """Reject invalid managed-router attempt and circuit-breaker budgets."""
+    for key in ("retry_max_retries", "cb_failure_threshold"):
+        if key in router_cfg:
+            value = router_cfg[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{key} must be a positive integer, got {value!r}")
 
 
 def run_router(args):
@@ -40,29 +52,40 @@ def run_router(args):
 class RouterActor:
     """Starts and owns the sglang router subprocess.
 
-    Runs under SGLANG_EXECUTABLE so it can import sglang_router.
+    Runs under PY_EXECUTABLES.SGLANG so it can import sglang_router.
     The driver (SYSTEM env) holds a handle to this actor and retrieves
     (router_ip, router_port) without ever importing sglang_router itself.
     """
 
     def init(self, router_cfg: SGLangRouterConfig) -> tuple[str, int]:
+        _validate_router_retry_options(router_cfg)
         from sglang_router.launch_router import RouterArgs
 
         router_ip = _wrap_ipv6(get_host_info()[1])
         router_port = router_cfg.get("sglang_router_port")
         if router_port is None:
-            router_port = find_available_port(random.randint(3000, 4000))
+            router_port = _get_free_port_local(
+                DEFAULT_SGLANG_ROUTER_PORT_RANGE_LOW,
+                DEFAULT_SGLANG_ROUTER_PORT_RANGE_HIGH,
+            )
 
         router_args = RouterArgs()
         router_args.host = router_ip
         router_args.port = router_port
         if router_cfg.get("router_policy") is not None:
             router_args.router_policy = router_cfg["router_policy"]
-        router_args.prometheus_port = find_available_port(random.randint(4000, 5000))
+        router_args.prometheus_port = _get_free_port_local(
+            DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_LOW,
+            DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_HIGH,
+        )
         router_args.log_level = "warn"
         request_timeout_secs = router_cfg.get("sglang_router_request_timeout_secs")
         if request_timeout_secs is not None:
             router_args.request_timeout_secs = request_timeout_secs
+        if "retry_max_retries" in router_cfg:
+            router_args.retry_max_retries = router_cfg["retry_max_retries"]
+        if "cb_failure_threshold" in router_cfg:
+            router_args.cb_failure_threshold = router_cfg["cb_failure_threshold"]
 
         self.start(router_args)
         return router_ip, router_port
@@ -111,6 +134,7 @@ def _start_router(
         )
         return router_cfg["sglang_router_ip"], router_cfg["sglang_router_port"], None
 
+    _validate_router_retry_options(router_cfg)
     router_actor = RouterActor.options(
         runtime_env=make_actor_runtime_env(
             "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker"

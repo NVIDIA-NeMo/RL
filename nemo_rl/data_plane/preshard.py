@@ -13,7 +13,7 @@
 # limitations under the License.
 """Driver-side balanced packing + per-rank fan-out helpers.
 
-Shared by sync and async data-plane trainers. Operates on full
+Used by the SingleController trainers. Operates on full
 ``BatchedDataDict``s and relies on ``shard_by_batch_size``'s
 ``bin_count_multiple=DP_world`` behavior to keep per-rank microbatch
 counts uniform — without that, sequence packing / dynamic batching
@@ -23,6 +23,7 @@ first cross-DP collective.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Optional
 
 import torch
@@ -52,8 +53,7 @@ def shard_meta_for_dp(
 
     Seq-len-aware on top of ``shard_by_batch_size``. No I/O, no key
     minting. Used for every dispatch after rollout (logprob, ref-logprob,
-    train); the rollout actor's first write goes through
-    :func:`nemo_rl.experience.sync_rollout_actor.kv_first_write` directly.
+    train).
 
     Per-rank packing metadata (``micro_batch_indices`` /
     ``micro_batch_lengths`` / ``elem_counts_per_gb``) is set in each
@@ -140,8 +140,6 @@ def shard_meta_for_dp(
         # pyrefly: ignore  # no-matching-overload
         idx_list: list[int] = shard[META_IDX].tolist()
         flat_idx.extend(idx_list)
-        rank_sample_ids = [meta.sample_ids[i] for i in idx_list]
-        rank_seqlens = [seq_lens[i] for i in idx_list]
         rank_extra = dict(base_extra)
         # Per-shard packing metadata — set by ``shard_by_batch_size`` when
         # sequence_packing or dynamic_batching is enabled. Workers'
@@ -158,16 +156,11 @@ def shard_meta_for_dp(
             val = getattr(shard, attr, None)
             if val is not None:
                 rank_extra[attr] = val
-        out.append(
-            KVBatchMeta(
-                partition_id=meta.partition_id,
-                task_name=meta.task_name,
-                sample_ids=rank_sample_ids,
-                fields=meta.fields,
-                sequence_lengths=rank_seqlens,
-                extra_info=rank_extra,
-            )
-        )
+        # ``subset`` owns per-sample projection: it slices ``sample_ids``,
+        # ``sequence_lengths`` and ``tags`` together, so a sidecar added to
+        # ``KVBatchMeta`` later cannot go missing on the presharded path.
+        # Only ``extra_info`` is per-shard rather than per-sample.
+        out.append(replace(meta.subset(idx_list), extra_info=rank_extra))
 
     # Build inverse permutation: unsorted[orig_idx] = position_in_aggregated.
     # When workers' results are concatenated in DP-rank order, row `j` of
