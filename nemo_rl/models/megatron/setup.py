@@ -2530,6 +2530,51 @@ def build_inference_model(
     return inference_model
 
 
+def freeze_moe_router_weights(megatron_model: Any) -> None:
+    """Pre-wrap hook for ``policy.megatron_cfg.freeze_moe_router``.
+
+    Decoder router weights stop training. Quantile-balancing routers in the
+    decoder and the MTP block also get ``frozen_expert_bias``. In the
+    ``global_batch`` estimation scope, Megatron then stops collecting their
+    histogram and stops updating their ``expert_bias``, which it otherwise does
+    every step whatever ``requires_grad`` and ``moe_router_bias_update_rate`` are.
+    Megatron does not read the flag in the ``micro_batch`` scope, whose
+    ``qb_beta`` keeps updating. Other routers keep the bias updates that
+    ``moe_router_bias_update_rate`` controls.
+    """
+    if not isinstance(megatron_model, list):
+        megatron_model = [megatron_model]
+    for model_module in megatron_model:
+        # Handle both wrapped (Float16Module) and unwrapped models
+        if isinstance(model_module, Float16Module):
+            model_module = model_module.module
+        # Handle VLM models
+        if hasattr(model_module, "thinker"):
+            model_module = model_module.thinker
+        # NemotronVLModel / NemotronOmniModel wrap the GPT under
+        # `.llava_model.language_model`; unwrap that layer first so the
+        # generic `.language_model.decoder.layers` walk below finds the
+        # MoE router.
+        if getattr(model_module, "llava_model", None) is not None and hasattr(
+            model_module.llava_model, "language_model"
+        ):
+            model_module = model_module.llava_model
+        if hasattr(model_module, "language_model"):
+            model_module = model_module.language_model
+        for layer in model_module.decoder.layers:
+            if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
+                layer.mlp.router.weight.requires_grad = False
+        mtp = getattr(model_module, "mtp", None)
+        for module in (
+            *model_module.decoder.modules(),
+            *(mtp.modules() if mtp is not None else ()),
+        ):
+            if getattr(
+                module, "routing_type", None
+            ) == "quantile_balancing" and hasattr(module, "frozen_expert_bias"):
+                module.frozen_expert_bias = True
+
+
 def setup_model_and_optimizer(
     policy_cfg: PolicyConfig,
     megatron_cfg: ConfigContainer,
@@ -2628,33 +2673,8 @@ def setup_model_and_optimizer(
 
     mixed_precision_wrapper = Float16Module
     if policy_cfg["megatron_cfg"]["freeze_moe_router"]:
-
-        def freeze_moe_router(megatron_model):
-            if not isinstance(megatron_model, list):
-                megatron_model = [megatron_model]
-            for model_module in megatron_model:
-                # Handle both wrapped (Float16Module) and unwrapped models
-                if isinstance(model_module, Float16Module):
-                    model_module = model_module.module
-                # Handle VLM models
-                if hasattr(model_module, "thinker"):
-                    model_module = model_module.thinker
-                # NemotronVLModel / NemotronOmniModel wrap the GPT under
-                # `.llava_model.language_model`; unwrap that layer first so the
-                # generic `.language_model.decoder.layers` walk below finds the
-                # MoE router.
-                if getattr(model_module, "llava_model", None) is not None and hasattr(
-                    model_module.llava_model, "language_model"
-                ):
-                    model_module = model_module.llava_model
-                if hasattr(model_module, "language_model"):
-                    model_module = model_module.language_model
-                for layer in model_module.decoder.layers:
-                    if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
-                        layer.mlp.router.weight.requires_grad = False
-
         mixed_precision_wrapper = MoEFloat16Module
-        pre_wrap_hook.extend([freeze_moe_router])
+        pre_wrap_hook.extend([freeze_moe_router_weights])
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:

@@ -4772,7 +4772,10 @@ class TestSetupModelAndOptimizer:
         mock_pg_collection,
     ):
         """Test setup_model_and_optimizer with MoE router freezing."""
-        from nemo_rl.models.megatron.setup import setup_model_and_optimizer
+        from nemo_rl.models.megatron.setup import (
+            freeze_moe_router_weights,
+            setup_model_and_optimizer,
+        )
 
         # Setup mocks
         mock_state = MagicMock()
@@ -4820,10 +4823,133 @@ class TestSetupModelAndOptimizer:
         # Verify get_model was called (the mixed_precision_wrapper should be CustomFloat16Module)
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
-        # Check that pre_wrap_hook is not empty when freeze_moe_router is True
-        assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
+        assert freeze_moe_router_weights in call_kwargs["pre_wrap_hook"]
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+
+def _router(routing_type: str) -> torch.nn.Module:
+    """A router stand-in; quantile balancing carries the global-batch buffers."""
+    router = torch.nn.Linear(4, 2, bias=False)
+    router.routing_type = routing_type
+    router.frozen_expert_bias = False
+    router.register_buffer("expert_bias", torch.zeros(2))
+    quantile = routing_type == "quantile_balancing"
+    router.register_buffer(
+        "qb_histogram",
+        torch.tensor([[0, 2, 2, 0], [2, 2, 0, 0]], dtype=torch.int32)
+        if quantile
+        else None,
+    )
+    router.register_buffer(
+        "qb_bin_bounds", torch.tensor([-1.0, 1.0]) if quantile else None
+    )
+    return router
+
+
+def _module(**children: Any) -> torch.nn.Module:
+    module = torch.nn.Module()
+    for name, child in children.items():
+        module.add_module(name, child)
+    return module
+
+
+def _language_model(routers: dict[str, torch.nn.Module]) -> torch.nn.Module:
+    """Decoder routers at the layer and nested under it, plus MTP routers."""
+    return _module(
+        decoder=_module(
+            layers=torch.nn.ModuleList(
+                [
+                    _module(mlp=_module(router=routers["decoder_qb"])),
+                    _module(mlp=_module(router=routers["decoder_aux"])),
+                    _module(
+                        moe_layer=_module(mlp=_module(router=routers["nested_qb"]))
+                    ),
+                ]
+            )
+        ),
+        mtp=_module(
+            layers=torch.nn.ModuleList(
+                [
+                    _module(
+                        transformer_layer=_module(mlp=_module(router=routers[name]))
+                    )
+                    for name in ("mtp_qb", "mtp_aux")
+                ]
+            )
+        ),
+    )
+
+
+_ROUTING = {
+    "decoder_qb": "quantile_balancing",
+    "decoder_aux": "aux_loss",
+    "nested_qb": "quantile_balancing",
+    "mtp_qb": "quantile_balancing",
+    "mtp_aux": "aux_loss",
+}
+
+
+@pytest.mark.mcore
+class TestFreezeMoeRouterWeights:
+    """Tests for the freeze_moe_router pre-wrap hook."""
+
+    @pytest.mark.parametrize("wrapper", ["plain", "language", "llava", "thinker"])
+    @pytest.mark.parametrize("model_list", [False, True])
+    def test_freezes_quantile_balancing_expert_bias_only(self, wrapper, model_list):
+        from nemo_rl.models.megatron.setup import freeze_moe_router_weights
+
+        routers = {name: _router(kind) for name, kind in _ROUTING.items()}
+        language = _language_model(routers)
+        model = {
+            "plain": language,
+            "language": SimpleNamespace(language_model=language),
+            "llava": SimpleNamespace(
+                llava_model=SimpleNamespace(language_model=language)
+            ),
+            "thinker": SimpleNamespace(
+                thinker=SimpleNamespace(language_model=language)
+            ),
+        }[wrapper]
+
+        freeze_moe_router_weights([model] if model_list else model)
+
+        assert {
+            name: router.frozen_expert_bias for name, router in routers.items()
+        } == {name: kind == "quantile_balancing" for name, kind in _ROUTING.items()}
+        # Which router weights train is unchanged: decoder layers only.
+        assert not routers["decoder_qb"].weight.requires_grad
+        assert not routers["decoder_aux"].weight.requires_grad
+        assert routers["mtp_qb"].weight.requires_grad
+        assert routers["mtp_aux"].weight.requires_grad
+
+    def test_megatron_skips_frozen_quantile_balancing_bias_updates(self):
+        from megatron.core.distributed.finalize_model_grads import (
+            _update_router_expert_bias_with_quantile,
+        )
+
+        from nemo_rl.models.megatron.setup import freeze_moe_router_weights
+
+        config = SimpleNamespace(
+            moe_router_topk=1,
+            moe_router_enable_expert_bias=False,
+            moe_router_load_balancing_type="quantile_balancing",
+        )
+        unfrozen = _router("quantile_balancing")
+        _update_router_expert_bias_with_quantile(
+            [_module(router=unfrozen)], config, reduction_groups=()
+        )
+        assert not torch.equal(unfrozen.expert_bias, torch.zeros(2))
+
+        routers = {name: _router(kind) for name, kind in _ROUTING.items()}
+        language = _language_model(routers)
+        freeze_moe_router_weights(language)
+        _update_router_expert_bias_with_quantile(
+            [language], config, reduction_groups=()
+        )
+
+        for router in routers.values():
+            assert torch.equal(router.expert_bias, torch.zeros(2))
 
 
 @pytest.mark.mcore
