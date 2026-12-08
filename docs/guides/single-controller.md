@@ -16,6 +16,64 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 `run_grpo_single_controller.py` mirrors `run_grpo.py` for config loading — the same YAML files apply — but requires a few settings the legacy path does not. The default exemplar lives at [examples/configs/grpo_math_1B_megatron_single_controller.yaml](../../examples/configs/grpo_math_1B_megatron_single_controller.yaml); the PPO one at [examples/configs/ppo_math_1B_megatron_single_controller.yaml](../../examples/configs/ppo_math_1B_megatron_single_controller.yaml).
 
+### AutoModel full-batch baseline
+
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
+Both prompt-drop budgets must be zero.
+Explicit unsupported settings fail at setup.
+
+Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
+Configure `policy.automodel_cfg.expert_parallel_size` and a compatible dispatcher for the model and allocated training GPUs.
+The same full-batch lifecycle and gradient clipping operate on AutoModel's expert mesh.
+
+One full-batch dispatch still runs multiple backend forward/backward passes.
+The optimizer and scheduler advance once, in `finish_train_step`.
+A failed dispatch or commit ends the run, which is then restarted from a checkpoint; in this stage `abort_train_step` is exercised only by unit tests.
+The existing synchronous AutoModel training path retains its broader configuration support.
+
+Run the checkpoint/resume integration smoke on two GPUs:
+
+```bash
+bash tests/functional/automodel_sc_full_batch_smoke.sh
+```
+
+The script runs the AutoModel SC exemplar with a small batch on one training GPU and one rollout GPU.
+It saves after step 1 and resumes through step 4.
+Append normal config overrides for a local model path or W&B logging; set the `EXP_DIR` environment variable to a fresh parent directory to choose where both launches write logs and checkpoints.
+
+For numerical parity against `train()`, run the two-GPU unit test in the AutoModel environment:
+
+```bash
+cd tests
+uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.py \
+  --automodel-only --hf-gated
+```
+
+See the [AutoModel full-batch design](../design-docs/automodel-single-controller-full-batch.md) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
+
+### AutoModel streaming
+
+Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
+The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
+Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
+The sampler aligns chunks to both training and logprob microbatches on every DP rank.
+For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
+Setup rejects a streaming floor that rounds up to the whole step.
+The sampler may return the entire step when it is already ready.
+`train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
+
+Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
+Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
+FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
+This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.
+
+Recovery from an interrupted streaming step restores the last committed checkpoint and its rollout metadata.
+
+Streaming is experimental.
+BF16 gradient differences require fixed-input qualification for each model and recipe.
+Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run reward curves do not replace that check.
+
 ### Mandatory settings
 
 1. **Enable the TransferQueue data plane** (required — the entrypoint refuses to start otherwise):
@@ -124,7 +182,7 @@ env:
       low_string: "<budget>"
 ```
 
-The manager checks the scored `response.output` and classifies the original prompt using the last user message. The finalizer shapes the raw reward using **the terminal call's generated length**, then sets it to `0.0` if any enabled penalty matches, including when the shaped reward is negative. Unwanted IDs are checked across all selected generated spans, including terminal tokens; prompt, tool, and abandoned-branch tokens do not count. The final-function-call exception for empty answers is preserved. Token IDs, logprobs, and training masks keep their existing behavior.
+The manager checks the scored `response.output` and classifies the original prompt using the last user message. The finalizer shapes the raw reward using **the terminal call's generated length**, then sets it to `0.0` if any enabled penalty matches, including when the shaped reward is negative. Unwanted IDs are checked across all selected generated spans, including terminal tokens (under Forest training, the scored segment's spans up to the scored call, plus every other segment with `token_capture.forest.penalty_scope: all_segments`; see [context compaction](context-compaction.md)); prompt, tool, and abandoned-branch tokens do not count. The final-function-call exception for empty answers is preserved. Token IDs, logprobs, and training masks keep their existing behavior.
 
 The malformed think-tag check runs on each generated span. When think-tag IDs are configured or each tag is a single token, the tag counts must match the thinking mode set by the prompt; the decoded text must also contain no open tag and at most one close tag. Gym's message-level `has_malformed_thinking` flag is not used with capture. Non-finite generation logprobs are rejected at staging, and the rollout is masked as `capture_poisoned`.
 
@@ -137,10 +195,39 @@ reward = raw_reward + raw_reward * max(term, 0) + low_penalty * min(term, 0)
 
 Setting `low_weight <= 0` or an empty `low_string` disables shaping. Active shaping requires `low_ub > 0`. High-effort rewards remain unchanged. A 900-token call followed by a 100-token call uses 100 tokens for shaping in both paths.
 
-Recovery saves raw rewards and three Boolean checks per unfinished rollout, and reward settings once per checkpoint. Reward-penalty and effort settings compare active rules, so irrelevant extras, inactive parameters and reordered or repeated unwanted IDs do not prevent resume. Length-penalty settings compare the normalized reward parameters, excluding logging settings. Changes to compared settings fail before replay and identify the differing settings. Finalized rows retain their saved rewards. Recovery schema 3 also preserves pending reward observations and optional agent log context. Only the current schema is readable; a checkpoint saved with token capture disabled cannot be resumed with token capture enabled.
+Recovery saves raw rewards and three Boolean checks per unfinished rollout, and reward settings once per checkpoint. Reward-penalty and effort settings compare active rules, so irrelevant extras, inactive parameters and reordered or repeated unwanted IDs do not prevent resume. Forest's `token_capture.forest.penalty_scope` is compared only while a token penalty (unwanted tokens or malformed think tags) is on. Length-penalty settings compare the normalized reward parameters, excluding logging settings. Changes to compared settings fail before replay and identify the differing settings. Finalized rows retain their saved rewards. Recovery schema 3 also preserves pending reward observations and optional agent log context. Only the current schema is readable; a checkpoint saved with token capture disabled cannot be resumed with token capture enabled.
 
 Penalty rates and final reward statistics use valid finalized rows. Reward mean, standard deviation, minimum, maximum, exact median and histogram are pooled from individual final rewards for the groups consumed by each training step. Agent reward statistics use those same final values. When full-result table logging is enabled, agent results retain their context and sample identity with the final reward substituted after shaping and penalties. This retains one reward observation per valid row, plus optional table data, in pending checkpoint state.
 Existing low/high effort means and exact length medians are preserved; `mean_reward_low` measures the shaped reward before penalties. Pending statistics survive recovery and are consumed once. Message-level advantage overrides remain unsupported with capture and fail at setup.
+
+## Masking incomplete rollouts
+
+An environment drops a sample from the loss by setting `instance_config.mask_sample` in its response. With NeMo-Gym, `env.mask_sample_rules` derives the same flag from fields the Gym response already carries, so no environment change is needed:
+
+```yaml
+env:
+  mask_sample_rules:
+    - name: eval_incomplete        # verifier timed out / errored
+      field: evaluation_completed
+      equals: false
+    - name: harness_unfinished     # agent harness hit its budget
+      field: opencode_finished
+      equals: false
+```
+
+A rule matches when the dotted `field` exists and equals `equals` (type-strict for booleans). Rules apply after the `env.should_mask_flagged_samples` gate, so they are honored even when the environment's own flags are dropped. They require the NeMo-Gym rollout path; setup rejects them otherwise, and the legacy GRPO driver rejects them too.
+
+A masked row contributes no loss. By default, `grpo.masked_reward_policy: exclude_infra` also excludes an environment-flagged row's reward from the baseline unless its `failure_kind` is listed in `grpo.policy_failure_kinds`. See [Masked rewards in advantage statistics](grpo.md#masked-rewards-in-advantage-statistics) for all three policies. Token-capture placeholders never vote.
+
+Per-step metrics, logged under `train/`:
+
+- `mask_rules/*`, two families:
+  - Per group, averaged over the groups trained in the step: `<name>_rate` and `any_rate`.
+  - Per step, over every rollout generated since the previous step, including groups that are filtered or retried: `<name>_count`, `<name>_frac`, `any_count`, `any_frac` and `rollouts_seen`, plus `<name>_reward_mean`, the mean reward of the rollouts the rule matched.
+- `masking/*`: why rows were masked (placeholder, env flag, truncated, sequence-logprob error), trained vs masked vs baseline rows, and the mean reward of each population.
+- Rollout distributions: `gen_tokens/*`, `turns/*`, `seq_len/*`, `groups/*`, `reward/{std,pass_frac}` and `truncated_frac`.
+
+`masking/*` and the rollout distributions are counted per physical row, so they are not emitted under Forest training (`token_capture.forest.enabled`).
 
 ## Checkpointing and Replay Recovery
 
@@ -153,7 +240,7 @@ With `checkpointing.save_data_plane: true`, each Single-Controller checkpoint co
 - A `replacement_reserve.pt` sidecar containing a dictionary with independent `replacement` (fault tolerance) and `filtered` (dynamic sampling) prompt pools, including empty lists for empty pools. The reader also accepts the legacy single-list format; schema-3 checkpoints may omit an empty reserve.
 - The sampler dispatch position needed to continue scheduling from the correct point.
 
-The TQ snapshot and replay index are captured under the same checkpoint barrier. Completed-group commits and destructive TQ clears wait while the barrier is held. With `data_plane.simple.async_checkpoint: true`, the barrier covers only the capture, and the snapshot files are written after commits resume. This ensures that the TQ snapshot and replay index describe the same set of groups.
+The TQ snapshot and replay index are captured under the same checkpoint barrier. Completed-group commits and destructive TQ clears wait while the barrier is held. With `data_plane.simple.async_checkpoint: true` or `data_plane.nixl.async_checkpoint: true`, the barrier covers only the capture, and the snapshot files are written after commits resume. This ensures that the TQ snapshot and replay index describe the same set of groups.
 
 On resume, Single-Controller validates the TQ snapshot against the trainer checkpoint, restores the replay index, and makes completed, committed, unconsumed groups available to the sampler before training resumes.
 
@@ -249,11 +336,24 @@ Completed groups are restored directly from the TQ snapshot. For unfinished toke
 
 Turn recovery coordinates Gym and RL as one rollout-snapshot cut. Each prompt group is pinned to the Gym shard replica that accepted it. SC first closes its narrow `/run` dispatch admission gate; already-submitted requests, completion callbacks, finalization, and TQ writes remain live. Gym parks its participants and commits the subset of candidate episodes it still owns into the checkpoint's `gym-instances/` tree. Candidate replies already on the wire drain through the ordinary RL/TQ completion path. SC then acquires the exclusive data-plane barrier, verifies that the remaining Gym-owned episodes and their TQ staging keys match the Gym commit, and captures TQ plus the rollout ledger. Gym reports as restarts the episodes a participant cannot capture, such as rollouts on a restart-only resources server or on an agent without checkpoint support. SC leaves them out of the commit, does not wait for them, and records them in `gym_checkpoint.json`; they keep running, and after a crash they start over from their tasks. If any other candidate is neither exported by Gym nor drained before the deadline, the checkpoint aborts and every deployment is resumed.
 
-Because a restart-only server would make turn- or prefix-level recovery quietly restart its rollouts, SC reads every Gym participant's checkpoint `mode` from discovery before the first rollout. If any server's mode is `restart_only` (the default for agents and resources servers), setup fails and names it, unless `rollout_recovery.allow_restart_only_gym_servers` is true, which accepts it with a warning. Each saved snapshot logs `gym_restarted_episodes`, the episodes that would start over after a crash.
+Because a restart-only server would make turn- or prefix-level recovery quietly restart its rollouts, SC reads every Gym participant's checkpoint `mode` from discovery before the first rollout. If any server's mode is `restart_only` (the default for agents, resources servers and environment servers), setup fails and names it, unless `rollout_recovery.allow_restart_only_gym_servers` is true, which accepts it with a warning. Each saved snapshot logs `gym_restarted_episodes`, the episodes that would start over after a crash.
 
 Gym leases are renewed throughout. Gym resumes as soon as the cut is captured, before SC writes its sidecars and publishes the snapshot, so new rollouts wait only for the Gym commit and the TQ capture, not for the publish. Gym's own coordination guide publishes first and resumes after; resuming first is safe because every Gym commit is already written and resume only reopens admission. A resume that still fails after a successful cut is logged as a warning instead of failing the snapshot: that deployment reopens on its own once its lease grace, `3 * token_capture.control_timeout_s`, runs out.
 
 Gym keeps a rollout it retired, or continued through a restore, refused by ID on every participant until the controller forgets it. Before each prepare, while Gym is idle, SC retires the episodes it dropped since the last snapshot and then forgets them, together with restored rollouts whose continued attempt has since sealed; RL never sends those rollout IDs again. A deployment that refuses the forget gets the retire again and then the forget. Forgetting is best effort: a deployment that still refuses keeps its rollouts queued for the next snapshot, since each costs one small entry, and the snapshot goes ahead.
+
+Some Gym servers keep part of a checkpoint outside it, such as a sandbox snapshot per session, which deleting a rollout snapshot leaves behind. After each rollout snapshot is published and older ones are pruned, and once more when the run ends, SC releases Gym: it names the Gym checkpoints that the published rollout snapshots still on disk use, and each server that reports `keeps_external_state` deletes what only other checkpoints used. Gym deletes in the background after SC releases its save lock, so a trainer checkpoint never waits for it; the next rollout snapshot waits for a release still running, and logs its duration as `gym_release_seconds`. Releasing is best effort: a release that fails, or that cannot read a snapshot's `gym_checkpoint.json`, is logged as a warning, and the next release deletes what it left. A snapshot whose `gym_checkpoint.json` reads but is not valid cannot be restored, so its Gym checkpoint is left out with a warning. Each Gym deployment records that state in its own Gym `checkpoint.state_dir`, which SC sets to `<checkpointing.checkpoint_dir>/gym_checkpoint_state/gym-instances/<shard>/replica-<n>`, so every run and its restarts have their own. Gym locks it with `flock` across nodes: on Lustre, the checkpoint directory's filesystem must be mounted with `-o flock`, not `localflock`. Rollout snapshots, and so `rollout_recovery.target_level` `turn` or `prefix`, do not support an `msc://` `checkpointing.checkpoint_dir` yet; SC rejects that config at startup.
+
+A run keeps the sandbox snapshots of every checkpoint still on disk when it ends, whether it finishes or crashes, so that a later run can resume from them. The sandbox service never expires them, and deleting the checkpoint directory does not delete them. Once you no longer need a run's checkpoints, delete its sandbox snapshots first, while the checkpoint directory still holds each deployment's `state_dir_id`. With OpenSandbox, run Gym's snapshot tool from an environment with NeMo Gym installed; leave out `--reap` to list the snapshots without deleting them:
+
+```bash
+for id_file in <checkpoint_dir>/gym_checkpoint_state/gym-instances/*/*/state_dir_id; do
+  python -m nemo_gym.sandbox.providers.opensandbox.snapshots \
+    --connection-config <opensandbox-connection.yaml> \
+    --name-prefix "ng-$(cat "$id_file")-" \
+    --reap
+done
+```
 
 `rollout_recovery.gym_prepare_timeout_s` (default 300 seconds) bounds how long Gym gets to park its in-flight steps; raise it for long agent or environment steps. Every other Gym control call keeps `token_capture.control_timeout_s`. A snapshot whose Gym cannot park in time, or is unavailable, is skipped and retried under the `max_consecutive_failures` budget. The stall watchdog keeps counting while Gym is parked, so setup requires `async_rl.stall_watchdog.stall_timeout_s` to exceed `gym_prepare_timeout_s + 2 * token_capture.control_timeout_s`; raise it together with the prepare timeout.
 
@@ -263,6 +363,8 @@ On restart, SC validates that the episodes `gym_checkpoint.json` saves, together
 If one shard replica fails restore, every replica conservatively retires its replacement attempts before the outer restore fails. This also covers a lost Ray reply where the remote restore may actually have succeeded, so a partially restored topology is never released for execution. A second checkpoint taken after restore but before redispatch includes the unclaimed restored attempt, so another crash does not lose the saved turn boundary.
 
 If no rollout snapshot follows the newest trainer checkpoint, SC restores that checkpoint on its own: completed groups come back from TQ and unfinished turn- and prefix-level rollouts restart from their tasks. A rollout snapshot without its `gym_checkpoint.json` is refused.
+
+Gym rollout snapshots need Gym checkpoint schema version 3. NeMo RL refuses a snapshot written with an earlier version: resuming it with the current Gym would treat the tokens the policy already generated as prompt, so they would not be trained on. To continue such a run, resume with the NeMo RL and Gym versions that wrote it, or set `rollout_checkpointing.restore_mode=trainer_checkpoint` to restart unfinished episodes from the last trainer checkpoint. If the run has no trainer checkpoint yet, start in a new `checkpointing.checkpoint_dir`.
 
 The `prefix` target needs everything the `turn` target needs (listed below). With score centering on (`policy.generation.top_logprobs > 0`), each cut also stages the sampler top-k of the tokens it saves, and a resumed row trains with it for its restored prefix. With router replay on, each cut also stages the routes of the tokens it saves. A resumed row trains with those saved routes for its restored prefix, and with the resumed call's own routes for the token at the cut and the new tail, as an uninterrupted call would when `async_rl.recompute_kv_cache_after_weight_updates` is false. A prefix restored after its call had already finished has no route for the previous turn's last token; that one token uses the policy's own router. A call whose routes cannot be read at the cut, or do not cover every token it saved, is not cut and restarts from its last saved turn. Each cut must finish within `token_capture.control_timeout_s`; a call that is not cut in time restarts from its last saved turn. Some calls are never cut and also restart from their last saved turn:
 
@@ -433,6 +535,10 @@ Only `nemo_rl/data_plane` may import `transfer_queue`, so no other code can read
 
    For non-colocated vLLM, freezing a request does not stop its end-to-end generation timeout. Size `NRL_VLLM_ASYNC_TIMEOUT_SECONDS` and, when the generation router is enabled, `async_rl.generation_router.backend_timeout_s` to cover the longest expected generation plus time spent paused for refit, including membership recovery and a possible retry. With a finite `async_rl.generation_fleet_health.refit_timeout_s`, pause, each transfer attempt, and resume each use that timeout plus a 60 s grace; these are separate call budgets, not a single total refit budget. When `refit_timeout_s` is `null`, pause and resume retain a 360 s budget each, but the collective transfer wait is unbounded, so no finite worst-case total pause duration is guaranteed.
 
+## Rollout-Only Simulator
+
+See the [Single-Controller simulator guide](single-controller-simulator.md) for setup, usage, timing metrics and limitations.
+
 ## Relation to Legacy Async GRPO
 
 The [legacy async GRPO](./async-grpo.md) (`grpo.async_grpo.enabled: true` under `run_grpo.py`) and the SC path both target the same async training problem but partition responsibilities differently:
@@ -485,17 +591,18 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   A group in which no rollout carried media (an all-text prompt in a mixed dataset) is published with empty media rows in the partition's pinned pixel dtype and patch width, so its keys can share a train fetch with media keys.
   Compaction, mixed image/video conversations, native audio, video token pruning, static tiling (`image_num_patches`), other processor families, and `token_capture.defer_routed_experts_to_policy: true` are not supported.
 - Multi-Teacher On-Policy Distillation (MOPD) is supported for text-only NeMo Gym rollouts; multimodal/VLM MOPD is not yet supported. See [Multi-Teacher On-Policy Distillation](../about/algorithms/mopd.md#running-mopd).
-- Train backend: only Megatron is supported and validated; the AutoModel training path has not been tested on SC.
+- Train backend: Megatron supports the configurations described in this guide.
+  AutoModel supports the [full-batch baseline](#automodel-full-batch-baseline) and [streaming GRPO](#automodel-streaming).
 - Generation backend: vLLM, Megatron and SGLang generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](dynamo-generation.md).
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see [grpo_math_1B_sglang_single_controller.yaml](../../examples/configs/grpo_math_1B_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
 - Validation is not yet supported (setup raises on `val_period > 0`, `val_at_start`, or `val_at_end`); checkpointing is.
-- (PPO without `token_capture.forest_training`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
+- (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
   - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Configuration rejects non-finite bounds and requires `source_min < source_max`.
-  - `reward_shaping` — supported, both the DAPO overlong penalty and the `stop_properly_penalty_coef` truncation penalty. Applied after `reward_scaling`, as v1 orders them: the overlong penalty is subtracted from the reward, so its magnitude is only meaningful against the scaled range. Response length comes from `token_mask`, which the stage already fetches, so nothing is added to the rollout schema. Setup rejects an enabled DAPO block missing any of `overlong_buffer_length` / `overlong_buffer_penalty` / `max_response_length`, one whose `overlong_buffer_length` is not positive, or one whose `overlong_buffer_penalty` is negative or non-finite; `stop_properly_penalty_coef` needs none of them and must be in `[0, 1]`. Setup warns when `max_response_length <= overlong_buffer_length`. Not supported under `token_capture.forest_training`, which rejects it at setup.
+  - `reward_shaping` — supported, both the DAPO overlong penalty and the `stop_properly_penalty_coef` truncation penalty. Applied after `reward_scaling`, as v1 orders them: the overlong penalty is subtracted from the reward, so its magnitude is only meaningful against the scaled range. Response length comes from `token_mask`, which the stage already fetches, so nothing is added to the rollout schema. Setup rejects an enabled DAPO block missing any of `overlong_buffer_length` / `overlong_buffer_penalty` / `max_response_length`, one whose `overlong_buffer_length` is not positive, or one whose `overlong_buffer_penalty` is negative or non-finite; `stop_properly_penalty_coef` needs none of them and must be in `[0, 1]`. Setup warns when `max_response_length <= overlong_buffer_length`. Not supported under `token_capture.forest.enabled`, which rejects it at setup.
   - `overlong_filtering` — supported. Truncated completions are excluded from the loss through `sample_mask`.
   - `grpo.agent_overrides` — supported with token capture: per-environment `overlong_filtering` and `adv_estimator.normalize_rewards`. See [Per-Environment Settings](grpo.md#per-environment-settings).
   - Environment-flagged sample masking — supported. A step in which every completion is filtered is rejected rather than skipped.

@@ -190,6 +190,14 @@ class RestoredHarnessChanged(RuntimeError):
     """
 
 
+class UnsupportedOutputCap(ValueError):
+    """A per-sample ``max_new_tokens_for_sample`` cap the generation path cannot honor.
+
+    Every capped request fails the same way, so it is terminal for the run:
+    rollouts re-raise it instead of ending, retrying or skipping only that sample.
+    """
+
+
 class RolloutStall(RuntimeError):
     """Rollouts are in flight but none has committed within the watchdog deadline."""
 

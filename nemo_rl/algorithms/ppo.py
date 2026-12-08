@@ -32,6 +32,7 @@ from nemo_rl.algorithms.advantage_estimator import (
 )
 from nemo_rl.algorithms.grpo import (
     RewardScalingConfig,
+    _raise_if_single_controller_masking_options_set,
     aggregate_rollout_metrics,
     compute_and_apply_seq_logprob_error_masking,
     extract_initial_prompt_messages,
@@ -49,7 +50,11 @@ from nemo_rl.algorithms.loss import (
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction, make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
-from nemo_rl.algorithms.metric_utils import SETUP_TIMING_PREFIX
+from nemo_rl.algorithms.metric_utils import (
+    PERFORMANCE_PREFIX,
+    SETUP_TIMING_PREFIX,
+    TOTAL_FLOPS_KEY,
+)
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
@@ -98,6 +103,7 @@ from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -204,6 +210,10 @@ class PPOConfig(BaseModel, extra="allow"):
     skip_reference_policy_logprobs_calculation: bool = True
     seed: int = 42
     overlong_filtering: bool = False
+    masked_reward_policy: Literal["include", "exclude"] = Field(
+        default="exclude",
+        description="SingleController PPO whitening: exclude loss-masked rows or include all real response tokens; loss masks are unchanged.",
+    )
     # whether to enable dynamic sampling, i.e.
     # whether to discard prompts whose rewards have zero standard deviation
     use_dynamic_sampling: bool = False
@@ -242,6 +252,17 @@ class PPOConfig(BaseModel, extra="allow"):
     # Asynchronous PPO uses a replay buffer with non-colocated generation.
     # Legacy async config block; SC reads its async knobs from `async_rl` instead.
     async_ppo: AsyncPPOConfig | None = Field(default_factory=AsyncPPOConfig)
+
+    @model_validator(mode="after")
+    def validate_masked_reward_policy(self) -> "PPOConfig":
+        if self.masked_reward_policy == "include" and (
+            self.adv_estimator.name != "gae"
+            or not self.adv_estimator.normalize_advantages
+        ):
+            raise ValueError(
+                "ppo.masked_reward_policy=include requires GAE with normalize_advantages=true"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_epoch(self) -> "PPOConfig":
@@ -374,6 +395,7 @@ def setup(
         )
     generation_config = master_config.policy["generation"]
     env_configs = master_config.env
+    _raise_if_single_controller_masking_options_set(env_configs)
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     if loss_config.score_centering or sampler_replay_enabled(generation_config):
         raise ValueError(
@@ -402,6 +424,11 @@ def setup(
     )
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
+        if generation_config.get("real_quant"):
+            raise ValueError(
+                "ModelOpt real-quant rollout is not supported by PPO: setup "
+                "requires policy-first initialization. Use GRPO or distillation."
+            )
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         vllm_config = cast(VllmConfig, generation_config)
         normalize_vllm_refit_config(vllm_config)
@@ -966,9 +993,8 @@ def setup(
                 "Currently when using FP8 KV cache in generation, then in megatron we only support pipeline_model_parallel_size=1. We will add more support in future."
             )
 
-        ## make vllm hf overrides match the training policy
-        generation_config["vllm_kwargs"]["hf_overrides"] = policy_config.get(
-            "hf_config_overrides", {}
+        merge_vllm_hf_overrides(
+            generation_config.setdefault("vllm_kwargs", {}), policy_config
         )
 
         policy_generation, policy, value_model = initialize_generation_with_policy(
@@ -1326,6 +1352,24 @@ def _compute_critic_metrics(value_results: dict[str, Any]) -> dict[str, Any]:
     residual_var = residual_sq_mean - (returns_mean - values_mean) ** 2
     critic_metrics["critic/explained_var"] = 1.0 - residual_var / max(returns_var, 1e-8)
     return critic_metrics
+
+
+def _accumulate_epoch_flops(
+    totals: dict[str, float], train_results: Optional[dict[str, Any]]
+) -> None:
+    """Add one actor epoch's FLOP count and worker GPU time into ``totals``.
+
+    ``policy_training`` sums every epoch while ``Policy.train`` resets the tracker
+    per call, so without this both rates read 1/``ppo_epochs`` of the truth.
+    ``train_elapsed_seconds``, the Megatron fallback's denominator, is last-epoch
+    only for the same reason.
+    """
+    if train_results is None:
+        return
+    for key in (TOTAL_FLOPS_KEY, "train_elapsed_seconds"):
+        value = train_results.get(key)
+        if value is not None:
+            totals[key] = totals.get(key, 0.0) + float(value)
 
 
 # ===============================================================================
@@ -1857,6 +1901,7 @@ def ppo_train(
                         POLICY_GENERATION_STALE = True
 
                     print("▶ Training policy...", flush=True)
+                    epoch_flops: dict[str, float] = {}
                     for policy_epoch in range(ppo_epochs):
                         print(
                             f"▶ Policy epoch {policy_epoch + 1}/{ppo_epochs}...",
@@ -1875,6 +1920,9 @@ def ppo_train(
                                 loss_fn,
                                 timer=timer,
                             )
+                        _accumulate_epoch_flops(epoch_flops, train_results)
+                    if train_results is not None:
+                        train_results.update(epoch_flops)
 
                 if train_results is not None:
                     print(
@@ -2203,7 +2251,7 @@ def ppo_train(
 
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             logger.log_metrics(
                 timing_metrics,
@@ -2859,12 +2907,16 @@ def async_ppo_train(
                         )
                     with timer.time("training_prep"):
                         policy.prepare_for_training()
+                    epoch_flops: dict[str, float] = {}
                     for policy_epoch in range(ppo_epochs):
                         print(f"▶ Policy epoch {policy_epoch + 1}/{ppo_epochs}...")
                         with timer.time("policy_training"):
                             train_results = policy.train(
                                 train_data, loss_fn, timer=timer
                             )
+                        _accumulate_epoch_flops(epoch_flops, train_results)
+                    if train_results is not None:
+                        train_results.update(epoch_flops)
 
                 # ---- 8. Refit once after all PPO epochs ----
                 # Warmup still advances the replay-buffer version, but skips the
@@ -3223,7 +3275,7 @@ def async_ppo_train(
                 merged_efficiency, total_wall_time, step + 1
             )
 
-            logger.log_metrics(performance_metrics, step + 1, prefix="performance")
+            logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             logger.log_metrics(
