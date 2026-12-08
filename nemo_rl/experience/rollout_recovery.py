@@ -45,14 +45,22 @@ if TYPE_CHECKING:
     from nemo_rl.data.interfaces import DatumSpec
     from nemo_rl.experience.rollout_reassembler import RolloutSelection
 
-ROLLOUT_RECOVERY_SCHEMA_VERSION = 8
+# Version 9 adds each sealed attempt's ``failure_kind``. Older ledgers
+# predate it and load with ``failure_kind=None``. Version 11 adds the Forest
+# selection's ``max_rows_per_rollout``; older selections load uncapped.
+ROLLOUT_RECOVERY_SCHEMA_VERSION = 11
 # Schemas 2 to 5 predate turn-level recovery; they load through
 # _upgrade_pre_turn_recovery_groups.
 _PRE_TURN_RECOVERY_SCHEMA_VERSIONS = frozenset({2, 3, 4, 5})
+# The first schema that records each attempt's environment task index.
+_ENVIRONMENT_TASK_INDEX_SCHEMA_VERSION = 10
 SUPPORTED_ROLLOUT_RECOVERY_SCHEMA_VERSIONS = {
     *_PRE_TURN_RECOVERY_SCHEMA_VERSIONS,
     6,
     7,
+    8,
+    9,
+    10,
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
 }
 ROLLOUT_RECOVERY_STATE_FILENAME = "rollout_recovery.pt"
@@ -105,10 +113,12 @@ _ATTEMPT_STATE_FIELDS = frozenset(
         "receipt",
         "reward",
         "mask_sample",
+        "failure_kind",
         "reward_checks",
         "reward_log_context",
         "staging_keys",
         "logical_selection",
+        "environment_task_index",
         *_ATTEMPT_STATE_KEYS.values(),
     }
 )
@@ -380,12 +390,21 @@ class RolloutAttemptRecord:
     receipt: Optional[dict[str, Any]] = None
     reward: Optional[float] = None
     mask_sample: Optional[bool] = None
+    # The environment's top-level failure_kind, if any. Finalization reads it
+    # to tell infrastructure failures from policy-caused masks under
+    # grpo.masked_reward_policy=exclude_infra.
+    failure_kind: Optional[str] = None
     reward_checks: RewardChecks | None = None
     reward_log_context: RewardLogContext | None = None
     staging_keys: list[str] = field(default_factory=list)
     logical_selection: RolloutSelection | None = None
     environment_instance_id: Optional[str] = None
     environment_attempt: int = 0
+    # The Gym task index (``_ng_task_index``) this attempt was dispatched with.
+    # A row without its own task ID takes its Gym task ID from it, and Gym
+    # resumes a restored episode only for the task it recorded, so a continued
+    # attempt is re-sent with the same index.
+    environment_task_index: Optional[int] = None
 
     @property
     def attempt_id(self) -> str:
@@ -535,6 +554,7 @@ class SiblingSealResult:
     mask_sample: bool
     reward_checks: RewardChecks | None = None
     reward_log_context: RewardLogContext | None = None
+    failure_kind: Optional[str] = None
     logical_selection: RolloutSelection | None = None
     resolved_agent_name: Optional[str] = field(default=None, kw_only=True)
     attribution_key: Optional[str] = field(default=None, kw_only=True)
@@ -1013,6 +1033,7 @@ class RolloutRecoveryLedger:
             attempt.logical_selection = None
             attempt.reward = None
             attempt.mask_sample = None
+            attempt.failure_kind = None
             attempt.reward_checks = None
             attempt.reward_log_context = None
             attempt.staging_keys.clear()
@@ -1305,8 +1326,13 @@ class RolloutRecoveryLedger:
         *,
         generation_indices: Optional[list[int]] = None,
         environment_instance_id: Optional[str] = None,
+        environment_task_indices: Optional[Mapping[int, int]] = None,
     ) -> None:
-        """Move the selected current sibling attempts to dispatched."""
+        """Move the selected current sibling attempts to dispatched.
+
+        ``environment_task_indices`` maps each dispatched generation index to the
+        Gym task index its row carries, recorded so a restore can re-send it.
+        """
         cut.require_live()
         record = self._require_group(group_id)
         if record.phase is not PromptGroupPhase.ADMITTED:
@@ -1325,7 +1351,26 @@ class RolloutRecoveryLedger:
         ]
         if any(attempt.status != RolloutAttemptStatus.RESERVED for attempt in attempts):
             raise ValueError("only reserved rollout attempts may be dispatched")
-        for attempt in attempts:
+        if environment_task_indices is not None and set(indices) - set(
+            environment_task_indices
+        ):
+            raise ValueError(
+                "environment_task_indices must cover every dispatched generation index"
+            )
+        for index, attempt in zip(indices, attempts, strict=True):
+            if environment_task_indices is not None:
+                task_index = environment_task_indices[index]
+                if (
+                    attempt.environment_attempt > 0
+                    and attempt.environment_task_index is not None
+                    and task_index != attempt.environment_task_index
+                ):
+                    raise ValueError(
+                        "restored environment rollout must keep its task index: "
+                        f"expected={attempt.environment_task_index}, "
+                        f"actual={task_index}"
+                    )
+                attempt.environment_task_index = task_index
             if (
                 record.restore_level.requires_environment_checkpoint
                 and attempt.environment_instance_id is None
@@ -1434,6 +1479,7 @@ class RolloutRecoveryLedger:
         attribution_key: Optional[str] = None,
         reward_checks: RewardChecks | None = None,
         reward_log_context: RewardLogContext | None = None,
+        failure_kind: Optional[str] = None,
         logical_selection: RolloutSelection | None = None,
     ) -> None:
         """Record one streamed sibling receipt as soon as the row arrives."""
@@ -1450,6 +1496,8 @@ class RolloutRecoveryLedger:
         if not isinstance(mask_sample, bool):
             raise TypeError("mask_sample must be a bool")
         self._validate_agent_name(record, resolved_agent_name)
+        if failure_kind is not None and not isinstance(failure_kind, str):
+            raise TypeError("failure_kind must be a string or None")
         if attribution_key is None:
             attribution_key = resolved_agent_name
         self._validate_attribution_key(record, attribution_key)
@@ -1469,6 +1517,7 @@ class RolloutRecoveryLedger:
                 and attempt.logical_selection == logical_selection
                 and attempt.reward == float(reward)
                 and attempt.mask_sample is mask_sample
+                and attempt.failure_kind == failure_kind
                 and attempt.reward_checks == reward_checks
                 and attempt.reward_log_context == reward_log_context
                 and attempt.staging_keys == staging_keys
@@ -1491,6 +1540,7 @@ class RolloutRecoveryLedger:
         attempt.logical_selection = copy.deepcopy(logical_selection)
         attempt.reward = float(reward)
         attempt.mask_sample = mask_sample
+        attempt.failure_kind = failure_kind
         attempt.reward_checks = reward_checks
         attempt.reward_log_context = reward_log_context
         attempt.staging_keys = staging_keys
@@ -1575,6 +1625,10 @@ class RolloutRecoveryLedger:
                 )
             if not isinstance(result.mask_sample, bool):
                 raise TypeError("mask_sample must be a bool")
+            if result.failure_kind is not None and not isinstance(
+                result.failure_kind, str
+            ):
+                raise TypeError("failure_kind must be a string or None")
             validated.append(
                 (
                     attempt,
@@ -1594,6 +1648,7 @@ class RolloutRecoveryLedger:
             attempt.logical_selection = copy.deepcopy(result.logical_selection)
             attempt.reward = float(result.reward)
             attempt.mask_sample = result.mask_sample
+            attempt.failure_kind = result.failure_kind
             attempt.reward_checks = result.reward_checks
             attempt.reward_log_context = result.reward_log_context
             attempt.staging_keys = staging_keys
@@ -1687,6 +1742,7 @@ class RolloutRecoveryLedger:
         list[bool],
         list[RewardChecks | None],
         list[RewardLogContext | None],
+        list[Optional[str]],
     ]:
         """Return sealed finalization inputs in stable sibling order."""
         record = self._require_group(group_id)
@@ -1699,6 +1755,7 @@ class RolloutRecoveryLedger:
         mask_sample: list[bool] = []
         checks: list[RewardChecks | None] = []
         log_contexts: list[RewardLogContext | None] = []
+        failure_kinds: list[Optional[str]] = []
         for sibling in record.siblings:
             attempt = sibling.current_attempt
             if (
@@ -1716,6 +1773,7 @@ class RolloutRecoveryLedger:
             mask_sample.append(attempt.mask_sample)
             checks.append(attempt.reward_checks)
             log_contexts.append(attempt.reward_log_context)
+            failure_kinds.append(attempt.failure_kind)
         return (
             record.gate_rollout_ids,
             record.logical_rollout_ids,
@@ -1724,6 +1782,7 @@ class RolloutRecoveryLedger:
             mask_sample,
             checks,
             log_contexts,
+            failure_kinds,
         )
 
     def mark_finalization_started(
@@ -1854,6 +1913,7 @@ class RolloutRecoveryLedger:
                                     ),
                                     "reward": attempt.reward,
                                     "mask_sample": attempt.mask_sample,
+                                    "failure_kind": attempt.failure_kind,
                                     "reward_checks": _reward_checks_state(
                                         attempt.reward_checks
                                     )
@@ -1869,6 +1929,9 @@ class RolloutRecoveryLedger:
                                     # written before the rename still restore.
                                     "gym_instance_id": attempt.environment_instance_id,
                                     "gym_attempt": attempt.environment_attempt,
+                                    "environment_task_index": (
+                                        attempt.environment_task_index
+                                    ),
                                 }
                                 for attempt in sibling.attempts
                             ],
@@ -2040,13 +2103,14 @@ class RolloutRecoveryLedger:
             for attempt_state in attempts_state:
                 if not isinstance(attempt_state, dict):
                     raise ValueError("rollout-recovery attempt must be a mapping")
+                expected_attempt_fields = _ATTEMPT_STATE_FIELDS
+                if schema_version < 5:
+                    expected_attempt_fields -= {"logical_selection"}
+                if schema_version < _ENVIRONMENT_TASK_INDEX_SCHEMA_VERSION:
+                    expected_attempt_fields -= {"environment_task_index"}
                 _reject_unknown_fields(
                     attempt_state,
-                    expected=(
-                        _ATTEMPT_STATE_FIELDS
-                        if schema_version >= 5
-                        else (_ATTEMPT_STATE_FIELDS - {"logical_selection"})
-                    ),
+                    expected=expected_attempt_fields,
                     context="rollout-recovery attempt",
                 )
                 raw_attempt_uuid = attempt_state.get("attempt_uuid")
@@ -2081,11 +2145,19 @@ class RolloutRecoveryLedger:
                     raise ValueError(
                         f"recovery attempt is missing logical_selection: gate_id={base_gate_id!r}"
                     )
-                selection = _selection_from_state(
-                    attempt_state.get("logical_selection")
-                )
+                selection_state = attempt_state.get("logical_selection")
+                if schema_version < 11 and isinstance(selection_state, dict):
+                    selection_state = {
+                        "max_rows_per_rollout": None,
+                        **selection_state,
+                    }
+                selection = _selection_from_state(selection_state)
                 reward = attempt_state.get("reward")
                 mask_sample = attempt_state.get("mask_sample")
+                # Absent from ledgers before version 9.
+                failure_kind = attempt_state.get("failure_kind")
+                if failure_kind is not None and not isinstance(failure_kind, str):
+                    raise ValueError("failure_kind must be a string or None")
                 raw_checks = attempt_state.get("reward_checks")
                 checks = None
                 if raw_checks is not None:
@@ -2128,6 +2200,25 @@ class RolloutRecoveryLedger:
                     raise ValueError(
                         "resumed environment attempts require gym_instance_id"
                     )
+                # Older schemas never recorded it. They could only hold legacy_agent
+                # episodes, which Gym continues without checking the task, so a
+                # continued attempt from one resumes under a fresh task index.
+                if (
+                    schema_version >= _ENVIRONMENT_TASK_INDEX_SCHEMA_VERSION
+                    and "environment_task_index" not in attempt_state
+                ):
+                    raise ValueError(
+                        "rollout-recovery attempt is missing environment_task_index"
+                    )
+                environment_task_index = attempt_state.get("environment_task_index")
+                if environment_task_index is not None and (
+                    not isinstance(environment_task_index, int)
+                    or isinstance(environment_task_index, bool)
+                    or environment_task_index < 0
+                ):
+                    raise ValueError(
+                        "environment_task_index must be a non-negative integer or None"
+                    )
                 gate_id = EnvironmentEpisode(
                     base_gate_id, environment_attempt
                 ).capture_key
@@ -2164,6 +2255,7 @@ class RolloutRecoveryLedger:
                     or selection is not None
                     or reward is not None
                     or mask_sample is not None
+                    or failure_kind is not None
                     or checks is not None
                     or log_context is not None
                     or staging_keys
@@ -2177,11 +2269,13 @@ class RolloutRecoveryLedger:
                         logical_selection=selection,
                         reward=float(reward) if reward is not None else None,
                         mask_sample=mask_sample,
+                        failure_kind=failure_kind,
                         reward_checks=checks,
                         reward_log_context=log_context,
                         staging_keys=list(staging_keys),
                         environment_instance_id=environment_instance_id,
                         environment_attempt=environment_attempt,
+                        environment_task_index=environment_task_index,
                     )
                 )
             siblings.append(
