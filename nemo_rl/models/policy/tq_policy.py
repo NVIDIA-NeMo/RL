@@ -36,9 +36,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 from math import lcm
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import ray
+from pydantic import TypeAdapter
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
@@ -65,9 +66,15 @@ from nemo_rl.data_plane.schema import (
     fields_with_optional_routed_experts,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.policy import PolicyConfig, PolicyDispatchLimits
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.timer import Timer
+
+if TYPE_CHECKING:
+    from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+
+_DISPATCH_LIMITS_ADAPTER = TypeAdapter(PolicyDispatchLimits)
 
 # ──────────────────────────────────────────────────────────────────────────
 # Per-stage aggregators that assemble per-rank worker results into the
@@ -136,7 +143,7 @@ def _dispatch_row_alignment(
 
 def _bounded_meta_partitions(
     meta: KVBatchMeta,
-    row_limit: Any,
+    row_limit: int | None,
     *,
     config_name: str,
     alignment: int = 1,
@@ -147,7 +154,6 @@ def _bounded_meta_partitions(
     so that splitting an aligned ``meta`` keeps every partition — including a
     smaller final partition — aligned for DP sharding and static microbatching.
     """
-    _validate_dispatch_row_limit(row_limit, config_name=config_name)
     if isinstance(alignment, bool) or not isinstance(alignment, int) or alignment <= 0:
         raise ValueError(f"alignment must be a positive integer, got {alignment!r}")
     if row_limit is not None and row_limit % alignment != 0:
@@ -161,13 +167,6 @@ def _bounded_meta_partitions(
         meta.slice(start, min(start + row_limit, meta.size))
         for start in range(0, meta.size, row_limit)
     ]
-
-
-def _validate_dispatch_row_limit(row_limit: Any, *, config_name: str) -> None:
-    if row_limit is not None and (
-        isinstance(row_limit, bool) or not isinstance(row_limit, int) or row_limit <= 0
-    ):
-        raise ValueError(f"{config_name} must be a positive integer or null")
 
 
 logger = logging.getLogger(__name__)
@@ -195,13 +194,19 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def __init__(
         self,
+        cluster: RayVirtualCluster,
+        config: PolicyConfig,
         *args: Any,
         dp_cfg: DataPlaneRuntimeConfig,
         checkpointing: bool = False,
         storage_unit_node_ids: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        # A direct Python caller can pass a raw dict instead of a validated
+        # YAML config. Check just these caps with the same schema before
+        # starting workers, without writing defaults back into the config.
+        _DISPATCH_LIMITS_ADAPTER.validate_python(config)
+        super().__init__(cluster, config, *args, **kwargs)
         # Validate the topology the data plane fan-out (`shard_meta_for_dp`)
         # depends on. Failing here surfaces a clear error at policy
         # construction; the same condition is re-checked inside
@@ -262,10 +267,11 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def shutdown(self) -> bool:  # type: ignore[override]
         """Close the TQ client before shutting down the worker group."""
-        try:
-            self.dp_client.close()
-        except Exception as e:
-            warnings.warn(f"Error closing data-plane client: {e}")
+        if hasattr(self, "dp_client"):
+            try:
+                self.dp_client.close()
+            except Exception as e:
+                warnings.warn(f"Error closing data-plane client: {e}")
         return super().shutdown()
 
     def collect_data_plane_snapshots(
@@ -662,7 +668,6 @@ class TQPolicy(TQDriverMixin, Policy):
             )
         config_name = "train_max_physical_rows_per_dispatch"
         row_limit = self.cfg.get(config_name)
-        _validate_dispatch_row_limit(row_limit, config_name=config_name)
         if row_limit is not None:
             rows = sum(meta.size for meta in dp_metas)
             if rows > row_limit:
