@@ -2624,8 +2624,30 @@ def _validate_async_ppo_entry_config(
     _validate_async_ppo_config(master_config, generation)
 
 
-def test_legacy_ppo_entrypoint_rejects_split_value_training(
+def test_ppo_include_masked_rewards_requires_whitening() -> None:
+    with pytest.raises(ValueError, match="normalize_advantages=true"):
+        PPOConfig(
+            masked_reward_policy="include",
+            adv_estimator=GAEConfig(normalize_advantages=False),
+        )
+    with pytest.raises(ValueError, match="requires GAE"):
+        PPOConfig(
+            masked_reward_policy="include", adv_estimator=GAEConfig(name="raw_reward")
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,policy,message",
+    [
+        ("split", "exclude", "value_training_mode=split.*SingleController"),
+        ("whole_batch", "include", "masked_reward_policy=include.*SingleController"),
+    ],
+)
+def test_legacy_ppo_entrypoint_rejects_single_controller_options(
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    policy: str,
+    message: str,
 ) -> None:
     from examples import run_ppo
 
@@ -2644,13 +2666,13 @@ def test_legacy_ppo_entrypoint_rejects_split_value_training(
         "MasterConfig",
         SimpleNamespace(
             model_validate=lambda _: SimpleNamespace(
-                ppo=SimpleNamespace(async_ppo={}, value_training_mode="split")
+                ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
             )
         ),
     )
     monkeypatch.setattr(run_ppo, "init_ray", init_ray)
 
-    with pytest.raises(ValueError, match="value_training_mode=split.*SingleController"):
+    with pytest.raises(ValueError, match=message):
         run_ppo.main()
 
     init_ray.assert_not_called()

@@ -21,6 +21,7 @@ import copy
 import dataclasses
 import json
 import math
+import os
 import threading
 import warnings
 from pathlib import Path
@@ -391,19 +392,19 @@ def test_build_generation_passes_sglang_config():
 
 
 def test_build_generation_merges_vllm_hf_overrides():
-    """Generation-only vLLM HF overrides survive; the policy's win on shared keys."""
+    """Generation-only vLLM HF overrides survive next to the policy's."""
     master_config = _make_master_config()
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
-    master_config.policy["hf_config_overrides"] = {"shared": "policy"}
+    master_config.policy["hf_config_overrides"] = {"rope_theta": 10000}
     master_config.policy["generation"]["vllm_kwargs"] = {
-        "hf_overrides": {"generation_only": 1, "shared": "generation"}
+        "hf_overrides": {"generation_only": 1}
     }
 
     with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
         sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
 
     vllm_kwargs = mock_vllm.call_args.kwargs["config"]["vllm_kwargs"]
-    assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "shared": "policy"}
+    assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "rope_theta": 10000}
 
 
 def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
@@ -1484,6 +1485,7 @@ class TestSetup:
             )
 
         assert mock_spinup.call_args.kwargs["turn_checkpointing_enabled"] is False
+        assert mock_spinup.call_args.kwargs["checkpoint_state_root"] is None
 
     @pytest.mark.parametrize(
         ("target_level", "generation_prefix_cuts"),
@@ -1512,8 +1514,43 @@ class TestSetup:
         kwargs = mock_spinup.call_args.kwargs
         assert kwargs["turn_checkpointing_enabled"] is True
         assert kwargs["generation_prefix_cuts_enabled"] is generation_prefix_cuts
+        # One per run, kept across restarts: inside the run's checkpoint_dir.
+        assert kwargs["checkpoint_state_root"] == os.path.join(
+            os.path.abspath(mc.checkpointing.checkpoint_dir), "gym_checkpoint_state"
+        )
         # The flag is a typed keyword, not an undeclared key in the capture config.
         assert "generation_prefix_cuts_enabled" not in kwargs["token_capture"]
+
+    @pytest.mark.parametrize(
+        "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
+    )
+    def test_gym_spinup_rejects_an_msc_checkpoint_dir(
+        self, target_level: RecoveryTargetLevel
+    ):
+        """abspath of an msc:// URL would give Gym a local, per-node folder."""
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.policy["generation"]["model_name"] = "test-model"
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = target_level
+        mc.checkpointing.checkpoint_dir = "msc://bucket/run/checkpoints"
+
+        with (
+            patch.object(
+                sc_setup_mod, "build_nemo_gym_actors", return_value=MagicMock()
+            ) as mock_spinup,
+            pytest.raises(
+                ValueError,
+                match="needs checkpointing.checkpoint_dir on a local or shared",
+            ),
+        ):
+            sc_setup_mod._spinup_gym(
+                mc,
+                ["http://generation"],
+                MagicMock(name="tokenizer"),
+                policy_api_key=None,
+            )
+
+        mock_spinup.assert_not_called()
 
     @pytest.mark.parametrize(
         "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
@@ -1540,6 +1577,53 @@ class TestSetup:
             ),
         ):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    @pytest.mark.parametrize("save_data_plane", [False, True])
+    @pytest.mark.parametrize(
+        ("target_level", "snapshot_attempt_interval_s", "cause"),
+        [
+            (RecoveryTargetLevel.TURN, None, "rollout_recovery.target_level='turn'"),
+            (
+                RecoveryTargetLevel.PREFIX,
+                None,
+                "rollout_recovery.target_level='prefix'",
+            ),
+            (
+                RecoveryTargetLevel.SIBLING,
+                60.0,
+                "rollout_checkpointing.snapshot_attempt_interval_s",
+            ),
+        ],
+    )
+    def test_rollout_snapshots_reject_an_msc_checkpoint_dir(
+        self,
+        target_level: RecoveryTargetLevel,
+        snapshot_attempt_interval_s: float | None,
+        cause: str,
+        save_data_plane: bool,
+    ):
+        """One error naming the cause, not two that each ask for what the other forbids."""
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.policy["generation"]["vllm_cfg"] = {
+            "async_engine": True,
+            "expose_http_server": True,
+        }
+        mc.token_capture.enabled = True
+        mc.rollout_recovery.target_level = target_level
+        mc.rollout_checkpointing = RolloutCheckpointConfig(
+            snapshot_attempt_interval_s=snapshot_attempt_interval_s
+        )
+        mc.checkpointing.save.enabled = True
+        mc.checkpointing.checkpoint_dir = "msc://bucket/run/checkpoints"
+        mc.checkpointing.save.save_data_plane = save_data_plane
+
+        with pytest.raises(
+            ValueError,
+            match="needs rollout snapshots, which an msc:// checkpointing.checkpoint_dir",
+        ) as raised:
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert str(raised.value).startswith(f"{cause} needs rollout snapshots")
 
     # Every feature `prefix` cannot do yet; the PR that adds one deletes its case.
     @pytest.mark.parametrize(
@@ -3064,6 +3148,8 @@ class TestSetup:
             # The vLLM server's bearer token, handed to the Gym model server.
             policy_api_key=patched_factories["fake_gen"].http_server_api_key,
             token_capture=None,
+            # No Gym state directory without turn or prefix recovery.
+            checkpoint_state_root=None,
         )
         mock_validate.assert_called_once_with(
             fake_gym_shards,
