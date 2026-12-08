@@ -168,8 +168,6 @@ from nemo_rl.models.policy.trainer_warmup import (
 )
 from nemo_rl.models.policy.utils import (
     broadcast_hf_buckets_via_distributed_impl,
-    connect_rollout_engines_from_distributed,
-    disconnect_rollout_engines_from_distributed,
     get_runtime_env_for_policy_worker,
     is_shared_frozen_lora_param,
     make_empty_cache_best_effort_under_expandable_segments,
@@ -4053,47 +4051,6 @@ class MegatronPolicyWorkerImpl(
             worker_state=state,
             weight_version=state["weight_version"],
         )
-
-    @torch.no_grad()
-    @wrap_with_nvtx_name(
-        "megatron_policy_worker/connect_sglang_rollout_engines_distributed"
-    )
-    def connect_sglang_rollout_engines_distributed(
-        self,
-        *,
-        rollout_engines: list,
-        engine_gpu_counts: list[int],
-        group_name: Optional[str] = None,
-    ) -> None:
-        """Bring up the trainer-rank-0 NCCL group for SGLang disaggregate refit.
-
-        Only trainer rank 0 broadcasts to SGLang, so only rank 0 owns the
-        torch process group. Other ranks return immediately. Calling this
-        again after engines recover destroys the stale group first.
-        """
-        if self.rank != 0:
-            return
-
-        state = self._refit_transport_state("sglang_dist")
-        if group_name is not None:
-            state["group_name"] = group_name
-        state.setdefault("group_name", "nemo_rl_sglang")
-
-        if state.get("group") is not None:
-            disconnect_rollout_engines_from_distributed(
-                group_name=state["group_name"],
-                model_update_group=state["group"],
-                rollout_engines=state.get("engines", []),
-            )
-            state["group"] = None
-            state["engines"] = []
-
-        state["group"] = connect_rollout_engines_from_distributed(
-            group_name=state["group_name"],
-            rollout_engines=list(rollout_engines),
-            engine_gpu_counts=list(engine_gpu_counts),
-        )
-        state["engines"] = list(rollout_engines)
 
     @torch.no_grad()
     @wrap_with_nvtx_name("megatron_policy_worker/update_weights_to_sglang_distributed")
