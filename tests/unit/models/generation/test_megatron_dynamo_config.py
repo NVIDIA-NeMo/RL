@@ -207,8 +207,10 @@ def test_engines_take_their_width_from_the_policy_layout() -> None:
             {"prefill": 1, "decode": 8},
             17,
         ),
+        # A role's EP counts toward its own width only.
+        ({}, {"expert_model_parallel_size": 4}, {"prefill": 2, "decode": 4}, 10),
     ],
-    ids=["prefill_tp4", "decode_pp2", "both"],
+    ids=["prefill_tp4", "decode_pp2", "both", "decode_ep4"],
 )
 def test_prefill_and_decode_may_differ_in_layout(
     prefill, decode, expected_widths, roles_for_gpus
@@ -259,6 +261,47 @@ def test_experts_wider_than_tp_size_every_engine_and_its_nvlink_span() -> None:
     assert MegatronGeneration.nvlink_domain_span(policy) == 2  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=r"replica width 6 GPUs .* 8 inference GPUs"):
         plan_megatron_engines(policy, 8)
+
+
+def test_each_role_builds_its_engines_with_its_own_expert_grid() -> None:
+    """Prefill at TP 1 / EP 4 / ETP 2 next to TP 1 / EP 1 decode engines: each
+    role's dedicated inference layout carries its own EP and ETP."""
+    generation = _megatron_config(
+        prefill_engine={
+            "expert_model_parallel_size": 4,
+            "expert_tensor_parallel_size": 2,
+        },
+        decode_engine={"expert_model_parallel_size": 1},
+    )
+    generation["mcore_generation_config"]["tensor_model_parallel_size"] = 1
+    policy = _policy(generation)
+
+    for role, ep, etp in (("prefill", 4, 2), ("decode", 1, 1)):
+        layout = merged_inference_megatron_cfg(
+            policy,  # type: ignore[arg-type]
+            overrides=role_overrides(generation, role),
+        )
+        assert layout["expert_model_parallel_size"] == ep
+        assert layout["expert_tensor_parallel_size"] == etp
+    # Replica: one 8-GPU prefill engine (ETP 2 x EP 4) + two 1-GPU decode engines.
+    roles, widths = plan_megatron_engines(policy, 10)
+    assert roles == ["prefill", "decode", "decode"]
+    assert widths == [8, 1, 1]
+
+
+def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> None:
+    """inference_optimized MoE layers have no expert TP, per role as for the shared layout."""
+    generation = _megatron_config(
+        decode_engine={"expert_tensor_parallel_size": 2},
+    )
+    generation["mcore_generation_config"].update(
+        {"transformer_impl": "inference_optimized", "sequence_parallel": True}
+    )
+    policy = _policy(generation)
+
+    assert engine_width(policy, "prefill") == 2
+    with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
+        engine_width(policy, "decode")
 
 
 @pytest.mark.parametrize(

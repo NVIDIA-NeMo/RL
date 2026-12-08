@@ -416,7 +416,7 @@ class MegatronDynamoGeneration(GenerationInterface):
     pinned NVLink segment. Every engine has
     the layout the policy config gives plus its role's
     ``mcore_generation_config.prefill_engine`` / ``decode_engine`` overrides, so prefill and
-    decode engines may differ in TP and PP (the KV handoff reshards between
+    decode engines may differ in TP, PP, EP and ETP (the KV handoff reshards between
     them). An engine's role, carried in its config, also picks the engine
     variant and KV-transfer agents its ranks build and the Dynamo component it
     registers under.
