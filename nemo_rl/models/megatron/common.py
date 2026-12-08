@@ -228,7 +228,7 @@ def get_aux_loss_track_names(model_config: Any) -> list[str]:
 
 
 def _is_frozen_global_batch_quantile_balancing(router: Any) -> bool:
-    """Whether a quantile-balancing router routes each token on its own.
+    """Whether a quantile-balancing router's routing and bias ignore other tokens.
 
     In the ``global_batch`` scope, each token takes the top-k of its own scores
     plus the stored ``expert_bias``. A frozen router (``frozen_expert_bias``)
@@ -263,7 +263,8 @@ def validate_forest_routers(model: Any, *, pack_sequences: bool) -> bool:
                     "Forest execution padding requires dropless per-token MoE "
                     "routing; quantile_balancing routing qualifies only with "
                     "moe_router_quantile_balancing_estimation_scope=global_batch "
-                    "and a frozen router expert bias (frozen_expert_bias)"
+                    "and a frozen router expert bias (frozen_expert_bias, set by "
+                    "policy.megatron_cfg.freeze_moe_router=true)"
                 )
             if (
                 not isinstance(module, TopKRouter)
