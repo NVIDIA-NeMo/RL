@@ -51,6 +51,7 @@ from nemo_rl.models.generation.capture_context import decide_capture_input
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
     LengthPenaltyParams,
+    apply_group_length_penalties_from_inputs,
     prepare_length_penalty_input,
 )
 from nemo_rl.utils.rpc_guard import assert_metadata_only
@@ -1741,6 +1742,88 @@ def test_forest_length_penalty_counts_each_rollout_once(forest: ForestCapture) -
         expected_group_size=3,
     )
     assert owners.row_owner.tolist() == slots
+
+
+@pytest.mark.parametrize("broken", [1, 2])
+def test_forest_length_penalty_skips_failed_rows_but_adjusts_them(
+    forest: ForestCapture, monkeypatch: pytest.MonkeyPatch, broken: int
+) -> None:
+    # Under row scope, rollout 0 (paths 0 -> 1 and root 2) survives one failed
+    # path. Its length counts only the verified path, but the failed row still
+    # carries the rollout's adjusted reward. broken=1 fails the first row.
+    config = LengthPenaltyConfig(
+        default=LengthPenaltyParams(
+            length_type="all_generated_tokens", group_total_length_penalty_coeff=0.2
+        )
+    )
+    forest.finalizer._length_penalty_config = config
+    forest.finalizer._owner_failure_scope = "row"
+    length_input = prepare_length_penalty_input(
+        {"full_result": {"reward": 1.0}}, {"agent_ref": {"name": "agent"}}, config, None
+    )
+    owners = [f"group-{index}" for index in range(3)]
+    captured = [
+        forest.capture(parents, owner=owner)[0]
+        for owner, parents in zip(
+            owners, [[None, 0, None], [None], [None, 0, 1, 2]], strict=True
+        )
+    ]
+    finalize = forest.finalizer.finalize_rollout
+
+    def reject(*args: Any, **kwargs: Any) -> Any:
+        row = finalize(*args, **kwargs)
+        if captured[0][broken].model_call_id in row.model_call_ids:
+            return replace(row, valid=False, rejection_reason="corrupt")
+        return row
+
+    monkeypatch.setattr(forest.finalizer, "finalize_rollout", reject)
+    # Rollout 0 is scored on the path that did not fail.
+    terminals = [captured[0][3 - broken], captured[1][0], captured[2][-1]]
+    result = forest.finalizer.finalize_group(
+        "group",
+        owners,
+        [
+            {**receipt(records, terminal=terminal), "capture_key": owner}
+            for owner, records, terminal in zip(
+                owners, captured, terminals, strict=True
+            )
+        ],
+        [1.0] * 3,
+        mask_sample=[False] * 3,
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=[f"group_g{index}" for index in range(3)],
+        logical_selections=[selection(records) for records in captured],
+        reward_checks=[RewardChecks(False, False, False, length_input)] * 3,
+    )
+    expected, _ = apply_group_length_penalties_from_inputs(
+        [length_input] * 3,
+        [1.0] * 3,
+        generated_lengths=[2 if broken == 2 else 1, 1, 4],
+        low_effort=[False] * 3,
+        config=config,
+    )
+    assert expected[0] != 1.0
+    assert [
+        observation.reward for observation in result.reward_observations
+    ] == pytest.approx(expected)
+    rows = [forest.plane.rows["canonical", key] for key in result.meta.sample_ids]
+    slots = [tag["logical_slot"] for tag in result.meta.tags]
+    assert slots == [0, 0, 1, 2]
+    sample_mask = torch.tensor([row["sample_mask"].item() for row in rows])
+    assert sample_mask.tolist() == [float(broken == 2), float(broken == 1), 1.0, 1.0]
+    rewards = torch.tensor([row["total_reward"].item() for row in rows])
+    assert rewards.tolist() == pytest.approx([expected[slot] for slot in slots])
+    # The advantage stage needs one reward per rollout, failed rows included.
+    build_logical_owner_batch(
+        result.meta,
+        prompt_ids=torch.cat([row["prompt_ids_for_adv"] for row in rows]),
+        rewards=rewards,
+        sample_mask=sample_mask,
+        expected_group_size=3,
+        live_mask=sample_mask,
+        failure_scope="row",
+    )
 
 
 @pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
