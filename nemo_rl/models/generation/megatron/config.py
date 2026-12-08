@@ -12,11 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Literal, NotRequired, Optional, TypedDict, cast
+from collections.abc import Mapping
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NotRequired,
+    Optional,
+    TypedDict,
+    cast,
+)
+
+from pydantic import BaseModel, ConfigDict, PositiveInt
 
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.policy import Fp8Config, PolicyConfig
 from nemo_rl.utils.packed_tensor import get_target_packed_tensor_size
+
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.dynamo.config import DynamoCfg
 
 
 def resolve_refit_execution_batch_bytes(configured_bytes: int | None) -> int:
@@ -31,12 +45,60 @@ def resolve_refit_execution_batch_bytes(configured_bytes: int | None) -> int:
     return configured_bytes
 
 
+class MediaPromptSpecOverrides(BaseModel):
+    """Partial MCore `MediaPromptSpec`. Omitted fields keep the wrapper's defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_token: Optional[str] = None
+    prefix: Optional[str] = None
+    suffix: Optional[str] = None
+    input_marker: Optional[str] = None
+    content_part_separator: Optional[str] = None
+    expansion_mode: Optional[Literal["single", "temporal_patch"]] = None
+    include_frame_timestamps_for_nemotron_vl: Optional[bool] = None
+
+
+class MultimodalPromptConfigOverrides(BaseModel):
+    """Partial MCore `MultimodalPromptConfig`. Omitted fields keep the wrapper's defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    image_spec: Optional[MediaPromptSpecOverrides] = None
+    video_spec: Optional[MediaPromptSpecOverrides] = None
+    content_part_order: Optional[Literal["preserve", "media_first"]] = None
+
+
+class EngineLayoutOverrides(BaseModel, extra="forbid"):
+    """``mcore_generation_config`` keys a prefill or decode engine sets for itself.
+
+    A field left ``None`` keeps the shared ``mcore_generation_config`` value.
+    The KV handoff reshards the cache between the two sides, so prefill and
+    decode engines may span different numbers of GPUs.
+    """
+
+    tensor_model_parallel_size: PositiveInt | None = None
+    pipeline_model_parallel_size: PositiveInt | None = None
+    # Cap on the requests one engine holds at once. A prefill engine keeps each
+    # finished prompt in a request slot until a decode engine claims it, so
+    # with every decode slot busy a shared cap also throttles prefill; set it
+    # here to size prefill's slots on their own.
+    max_requests: PositiveInt | None = None
+
+
+# Per-role keys of mcore_generation_config: they size one prefill or
+# decode engine behind Dynamo and never reach a model's megatron_cfg.
+ENGINE_ROLE_KEYS = ("prefill_engine", "decode_engine")
+
+
 class MCoreGenerationSpecificArgs(TypedDict):
     """Megatron fields related only to inference.
 
     Any fields not declared here but declared in the training-side config can be overwritten.
     For example, Megatron inference might want `transformer_impl: "inference_optimized"`,
     while Megatron training might want `transformer_impl: "transformer_engine"`.
+    `prefill_engine` and `decode_engine` are the exception: they are popped before
+    the merge and never reach `megatron_cfg`.
     """
 
     expose_http_server: bool
@@ -45,6 +107,8 @@ class MCoreGenerationSpecificArgs(TypedDict):
     buffer_size_gb: int
     block_size_tokens: int
     max_tokens: int
+    # Optional cap on concurrent requests; MCore derives it from the KV pool when unset.
+    max_requests: NotRequired[int]
     max_model_len: int
 
     # None disables CUDA-graph bucket construction; -1 selects automatic
@@ -92,15 +156,14 @@ class MCoreGenerationSpecificArgs(TypedDict):
     # Soft per-rank staging limit for native MCore refit. None uses the same
     # dynamic packed-buffer target as NeMo-RL's existing collective refit.
     refit_execution_batch_bytes: int | None
-    # Move training gradients and optimizer state to CPU around a non-colocated
-    # refit when extra GPU headroom is needed for transfer staging. The
-    # recommended default is False.
-    offload_policy_before_refit: bool
     num_speculative_tokens: int
 
-    mamba_inference_ssm_states_dtype: NotRequired[str]
-    mamba_inference_conv_states_dtype: NotRequired[str]
+    # Hybrid (Mamba) inference state dtypes; None keeps the model dtype.
+    mamba_inference_ssm_states_dtype: NotRequired[str | None]
+    mamba_inference_conv_states_dtype: NotRequired[str | None]
     # GPU budget for cached Mamba states; null disables it (MCore default).
+    # With dynamo: true it applies to prefill engines only; decode engines
+    # never hold one.
     prefix_caching_mamba_gb: NotRequired[float | None]
 
     # Prefix-cache block eviction policy. MCore default: 'lru'.
@@ -119,6 +182,16 @@ class MCoreGenerationSpecificArgs(TypedDict):
     # `video_num_frames` is required for video.
     vision_model_type: NotRequired[str]
     image_dynamic_resolution: NotRequired[bool]
+    # Image token budget; overrides the HF processor's `max_model_len`.
+    image_dynamic_resolution_model_length: NotRequired[int]
+    # MCore default: 'ceil'. HF processors use 'round_plus_half'.
+    image_dynamic_resolution_rounding_mode: NotRequired[
+        Literal["ceil", "round_plus_half"]
+    ]
+    # MCore default: 'pil'. Torch-based HF processors use 'torch_bicubic_antialias'.
+    image_dynamic_resolution_resize_mode: NotRequired[
+        Literal["pil", "torch_bicubic_antialias"]
+    ]
     video_num_frames: NotRequired[int]  # Frames sampled per video.
     video_temporal_patch_size: NotRequired[int]  # Frames per temporal patch.
     video_target_num_patches: NotRequired[int]  # Overrides the image max-patch budget.
@@ -131,11 +204,14 @@ class MCoreGenerationSpecificArgs(TypedDict):
     # attributes gate which modalities are preprocessed. Not media preprocessing
     # itself, and used on the direct generate path as well as the HTTP endpoint.
     megatron_inference_wrapper: NotRequired[str]
+    # Partial MultimodalPromptConfig overrides applied on top of the wrapper's
+    # default image/video prompt contracts.
+    multimodal_prompt_config: NotRequired[MultimodalPromptConfigOverrides]
 
     # KV cache lifecycle across suspend/resume:
-    # - "persist": cache stays allocated; CUDA graphs remain valid (default)
+    # - "persist": cache stays allocated; CUDA graphs remain valid
     # - "offload": cache is moved off-GPU between iterations
-    # - "recompute": cache is dropped and rebuilt on resume
+    # - "recompute": cache is dropped and rebuilt on resume (default)
     kv_cache_management_mode: Literal["persist", "offload", "recompute"]
 
     logging_step_interval: NotRequired[int]
@@ -147,6 +223,13 @@ class MCoreGenerationSpecificArgs(TypedDict):
     # FP8/MXFP8 for the dedicated (non-colocated) inference model;
     # merged into its `megatron_cfg` by `merged_inference_megatron_cfg`.
     fp8_cfg: NotRequired[Fp8Config]
+    # Megatron Bridge provider fields without a first-class NeMo-RL setting.
+    model_overrides: NotRequired[dict[str, Any]]
+    # Per-role layouts and request caps of the prefill and decode engines behind Dynamo
+    # (policy.generation.dynamo=true), on top of the layout above; as
+    # trtllm_cfg keeps its own prefill_engine / decode_engine.
+    prefill_engine: NotRequired[EngineLayoutOverrides]
+    decode_engine: NotRequired[EngineLayoutOverrides]
 
 
 class MCoreGenerationConfig(GenerationConfig):
@@ -156,12 +239,40 @@ class MCoreGenerationConfig(GenerationConfig):
     # refit, and nccl_reshard selects the non-colocated NCCL M-to-N transport.
     refit_transport: NotRequired[Literal["mcore", "nccl_reshard"] | None]
     mcore_generation_config: MCoreGenerationSpecificArgs
+    # Serve prefill/decode engines through a managed Dynamo frontend. The
+    # engines are dedicated inference policies, one per role per replica, laid
+    # out by `disaggregation` and sized by mcore_generation_config's
+    # prefill_engine / decode_engine; `dynamo_cfg` tunes the frontend and the
+    # timeouts.
+    dynamo: NotRequired[bool]
+    dynamo_cfg: NotRequired["DynamoCfg"]
+    # Not a user key: MegatronDynamoGeneration sets it on each engine's own copy
+    # of the config, as TrtllmGeneration injects trtllm_cfg._engine_roles. A
+    # worker whose config carries it builds the prefill/decode handoff engine.
+    _disaggregation_role: NotRequired[Literal["prefill", "decode"]]
 
 
-def merged_inference_megatron_cfg(policy_config: PolicyConfig) -> dict[str, Any]:
-    """The `megatron_cfg` a dedicated inference model runs with."""
+def merged_inference_megatron_cfg(
+    policy_config: PolicyConfig, overrides: Optional[Mapping[str, Any]] = None
+) -> dict[str, Any]:
+    """The `megatron_cfg` a dedicated inference model runs with.
+
+    Args:
+        policy_config: The policy config whose ``megatron_cfg`` is the base and
+            whose ``generation.mcore_generation_config`` overrides it.
+        overrides: Layout keys applied on top of ``mcore_generation_config``,
+            for an inference model whose layout differs from the shared one
+            (a prefill or decode worker with its own TP or PP). Applied before
+            the keys this merge pins, so context parallelism stays off.
+    """
     generation_config = cast(MCoreGenerationConfig, policy_config["generation"])
-    overrides = dict(generation_config.get("mcore_generation_config") or {})
+    gen_overrides: dict[str, Any] = {
+        **(generation_config.get("mcore_generation_config") or {}),
+        **(overrides or {}),
+    }
+    for role_key in ENGINE_ROLE_KEYS:
+        gen_overrides.pop(role_key, None)
+    overrides = dict(gen_overrides)
     explicit_cp = overrides.pop("context_parallel_size", None)
     if explicit_cp is not None and explicit_cp != 1:
         raise ValueError(
@@ -196,9 +307,6 @@ def merged_inference_megatron_cfg(policy_config: PolicyConfig) -> dict[str, Any]
     # for dense models). An explicitly requested gen-side ETP>1 is unsatisfiable,
     # so name the config key rather than letting MCore assert at model build.
     if merged.get("transformer_impl") == "inference_optimized":
-        gen_overrides = cast(
-            dict[str, Any], generation_config.get("mcore_generation_config") or {}
-        )
         explicit_etp = cast(
             Optional[int], gen_overrides.get("expert_tensor_parallel_size")
         )

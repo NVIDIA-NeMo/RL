@@ -14,6 +14,7 @@
 
 import math
 import random
+import re
 import warnings
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Optional
@@ -26,13 +27,24 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
 from nemo_rl.data.deepseek_v4_tokenizer import (
     get_deepseek_v4_tokenizer,
     should_use_deepseek_v4_chat_template,
 )
+from nemo_rl.data.multimodal_utils import uses_image_placeholder
+from nemo_rl.experience.dynamic_sampling import rewards_carry_no_signal
 from nemo_rl.models.policy import TokenizerConfig
-from nemo_rl.telemetry.vocabulary import RUN_WINDOW_WALL_CLOCK_CATEGORIES
+from nemo_rl.telemetry.vocabulary import (
+    EFFICIENCY_PCT_KEY,
+    EFFICIENCY_PCT_PER_STEP_KEY,
+    RUN_WINDOW_WALL_CLOCK_CATEGORIES,
+)
 from nemo_rl.utils.fastokens import maybe_patch_fastokens
 from nemo_rl.utils.logger import Logger
 
@@ -115,13 +127,16 @@ def calculate_baseline_and_std_per_prompt(
     valid_mask: torch.Tensor,
     leave_one_out_baseline: bool = True,
     std_rewards: torch.Tensor | None = None,
+    full_group_std: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Function to compute a baseline for each (prompt, response) pair in the batch.
 
     The same baseline is calculated for each prompt. Samples set to 0 in 'valid_mask'
     are not included in the baseline calculation.
 
-    prompts:    tensor (b, s)     Tensor of prompts the model used. May be on any device
+    prompts:    tensor (b, k)     Row equality keys defining prompt groups. GRPO uses
+                                  explicit rollout-group ids with shape (b, 1), not
+                                  prompt tokens. May be on any device.
     rewards:    tensor (b,)       Float-valued rewards. May be on any device
     valid_mask: tensor (b,)       Vector of 0/1, where 0 is to ignore and 1 is to keep
     leave_one_out_baseline: bool  Compute an unbiased baseline by leaving out the sample that
@@ -131,6 +146,9 @@ def calculate_baseline_and_std_per_prompt(
                                   which needs std on the raw task metric for dynamic
                                   sampling filtering while keeping baseline on the
                                   shaped reward.
+    full_group_std: bool          Use the sample std (correction=1) of all valid rewards
+                                  in the group for every row, independently of the
+                                  leave-one-out baseline. False keeps the per-row std.
 
     Returns:
     tensor (b,), tensor (b,), bool tensor (b,) of baselines, std, and a per-sample
@@ -223,6 +241,16 @@ def calculate_baseline_and_std_per_prompt(
                 .nan_to_num(0)
             )
 
+            if full_group_std:
+                valid_rewards = std_rewards[prompt_idx][valid_mask[prompt_idx].bool()]
+                trivial = valid_rewards.amin() == valid_rewards.amax()
+                std[prompt_idx] = torch.where(
+                    trivial,
+                    torch.zeros((), dtype=std.dtype, device=std.device),
+                    valid_rewards.std(correction=1),
+                )
+                is_trivial_distribution[prompt_idx] = trivial
+
     return baseline, std, is_trivial_distribution
 
 
@@ -242,9 +270,7 @@ def calculate_trivial_reward_distributions(
     for prompt in torch.unique(prompts, dim=0):
         prompt_mask = (prompts == prompt).all(1)
         valid_rewards = rewards[prompt_mask & valid_mask.bool()]
-        is_trivial = valid_rewards.numel() <= 1 or (
-            valid_rewards.amin() == valid_rewards.amax()
-        )
+        is_trivial = rewards_carry_no_signal(valid_rewards.tolist())
         is_trivial_prompt_distribution[prompt_mask] = is_trivial
 
     return is_trivial_prompt_distribution
@@ -283,69 +309,24 @@ def compute_seq_logprob_errors(
     return errors, valid
 
 
-def masked_mean(
-    values: torch.Tensor,
-    mask: torch.Tensor,
-    dim: Optional[int] = None,
-    global_normalization_factor: Optional[torch.Tensor | float] = None,
-):
-    """Computes the mean of a microbatch, using a global statistic as the normalization factor."""
-    normalization_factor = (
-        torch.sum(mask, dim=dim)
-        if global_normalization_factor is None
-        else global_normalization_factor
-    )
-    return torch.sum(values * mask, dim=dim) / (normalization_factor + 1e-8)
-
-
-def mask_out_neg_inf_logprobs(
-    logprobs: torch.Tensor, mask: torch.Tensor, logprobs_name: str
+def mask_filtered_logprobs_outside_tokens(
+    logprobs: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:
-    """Mask out negative infinity log probabilities.
+    """Zero top-k/top-p filtered log probabilities outside ``mask``.
 
-    Handling sampling mask mismatch:
-    vLLM samples token X from top-k/p filtered distribution -> generation_logprobs[X] is always finite (e.g., -5.41)
-    during training: policy computes logprobs with same top-k/p settings, but the distribution can be slightly different
-    token X may fall outside the training policy's top-k/p set -> curr_logprobs[X] = -inf, prev_logprobs[X] = -inf
-    Detect positions with -inf in any logprobs (generation_logprobs is always finite for valid tokens)
+    Prompt and padding tokens are often outside the filtered support and would
+    otherwise carry -inf (or NaN after multiplying by a mask) to every consumer.
+    Valid tokens keep -inf so the actor loss can exclude policy support
+    mismatches instead of treating them as log-probability zero.
 
     Args:
-        logprobs: Log probabilities.
-        mask: Mask.
-        logprobs_name: Name of the logprobs tensor. Used for printing warning messages.
+        logprobs: Filtered log probabilities.
+        mask: Valid-token mask (token_mask * sample_mask).
 
     Returns:
-        Masked log probabilities.
+        Log probabilities with zeros outside ``mask``.
     """
-    is_neginf = torch.isinf(logprobs)
-    neginf_count = (is_neginf & mask.bool()).sum().item()
-    if neginf_count > 0:
-        print(
-            f"[WARNING]: {neginf_count}/{int(mask.sum().item())} valid tokens have -inf in {logprobs_name} "
-            "(policy top-k/top-p mismatch). Masking out these positions."
-        )
-
-    mask = mask * (~is_neginf).float()
-    logprobs = torch.where(mask.bool(), logprobs, 0.0)
-
-    return logprobs
-
-
-def masked_var(
-    values: torch.Tensor,
-    mask: torch.Tensor,
-    mean: Optional[torch.Tensor | float] = None,
-    unbiased: bool = True,
-) -> torch.Tensor:
-    if mean is None:
-        mean = masked_mean(values, mask)
-    centered_values = values - mean
-    variance = masked_mean(centered_values.pow(2), mask)
-
-    if unbiased:
-        normalization_factor = torch.sum(mask)
-        variance = variance * (normalization_factor / (normalization_factor - 1))
-    return variance
+    return torch.where(mask.bool(), logprobs, 0.0)
 
 
 def set_seed(seed: int) -> None:
@@ -457,6 +438,12 @@ def get_tokenizer(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    def set_chat_template(chat_template: str) -> None:
+        """Keep placeholder-style processors synchronized with their tokenizer."""
+        tokenizer.chat_template = chat_template
+        if processor is not None and uses_image_placeholder(processor):
+            processor.chat_template = chat_template
+
     use_deepseek_v4_tokenizer = should_use_deepseek_v4_chat_template(tokenizer_config)
     chat_template_kwargs = tokenizer_config.get("chat_template_kwargs")
     if chat_template_kwargs is not None:
@@ -471,7 +458,7 @@ def get_tokenizer(
     elif "chat_template" in tokenizer_config:
         if tokenizer_config["chat_template"] is None:
             print("Using passthrough chat template")
-            tokenizer.chat_template = COMMON_CHAT_TEMPLATES.passthrough_prompt_response
+            set_chat_template(COMMON_CHAT_TEMPLATES.passthrough_prompt_response)
         elif tokenizer_config["chat_template"].lower() == "default":
             print("Using tokenizer's default chat template")
         elif tokenizer_config["chat_template"].endswith(".jinja"):
@@ -479,10 +466,10 @@ def get_tokenizer(
             template_path = tokenizer_config["chat_template"]
             print(f"Loading chat template from file: {template_path}")
             with open(template_path, "r") as f:
-                tokenizer.chat_template = f.read()
+                set_chat_template(f.read())
         else:
             print("Using custom chat template")
-            tokenizer.chat_template = tokenizer_config["chat_template"]
+            set_chat_template(tokenizer_config["chat_template"])
     else:
         print("No chat template provided, using tokenizer's default")
 
@@ -721,10 +708,6 @@ def print_performance_metrics(
                 break
             timeline = []
             length = len(metric_values)
-            if timeline_interval is not None:
-                count_zeros = lambda x: sum(v == 0 for v in x)
-                idle = count_zeros(metric_values) * timeline_interval
-                active = length * timeline_interval - idle
             if length > max_timeline_length:
                 resized_metric_values = resize_timeline(
                     metric_values, max_timeline_length
@@ -740,6 +723,9 @@ def print_performance_metrics(
                 )
                 timeline.append(m)
             if timeline_interval is not None:
+                count_zeros = lambda x: sum(v == 0 for v in x)
+                idle = count_zeros(metric_values) * timeline_interval
+                active = length * timeline_interval - idle
                 print(
                     f"    - Generation Worker {dp_idx:3.0f}: {''.join(timeline)} (Active: {active:.2f} s, Idle: {idle:.2f} s)"
                 )
@@ -834,7 +820,7 @@ def print_performance_metrics(
         exposed_generation_time = timing_metrics["exposed_generation"]
         training_worker_idle_time_ratio = (
             0
-            if exposed_generation_time > 0.1
+            if exposed_generation_time < 0.1
             else exposed_generation_time
             / (
                 policy_training_time
@@ -940,27 +926,26 @@ def print_performance_metrics(
     packing_enabled = master_config.policy.get("sequence_packing", {}).get(
         "enabled", False
     )
-    if "total_flops" in train_results and not packing_enabled:
-        # Prefer the CUDA-synchronized elapsed time recorded inside the Megatron worker
-        # over the driver-side policy_training timer, which returns as soon as the Ray
-        # future is submitted and can be much shorter than actual GPU compute time.
+    if TOTAL_FLOPS_KEY in train_results and not packing_enabled:
+        # Prefer the worker's CUDA-synchronized elapsed time: the driver-side
+        # policy_training timer also bills dispatch, collection and the slowest rank.
         train_elapsed_seconds = train_results.get(
             "train_elapsed_seconds", timing_metrics["policy_training"]
         )
-        total_tflops = train_results["total_flops"] / train_elapsed_seconds / 1e12
+        total_tflops = train_results[TOTAL_FLOPS_KEY] / train_elapsed_seconds / 1e12
         num_ranks = train_results["num_ranks"]
         print(
             f"  • Training FLOPS: {total_tflops:.2f} TFLOPS ({total_tflops / num_ranks:.2f} TFLOPS per rank)",
             flush=True,
         )
-        performance_metrics["train_flops_per_gpu"] = total_tflops / num_ranks
+        performance_metrics[TRAIN_FLOPS_PER_GPU_KEY] = total_tflops / num_ranks
         if "theoretical_tflops" in train_results:
             theoretical_tflops = train_results["theoretical_tflops"]
             print(
                 f"  • Training Model Floating Point Utilization: {100 * total_tflops / theoretical_tflops:.2f}%",
                 flush=True,
             )
-            performance_metrics["train_fp_utilization"] = (
+            performance_metrics[TRAIN_FP_UTILIZATION_KEY] = (
                 total_tflops / theoretical_tflops
             )
 
@@ -1022,6 +1007,9 @@ def log_generation_metrics(
 
 
 WALL_CLOCK_EFFICIENCY_CATEGORIES = [
+    # Spelled out rather than INIT_TOTAL_CATEGORY: this list is the canonical
+    # declaration, and the telemetry suite parses it as string literals to keep
+    # the constants that restate it honest.
     "init/total",
     "idle/buffer_starvation",
     "idle/refit_bubble",
@@ -1138,13 +1126,44 @@ def print_efficiency_summary(
     loggable["efficiency/thread_seconds_total_s"] = thread_seconds_total
     loggable["efficiency/total_waste_s"] = wall_waste
     loggable["efficiency/productive_time_s"] = productive
-    loggable["efficiency/efficiency_pct"] = efficiency_pct
+    loggable[EFFICIENCY_PCT_KEY] = efficiency_pct
     loggable["efficiency/total_wall_time_s"] = total_wall_time_s
     # Carries the window of the ratio above to the OTel tee, which tags it. A
     # caller that supplies no per-step denominator gets a run-cumulative ratio,
     # and publishing that as per-step would state the opposite of what it is.
     # A float, not the string it represents, because everything in this dict is
     # also logged to WandB/TensorBoard as a scalar.
-    loggable["efficiency/efficiency_pct_is_per_step"] = float(pct_is_per_step)
+    loggable[EFFICIENCY_PCT_PER_STEP_KEY] = float(pct_is_per_step)
 
     return loggable
+
+
+_DRAFT_RATIO_NUM_RE = re.compile(r"^(draft_.*)_num(@\d+)?$")
+
+
+def finalize_draft_ratio_metrics(metrics: dict[str, Any]) -> None:
+    """Turn summed ``draft_*_num``/``draft_*_den`` metric pairs back into ratios, in place.
+
+    DSparkRuntime/Eagle3Runtime (``nemo_rl/models/automodel/draft/runtime.py``)
+    emit per-microbatch accuracy/rate metrics as raw num/den pairs instead of
+    pre-divided ratios, because the training loop's default per-key metric
+    reduction sums every metric not on its small mean-reduction allowlist
+    across all microbatches and DP ranks -- summing a pre-divided
+    per-microbatch ratio would produce a meaningless value (e.g. a
+    "draft_full_acc@0" of 240 instead of a rate in [0, 1]). Call this AFTER
+    that per-key reduction has summed the raw num/den pairs into global
+    totals, so the ratio it computes is the correct token-weighted global
+    rate. Deliberately dependency-free (no nemo_automodel import) so the
+    driver process can call it unconditionally.
+    """
+    for key in list(metrics.keys()):
+        match = _DRAFT_RATIO_NUM_RE.match(key)
+        if match is None:
+            continue
+        base, suffix = match.group(1), match.group(2) or ""
+        den_key = f"{base}_den{suffix}"
+        if den_key not in metrics:
+            continue
+        num = metrics.pop(key)
+        den = metrics.pop(den_key)
+        metrics[f"{base}{suffix}"] = num / den if den > 0 else 0.0

@@ -1,3 +1,5 @@
+defaults: ../legacy_environment_servers/super_rlvr.yaml
+
 checkpointing:
   enabled: true
   checkpoint_dir: "results/super_v3_prod_stage1"
@@ -78,7 +80,7 @@ loss_fn:
   truncated_importance_sampling_ratio_min: null
   truncated_importance_sampling_type: tis
   sequence_level_importance_ratios: false
-  token_level_loss: true
+  normalization: global_token_mean
   force_on_policy_ratio: true
   use_kl_in_reward: false
 
@@ -96,8 +98,10 @@ policy:
   precision: "bfloat16"
   logprob_chunk_size: 2048
   offload_optimizer_for_logprob: false
+  offload_policy_before_refit: false
+  offload_optimizer_for_refit: true
 
-  dtensor_cfg:
+  automodel_cfg:
     enabled: false
     cpu_offload: False
     sequence_parallel: false
@@ -193,6 +197,7 @@ policy:
     enabled: false
     model_name: null
     loss_weight: 0.1
+    speculator_type: "eagle3"
     num_layers: null
     aux_layer_indices: null
 
@@ -308,6 +313,8 @@ env:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
     - resources_servers/code_gen/configs/code_gen.yaml
+    # code_gen grades in OpenSandbox. Set CODE_GEN_SANDBOX_IMAGE, OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
     - resources_servers/mcqa/configs/mcqa.yaml
     - resources_servers/instruction_following/configs/instruction_following.yaml

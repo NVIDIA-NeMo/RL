@@ -33,7 +33,10 @@ from nemo_rl.telemetry.instrumentation import (
     safe_set_span_attributes,
     setup_span,
 )
-from nemo_rl.utils.venvs import add_hf_modules_cache_to_pythonpath
+from nemo_rl.utils.venvs import (
+    add_hf_modules_cache_to_pythonpath,
+    driver_env_for_workers,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -43,6 +46,10 @@ RAY_CLUSTER_SOURCE_ATTR = "rl.ray.cluster_source"
 RAY_CLUSTER_EXTERNAL = "attached_external"
 RAY_CLUSTER_REUSED_LOCAL = "reused_local"
 RAY_CLUSTER_STARTED_LOCAL = "started_local"
+# See nemo_rl.distributed.ray_worker_setup.
+_WORKER_PROCESS_SETUP_HOOK = (
+    "nemo_rl.distributed.ray_worker_setup.ray_worker_process_setup"
+)
 
 
 class ClusterConfig(BaseModel, extra="allow"):
@@ -150,16 +157,19 @@ def uv_py_executable(extras: Sequence[str]) -> str:
 #                                                 allocation: metadata server, master RPC,
 #                                                 master metrics)
 #   [1202, 1300) SingleController gen. router    (driver-local allocation)
-#   1313-1399    Dynamo etcd/NATS control plane  (driver-local allocation)
+#   1313-1399    Dynamo etcd/NATS control plane  (driver-local allocation), and the
+#                Dynamo frontends' HTTP endpoints on the generation nodes
 #   1400-1999    Master address / TCPStore       (cluster.master_port_range_low/high)
 #   [3000, 4999) Shared NeMo RL generation range (policy.generation.port_range_low/high)
-#     [3000, 4000) Dynamo frontend/token-wrapper HTTP endpoints
-#     [4000, 4100) Dynamo worker system endpoints (node-local free-port selection)
+#     [4000, 4100) Megatron Dynamo engine system endpoints (node-local free-port selection)
 #   5000-5999    NeMo Gym HTTP servers           (env.nemo_gym.port_range_low/high)
 #   6000         NeMo-Skills sandbox Nginx       (NEMO_SKILLS_SANDBOX_PORT; ray.sub starts one
 #                                                 sidecar per allocated node, driver included)
 #   6001-6999    NeMo-Skills sandbox uWSGI       (SANDBOX_BASE_PORT)
 #   7000-8999    vLLM engine rendezvous          (VLLM_PORT env var, 100-port spacing)
+#   [8300, 8556) PD-disagg frontends             (generation.disaggregation.frontend_base_port;
+#                                                 carved out of the vLLM band like SGLang below,
+#                                                 256 = the replicas * frontends cap)
 #   8600-8799    SGLang router                   (DEFAULT_SGLANG_ROUTER_PORT_RANGE_*, hard-coded;
 #                                                 carved out of the vLLM band — only one rollout
 #                                                 backend runs at a time)
@@ -170,8 +180,6 @@ DEFAULT_GENERATION_PORT_RANGE_LOW = 3000
 DEFAULT_GENERATION_PORT_RANGE_HIGH = 4999
 DEFAULT_DYNAMO_CONTROL_PORT_RANGE_LOW = 1313
 DEFAULT_DYNAMO_CONTROL_PORT_RANGE_HIGH = 1400
-DEFAULT_DYNAMO_HTTP_PORT_RANGE_LOW = 3000
-DEFAULT_DYNAMO_HTTP_PORT_RANGE_HIGH = 4000
 DEFAULT_DYNAMO_SYSTEM_PORT_RANGE_LOW = 4000
 DEFAULT_DYNAMO_SYSTEM_PORT_RANGE_HIGH = 4100
 DEFAULT_GYM_PORT_RANGE_LOW = 5000
@@ -185,6 +193,13 @@ DEFAULT_VLLM_PORTS_PER_ENGINE = 100
 # safe because only one rollout backend runs at a time, and a vLLM run only
 # climbs past 8600 with >=16 engines on a single node.  Both bands also steer
 # clear of the Ray dashboard carve-out at 8265 (see ray.sub).
+# PD-disagg frontend ports: deterministic, base + replica_idx *
+# num_frontend_workers + frontend_idx, so a restarted frontend re-binds the URL
+# Gym holds. Carved out of the vLLM band (TRT-LLM is the only backend with
+# disaggregation) above the Ray dashboard at 8265; 256 ports is the
+# replicas * frontends cap that TRT-LLM's request ids impose.
+DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW = 8300
+DEFAULT_DISAGG_FRONTEND_PORT_RANGE_HIGH = 8556
 DEFAULT_SGLANG_ROUTER_PORT_RANGE_LOW = 8600
 DEFAULT_SGLANG_ROUTER_PORT_RANGE_HIGH = 8799
 DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_LOW = 8800
@@ -435,7 +450,7 @@ def _init_ray(log_dir: Optional[str] = None) -> str:
 
     Any process env var that must reach every worker (e.g. a backend engine
     knob such as data_plane's) has to be set before this call, in the caller
-    — this function snapshots ``dict(os.environ)`` below into
+    — this function snapshots the driver's environment below into
     ``runtime_env["env_vars"]``, which is the only point such a setting
     becomes cluster-wide. See
     :func:`~nemo_rl.data_plane.factory.maybe_configure_data_plane_env`, which
@@ -447,29 +462,20 @@ def _init_ray(log_dir: Optional[str] = None) -> str:
     Returns:
         How the cluster was obtained: one of the ``RAY_CLUSTER_*`` constants.
     """
-    # Strip MPI/PMIx/SLURM launcher vars from the driver env before they get
-    # captured into runtime_env (both by `dict(os.environ)` below and by
-    # RayWorkerGroup, which re-reads os.environ). Otherwise they are forwarded
-    # into every actor, where they cause two failures in the TRT-LLM generation
-    # worker: (1) PMIX_/SLURM_STEP_ID make OMPI's MPI_Init abort with "OMPI was
-    # not built with SLURM's PMI support"; (2) any residual OMPI_/MPI_/SLURM_
-    # var makes TRT-LLM think it runs under an MPI launcher and pick the MPI
-    # orchestrator (MPI_Comm_Spawn -> MPI_ERR_SPAWN) instead of the Ray
-    # orchestrator. init_ray() runs before any worker group is built, so
-    # popping here cleans the env for all downstream captures.
-    for _k in list(os.environ):
-        if _k.startswith(("PMIX_", "PMI_", "MPI_", "OMPI_", "SLURM_")):
-            os.environ.pop(_k, None)
-
     # Ray actors deserialize constructor arguments before importing NeMo-RL.
     # Put Hugging Face's generated ``transformers_modules`` package on the
     # cluster-wide PYTHONPATH so trust_remote_code objects can be unpickled at
     # that boundary. This covers both V1 worker groups and direct V2/SC actors.
-    env_vars = add_hf_modules_cache_to_pythonpath(dict(os.environ))
+    env_vars = add_hf_modules_cache_to_pythonpath(driver_env_for_workers())
     env_vars.pop("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", None)
 
     runtime_env = {
         "env_vars": env_vars,  # Pass thru all user environment variables
+        # A module path, not the function: Ray rewrites a callable hook's
+        # runtime_env entry to its bare name, so a nested ray.init (vLLM's
+        # EngineCore at TP>1) sees a hook that no longer matches and refuses
+        # to connect.
+        "worker_process_setup_hook": _WORKER_PROCESS_SETUP_HOOK,
     }
 
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "ALL")
@@ -567,6 +573,31 @@ def _get_gpu_id_info() -> tuple[int, str, int]:  # pragma: no cover
         if key == TOPO_RANK_KEY:
             topo_rank = int(val)
     return gpu_id, nvlink_domain, topo_rank
+
+
+@ray.remote(num_gpus=1)
+def _get_gpu_id() -> int | str:  # pragma: no cover
+    """Return the GPU id Ray assigned to the current task's bundle."""
+    return ray.get_gpu_ids()[0]
+
+
+def get_bundle_gpu_id(pg: PlacementGroup, bundle_index: int) -> int | str:
+    """Return the GPU id Ray assigned to one placement-group bundle.
+
+    Same probe as ``get_reordered_bundle``: a short task with a small GPU share (so it
+    also fits next to colocated workers) scheduled into the bundle. This is the id a
+    worker in that bundle gets from ``ray.get_gpu_ids()``.
+    """
+    return ray.get(
+        _get_gpu_id.options(
+            num_cpus=0,
+            num_gpus=0.01,
+            scheduling_strategy=PlacementGroupSchedulingStrategy(
+                placement_group=pg,
+                placement_group_bundle_index=bundle_index,
+            ),
+        ).remote()
+    )
 
 
 def get_reordered_bundle(
@@ -991,6 +1022,8 @@ class RayVirtualCluster:
             else DEFAULT_MASTER_PORT_RANGE_HIGH
         )
         self._allocated_master_ports: set[int] = set()
+        # Worker group whose workers sample nsys GPU metrics; see claim_gpu_metrics.
+        self._gpu_metrics_owner: Optional[str] = None
         self.segment_size = segment_size
         self.node_resource_constraints = node_resource_constraints
 
@@ -1133,6 +1166,16 @@ class RayVirtualCluster:
         )
         return [pg for pg in self._node_placement_groups if pg.bundle_specs]
 
+    def get_node_ids(self) -> list[str]:
+        """The distinct Ray nodes this cluster's placement groups occupy, in order."""
+        return list(
+            dict.fromkeys(
+                node_id
+                for pg in self.get_placement_groups()
+                for node_id in placement_group_table(pg)["bundles_to_node_id"].values()
+            )
+        )
+
     def world_size(self) -> int:
         return self._world_size
 
@@ -1247,6 +1290,26 @@ class RayVirtualCluster:
             f"Already allocated ports: {self._allocated_master_ports}"
         )
 
+    def claim_gpu_metrics(
+        self, group_name: str, yields_shared_gpu: bool = False
+    ) -> bool:
+        """Whether this worker group samples nsys GPU metrics. One group per cluster does.
+
+        A yielding group (colocated generation) never claims shared GPUs; NeMo RL's
+        vLLM plugin applies the same rule to vLLM's internal TP workers.
+        """
+        if yields_shared_gpu and self.max_colocated_worker_groups > 1:
+            # Colocated generation: leave the shared GPUs to a training group.
+            return False
+        if self._gpu_metrics_owner in (None, group_name):
+            self._gpu_metrics_owner = group_name
+            return True
+        logger.info(
+            f"nsys GPU metrics for cluster {self.name} are in {self._gpu_metrics_owner}'s "
+            f"reports; {group_name}'s reports have none (only one process can sample a GPU)."
+        )
+        return False
+
     def _get_sorted_bundle_indices(self) -> Optional[list[int]]:
         """Gets the sorted bundle indices for the placement groups.
 
@@ -1284,6 +1347,62 @@ class RayVirtualCluster:
         )
         return reordered_bundle_indices
 
+    def get_topology_sorted_pg_indices(self) -> list[int]:
+        """Placement group indices ordered by physical topology.
+
+        The unified-PG path sorts *bundles* (see ``_get_sorted_bundle_indices``),
+        but with per-node placement groups the caller consumes whole PGs, and Ray
+        decides which physical node backs each one. Two PGs that are adjacent in
+        creation order can therefore sit in different NVLink domains, which for a
+        consumer whose unit spans several nodes (a TRT-LLM disaggregated replica,
+        say) silently demotes its inter-node traffic from NVLink to InfiniBand.
+
+        Sorting by ``(nvlink_domain's smallest topo_rank, topo_rank)`` puts nodes
+        of one domain next to each other, so consecutive PGs belong to the same
+        domain wherever the allocation allows it. Ordering *within* a domain is
+        not a bandwidth concern (an NVL72 fabric is uniform) but keeps a given
+        config reproducible across runs.
+
+        Returns:
+            Indices into ``get_placement_groups()``. Falls back to the existing
+            order when the cluster is CPU-only, is a single unified PG, or has no
+            topology information -- ordering is an optimization, never a
+            requirement.
+        """
+        pgs = self.get_placement_groups()
+        identity = list(range(len(pgs)))
+        if not self.use_gpus or len(pgs) <= 1:
+            return identity
+
+        topology = get_ray_cluster_topology()
+        if not any(domain != NVLINK_DOMAIN_UNKNOWN for domain, _ in topology.values()):
+            return identity
+
+        node_of_pg: list[str] = []
+        for pg in pgs:
+            bundles_to_node = placement_group_table(pg)["bundles_to_node_id"]
+            if not bundles_to_node:
+                return identity
+            node_of_pg.append(next(iter(bundles_to_node.values())))
+        if any(node_id not in topology for node_id in node_of_pg):
+            return identity
+
+        # Rank domains by their smallest topo_rank so domain order is stable and
+        # follows the fabric, not dict iteration order.
+        domain_rank: dict[str, int] = {}
+        for domain, topo_rank in topology.values():
+            if domain not in domain_rank or topo_rank < domain_rank[domain]:
+                domain_rank[domain] = topo_rank
+
+        return sorted(
+            identity,
+            key=lambda i: (
+                domain_rank[topology[node_of_pg[i]][0]],
+                topology[node_of_pg[i]][1],
+                i,
+            ),
+        )
+
     def shutdown(self) -> bool:
         """Cleans up and releases all resources associated with this virtual cluster.
 
@@ -1320,3 +1439,27 @@ class RayVirtualCluster:
         user calls shutdown().
         """
         self.shutdown()
+
+
+def reserve_disjoint_clusters(
+    train_cluster: RayVirtualCluster, value_cluster: RayVirtualCluster
+) -> None:
+    """Reserve training clusters and reject overlapping physical nodes."""
+    train_cluster.get_placement_groups()
+    value_cluster.get_placement_groups()
+    train_addresses = {
+        address
+        for address, _ in train_cluster.get_available_addresses_and_ports_batch(
+            [(node_index, 0) for node_index in range(train_cluster.node_count())]
+        )
+    }
+    value_addresses = {
+        address
+        for address, _ in value_cluster.get_available_addresses_and_ports_batch(
+            [(node_index, 0) for node_index in range(value_cluster.node_count())]
+        )
+    }
+    if shared_nodes := train_addresses & value_addresses:
+        raise RuntimeError(
+            f"Dedicated policy and value clusters share physical nodes: {shared_nodes}"
+        )

@@ -29,7 +29,10 @@ the wire, matching ``compute_staging_digest``'s float32-bit-pattern scheme, so
 digest recomputation over fetched values is byte-exact. Route payloads never
 ride inside snapshots: the source returns them as separate ``RouteFragment``
 values keyed by staging key, digest-verified by the plan executor at point of
-use.
+use. With ``policy.generation.top_logprobs`` the worker adds two more jagged
+columns to the same staging put through the opaque attachment mapping: the
+sampler's top-k ids and log-probs of the call's generated tokens. They are not
+digest-covered; the finalizer checks their shape against the generated length.
 """
 
 from __future__ import annotations
@@ -39,10 +42,11 @@ import json
 import logging
 import math
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import ray
 import torch
 from tensordict import TensorDict
@@ -57,17 +61,31 @@ if TYPE_CHECKING:
         StageResult,
     )
 
+from nemo_rl.data_plane.codec import stack_or_nest
+from nemo_rl.data_plane.generation_cut_rows import (
+    GenerationCutRow,
+    StagedGenerationCut,
+    stage_generation_cut_rows,
+)
+from nemo_rl.data_plane.prefix_writer_actor import PrefixWriterPool
 from nemo_rl.data_plane.schema import (
+    CAPTURE_CODE_TO_MODE,
+    CAPTURE_MODE_TO_CODE,
+    GENERATION_CUT_STAGING_PREFIX,
     PER_TOKEN_STAGING_FIELDS,
     ROUTE_ENCODING_ENVELOPE,
     ROUTE_ENCODING_LIST,
     ROUTE_ENCODING_NONE,
+    ROUTE_ENCODING_TENSOR,
     ROUTED_EXPERTS_ENCODING_FIELD,
     ROUTED_EXPERTS_FIELD,
     ROUTED_EXTRAS_METADATA_FIELD,
     ROUTED_LEN_FIELD,
+    SAMPLER_TOPK_FIELDS,
+    SAMPLER_TOPK_LOGPROBS_FIELD,
+    SAMPLER_TOPK_TOKEN_IDS_FIELD,
 )
-from nemo_rl.experience.route_assembly import RouteFragment
+from nemo_rl.experience.route_assembly import RouteFragment, boundary_route_rows
 
 # These names come from nemo_gym.token_id_capture.staging.records.StagedCallRecord,
 # transformed by stage() below. Adding a field means editing both this list and
@@ -106,13 +124,12 @@ _MEDIA_REQUIRED = ("imgs", "imgs_sizes")
 _MEDIA_PIXEL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _MEDIA_INDEX_DTYPES = (torch.int32, torch.int64)
 
-
 STAGING_FIELDS = [
     *PER_TOKEN_STAGING_FIELDS,
     "schema_version",
     "digest_version",
     "extras_digest_version",
-    "rollout_id_utf8",
+    "capture_key_utf8",
     "model_call_id_utf8",
     "parent_call_id_utf8",
     "parent_call_id_present",
@@ -132,8 +149,45 @@ STAGING_FIELDS = [
     ROUTED_LEN_FIELD,
 ]
 
-_MODE_TO_CODE = {"text": 0, "token_in": 1}
-_CODE_TO_MODE = {code: mode for mode, code in _MODE_TO_CODE.items()}
+
+def generation_cut_staging_key(
+    checkpoint_id: str,
+    rollout_id: str,
+    model_call_id: str,
+    *,
+    chunk_sequence: int,
+) -> str:
+    """Return an immutable key for one checkpointed generation chunk."""
+    if not checkpoint_id or not rollout_id or not model_call_id:
+        raise ValueError("generation-cut key components must be non-empty")
+    if chunk_sequence < 0:
+        raise ValueError("generation-cut chunk sequence must be non-negative")
+    return (
+        f"{GENERATION_CUT_STAGING_PREFIX}{checkpoint_id}/{rollout_id}/"
+        f"{model_call_id}/{chunk_sequence}"
+    )
+
+
+def _staging_key_matches_snapshot(key: str, snapshot: StagedCallBaseSnapshot) -> bool:
+    """Match a physical TQ key to the row's logical call identity."""
+    if key == snapshot.staging_key:
+        return True
+    if not key.startswith(GENERATION_CUT_STAGING_PREFIX):
+        return False
+    checkpoint_and_identity = key.removeprefix(GENERATION_CUT_STAGING_PREFIX)
+    checkpoint_id, checkpoint_separator, identity_and_sequence = (
+        checkpoint_and_identity.partition("/")
+    )
+    logical_key, sequence_separator, chunk_sequence = identity_and_sequence.rpartition(
+        "/"
+    )
+    return bool(
+        checkpoint_id
+        and checkpoint_separator
+        and sequence_separator
+        and chunk_sequence.isdecimal()
+        and logical_key == snapshot.staging_key
+    )
 
 
 class MediaMetadataIntegrityError(ValueError):
@@ -144,7 +198,10 @@ def _bytes_tensor(value: bytes) -> torch.Tensor:
     """Encode non-empty bytes as one jagged TQ row."""
     if not value:
         raise ValueError("staging byte fields must be non-empty")
-    return torch.tensor([list(value)], dtype=torch.uint8)
+    # Own writable storage without expanding bytes into a Python list.
+    return torch.from_numpy(np.frombuffer(bytearray(value), dtype=np.uint8)).unsqueeze(
+        0
+    )
 
 
 def _optional_digest_fields(value: str | None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -170,6 +227,45 @@ class StagedMediaTensors:
     @property
     def patch_size(self) -> int:
         return int(math.isqrt(int(self.imgs.shape[-1]) // 3))
+
+    @property
+    def item_sizes(self) -> MediaItemSizes:
+        """The ``(height, width)`` rows of each media item, see ``media_item_sizes``."""
+        return media_item_sizes(self.imgs_sizes, self.num_frames)
+
+
+# One entry per media item; each item is its ``(height, width)`` rows (one for
+# a still image, one per frame for a video).
+MediaItemSizes = tuple[tuple[tuple[int, int], ...], ...]
+
+
+def media_item_sizes(
+    imgs_sizes: torch.Tensor, num_frames: torch.Tensor | None
+) -> MediaItemSizes:
+    """Group ``imgs_sizes`` rows into media items.
+
+    The one definition of an item boundary: a video is one item spanning its
+    ``num_frames`` rows of ``imgs_sizes``, a still image one item of one row.
+    The sink's prefix reader (``media_count`` / ``media_sizes``) and the
+    Megatron stager's media slicing both use it, so the count the preparer
+    carries forward and the slice point the stager cuts at cannot disagree.
+
+    Raises:
+        ValueError: ``num_frames`` does not tile the ``imgs_sizes`` rows.
+    """
+    sizes = [(int(h), int(w)) for h, w in imgs_sizes.reshape(-1, 2).tolist()]
+    if num_frames is None:
+        return tuple((size,) for size in sizes)
+    frames = [int(f) for f in num_frames.reshape(-1).tolist()]
+    if any(f <= 0 for f in frames) or sum(frames) != len(sizes):
+        raise ValueError(
+            f"num_frames {frames} does not tile the {len(sizes)} imgs_sizes rows"
+        )
+    items, start = [], 0
+    for count in frames:
+        items.append(tuple(sizes[start : start + count]))
+        start += count
+    return tuple(items)
 
 
 def _media_sentinels(pixel_dtype: torch.dtype) -> dict[str, torch.Tensor]:
@@ -293,7 +389,9 @@ class FetchedStagedCall:
 
     ``fragment`` is populated only when the fetch requested route payloads
     (direct mode); deferred finalization leaves route bytes in TQ and carries
-    only ``routed_len`` transport metadata.
+    only ``routed_len`` transport metadata. ``sampler_topk`` is the call's staged
+    sampler top-k ``(ids, logprobs)``, each ``[generated_len, k]``, only when
+    the fetch requested it.
     """
 
     staging_key: str
@@ -308,6 +406,7 @@ class FetchedStagedCall:
     # ``media_present`` is True; ``media_has_frames`` selects the video shape.
     media_present: bool = False
     media_has_frames: bool = False
+    sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def _call_dp(dp_client: Any, method_name: str, **kwargs: Any) -> Any:
@@ -340,6 +439,26 @@ class TQStagingStore:
             partition_id=self._staging_partition,
             fields=TensorDict(field_dict, batch_size=[1]),
             tags=[tags or {}],
+        )
+
+    def put_many(
+        self,
+        keys: Sequence[str],
+        fields: TensorDict,
+        *,
+        tags: Sequence[dict[str, Any]],
+    ) -> None:
+        """Publish one compatible batch of keyed rows in a single TQ call."""
+        row_count = int(fields.batch_size[0]) if fields.batch_size else 0
+        if len(keys) != len(tags) or row_count != len(keys):
+            raise ValueError("batch keys, fields, and tags must have equal lengths")
+        _call_dp(
+            self._dp_client,
+            "put_samples",
+            sample_ids=list(keys),
+            partition_id=self._staging_partition,
+            fields=fields,
+            tags=list(tags),
         )
 
     def get(self, keys: list[str], *, select_fields: list[str]) -> TensorDict:
@@ -378,7 +497,8 @@ class TQTokenSink:
     ``capture_media`` mirrors the staging partition's schema: a media-enabled
     partition registers ``MEDIA_STAGING_FIELDS`` and every row written here
     carries them (flags False + sentinels for text calls); a text-only
-    partition rejects attachments outright.
+    partition rejects media attachments. Route attachments are supported on
+    both kinds of partition.
     """
 
     def __init__(
@@ -390,11 +510,33 @@ class TQTokenSink:
         media_pixel_dtype: torch.dtype | None = None,
     ) -> None:
         self._store = TQStagingStore(dp_client, staging_partition=staging_partition)
+        self._prefix_writer: PrefixWriterPool | None = None
         self._capture_media = capture_media
         # Pixel dtype every media row of this partition must carry (the engine
         # model dtype). Fixes the ``media_imgs`` column dtype so text-call
         # sentinels and real rows agree; see ``_media_sentinels``.
         self._media_pixel_dtype = media_pixel_dtype
+
+    def set_prefix_writer(self, writer: PrefixWriterPool) -> None:
+        """Build and write generation-cut rows in the prefix writer actors.
+
+        Install once, before accepting cuts. Each actor gets its own sink with
+        this one's partition and media settings. Terminal writes, restore
+        reads, and cleanup keep this sink's client.
+        """
+        if self._prefix_writer is not None:
+            raise RuntimeError("A prefix writer is already installed")
+        writer.configure_generation_cut_sink(
+            staging_partition=self._store._staging_partition,
+            capture_media=self._capture_media,
+            media_pixel_dtype=self._media_pixel_dtype,
+        )
+        self._prefix_writer = writer
+
+    @property
+    def media_pixel_dtype(self) -> torch.dtype | None:
+        """The pixel dtype this partition's media column is pinned to (``None`` for text)."""
+        return self._media_pixel_dtype
 
     def stage(
         self,
@@ -402,13 +544,13 @@ class TQTokenSink:
         *,
         attachments: Mapping[str, Any] | None = None,
     ) -> StageResult:
-        """Write the token row and its media attachments in one ``put``.
+        """Write tokens, routes, media and sampler attachments in one ``put``.
 
         Success is returned only after the combined write was acknowledged,
         so ``staged`` coordinates vouch for tokens and pixels together. TQ has
         no transactional rollback: if the write raises, the attempted key is
         discarded best-effort before the failure is reported (see
-        ``_discard_failed_write``).
+        ``_discard_failed_writes``).
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.staging.records import StageResult
@@ -416,149 +558,9 @@ class TQTokenSink:
         key = record.staging_key
         write_started = False
         try:
-            if attachments is not None and not self._capture_media:
-                raise ValueError(
-                    "media attachments require a media-enabled staging partition"
-                )
-            media = validate_media_tensors(attachments)
-            media_columns: dict[str, torch.Tensor] | None = None
-            if self._capture_media:
-                if self._media_pixel_dtype is None:
-                    raise ValueError("media-enabled staging requires media_pixel_dtype")
-                if media is not None and media.imgs.dtype != self._media_pixel_dtype:
-                    raise ValueError(
-                        f"media imgs dtype {media.imgs.dtype} does not match the "
-                        f"staging column dtype {self._media_pixel_dtype}"
-                    )
-                media_columns = _media_columns(
-                    media, _media_sentinels(self._media_pixel_dtype)
-                )
-            field_dict = {
-                "token_ids_delta": torch.tensor(
-                    [record.token_ids_delta], dtype=torch.int64
-                ),
-                "token_mask_delta": torch.tensor(
-                    [record.token_mask_delta], dtype=torch.float32
-                ),
-                "generation_logprobs_delta": torch.tensor(
-                    [record.generation_log_probs_delta], dtype=torch.float32
-                ),
-                "schema_version": torch.tensor(
-                    [record.schema_version], dtype=torch.int64
-                ),
-                "digest_version": torch.tensor(
-                    [record.digest_version], dtype=torch.int64
-                ),
-                "extras_digest_version": torch.tensor(
-                    [record.extras_digest_version], dtype=torch.int64
-                ),
-                "rollout_id_utf8": _bytes_tensor(record.rollout_id.encode("utf-8")),
-                "model_call_id_utf8": _bytes_tensor(
-                    record.model_call_id.encode("utf-8")
-                ),
-                "parent_call_id_utf8": _bytes_tensor(
-                    (record.parent_call_id or "\0").encode("utf-8")
-                ),
-                "parent_call_id_present": torch.tensor(
-                    [record.parent_call_id is not None], dtype=torch.bool
-                ),
-                "capture_mode": torch.tensor(
-                    [_MODE_TO_CODE[record.mode]], dtype=torch.int64
-                ),
-                "prev_len": torch.tensor([record.prev_len], dtype=torch.int64),
-                "delta_len": torch.tensor([record.delta_len], dtype=torch.int64),
-                "cum_len": torch.tensor([record.cum_len], dtype=torch.int64),
-                "weight_version": torch.tensor(
-                    [record.weight_version], dtype=torch.int64
-                ),
-                "digest_bytes": _bytes_tensor(bytes.fromhex(record.digest)),
-                "extras_digest_bytes": _bytes_tensor(
-                    bytes.fromhex(record.extras_digest)
-                ),
-            }
-            chain_hash, chain_hash_present = _optional_digest_fields(record.chain_hash)
-            cumulative_hash, cumulative_hash_present = _optional_digest_fields(
-                record.cumulative_hash
-            )
-            field_dict.update(
-                {
-                    "chain_hash_bytes": chain_hash,
-                    "chain_hash_present": chain_hash_present,
-                    "cumulative_hash_bytes": cumulative_hash,
-                    "cumulative_hash_present": cumulative_hash_present,
-                }
-            )
-            extras_metadata = dict(record.extras) if record.extras is not None else None
-            routed = (
-                extras_metadata.pop("routed_experts", None)
-                if extras_metadata is not None
-                else None
-            )
-            metadata_json = json.dumps(
-                extras_metadata,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-            field_dict[ROUTED_EXTRAS_METADATA_FIELD] = _bytes_tensor(metadata_json)
-            if self._capture_media:
-                # Detect metadata corruption without loading route or pixel tensors.
-                # This checksum is independent of Gym's combined extras commitment.
-                field_dict[MEDIA_METADATA_DIGEST_FIELD] = _bytes_tensor(
-                    hashlib.sha256(metadata_json).digest()
-                )
-            routed_len = 0
-            routed_encoding = ROUTE_ENCODING_NONE
-            if routed is not None:
-                delta_len = len(record.token_ids_delta)
-                if isinstance(routed, str):
-                    from nemo_rl.utils.routed_experts_codec import (
-                        decode_routed_experts,
-                    )
-
-                    dtype_name = routed.split(":", 3)[1]
-                    dtype = {
-                        "int8": torch.int8,
-                        "int16": torch.int16,
-                        "int32": torch.int32,
-                    }.get(dtype_name)
-                    if dtype is None:
-                        raise ValueError(
-                            f"unsupported routed_experts dtype {dtype_name!r}"
-                        )
-                    experts = decode_routed_experts(routed, dtype)
-                    routed_encoding = ROUTE_ENCODING_ENVELOPE
-                else:
-                    experts = torch.tensor(routed, dtype=torch.int16)
-                    routed_encoding = ROUTE_ENCODING_LIST
-                if experts.dim() != 3 or experts.shape[0] != delta_len:
-                    raise ValueError(
-                        "routed_experts must already be delta-aligned: "
-                        f"got shape {tuple(experts.shape)} for delta_len={delta_len}"
-                    )
-                field_dict[ROUTED_EXPERTS_FIELD] = experts.unsqueeze(0)
-                routed_len = int(experts.shape[0])
-            field_dict[ROUTED_EXPERTS_ENCODING_FIELD] = torch.tensor(
-                [routed_encoding], dtype=torch.int64
-            )
-            field_dict[ROUTED_LEN_FIELD] = torch.tensor([routed_len], dtype=torch.int64)
-            if media_columns is not None:
-                field_dict.update(media_columns)
-            tags = [
-                {
-                    "rollout_id": record.rollout_id,
-                    "model_call_id": record.model_call_id,
-                    "parent_call_id": record.parent_call_id,
-                    "prev_len": record.prev_len,
-                    "delta_len": record.delta_len,
-                    "cum_len": record.cum_len,
-                    "weight_version": record.weight_version,
-                    "digest": record.digest,
-                    "schema_version": record.schema_version,
-                }
-            ]
+            field_dict, tags = self._encode_record(record, attachments=attachments)
             write_started = True
-            self._store.put(key, field_dict, tags=tags[0])
+            self._store.put(key, field_dict, tags=tags)
         except Exception as error:  # noqa: BLE001 — any failure must poison, not crash serving
             # The reason string is dropped downstream (_failed_coords carries
             # only the disposition) — this log line is the only place the
@@ -570,13 +572,317 @@ class TQTokenSink:
                 error,
             )
             if write_started:
-                self._discard_failed_write(key)
+                self._discard_failed_writes([key])
             return StageResult(
                 ok=False, staging_key=key, error=f"{type(error).__name__}: {error}"
             )
         return StageResult(ok=True, staging_key=key)
 
-    def _discard_failed_write(self, key: str) -> None:
+    def _encode_record(
+        self,
+        record: StagedCallRecord,
+        *,
+        attachments: Mapping[str, Any] | None = None,
+        generation_cut_chunk: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        """Encode one capture row and its tags without publishing it.
+
+        A generation-cut chunk carries exactly one route row per token and no
+        boundary row: only the resume path reads it back, and the resumed
+        call's canonical row supplies the boundary route the reassembler uses.
+        """
+        remaining = dict(attachments) if attachments is not None else None
+        if remaining is not None and ROUTED_EXPERTS_FIELD in remaining:
+            remaining.pop(ROUTED_EXPERTS_FIELD)
+            remaining = remaining or None
+        sampler_columns: dict[str, torch.Tensor] = {}
+        if remaining is not None and any(
+            key in remaining for key in SAMPLER_TOPK_FIELDS
+        ):
+            if not all(key in remaining for key in SAMPLER_TOPK_FIELDS):
+                raise ValueError(
+                    "sampler top-k attachments require both IDs and logprobs"
+                )
+            ids = remaining.pop(SAMPLER_TOPK_TOKEN_IDS_FIELD)
+            logprobs = remaining.pop(SAMPLER_TOPK_LOGPROBS_FIELD)
+            if (
+                not isinstance(ids, torch.Tensor)
+                or not isinstance(logprobs, torch.Tensor)
+                or ids.ndim != 2
+                or ids.shape != logprobs.shape
+                or ids.dtype != torch.int32
+                or logprobs.dtype != torch.float32
+                or ids.device.type != "cpu"
+                or logprobs.device.type != "cpu"
+            ):
+                raise ValueError(
+                    "sampler top-k attachments require matching CPU [T, K] int32 IDs and float32 logprobs"
+                )
+            sampler_columns = {
+                SAMPLER_TOPK_TOKEN_IDS_FIELD: ids.unsqueeze(0),
+                SAMPLER_TOPK_LOGPROBS_FIELD: logprobs.unsqueeze(0),
+            }
+            remaining = remaining or None
+        if remaining is not None and not self._capture_media:
+            raise ValueError(
+                "media attachments require a media-enabled staging partition"
+            )
+        media = validate_media_tensors(remaining)
+        media_columns: dict[str, torch.Tensor] | None = None
+        if self._capture_media:
+            if self._media_pixel_dtype is None:
+                raise ValueError("media-enabled staging requires media_pixel_dtype")
+            if media is not None and media.imgs.dtype != self._media_pixel_dtype:
+                raise ValueError(
+                    f"media imgs dtype {media.imgs.dtype} does not match the "
+                    f"staging column dtype {self._media_pixel_dtype}"
+                )
+            media_columns = _media_columns(
+                media, _media_sentinels(self._media_pixel_dtype)
+            )
+        field_dict = {
+            "token_ids_delta": torch.from_numpy(
+                np.array([record.token_ids_delta], dtype=np.int64)
+            ),
+            "token_mask_delta": torch.from_numpy(
+                np.array([record.token_mask_delta], dtype=np.float32)
+            ),
+            "generation_logprobs_delta": torch.from_numpy(
+                np.array([record.generation_log_probs_delta], dtype=np.float32)
+            ),
+            "schema_version": torch.tensor([record.schema_version], dtype=torch.int64),
+            "digest_version": torch.tensor([record.digest_version], dtype=torch.int64),
+            "extras_digest_version": torch.tensor(
+                [record.extras_digest_version], dtype=torch.int64
+            ),
+            "capture_key_utf8": _bytes_tensor(record.capture_key.encode("utf-8")),
+            "model_call_id_utf8": _bytes_tensor(record.model_call_id.encode("utf-8")),
+            "parent_call_id_utf8": _bytes_tensor(
+                (record.parent_call_id or "\0").encode("utf-8")
+            ),
+            "parent_call_id_present": torch.tensor(
+                [record.parent_call_id is not None], dtype=torch.bool
+            ),
+            "capture_mode": torch.tensor(
+                [CAPTURE_MODE_TO_CODE[record.mode]], dtype=torch.int64
+            ),
+            "prev_len": torch.tensor([record.prev_len], dtype=torch.int64),
+            "delta_len": torch.tensor([record.delta_len], dtype=torch.int64),
+            "cum_len": torch.tensor([record.cum_len], dtype=torch.int64),
+            "weight_version": torch.tensor([record.weight_version], dtype=torch.int64),
+            "digest_bytes": _bytes_tensor(bytes.fromhex(record.digest)),
+            "extras_digest_bytes": _bytes_tensor(bytes.fromhex(record.extras_digest)),
+        }
+        chain_hash, chain_hash_present = _optional_digest_fields(record.chain_hash)
+        cumulative_hash, cumulative_hash_present = _optional_digest_fields(
+            record.cumulative_hash
+        )
+        field_dict.update(
+            {
+                "chain_hash_bytes": chain_hash,
+                "chain_hash_present": chain_hash_present,
+                "cumulative_hash_bytes": cumulative_hash,
+                "cumulative_hash_present": cumulative_hash_present,
+            }
+        )
+        extras_metadata = dict(record.extras) if record.extras is not None else None
+        routed = (
+            extras_metadata.pop("routed_experts", None)
+            if extras_metadata is not None
+            else None
+        )
+        metadata_json = json.dumps(
+            extras_metadata,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        field_dict[ROUTED_EXTRAS_METADATA_FIELD] = _bytes_tensor(metadata_json)
+        if self._capture_media:
+            # Detect metadata corruption without loading route or pixel tensors.
+            # This checksum is independent of Gym's combined extras commitment.
+            field_dict[MEDIA_METADATA_DIGEST_FIELD] = _bytes_tensor(
+                hashlib.sha256(metadata_json).digest()
+            )
+        routed_len = 0
+        routed_encoding = ROUTE_ENCODING_NONE
+        router_attachment = (attachments or {}).get(ROUTED_EXPERTS_FIELD)
+        if (
+            attachments is not None
+            and ROUTED_EXPERTS_FIELD in attachments
+            and not isinstance(router_attachment, torch.Tensor)
+        ):
+            raise ValueError("routed_experts attachment must be a tensor")
+        if router_attachment is not None and not isinstance(routed, dict):
+            raise ValueError("routed_experts attachment requires its capture metadata")
+        if routed is not None:
+            delta_len = len(record.token_ids_delta)
+            if isinstance(routed, dict):
+                if not isinstance(router_attachment, torch.Tensor):
+                    raise ValueError(
+                        "routed_experts metadata requires a tensor attachment"
+                    )
+                experts = router_attachment
+                routed_encoding = ROUTE_ENCODING_TENSOR
+            elif isinstance(routed, str):
+                from nemo_rl.utils.routed_experts_codec import (
+                    decode_routed_experts,
+                )
+
+                dtype_name = routed.split(":", 3)[1]
+                dtype = {
+                    "int8": torch.int8,
+                    "int16": torch.int16,
+                    "int32": torch.int32,
+                }.get(dtype_name)
+                if dtype is None:
+                    raise ValueError(f"unsupported routed_experts dtype {dtype_name!r}")
+                experts = decode_routed_experts(routed, dtype)
+                routed_encoding = ROUTE_ENCODING_ENVELOPE
+            else:
+                experts = torch.tensor(routed, dtype=torch.int16)
+                routed_encoding = ROUTE_ENCODING_LIST
+            expected_len = delta_len + (
+                0 if generation_cut_chunk else boundary_route_rows(record.prev_len)
+            )
+            if experts.dim() != 3 or experts.shape[0] != expected_len:
+                raise ValueError(
+                    "routed_experts must already be delta-aligned: "
+                    f"got shape {tuple(experts.shape)} for "
+                    f"prev_len={record.prev_len}, delta_len={delta_len} "
+                    f"(expected {expected_len} rows)"
+                )
+            field_dict[ROUTED_EXPERTS_FIELD] = experts.unsqueeze(0)
+            routed_len = int(experts.shape[0])
+        field_dict[ROUTED_EXPERTS_ENCODING_FIELD] = torch.tensor(
+            [routed_encoding], dtype=torch.int64
+        )
+        field_dict[ROUTED_LEN_FIELD] = torch.tensor([routed_len], dtype=torch.int64)
+        if media_columns is not None:
+            field_dict.update(media_columns)
+        field_dict.update(sampler_columns)
+        tags = {
+            "capture_key": record.capture_key,
+            "model_call_id": record.model_call_id,
+            "parent_call_id": record.parent_call_id,
+            "prev_len": record.prev_len,
+            "delta_len": record.delta_len,
+            "cum_len": record.cum_len,
+            "weight_version": record.weight_version,
+            "digest": record.digest,
+            "schema_version": record.schema_version,
+        }
+        return field_dict, tags
+
+    def stage_generation_cut_rows(
+        self, rows: Sequence[GenerationCutRow], *, checkpoint_id: str
+    ) -> list[StagedGenerationCut]:
+        """Build and write one batch of generation-cut rows, in the writer actors if any.
+
+        Raises:
+            PrefixWriterDiedError: a writer actor is gone.
+            Exception: the batch failed. Either way this sink has discarded
+                whatever the batch may have written.
+        """
+        if self._prefix_writer is None:
+            return stage_generation_cut_rows(self, rows, checkpoint_id=checkpoint_id)
+        try:
+            return self._prefix_writer.stage_generation_cut_rows(
+                rows, checkpoint_id=checkpoint_id
+            )
+        except Exception:
+            # Other writers' shares may have landed, and a dead writer cannot
+            # discard its own partial write; this client clears them all.
+            self._discard_failed_writes(
+                [
+                    generation_cut_staging_key(
+                        checkpoint_id,
+                        row.call.admission.capture_key,
+                        row.call.admission.model_call_id,
+                        chunk_sequence=row.chunk_sequence,
+                    )
+                    for row in rows
+                ]
+            )
+            raise
+
+    def stage_generation_prefix_batch(
+        self,
+        records: Sequence[StagedCallRecord],
+        *,
+        checkpoint_id: str,
+        chunk_sequences: Sequence[int],
+        attachments: Sequence[Mapping[str, Any] | None] | None = None,
+    ) -> list[str]:
+        """Publish generation-cut chunks; return their keys in order.
+
+        Rows must share column names, dtypes and trailing dims (one worker's
+        cut does) and go in one put; mismatched rows raise before writing and
+        the caller writes each row alone. A failed put discards
+        every key of the batch, then raises.
+        """
+        if not records:
+            return []
+        if attachments is None:
+            attachments = [None] * len(records)
+        keys = [
+            generation_cut_staging_key(
+                checkpoint_id,
+                record.capture_key,
+                record.model_call_id,
+                chunk_sequence=sequence,
+            )
+            for record, sequence in zip(records, chunk_sequences, strict=True)
+        ]
+        encoded = self._encode_prefix_batch(records, attachments)
+        try:
+            for indices, fields, tags in encoded:
+                self._store.put_many(
+                    [keys[index] for index in indices], fields, tags=tags
+                )
+        except Exception:
+            self._discard_failed_writes(keys)
+            raise
+        return keys
+
+    def _encode_prefix_batch(
+        self,
+        records: Sequence[StagedCallRecord],
+        attachments: Sequence[Mapping[str, Any] | None],
+    ) -> list[tuple[list[int], TensorDict, list[dict[str, Any]]]]:
+        """Encode each row, then stack the rows into one batch."""
+        rows = [
+            self._encode_record(
+                record, attachments=row_attachments, generation_cut_chunk=True
+            )
+            for record, row_attachments in zip(records, attachments, strict=True)
+        ]
+        # The TensorDict takes row 0's column names, and stack_or_nest promotes
+        # mismatched dtypes and nests mismatched trailing dims without raising.
+        layouts = {
+            tuple(
+                (name, fields[name].dtype, tuple(fields[name].shape[2:]))
+                for name in sorted(fields)
+            )
+            for fields, _ in rows
+        }
+        if len(layouts) > 1:
+            raise ValueError("generation-prefix batch rows have different layouts")
+        return [
+            (
+                list(range(len(rows))),
+                TensorDict(
+                    {
+                        name: stack_or_nest([row[name][0] for row, _ in rows])
+                        for name in rows[0][0]
+                    },
+                    batch_size=[len(rows)],
+                ),
+                [tags for _, tags in rows],
+            )
+        ]
+
+    def _discard_failed_writes(self, keys: Sequence[str]) -> None:
         """Reclaim whatever a failed combined write may have left behind.
 
         TQ writes a row field by field and only then publishes readiness, so
@@ -588,12 +894,12 @@ class TQTokenSink:
         logged at ERROR for the operator; the call is still reported failed.
         """
         try:
-            self._store.clear([key])
+            self._store.clear(list(keys))
         except Exception as error:  # noqa: BLE001 — cleanup must not mask the stage failure
             logging.getLogger(__name__).error(
-                "TQTokenSink could not discard the failed write for %s: %s: %s; "
+                "TQTokenSink could not discard %d failed writes: %s: %s; "
                 "the staging partition may retain orphaned field keys",
-                key,
+                len(keys),
                 type(error).__name__,
                 error,
             )
@@ -603,58 +909,112 @@ class TQTokenSink:
         self._store.clear(staging_keys)
 
 
+@dataclass(frozen=True)
+class StagedPrefix:
+    """One resolved ``staging_chain``: its tokens plus how much media it staged.
+
+    ``expanded`` is the concatenated ``token_ids_delta`` chain: what the engine
+    prompt must start with, what the Megatron preparer splices in, and what
+    Gym's capture core verifies. ``media_count`` is how many media items
+    (images, or videos) the chain's rows staged, so the next call can stage
+    only the media new to it and the engine expands only the media after it.
+    ``media_sizes`` gives each of those items' ``(height, width)`` rows (one for
+    a still, one per frame for a video) so the next call can check that the
+    engine saw the retained media at the staged geometry, not just as many
+    items.
+    """
+
+    expanded: list[int]
+    media_count: int = 0
+    media_sizes: MediaItemSizes = ()
+
+    def __add__(self, other: "StagedPrefix") -> "StagedPrefix":
+        return StagedPrefix(
+            expanded=self.expanded + other.expanded,
+            media_count=self.media_count + other.media_count,
+            media_sizes=self.media_sizes + other.media_sizes,
+        )
+
+
 class ChainPrefixCache:
     """Worker-local cache of resolved ``staging_chain`` prefixes."""
 
-    def __init__(self, source: Any | None = None) -> None:
-        self._source = source
-        self._cache: dict[str, list[int]] = {}
+    def __init__(self, source: TQTokenSource | None = None) -> None:
+        self._source: TQTokenSource | None = source
+        self._cache: dict[str, StagedPrefix] = {}
         self._lock = threading.Lock()
 
-    def install(self, source: Any) -> None:
+    def install(self, source: TQTokenSource) -> None:
         """Attach (or replace) the ``TQTokenSource`` and drop cached chains."""
         with self._lock:
             self._source = source
             self._cache.clear()
 
     def fetch(self, staging_chain: list[str]) -> list[int]:
-        """Assemble prefix token ids from staging_chain, with a worker-local FIFO (256-entry) cache."""
+        """Assemble the flat (expanded) prefix token ids from staging_chain.
+
+        The vLLM worker's path. It goes through ``fetch_chains`` so both entry
+        points fill the one cache with the same entry: the media count is never
+        cached as 0 for a chain that staged media.
+        """
+        return self.fetch_chains(staging_chain).expanded
+
+    def fetch_chains(self, staging_chain: list[str]) -> StagedPrefix:
+        """Assemble the prefix and its media count from staging_chain.
+
+        Resolves through a worker-local FIFO (256-entry) cache.
+        """
         cache = self._cache
         with self._lock:
             source = self._source
-            cached_ids: list[int] = []
+            cached = StagedPrefix(expanded=[])
             miss_start = 0
             for i, key in enumerate(staging_chain):
                 if key in cache:
-                    cached_ids = cache[key]
+                    cached = cache[key]
                     miss_start = i + 1
             miss_keys = staging_chain[miss_start:]
         if not miss_keys:
-            return list(cached_ids)
+            return StagedPrefix(
+                list(cached.expanded), cached.media_count, cached.media_sizes
+            )
         if source is None:
             raise RuntimeError(
                 "staging source not initialized; call setup_token_capture() first"
             )
         # TQ read stays outside the lock so concurrent fetches overlap.
-        fetched = source.fetch_prefix_token_ids(miss_keys)
-        result = cached_ids + fetched
+        fetched = source.fetch_prefix_chains(miss_keys)
+        result = cached + fetched
         last_key = staging_chain[-1]
         with self._lock:
             cache[last_key] = result
             if len(cache) > 256:
                 del cache[next(iter(cache))]
-        return result
+        return StagedPrefix(
+            list(result.expanded), result.media_count, result.media_sizes
+        )
 
 
 def resolve_admission_prefix(
     admission: Any, chain_prefix: ChainPrefixCache
 ) -> list[int]:
     """Resolve a ``CaptureAdmission`` to the flat prefix the engine prompt starts with."""
+    return resolve_admission_prefix_chains(admission, chain_prefix).expanded
+
+
+def resolve_admission_prefix_chains(
+    admission: Any, chain_prefix: ChainPrefixCache
+) -> StagedPrefix:
+    """Resolve a ``CaptureAdmission`` to its prefix and staged media count.
+
+    An inline ``required_prefix_token_ids`` prefix carries no media: Gym only
+    inlines prefixes for text chains.
+    """
     if admission.mode == "text":
-        return []
+        return StagedPrefix(expanded=[])
     if admission.staging_chain:
-        return chain_prefix.fetch(list(admission.staging_chain))
-    return list(admission.required_prefix_token_ids)
+        return chain_prefix.fetch_chains(list(admission.staging_chain))
+    return StagedPrefix(expanded=list(admission.required_prefix_token_ids))
 
 
 def _media_columns(
@@ -717,25 +1077,38 @@ class TQTokenSource:
     ) -> None:
         self._store = TQStagingStore(dp_client, staging_partition=staging_partition)
         self._staging_partition = staging_partition
-        # Mirrors the partition schema: only a media-enabled partition has the
-        # flag/tensor columns, so selection is gated rather than probed.
+        # Must match the sink's ``capture_media`` for the same partition.
         self._capture_media = capture_media
 
     def fetch(self, staging_keys: list[str]) -> list[StagedCallBaseSnapshot]:
         """Gym ``StagingSource`` conformance: base snapshots only, in order."""
         return [item.snapshot for item in self.fetch_for_finalization(staging_keys)]
 
-    def fetch_prefix_token_ids(self, staging_keys: list[str]) -> list[int]:
-        """Bulk-fetch ordered delta chain and concatenate token_ids_delta into a prefix."""
+    def fetch_prefix_chains(self, staging_keys: list[str]) -> StagedPrefix:
+        """Bulk-fetch the ordered delta chain and describe the media it staged.
+
+        ``media_count`` and ``media_sizes`` are read off the small media
+        columns (never the pixels) and are only computed when this source was built with
+        ``capture_media=True``; otherwise it is 0 regardless of what the rows
+        staged. The Megatron preparer's ``media_prev_count`` therefore depends
+        on the source's ``capture_media`` matching the sink's -- both are set
+        from setup's ``capture_media`` in ``megatron_worker.setup_token_capture``.
+        """
         if not staging_keys:
-            return []
+            return StagedPrefix(expanded=[])
         if len(set(staging_keys)) != len(staging_keys):
             raise KeyError("prefix fetch: staging_keys contains duplicates")
+        select_fields = ["token_ids_delta"]
+        if self._capture_media:
+            # Small media columns only: enough to count and size items, never pixels.
+            select_fields += [
+                MEDIA_PRESENT_FIELD,
+                MEDIA_HAS_FRAMES_FIELD,
+                MEDIA_IMGS_SIZES_FIELD,
+                MEDIA_NUM_FRAMES_FIELD,
+            ]
         try:
-            rows = self._store.get(
-                staging_keys,
-                select_fields=["token_ids_delta"],
-            )
+            rows = self._store.get(list(staging_keys), select_fields=select_fields)
         except Exception as error:  # noqa: BLE001 — protocol maps any miss to KeyError
             raise KeyError(
                 f"prefix fetch: staged rows for {len(staging_keys)} keys could "
@@ -746,12 +1119,18 @@ class TQTokenSource:
             raise KeyError(
                 f"prefix fetch incomplete: requested {len(staging_keys)} keys, got {n_rows}"
             )
-        result: list[int] = []
+        expanded: list[int] = []
+        media_sizes: list[tuple[tuple[int, int], ...]] = []
         for index in range(n_rows):
             row = _select_row(rows, index)
-            delta = row["token_ids_delta"].squeeze(0).tolist()
-            result.extend(int(t) for t in delta)
-        return result
+            expanded.extend(int(t) for t in row["token_ids_delta"].squeeze(0).tolist())
+            if self._capture_media:
+                media_sizes.extend(_row_media_item_sizes(row))
+        return StagedPrefix(
+            expanded=expanded,
+            media_count=len(media_sizes),
+            media_sizes=tuple(media_sizes),
+        )
 
     def fetch_media(self, items: list[FetchedStagedCall]) -> list[StagedMediaTensors]:
         """One batched read of the media tensor columns for rows known to carry media.
@@ -823,6 +1202,7 @@ class TQTokenSource:
         staging_keys: list[str],
         *,
         include_route_fragments: bool = False,
+        include_sampler_topk: bool = False,
     ) -> list[FetchedStagedCall]:
         """Fetch digest-covered base columns, plus route payloads when requested.
 
@@ -830,7 +1210,9 @@ class TQTokenSource:
         bytes stay in TQ for the policy worker. Direct mode passes
         ``include_route_fragments=True`` to pull the payloads in the same
         batched read and receives them as ``RouteFragment`` values beside the
-        base snapshots, never inside them.
+        base snapshots, never inside them. ``include_sampler_topk`` adds the sampler
+        top-k columns (``policy.generation.top_logprobs``); a row without them
+        fails the fetch like a missing row.
         """
         if not staging_keys:
             return []
@@ -841,6 +1223,8 @@ class TQTokenSource:
         select_fields = list(STAGING_FIELDS)
         if self._capture_media:
             select_fields += MEDIA_METADATA_FIELDS
+        if include_sampler_topk:
+            select_fields += list(SAMPLER_TOPK_FIELDS)
         try:
             if include_route_fragments:
                 # Route payloads are optional per run (feature-gated at the
@@ -876,7 +1260,7 @@ class TQTokenSource:
         for index, key in enumerate(staging_keys):
             row = _select_row(rows, index)
             snapshot = _row_to_base_snapshot(row)
-            if snapshot.staging_key != key:
+            if not _staging_key_matches_snapshot(key, snapshot):
                 raise KeyError(
                     f"staged row identity mismatch: requested {key!r}, got {snapshot.staging_key!r}"
                 )
@@ -899,6 +1283,14 @@ class TQTokenSource:
                     extras=_row_extras(row, verify_media=self._capture_media),
                     media_present=media_present,
                     media_has_frames=media_has_frames,
+                    sampler_topk=(
+                        (
+                            row[SAMPLER_TOPK_TOKEN_IDS_FIELD][0],
+                            row[SAMPLER_TOPK_LOGPROBS_FIELD][0],
+                        )
+                        if include_sampler_topk
+                        else None
+                    ),
                 )
             )
         return fetched
@@ -954,7 +1346,7 @@ def _row_to_base_snapshot(row: Any) -> StagedCallBaseSnapshot:
     )
     mode_code = int(_row_leaf(row, "capture_mode")[0].item())
     try:
-        mode = _CODE_TO_MODE[mode_code]
+        mode = CAPTURE_CODE_TO_MODE[mode_code]
     except KeyError as error:
         raise ValueError(f"unknown capture_mode code {mode_code}") from error
     routed_encoding = int(_row_leaf(row, ROUTED_EXPERTS_ENCODING_FIELD)[0].item())
@@ -962,6 +1354,7 @@ def _row_to_base_snapshot(row: Any) -> StagedCallBaseSnapshot:
         ROUTE_ENCODING_NONE,
         ROUTE_ENCODING_ENVELOPE,
         ROUTE_ENCODING_LIST,
+        ROUTE_ENCODING_TENSOR,
     ):
         raise ValueError(f"unknown routed_experts_encoding {routed_encoding}")
 
@@ -969,7 +1362,7 @@ def _row_to_base_snapshot(row: Any) -> StagedCallBaseSnapshot:
         schema_version=int(_row_leaf(row, "schema_version")[0].item()),
         digest_version=int(_row_leaf(row, "digest_version")[0].item()),
         extras_digest_version=int(_row_leaf(row, "extras_digest_version")[0].item()),
-        rollout_id=_row_text(row, "rollout_id_utf8"),
+        capture_key=_row_text(row, "capture_key_utf8"),
         model_call_id=_row_text(row, "model_call_id_utf8"),
         parent_call_id=parent_call_id,
         mode=mode,
@@ -1084,3 +1477,22 @@ def _row_scalar_bool(row: Any, field_name: str) -> bool:
             f"shape {tuple(value.shape)}"
         )
     return bool(flattened[0].item())
+
+
+def _row_media_item_sizes(row: Any) -> MediaItemSizes:
+    """The ``(height, width)`` rows of each item one media-enabled row staged.
+
+    Item boundaries come from ``media_item_sizes``, shared with the Megatron
+    stager's slicing.
+
+    Raises:
+        ValueError: ``num_frames`` does not tile the ``imgs_sizes`` rows.
+    """
+    if not _row_scalar_bool(row, MEDIA_PRESENT_FIELD):
+        return ()
+    return media_item_sizes(
+        row[MEDIA_IMGS_SIZES_FIELD],
+        row[MEDIA_NUM_FRAMES_FIELD]
+        if _row_scalar_bool(row, MEDIA_HAS_FRAMES_FIELD)
+        else None,
+    )

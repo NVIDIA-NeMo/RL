@@ -22,10 +22,18 @@ This module provides different advantage estimation strategies:
 - GeneralizedAdvantageEstimator: Generalized Advantage Estimation (GAE) with temporal bootstrapping
 - OPDAdvantageEstimator: Multi-Teacher On-Policy Distillation (MOPD) token-level distillation advantages
 
-Every group-relative estimator (GRPO, GDPO, Reinforce++) accepts ``valid_mask``
-and must honor it: the SingleController always passes ``final_sample_mask`` as
-``valid_mask`` so token-capture placeholder rows (and sequence-logprob-error
-masked rows) do not vote in their siblings' baselines.
+Every group-relative estimator (GRPO, GDPO, Reinforce++) accepts a binary
+``valid_mask`` and must honor it. GRPO training selects this mask with
+``grpo.masked_reward_policy`` independently of the sample loss mask: ``include``
+lets every row with a nonzero dataset weight vote in the group statistics and
+the batch normalization, masked rewards too; ``exclude_infra`` (the default)
+does the same after ingestion gives infrastructure-masked rows a dataset weight
+of 0; ``exclude`` lets only rows with a nonzero loss weight vote. Token-capture placeholder rows and
+over-length prompts (dataset weight 0) never vote. Reinforce++ also
+receives a ``normalization_mask`` for its token-level statistics; the loss mask
+is unchanged.
+Forest deduplicates segments before estimation so each logical rollout contributes
+at most one reward, using the same participation rule as ordinary rollouts.
 
 Reference papers:
 - ProRLv2: https://developer.nvidia.com/blog/scaling-llm-reinforcement-learning-with-prolonged-training-using-prorl-v2/
@@ -35,19 +43,19 @@ Reference papers:
 """
 
 import math
-from typing import Annotated, Literal, Optional
+from abc import ABC, abstractmethod
+from typing import Annotated, Callable, ClassVar, Literal, Optional
 
 import torch
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     calculate_kl,
     get_gdpo_reward_component_keys,
-    masked_mean,
-    masked_var,
 )
+from nemo_rl.utils.tensor_ops import masked_mean, masked_var
 
 
 class AdvEstimatorConfig(BaseModel, extra="allow"):
@@ -56,6 +64,8 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
     # GRPO specific
     normalize_rewards: bool = True
+    # Full valid-group sample SD; only valid with use_leave_one_out_baseline=true.
+    full_group_std: Optional[bool] = None
     use_leave_one_out_baseline: bool = True
     # GDPO specific: optional per-component weights w_n for the aggregation.
     reward_weights: list[float] | None = None
@@ -68,6 +78,25 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     # OPD specific: subtract the mean advantage over every valid token in the
     # batch the estimator sees (a whole step; see OPDAdvantageEstimator).
     subtract_global_baseline: bool = False
+
+    @model_validator(mode="after")
+    def validate_full_group_std(self) -> "AdvEstimatorConfig":
+        """Reject full_group_std where it would be ignored."""
+        if self.full_group_std and self.name != "grpo":
+            raise ValueError(
+                f"adv_estimator.full_group_std is only supported for name='grpo', got {self.name!r}."
+            )
+        if self.full_group_std and not self.normalize_rewards:
+            raise ValueError(
+                "adv_estimator.full_group_std requires normalize_rewards=true; "
+                "without normalization the group std is never applied."
+            )
+        if self.full_group_std is not None and not self.use_leave_one_out_baseline:
+            raise ValueError(
+                "adv_estimator.full_group_std requires use_leave_one_out_baseline=true; "
+                "without it the std already covers the whole group."
+            )
+        return self
 
 
 class GAEConfig(BaseModel, extra="allow"):
@@ -84,7 +113,26 @@ class GAEConfig(BaseModel, extra="allow"):
     length_adaptive_alpha: float = 0.0
 
 
-class GRPOAdvantageEstimator:
+class AdvantageEstimator(ABC):
+    """Advantage computation and the batch it needs to produce consistent results."""
+
+    @property
+    @abstractmethod
+    def requires_global_batch(self) -> bool:
+        """Whether one call must contain the entire training step's batch.
+
+        True forbids streaming chunks and sharding across advantage actors.
+        False allows both, provided each prompt group and response stays intact.
+        Implementations must account for settings that enable batch statistics.
+        """
+
+    # Each estimator takes different inputs; callers know which one they hold.
+    compute_advantage: ClassVar[
+        Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]]
+    ]
+
+
+class GRPOAdvantageEstimator(AdvantageEstimator):
     """GRPO-style advantage estimator with leave-one-out baseline.
 
     Note: GRPO computes advantages over all responses for each prompt.
@@ -95,12 +143,26 @@ class GRPOAdvantageEstimator:
     ):
         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
         self.normalize_rewards = estimator_config.normalize_rewards
+        self.full_group_std = bool(estimator_config.full_group_std)
 
-    def compute_advantage(self, prompt_ids, rewards, mask, valid_mask=None, **kwargs):
+    @property
+    def requires_global_batch(self) -> bool:
+        return False
+
+    def compute_advantage(
+        self,
+        prompt_ids,
+        rewards,
+        mask,
+        valid_mask=None,
+        normalize_rows=None,
+        **kwargs,
+    ):
         """Compute GRPO advantages.
 
         Args:
-            prompt_ids: Tensor of shape [batch_size] identifying which prompt each sample belongs to.
+            prompt_ids: Row equality keys of shape [batch_size, k] identifying
+                rollout groups; GRPO callers supply explicit ids with k=1.
             rewards: Tensor of shape [batch_size] containing reward for each sample.
             mask: Response token mask of shape [batch_size, seq_len], 1 for valid response tokens, 0 for padding.
                   Used only for expanding advantages to token-level shape.
@@ -109,6 +171,10 @@ class GRPOAdvantageEstimator:
                   placeholder rows carry 0.0 (their sample_mask already excludes them
                   from the loss; excluding them here keeps siblings' baselines unbiased).
                   None keeps the legacy all-valid behavior.
+            normalize_rows: Optional bool tensor of shape [batch_size] that
+                  replaces ``normalize_rewards`` row by row: True divides that
+                  row's advantage by its group's reward std (grpo.agent_overrides).
+                  None applies ``normalize_rewards`` to every row.
             **kwargs: Additional arguments (unused).
 
         Returns:
@@ -123,21 +189,43 @@ class GRPOAdvantageEstimator:
             rewards,
             torch.ones_like(rewards) if valid_mask is None else valid_mask.float(),
             leave_one_out_baseline=self.use_leave_one_out_baseline,
+            full_group_std=self.full_group_std,
         )
         advantages = (rewards - baseline).unsqueeze(-1)
 
-        if self.normalize_rewards:
+        if normalize_rows is not None or self.normalize_rewards:
             # don't sharpen the ones with no variation
             epsilon = 1e-6
             normalize_mask = (std > 0) & ~is_trivial_distribution
+            if normalize_rows is not None:
+                normalize_rows = normalize_rows.reshape(-1).to(
+                    device=normalize_mask.device, dtype=torch.bool
+                )
+                if normalize_rows.numel() != normalize_mask.numel():
+                    raise ValueError(
+                        f"normalize_rows has {normalize_rows.numel()} rows; "
+                        f"expected {normalize_mask.numel()}"
+                    )
+                normalize_mask = normalize_mask & normalize_rows
             advantages[normalize_mask] = advantages[normalize_mask] / (
                 std.unsqueeze(-1)[normalize_mask] + epsilon
             )
 
+        if self.full_group_std:
+            valid = (
+                torch.ones_like(rewards, dtype=torch.bool)
+                if valid_mask is None
+                else valid_mask.bool()
+            )
+            advantages = torch.where(
+                (valid & (std > 0)).unsqueeze(-1),
+                advantages,
+                torch.zeros_like(advantages),
+            )
         return advantages.expand(mask.shape)
 
 
-class GDPOAdvantageEstimator:
+class GDPOAdvantageEstimator(AdvantageEstimator):
     """GDPO-style advantage estimator with leave-one-out baseline.
 
     Note: GDPO computes advantages for each reward separately over all responses for each prompt.
@@ -151,6 +239,10 @@ class GDPOAdvantageEstimator:
         # Optional per-reward weights w_n for the aggregation A = sum_n w_n * A_n
         # (paper: https://arxiv.org/abs/2601.05242). None => equal weights (all 1.0).
         self.reward_weights = estimator_config.reward_weights
+
+    @property
+    def requires_global_batch(self) -> bool:
+        return True
 
     def compute_advantage(
         self,
@@ -169,10 +261,8 @@ class GDPOAdvantageEstimator:
             repeated_batch: Batch containing named reward component keys (e.g. reward/correctness, reward/format).
             mask: Response token mask of shape [batch_size, seq_len], 1 for valid response tokens, 0 for padding.
             valid_mask: Optional tensor of shape [batch_size], 1.0 for samples whose
-                  reward components should participate in the per-prompt baseline/std.
-                  Token-capture placeholder rows carry 0.0 (their sample_mask already
-                  excludes them from the loss; excluding them here keeps siblings'
-                  baselines unbiased). None keeps the legacy all-valid behavior.
+                  reward components should participate in the per-prompt baseline/std
+                  and final batch normalization. None keeps the all-valid behavior.
             **kwargs: Additional arguments (unused).
 
         Returns:
@@ -227,20 +317,24 @@ class GDPOAdvantageEstimator:
 
             advantage_parts.append(adv_k)
 
-        advantages = sum(
-            weight * adv_k for weight, adv_k in zip(weights, advantage_parts)
-        )
-        # Normalize combined advantage to zero mean and unit std
-        adv_std = advantages.std()
+        advantages = torch.stack(
+            [weight * adv_k for weight, adv_k in zip(weights, advantage_parts)]
+        ).sum(dim=0)
+        # Use the same participants for the final normalization as for each
+        # reward component; otherwise excluded rewards still rescale valid rows.
+        if valid.sum() <= 1:
+            return torch.zeros_like(advantages).expand(mask.shape)
+        batch_mask = valid.unsqueeze(-1)
+        adv_mean = masked_mean(advantages, batch_mask)
+        adv_std = masked_var(advantages, batch_mask, mean=adv_mean).sqrt()
+        advantages = advantages - adv_mean
         if adv_std > 0:
-            advantages = (advantages - advantages.mean()) / adv_std
-        else:
-            advantages = advantages - advantages.mean()
+            advantages = advantages / adv_std
 
         return advantages.expand(mask.shape)
 
 
-class ReinforcePlusPlusAdvantageEstimator:
+class ReinforcePlusPlusAdvantageEstimator(AdvantageEstimator):
     """Reinforce++ advantage estimator with optional baseline subtraction and KL penalty in reward.
 
     Args:
@@ -256,6 +350,10 @@ class ReinforcePlusPlusAdvantageEstimator:
         self.kl_coef = loss_config.reference_policy_kl_penalty
         self.kl_type = loss_config.reference_policy_kl_type
 
+    @property
+    def requires_global_batch(self) -> bool:
+        return True
+
     def compute_advantage(
         self,
         prompt_ids,
@@ -265,6 +363,7 @@ class ReinforcePlusPlusAdvantageEstimator:
         logprobs_policy=None,
         logprobs_reference=None,
         valid_mask=None,
+        normalization_mask: torch.Tensor | None = None,
         **kwargs,
     ):
         """Compute Reinforce++ advantages with optional KL penalty.
@@ -282,10 +381,14 @@ class ReinforcePlusPlusAdvantageEstimator:
                   placeholder rows carry 0.0 (their sample_mask already excludes them from
                   the loss; excluding them here keeps siblings' baselines unbiased).
                   None keeps the legacy all-valid behavior.
+            normalization_mask: Optional token-level statistics mask of shape
+                  [batch_size, seq_len]. May include loss-masked responses, but must
+                  exclude prompt and padding tokens. None uses mask for backward
+                  compatibility. This does not change the training loss mask.
             **kwargs: Additional arguments (unused).
 
         Returns:
-            Advantages tensor of shape [batch_size, seq_len], globally normalized across valid tokens.
+            Advantages tensor of shape [batch_size, seq_len], globally normalized across participating tokens.
         """
         # minus baseline
         if self.minus_baseline:
@@ -313,18 +416,25 @@ class ReinforcePlusPlusAdvantageEstimator:
                 logprobs_reference,
                 kl_type=self.kl_type,
             )
+            # Tokens outside the filtered policy support are excluded from the
+            # actor loss; keep their -inf logprobs from poisoning the batch.
+            kl = torch.where(~torch.isneginf(logprobs_policy), kl, 0.0)
             adv = adv - self.kl_coef * kl
 
-        # global normalization across the batch
-        adv_mean = (adv * mask).sum() / mask.sum()
-        adv_var = ((adv - adv_mean).pow(2) * mask).sum() / mask.sum()
+        # Statistics participation is independent of loss participation.
+        stats_mask = mask if normalization_mask is None else normalization_mask
+        num_tokens = stats_mask.sum()
+        if num_tokens == 0:
+            return torch.zeros_like(adv)
+        adv_mean = (adv * stats_mask).sum() / num_tokens
+        adv_var = ((adv - adv_mean).pow(2) * stats_mask).sum() / num_tokens
         adv_rstd = adv_var.clamp(min=1e-8).rsqrt()
         adv = (adv - adv_mean) * adv_rstd
 
         return adv
 
 
-class RawRewardAdvantageEstimator:
+class RawRewardAdvantageEstimator(AdvantageEstimator):
     """Advantage estimator that uses the raw reward directly as the advantage.
 
     No value model, no baselines. Optionally normalizes across the batch.
@@ -332,6 +442,10 @@ class RawRewardAdvantageEstimator:
 
     def __init__(self, estimator_config: GAEConfig, loss_config: ClippedPGLossConfig):
         self.normalize_advantages = estimator_config.normalize_advantages
+
+    @property
+    def requires_global_batch(self) -> bool:
+        return self.normalize_advantages
 
     def compute_advantage(self, prompt_ids, rewards, mask, **kwargs):
         """Compute advantages as raw rewards expanded to token-level shape.
@@ -353,10 +467,11 @@ class RawRewardAdvantageEstimator:
             adv_rstd = adv_var.clamp(min=1e-8).rsqrt()
             adv = (adv - adv_mean) * adv_rstd
 
+        adv = adv.masked_fill(~mask.bool(), 0.0)
         return adv, None
 
 
-class GeneralizedAdvantageEstimator:
+class GeneralizedAdvantageEstimator(AdvantageEstimator):
     """Generalized Advantage Estimation (GAE) with temporal bootstrapping.
 
     GAE computes advantages using temporal difference (TD) and exponentially-weighted averages:
@@ -398,6 +513,10 @@ class GeneralizedAdvantageEstimator:
         self.use_kl_in_reward = loss_config.use_kl_in_reward
         self.kl_coef = loss_config.reference_policy_kl_penalty
         self.kl_type = loss_config.reference_policy_kl_type
+
+    @property
+    def requires_global_batch(self) -> bool:
+        return self.normalize_advantages
 
     def _reward_whiten(
         self,
@@ -448,6 +567,9 @@ class GeneralizedAdvantageEstimator:
             and logprobs_reference is not None
         ):
             kl = calculate_kl(logprobs_policy, logprobs_reference, self.kl_type)
+            # Tokens outside the filtered policy support are excluded from the
+            # actor loss; keep their -inf logprobs from poisoning the rewards.
+            kl = torch.where(~torch.isneginf(logprobs_policy), kl, 0.0)
             token_level_rewards = token_level_rewards - self.kl_coef * kl
 
         # Place terminal reward at the last response token (last mask=1
@@ -638,7 +760,7 @@ class GeneralizedAdvantageEstimator:
         return advantages, returns
 
 
-class OPDAdvantageEstimator:
+class OPDAdvantageEstimator(AdvantageEstimator):
     """Multi-Teacher On-Policy Distillation (MOPD) advantage estimator (arXiv:2601.02780).
 
     Computes token-level distillation advantages:
@@ -658,7 +780,8 @@ class OPDAdvantageEstimator:
     ``subtract_global_baseline`` then centers the advantage on the mean over
     every valid token passed to one ``compute_advantage`` call. That call
     covers a whole training step on ``run_grpo.py``; the SingleController
-    calls it once per streaming chunk and so requires one chunk per step.
+    requires one chunk per step and sends that complete batch to one advantage
+    actor when this baseline is enabled.
 
     The loss function should be configured with:
         disable_ppo_ratio: true               (REINFORCE, no PPO ratio)
@@ -678,6 +801,10 @@ class OPDAdvantageEstimator:
         self.proximal_teacher_alpha = estimator_config.proximal_teacher_alpha
         self.subtract_global_baseline = estimator_config.subtract_global_baseline
         self.last_metrics: dict[str, float] = {}
+
+    @property
+    def requires_global_batch(self) -> bool:
+        return self.subtract_global_baseline
 
     def compute_advantage(
         self,
@@ -720,6 +847,13 @@ class OPDAdvantageEstimator:
             )
             distill_advantages = (proximal_teacher_logprobs - prev_logprobs).detach()
 
+        # Exclude unsupported student tokens from the baseline and metrics as
+        # well as the actor signal, including when using a proximal teacher.
+        student_support = ~torch.isneginf(prev_logprobs)
+        mask = mask * student_support.to(mask.dtype)
+        teacher_student_gap = torch.where(student_support, teacher_student_gap, 0.0)
+        distill_advantages = torch.where(student_support, distill_advantages, 0.0)
+
         if self.subtract_global_baseline:
             valid_advantages = torch.masked_select(distill_advantages, mask.bool())
             if valid_advantages.numel() > 0:
@@ -748,3 +882,35 @@ class OPDAdvantageEstimator:
             "on_policy_distillation/adv_mean": adv_mean,
             "on_policy_distillation/adv_std": adv_std,
         }
+
+
+def create_advantage_estimator(
+    config: AdvEstimatorConfig | GAEConfig, loss_config: ClippedPGLossConfig
+) -> AdvantageEstimator:
+    """Create the advantage estimator selected by the algorithm configuration.
+
+    Args:
+        config: GRPO-family or PPO advantage estimator configuration.
+        loss_config: Loss settings used by estimators that include KL rewards.
+
+    Returns:
+        The configured advantage estimator.
+    """
+    if isinstance(config, GAEConfig):
+        if config.name == "gae":
+            return GeneralizedAdvantageEstimator(config, loss_config)
+        if config.name == "raw_reward":
+            return RawRewardAdvantageEstimator(config, loss_config)
+        raise ValueError(
+            f"Invalid adv_estimator name for PPO: {config.name!r}. "
+            "PPO only supports 'gae' or 'raw_reward'."
+        )
+    if config.name == "grpo":
+        return GRPOAdvantageEstimator(config, loss_config)
+    if config.name == "gdpo":
+        return GDPOAdvantageEstimator(config, loss_config)
+    if config.name == "reinforce_plus_plus":
+        return ReinforcePlusPlusAdvantageEstimator(config, loss_config)
+    if config.name == "opd":
+        return OPDAdvantageEstimator(config, loss_config)
+    raise ValueError(f"Invalid adv_estimator name: {config.name}")

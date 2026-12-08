@@ -12,21 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import errno
 import json
+import os
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, call
 
 import pytest
 
-from nemo_rl.algorithms.single_controller_utils import rollout_checkpoint
-from nemo_rl.algorithms.single_controller_utils.config import (
-    AsyncRLConfig,
-    MasterConfig,
-    RolloutCheckpointConfig,
-    TokenCaptureConfig,
-)
-from nemo_rl.algorithms.single_controller_utils.rollout_checkpoint import (
+from nemo_rl.algorithms.rollout_checkpointing import manifest as snapshot_manifest
+from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION,
     BOOTSTRAP_MANIFEST_FILENAME,
     ROLLOUT_SNAPSHOT_MANIFEST_FILENAME,
@@ -34,18 +32,31 @@ from nemo_rl.algorithms.single_controller_utils.rollout_checkpoint import (
     BootstrapCompatibilityIdentity,
     RolloutSnapshotManifest,
     bootstrap_compatibility_identity,
-    bootstrap_fingerprint,
     commit_snapshot,
     ensure_bootstrap_anchor,
     prepare_snapshot_paths,
     prune_bootstrap_snapshots,
+    published_snapshot_dirs,
     resolve_latest_snapshot,
     validate_bootstrap_anchor,
+)
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+    RolloutCheckpointConfig,
+    RolloutRecoveryConfig,
+    TokenCaptureConfig,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.models.generation.vllm.config import VllmConfig, VllmSpecificArgs
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
+
+
+def bootstrap_fingerprint(master_config: MasterConfig) -> str:
+    """The digest that decides whether a bootstrap snapshot can be reused."""
+    return bootstrap_compatibility_identity(master_config).fingerprint()
 
 
 class _DumpedConfig:
@@ -179,6 +190,8 @@ def test_bootstrap_anchor_mismatch_names_redacted_config_paths(tmp_path: Path) -
 
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     base = {
+        "env": {},
+        "reward_penalties": {},
         "policy": {
             "model_name": "model-a",
             "optimizer": {"lr": 1.0e-6},
@@ -200,6 +213,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             "control_auth_token": "secret-one",
             "control_timeout_s": 60.0,
             "enabled": True,
+            "forest": {"enabled": False},
             "num_reassembler_workers": 2,
             "on_capture_failure": "continue",
             "staging_partition": "rollout_staging",
@@ -208,8 +222,18 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             "sampler": {"name": "windowed", "max_staleness_versions": 1},
             "stall_watchdog": {"interval_s": 30},
         },
-        "checkpointing": {"checkpoint_dir": "/run/one/checkpoints"},
+        "checkpointing": CheckpointingConfig.model_construct(
+            checkpoint_dir="/run/one/checkpoints"
+        ),
         "rollout_checkpointing": {"snapshot_attempt_interval_s": 120},
+        "rollout_recovery": {
+            "target_level": "prefix",
+            "gym_prepare_timeout_s": 300.0,
+            "prefix_write_max_rows": 256,
+            "prefix_write_max_tokens": 4_194_304,
+            "prefix_writers": 1,
+            "prefix_read_max_rows": 256,
+        },
         "cluster": {"num_nodes": 2},
         "logger": LoggerConfig(log_dir="/run/one"),
     }
@@ -229,6 +253,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
         "token_capture": {
             **base["token_capture"],
             "capture_dir": "/run/two/capture",
+            "capture_dir_cleanup": False,
             "control_auth_token": "secret-two",
             "control_timeout_s": 15.0,
             "num_reassembler_workers": 8,
@@ -237,8 +262,18 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             **base["async_rl"],
             "stall_watchdog": {"interval_s": 5},
         },
-        "checkpointing": {"checkpoint_dir": "/run/two/checkpoints"},
+        "checkpointing": CheckpointingConfig.model_construct(
+            checkpoint_dir="/run/two/checkpoints"
+        ),
         "rollout_checkpointing": {"snapshot_attempt_interval_s": 300},
+        "rollout_recovery": {
+            **base["rollout_recovery"],
+            "gym_prepare_timeout_s": 900.0,
+            "prefix_write_max_rows": 64,
+            "prefix_write_max_tokens": 1_048_576,
+            "prefix_writers": 4,
+            "prefix_read_max_rows": 1,
+        },
         "cluster": {"num_nodes": 8},
         "logger": LoggerConfig(log_dir="/run/two"),
     }
@@ -350,9 +385,10 @@ def test_builtin_fingerprint_exclusions_reference_declared_config_fields() -> No
         ("policy", "generation"): _fields(VllmConfig),
         ("policy", "generation", "vllm_cfg"): _fields(VllmSpecificArgs),
         ("rollout_checkpointing",): _fields(RolloutCheckpointConfig),
+        ("rollout_recovery",): _fields(RolloutRecoveryConfig),
         ("token_capture",): _fields(TokenCaptureConfig),
     }
-    for excluded_path in rollout_checkpoint._BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS:
+    for excluded_path in snapshot_manifest._BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS:
         segments = tuple(excluded_path.split("."))
         for prefix, fields in schemas_by_prefix.items():
             if segments[: len(prefix)] != prefix or len(segments) == len(prefix):
@@ -378,7 +414,7 @@ def test_builtin_fingerprint_exclusions_reference_declared_config_fields() -> No
             "async_rl",
             {"sampler": {"name": "windowed", "max_staleness_versions": 2}},
         ),
-        ("rollout_recovery", {"default_granularity": "prompt_group"}),
+        ("rollout_recovery", {"target_level": "prompt_group"}),
     ],
 )
 def test_bootstrap_fingerprint_rejects_rollout_semantic_changes(
@@ -386,6 +422,8 @@ def test_bootstrap_fingerprint_rejects_rollout_semantic_changes(
     changed: dict[str, Any],
 ) -> None:
     base = {
+        "env": {},
+        "reward_penalties": {},
         "policy": {
             "model_name": "model-a",
             "tokenizer": {"name": "tokenizer-a"},
@@ -395,10 +433,11 @@ def test_bootstrap_fingerprint_rejects_rollout_semantic_changes(
         "grpo": {"num_generations_per_prompt": 4},
         "token_capture": {
             "enabled": True,
+            "forest": {"enabled": False},
             "mixed_weight_version_policy": "allow",
         },
         "async_rl": {"sampler": {"name": "windowed", "max_staleness_versions": 1}},
-        "rollout_recovery": {"default_granularity": "sibling"},
+        "rollout_recovery": {"target_level": "sibling"},
     }
     modified = {**base, section: {**base[section], **changed}}
 
@@ -764,6 +803,77 @@ def test_resolver_ignores_unpublished_temporary_snapshot(tmp_path):
     assert resolved.path == published
 
 
+def test_published_snapshot_dirs_lists_only_what_a_restore_could_resolve(
+    tmp_path: Path,
+) -> None:
+    """List every anchor's published snapshots, and no temporary, trash or staged one."""
+    published = [
+        tmp_path / "bootstrap" / "rollout_snapshots" / "snapshot_000001",
+        tmp_path / "step_3" / "rollout_snapshots" / "snapshot_000002",
+        tmp_path / "step_5" / "rollout_snapshots" / "snapshot_000001",
+    ]
+    unpublished = [
+        tmp_path / "step_5" / "rollout_snapshots" / "tmp_snapshot_000002",
+        tmp_path / "step_5" / "rollout_snapshots" / "trash_snapshot_000000",
+        tmp_path / "tmp_rollout_snapshot_step_6",
+    ]
+    for path in published + unpublished:
+        path.mkdir(parents=True)
+
+    assert published_snapshot_dirs(tmp_path) == sorted(published)
+    assert published_snapshot_dirs(tmp_path / "missing") == []
+
+
+@pytest.mark.parametrize("unreadable", ["checkpoint_dir", "rollout_snapshots"])
+def test_published_snapshot_dirs_raises_when_a_directory_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    """A short list would release external state a published snapshot still needs."""
+    snapshots = tmp_path / "step_1" / "rollout_snapshots"
+    (snapshots / "snapshot_000001").mkdir(parents=True)
+    failing = tmp_path if unreadable == "checkpoint_dir" else snapshots
+    scandir = os.scandir
+
+    def flaky_scandir(path):
+        if Path(path) == failing:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(snapshot_manifest.os, "scandir", flaky_scandir)
+
+    with pytest.raises(OSError, match=os.strerror(errno.EIO)):
+        published_snapshot_dirs(tmp_path)
+
+
+def test_published_snapshot_dirs_leaves_out_only_a_checkpoint_deleted_while_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoint pruning deletes old step_N directories in the background."""
+    kept = tmp_path / "step_1" / "rollout_snapshots" / "snapshot_000001"
+    kept.mkdir(parents=True)
+    (tmp_path / "step_2" / "rollout_snapshots" / "snapshot_000001").mkdir(parents=True)
+    scandir = os.scandir
+
+    class _Deleted:
+        def __init__(self, entry: os.DirEntry) -> None:
+            self.name, self.path = entry.name, entry.path
+
+        def is_dir(self) -> bool:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.path)
+
+    def scandir_deleting_step_2(path):
+        with scandir(path) as entries:
+            listed = [
+                _Deleted(entry) if entry.name == "step_2" else entry
+                for entry in entries
+            ]
+        return contextlib.nullcontext(listed)
+
+    monkeypatch.setattr(snapshot_manifest.os, "scandir", scandir_deleting_step_2)
+
+    assert published_snapshot_dirs(tmp_path) == [kept]
+
+
 def test_resolver_fails_when_no_committed_snapshot_matches_anchor(tmp_path):
     anchor = _ensure_test_bootstrap_anchor(tmp_path)
     _commit_snapshot(
@@ -815,8 +925,8 @@ def test_commit_snapshot_flushes_payload_before_publication(tmp_path, monkeypatc
     (tmp_snapshot / "payload").write_text("payload")
     fsync_tree = Mock()
     fsync_directory = Mock()
-    monkeypatch.setattr(rollout_checkpoint, "_fsync_tree", fsync_tree)
-    monkeypatch.setattr(rollout_checkpoint, "_fsync_directory", fsync_directory)
+    monkeypatch.setattr(snapshot_manifest, "_fsync_tree", fsync_tree)
+    monkeypatch.setattr(snapshot_manifest, "_fsync_directory", fsync_directory)
 
     commit_snapshot(tmp_snapshot, final_snapshot, keep_latest_k=1)
 
@@ -873,7 +983,7 @@ def test_commit_snapshot_removes_stale_snapshot_from_live_namespace_before_delet
     (third_tmp / ROLLOUT_SNAPSHOT_MANIFEST_FILENAME).write_text(
         json.dumps(manifest.to_dict())
     )
-    real_rmtree = rollout_checkpoint.shutil.rmtree
+    real_rmtree = snapshot_manifest.shutil.rmtree
 
     def fail_trash_delete(path: Path) -> None:
         path = Path(path)
@@ -881,7 +991,7 @@ def test_commit_snapshot_removes_stale_snapshot_from_live_namespace_before_delet
             raise OSError("simulated delete failure")
         real_rmtree(path)
 
-    monkeypatch.setattr(rollout_checkpoint.shutil, "rmtree", fail_trash_delete)
+    monkeypatch.setattr(snapshot_manifest.shutil, "rmtree", fail_trash_delete)
 
     with pytest.raises(OSError, match="simulated delete failure"):
         commit_snapshot(third_tmp, third, keep_latest_k=2)
@@ -901,7 +1011,7 @@ def test_commit_snapshot_removes_stale_snapshot_from_live_namespace_before_delet
 
 def test_prepare_snapshot_paths_sweeps_interrupted_snapshot_garbage(tmp_path):
     anchor = _ensure_test_bootstrap_anchor(tmp_path)
-    root = anchor / rollout_checkpoint.ROLLOUT_SNAPSHOTS_DIRNAME
+    root = anchor / snapshot_manifest.ROLLOUT_SNAPSHOTS_DIRNAME
     stale_tmp = root / "tmp_snapshot_000001"
     stale_trash = root / "trash_snapshot_000002"
     stale_tmp.mkdir(parents=True)
@@ -948,4 +1058,178 @@ def test_manifest_rejects_dispatch_index_below_initial_state():
     }
 
     with pytest.raises(ValueError, match="sampler_dispatch_index.*at least -1"):
+        RolloutSnapshotManifest.from_mapping(raw)
+
+
+def test_capture_bootstrap_uses_semantic_reward_settings(tmp_path: Path) -> None:
+    base = {
+        "token_capture": {"enabled": True, "forest": {"enabled": False}},
+        "reward_penalties": {
+            "penalize_unwanted_tokens": True,
+            "token_ids": {"unwanted": [42, 7, 42]},
+        },
+        "grpo": {
+            "length_penalty": {
+                "verbose": False,
+                "default": {"group_total_length_penalty_coeff": 0.2},
+            }
+        },
+        "env": {
+            "nemo_gym": {"effort_levels": {"low_weight": 1, "low_string": "budget"}}
+        },
+    }
+    identity = bootstrap_compatibility_identity(
+        cast(Any, _DumpedConfig(deepcopy(base)))
+    )
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=identity)
+    equivalent = deepcopy(base)
+    equivalent["reward_penalties"]["experiment_note"] = "retry"
+    equivalent["reward_penalties"]["token_ids"] = {
+        "unwanted": [7, 42],
+        "note": "unused",
+    }
+    equivalent["env"]["nemo_gym"]["effort_levels"].update(
+        low_ub=64000, low_penalty=1, note="unused"
+    )
+    # A verbose-only length-penalty change is a logging switch, not a reward rule.
+    equivalent["grpo"]["length_penalty"]["verbose"] = True
+    validate_bootstrap_anchor(
+        anchor,
+        identity=bootstrap_compatibility_identity(cast(Any, _DumpedConfig(equivalent))),
+    )
+    changed = deepcopy(base)
+    changed["env"]["nemo_gym"]["effort_levels"]["low_weight"] = 2
+    with pytest.raises(ValueError, match="low_weight"):
+        validate_bootstrap_anchor(
+            anchor,
+            identity=bootstrap_compatibility_identity(
+                cast(Any, _DumpedConfig(changed))
+            ),
+        )
+    # A real length-penalty rule change must still reject the restart.
+    changed_length = deepcopy(base)
+    changed_length["grpo"]["length_penalty"]["default"][
+        "group_total_length_penalty_coeff"
+    ] = 0.3
+    with pytest.raises(ValueError):
+        validate_bootstrap_anchor(
+            anchor,
+            identity=bootstrap_compatibility_identity(
+                cast(Any, _DumpedConfig(changed_length))
+            ),
+        )
+
+
+def test_capture_bootstrap_normalizes_disabled_effort() -> None:
+    base = {
+        "token_capture": {"enabled": True, "forest": {"enabled": False}},
+        "reward_penalties": {},
+        "env": {},
+    }
+    changed = {
+        **base,
+        "env": {
+            "nemo_gym": {"effort_levels": {"low_weight": 0, "low_string": "unused"}}
+        },
+    }
+    assert bootstrap_fingerprint(
+        cast(Any, _DumpedConfig(base))
+    ) == bootstrap_fingerprint(cast(Any, _DumpedConfig(changed)))
+
+
+@pytest.mark.parametrize("token_penalty", [False, True])
+def test_capture_bootstrap_compares_forest_penalty_scope_only_with_token_penalty(
+    token_penalty: bool,
+) -> None:
+    def fingerprint(scope: str) -> str:
+        return bootstrap_fingerprint(
+            cast(
+                Any,
+                _DumpedConfig(
+                    {
+                        "token_capture": {
+                            "enabled": True,
+                            "forest": {"enabled": True, "penalty_scope": scope},
+                        },
+                        "reward_penalties": {
+                            "penalize_unwanted_tokens": token_penalty,
+                            "token_ids": {"unwanted": [7]},
+                        },
+                        "env": {},
+                    }
+                ),
+            )
+        )
+
+    assert (
+        fingerprint("scored_segment") != fingerprint("all_segments")
+    ) is token_penalty
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_old_forest_bootstrap_anchor_checks_rewritten_history(
+    tmp_path: Path, enabled: bool
+) -> None:
+    original = {
+        "token_capture": {
+            "enabled": True,
+            "forest": {"enabled": True, "penalty_scope": "scored_segment"},
+        },
+        "reward_penalties": {},
+        "env": {},
+    }
+    anchor = ensure_bootstrap_anchor(
+        tmp_path,
+        identity=bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig(deepcopy(original)))
+        ),
+    )
+    manifest_path = anchor / BOOTSTRAP_MANIFEST_FILENAME
+    saved = manifest_path.read_bytes()
+    resumed = deepcopy(original)
+    resumed["token_capture"]["forest"]["invalidate_rewritten_history"] = enabled
+    identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
+    if enabled:
+        with pytest.raises(ValueError, match="invalidate_rewritten_history"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+    assert manifest_path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("counter", [None, 0, 123])
+def test_manifest_round_trips_optional_gym_counter(counter: int | None) -> None:
+    manifest = RolloutSnapshotManifest(
+        schema_version=ROLLOUT_SNAPSHOT_SCHEMA_VERSION,
+        base_train_step=0,
+        trainer_version=0,
+        current_epoch=0,
+        sampler_dispatch_index=-1,
+        mutation_version=0,
+        rolled_back_train_group_count=0,
+        bootstrap_fingerprint="fingerprint-v1",
+        next_nemo_gym_task_index=counter,
+    )
+    raw = manifest.to_dict()
+    assert RolloutSnapshotManifest.from_mapping(raw) == manifest
+    raw.pop("next_nemo_gym_task_index")
+    assert RolloutSnapshotManifest.from_mapping(raw).next_nemo_gym_task_index is None
+
+
+@pytest.mark.parametrize("counter", [-1, True, 1.5, "1"])
+def test_manifest_rejects_invalid_gym_counter(counter: object) -> None:
+    raw = {
+        "schema_version": ROLLOUT_SNAPSHOT_SCHEMA_VERSION,
+        "base_train_step": 0,
+        "trainer_version": 0,
+        "current_epoch": 0,
+        "sampler_dispatch_index": -1,
+        "mutation_version": 0,
+        "rolled_back_train_group_count": 0,
+        "bootstrap_fingerprint": "fingerprint-v1",
+        "next_nemo_gym_task_index": counter,
+    }
+    with pytest.raises(
+        ValueError, match="next_nemo_gym_task_index.*non-negative integer"
+    ):
         RolloutSnapshotManifest.from_mapping(raw)

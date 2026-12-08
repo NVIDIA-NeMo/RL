@@ -14,6 +14,7 @@
 
 import asyncio
 import gc
+import itertools
 import json
 import tempfile
 from copy import deepcopy
@@ -27,6 +28,7 @@ from PIL import Image
 from transformers import AutoTokenizer
 
 import nemo_rl.experience.rollouts as rollouts_mod
+from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.data.collate_fn import rl_collate_fn
 from nemo_rl.data.datasets.response_datasets import NemoGymDataset
 from nemo_rl.data.interfaces import DatumSpec
@@ -34,6 +36,7 @@ from nemo_rl.data.llm_message_utils import batched_message_log_to_flat_message
 from nemo_rl.data.multimodal_utils import (
     PackedTensor,
     attach_image_model_inputs_to_message,
+    attach_processor_media_token_validity_mask,
     image_to_data_url,
 )
 from nemo_rl.data.processors import nemo_gym_data_processor
@@ -45,12 +48,18 @@ from nemo_rl.environments.games.sliding_puzzle import (
     SlidingPuzzleGameLogic,
     SlidingPuzzleMetadata,
 )
+from nemo_rl.environments.gym_checkpoint_adapter import GymCheckpointInstance
 from nemo_rl.environments.interfaces import EnvironmentReturn
 from nemo_rl.environments.nemo_gym import NemoGymShardSet
+from nemo_rl.environments.nemo_gym_multi_harness import MultiHarnessRoutes
+from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
+    NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
+    NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
+    NEMO_GYM_TASK_INDEX_KEY,
 )
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.rollout_manager import (
@@ -63,6 +72,7 @@ from nemo_rl.experience.rollouts import (
     _reattach_original_multimodal_payloads,
     async_generate_response_for_sample_turn,
     generate_responses_async,
+    nemo_gym_rollout_hit_max_tokens,
     run_async_multi_turn_rollout,
     run_async_multi_turn_rollout_groups,
     run_async_nemo_gym_rollout,
@@ -113,8 +123,16 @@ def _initial_gym_image_batch() -> BatchedDataDict:
     )
 
 
-def test_attach_initial_nemo_gym_image_payloads_attaches_once(monkeypatch):
+@pytest.mark.parametrize("materialized", [False, True], ids=["flat", "materialized"])
+def test_attach_initial_nemo_gym_image_payloads_attaches_once(
+    monkeypatch, materialized
+):
     batch = _initial_gym_image_batch()
+    if materialized:
+        batch["extra_env_info"][0] = {
+            "task_id": {"taskset": "vision:train", "task_id": "image-1"},
+            "task_input": batch["extra_env_info"][0],
+        }
     attached = PackedTensor(torch.ones(1, 3, 2, 3), dim_to_pack=0)
 
     class _Processor:
@@ -178,6 +196,10 @@ def test_attach_image_model_inputs_keeps_rollout_tokens_and_packs_media():
     class _TextTokenizer:
         model_input_names = ["input_ids"]
 
+        def convert_tokens_to_ids(self, token):
+            assert token == "<image>"
+            return 8
+
     class _Processor:
         image_token = "<image>"
         image_processor = _ImageProcessor()
@@ -208,6 +230,9 @@ def test_attach_image_model_inputs_keeps_rollout_tokens_and_packs_media():
     # token_ids remain authoritative.
     assert message["token_ids"] is rollout_tokens
     assert "input_ids" not in message
+    torch.testing.assert_close(
+        message["media_token_validity_mask"], torch.tensor([False, True, False])
+    )
 
 
 def test_attach_image_model_inputs_is_a_noop_without_images_or_processor():
@@ -221,15 +246,77 @@ def test_attach_image_model_inputs_is_a_noop_without_images_or_processor():
     assert set(message) == {"role", "content", "token_ids"}
 
 
+def test_reattach_preserves_rollout_matched_media_marker():
+    """Media the Gym actor attached rollout-matched must not be overwritten.
+
+    Provenance is the explicit marker, not key presence: an unmarked
+    placeholder value is still replaced (see the neighboring test), while a
+    marked turn keeps its actor-attached tensors and the marker is consumed.
+    """
+    from nemo_rl.data.multimodal_utils import ROLLOUT_MATCHED_MEDIA_KEY
+
+    static_image = PackedTensor(torch.tensor([[1.0]]), dim_to_pack=0)
+    rollout_matched = PackedTensor(torch.tensor([[9.0]]), dim_to_pack=0)
+    original_logs = [
+        [
+            {"role": "user", "content": "first", "pixel_values": static_image},
+        ]
+    ]
+    results = [
+        {
+            "_initial_multimodal_data_omitted": True,
+            "input_message_log": [
+                {"role": "user", "content": "first"},
+            ],
+            "message_log": [
+                {
+                    "role": "user",
+                    "content": "first",
+                    "pixel_values": rollout_matched,
+                    ROLLOUT_MATCHED_MEDIA_KEY: True,
+                },
+            ],
+        }
+    ]
+
+    _reattach_original_multimodal_payloads(results, original_logs)
+
+    marked_user = results[0]["message_log"][0]
+    assert marked_user["pixel_values"] is rollout_matched
+    assert ROLLOUT_MATCHED_MEDIA_KEY not in marked_user
+    # The unmarked representation is still restored from the static source.
+    assert results[0]["input_message_log"][0]["pixel_values"] is static_image
+
+
+def test_processor_media_mask_rejects_unknown_token_fallback():
+    tokenizer = SimpleNamespace(
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda _token: 0,
+    )
+    processor = SimpleNamespace(image_token="<image>", tokenizer=tokenizer)
+    message = {
+        "role": "user",
+        "content": "",
+        "token_ids": torch.tensor([0, 7]),
+    }
+
+    attach_processor_media_token_validity_mask(message, processor)
+
+    assert "media_token_validity_mask" not in message
+
+
 def test_reattach_original_multimodal_payloads_is_media_only_and_turn_aligned():
     first_image = PackedTensor(torch.tensor([[1.0]]), dim_to_pack=0)
     second_image = PackedTensor(torch.tensor([[2.0]]), dim_to_pack=0)
+    first_media_mask = torch.tensor([False, True])
     original_logs = [
         [
             {
                 "role": "user",
                 "content": "first",
+                "token_ids": torch.tensor([1, 7]),
                 "pixel_values": first_image,
+                "media_token_validity_mask": first_media_mask,
                 "request_metadata": {"must_not": "reattach"},
             },
             {"role": "assistant", "content": "answer"},
@@ -245,18 +332,28 @@ def test_reattach_original_multimodal_payloads_is_media_only_and_turn_aligned():
         {
             "_initial_multimodal_data_omitted": True,
             "input_message_log": [
-                {"role": "user", "content": "first"},
-                {"role": "user", "content": "second"},
+                {
+                    "role": "user",
+                    "content": "first",
+                    "token_ids": torch.tensor([7, 2, 7]),
+                },
+                {"role": "user", "content": "second", "token_ids": torch.tensor([3])},
             ],
             "message_log": [
                 {"role": "system", "content": "system"},
                 {
                     "role": "user",
                     "content": "first",
+                    "token_ids": torch.tensor([7, 2, 7]),
                     "pixel_values": "remote placeholder",
                 },
-                {"role": "assistant", "content": "answer"},
-                {"role": "user", "content": "second"},
+                {
+                    "role": "assistant",
+                    "content": "answer",
+                    "token_ids": torch.tensor([7]),
+                    "generation_logprobs": torch.tensor([0.1]),
+                },
+                {"role": "user", "content": "second", "token_ids": torch.tensor([3])},
             ],
         }
     ]
@@ -268,9 +365,44 @@ def test_reattach_original_multimodal_payloads_is_media_only_and_turn_aligned():
             message for message in results[0][log_key] if message["role"] == "user"
         ]
         assert user_messages[0]["pixel_values"] is first_image
+        torch.testing.assert_close(
+            user_messages[0]["media_token_validity_mask"],
+            torch.tensor([True, False, True]),
+        )
+        assert user_messages[0]["media_token_validity_mask"] is not first_media_mask
         assert user_messages[1]["pixel_values"] is second_image
         assert user_messages[1]["vllm_multi_modal_data"] == {"video": "video.mp4"}
         assert "request_metadata" not in user_messages[0]
+    generated_assistant = results[0]["message_log"][2]
+    assert generated_assistant["role"] == "assistant"
+    assert "media_token_validity_mask" not in generated_assistant
+
+
+@pytest.mark.parametrize("has_target_mask", [True, False])
+def test_reattach_keeps_target_mask_when_source_is_untokenized(has_target_mask):
+    """Deduplicated generic Gym prompts carry an empty mask on empty token_ids."""
+    image = PackedTensor(torch.tensor([[1.0]]), dim_to_pack=0)
+    target_mask = torch.tensor([False, True, False])
+    target = {"role": "user", "content": "", "token_ids": torch.tensor([7, 8, 9])}
+    if has_target_mask:
+        target["media_token_validity_mask"] = target_mask
+    source = {
+        "role": "user",
+        "content": "",
+        "token_ids": torch.tensor([], dtype=torch.long),
+        "media_token_validity_mask": torch.tensor([], dtype=torch.bool),
+        "pixel_values": image,
+    }
+    results = [{"_initial_multimodal_data_omitted": True, "message_log": [target]}]
+
+    _reattach_original_multimodal_payloads(results, [[source]])
+
+    assert target["pixel_values"] is image
+    if has_target_mask:
+        assert target["media_token_validity_mask"] is target_mask
+    else:
+        # Left to the GRPO fallback, which derives the mask from attached media.
+        assert "media_token_validity_mask" not in target
 
 
 @pytest.mark.parametrize("omission_marker", [False, None])
@@ -608,9 +740,10 @@ class _CapturingSyncVllmGeneration:
             {
                 "input_ids": data["input_ids"].clone(),
                 "input_lengths": data["input_lengths"].clone(),
-                "vllm_content": list(data["vllm_content"]),
-                "vllm_multi_modal_data": data["vllm_multi_modal_data"],
+                "vllm_content": list(data.get("vllm_content", [])),
+                "vllm_multi_modal_data": data.get("vllm_multi_modal_data"),
                 "has_policy_media": "pixel_values" in data,
+                "max_new_tokens_for_sample": data.get("max_new_tokens_for_sample"),
             }
         )
         input_lengths = data["input_lengths"].to(dtype=torch.long)
@@ -791,6 +924,7 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
         *,
         sample_multimodal_data=None,
         deduplicate_multimodal_data=False,
+        sample_extra_env_info=None,
     ):
         calls.append(
             {
@@ -871,9 +1005,87 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
     assert [call["dedup"] for call in calls] == [deduplicate_multimodal_data] * 2
 
 
-class _DummyDynamoGeneration(_DummySGLangGeneration):
-    def __init__(self):
-        self.cfg = {"backend": "dynamo"}
+def _run_capped_async_rollout(monkeypatch, generation):
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards",
+        lambda batch, task_to_env: EnvironmentReturn(
+            observations=[{"role": "user", "content": "done"}],
+            metadata=[{"max_new_tokens_for_sample": 4}],
+            next_stop_strings=[None],
+            rewards=torch.tensor([0.0]),
+            terminateds=torch.tensor([True]),
+            answers=[None],
+        ),
+    )
+    run_async_multi_turn_rollout(
+        policy_generation=generation,
+        input_batch=BatchedDataDict(
+            {
+                "message_log": [
+                    [{"role": "user", "content": "", "token_ids": torch.tensor([1])}]
+                ],
+                "extra_env_info": [{"max_new_tokens_for_sample": 4}],
+                "task_name": ["capped"],
+                "stop_strings": [None],
+                "idx": [0],
+            }
+        ),
+        tokenizer=_DummyTokenizer(),
+        task_to_env={},
+        max_seq_len=32,
+        max_rollout_turns=1,
+    )
+
+
+def test_async_rollout_forwards_output_caps_to_vllm(monkeypatch):
+    generation = _CapturingAsyncVllmGeneration()
+    _run_capped_async_rollout(monkeypatch, generation)
+    assert generation.generation_input["max_new_tokens_for_sample"] == [4]
+
+
+def test_sync_rollout_forwards_output_caps_to_vllm(monkeypatch):
+    generation = _CapturingSyncVllmGeneration()
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards",
+        lambda batch, task_to_env: EnvironmentReturn(
+            observations=[{"role": "user", "content": "done"}] * 2,
+            metadata=[None, None],
+            next_stop_strings=[None, None],
+            rewards=torch.zeros(2),
+            terminateds=torch.tensor([True, True]),
+            answers=[None, None],
+        ),
+    )
+    run_multi_turn_rollout(
+        policy_generation=generation,
+        input_batch=BatchedDataDict(
+            {
+                "message_log": [
+                    [{"role": "user", "content": "", "token_ids": torch.tensor([1])}]
+                    for _ in range(2)
+                ],
+                "extra_env_info": [{"max_new_tokens_for_sample": 4}, {}],
+                "task_name": ["capped", "uncapped"],
+                "stop_strings": [None, None],
+                "idx": [0, 1],
+            }
+        ),
+        tokenizer=_DummyTokenizer(),
+        task_to_env={},
+        max_seq_len=32,
+        max_rollout_turns=1,
+    )
+    assert [call["max_new_tokens_for_sample"] for call in generation.calls] == [
+        [4, None]
+    ]
+
+
+def test_async_rollout_rejects_output_caps_on_non_vllm_backends(monkeypatch):
+    generation = _CapturingAsyncVllmGeneration()
+    generation.cfg = {"backend": "megatron"}
+    with pytest.raises(ValueError, match="only supported by the vLLM"):
+        _run_capped_async_rollout(monkeypatch, generation)
+    assert generation.generation_input is None
 
 
 def test_generate_responses_async_requires_sglang_opt_in():
@@ -909,30 +1121,6 @@ def test_generate_responses_async_allows_sglang_opt_in():
     updated_batch, generated_ids, gen_metrics = asyncio.run(
         generate_responses_async(
             _DummySGLangGeneration(use_async_rollouts=True),
-            generation_input_data,
-            batch,
-            _DummyTokenizer(),
-            input_lengths=generation_input_data["input_lengths"],
-        )
-    )
-
-    assert updated_batch["message_log"][0][-1]["content"] == "ok"
-    assert generated_ids[0].tolist() == [2]
-    assert gen_metrics["total_generated_tokens"] == 1
-
-
-def test_generate_responses_async_allows_dynamo():
-    generation_input_data = BatchedDataDict(
-        {
-            "input_ids": torch.tensor([[1]]),
-            "input_lengths": torch.tensor([1], dtype=torch.long),
-        }
-    )
-    batch = BatchedDataDict({"message_log": [[]]})
-
-    updated_batch, generated_ids, gen_metrics = asyncio.run(
-        generate_responses_async(
-            _DummyDynamoGeneration(),
             generation_input_data,
             batch,
             _DummyTokenizer(),
@@ -1790,7 +1978,10 @@ def test_native_rollout_groups_match_whole_batch(monkeypatch):
     )
 
 
-def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(monkeypatch):
+@pytest.mark.parametrize("skip_token_capture", [False, True])
+def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(
+    monkeypatch, skip_token_capture
+):
     """Prompt groups are yielded in completion order using async iteration."""
 
     clock = {"now": 0.0}
@@ -1932,6 +2123,7 @@ def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(monkeypatch):
 
     def _postprocess_group(**kwargs):
         assert kwargs["log_full_result_tables"] is False
+        assert kwargs["policy_failure_kinds"] == frozenset({"agent_timeout"})
         assert all(
             row["agent_ref"] == {"name": "agent"} for row in kwargs["nemo_gym_rows"]
         )
@@ -2000,8 +2192,10 @@ def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(monkeypatch):
             },
             num_generations=2,
             log_full_result_tables=False,
+            policy_failure_kinds=frozenset({"agent_timeout"}),
             deduplicate_multimodal_data=True,
             debug_payload_metrics=True,
+            skip_token_capture=skip_token_capture,
         ):
             results.append(result)
             if len(results) == 1:
@@ -2018,6 +2212,10 @@ def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(monkeypatch):
     assert boundary == "nemo_gym_request"
     assert enabled is True
     assert ray_arguments[0] is rows
+    # The rows that reach the actor carry the mark only when the caller skips capture.
+    assert [row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) for row in rows] == (
+        [True] * 4 if skip_token_capture else [None] * 4
+    )
     # (rows, timer_prefix, deduplicate_multimodal_data) -- the tokenizer is no longer
     # among the arguments crossing to the actor, which is the point of set_tokenizer.
     assert ray_arguments[2:] == (True,)
@@ -2037,11 +2235,20 @@ def test_run_async_nemo_gym_rollout_streams_complete_prompt_groups(monkeypatch):
     assert rollout_results[-1].rollout_metrics["timing/rollout/total"] == 4.0
 
 
-def test_nemo_gym_stream_accumulator_validates_rows_and_completion():
+@pytest.mark.parametrize("materialized", [False, True])
+def test_nemo_gym_stream_accumulator_validates_rows_and_completion(materialized):
     rows = [
         {"task_source": "workplace_assistant"},
         {"task_source": "workplace_assistant"},
     ]
+    if materialized:
+        rows = [
+            {
+                "task_id": {"taskset": "workplace:train", "task_id": "first"},
+                "task_input": {},
+            }
+            for _ in rows
+        ]
     accumulator = rollouts_mod._NemoGymStreamAccumulator(
         rows=rows,
         num_generations=2,
@@ -2052,6 +2259,8 @@ def test_nemo_gym_stream_accumulator_validates_rows_and_completion():
         "type": "responses_api_agents",
         "name": "workplace_assistant_simple_agent",
     }
+    if materialized:
+        resolved_agent_ref = None
     assert accumulator.add(0, {"row": 0}, resolved_agent_ref=resolved_agent_ref) is None
     with pytest.raises(ValueError, match="duplicate row index 0"):
         accumulator.add(0, {"row": 0}, resolved_agent_ref=resolved_agent_ref)
@@ -2073,31 +2282,91 @@ def test_nemo_gym_stream_accumulator_validates_rows_and_completion():
         ).add(2, {"row": 2}, resolved_agent_ref=resolved_agent_ref)
 
 
-def test_nemo_gym_stream_accumulator_rejects_mixed_agent_group():
+@pytest.mark.parametrize("materialized", [False, True])
+def test_nemo_gym_stream_accumulator_rejects_mixed_agent_group(materialized):
+    rows = [{"task_source": "task"}, {"task_source": "task"}]
+    references = [{"name": "agent-a"}, {"name": "agent-b"}]
+    if materialized:
+        rows = [
+            {"task_id": {"taskset": name, "task_id": "first"}, "task_input": {}}
+            for name in ("taskset-a", "taskset-b")
+        ]
+        references = [None, None]
     accumulator = rollouts_mod._NemoGymStreamAccumulator(
-        rows=[
-            {"task_source": "task"},
-            {"task_source": "task"},
-        ],
+        rows=rows,
         num_generations=2,
         allow_mixed_agents=False,
     )
 
-    assert (
-        accumulator.add(0, {"row": 0}, resolved_agent_ref={"name": "agent-a"}) is None
-    )
-    with pytest.raises(ValueError, match="one NeMo-Gym agent"):
-        accumulator.add(1, {"row": 1}, resolved_agent_ref={"name": "agent-b"})
+    assert accumulator.add(0, {"row": 0}, resolved_agent_ref=references[0]) is None
+    with pytest.raises(ValueError, match="one NeMo-Gym attribution key"):
+        accumulator.add(1, {"row": 1}, resolved_agent_ref=references[1])
+
+
+def test_group_reward_diagnostics_reports_ties_and_skips_incomplete_scores():
+    results = [
+        {
+            "full_result": {
+                "reward": reward,
+                "reward_score_raw": raw_score,
+                "reward_overall_score_raw": reward if index < 2 else None,
+            }
+        }
+        for index, (reward, raw_score) in enumerate(
+            ((1.0, 2.0), (1.0, 2.0), (2.0, 4.0))
+        )
+    ]
+
+    metrics = rollouts_mod._group_reward_diagnostics(results)
+    assert metrics["zero_advantage_group_pct"] == 0.0
+    assert metrics["total_reward/std_in_group"] == pytest.approx(1 / 3**0.5)
+    assert metrics["reward_score_raw/std_in_group"] == pytest.approx(2 / 3**0.5)
+    assert metrics["reward_score_raw/pairwise_tie_pct"] == pytest.approx(100 / 3)
+    assert not any(key.startswith("reward_overall_score_raw/") for key in metrics)
+
+
+def test_sync_group_reward_diagnostics_preserve_prompt_boundaries():
+    results = [
+        {
+            "full_result": {
+                "reward": reward,
+                "reward_score_raw": reward,
+                "reward_overall_score_raw": reward,
+            }
+        }
+        for reward in (1.0, 1.0, 2.0, 2.0)
+    ]
+    metrics = rollouts_mod._group_reward_diagnostics(results, group_size=2)
+    assert metrics["zero_advantage_group_pct"] == 100.0
+    assert metrics["total_reward/std_in_group/mean"] == 0.0
+    assert metrics["reward_score_raw/all_equal_in_group_pct"] == 100.0
+    assert metrics["reward_score_raw/pairwise_tie_pct"] == 100.0
 
 
 @pytest.mark.parametrize("log_full_result_tables", [False, True])
-def test_postprocess_nemo_gym_group_returns_task_index(log_full_result_tables):
+@pytest.mark.parametrize("length_penalty_enabled", [False, True])
+@pytest.mark.parametrize(
+    "token_counts, counts_valid",
+    [
+        ((1, 1), True),
+        (None, False),
+        ((None, 1), False),
+        ((1, None), False),
+        (("invalid", 1), False),
+        ((True, 1), False),
+        ((-1, 1), False),
+    ],
+)
+def test_postprocess_nemo_gym_group_returns_task_index(
+    log_full_result_tables, length_penalty_enabled, token_counts, counts_valid
+):
     rows = [
         {"agent_ref": {"name": "agent"}, "_ng_task_index": 42},
         {"agent_ref": {"name": "agent"}, "_ng_task_index": 42},
     ]
     results = []
-    for reward in (1.0, 2.0):
+    rewards = (1.0, 1.0) if length_penalty_enabled else (1.0, 2.0)
+    for result_index, reward in enumerate(rewards):
         input_message = {
             "role": "user",
             "content": "prompt",
@@ -2115,7 +2384,152 @@ def test_postprocess_nemo_gym_group_returns_task_index(log_full_result_tables):
                         "generation_logprobs": torch.tensor([-0.1]),
                     },
                 ],
-                "full_result": {"reward": reward},
+                "reasoning_token_count": result_index,
+                "response_token_count": 1,
+                "token_extraction_valid": True,
+                "full_result": {
+                    "reward": reward,
+                    "reward_score_raw": reward,
+                    "reward_rubric_aggregate_valid": reward
+                    if result_index == 0
+                    else None,
+                    "reward_overall_score_raw": reward,
+                    "reward_overall_score": reward + 0.1,
+                    "reward_length_adjustment": 0.1,
+                    "genrm_parse_failure_rate_per_group": 0.0,
+                    "genrm_rubric_parse_failure_rate_per_group": 0.5,
+                    "response": {
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [
+                                    {"text": "a" if result_index == 0 else "aaa"}
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+
+    # Keep the first row's measured zero; vary only the second row's diagnostics.
+    for key in ("reasoning_token_count", "response_token_count"):
+        results[1].pop(key)
+    if token_counts is not None:
+        results[1]["reasoning_token_count"], results[1]["response_token_count"] = (
+            token_counts
+        )
+
+    rollout_result = rollouts_mod._postprocess_single_nemo_gym_group(
+        nemo_gym_rows=rows,
+        results=results,
+        timer=rollouts_mod.Timer(),
+        timer_prefix="timing/rollout",
+        policy_generation=type(
+            "_PolicyGeneration",
+            (),
+            {"cfg": {"vllm_cfg": {"max_model_len": 128}}},
+        )(),
+        input_batch=BatchedDataDict({"loss_multiplier": torch.ones(2)}),
+        tokenizer=type("_Tokenizer", (), {"pad_token_id": 0})(),
+        log_full_result_tables=log_full_result_tables,
+        length_penalty_config={
+            "default": {
+                "group_total_length_penalty_coeff": 0.1,
+                "length_type": "chars",
+            }
+        }
+        if length_penalty_enabled
+        else None,
+    )
+
+    assert rollout_result.task_index == 42
+    expected_rewards = [1.05, 0.95] if length_penalty_enabled else [1.0, 2.0]
+    assert rollout_result.final_batch["total_reward"].tolist() == pytest.approx(
+        expected_rewards
+    )
+    assert rollout_result.rollout_metrics["total_reward/std_in_group"] == pytest.approx(
+        0.1 / 2**0.5 if length_penalty_enabled else 1 / 2**0.5
+    )
+    assert rollout_result.rollout_metrics["reward_score_raw/mean"] == sum(rewards) / 2
+    assert rollout_result.rollout_metrics["reward_rubric_aggregate_valid/mean"] == 1.0
+    assert "reward_rubric_mean_clean/mean" not in rollout_result.rollout_metrics
+    assert "genrm_api_error_rate_per_group/mean" not in rollout_result.rollout_metrics
+    assert rollout_result.rollout_metrics["zero_advantage_group_pct"] == 0.0
+    assert rollout_result.rollout_metrics["reasoning_tokens_per_sample/mean"] == (
+        0.5 if counts_valid else 0.0
+    )
+    assert rollout_result.rollout_metrics["response_tokens_per_sample/mean"] == 1.0
+    assert rollout_result.rollout_metrics[
+        "reasoning_response_token_extraction_failure_rate"
+    ] == (0.0 if counts_valid else 0.5)
+    assert (
+        rollout_result.rollout_metrics["reward_overall_score_raw/mean"]
+        == sum(rewards) / 2
+    )
+    assert rollout_result.rollout_metrics["reward_length_adjustment/mean"] == 0.1
+    assert (
+        "agent/full_result" in rollout_result.rollout_metrics
+    ) is log_full_result_tables
+    assert rollout_result.rollout_metrics["agent/truncation_rate"] == 0.0
+
+
+@pytest.mark.parametrize("log_full_result_tables", [False, True])
+@pytest.mark.parametrize(
+    "row_format", ["flat", "materialized_flat_metadata", "materialized_task_data"]
+)
+def test_postprocess_nemo_gym_group_reads_profile_metadata_from_task_rows(
+    log_full_result_tables: bool, row_format: str
+) -> None:
+    rows = []
+    for _ in range(2):
+        task_input = {
+            "responses_create_params": {
+                "input": [{"role": "user", "content": "prompt"}]
+            }
+        }
+        profile_metadata = {
+            "profiled_rewards": [1.0, 1.0],
+            "profiled_output_lengths": [2, 2],
+            "profile_band": {"total": {"a": 2, "b": 6, "f": 0.5}},
+        }
+        if row_format == "materialized_task_data":
+            task_input["task_data"] = profile_metadata
+        else:
+            task_input.update(profile_metadata)
+        row = {"agent_ref": {"name": "agent"}, "_ng_task_index": 42}
+        if row_format == "flat":
+            row.update(task_input)
+        else:
+            del row["agent_ref"]
+            row["task_id"] = {"taskset": "math:train", "task_id": "first"}
+            row["task_input"] = task_input
+        rows.append(row)
+    results = []
+    for reward in (1.0, 0.0):
+        input_message = {
+            "role": "user",
+            "content": "prompt",
+            "token_ids": torch.tensor([1]),
+        }
+        results.append(
+            {
+                "input_message_log": [input_message],
+                "message_log": [
+                    input_message,
+                    {
+                        "role": "assistant",
+                        "content": "answer",
+                        "token_ids": torch.tensor([2]),
+                        "generation_logprobs": torch.tensor([-0.1]),
+                    },
+                ],
+                "full_result": {
+                    "reward": reward,
+                    "response": {
+                        "output": [{"type": "message", "content": [{"text": "answer"}]}]
+                    },
+                },
             }
         )
 
@@ -2132,13 +2546,296 @@ def test_postprocess_nemo_gym_group_returns_task_index(log_full_result_tables):
         input_batch=BatchedDataDict({"loss_multiplier": torch.ones(2)}),
         tokenizer=type("_Tokenizer", (), {"pad_token_id": 0})(),
         log_full_result_tables=log_full_result_tables,
+        length_penalty_config={
+            "default": {
+                "length_type": "chars",
+                "profiled_length_penalty": 0.2,
+                "profile_band_total": True,
+            }
+        },
     )
 
     assert rollout_result.task_index == 42
-    assert rollout_result.final_batch["total_reward"].tolist() == [1.0, 2.0]
+    # The profiled budget subtracts 0.2, then the band halves the remaining reward.
+    assert rollout_result.final_batch["total_reward"].tolist() == pytest.approx(
+        [0.4, 0.0]
+    )
+    assert rollout_result.final_batch["env_reward"].tolist() == [1.0, 0.0]
+    attribution_key = "agent" if row_format == "flat" else "math:train"
+    expected_agent_ref = {"name": "agent"} if row_format == "flat" else None
+    assert rollout_result.final_batch["agent_ref"] == [expected_agent_ref] * 2
+    assert rollout_result.final_batch["attribution_key"] == [attribution_key] * 2
     assert (
-        "agent/full_result" in rollout_result.rollout_metrics
+        f"{attribution_key}/full_result" in rollout_result.rollout_metrics
     ) is log_full_result_tables
+    assert rollout_result.rollout_metrics[f"{attribution_key}/truncation_rate"] == 0.0
+    assert rollout_result.rollout_metrics[f"{attribution_key}/reward/mean"] == 0.2
+
+
+def test_postprocess_nemo_gym_group_names_mixed_taskset_metrics_by_harness():
+    rows = [
+        {
+            "task_id": {"taskset": "swe", "task_id": "1"},
+            "task_input": {"responses_create_params": {"input": []}},
+        }
+        for _ in range(4)
+    ]
+    results = []
+    for index, harness in enumerate(
+        ["opencode_agent", "opencode_agent", "pi_agent", "pi_agent"]
+    ):
+        input_message = {
+            "role": "user",
+            "content": "prompt",
+            "token_ids": torch.tensor([1]),
+        }
+        results.append(
+            {
+                "input_message_log": [input_message],
+                "message_log": [
+                    input_message,
+                    {
+                        "role": "assistant",
+                        "content": "answer",
+                        "token_ids": torch.tensor([2]),
+                        "generation_logprobs": torch.tensor([-0.1]),
+                    },
+                ],
+                "full_result": {"reward": float(index), "_ng_harness": harness},
+            }
+        )
+
+    rollout_result = rollouts_mod._postprocess_single_nemo_gym_group(
+        nemo_gym_rows=rows,
+        results=results,
+        timer=rollouts_mod.Timer(),
+        timer_prefix="timing/rollout",
+        policy_generation=type(
+            "_PolicyGeneration",
+            (),
+            {"cfg": {"vllm_cfg": {"max_model_len": 128}}},
+        )(),
+        input_batch=BatchedDataDict({"loss_multiplier": torch.ones(4)}),
+        tokenizer=type("_Tokenizer", (), {"pad_token_id": 0})(),
+        log_full_result_tables=False,
+        group_size=2,
+        multi_harness=MultiHarnessRoutes(
+            candidates=(
+                (
+                    "swe",
+                    (
+                        ("hermes_agent", "swe_hermes", 1.0),
+                        ("opencode_agent", "swe_opencode", 1.0),
+                        ("pi_agent", "swe_pi", 1.0),
+                    ),
+                ),
+            )
+        ),
+    )
+
+    metrics = rollout_result.rollout_metrics
+    assert metrics["swe/opencode_agent/reward/mean"] == pytest.approx(0.5)
+    assert metrics["swe/pi_agent/reward/mean"] == pytest.approx(2.5)
+    assert "swe/reward/mean" not in metrics
+    # Groups per harness; a configured harness that ran none counts 0.
+    assert metrics["swe/opencode_agent/num_groups"] == 1
+    assert metrics["swe/pi_agent/num_groups"] == 1
+    assert metrics["swe/hermes_agent/num_groups"] == 0
+    # Taskset-keyed settings and attribution keep the taskset name.
+    assert rollout_result.final_batch["attribution_key"] == ["swe"] * 4
+
+
+def test_postprocess_nemo_gym_group_reports_per_agent_live_metrics():
+    agent_names = ["agent-a", "agent-a", "agent-b", "agent-b"]
+    is_truncated = [True, False, True, True]
+    rows = [{"agent_ref": {"name": name}} for name in agent_names]
+    results = []
+    for index, truncated in enumerate(is_truncated):
+        input_message = {
+            "role": "user",
+            "content": "prompt",
+            "token_ids": torch.tensor([1]),
+        }
+        assistant_token_count = 2 if truncated else 1
+        results.append(
+            {
+                "input_message_log": [input_message],
+                "message_log": [
+                    input_message,
+                    {
+                        "role": "assistant",
+                        "content": "answer",
+                        "token_ids": torch.tensor([2] * assistant_token_count),
+                        "generation_logprobs": torch.tensor(
+                            [-0.1] * assistant_token_count
+                        ),
+                    },
+                ],
+                "reasoning_token_count": 0,
+                "response_token_count": assistant_token_count,
+                "token_extraction_valid": True,
+                "full_result": {
+                    "reward": float(index),
+                    "optional_score": float(index) if index % 2 else None,
+                },
+            }
+        )
+
+    rollout_result = rollouts_mod._postprocess_single_nemo_gym_group(
+        nemo_gym_rows=rows,
+        results=results,
+        timer=rollouts_mod.Timer(),
+        timer_prefix="timing/rollout",
+        policy_generation=type(
+            "_PolicyGeneration",
+            (),
+            {"cfg": {"vllm_cfg": {"max_model_len": 3}}},
+        )(),
+        input_batch=BatchedDataDict({"loss_multiplier": torch.ones(4)}),
+        tokenizer=type("_Tokenizer", (), {"pad_token_id": 0})(),
+        log_full_result_tables=False,
+    )
+
+    metrics = rollout_result.rollout_metrics
+    assert metrics["truncation_rate"] == pytest.approx(0.75)
+    assert metrics["agent-a/truncation_rate"] == pytest.approx(0.5)
+    assert metrics["agent-b/truncation_rate"] == pytest.approx(1.0)
+    assert metrics["agent-a/total_tokens_per_sample/mean"] == pytest.approx(2.5)
+    assert metrics["agent-a/total_tokens_per_sample/histogram"] == [3, 2]
+    assert metrics["agent-a/gen_tokens_per_sample/mean"] == pytest.approx(1.5)
+    assert metrics["agent-a/gen_tokens_per_sample/histogram"] == [2, 1]
+    assert metrics["agent-b/total_tokens_per_sample/mean"] == pytest.approx(3.0)
+    assert metrics["agent-b/total_tokens_per_sample/histogram"] == [3, 3]
+    assert metrics["agent-b/gen_tokens_per_sample/mean"] == pytest.approx(2.0)
+    assert metrics["agent-b/gen_tokens_per_sample/histogram"] == [2, 2]
+    assert metrics["agent-a/optional_score/mean"] == 0.5
+    assert metrics["agent-b/optional_score/mean"] == 1.5
+    assert rollout_result.final_batch["truncated"].tolist() == is_truncated
+
+
+def _incomplete_response(reason):
+    return {
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [],
+        }
+    }
+
+
+def test_nemo_gym_rollout_hit_max_tokens_token_budget():
+    assert nemo_gym_rollout_hit_max_tokens(
+        {}, total_tokens=128, max_total_tokens_per_sample=128
+    )
+    assert nemo_gym_rollout_hit_max_tokens(
+        {}, total_tokens=130, max_total_tokens_per_sample=128
+    )
+    assert not nemo_gym_rollout_hit_max_tokens(
+        {}, total_tokens=127, max_total_tokens_per_sample=128
+    )
+    assert nemo_gym_rollout_hit_max_tokens(
+        None, total_tokens=128, max_total_tokens_per_sample=128
+    )
+    assert not nemo_gym_rollout_hit_max_tokens(
+        None, total_tokens=10, max_total_tokens_per_sample=128
+    )
+
+
+@pytest.mark.parametrize("reason", ["max_output_tokens", "length", "max_tokens"])
+def test_nemo_gym_rollout_hit_max_tokens_length_incomplete_response(reason):
+    # A context overflow comes back as an empty length-cut completion, so the
+    # chain stops well short of the token limit.
+    assert nemo_gym_rollout_hit_max_tokens(
+        _incomplete_response(reason), total_tokens=10, max_total_tokens_per_sample=128
+    )
+
+
+def test_nemo_gym_rollout_hit_max_tokens_per_turn_cap_counts_as_truncated():
+    # A final turn stopped by its per-turn max_output_tokens cap reports the
+    # same reason as a context overflow, but with generated output. The final
+    # generation was length-cut, so it deliberately counts as truncated even
+    # though the context (10 of 128 tokens) was not exhausted.
+    full_result = _incomplete_response("max_output_tokens")
+    full_result["response"]["output"] = [
+        {"type": "message", "role": "assistant", "content": "partial answer"}
+    ]
+    assert nemo_gym_rollout_hit_max_tokens(
+        full_result, total_tokens=10, max_total_tokens_per_sample=128
+    )
+
+
+@pytest.mark.parametrize(
+    "full_result",
+    [
+        pytest.param(_incomplete_response("content_filter"), id="content_filter"),
+        # An agent can end a rollout as incomplete without a length cut (e.g. an
+        # empty or reasoning-only turn); that is not truncation.
+        pytest.param(
+            {"response": {"status": "incomplete", "incomplete_details": None}},
+            id="incomplete_without_details",
+        ),
+        pytest.param(
+            {"response": {"status": "completed", "incomplete_details": None}},
+            id="completed",
+        ),
+        pytest.param({"response": "not-a-dict"}, id="malformed_response"),
+        pytest.param({"reward": 0.0}, id="no_response"),
+    ],
+)
+def test_nemo_gym_rollout_hit_max_tokens_other_endings(full_result):
+    assert not nemo_gym_rollout_hit_max_tokens(
+        full_result, total_tokens=10, max_total_tokens_per_sample=128
+    )
+
+
+def test_postprocess_nemo_gym_group_marks_context_overflow_truncated():
+    rows = [{"agent_ref": {"name": "agent"}}, {"agent_ref": {"name": "agent"}}]
+    results = []
+    for response in (
+        _incomplete_response("max_output_tokens")["response"],
+        {"status": "completed", "incomplete_details": None, "output": []},
+    ):
+        input_message = {
+            "role": "user",
+            "content": "prompt",
+            "token_ids": torch.tensor([1, 2]),
+        }
+        results.append(
+            {
+                "input_message_log": [input_message],
+                "message_log": [
+                    input_message,
+                    {
+                        "role": "assistant",
+                        "content": "answer",
+                        "token_ids": torch.tensor([3, 4, 5]),
+                        "generation_logprobs": torch.tensor([-0.1, -0.1, -0.1]),
+                    },
+                ],
+                "full_result": {"reward": 0.0, "response": response},
+            }
+        )
+
+    rollout_result = rollouts_mod._postprocess_single_nemo_gym_group(
+        nemo_gym_rows=rows,
+        results=results,
+        timer=rollouts_mod.Timer(),
+        timer_prefix="timing/rollout",
+        policy_generation=type(
+            "_PolicyGeneration",
+            (),
+            {"cfg": {"vllm_cfg": {"max_model_len": 128}}},
+        )(),
+        input_batch=BatchedDataDict({"loss_multiplier": torch.ones(2)}),
+        tokenizer=type("_Tokenizer", (), {"pad_token_id": 0})(),
+        log_full_result_tables=False,
+    )
+
+    # Both rollouts are 5 tokens, far below the limit: only the length-cut one
+    # counts as truncated.
+    assert rollout_result.final_batch["truncated"].tolist() == [True, False]
+    assert rollout_result.rollout_metrics["truncation_rate"] == 0.5
+    assert rollout_result.rollout_metrics["natural_termination_rate"] == 0.5
 
 
 def test_run_nemo_gym_rollout_sync_separates_collection_and_identity_groups(
@@ -2160,6 +2857,8 @@ def test_run_nemo_gym_rollout_sync_separates_collection_and_identity_groups(
         assert kwargs["log_full_result_tables"] is False
         assert kwargs["deduplicate_multimodal_data"] is True
         assert kwargs["debug_payload_metrics"] is True
+        assert kwargs["policy_failure_kinds"] == frozenset({"agent_timeout"})
+        assert kwargs["skip_token_capture"] is True
         yield expected
 
     monkeypatch.setattr(rollouts_mod, "run_async_nemo_gym_rollout", fake_stream)
@@ -2172,8 +2871,10 @@ def test_run_nemo_gym_rollout_sync_separates_collection_and_identity_groups(
         generation_config={},
         log_full_result_tables=False,
         num_generations_per_prompt=2,
+        policy_failure_kinds=frozenset({"agent_timeout"}),
         deduplicate_multimodal_data=True,
         debug_payload_metrics=True,
+        skip_token_capture=True,
     )
 
     assert actual is expected
@@ -2261,6 +2962,14 @@ def test_rollout_manager_consumes_stream_and_restores_input_order():
                                 "input_message_log": [
                                     {"role": "user", "token_ids": [1]}
                                 ],
+                                "reasoning_token_count": 4,
+                                "response_token_count": 5,
+                                "token_extraction_valid": True,
+                                "full_result": {
+                                    "reward": 2.0,
+                                    "reward_score_raw": 2.0,
+                                    "reward_rubric_aggregate_valid": None,
+                                },
                             },
                             None,
                         )
@@ -2274,6 +2983,14 @@ def test_rollout_manager_consumes_stream_and_restores_input_order():
                                 "input_message_log": [
                                     {"role": "user", "token_ids": [1]}
                                 ],
+                                "reasoning_token_count": 2,
+                                "response_token_count": 3,
+                                "token_extraction_valid": True,
+                                "full_result": {
+                                    "reward": 1.0,
+                                    "reward_score_raw": 1.0,
+                                    "reward_rubric_aggregate_valid": 1.0,
+                                },
                             },
                             {"remote_time": 2.0},
                         )
@@ -2300,6 +3017,7 @@ def test_rollout_manager_consumes_stream_and_restores_input_order():
             return _Stream()
 
     manager = object.__new__(AsyncNemoGymRolloutImpl)
+    manager._dispatch_admission_gate = DataPlaneCheckpointBarrier()
     manager._num_generations_per_prompt = 2
     # These tests cover stream ordering/dedup, not deadlines or re-dispatch.
     manager._timeouts = RolloutTimeouts()
@@ -2310,12 +3028,15 @@ def test_rollout_manager_consumes_stream_and_restores_input_order():
     }
     manager._tokenizer = None
     manager._effort_config = None
-    manager._results_to_completions = lambda results: (
+    manager._length_penalty_config = None
+    manager._mask_sample_rules = ()
+    manager._results_to_completions = lambda results, **_: (
         [result["value"] for result in results],
         {},
+        ({}, 0),
     )
     manager._compute_reward_penalty_metrics = lambda counts, num_results: {}
-    manager._compute_rollout_metrics = lambda completions, agent: {
+    manager._compute_rollout_metrics = lambda completions, agent, **_kwargs: {
         "completion_count": len(completions),
         "agent": agent,
     }
@@ -2342,16 +3063,22 @@ def test_rollout_manager_consumes_stream_and_restores_input_order():
     assert completions == ["first", "second"]
     assert prompt_message_log[0]["role"] == "user"
     torch.testing.assert_close(prompt_message_log[0]["token_ids"], torch.tensor([1]))
-    assert metrics == {
-        "completion_count": 2,
-        "agent": "agent",
-        "remote_time": 2.0,
-        "timing/test/routing/group_share/nemo_gym": 1,
-    }
+    assert metrics["completion_count"] == 2
+    assert metrics["agent"] == "agent"
+    assert metrics["remote_time"] == 2.0
+    assert metrics["timing/test/routing/group_share/nemo_gym"] == 1
+    assert metrics["reward_score_raw/mean"] == pytest.approx(1.5)
+    assert metrics["reward_rubric_aggregate_valid/mean"] == pytest.approx(1.0)
+    assert metrics["reasoning_tokens_per_sample/mean"] == pytest.approx(3.0)
+    assert metrics["response_tokens_per_sample/mean"] == pytest.approx(4.0)
+    assert metrics["reasoning_response_token_extraction_failure_rate"] == 0.0
+    assert metrics["zero_advantage_group_pct"] == 0.0
 
 
 def test_nemo_gym_rollout_record_persists_runtime_resolved_agent_ref():
     manager = object.__new__(AsyncNemoGymRolloutImpl)
+    manager.set_next_nemo_gym_task_index(0)
+    manager._dispatch_admission_gate = None
     manager._num_generations_per_prompt = 2
     manager._generation_config = {
         "temperature": 1.0,
@@ -2371,8 +3098,11 @@ def test_nemo_gym_rollout_record_persists_runtime_resolved_agent_ref():
         *,
         on_completion=None,
         recovery_granularity=RecoveryGranularity.SIBLING,
+        gym_instance_id=None,
+        dispatch_recorder=None,
     ):
-        del timer, timer_prefix, on_completion, recovery_granularity
+        del timer, timer_prefix, on_completion, recovery_granularity, gym_instance_id
+        del dispatch_recorder
         for row in inputs:
             row["agent_ref"] = resolved_agent_ref
         receipt_completion = SimpleNamespace(env_extras={"ng_receipt": {}})
@@ -2410,7 +3140,14 @@ def test_rollout_manager_rejects_duplicate_stream_rows():
         def __init__(self):
             self.values = iter(
                 [
-                    _ReadyRef((0, {"name": "agent"}, {"value": "first"}, None)),
+                    _ReadyRef(
+                        (
+                            0,
+                            {"name": "agent"},
+                            {"value": "first", "full_result": {"reward": 1.0}},
+                            None,
+                        )
+                    ),
                     _ReadyRef((0, {"name": "agent"}, {"value": "duplicate"}, None)),
                 ]
             )
@@ -2434,6 +3171,7 @@ def test_rollout_manager_rejects_duplicate_stream_rows():
             return _DuplicateStream()
 
     manager = object.__new__(AsyncNemoGymRolloutImpl)
+    manager._dispatch_admission_gate = None
     manager._num_generations_per_prompt = 2
     # These tests cover stream ordering/dedup, not deadlines or re-dispatch.
     manager._timeouts = RolloutTimeouts()
@@ -2444,6 +3182,7 @@ def test_rollout_manager_rejects_duplicate_stream_rows():
     }
     manager._tokenizer = None
     manager._effort_config = None
+    manager._length_penalty_config = None
 
     with pytest.raises(ValueError, match="duplicate row index 0"):
         asyncio.run(
@@ -2476,10 +3215,245 @@ def test_prepare_nemo_gym_rows_stamps_distinct_legacy_prompt_groups():
     assert [row["_rowidx"] for row in rows] == [0, 1, 2, 3]
 
 
+def test_prepare_nemo_gym_rows_stamps_one_task_index_per_prompt_group():
+    first_call = [{"responses_create_params": {}} for _ in range(4)]
+    second_call = [{"responses_create_params": {}} for _ in range(2)]
+    for rows in (first_call, second_call):
+        rollouts_mod._prepare_nemo_gym_rows(
+            rows,
+            generation_config={"max_new_tokens": 64},
+            sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+            num_generations=2,
+        )
+
+    # Gym builds a flat row's task from its task index: a prompt group shares one index, and no index repeats
+    # across groups or calls within a process.
+    indices = [row[NEMO_GYM_TASK_INDEX_KEY] for row in first_call + second_call]
+    assert (
+        indices[0] == indices[1]
+        and indices[2] == indices[3]
+        and indices[4] == indices[5]
+    )
+    assert len({indices[0], indices[2], indices[4]}) == 3
+    # The counter restarts with each process, so these rows also name their episodes by prompt group.
+    for row in first_call + second_call:
+        assert row["_ng_rollout_id"] == (
+            f"{row[NEMO_GYM_GROUP_ID_KEY]}-g{row[NEMO_GYM_ROLLOUT_INDEX_KEY]}"
+            f"-t{row[NEMO_GYM_GROUP_ATTEMPT_KEY]}"
+        )
+
+
+def test_prepare_nemo_gym_rows_names_episodes_apart_after_a_restart(monkeypatch):
+    names = []
+    for _ in range(2):
+        # A new process, or validation counting apart from the async collector, starts the counter again.
+        monkeypatch.setattr(
+            rollouts_mod, "_unstamped_nemo_gym_task_indices", itertools.count()
+        )
+        rows = [{"responses_create_params": {}} for _ in range(2)]
+        rollouts_mod._prepare_nemo_gym_rows(
+            rows,
+            generation_config={"max_new_tokens": 64},
+            sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+            num_generations=2,
+        )
+        assert [row[NEMO_GYM_TASK_INDEX_KEY] for row in rows] == [0, 0]
+        names.extend(row["_ng_rollout_id"] for row in rows)
+
+    assert len(set(names)) == 4
+
+
+def test_prepare_nemo_gym_rows_leaves_materialized_rows_without_a_task_index():
+    # Materialized rows carry their own task ID; the NeMo-Gym actor names their
+    # synchronous episodes by prompt group, which a task index would override.
+    row = {
+        "task_id": {"taskset": "workplace:train", "task_id": "17"},
+        "task_input": {"responses_create_params": {}},
+    }
+    rows = [deepcopy(row), deepcopy(row)]
+    rollouts_mod._prepare_nemo_gym_rows(
+        rows,
+        generation_config={"max_new_tokens": 64},
+        sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+        num_generations=2,
+    )
+    assert all(NEMO_GYM_TASK_INDEX_KEY not in row for row in rows)
+    assert all("_ng_rollout_id" not in row for row in rows)
+
+
+def test_prepare_nemo_gym_rows_keeps_a_stamped_task_index():
+    rows = [
+        {"responses_create_params": {}, NEMO_GYM_TASK_INDEX_KEY: 7},
+        {"responses_create_params": {}},
+    ]
+    rollouts_mod._prepare_nemo_gym_rows(
+        rows,
+        generation_config={"max_new_tokens": 64},
+        sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+        num_generations=2,
+    )
+    assert [row[NEMO_GYM_TASK_INDEX_KEY] for row in rows] == [7, 7]
+    # The async collector's run-wide index already names the episodes.
+    assert all("_ng_rollout_id" not in row for row in rows)
+
+    mixed = [
+        {"responses_create_params": {}, NEMO_GYM_TASK_INDEX_KEY: task_index}
+        for task_index in (7, 8)
+    ]
+    with pytest.raises(ValueError, match="inconsistent or negative"):
+        rollouts_mod._prepare_nemo_gym_rows(
+            mixed,
+            generation_config={"max_new_tokens": 64},
+            sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+            num_generations=2,
+        )
+
+
+def test_nemo_gym_group_task_index_checks_each_prompt_group():
+    rows = [{NEMO_GYM_TASK_INDEX_KEY: task_index} for task_index in (3, 3, 9, 9)]
+
+    # A synchronous batch of two prompt groups is valid but carries no single task index.
+    assert rollouts_mod._nemo_gym_group_task_index(rows, group_size=2) is None
+    assert rollouts_mod._nemo_gym_group_task_index(rows[:2], group_size=2) == 3
+    assert rollouts_mod._nemo_gym_group_task_index(rows[:2], group_size=None) == 3
+    assert rollouts_mod._nemo_gym_group_task_index([{}, {}], group_size=2) is None
+    with pytest.raises(ValueError, match="one _ng_task_index per prompt group"):
+        rollouts_mod._nemo_gym_group_task_index(rows, group_size=4)
+
+
+def test_prepare_nemo_gym_rows_marks_rows_rl_does_not_train_on():
+    rows = [{"responses_create_params": {}} for _ in range(2)]
+
+    rollouts_mod._prepare_nemo_gym_rows(
+        rows,
+        generation_config={"max_new_tokens": 64},
+        sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+        num_generations=1,
+        skip_token_capture=True,
+    )
+
+    assert [row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] for row in rows] == [True, True]
+
+
+def test_prepare_nemo_gym_rows_clears_a_mark_from_rows_rl_trains_on():
+    # A row reused from validation, or a dataset row carrying the key, does not skip capture in training.
+    rows = [{"responses_create_params": {}, NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True}]
+
+    rollouts_mod._prepare_nemo_gym_rows(
+        rows,
+        generation_config={"max_new_tokens": 64},
+        sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+        num_generations=1,
+    )
+
+    assert NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY not in rows[0]
+
+
+def test_prepare_nemo_gym_rows_stamps_sampling_beside_mixed_materialized_and_flat_inputs():
+    materialized_row = {
+        "task_id": {"taskset": "workplace:train", "task_id": "17"},
+        "task_input": {
+            "responses_create_params": {
+                "input": [{"role": "user", "content": "Check my meetings."}],
+                "max_output_tokens": 128,
+                "metadata": {"extra_body": '{"seed": 8}'},
+            },
+            "task_data": {"state": ["meeting-1"]},
+        },
+    }
+    rows = [
+        {"agent_ref": {"name": "flat_row_agent"}, "responses_create_params": {}},
+        materialized_row,
+    ]
+    rollouts_mod._prepare_nemo_gym_rows(
+        rows,
+        generation_config={"max_new_tokens": 64},
+        sampling_params=SimpleNamespace(temperature=0.7, top_p=0.9),
+        num_generations=1,
+    )
+
+    assert materialized_row["task_id"] == {
+        "taskset": "workplace:train",
+        "task_id": "17",
+    }
+    assert materialized_row["task_input"]["task_data"] == {"state": ["meeting-1"]}
+    assert "responses_create_params" not in materialized_row
+    # The task is left as the dataset wrote it; Gym caps each call at the smaller
+    # of its own limit (128 here) and max_new_tokens.
+    assert materialized_row["task_input"]["responses_create_params"] == {
+        "input": [{"role": "user", "content": "Check my meetings."}],
+        "max_output_tokens": 128,
+        "metadata": {"extra_body": '{"seed": 8}'},
+    }
+    assert rows[0]["responses_create_params"] == {}
+    for row in rows:
+        assert row[NEMO_GYM_MODEL_SAMPLING_KEY] == {
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "max_output_tokens": 64,
+        }
+    assert [row["_rowidx"] for row in rows] == [0, 1]
+    assert rows[0][NEMO_GYM_GROUP_ID_KEY] != rows[1][NEMO_GYM_GROUP_ID_KEY]
+
+
+def test_run_nemo_gym_rollout_sync_stamps_a_task_without_responses_create_params(
+    monkeypatch,
+):
+    """Rows carry the sampling profile the caller passes, whatever the task holds.
+
+    Validation passes val_* as sampling_params while generation_config keeps the
+    train values, and a task may carry no responses_create_params.
+    """
+    rows = [
+        {"agent_ref": {"name": "agent"}, "responses_create_params": {}},
+        # A multi-turn Harbor task has no top-level responses_create_params.
+        {
+            "task_id": {"taskset": "harbor:validation", "task_id": "7"},
+            "task_input": {"task_data": {"repo": "demo"}},
+        },
+    ]
+
+    class _StopAfterStamping(Exception):
+        pass
+
+    def stop_after_stamping(_environment):
+        raise _StopAfterStamping
+
+    monkeypatch.setattr(rollouts_mod, "as_nemo_gym_shard_set", stop_after_stamping)
+    with pytest.raises(_StopAfterStamping):
+        run_nemo_gym_rollout_sync(
+            policy_generation=SimpleNamespace(cfg={"max_total_sequence_length": 128}),
+            input_batch=BatchedDataDict({"extra_env_info": rows}),
+            tokenizer=None,
+            task_to_env={"nemo_gym": object()},
+            generation_config={
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": None,
+                "max_new_tokens": 16,
+                "stop_strings": [],
+                "stop_token_ids": [],
+            },
+            log_full_result_tables=False,
+            num_generations_per_prompt=1,
+            sampling_params=SimpleNamespace(temperature=0.6, top_p=0.95, top_k=None),
+        )
+
+    assert rows[0]["responses_create_params"] == {}
+    assert rows[1]["task_input"] == {"task_data": {"repo": "demo"}}
+    for row in rows:
+        assert row[NEMO_GYM_MODEL_SAMPLING_KEY] == {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "max_output_tokens": 16,
+        }
+
+
 def test_rollout_manager_rotates_replicas_and_reports_group_share():
     first, second = object(), object()
     selected = []
     manager = object.__new__(AsyncNemoGymRolloutImpl)
+    manager._dispatch_admission_gate = None
     manager._timeouts = RolloutTimeouts()
     manager._max_gym_row_attempts = 1
     manager._deadline_registry = None
@@ -2492,6 +3466,7 @@ def test_rollout_manager_rotates_replicas_and_reports_group_share():
     }
     manager._tokenizer = None
     manager._effort_config = None
+    manager._length_penalty_config = None
     manager._stats = None
 
     async def fake_stream_rows(
@@ -2503,12 +3478,25 @@ def test_rollout_manager_rotates_replicas_and_reports_group_share():
         timer_prefix,
         *,
         on_completion,
+        dispatch_recorder=None,
+        admission_closed_rows=None,
+        recovery_granularity=None,
     ):
-        del total_rows, timer_prefix, on_completion
+        del (
+            total_rows,
+            timer_prefix,
+            on_completion,
+            dispatch_recorder,
+            admission_closed_rows,
+            recovery_granularity,
+        )
         selected.append(environment)
         for row in pending:
             rowidx = row["_rowidx"]
-            results[rowidx] = {"input_message_log": [{"token_ids": [1]}]}
+            results[rowidx] = {
+                "input_message_log": [{"token_ids": [1]}],
+                "full_result": {"reward": 0.0},
+            }
             shaping_by_rowidx[rowidx] = SimpleNamespace(
                 length_rewards_low=[],
                 rewards_low=[],
@@ -2517,8 +3505,13 @@ def test_rollout_manager_rotates_replicas_and_reports_group_share():
             )
 
     manager._stream_rows = fake_stream_rows
-    manager._results_to_completions = lambda _results: ([object()], {})
-    manager._compute_rollout_metrics = lambda *_args: {}
+    manager._mask_sample_rules = ()
+    manager._results_to_completions = lambda _results, **_: (
+        [object()],
+        {},
+        ({}, 0),
+    )
+    manager._compute_rollout_metrics = lambda *_args, **_kwargs: {}
     manager._compute_reward_penalty_metrics = lambda *_args: {}
 
     async def run_group():
@@ -2570,6 +3563,7 @@ def test_rollout_manager_attributes_awaited_stream_failure_to_instance():
             return _FailedStream()
 
     manager = object.__new__(AsyncNemoGymRolloutImpl)
+    manager._dispatch_admission_gate = None
     manager._timeouts = RolloutTimeouts()
     manager._max_gym_row_attempts = 1
     manager._deadline_registry = None
@@ -2619,8 +3613,8 @@ def test_run_async_nemo_gym_rollout(
     assert len(rows) >= 2, "test expects the fixture to provide at least two rows"
 
     max_new_tokens = nemo_gym_vllm_generation.cfg["max_new_tokens"]
-    # Row 0: per-agent override looser than the configured cap — min() should clamp down to max_new_tokens.
-    # Row 1: no per-agent override — should fall back to max_new_tokens.
+    # Row 0: per-agent limit looser than the configured cap; Gym's model server clamps each call to max_new_tokens.
+    # Row 1: no per-agent limit; the call gets max_new_tokens.
     rows[0]["responses_create_params"]["max_output_tokens"] = max_new_tokens + 1
     assert "max_output_tokens" not in rows[1]["responses_create_params"]
 
@@ -2637,7 +3631,8 @@ def test_run_async_nemo_gym_rollout(
         debug_payload_metrics=True,
     )
     for row in rows:
-        assert row["responses_create_params"]["max_output_tokens"] == max_new_tokens
+        # Gym's model server applies min(row's own limit, max_new_tokens) per call.
+        assert row[NEMO_GYM_MODEL_SAMPLING_KEY]["max_output_tokens"] == max_new_tokens
     actual_result = asdict(actual_result)
     actual_result["final_batch"] = actual_result["final_batch"].get_dict()
 
@@ -2652,6 +3647,10 @@ def test_run_async_nemo_gym_rollout(
                     "name": "example_multi_step_simple_agent",
                     "type": "responses_api_agents",
                 },
+            ],
+            "attribution_key": [
+                "example_multi_step_simple_agent",
+                "example_multi_step_simple_agent",
             ],
             "length": torch.tensor([3080, 3048]),
             "loss_multiplier": torch.tensor([1.0, 1.0]),
@@ -2705,6 +3704,8 @@ def test_run_async_nemo_gym_rollout(
             "total_reward/histogram": None,
             "natural_termination_rate": None,
             "truncation_rate": None,
+            "zero_advantage_group_pct": 100.0,
+            "reasoning_response_token_extraction_failure_rate": 1.0,
             # per agent metrics
             "example_multi_step_simple_agent/full_result": None,
             "example_multi_step_simple_agent/accuracy/histogram": None,
@@ -2721,6 +3722,12 @@ def test_run_async_nemo_gym_rollout(
             "example_multi_step_simple_agent/mask_sample/median": 0.0,
             "example_multi_step_simple_agent/mask_sample/min": 0.0,
             "example_multi_step_simple_agent/mask_sample/stddev": 0.0,
+            "example_multi_step_simple_agent/noncontiguous_truncated/histogram": None,
+            "example_multi_step_simple_agent/noncontiguous_truncated/max": 0.0,
+            "example_multi_step_simple_agent/noncontiguous_truncated/mean": 0.0,
+            "example_multi_step_simple_agent/noncontiguous_truncated/median": 0.0,
+            "example_multi_step_simple_agent/noncontiguous_truncated/min": 0.0,
+            "example_multi_step_simple_agent/noncontiguous_truncated/stddev": 0.0,
             "example_multi_step_simple_agent/order_instruction_following_failure/histogram": None,
             "example_multi_step_simple_agent/order_instruction_following_failure/max": 0.0,
             "example_multi_step_simple_agent/order_instruction_following_failure/mean": 0.0,
@@ -2739,6 +3746,21 @@ def test_run_async_nemo_gym_rollout(
             "example_multi_step_simple_agent/reward/median": 0.0,
             "example_multi_step_simple_agent/reward/min": 0.0,
             "example_multi_step_simple_agent/reward/stddev": 0.0,
+            # Two prompts of one generation each, so two groups ran on this agent.
+            "example_multi_step_simple_agent/num_groups": 2,
+            "example_multi_step_simple_agent/truncation_rate": 0.0,
+            "example_multi_step_simple_agent/total_tokens_per_sample/mean": None,
+            "example_multi_step_simple_agent/total_tokens_per_sample/max": None,
+            "example_multi_step_simple_agent/total_tokens_per_sample/min": None,
+            "example_multi_step_simple_agent/total_tokens_per_sample/median": None,
+            "example_multi_step_simple_agent/total_tokens_per_sample/stddev": None,
+            "example_multi_step_simple_agent/total_tokens_per_sample/histogram": None,
+            "example_multi_step_simple_agent/gen_tokens_per_sample/mean": None,
+            "example_multi_step_simple_agent/gen_tokens_per_sample/max": None,
+            "example_multi_step_simple_agent/gen_tokens_per_sample/min": None,
+            "example_multi_step_simple_agent/gen_tokens_per_sample/median": None,
+            "example_multi_step_simple_agent/gen_tokens_per_sample/stddev": None,
+            "example_multi_step_simple_agent/gen_tokens_per_sample/histogram": None,
             "example_multi_step_simple_agent/set_overlap/histogram": None,
             "example_multi_step_simple_agent/set_overlap/max": 0.0,
             "example_multi_step_simple_agent/set_overlap/mean": 0.0,
@@ -2783,3 +3805,207 @@ def test_run_async_nemo_gym_rollout(
     1. In nemo_rl/experience/rollouts.py::run_async_nemo_gym_rollout, the sampling params are passed appropriately
     2. In nemo_rl/models/generation/vllm/vllm_worker_async.py::VllmAsyncGenerationWorker::_setup_vllm_server::create_chat_completion, the sampling params (like top_k) are set as appropriate
     """
+
+
+def test_reattach_preserves_marker_across_aliased_message_log_views():
+    """Production shape: ``input_message_log`` is a slice of ``message_log``.
+
+    Both views reference the same message dictionary; consuming the
+    rollout-matched marker while processing one view must not leave the other
+    view free to overwrite the repaired media with the static payload.
+    """
+    from nemo_rl.data.multimodal_utils import ROLLOUT_MATCHED_MEDIA_KEY
+
+    static_image = PackedTensor(torch.tensor([[1.0]]), dim_to_pack=0)
+    rollout_matched = PackedTensor(torch.tensor([[9.0]]), dim_to_pack=0)
+    original_logs = [
+        [{"role": "user", "content": "first", "pixel_values": static_image}]
+    ]
+    shared_message = {
+        "role": "user",
+        "content": "first",
+        "pixel_values": rollout_matched,
+        ROLLOUT_MATCHED_MEDIA_KEY: True,
+    }
+    message_log = [shared_message]
+    results = [
+        {
+            "_initial_multimodal_data_omitted": True,
+            "input_message_log": message_log[:1],
+            "message_log": message_log,
+        }
+    ]
+
+    _reattach_original_multimodal_payloads(results, original_logs)
+
+    assert results[0]["input_message_log"][0] is shared_message
+    assert shared_message["pixel_values"] is rollout_matched
+    assert ROLLOUT_MATCHED_MEDIA_KEY not in shared_message
+
+
+def test_mask_sample_flags_read_either_form_of_the_flag():
+    extras = [
+        {"mask_sample": True},
+        {"instance_config": {"mask_sample": True}},
+        {"mask_sample": False, "instance_config": {"mask_sample": True}},
+        {"mask_sample": False, "instance_config": {}},
+        {},
+        None,
+    ]
+    expected = [True, True, True, False, False, False]
+    assert rollouts_mod._mask_sample_flags(extras).tolist() == expected
+    assert [mask_sample_flagged(extra) for extra in extras] == expected
+
+
+@pytest.mark.nemo_gym
+def test_restored_turn_is_dispatched_to_its_checkpoint_owner():
+    """A restored turn continues only on the replica that holds its Gym state."""
+    first, second = object(), object()
+    selected = []
+    impl = object.__new__(AsyncNemoGymRolloutImpl)
+    impl._dispatch_admission_gate = None
+    impl._timeouts = RolloutTimeouts()
+    impl._max_gym_row_attempts = 1
+    impl._deadline_registry = None
+    impl._num_generations_per_prompt = 1
+    impl._task_to_env = {
+        "nemo_gym": NemoGymShardSet(
+            handles={"tools": [first, second]}, route_to_shard={"agent": "tools"}
+        )
+    }
+    impl._tokenizer = None
+    impl._effort_config = None
+    impl._length_penalty_config = None
+    impl._mask_sample_rules = ()
+
+    async def fake_stream_rows(environment, pending, results, shaping, *_a, **_k):
+        selected.append(environment)
+        for row in pending:
+            results[row["_rowidx"]] = {
+                "input_message_log": [{"token_ids": [1]}],
+                "full_result": {"reward": 0.0},
+            }
+            shaping[row["_rowidx"]] = SimpleNamespace(
+                length_rewards_low=[], rewards_low=[], low_lengths=[], high_lengths=[]
+            )
+
+    impl._stream_rows = fake_stream_rows
+    impl._results_to_completions = lambda _results, **_: ([object()], {}, ({}, 0))
+    impl._compute_rollout_metrics = lambda *_args, **_kwargs: {}
+    impl._compute_reward_penalty_metrics = lambda *_args: {}
+    owner = GymCheckpointInstance("tools", 1).instance_id
+
+    for _ in range(3):
+        asyncio.run(
+            impl._run_rollouts(
+                inputs=[{"_rowidx": 0, "agent_ref": {"name": "agent"}}],
+                timer=rollouts_mod.Timer(),
+                timer_prefix="timing/test",
+                gym_instance_id=owner,
+            )
+        )
+
+    assert selected == [second, second, second]
+
+
+def test_infra_failure_flags_keep_only_policy_caused_masks():
+    """An env-masked sample is an infrastructure failure unless its top-level
+    ``failure_kind`` is a listed policy kind; a mask with no kind is one too
+    (OSWorld masks evaluator errors without a kind). Unmasked samples never
+    are, whatever kind they name."""
+    flags = rollouts_mod.infra_failure_flags(
+        [
+            {"mask_sample": False, "failure_kind": "judge_failed"},
+            {"mask_sample": True},
+            {"mask_sample": True, "failure_kind": "verifier_error"},
+            {"mask_sample": True, "failure_kind": "agent_timeout"},
+            {"instance_config": {"mask_sample": True}, "failure_kind": "judge_failed"},
+            {"mask_sample": True, "failure_kind": "critpt:response_incomplete"},
+            {},
+            None,
+        ],
+        frozenset({"agent_timeout", "critpt:response_incomplete"}),
+    )
+    assert flags.tolist() == [False, True, True, False, True, False, False, False]
+
+
+@pytest.mark.parametrize(
+    "policy_failure_kinds, mask_env_flagged_samples, expected_weights",
+    [
+        # grpo.masked_reward_policy=exclude_infra: only the infrastructure
+        # failure loses its dataset weight; the policy-caused mask keeps it.
+        (frozenset({"agent_timeout"}), True, [1.0, 1.0, 0.0, 1.0]),
+        # include/exclude pass None: weights untouched.
+        (None, True, [1.0, 1.0, 1.0, 1.0]),
+        # env.should_mask_flagged_samples=false: nothing is masked, so
+        # nothing is an infrastructure failure either.
+        (frozenset({"agent_timeout"}), False, [1.0, 1.0, 1.0, 1.0]),
+    ],
+)
+def test_postprocess_nemo_gym_group_zeroes_infra_failure_weights(
+    policy_failure_kinds, mask_env_flagged_samples, expected_weights
+):
+    rows = [{"agent_ref": {"name": "agent"}} for _ in range(4)]
+    full_results = [
+        {"reward": 1.0},
+        {"reward": 0.0},
+        # OSWorld evaluator error: masked, no failure_kind.
+        {"reward": 0.0, "mask_sample": True},
+        {"reward": 0.0, "mask_sample": True, "failure_kind": "agent_timeout"},
+    ]
+    results = []
+    for full_result in full_results:
+        input_message = {
+            "role": "user",
+            "content": "prompt",
+            "token_ids": torch.tensor([1, 2]),
+        }
+        results.append(
+            {
+                "input_message_log": [input_message],
+                "message_log": [
+                    input_message,
+                    {
+                        "role": "assistant",
+                        "content": "answer",
+                        "token_ids": torch.tensor([3, 4]),
+                        "generation_logprobs": torch.tensor([-0.1, -0.1]),
+                    },
+                ],
+                "full_result": {
+                    **full_result,
+                    "response": {"status": "completed", "output": []},
+                },
+            }
+        )
+    dataset_weights = torch.ones(4)
+
+    rollout_result = rollouts_mod._postprocess_single_nemo_gym_group(
+        nemo_gym_rows=rows,
+        results=results,
+        timer=rollouts_mod.Timer(),
+        timer_prefix="timing/rollout",
+        policy_generation=type(
+            "_PolicyGeneration",
+            (),
+            {"cfg": {"vllm_cfg": {"max_model_len": 128}}},
+        )(),
+        input_batch=BatchedDataDict({"loss_multiplier": dataset_weights}),
+        tokenizer=type("_Tokenizer", (), {"pad_token_id": 0})(),
+        log_full_result_tables=False,
+        mask_env_flagged_samples=mask_env_flagged_samples,
+        policy_failure_kinds=policy_failure_kinds,
+    )
+
+    final_batch = rollout_result.final_batch
+    assert final_batch["loss_multiplier"].tolist() == expected_weights
+    # The input batch's dataset weights are not rewritten in place.
+    assert dataset_weights.tolist() == [1.0, 1.0, 1.0, 1.0]
+    if mask_env_flagged_samples:
+        assert final_batch["mask_sample"].tolist() == [False, False, True, True]
+    else:
+        assert "mask_sample" not in final_batch
+    if policy_failure_kinds is not None and mask_env_flagged_samples:
+        assert rollout_result.rollout_metrics["infra_failure_sample_rate"] == 0.25
+    else:
+        assert "infra_failure_sample_rate" not in rollout_result.rollout_metrics

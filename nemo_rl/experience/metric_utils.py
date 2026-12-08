@@ -61,6 +61,8 @@ def calculate_staleness_metrics(
     sample_versions: Iterable[tuple[str, int]],
     *,
     train_weight_version: int,
+    include_buckets: bool = False,
+    sample_group_ids: Mapping[str, str] | None = None,
     sample_categories: Mapping[str, str | None] | None = None,
     sample_ready_versions: Mapping[str, int | None] | None = None,
 ) -> dict[str, float]:
@@ -74,6 +76,9 @@ def calculate_staleness_metrics(
             and loss masks do not change this selected-group population.
         train_weight_version: Trainer version before this step's update, using
             the same clock as the sampler (including PPO critic warmup).
+        include_buckets: Emit scalar counts for lags 0 through 40 and overflow.
+        sample_group_ids: Prompt group ID for each selected row. Forest rows
+            use their dispatch group; older payloads can use the ID convention.
         sample_categories: Optional category tags keyed by canonical sample ID.
             When provided, also report each category under
             ``staleness/category/<escaped label>/*``. Missing labels belong to
@@ -111,10 +116,12 @@ def calculate_staleness_metrics(
                 f"Invalid weight version {version!r} for sample {sample_id!r} "
                 f"at trainer version {train_weight_version}"
             )
-        # Keep the same canonical-ID convention as SC._group_ids_from_meta.
-        group_id, separator, generation_index = sample_id.rpartition("_g")
-        if not (group_id and separator and generation_index.isdigit()):
-            group_id = sample_id
+        if sample_group_ids is None:
+            group_id, separator, generation_index = sample_id.rpartition("_g")
+            if not (group_id and separator and generation_index.isdigit()):
+                group_id = sample_id
+        else:
+            group_id = sample_group_ids[sample_id]
         if sample_ready_versions is not None:
             ready = sample_ready_versions.get(sample_id)
             if ready is not None and (
@@ -150,7 +157,9 @@ def calculate_staleness_metrics(
         return {}
 
     lags = [train_weight_version - version for version in group_versions.values()]
-    metrics = _summarize_staleness(lags, prefix="staleness/total")
+    metrics = _summarize_staleness(
+        lags, prefix="staleness/total", include_buckets=include_buckets
+    )
     populations = {"staleness": list(group_versions)}
     if sample_categories is not None:
         category_groups: dict[str, list[str]] = defaultdict(list)
@@ -164,8 +173,16 @@ def calculate_staleness_metrics(
             # Keep legacy aliases only for flat labels. A hierarchical alias
             # for "math/total" would overwrite "math"'s canonical total keys.
             if "/" not in category:
-                metrics.update(_summarize_staleness(values, prefix=prefix))
-            metrics.update(_summarize_staleness(values, prefix=f"{prefix}/total"))
+                metrics.update(
+                    _summarize_staleness(
+                        values, prefix=prefix, include_buckets=include_buckets
+                    )
+                )
+            metrics.update(
+                _summarize_staleness(
+                    values, prefix=f"{prefix}/total", include_buckets=include_buckets
+                )
+            )
             populations[prefix] = group_ids
     if sample_ready_versions is not None:
         for prefix, group_ids in populations.items():
@@ -188,15 +205,25 @@ def calculate_staleness_metrics(
             )
             if pre_queue:
                 metrics.update(
-                    _summarize_staleness(pre_queue, prefix=f"{prefix}/pre_queue")
+                    _summarize_staleness(
+                        pre_queue,
+                        prefix=f"{prefix}/pre_queue",
+                        include_buckets=include_buckets,
+                    )
                 )
                 metrics.update(
-                    _summarize_staleness(in_queue, prefix=f"{prefix}/in_queue")
+                    _summarize_staleness(
+                        in_queue,
+                        prefix=f"{prefix}/in_queue",
+                        include_buckets=include_buckets,
+                    )
                 )
     return metrics
 
 
-def _summarize_staleness(lags: list[int], *, prefix: str) -> dict[str, float]:
+def _summarize_staleness(
+    lags: list[int], *, prefix: str, include_buckets: bool
+) -> dict[str, float]:
     """Summarize a nonempty, group-weighted population of integer lags."""
     ordered = sorted(lags)
 
@@ -206,7 +233,6 @@ def _summarize_staleness(lags: list[int], *, prefix: str) -> dict[str, float]:
         upper = math.ceil(position)
         return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
 
-    counts = Counter(lags)
     variance = statistics.pvariance(lags)
     metrics: dict[str, float] = {
         "mean": statistics.fmean(lags),
@@ -216,18 +242,22 @@ def _summarize_staleness(lags: list[int], *, prefix: str) -> dict[str, float]:
         "p50": percentile(0.5),
         "p90": percentile(0.9),
         "p99": percentile(0.99),
-        "frac_zero": counts[0] / len(lags),
+        "frac_zero": lags.count(0) / len(lags),
         "num_groups": float(len(lags)),
     }
-    metrics.update(
-        {
-            f"count_{level}": float(counts[level])
-            for level in range(_STALENESS_HISTOGRAM_MAX + 1)
-        }
-    )
-    metrics[f"count_ge_{_STALENESS_HISTOGRAM_MAX + 1}"] = float(
-        sum(count for lag, count in counts.items() if lag > _STALENESS_HISTOGRAM_MAX)
-    )
+    if include_buckets:
+        counts = Counter(lags)
+        metrics.update(
+            {
+                f"count_{level}": float(counts[level])
+                for level in range(_STALENESS_HISTOGRAM_MAX + 1)
+            }
+        )
+        metrics[f"count_ge_{_STALENESS_HISTOGRAM_MAX + 1}"] = float(
+            sum(
+                count for lag, count in counts.items() if lag > _STALENESS_HISTOGRAM_MAX
+            )
+        )
     return {f"{prefix}/{name}": value for name, value in metrics.items()}
 
 

@@ -12,10 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
+from pydantic import ValidationError
 
-from nemo_rl.algorithms.grpo import RewardScalingConfig, scale_rewards
+from nemo_rl.algorithms.grpo import (
+    GRPOConfig,
+    RewardScalingConfig,
+    add_grpo_token_loss_masks_and_generation_logprobs,
+    scale_rewards,
+)
+from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
@@ -23,6 +32,166 @@ from nemo_rl.algorithms.reward_functions import (
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from tests.unit.algorithms.utils import create_mock_batch_with_responses
+
+
+class TestRewardScalingValidation:
+    """Validate active bounds at configuration construction on every path."""
+
+    @pytest.mark.parametrize(
+        ("target_min", "target_max"), [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)]
+    )
+    def test_accepts_finite_target_intervals(
+        self, target_min: float, target_max: float
+    ) -> None:
+        config = RewardScalingConfig(
+            enabled=True, target_min=target_min, target_max=target_max
+        )
+        assert (config.target_min, config.target_max) == (target_min, target_max)
+
+    @pytest.mark.parametrize(("source_min", "source_max"), [(1.0, 1.0), (1.0, 0.0)])
+    def test_rejects_empty_or_inverted_source_interval(
+        self, source_min: float, source_max: float
+    ) -> None:
+        with pytest.raises(ValidationError, match="reward_scaling.source_min"):
+            RewardScalingConfig(
+                enabled=True, source_min=source_min, source_max=source_max
+            )
+
+    @pytest.mark.parametrize(
+        "bound", ["source_min", "source_max", "target_min", "target_max"]
+    )
+    @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+    def test_rejects_non_finite_bounds(self, bound: str, value: float) -> None:
+        with pytest.raises(ValidationError, match="bounds must be finite"):
+            RewardScalingConfig(
+                enabled=True,
+                source_min=value if bound == "source_min" else 0.0,
+                source_max=value if bound == "source_max" else 1.0,
+                target_min=value if bound == "target_min" else 0.0,
+                target_max=value if bound == "target_max" else 1.0,
+            )
+
+    def test_ignores_unused_invalid_bounds_when_disabled(self) -> None:
+        config = RewardScalingConfig(
+            enabled=False,
+            source_min=1.0,
+            source_max=1.0,
+            target_min=math.nan,
+            target_max=math.inf,
+        )
+        assert not config.enabled
+
+    @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            {"source_min": 1.0, "source_max": 1.0},
+            {"source_min": 1.0, "source_max": 0.0},
+            {"source_min": math.nan},
+            {"target_max": math.inf},
+        ],
+    )
+    def test_algorithm_config_rejects_invalid_scaling(
+        self,
+        algorithm_type: type[GRPOConfig] | type[PPOConfig],
+        bounds: dict[str, float],
+    ) -> None:
+        with pytest.raises(ValidationError) as error:
+            algorithm_type(reward_scaling={"enabled": True, **bounds})
+        assert error.value.errors()[0]["loc"] == ("reward_scaling",)
+
+
+class TestRewardShapingValidation:
+    """Reject invalid active settings when either algorithm loads its config."""
+
+    @pytest.mark.parametrize("max_response_length", [256, 512, 1024])
+    def test_warns_when_the_buffer_covers_the_response_length(
+        self, max_response_length: int, recwarn: pytest.WarningsRecorder
+    ) -> None:
+        RewardShapingConfig(
+            enabled=True,
+            overlong_buffer_length=512,
+            overlong_buffer_penalty=1,
+            max_response_length=max_response_length,
+        )
+
+        assert len(recwarn) == int(max_response_length <= 512)
+        if recwarn:
+            message = str(recwarn[0].message)
+            assert (
+                f"reward_shaping.max_response_length={max_response_length}" in message
+            )
+            assert "reward_shaping.overlong_buffer_length=512" in message
+
+    def test_accepts_a_zero_overlong_penalty(self) -> None:
+        RewardShapingConfig(
+            enabled=True,
+            overlong_buffer_length=512,
+            overlong_buffer_penalty=0,
+            max_response_length=4096,
+        )
+
+    @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
+    @pytest.mark.parametrize(
+        ("buffer_length", "penalty", "max_length", "coef"),
+        [
+            (None, 1.0, 4096, None),
+            (512, None, 4096, None),
+            (512, 1.0, None, None),
+            (0, 1.0, 4096, None),
+            (-1, 1.0, 4096, None),
+            (512, -1.0, 4096, None),
+            (512, math.nan, 4096, None),
+            (512, math.inf, 4096, None),
+            (512, -math.inf, 4096, None),
+            (512, 1.0, 4096, -0.1),
+            (512, 1.0, 4096, 1.1),
+        ],
+    )
+    def test_algorithm_reports_the_invalid_shaping_field(
+        self,
+        algorithm_type: type[GRPOConfig] | type[PPOConfig],
+        buffer_length: int | None,
+        penalty: float | None,
+        max_length: int | None,
+        coef: float | None,
+    ) -> None:
+        # Revalidate an existing model too, including settings mutated after loading.
+        shaping = RewardShapingConfig.model_construct(
+            enabled=True,
+            overlong_buffer_length=buffer_length,
+            overlong_buffer_penalty=penalty,
+            max_response_length=max_length,
+            stop_properly_penalty_coef=coef,
+        )
+        with pytest.raises(ValidationError) as error:
+            algorithm_type(reward_shaping=shaping)
+        assert error.value.errors()[0]["loc"] == ("reward_shaping",)
+
+    @pytest.mark.parametrize("coef", [0.0, 0.5, 1.0])
+    def test_truncation_mode_accepts_ignored_invalid_dapo_settings(
+        self, coef: float, recwarn: pytest.WarningsRecorder
+    ) -> None:
+        RewardShapingConfig(
+            enabled=True,
+            stop_properly_penalty_coef=coef,
+            overlong_buffer_length=0,
+            overlong_buffer_penalty=math.nan,
+            max_response_length=-1,
+        )
+        assert not recwarn
+
+    def test_disabled_shaping_accepts_ignored_invalid_settings(
+        self, recwarn: pytest.WarningsRecorder
+    ) -> None:
+        RewardShapingConfig(
+            enabled=False,
+            overlong_buffer_length=0,
+            overlong_buffer_penalty=math.inf,
+            max_response_length=-1,
+            stop_properly_penalty_coef=-1.0,
+        )
+        assert not recwarn
 
 
 def test_reward_scaling_disabled():
@@ -260,15 +429,6 @@ def test_reward_shaping_disabled_does_not_save_unshaped_reward():
     assert "unshaped_total_reward" not in result_batch
 
 
-def test_reward_shaping_optional_defaults_are_none():
-    config = RewardShapingConfig()
-
-    assert config.overlong_buffer_length is None
-    assert config.overlong_buffer_penalty is None
-    assert config.max_response_length is None
-    assert config.stop_properly_penalty_coef is None
-
-
 def test_reward_shaping_missing_config_values():
     """Test that missing required DAPO config values raise ValueError."""
     batch = create_mock_batch_with_responses(
@@ -276,10 +436,11 @@ def test_reward_shaping_missing_config_values():
     )
 
     config = RewardShapingConfig(
-        enabled=True,
+        enabled=False,
         overlong_buffer_penalty=0.1,
         max_response_length=25,
     )
+    config.enabled = True
 
     with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
         apply_reward_shaping(batch, config)
@@ -325,6 +486,98 @@ def test_reward_shaping_missing_assistant_response():
         AssertionError, match="Assistant response not found during reward shaping"
     ):
         apply_reward_shaping(batch, config)
+
+
+def _response_token_lengths(message_logs: list) -> torch.Tensor:
+    add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
+    return torch.stack(
+        [torch.cat([m["token_loss_mask"] for m in log]).sum() for log in message_logs]
+    )
+
+
+@pytest.mark.parametrize("decomposed", [False, True])
+def test_reward_shaping_counts_all_assistant_turns(decomposed: bool) -> None:
+    """Both input paths count every generated assistant turn."""
+
+    def turn(role: str, n: int) -> dict:
+        message = {
+            "role": role,
+            "content": "",
+            "token_ids": torch.zeros(n, dtype=torch.long),
+        }
+        if role == "assistant":
+            message["generation_logprobs"] = torch.zeros(n)
+        return message
+
+    message_logs = [
+        # Single turn: 15 assistant tokens, within the expected length of 20.
+        [turn("user", 5), turn("assistant", 15)],
+        # Two turns: 15 + 10 = 25 assistant tokens, 5 over the expected length.
+        [
+            turn("user", 5),
+            turn("assistant", 15),
+            turn("environment", 3),
+            turn("assistant", 10),
+        ],
+    ]
+    batch = BatchedDataDict(
+        {"message_log": message_logs, "total_reward": torch.tensor([1.0, 1.0])}
+    )
+    if decomposed:
+        batch = BatchedDataDict(
+            {
+                "response_token_lengths": _response_token_lengths(message_logs),
+                "total_reward": torch.tensor([1.0, 1.0]),
+            }
+        )
+
+    config = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=10,
+        overlong_buffer_penalty=1.0,
+        max_response_length=30,
+    )
+    result = apply_reward_shaping(batch, config)
+
+    assert torch.allclose(result["total_reward"], torch.tensor([1.0, 0.5]))
+
+
+@pytest.mark.parametrize("decomposed", [False, True])
+@pytest.mark.parametrize("history_length", [0, 100])
+def test_reward_shaping_excludes_prompt_history(
+    decomposed: bool, history_length: int
+) -> None:
+    """A long history or empty assistant placeholder must not penalize 15 new tokens."""
+    batch = create_mock_batch_with_responses(1, [15], [1.0])
+    batch["message_log"][0][1:1] = [
+        {
+            "role": "assistant",
+            "content": "prompt history",
+            "token_ids": torch.zeros(history_length, dtype=torch.long),
+        },
+        {
+            "role": "user",
+            "content": "follow-up",
+            "token_ids": torch.ones(5, dtype=torch.long),
+        },
+    ]
+    if decomposed:
+        batch = BatchedDataDict(
+            {
+                "response_token_lengths": _response_token_lengths(batch["message_log"]),
+                "total_reward": batch["total_reward"],
+            }
+        )
+    result = apply_reward_shaping(
+        batch,
+        RewardShapingConfig(
+            enabled=True,
+            max_response_length=30,
+            overlong_buffer_length=10,
+            overlong_buffer_penalty=1.0,
+        ),
+    )
+    torch.testing.assert_close(result["total_reward"], torch.tensor([1.0]))
 
 
 def test_reward_shaping_mismatched_lengths():
@@ -410,3 +663,137 @@ def test_stop_properly_penalty_error_cases():
     config.stop_properly_penalty_coef = 1.5
     with pytest.raises(AssertionError, match="stop_properly_penalty_coef must be in"):
         apply_reward_shaping(batch, config)
+
+
+def test_overlong_penalty_is_unbounded_by_default():
+    """Multi-turn lengths can pass max_response_length; the default keeps the old penalty."""
+    batch = BatchedDataDict(
+        total_reward=torch.ones(4),
+        response_token_lengths=torch.tensor([3000, 4096, 8192, 16384]),
+    )
+    config = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=1024,
+        overlong_buffer_penalty=1.0,
+        max_response_length=4096,
+    )
+    result = apply_reward_shaping(batch, config)
+    assert torch.allclose(
+        result["total_reward"], torch.tensor([1.0, 0.0, -4.0, -12.0]), atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("penalty", [0.5, 1.0, 2.0])
+def test_clamp_overlong_penalty_floors_at_the_buffer_penalty(penalty: float):
+    batch = BatchedDataDict(
+        total_reward=torch.ones(5),
+        response_token_lengths=torch.tensor([3000, 3584, 4096, 8192, 16384]),
+    )
+    config = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=1024,
+        overlong_buffer_penalty=penalty,
+        max_response_length=4096,
+        clamp_overlong_penalty=True,
+    )
+    result = apply_reward_shaping(batch, config)
+    # Inside the buffer the penalty is unchanged; past max_response_length it stops at -penalty.
+    expected = torch.tensor(
+        [1.0, 1.0 - 0.5 * penalty, 1.0 - penalty, 1.0 - penalty, 1.0 - penalty]
+    )
+    assert torch.allclose(result["total_reward"], expected, atol=1e-6)
+    assert torch.equal(result["unshaped_total_reward"], torch.ones(5))
+
+
+def test_combine_stop_properly_and_overlong_applies_both(capsys):
+    batch = BatchedDataDict(
+        total_reward=torch.ones(4),
+        response_token_lengths=torch.tensor([3000, 4096, 8192, 16384]),
+        truncated=torch.tensor([False, True, True, True]),
+    )
+    config = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=1024,
+        overlong_buffer_penalty=1.0,
+        max_response_length=4096,
+        stop_properly_penalty_coef=0.5,
+        combine_stop_properly_and_overlong=True,
+        clamp_overlong_penalty=True,
+    )
+    result = apply_reward_shaping(batch, config)
+
+    assert "[WARN]" not in capsys.readouterr().out
+    # Truncated rows are scaled first (1.0 -> 0.5), then the clamped overlong penalty applies.
+    expected = torch.tensor([1.0, -0.5, -0.5, -0.5])
+    assert torch.allclose(result["total_reward"], expected, atol=1e-6)
+    assert torch.equal(result["unshaped_total_reward"], torch.ones(4))
+
+
+def test_stop_properly_alone_still_ignores_the_overlong_settings(capsys):
+    batch = BatchedDataDict(
+        total_reward=torch.ones(2),
+        response_token_lengths=torch.tensor([3000, 16384]),
+        truncated=torch.tensor([False, True]),
+    )
+    config = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=1024,
+        overlong_buffer_penalty=1.0,
+        max_response_length=4096,
+        stop_properly_penalty_coef=0.5,
+    )
+    result = apply_reward_shaping(batch, config)
+
+    assert "[WARN]" in capsys.readouterr().out
+    assert torch.allclose(result["total_reward"], torch.tensor([1.0, 0.5]), atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("buffer_length", "penalty", "max_length"),
+    [(None, 1.0, 4096), (512, None, 4096), (512, 1.0, None), (0, 1.0, 4096)],
+)
+def test_combine_stop_properly_and_overlong_validates_the_overlong_settings(
+    buffer_length: int | None, penalty: float | None, max_length: int | None
+):
+    with pytest.raises(ValidationError):
+        RewardShapingConfig(
+            enabled=True,
+            overlong_buffer_length=buffer_length,
+            overlong_buffer_penalty=penalty,
+            max_response_length=max_length,
+            stop_properly_penalty_coef=0.5,
+            combine_stop_properly_and_overlong=True,
+        )
+
+
+def test_combine_flag_without_stop_properly_coef_is_rejected():
+    with pytest.raises(ValidationError, match="needs stop_properly_penalty_coef"):
+        RewardShapingConfig(
+            enabled=True,
+            overlong_buffer_length=512,
+            overlong_buffer_penalty=1.0,
+            max_response_length=4096,
+            combine_stop_properly_and_overlong=True,
+        )
+
+
+def test_clamp_flag_ignored_by_truncation_mode_is_rejected():
+    with pytest.raises(ValidationError, match="has no effect"):
+        RewardShapingConfig(
+            enabled=True,
+            overlong_buffer_length=512,
+            overlong_buffer_penalty=1.0,
+            max_response_length=4096,
+            stop_properly_penalty_coef=0.5,
+            clamp_overlong_penalty=True,
+        )
+
+
+def test_combine_mode_error_does_not_suggest_the_truncation_penalty():
+    with pytest.raises(ValidationError) as error:
+        RewardShapingConfig(
+            enabled=True,
+            stop_properly_penalty_coef=0.5,
+            combine_stop_properly_and_overlong=True,
+        )
+    assert "or set stop_properly_penalty_coef" not in str(error.value)

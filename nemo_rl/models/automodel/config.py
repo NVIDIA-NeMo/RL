@@ -36,6 +36,7 @@ class DistributedContext(NamedTuple):
     dp_size: int
     tp_size: int
     cp_size: int
+    pp_size: int
 
 
 class RuntimeConfig(NamedTuple):
@@ -90,3 +91,13 @@ class ModelAndOptimizerState(NamedTuple):
     model_config: Any
     peft_config: Optional[PeftConfig]
     autocast_enabled: bool
+    # Draft co-training (eagle3/dspark/dflash, Automodel only): the draft
+    # model sharing the policy's optimizer, and the composite module used
+    # for optimizer state I/O.
+    draft_model: Optional[torch.nn.Module] = None
+    composite_model: Optional[torch.nn.Module] = None
+    # Draft co-training runtime (loss, hidden capture, grad-norm reporting);
+    # built alongside draft_model, None when draft co-training is disabled.
+    draft_runtime: Optional[Any] = None
+    # AutoPipeline owning this rank's model stage, or None without PP.
+    pipeline: Optional[Any] = None

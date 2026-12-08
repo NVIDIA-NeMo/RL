@@ -1,6 +1,4 @@
 defaults: ../../../../examples/modelopt/qa_grpo_qwen3_30ba3b_megatron.yaml
-cluster:
-  segment_size: null
 grpo:
   max_num_steps: 300
   val_at_end: true
@@ -13,15 +11,8 @@ checkpointing:
 policy:
   quant_cfg: examples/modelopt/quant_configs/nvfp4_experts.yaml
   generation:
-    quant_cfg: examples/modelopt/quant_configs/nvfp4_experts.yaml
+    quant_cfg: null
     real_quant: true
-    real_quant_ignore:
-    - lm_head
-    - '*output_layer*'
-    - '*mlp.gate*'
-    - '*router*'
-    - '*self_attention*'
-    - '*self_attn*'
     vllm_kwargs:
       moe_backend: auto
 logger:

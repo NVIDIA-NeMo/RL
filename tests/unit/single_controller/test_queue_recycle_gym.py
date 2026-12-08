@@ -1,3 +1,17 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Gym prompt identity through real rollout, replay, and recycle/resume code.
 
 Only Gym transport and remote storage are replaced; no GPU or external Gym service is needed.
@@ -18,6 +32,9 @@ from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.payload import record_to_train_batch
 from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome
+from tests.unit.single_controller._rollout_checkpoints import (
+    attach_rollout_checkpointing,
+)
 from tests.unit.single_controller.test_queue_recycle import (
     buffer_and_sampler,
     restore,
@@ -124,7 +141,10 @@ async def test_gym_preserves_source_identity_without_changing_training_payload(
     assert record.metadata == {"task_name": task_name}
     assert record.metadata["task_name"] is source.get("task_name")
     assert source == original
-    assert record.extra_env_info == source["extra_env_info"]
+    assert record.extra_env_info == {
+        **source["extra_env_info"],
+        "attribution_key": "grading-agent",
+    }
     assert record.extra_env_info is not source["extra_env_info"]
     assert len(calls) == 1
     assert record.rollout_metrics["grading-agent/reward/mean"] == 0.5
@@ -213,6 +233,7 @@ async def test_gym_recycle_and_resume_preserve_prompt_and_prefetched_batch(
     monkeypatch.setattr(
         manager, "generate_and_push", AsyncMock(side_effect=generate_then_pause)
     )
+    attach_rollout_checkpointing(ctrl)
     task = asyncio.create_task(ctrl._rollout_pump())
     try:
         await asyncio.wait_for(finished.wait(), timeout=3)

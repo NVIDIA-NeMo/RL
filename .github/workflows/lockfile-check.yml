@@ -26,23 +26,37 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - "3rdparty/**"
-      - "docker/dynamo/pyproject.toml"
-      - "docker/dynamo/uv.lock"
       - ".github/workflows/lockfile-check.yml"
 
 jobs:
   check:
     name: uv lock check
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: "recursive"
+          persist-credentials: false
+
+      # Check with the uv that writes the lock (the Dockerfile's), not the newest
+      # release: a newer uv can rewrite the lock's markers and call it stale.
+      - name: Read uv version from Dockerfile
+        id: uv-version
+        run: |
+          uv_version="$(sed -nE 's/^ARG[[:space:]]+UV_VERSION=([^[:space:]#]+).*$/\1/p' docker/Dockerfile)"
+          if [[ ! "$uv_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid UV_VERSION from docker/Dockerfile: $uv_version" >&2
+            exit 1
+          fi
+          echo "version=$uv_version" >> "$GITHUB_OUTPUT"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
+          version: ${{ steps.uv-version.outputs.version }}
           enable-cache: true
 
       # Building megatron-bridge's metadata provisions its build requirements
@@ -50,6 +64,3 @@ jobs:
       # uv.lock is slow (~5 min); cached runs are fast.
       - name: Check lockfile is up to date
         run: uv lock --check
-
-      - name: Check Dynamo lockfile is up to date
-        run: uv lock --check --directory docker/dynamo

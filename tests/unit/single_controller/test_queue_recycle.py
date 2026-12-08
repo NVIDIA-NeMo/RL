@@ -1,3 +1,17 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """CPU queue-recycle contracts, including Miles' prefetch/version boundary."""
 
 import asyncio
@@ -39,6 +53,9 @@ from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.rollout_manager import RolloutOutcome
 from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
+from tests.unit.single_controller._rollout_checkpoints import (
+    attach_rollout_checkpointing,
+)
 from tests.unit.single_controller.test_single_controller_actor import (
     _train_pump_controller,
 )
@@ -277,7 +294,8 @@ async def test_cleanup_failure_keeps_original_ownership_without_retry_duplicate(
 async def snapshot(buffer):
     async with buffer.data_plane_checkpoint_barrier.checkpoint():
         state = buffer.metadata_state_dict(
-            saved_capacity=3, additional_groups=buffer.training_owned_replay_groups()
+            saved_capacity=3,
+            already_claimed_groups=buffer.training_owned_replay_groups(),
         )
         stream = io.BytesIO()
         torch.save(state, stream)
@@ -327,7 +345,8 @@ async def test_checkpoint_cut_survives_prefetch_before_sidecar_serialization() -
 
     async with buffer.data_plane_checkpoint_barrier.checkpoint():
         state = buffer.metadata_state_dict(
-            saved_capacity=3, additional_groups=buffer.training_owned_replay_groups()
+            saved_capacity=3,
+            already_claimed_groups=buffer.training_owned_replay_groups(),
         )
         sampler.start_prefetch(dequeue_version=17, num_groups=1)
         # The checkpoint barrier holds the prefetch claim until the cut is taken.
@@ -412,15 +431,17 @@ async def test_controller_prefetches_before_refit_and_logs_training_gap_eight(
     versions = []
     dump_versions: list[tuple[int, int]] = []
 
-    def finish_dump(step: int, rows: int) -> None:
+    def finish_dump(step: int, receipts: list) -> None:
         dump_versions.append((step, ctrl._trainer_version))
-        assert rows == 0  # The no-op advantage stage writes no dump rows.
+        assert receipts == []  # The no-op advantage stage writes no dump chunks.
         if step == 0:
             assert [g["group_id"] for g in buffer.queue_training_groups(18)] == ["next"]
 
     if dump_enabled:
         ctrl._train_data_dump = SimpleNamespace(finish_step=finish_dump)
-        ctrl._train_data_dump_rows = 0
+        ctrl._train_data_dump_receipts = []
+        ctrl._advantage_actors = []
+        ctrl._advantage_computer = SimpleNamespace(flush_train_data_dump=lambda: None)
 
     async def sync_weights(**kwargs):
         versions.append(ctrl._trainer_version)
@@ -509,6 +530,7 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt()
         reserve_prompt_group=reserve,
         generate_and_push=generate,
     )
+    attach_rollout_checkpointing(ctrl)
     task = asyncio.create_task(ctrl._rollout_pump())
     try:
         await asyncio.wait_for(finished.wait(), timeout=3)

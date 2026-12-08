@@ -39,10 +39,34 @@ def _assert_counts(metrics: dict[str, float], prefix: str, values: list[int]) ->
     assert f"{prefix}/distribution" not in metrics
 
 
+def test_detailed_buckets_are_opt_in_at_all_scopes():
+    samples = [("a_g0", 0), ("b_g0", 45)]
+    metadata = {
+        "train_weight_version": 50,
+        "sample_categories": {"a_g0": "math", "b_g0": "math/algebra"},
+        "sample_ready_versions": {"a_g0": 5, "b_g0": 45},
+    }
+    summaries = calculate_staleness_metrics(samples, **metadata)
+    assert not any("/count_" in key for key in summaries)
+    assert summaries["staleness/total/num_groups"] == 2
+    assert summaries["staleness/decomposition/frac_known"] == 1
+    detailed = calculate_staleness_metrics(samples, **metadata, include_buckets=True)
+    assert {k: v for k, v in detailed.items() if "/count_" not in k} == summaries
+    for prefix in (
+        "staleness",
+        "staleness/category/math",
+        "staleness/category/math/algebra",
+    ):
+        for phase in ("total", "pre_queue", "in_queue"):
+            assert f"{prefix}/{phase}/count_ge_41" in detailed
+    assert detailed["staleness/category/math/count_ge_41"] == 1
+
+
 def test_counts_groups_once_despite_unequal_sibling_counts():
     metrics = calculate_staleness_metrics(
         [("fresh_g0", 5), ("fresh_g1", 5), ("fresh_g2", 5), ("old_g0", 3)],
         train_weight_version=5,
+        include_buckets=True,
     )
 
     assert metrics["staleness/total/mean"] == 1
@@ -56,10 +80,22 @@ def test_counts_groups_once_despite_unequal_sibling_counts():
     assert metrics["staleness/total/frac_zero"] == 0.5
 
 
+def test_explicit_group_ids_pool_forest_rows_under_the_dispatch_group():
+    metrics = calculate_staleness_metrics(
+        [("leaf-a", 8), ("leaf-b", 7), ("leaf-c", 9)],
+        train_weight_version=10,
+        sample_group_ids={"leaf-a": "p1", "leaf-b": "p1", "leaf-c": "p2"},
+    )
+    assert metrics["staleness/total/num_groups"] == 2
+    assert metrics["staleness/total/mean"] == 2
+
+
 def test_pools_chunks_instead_of_averaging_chunk_statistics():
     chunks = [[("a_g0", 10)], [("b_g0", 8), ("c_g0", 8), ("d_g0", 6)]]
     metrics = calculate_staleness_metrics(
-        (sample for chunk in chunks for sample in chunk), train_weight_version=10
+        (sample for chunk in chunks for sample in chunk),
+        train_weight_version=10,
+        include_buckets=True,
     )
 
     _assert_counts(metrics, "staleness/total", [0, 2, 2, 4])
@@ -76,6 +112,7 @@ def test_uses_oldest_group_version_and_canonical_id_suffix():
     metrics = calculate_staleness_metrics(
         [("task_g12_g0", 7), ("task_g12_g1", 5), ("task_gx", 6)],
         train_weight_version=8,
+        include_buckets=True,
     )
 
     _assert_counts(metrics, "staleness/total", [3, 2])
@@ -86,6 +123,7 @@ def test_scalar_counts_have_fixed_buckets_and_overflow():
     metrics = calculate_staleness_metrics(
         [("a_g0", 60), ("b_g0", 20), ("c_g0", 19), ("d_g0", 0)],
         train_weight_version=60,
+        include_buckets=True,
     )
 
     _assert_counts(metrics, "staleness/total", [0, 40, 41, 60])
@@ -178,6 +216,7 @@ def test_category_statistics_pool_groups_across_chunks_without_sibling_weighting
             "c_g0": "ifbench",
             "d_g0": "code",
         },
+        include_buckets=True,
     )
     _assert_counts(metrics, "staleness/total", [0, 2, 4, 10])
     assert metrics["staleness/total/mean"] == 4
@@ -201,6 +240,7 @@ def test_missing_category_is_counted_under_unknown_for_old_checkpoint_tags():
         [("old_g0", 2), ("old_g1", 2), ("new_g0", 3)],
         train_weight_version=3,
         sample_categories={"new_g0": "math"},
+        include_buckets=True,
     )
     _assert_counts(metrics, "staleness/category/unknown", [1])
     _assert_counts(metrics, "staleness/category/math", [0])
@@ -212,6 +252,7 @@ def test_category_labels_are_escaped_without_collisions_or_overwriting_total():
         [("a", 0), ("b", 1), ("c", 2), ("d", 3)],
         train_weight_version=3,
         sample_categories={"a": "a/b", "b": "a%2Fb", "c": "a_b", "d": "total"},
+        include_buckets=True,
     )
     _assert_counts(metrics, "staleness/category/a/b/total", [3])
     _assert_counts(metrics, "staleness/category/a%252Fb", [2])
@@ -226,6 +267,7 @@ def test_hierarchical_categories_do_not_overwrite_parent_statistics():
         train_weight_version=4,
         sample_categories={"a": "math", "b": "math/total", "c": "math/dapo-math-17k"},
         sample_ready_versions={"a": 2, "b": 3, "c": 4},
+        include_buckets=True,
     )
     _assert_counts(metrics, "staleness/category/math/total", [3])
     _assert_counts(metrics, "staleness/category/math/total/total", [2])
@@ -240,6 +282,7 @@ def test_category_uses_oldest_sibling_version_and_retains_overflow():
         [("group_g0", 49), ("group_g1", 0)],
         train_weight_version=50,
         sample_categories={"group_g0": "math", "group_g1": "math"},
+        include_buckets=True,
     )
     _assert_counts(metrics, "staleness/category/math", [50])
     assert metrics["staleness/category/math/count_ge_41"] == 1
@@ -282,6 +325,7 @@ def test_queue_decomposition_uses_group_weighting_and_preserves_total() -> None:
             "c_g0": "code",
         },
         sample_ready_versions={"a_g0": 12, "a_g1": 12, "b_g0": 15, "c_g0": 15},
+        include_buckets=True,
     )
     _assert_counts(metrics, "staleness/total", [5, 3, 0])
     _assert_counts(metrics, "staleness/pre_queue", [2, 3, 0])
@@ -312,6 +356,7 @@ def test_old_checkpoint_groups_keep_total_without_fabricated_queue_lags() -> Non
         train_weight_version=4,
         sample_categories={"new_g0": "math"},
         sample_ready_versions={"new_g0": 2},
+        include_buckets=True,
     )
     _assert_counts(metrics, "staleness/total", [4, 3])
     _assert_counts(metrics, "staleness/pre_queue", [1])
@@ -366,6 +411,7 @@ def test_decomposition_counts_overflow() -> None:
         [("group_g0", 0)],
         train_weight_version=90,
         sample_ready_versions={"group_g0": 45},
+        include_buckets=True,
     )
     for phase, lag in [("total", 90), ("pre_queue", 45), ("in_queue", 45)]:
         _assert_counts(metrics, f"staleness/{phase}", [lag])

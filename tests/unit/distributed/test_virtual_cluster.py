@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import logging
 import os
 import random
 import re
@@ -24,6 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import ray
+from ray._common.utils import load_class
 
 from nemo_rl.distributed import virtual_cluster
 from nemo_rl.distributed.virtual_cluster import (
@@ -56,6 +58,8 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_node_ip_and_free_port,
     _init_ray,
     _reserve_data_plane_ports,
+    get_bundle_gpu_id,
+    get_reordered_bundle,
 )
 from nemo_rl.utils.venvs import create_local_venv
 from tests.unit.conftest import TEST_ASSETS_DIR
@@ -118,28 +122,6 @@ def test_env_max_retries_non_integer():
         with pytest.raises(ValueError):
             cluster = RayVirtualCluster(bundle_ct_per_node_list=[1])
             cluster._init_placement_groups()
-
-
-def test_env_max_retries_default_value():
-    """Test that default value for NRL_VIRTUAL_CLUSTER_MAX_RETRIES is used when not set."""
-
-    # Ensure environment variable is not set
-    with (
-        patch.dict(os.environ, {}, clear=True),
-        patch(
-            "nemo_rl.distributed.virtual_cluster.RayVirtualCluster._init_placement_groups"
-        ) as mock_init,
-    ):
-        # Mock successful initialization
-        mock_init.return_value = [MagicMock()]
-
-        # Create cluster
-        cluster = RayVirtualCluster(bundle_ct_per_node_list=[1])
-        cluster._init_placement_groups()
-
-        # Default value should be 6 (as seen in the code)
-        # We can't directly verify this, but we can check that initialization was attempted
-        assert mock_init.call_count == 1
 
 
 def test_env_max_retries_exhausted():
@@ -422,6 +404,58 @@ def test_create_sorted_bundle_indices_for_unified_pg():
     assert 1 in cluster._sorted_bundle_indices
 
 
+def test_get_bundle_gpu_id_matches_bundle_probe():
+    """get_bundle_gpu_id returns the GPU Ray assigned to each bundle."""
+    cluster = RayVirtualCluster(bundle_ct_per_node_list=[2], use_gpus=True)
+    try:
+        (pg,) = cluster.get_placement_groups()
+        bundles, gpu_ids, _ = get_reordered_bundle(pg)
+        expected = dict(zip(bundles, gpu_ids))
+        assert {b: get_bundle_gpu_id(pg, b) for b in range(2)} == expected
+        assert len(set(expected.values())) == 2
+    finally:
+        cluster.shutdown()
+
+
+def test_claim_gpu_metrics_one_group_per_cluster(caplog):
+    """Only one process can sample a GPU: the first group on a cluster samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=2, name="shared"
+    )
+    assert cluster.claim_gpu_metrics("a") is True
+    assert cluster.claim_gpu_metrics("a") is True  # the same group again, e.g. rebuilt
+    with caplog.at_level(logging.INFO, logger="nemo_rl.distributed.virtual_cluster"):
+        assert cluster.claim_gpu_metrics("b") is False
+    assert "in a's reports; b's reports have none" in caplog.text
+
+
+@pytest.mark.parametrize("max_colocated,expected", [(2, False), (1, True)])
+def test_claim_gpu_metrics_generation_yields_only_shared_gpus(max_colocated, expected):
+    """Colocated generation leaves the GPUs to training; on its own GPUs it samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=max_colocated
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is expected
+
+
+def test_claim_gpu_metrics_yielding_group_created_first_leaves_the_claim_open():
+    """PPO builds vLLM before the policy and the critic: the policy still samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=3
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is False
+    assert cluster.claim_gpu_metrics("lm_policy") is True
+    assert cluster.claim_gpu_metrics("lm_value") is False
+
+
+def test_node_ids_name_each_node_of_the_cluster_once():
+    cluster = RayVirtualCluster(bundle_ct_per_node_list=[2], use_gpus=False)
+    try:
+        assert cluster.get_node_ids() == [ray.get_runtime_context().get_node_id()]
+    finally:
+        cluster.shutdown()
+
+
 def test_not_create_sorted_bundle_indices_for_per_node_pg():
     """Test that sorted bundle indices are not created for a per-node placement group."""
     cluster = RayVirtualCluster(bundle_ct_per_node_list=[2], use_gpus=True)
@@ -694,11 +728,6 @@ class TestReserveDataPlanePorts:
 
 class TestRayVirtualClusterPortRange:
     """Tests for port range propagation in RayVirtualCluster."""
-
-    def test_default_port_range(self):
-        cluster = RayVirtualCluster(bundle_ct_per_node_list=[1])
-        assert cluster.port_range_low == DEFAULT_MASTER_PORT_RANGE_LOW
-        assert cluster.port_range_high == DEFAULT_MASTER_PORT_RANGE_HIGH
 
     def test_custom_port_range(self):
         cluster = RayVirtualCluster(
@@ -988,6 +1017,48 @@ def test_actor_registry_honors_system_flag(use_system_executable):
     else:
         envs = payload["envs"]
         assert envs[
-            "nemo_rl.models.policy.workers.dtensor_policy_worker_v2.DTensorPolicyWorkerV2"
+            "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker"
         ].startswith("uv run")
         assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith("uv run")
+
+
+def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
+    """TRT-LLM's MPI_Init breaks under srun's launcher env; other workers keep it."""
+    from nemo_rl.distributed.virtual_cluster import init_ray
+
+    with (
+        patch("ray.init") as mock_ray_init,
+        patch("ray.cluster_resources") as mock_cluster_resources,
+    ):
+        mock_cluster_resources.return_value = {"nrl_tag_0": 1}
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}, clear=True):
+            init_ray()
+        hook_path = mock_ray_init.call_args_list[0][1]["runtime_env"][
+            "worker_process_setup_hook"
+        ]
+    # A module path, as Ray loads it in each worker: a callable would break a
+    # nested ray.init (vLLM's EngineCore at TP>1).
+    assert isinstance(hook_path, str)
+    hook = load_class(hook_path)
+
+    launcher = {
+        "SLURM_JOBID": "14",
+        "SLURM_JOB_ID": "14",
+        "SLURM_STEP_ID": "0",
+        "PMIX_NAMESPACE": "x",
+        "PMI_FD": "3",
+        "MPI_LOCALRANKID": "0",
+        "OMPI_MCA_plm": "s",
+        "OMPI_ALLOW_RUN_AS_ROOT": "1",
+    }
+    kept = {"PRTE_ALLOW_RUN_AS_ROOT": "1", "HOME": "/root"}
+    env = {**launcher, **kept}
+    spec = "importlib.util.find_spec"
+
+    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=object()):
+        hook()
+        assert dict(os.environ) == kept
+
+    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=None):
+        hook()
+        assert dict(os.environ) == env

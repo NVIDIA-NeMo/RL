@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import os
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any, Mapping, Optional
+from functools import partial
+from typing import TYPE_CHECKING, Any, Mapping, Optional, cast
 
 import numpy as np
 import torch
@@ -25,28 +27,37 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
 from nemo_rl.algorithms.utils import maybe_pad_last_batch, set_seed
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
 from nemo_rl.data.datasets import AllTaskProcessedDataset
+from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data.llm_message_utils import (
     add_loss_mask_to_message_log,
     batched_message_log_to_flat_message,
+    validate_precomputed_loss_masks,
 )
 from nemo_rl.data.multimodal_utils import PER_TOKEN_MULTIMODAL_FIELDS, PackedTensor
-from nemo_rl.data.utils import load_dataloader_state
+from nemo_rl.data.utils import load_dataloader_state, save_dataloader_state
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
     RayVirtualCluster,
     prepare_segment_topology,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import PolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.telemetry.instrumentation import (
+    RL_ITERATION_ATTR,
     evaluate_span,
+    iteration_scope,
     managed_span,
     umbrella_span,
     umbrella_trace_fn,
@@ -108,6 +119,14 @@ class SFTConfig(BaseModel, extra="allow"):
     val_at_end: bool = False
     seed: int = 42
     only_unmask_final: bool = False
+    # SFT v2 with policy.megatron_cfg.checkpoint.async_save only. Instead of blocking
+    # the next step until an async checkpoint's disk write lands, finalize it at a
+    # later step boundary once every rank's write is done, so the write overlaps
+    # training. tmp_step_N is renamed to step_N after that finalize; the next save and
+    # training exit still finalize blocking. Cost: until the finalize, only tmp_step_N
+    # exists and resume ignores it, so a crash in that window (typically one step)
+    # resumes from the previous checkpoint. Teardown after a failure still publishes it.
+    defer_async_checkpoint_finalize: bool = False
 
 
 class MasterConfig(BaseModel, extra="allow"):
@@ -118,6 +137,155 @@ class MasterConfig(BaseModel, extra="allow"):
     cluster: ClusterConfig
     checkpointing: CheckpointingConfig
     telemetry: Optional[TelemetryConfig] = None
+
+
+def _uses_direct_megatron_sft_packing(
+    dataset: Optional[AllTaskProcessedDataset],
+) -> bool:
+    if dataset is None:
+        return False
+    task_data_processors = dataset.task_data_processors
+    return (
+        isinstance(task_data_processors, dict)
+        and "megatron_sft_packed" in task_data_processors
+    )
+
+
+def _validate_direct_megatron_sft_setup(
+    master_config: MasterConfig,
+    train_dataset: Optional[AllTaskProcessedDataset],
+    val_dataset: Optional[AllTaskProcessedDataset],
+    loss_fn: NLLLossFn,
+) -> None:
+    direct_train = _uses_direct_megatron_sft_packing(train_dataset)
+    direct_validation = _uses_direct_megatron_sft_packing(val_dataset)
+    uses_direct_packing = direct_train or direct_validation
+    if not uses_direct_packing:
+        return
+
+    for dataset in (train_dataset, val_dataset):
+        if dataset is None or not isinstance(dataset.task_data_processors, dict):
+            continue
+        if (
+            "megatron_sft_packed" in dataset.task_data_processors
+            and len(dataset.task_data_processors) != 1
+        ):
+            raise ValueError(
+                "SFT cannot mix direct Megatron-LM prepacked and regular datasets"
+            )
+
+    # Every MegatronSFTPackedDataset registers under task_name
+    # "megatron_sft_packed", so a second one overwrites the first in
+    # task_data_processors and the guard above still sees a single entry. The
+    # config is the only place the duplicate is still visible.
+    for split_name in ("train", "validation"):
+        split_config = master_config.data.get(split_name)
+        if split_config is None:
+            continue
+        entries = (
+            list(split_config)
+            if isinstance(split_config, (list, tuple))
+            else [split_config]
+        )
+        packed_entries = sum(
+            1
+            for entry in entries
+            if hasattr(entry, "get")
+            and entry.get("dataset_name") == "megatron_sft_packed"
+        )
+        if packed_entries > 1:
+            raise ValueError(
+                f"data.{split_name} configures {packed_entries} "
+                "megatron_sft_packed datasets, but they all register under the "
+                "same task name so only the last one would be used. Merge them "
+                "into one packed dataset."
+            )
+
+    policy_config = master_config.policy
+    megatron_cfg = policy_config.get("megatron_cfg")
+    if megatron_cfg is None or not megatron_cfg["enabled"]:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires the Megatron backend"
+        )
+    if "draft" in policy_config and policy_config["draft"]["enabled"]:
+        raise NotImplementedError(
+            "Direct Megatron-LM prepacked SFT does not support draft training"
+        )
+    if policy_config["dynamic_batching"]["enabled"]:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires dynamic batching to be disabled"
+        )
+    if direct_train and policy_config["train_micro_batch_size"] != 1:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires policy.train_micro_batch_size=1"
+        )
+    if direct_validation and master_config.sft.val_micro_batch_size != 1:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires sft.val_micro_batch_size=1"
+        )
+    if "router_replay" in policy_config and policy_config["router_replay"]["enabled"]:
+        raise NotImplementedError(
+            "Direct Megatron-LM prepacked SFT does not support router replay"
+        )
+    if master_config.sft.only_unmask_final:
+        raise ValueError(
+            "sft.only_unmask_final=true is not supported with direct "
+            "Megatron-LM prepacked SFT because its assistant-token loss masks "
+            "were materialized during offline packing. Set "
+            "sft.only_unmask_final=false or use the online SFT data path."
+        )
+
+    if "sequence_packing" in policy_config and policy_config["sequence_packing"].get(
+        "fuse_loss", False
+    ):
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT does not support "
+            "policy.sequence_packing.fuse_loss=true"
+        )
+
+    if type(loss_fn) is not NLLLossFn or loss_fn.use_fused_linear_logprobs:
+        raise TypeError(
+            "Direct Megatron-LM prepacked SFT requires the standard NLLLossFn "
+            "with use_fused_linear_logprobs=false."
+        )
+
+
+def _validate_automodel_pipeline_sft_setup(master_config: MasterConfig) -> None:
+    """Reject SFT settings a pipeline-parallel Automodel policy cannot run.
+
+    Pipeline stage buffers are sized for policy.train_micro_batch_size, so
+    validation must run microbatches of the same size.
+    """
+    policy_config = master_config.policy
+    automodel_cfg = policy_config.get("automodel_cfg")
+    if automodel_cfg is None or not automodel_cfg["enabled"]:
+        return
+    if cast(AutomodelConfig, automodel_cfg)["pipeline_parallel_size"] == 1:
+        return
+    if (
+        master_config.sft.val_micro_batch_size
+        != policy_config["train_micro_batch_size"]
+    ):
+        raise ValueError(
+            "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
+            "sft.val_micro_batch_size to equal policy.train_micro_batch_size; got "
+            f"{master_config.sft.val_micro_batch_size} and "
+            f"{policy_config['train_micro_batch_size']}."
+        )
+
+
+def _build_sft_collate_fn(
+    policy_config: PolicyConfig,
+) -> Callable[[list[DatumSpec]], BatchedDataDict[Any]]:
+    megatron_cfg = policy_config.get("megatron_cfg")
+    context_parallel_size = None
+    if megatron_cfg is not None and megatron_cfg["enabled"]:
+        context_parallel_size = int(megatron_cfg["context_parallel_size"])
+
+    return partial(
+        rl_collate_fn,
+        megatron_sft_context_parallel_size=context_parallel_size,
+    )
 
 
 # =======================================================
@@ -145,6 +313,11 @@ def setup(
         Tuple of policy, cluster, dataloader, tokenizer, loss_fn, math_env, master_config, logger
     """
     set_seed(master_config.sft.seed)
+    if master_config.sft.defer_async_checkpoint_finalize:
+        raise ValueError(
+            "sft.defer_async_checkpoint_finalize is only supported by SFT v2. "
+            "Set it to false, or run SFT v2 (examples/run_sft_v2.py)."
+        )
 
     # Extract individual configs for easier access
     policy_config = master_config.policy
@@ -160,7 +333,22 @@ def setup(
         processor = tokenizer
         tokenizer = processor.tokenizer
 
-    checkpointing_pretrained = checkpointing_config.get("pretrained_checkpoint")
+    megatron_cfg = policy_config.get("megatron_cfg")
+    use_fused_linear_logprobs = bool(
+        megatron_cfg is not None
+        and megatron_cfg["enabled"]
+        and megatron_cfg.get("use_fused_linear_logprobs")
+    )
+    loss_fn = NLLLossFn(use_fused_linear_logprobs=use_fused_linear_logprobs)
+    _validate_direct_megatron_sft_setup(
+        master_config,
+        train_dataset,
+        val_dataset,
+        loss_fn,
+    )
+    _validate_automodel_pipeline_sft_setup(master_config)
+
+    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
@@ -186,11 +374,12 @@ def setup(
     else:
         if train_dataset is None:
             raise ValueError("The Hugging Face SFT backend requires a train dataset.")
+        sft_collate_fn = _build_sft_collate_fn(policy_config)
         train_dataloader = StatefulDataLoader(
             train_dataset,
             batch_size=policy_config["train_global_batch_size"],
             shuffle=data_config["shuffle"],
-            collate_fn=rl_collate_fn,
+            collate_fn=sft_collate_fn,
             drop_last=True,
             num_workers=data_config["num_workers"],
         )
@@ -200,7 +389,7 @@ def setup(
                 val_dataset,
                 batch_size=sft_config.val_global_batch_size,
                 shuffle=False,
-                collate_fn=rl_collate_fn,
+                collate_fn=sft_collate_fn,
                 drop_last=False,
                 num_workers=data_config["num_workers"],
             )
@@ -255,10 +444,6 @@ def setup(
     # print the node IP and GPU ID of the policy workers for debugging
     policy.print_node_ip_and_gpu_id()
 
-    loss_fn = NLLLossFn(
-        use_fused_linear_logprobs=policy_config["megatron_cfg"]["enabled"]
-        and policy_config["megatron_cfg"]["use_fused_linear_logprobs"]
-    )
     print("  ✓ Model initialized")
 
     print("\n" + "=" * 60)
@@ -347,22 +532,7 @@ def prepare_sft_batch(
                 raise ValueError(
                     "only_unmask_final cannot override precomputed SFT loss masks."
                 )
-            for message_log in batch["message_log"]:
-                for message in message_log:
-                    tokens = message.get("token_ids")
-                    mask = message.get("token_loss_mask")
-                    if (
-                        not isinstance(tokens, torch.Tensor)
-                        or not isinstance(mask, torch.Tensor)
-                        or tokens.ndim != 1
-                        or mask.ndim != 1
-                        or tokens.shape != mask.shape
-                        or bool(((mask != 0) & (mask != 1)).any())
-                    ):
-                        raise ValueError(
-                            "Precomputed SFT masks must be binary vectors matching "
-                            "each token vector."
-                        )
+            validate_precomputed_loss_masks(batch["message_log"])
         elif loss_mask_mode is None:
             add_loss_mask_to_message_log(
                 batch["message_log"],
@@ -424,7 +594,7 @@ def validate(
     timer = Timer()
     with (
         timer.time("total_validation_time"),
-        evaluate_span("sft", **{"rl.step": step}),
+        evaluate_span("sft", **{RL_ITERATION_ATTR: step}),
     ):
         print(f"▶ Starting validation at step {step}...")
 
@@ -522,7 +692,7 @@ def sft_train(
     _telemetry = get_telemetry_handle()
     _tracer = _telemetry.tracer if _telemetry is not None else None
     timeout = TimeoutChecker(
-        timeout=master_config.checkpointing["checkpoint_must_save_by"],
+        timeout=master_config.checkpointing.checkpoint_must_save_by,
         fit_last_save_time=True,
     )
     timeout.start_iterations()
@@ -559,7 +729,7 @@ def sft_train(
 
     policy.prepare_for_training()
 
-    ft_save_period = master_config.checkpointing.get("ft_save_period")
+    ft_save_period = master_config.checkpointing.ft_save_period
 
     while (
         current_epoch < max_num_epochs and total_steps < master_config.sft.max_num_steps
@@ -574,12 +744,13 @@ def sft_train(
             val_metrics, validation_timings = None, None
 
             with (
+                iteration_scope(total_steps + 1),
                 timer.time("total_step_time"),
                 umbrella_span(
                     RLSpanGroup.U_STEP,
                     "rl.sft.step",
                     tracer=_tracer,
-                    **{"rl.iteration": total_steps + 1, "rl.epoch": current_epoch + 1},
+                    **{"rl.epoch": current_epoch + 1},
                 ),
             ):
                 # Prepare batch and generate responses
@@ -600,7 +771,6 @@ def sft_train(
                             "make_sequence_length_divisible_by"
                         ],
                     )
-
                 print("▶ Taking a training step...")
                 with (
                     timer.time("policy_training"),
@@ -608,7 +778,6 @@ def sft_train(
                         RLSpanGroup.POLICY_UPDATE,
                         "rl.sft.policy_training",
                         tracer=_tracer,
-                        **{"rl.iteration": total_steps + 1},
                     ),
                 ):
                     train_results = policy.train(
@@ -666,8 +835,7 @@ def sft_train(
                 timeout.mark_iteration()
                 should_save_by_step = (
                     is_last_step
-                    or (total_steps + 1) % master_config.checkpointing["save_period"]
-                    == 0
+                    or (total_steps + 1) % master_config.checkpointing.save_period == 0
                     or (
                         ft_save_period is not None
                         and (total_steps + 1) % ft_save_period == 0
@@ -677,7 +845,7 @@ def sft_train(
                 # Check if timeout-based checkpointing is enabled in config.
                 should_save_by_timeout = timeout.check_save()
 
-                if master_config.checkpointing["enabled"] and (
+                if master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 ):
                     sft_save_state.step = (current_step + 1) % len(train_dataloader)
@@ -685,7 +853,7 @@ def sft_train(
                     sft_save_state.epoch = current_epoch
                     sft_save_state.total_valid_tokens = total_valid_tokens
 
-                    full_metric_name = master_config.checkpointing["metric_name"]
+                    full_metric_name = master_config.checkpointing.metric_name
                     if full_metric_name is not None:
                         prefix, metric_name = full_metric_name.split(":", 1)
                         metrics_source = metrics if prefix == "train" else val_metrics
@@ -734,9 +902,8 @@ def sft_train(
                             ),
                             is_final_checkpoint=is_last_step,
                         )
-                        torch.save(
-                            train_dataloader.state_dict(),
-                            os.path.join(checkpoint_path, "train_dataloader.pt"),
+                        save_dataloader_state(
+                            train_dataloader.state_dict(), checkpoint_path
                         )
                         checkpointer.begin_finalization(
                             checkpoint_path,
@@ -747,9 +914,9 @@ def sft_train(
 
             print("\n📊 Training Results:")
             print(f"  • Loss: {float(metrics['loss']):.4f}")
-            if "total_flops" in train_results:
+            if TOTAL_FLOPS_KEY in train_results:
                 total_tflops = (
-                    train_results["total_flops"]
+                    train_results[TOTAL_FLOPS_KEY]
                     / timing_metrics["policy_training"]
                     / 1e12
                 )
@@ -757,12 +924,15 @@ def sft_train(
                 print(
                     f"  • Training FLOPS: {total_tflops:.2f} TFLOPS ({total_tflops / num_ranks:.2f} TFLOPS per rank)"
                 )
+                metrics[TRAIN_FLOPS_PER_GPU_KEY] = total_tflops / num_ranks
                 if "theoretical_tflops" in train_results:
                     theoretical_tflops = train_results["theoretical_tflops"]
                     print(
                         f"  • Training Model Floating Point Utilization: {100 * total_tflops / theoretical_tflops:.2f}%"
                     )
-                    metrics["train_fp_utilization"] = total_tflops / theoretical_tflops
+                    metrics[TRAIN_FP_UTILIZATION_KEY] = (
+                        total_tflops / theoretical_tflops
+                    )
             print("\n⏱️  Timing:")
             # Display total time first, separately
             total_time = timing_metrics.get("total_step_time", 0)
