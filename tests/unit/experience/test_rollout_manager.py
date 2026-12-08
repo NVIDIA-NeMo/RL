@@ -1269,7 +1269,7 @@ def _component_result(reward, reward_components=None):
 
 
 def test_results_to_completions_carries_gym_reward_components():
-    completions, _ = _nemo_gym_impl(True)._results_to_completions(
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
         [
             _component_result(3.0, {"correctness": 1.0, "format": 2.0}),
             _component_result(0.0),
@@ -1286,7 +1286,7 @@ def test_results_to_completions_carries_gym_reward_components():
 
 
 def test_results_to_completions_leaves_single_reward_components_unset():
-    completions, _ = _nemo_gym_impl(True)._results_to_completions(
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
         [_component_result(1.0)]
     )
     assert completions[0].reward_components is None
@@ -2093,7 +2093,7 @@ def test_reward_penalty_keeps_gym_reward_components():
     result = _reward_penalty_result([{"type": "message", "content": [{"text": ""}]}])
     result["full_result"]["reward_components"] = {"correctness": 0.5, "format": 0.5}
     result["reward_original"] = 1.0
-    completions, penalty_counts = impl._results_to_completions([result])
+    completions, penalty_counts, _ = impl._results_to_completions([result])
     assert completions[0].reward == 0.0
     assert penalty_counts["empty_final_answer"] == 1
     assert completions[0].reward_components == {
