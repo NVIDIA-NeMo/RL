@@ -2893,11 +2893,18 @@ class RolloutManager:
             # Legacy path: keep the impl call signature byte-identical.
             return await self._impl.run_rollout(input_sample)
         assert validation is None
-        # Only the Gym impl stamps task indices on its rows, so the native impl's
-        # signature stays as it was.
-        gym_task_indices = (
-            {} if task_indices is None else {"task_indices": task_indices}
-        )
+        if task_indices is not None:
+            assert isinstance(self._impl, AsyncNemoGymRolloutImpl)
+            return await self._impl.run_rollout(
+                input_sample,
+                rollout_ids=rollout_ids,
+                generation_indices=generation_indices,
+                on_completion=on_completion,
+                recovery_granularity=recovery_granularity,
+                environment_instance_id=environment_instance_id,
+                dispatch_recorder=dispatch_recorder,
+                task_indices=task_indices,
+            )
         return await self._impl.run_rollout(
             input_sample,
             rollout_ids=rollout_ids,
@@ -2906,7 +2913,6 @@ class RolloutManager:
             recovery_granularity=recovery_granularity,
             environment_instance_id=environment_instance_id,
             dispatch_recorder=dispatch_recorder,
-            **gym_task_indices,
         )
 
     def _voting_rewards(self, record: PromptGroupRecord) -> list[float]:
