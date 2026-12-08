@@ -19,6 +19,9 @@ import torch
 
 from nemo_rl.algorithms.loss.interfaces import LossType
 from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data_plane import KVBatchMeta
+from nemo_rl.data_plane.preshard import shard_meta_for_dp
+from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import (
     ProcessedInputs,
@@ -630,6 +633,70 @@ class TestProcessedMicrobatch:
 
 @pytest.mark.automodel
 class TestMakeProcessedMicrobatchIterator:
+    def test_dynamic_shared_plan_preserves_jagged_routes(
+        self, mock_tokenizer, monkeypatch
+    ):
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda tensor: tensor)
+        lengths = [12, 3, 8, 4, 11, 7]
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"row{row}" for row in range(6)],
+            sequence_lengths=lengths,
+        )
+        metas, _ = shard_meta_for_dp(
+            meta,
+            dp_world=2,
+            dynamic_batching_args={
+                "input_key": "input_ids",
+                "input_lengths_key": "input_lengths",
+                "sequence_length_round": 4,
+                "max_tokens_per_microbatch": 16,
+            },
+        )
+        cfg = {
+            "dynamic_batching": {"enabled": True},
+            "sequence_packing": {"enabled": False},
+            "automodel_cfg": {"sequence_parallel": False},
+        }
+        worker = TQWorkerMixin()
+        worker.cfg = cfg
+        for shard in metas:
+            row_ids = [int(sample_id[3:]) for sample_id in shard.sample_ids]
+            route_rows = [
+                torch.full((lengths[row], 2, 4), row, dtype=torch.long)
+                for row in row_ids
+            ]
+            batch = BatchedDataDict(
+                {
+                    "input_ids": torch.tensor(row_ids)[:, None].expand(-1, 12),
+                    "input_lengths": torch.tensor(shard.sequence_lengths),
+                    "sample_mask": torch.ones(3),
+                    "routed_experts": torch.nested.nested_tensor(
+                        route_rows, layout=torch.jagged
+                    ),
+                }
+            )
+            worker._attach_or_repack_pack_metadata(batch, shard)
+            iterator, count = get_microbatch_iterator(
+                batch, cfg, 2, None, mock_tokenizer
+            )
+            microbatches = list(iterator)
+            assert count == 2
+            assert [
+                tuple(microbatch.processed_inputs.input_ids.shape)
+                for microbatch in microbatches
+            ] == [(2, 8), (1, 12)]
+            for microbatch in microbatches:
+                for row, length, routes in zip(
+                    microbatch.data_dict["input_ids"][:, 0],
+                    microbatch.data_dict["input_lengths"],
+                    microbatch.data_dict["routed_experts"],
+                    strict=True,
+                ):
+                    assert torch.all(routes[:length] == row)
+                    assert torch.all(routes[length:] == -1)
+
     def test_pads_jagged_routed_experts_per_microbatch(self, mock_tokenizer):
         """Jagged routes from the data plane are padded with -1 to input_ids' width."""
         rows = [torch.randint(0, 8, (n, 2, 4)) for n in (5, 3)]

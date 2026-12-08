@@ -384,3 +384,5 @@ tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-
 # native-rollout reward-weights nightly (that path is already covered on main; the
 # reward_weights math itself is covered by unit tests).
 tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-gym-multireward.sh
+llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-automodel-single-controller-dynamicbatch.sh
+llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch.sh
