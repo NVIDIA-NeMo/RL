@@ -182,8 +182,8 @@ What runs:
   (its own worker group, data parallel one), the same object `backend:
   megatron` builds when `colocated.enabled` is false. Every engine has the
   layout of `policy.megatron_cfg` with `mcore_generation_config` applied, plus
-  its role's `dynamo_cfg.prefill_engine` / `decode_engine` overrides (below);
-  each engine's width (TP x PP) must fit on one node.
+  its role's `mcore_generation_config.prefill_engine` / `decode_engine`
+  overrides (below).
 - **Dynamo endpoint on rank zero.** Once an engine is built, its rank zero
   also hosts Megatron-LM's Dynamo adapter
   (`megatron.inference.integrations.dynamo`), an implementation of Dynamo's
@@ -203,8 +203,8 @@ What runs:
   posted to the frontend as token-ID completions; the sampled token IDs and
   log-probabilities come back as on the direct path.
 
-Prefill and decode engines may use different layouts. `dynamo_cfg.prefill_engine`
-and `dynamo_cfg.decode_engine` override `tensor_model_parallel_size` and
+Prefill and decode engines may use different layouts. `mcore_generation_config.prefill_engine`
+and `mcore_generation_config.decode_engine` override `tensor_model_parallel_size` and
 `pipeline_model_parallel_size` for one role (a `null` field keeps the shared
 layout); Megatron reshards the KV cache during the handoff, so the two sides
 need not match. They also take `max_requests`, the cap on requests one engine
@@ -216,15 +216,14 @@ engines at TP 2 is an 8-GPU replica:
 ```yaml
 policy:
   generation:
-    dynamo_cfg:
-      prefill_engine:
-        tensor_model_parallel_size: 4
     disaggregation:
       enabled: true
       num_prefill_engines: 1
       num_decode_engines: 2
     mcore_generation_config:
       tensor_model_parallel_size: 2
+      prefill_engine:
+        tensor_model_parallel_size: 4
 ```
 
 For hybrid (Mamba) models, `mcore_generation_config.prefix_caching_mamba_gb`
