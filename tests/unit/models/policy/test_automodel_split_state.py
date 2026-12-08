@@ -523,3 +523,45 @@ def test_streaming_real_gate_bias_commits_once_and_abort_restores(
     )
     assert gate._cumulative_expert_load is None
     update.assert_called_once()
+
+
+def test_context_parallel_dp_scaling_and_replica_leader(
+    worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker.dp_size = 2
+    worker.cp_size = 2
+    worker.cp_mesh = Mock()
+    worker.moe_mesh = SimpleNamespace(mesh_dim_names=("ep", "ep_shard"))
+    loss_post_processor_cls = Mock()
+    forward = Mock(wraps=implementation.automodel_forward_backward)
+    clip = Mock(wraps=implementation.scale_grads_and_clip_grad_norm)
+    monkeypatch.setattr(implementation, "LossPostProcessor", loss_post_processor_cls)
+    monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
+    monkeypatch.setattr(implementation, "scale_grads_and_clip_grad_norm", clip)
+
+    def _mesh(cp_rank: int) -> dict[str, Any]:
+        return {
+            "tp": SimpleNamespace(get_local_rank=lambda: 0),
+            "cp": SimpleNamespace(get_local_rank=lambda: cp_rank),
+            "pp": SimpleNamespace(get_local_rank=lambda: 0),
+        }
+
+    worker.device_mesh = _mesh(cp_rank=0)
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    leader_result = worker.finish_train_step_presharded()
+
+    assert loss_post_processor_cls.call_args.kwargs["cp_mesh"] is worker.cp_mesh
+    assert loss_post_processor_cls.call_args.kwargs["cp_size"] == 2
+    assert forward.call_args.kwargs["cp_size"] == 2
+    assert forward.call_args.kwargs["dp_size"] == 2
+    assert clip.call_args.kwargs["dp_group_size"] == 4
+    assert clip.call_args.kwargs["moe_mesh"] is worker.moe_mesh
+    assert clip.call_args.kwargs["ep_axis_name"] == "ep"
+    assert leader_result["is_replica_leader"] is True
+
+    worker.device_mesh = _mesh(cp_rank=1)
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    follower_result = worker.finish_train_step_presharded()
+    assert follower_result["is_replica_leader"] is False
