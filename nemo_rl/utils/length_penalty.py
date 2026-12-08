@@ -161,18 +161,21 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
                 defaults[f"profile_band_{channel}"] = True
         return defaults
 
-    @model_validator(mode="after")
-    def validate_resolved_agent_params(self) -> "LengthPenaltyConfig":
-        # Agents run on default merged with their override, so a block that is valid alone can still break.
+    def resolved_agent_params(self) -> list[tuple[str, dict[str, Any]]]:
+        """Return ``default`` and each agent's merged settings, each with a label."""
         defaults = self.resolved_defaults()
-        resolved = [("default", defaults)] + [
+        return [("default", defaults)] + [
             (
                 f"agent {agent!r} (default merged with its override)",
                 _resolve_agent_params(agent, self.agent_overrides, defaults),
             )
             for agent in self.agent_overrides or {}
         ]
-        for name, params in resolved:
+
+    @model_validator(mode="after")
+    def validate_resolved_agent_params(self) -> "LengthPenaltyConfig":
+        # Agents run on default merged with their override, so a block that is valid alone can still break.
+        for name, params in self.resolved_agent_params():
             if params["enabled"]:
                 _validate_resolved_params(name, params)
         return self

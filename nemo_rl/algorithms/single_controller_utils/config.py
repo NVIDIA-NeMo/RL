@@ -2513,6 +2513,25 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "forest training does not support message-level advantage overrides"
             )
+        length_penalty = (
+            master_config.grpo.length_penalty
+            if master_config.grpo is not None
+            else None
+        )
+        if (
+            length_penalty is not None
+            and token_capture_config.forest.max_rows_per_rollout is not None
+            and any(
+                params["enabled"] and params["length_type"] == "all_generated_tokens"
+                for _, params in length_penalty.resolved_agent_params()
+            )
+        ):
+            # all_generated_tokens counts published rows only; capped rows are never fetched.
+            raise ValueError(
+                "grpo.length_penalty length_type=all_generated_tokens cannot count "
+                "the rows token_capture.forest.max_rows_per_rollout drops; unset "
+                "max_rows_per_rollout or use length_type tokens or chars"
+            )
         if token_capture_config.defer_routed_experts_to_policy:
             raise ValueError("forest training requires direct routed-expert assembly")
         validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
