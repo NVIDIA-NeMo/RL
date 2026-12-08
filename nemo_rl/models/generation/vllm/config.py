@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import warnings
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast, get_args
@@ -183,18 +184,60 @@ def vllm_fp32_lm_head_enabled(
     return bool(vllm_cfg.get("fp32_lm_head"))
 
 
+def _merge_hf_overrides(
+    generation: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    path: str,
+    conflicts: list[str],
+) -> dict[str, Any]:
+    merged = dict(generation)
+    for key, value in policy.items():
+        existing = generation.get(key)
+        if isinstance(existing, Mapping) and isinstance(value, Mapping):
+            merged[key] = _merge_hf_overrides(
+                existing, value, f"{path}{key}.", conflicts
+            )
+        elif key in generation and existing != value:
+            conflicts.append(f"{path}{key}")
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def merge_vllm_hf_overrides(
     vllm_kwargs: dict[str, Any], policy_config: Mapping[str, Any]
 ) -> None:
-    """Make vLLM HF overrides match the policy while keeping generation-only keys.
+    """Sync ``vllm_kwargs["hf_overrides"]`` with ``policy.hf_config_overrides`` in place.
 
-    Policy ``hf_config_overrides`` win on shared keys so generation and training
-    see the same model config.
+    The trainer and vLLM must load the same HF config, so a leaf set to different
+    values in both dicts raises a ``ValueError`` naming its full path. Keys only set
+    under ``policy.generation.vllm_kwargs.hf_overrides`` survive, including sub-keys
+    of a nested config such as ``text_config``: they exist to correct the generation
+    engine's view of the HF config without touching the trainer.
     """
-    vllm_kwargs["hf_overrides"] = {
-        **(vllm_kwargs.get("hf_overrides") or {}),
-        **(policy_config.get("hf_config_overrides") or {}),
-    }
+    generation_overrides = vllm_kwargs.get("hf_overrides") or {}
+    if not isinstance(generation_overrides, Mapping):
+        raise ValueError("policy.generation.vllm_kwargs.hf_overrides must be a mapping")
+
+    # Recurse into nested mappings: vLLM merges a nested PreTrainedConfig such as
+    # text_config key by key (ModelConfig._apply_dict_overrides), and so does
+    # AutoConfig.from_pretrained on the trainer side, so disjoint sub-keys agree.
+    conflicts: list[str] = []
+    merged = _merge_hf_overrides(
+        generation_overrides,
+        policy_config.get("hf_config_overrides") or {},
+        "",
+        conflicts,
+    )
+    if conflicts:
+        raise ValueError(
+            f"policy.generation.vllm_kwargs.hf_overrides sets {sorted(conflicts)} to "
+            "values that differ from policy.hf_config_overrides. The trainer and vLLM "
+            "must load the same HF config; remove these keys from "
+            "vllm_kwargs.hf_overrides or make both values equal."
+        )
+
+    vllm_kwargs["hf_overrides"] = merged
 
 
 class VllmDeltaCompressionConfig(BaseModel, extra="allow"):
@@ -281,21 +324,19 @@ class VllmConfig(GenerationConfig):
     # ``merged`` to opt into materializing and refitting full ``W + BA`` weights.
     lora_refit_mode: NotRequired[LoraRefitMode]
 
-    # quantization config
+    # ModelOpt recipe used for simulated quantization in vLLM.
     quant_cfg: NotRequired[str | None]
-    # When set with ``quant_cfg``, initialize rollout vLLM with real ModelOpt
-    # NVFP4 kernels and stream packed quantized weights instead of fake-quant
-    # modules. This is intended for ModelOpt NVFP4 rollout experiments.
+    # Initialize vLLM from the policy-produced ModelOpt deployment config and
+    # stream canonical packed weights instead of simulated-quant tensors.
     real_quant: NotRequired[bool]
-    # CPU offload remains the default. Disabling it is supported only for
-    # colocated CUDA-IPC refit, where packed export tensors can stay on GPU.
+    # Required when real_quant is true. Disabling CPU offload keeps packed export
+    # tensors on GPU for default CUDA-IPC or collective refit.
     real_quant_export_cpu_offload: NotRequired[bool]
-    real_quant_ignore: NotRequired[list[str]]
 
-    # FQN of a worker extension class to use instead of the resolved default
-    # generation worker. Must be a subclass of the resolved worker and cannot
-    # be combined with quant_cfg. Its runtime environment must already be in
-    # ACTOR_ENVIRONMENT_REGISTRY.
+    # FQN of a worker extension class to use instead of the backend default.
+    # Must subclass the backend worker and be in ACTOR_ENVIRONMENT_REGISTRY.
+    # With quant_cfg or real_quant, this must name the sync/async ModelOpt worker;
+    # when unset, it is filled automatically with a warning.
     worker_extension_cls_fqn: NotRequired[str | None]
 
     # Serve these same workers behind Dynamo's frontend (OpenAI API and KV-aware
