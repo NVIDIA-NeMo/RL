@@ -357,15 +357,23 @@ class TestTQPolicySplitFanout:
             getattr(p, method)(meta)
         assert wg.run_all_workers_sharded_data.call_count == 1
 
-    @pytest.mark.parametrize("limit", [0, -1, 1.5, True, "2"])
-    def test_physical_row_bound_must_be_a_positive_integer(self, limit):
-        p, _ = _make_tq_policy()
-        p.cfg["train_max_physical_rows_per_dispatch"] = limit
-        with (
-            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
-            pytest.raises(ValueError, match="train_max_physical_rows_per_dispatch"),
-        ):
-            p.train_microbatches_from_meta(_meta())
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "train_max_physical_rows_per_dispatch",
+            "logprob_max_physical_rows_per_dispatch",
+        ],
+    )
+    def test_invalid_direct_config_is_rejected_before_workers_start(self, field):
+        with patch("nemo_rl.models.policy.tq_policy.Policy.__init__") as init:
+            with pytest.raises(ValueError, match=field):
+                TQPolicy(
+                    cluster=MagicMock(),
+                    config={field: True},
+                    tokenizer=MagicMock(),
+                    dp_cfg=MagicMock(),
+                )
+        init.assert_not_called()
 
     def test_physical_row_bound_rejects_dp_misalignment(self):
         p, _ = _make_tq_policy()
