@@ -60,16 +60,12 @@ def flatten_transition_snapshots(output: list[Any]) -> list[dict[str, Any]]:
 
 
 def _output_items(
-    result: dict[str, Any], *, captured_response_ids: set[str]
+    responses: list[dict[str, Any]], *, captured_response_ids: set[str]
 ) -> tuple[list[dict[str, Any]], dict[int, str | None]]:
     """Normalize ordinary output, retaining envelope boundaries and identities."""
     # Gym is optional; resolving policies must also work in non-Gym config tools.
     from nemo_gym.responses_converter import _RESPONSE_OUTPUT_BOUNDARY_TYPES
 
-    responses = result.get("responses") or [result.get("response") or {}]
-    sessions = {(r.get("metadata") or {}).get("session_id") for r in responses}
-    if len(sessions) > 1:
-        raise ValueError("Multiple sessions require qualified training membership")
     items = []
     terminals = {}
     for response in responses:
@@ -112,9 +108,9 @@ def _output_items(
 def select_captured_calls(
     records: list[CallRecord], result: dict[str, Any]
 ) -> tuple[list[CallRecord], str | None]:
-    """Resolve references and validate any accompanying ordinary output.
+    """Select complete call references, or match ordinary output when absent.
 
-    Stable IDs constrain content matching rather than overriding contradictions.
+    References retain the original captured generations in supplied order.
     Content-only matches must be unique locally; this is deliberately not an
     exponential search over possible transcript interpretations.
     """
@@ -125,9 +121,17 @@ def select_captured_calls(
     by_call: dict[str, CallRecord] = {r.model_call_id: r for r in records}
     if len(by_response) != len(records) or len(by_call) != len(records):
         raise ValueError("Capture contains reused call or response identities")
-    terminal = by_response.get((result.get("response") or {}).get("id") or "")
+    declared = result.get("terminal_response_id")
+    if declared is not None and (not isinstance(declared, str) or not declared):
+        raise ValueError("Declared terminal must be a nonempty captured response ID")
+    terminal = by_response.get(
+        declared
+        if declared is not None
+        else (result.get("response") or {}).get("id") or ""
+    )
     selected = []
     referenced: list[CallRecord] | None = None
+    require_content_match = False
     turns = (result.get("ng_trajectory") or {}).get("turns") or []
     if any(turn.get("model_calls") for turn in turns):
         referenced = []
@@ -160,10 +164,31 @@ def select_captured_calls(
                     raise ValueError(
                         "Missing or contradictory trajectory call identity: " + location
                     )
-                referenced.append(witnesses[0])
-    if referenced is None or "response" in result or "responses" in result:
+                record = witnesses[0]
+                if ref.get("model_ref") is not None:
+                    # Older Gym capture records have no serving model identity.
+                    model_ref = getattr(record, "model_ref", None)
+                    if model_ref is None:
+                        require_content_match = (
+                            "response" in result or "responses" in result
+                        )
+                    elif model_ref.model_dump(mode="json") != ref["model_ref"]:
+                        raise ValueError(
+                            "Trajectory references a different model server: "
+                            + location
+                        )
+                referenced.append(record)
+    responses = result.get("responses") or [result.get("response") or {}]
+    if declared is not None and not result.get("responses"):
+        # The explicit scored identity supersedes the scoring wrapper's identity.
+        responses = [dict(responses[0])]
+        responses[0].pop("id", None)
+    sessions = {(r.get("metadata") or {}).get("session_id") for r in responses}
+    if len(sessions) > 1:
+        raise ValueError("Multiple sessions require qualified training membership")
+    if referenced is None or require_content_match:
         items, envelope_ids = _output_items(
-            result, captured_response_ids=set(by_response)
+            responses, captured_response_ids=set(by_response)
         )
         terminals = {
             end: by_response[identity]
@@ -203,8 +228,6 @@ def select_captured_calls(
         while position < len(items):
             matches = []
             for candidate in by_first.get(fingerprints[position], []):
-                # References constrain the same whole-call content check. They
-                # cannot override edited, missing, or synthetic output items.
                 if referenced is not None and (
                     len(selected) >= len(referenced)
                     or candidate != referenced[len(selected)]
@@ -267,18 +290,33 @@ def select_captured_calls(
             )
     else:
         selected = referenced
+        # Envelope identities still identify scored calls even when rendering
+        # changes their contents or omits their original output items.
+        positions = {
+            record.response_id: position for position, record in enumerate(selected)
+        }
+        previous_position = -1
+        for response in responses:
+            identity = response.get("id")
+            if identity not in by_response:
+                continue
+            if identity not in positions:
+                raise ValueError("Scored response is absent from accepted history")
+            if positions[identity] <= previous_position:
+                raise ValueError(
+                    "Scored response envelopes must follow unique referenced call order"
+                )
+            previous_position = positions[identity]
     if not selected:
         raise ValueError("No accepted captured generations")
     if len({record.model_call_id for record in selected}) != len(selected):
         raise ValueError("Accepted generations are duplicated")
+    if declared is not None and declared not in {
+        record.response_id for record in selected
+    }:
+        raise ValueError("Declared terminal is absent from accepted history")
     if terminal is not None and terminal not in selected:
         raise ValueError("Scored response is absent from accepted history")
-    declared = result.get("terminal_response_id")
-    if declared:
-        if declared not in {record.response_id for record in selected}:
-            raise ValueError("Declared terminal is absent from accepted history")
-        if terminal is not None and declared != terminal.response_id:
-            raise ValueError("Declared terminal differs from the scored response")
     terminal_response_id = declared or (terminal.response_id if terminal else None)
     if terminal_response_id is None:
         # Returned history is ordered; preserve the existing last accepted call
