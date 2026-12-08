@@ -70,7 +70,7 @@ class TQDriverMixin:
         seq_round = int(dba["sequence_length_round"]) if dba is not None else 1
         pad_mult = int(meta.extra_info.get("pad_to_multiple", 1))
         # Rollout metadata need not carry the consuming model's alignment.
-        # Honor it here so driver reads and every worker forward agree.
+        # Honor it for whichever rows this target covers.
         alignment = lcm(
             int(self.cfg["make_sequence_length_divisible_by"]), pad_mult, seq_round
         )
@@ -130,10 +130,11 @@ class TQDriverMixin:
     ) -> BatchedDataDict[Any]:
         """Fetch + materialize columns from the data plane (TQ).
 
-        ``read_columns`` pads to ``meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN]``
-        — the same value workers pad to in their forward pass. Driver
-        and workers thus return columns at one identical seq dim, with
-        no driver-side knowledge of ``sequence_length_round``.
+        Use the target in ``meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN]``,
+        stamping it for the requested rows if it is absent. This matches
+        worker padding when the worker metadata carries the same target.
+        A whole-batch read need not match independently padded dispatch
+        partitions.
         """
         self._stamp_pad_seqlen(meta)
         return read_columns(
