@@ -212,7 +212,9 @@ def test_run_single_rollout_accumulates_reward_components(monkeypatch) -> None:
         _stop_strings,
         *,
         native_generation_data=None,
+        output_caps=None,
     ):
+        assert output_caps is None
         return (
             {
                 "role": "assistant",
@@ -243,6 +245,7 @@ def test_run_single_rollout_accumulates_reward_components(monkeypatch) -> None:
         "nemo_rl.experience.rollout_manager.calculate_rewards", calculate_rewards
     )
     manager = object.__new__(AsyncRolloutImpl)
+    manager._policy_generation = None
     manager._generate_response = generate_response
     manager._tokenizer = _Tokenizer()
     manager._task_to_env = {}
