@@ -2007,8 +2007,7 @@ def setup_single_controller(
     # Setup Dataset & Environments
     # ==========================
     # TODO: add validate dataset wiring.
-    # Backend settings checks are pure config: run them before anything builds,
-    # and before should_use_nemo_gym() so a backend that refuses Gym says so
+    # Before should_use_nemo_gym(), so a backend that refuses Gym says so
     # instead of tripping that function's server assertions.
     resolve_generation_class(generation_config).validate_settings(master_config)
     use_nemo_gym = should_use_nemo_gym(master_config)
