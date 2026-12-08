@@ -108,11 +108,9 @@ def resolve_generation_class(
 
         return SGLangGeneration
     if backend == "megatron":
-        from nemo_rl.models.generation.megatron.megatron_generation import (
-            MegatronGeneration,
-        )
+        from nemo_rl.models.generation.megatron import megatron_generation_cls
 
-        return MegatronGeneration
+        return megatron_generation_cls(generation_config)
     if backend == "trtllm":
         from nemo_rl.models.generation.trtllm import TrtllmGeneration
 
@@ -275,13 +273,12 @@ def configure_generation_config(
                 )
             colocated = config.get("colocated")
             if not export_cpu_offload and (
-                colocated is None
-                or not colocated["enabled"]
-                or config.get("refit_transport") is not None
+                colocated is None or config.get("refit_transport") is not None
             ):
                 raise ValueError(
                     "generation.real_quant_export_cpu_offload=false requires "
-                    "colocated CUDA-IPC refit with no explicit refit_transport"
+                    "colocated CUDA-IPC or non-colocated collective refit "
+                    "with no explicit refit_transport"
                 )
 
         # set load_format

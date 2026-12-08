@@ -1115,6 +1115,14 @@ def _init_tq(
         nixl_cfg = backend_config(cfg)
         if nixl_cfg.ssd.enabled and nixl_cfg.ssd.path is None:
             note_ssd_dir_fallback_once(LOGGER)
+        if nixl_cfg.async_checkpoint:
+            # As configure_simple_checkpoint(), minus the unit patch: NixlStorageUnit
+            # has the capture methods built in.
+            from nemo_rl.data_plane.adapters.tq_controller_checkpoint import (
+                configure_controller_checkpoint,
+            )
+
+            configure_controller_checkpoint()
         block = nixl_cfg.model_dump()
         placement = block.pop("storage_unit_placement")
         if not block.get("node_ids"):
@@ -1260,7 +1268,7 @@ class TQDataPlaneClient(DataPlaneClient):
         # — once tq.init/connect runs, Mooncake's engine.so reads the
         # env vars and they can't be changed. MC_TCP_BIND_ADDRESS is
         # needed in EVERY process that builds a TQ client (driver,
-        # SyncRolloutActor, every MegatronPolicyWorker rank): Mooncake
+        # every MegatronPolicyWorker rank): Mooncake
         # engine.so writes it into desc.ip_or_host_name, the address peers
         # receive from the metadata service. Without it, getifaddrs()[0]
         # picks usb0 (169.254.x APIPA) and peers fail to connect.
@@ -1689,23 +1697,35 @@ class TQDataPlaneClient(DataPlaneClient):
         *,
         metadata: dict[str, Any] | None = None,
     ) -> CheckpointCapture | None:
-        if self._backend != "simple":
+        if self._backend not in ("simple", "nixl"):
             return None
-        simple_cfg = backend_config(self._cfg)
-        if not simple_cfg.async_checkpoint:
+        cfg = backend_config(self._cfg)
+        if not cfg.async_checkpoint:
             return None
-        # The capture implementation depends on pinned SimpleStorage internals.
-        from nemo_rl.data_plane.adapters.tq_simple_checkpoint import (
-            capture_simple_checkpoint,
-        )
-
         self._require_checkpointing_support()
         _connect_existing()
-        return capture_simple_checkpoint(
+        # Only the inputs differ: simple finds units by rank, nixl by directory.
+        if self._backend == "simple":
+            # The capture implementation depends on pinned SimpleStorage internals.
+            from nemo_rl.data_plane.adapters.tq_simple_checkpoint import (
+                capture_simple_checkpoint,
+            )
+
+            return capture_simple_checkpoint(
+                checkpoint_dir,
+                num_storage_units=cfg.num_storage_units,
+                metadata=metadata,
+                timeout_s=cfg.checkpoint_io_timeout_s,
+            )
+        from nemo_rl.data_plane.adapters.tq_nixl_checkpoint import (
+            capture_nixl_checkpoint,
+        )
+
+        return capture_nixl_checkpoint(
+            tq.get_client(),
             checkpoint_dir,
-            num_storage_units=simple_cfg.num_storage_units,
             metadata=metadata,
-            timeout_s=simple_cfg.checkpoint_io_timeout_s,
+            timeout_s=cfg.checkpoint_io_timeout_s,
         )
 
     def save_checkpoint(
