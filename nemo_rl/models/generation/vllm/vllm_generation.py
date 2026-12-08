@@ -218,7 +218,9 @@ class _TokenCaptureSetup:
     generation_cut_control_timeout_s: float | None
     prefix_write_max_rows: int
     prefix_write_max_tokens: int
+    prefix_writers: int
     prefix_read_max_rows: int
+    invalidate_rewritten_history: bool
 
 
 class VllmGeneration(GenerationInterface):
@@ -383,11 +385,11 @@ class VllmGeneration(GenerationInterface):
                     "generation.vllm_cfg.discard_weights_on_sleep has no effect "
                     "when generation.colocated.enabled is false."
                 )
-            if self._has_static_speculative_weights():
+            if self._speculation_blocks_weight_discard():
                 raise ValueError(
                     "generation.vllm_cfg.discard_weights_on_sleep is not supported "
-                    "when speculative drafter weights are not restored by policy "
-                    "refit. Disable it for this configuration. See #2646."
+                    "with this speculative decoding method and policy refit "
+                    "configuration. Disable discard for this configuration. See #2646."
                 )
 
         assert_reload_refit_config_supported(self.cfg)
@@ -488,6 +490,7 @@ class VllmGeneration(GenerationInterface):
                 bundle_indices_list=node_bundle_indices,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             # Use standard worker group creation for non-parallel case
@@ -498,6 +501,7 @@ class VllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # Number of data parallel groups is the number of tied worker groups
@@ -926,7 +930,9 @@ class VllmGeneration(GenerationInterface):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install ledger-authoritative token capture in every DP-leader worker.
 
@@ -952,7 +958,9 @@ class VllmGeneration(GenerationInterface):
             generation_cut_control_timeout_s,
             prefix_write_max_rows,
             prefix_write_max_tokens,
+            prefix_writers,
             prefix_read_max_rows,
+            invalidate_rewritten_history,
         )
         futures = self.worker_group.run_all_workers_single_data(
             "setup_token_capture",
@@ -1838,8 +1846,8 @@ class VllmGeneration(GenerationInterface):
             print(f"Error during policy preparation: {e}")
             return False
 
-    def _has_static_speculative_weights(self) -> bool:
-        """Whether refit omits weights required by speculative decoding."""
+    def _speculation_blocks_weight_discard(self) -> bool:
+        """Return whether the speculative decoding and refit setup blocks discard."""
         vllm_kwargs = self.cfg.get("vllm_kwargs")
         if not vllm_kwargs:
             return False
@@ -1855,8 +1863,8 @@ class VllmGeneration(GenerationInterface):
         if method in ("deepseek_mtp", "mtp"):
             return self.cfg.get("_mtp_weights_from_refit") is not True
 
-        # Treat unknown methods as static unless policy refit includes their
-        # draft weights, so setup can reject unsafe discard.
+        # Other methods are unsupported unless the refit explicitly carries
+        # the draft weights.
         return self.cfg.get("_draft_weights_from_refit") is not True
 
     def shutdown(self) -> bool:

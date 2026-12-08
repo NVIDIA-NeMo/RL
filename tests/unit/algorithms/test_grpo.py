@@ -60,6 +60,7 @@ from nemo_rl.algorithms.grpo import (
     _needs_hf_refit_handshake,
     _raise_if_length_penalty_enabled_without_nemo_gym,
     _raise_if_reward_penalties_enabled_without_nemo_gym,
+    _raise_if_single_controller_masking_options_set,
     _resolve_logprob_skip_flags,
     _resolve_message_level_advantage_penalties,
     _restore_adaptive_loss_state,
@@ -1515,6 +1516,26 @@ def test_raise_if_reward_penalties_enabled_without_nemo_gym_allows_nemo_gym(
     _raise_if_reward_penalties_enabled_without_nemo_gym(
         master_config, enable_nemo_gym=True
     )
+
+
+def test_raise_if_single_controller_masking_options_set_noops_on_defaults(
+    mock_grpo_components,
+):
+    _raise_if_single_controller_masking_options_set(
+        mock_grpo_components["master_config"].env
+    )
+
+
+def test_raise_if_single_controller_masking_options_set_rejects_rules(
+    mock_grpo_components,
+):
+    master_config = mock_grpo_components["master_config"]
+    master_config.env["mask_sample_rules"] = [
+        {"field": "evaluation_completed", "equals": False}
+    ]
+
+    with pytest.raises(ValueError, match="SingleController"):
+        _raise_if_single_controller_masking_options_set(master_config.env)
 
 
 def test_raise_if_length_penalty_enabled_without_nemo_gym_noops_when_unset(
@@ -4949,7 +4970,8 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
                 == descriptor
             )
 
-        def finish_generation(self):
+        def finish_generation(self, *, discard_weights: bool = False) -> None:
+            assert not discard_weights
             events.append("finish")
 
         def prepare_refit_info(self, _state):
@@ -5555,6 +5577,76 @@ def test_grpo_train_waits_for_dynamic_sampling_before_finishing_generation(
     assert calls_before_advantages == expected_calls_before_advantages
     assert mock_refit.call_count == 1
     assert mock_rollout.call_count == 2
+
+
+@pytest.mark.parametrize("val_at_start", [True, False], ids=["initial", "periodic"])
+def test_grpo_refits_before_rollout_after_validation_discard(
+    mock_grpo_components: dict[str, Any], tmp_path: Path, val_at_start: bool
+) -> None:
+    policy = mock_grpo_components["policy"]
+    generation = _mock_policy_generation()
+    generation.weight_synchronizer.is_stale = False
+    checkpointer = mock_grpo_components["checkpointer"]
+    config = mock_grpo_components["master_config"]
+    config.policy["generation"]["vllm_cfg"]["discard_weights_on_sleep"] = True
+    config.grpo.val_at_start = val_at_start
+    config.grpo.val_period = 0 if val_at_start else 1
+    config.grpo.max_num_steps = 1 if val_at_start else 2
+    config.checkpointing.enabled = not val_at_start
+    config.checkpointing.save_period = 1
+    config.checkpointing.metric_name = None
+    checkpointer.checkpoint_dir = tmp_path
+    checkpointer.init_tmp_checkpoint.return_value = str(tmp_path)
+
+    events = MagicMock()
+    events.attach_mock(generation.finish_generation, "sleep")
+    events.attach_mock(checkpointer.init_tmp_checkpoint, "checkpoint")
+    events.validate.return_value = ({"accuracy": 0.5}, {})
+    events.refit.return_value = {}
+    batch = next(iter(mock_grpo_components["train_dataloader"]))
+    events.rollout.return_value = (batch, {"mean_gen_tokens_per_sample": 2.0})
+
+    with (
+        _patched_logprob_phase(policy),
+        patch.object(grpo_mod, "MemoryTracker"),
+        patch.object(grpo_mod, "should_use_async_rollouts", return_value=False),
+        patch.object(grpo_mod, "run_multi_turn_rollout", events.rollout),
+        patch.object(grpo_mod, "validate", events.validate),
+        patch.object(grpo_mod, "refit_policy_generation", events.refit),
+        patch.object(
+            grpo_mod,
+            "compute_and_apply_seq_logprob_error_masking",
+            side_effect=lambda *_args, **_kwargs: _mock_seq_logprob_error_result(),
+        ),
+        patch.object(grpo_mod.torch, "save"),
+    ):
+        grpo_train(
+            policy,
+            generation,
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            checkpointer,
+            _initial_grpo_save_state(),
+            config,
+        )
+
+    validation = next(
+        i for i, call in enumerate(events.mock_calls) if call[0] == "validate"
+    )
+    relevant_calls = events.mock_calls[validation:]
+    assert relevant_calls[0].kwargs["step"] == (0 if val_at_start else 1)
+    assert relevant_calls[1] == mock_call.sleep(discard_weights=True)
+    expected = (
+        ["validate", "sleep", "refit", "rollout"]
+        if val_at_start
+        else ["validate", "sleep", "checkpoint", "refit", "rollout"]
+    )
+    assert [call[0] for call in relevant_calls[: len(expected)]] == expected
 
 
 def test_grpo_train_shutdown_on_epoch_completion(mock_grpo_components, tmp_path):
