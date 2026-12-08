@@ -16,12 +16,19 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_ROOT=$(realpath "$SCRIPT_DIR/../..")
-export EXP_DIR=${EXP_DIR:-$(mktemp -d "$SCRIPT_DIR/automodel-sc-dynamic.XXXXXX")}
+if [[ -z "${EXP_DIR:-}" ]]; then
+    EXP_DIR=$SCRIPT_DIR/$(basename "$0" .sh)
+    rm -rf "$EXP_DIR"
+fi
+export EXP_DIR
 export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
 cd "$PROJECT_ROOT"
 
 bash "$SCRIPT_DIR/automodel_sc_full_batch_smoke.sh" \
-    --config examples/configs/recipes/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-automodel-single-controller-dynamicbatch.yaml \
+    policy.model_name=Qwen/Qwen2.5-Math-1.5B-Instruct \
+    policy.dynamic_batching.enabled=true \
+    policy.dynamic_batching.train_mb_tokens=1024 \
+    policy.dynamic_batching.logprob_mb_tokens=2048 \
     grpo.num_prompts_per_step=3 grpo.num_generations_per_prompt=2 \
     policy.train_micro_batch_size=2 policy.logprob_batch_size=2 \
     "$@"

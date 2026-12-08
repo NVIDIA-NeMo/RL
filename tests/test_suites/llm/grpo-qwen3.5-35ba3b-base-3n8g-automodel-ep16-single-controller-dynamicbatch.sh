@@ -16,19 +16,43 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/common.env"
+
 # ===== BEGIN CONFIG =====
 NUM_NODES=3
-STEPS_PER_RUN=4
-MAX_STEPS=4
-NUM_RUNS=1
+STEPS_PER_RUN=20
+MAX_STEPS=20
+NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))
 NUM_MINUTES=100
 # ===== END CONFIG =====
 
-mkdir -p "$EXP_DIR"
-export EXP_DIR=$(mktemp -d "$EXP_DIR/dynamic.XXXXXX")
-bash "$PROJECT_ROOT/tests/functional/automodel_sc_dynamic_batching_smoke.sh" \
-    --config "$CONFIG_PATH" grpo.num_prompts_per_step=8 \
-    grpo.num_generations_per_prompt=4 policy.train_micro_batch_size=1 \
-    policy.logprob_batch_size=1 policy.max_total_sequence_length=4096 \
-    policy.generation.max_new_tokens=2048 data.max_input_seq_length=2048 "$@"
-rm -rf "$EXP_DIR/ckpts"
+exit_if_max_steps_reached
+cd "$PROJECT_ROOT"
+uv run examples/run_grpo_single_controller.py \
+    --config "$CONFIG_PATH" \
+    grpo.max_num_steps="$MAX_STEPS" \
+    logger.log_dir="$LOG_DIR" \
+    logger.wandb_enabled=true \
+    logger.wandb.project=nemo-rl \
+    logger.wandb.name="$EXP_NAME" \
+    checkpointing.checkpoint_dir="$CKPT_DIR" \
+    "$@" 2>&1 | tee "$RUN_LOG"
+
+uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
+uv run tests/check_metrics.py "$JSON_METRICS" \
+    "set(data[\"train/loss\"]) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
+    'all_finite(data["train/loss"])' \
+    'all_finite(data["train/grad_norm"])' \
+    'all_finite(data["train/gen_kl_error"])' \
+    'max(data["train/weight_version_lag_max"]) == 0' \
+    'max(data["train/num_masked_seqs_by_logprob_error"]) == 0' \
+    'max(data["train/max_seq_mult_prob_error"]) < 1000' \
+    'mean(data["train/gen_kl_error"]) < 0.002' \
+    'median(data["train/token_mult_prob_error"]) < 1.1' \
+    'mean(data["train/reward"]) > 0.05' \
+    'max(data["train/dynamic_batching/shapes_per_rank"]) >= 2' \
+    'min(data["train/dynamic_batching/microbatches"]) > 0' \
+    'min(data["train/dynamic_batching/padded_tokens"]) > 0'
+test -d "$CKPT_DIR/step_$MAX_STEPS/policy/weights"
+test -d "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer"
+
+rm -rf "$CKPT_DIR"
