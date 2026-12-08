@@ -1,5 +1,5 @@
-# NeMo RL v2 codebase, OSWorld inference-only benchmark matched to the
-# canonical NeMo RL v1 overfit361 evaluator.
+# OSWorld OpenSandbox inference-only benchmark with the 361-task, four-rollout
+# layout of the NeMo RL v1 comparison, but different rollout settings.
 #
 # This deliberately uses the legacy validation runner rather than
 # SingleController: SC has no validation loop yet. Training remains on
@@ -114,6 +114,8 @@ env:
         osworld_agent:
           asset_input_jsonl: ${oc.env:OSWORLD_GRPO_VAL_DATA}
           token_id_capture: false
+          # Validation counts fully solved tasks even when training uses raw rewards.
+          reward_mode: binary
           max_steps: 100
           concurrency: 32
           temperature: 0.6

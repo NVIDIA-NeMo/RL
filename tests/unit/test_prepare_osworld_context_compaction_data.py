@@ -14,7 +14,11 @@
 
 import copy
 import json
+import re
 import runpy
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +28,7 @@ from examples.nemo_gym.prepare_osworld_stable_cc_split import (
     is_stable_eval_task,
     is_stable_train_task,
 )
+from nemo_rl.utils.config import load_config
 
 
 def _row(task_id: str = "task-1", **metadata):
@@ -36,6 +41,48 @@ def _row(task_id: str = "task-1", **metadata):
             "instruction": "Complete the desktop task.",
             **metadata,
         },
+    }
+
+
+@pytest.mark.parametrize(
+    ("output_name", "recipe", "repeats"),
+    [
+        ("train-5x.jsonl", "cc_molt_b8k8_checkpoint", 5),
+        ("eval-361.jsonl", "inference_v1_parity", 1),
+    ],
+)
+def test_documented_preparation_preserves_recipe_output_budget(
+    tmp_path, output_name, recipe, repeats
+):
+    root = Path(__file__).resolve().parents[2]
+    examples = root / "examples/nemo_gym"
+    readme = (examples / "osworld_v2/README.md").read_text()
+    logical_lines = readme.replace("\\\n", "")
+    commands = re.findall(
+        r"^python examples/nemo_gym/prepare_osworld_context_compaction_data\.py .*$",
+        logical_lines,
+        flags=re.MULTILINE,
+    )
+    [command] = [line for line in commands if f"/{output_name}" in line]
+    _, *args = shlex.split(command)
+    args = [
+        str(tmp_path / Path(arg).name)
+        if arg.startswith("/shared/data/osworld/")
+        else arg
+        for arg in args
+    ]
+    (tmp_path / "test_nogdrive.jsonl").write_text(json.dumps(_row()) + "\n")
+    subprocess.run([sys.executable, *args], cwd=root, check=True, timeout=30)
+
+    config = load_config(
+        examples / f"grpo_nemotron_omni_30ba3b_osworld_v2_{recipe}.yaml"
+    )
+    rows = [
+        json.loads(line) for line in (tmp_path / output_name).read_text().splitlines()
+    ]
+    assert len(rows) == repeats
+    assert {row["responses_create_params"]["max_output_tokens"] for row in rows} == {
+        config.policy.generation.max_new_tokens
     }
 
 

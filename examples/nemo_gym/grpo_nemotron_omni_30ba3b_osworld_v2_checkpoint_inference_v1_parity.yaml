@@ -1,5 +1,5 @@
-# Evaluate a restored NeMo RL v2 policy checkpoint with the same 361-task,
-# four-rollout OSWorld protocol as the SFT and NeMo RL v1 baselines.
+# Evaluate a restored NeMo RL v2 policy checkpoint using the same OpenSandbox
+# settings as the SFT evaluator.
 
 defaults: grpo_nemotron_omni_30ba3b_osworld_v2_inference_v1_parity.yaml
 

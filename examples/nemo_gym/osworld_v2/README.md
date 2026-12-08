@@ -139,13 +139,15 @@ python 3rdparty/Gym-workspace/Gym/benchmarks/osworld/tools/convert_osworld_tasks
   --output /shared/data/osworld/test_nogdrive.jsonl
 ```
 
-Build the 5-repeat, 1,805-row training file:
+Build the 5-repeat, 1,805-row training file with the Molt recipe's
+16,384-token output budget:
 
 ```bash
 python examples/nemo_gym/prepare_osworld_context_compaction_data.py \
   --input /shared/data/osworld/test_nogdrive.jsonl \
   --output /shared/data/osworld/train-5x.jsonl \
-  --num-repeats 5
+  --num-repeats 5 \
+  --max-output-tokens 16384
 wc -l /shared/data/osworld/train-5x.jsonl
 # expected: 1805
 ```
@@ -157,16 +159,21 @@ owner and attempt IDs at runtime. If an older prepared dataset has
 manifest before evaluation. Provenance now lives under
 `osworld_dataset_provenance`.
 
-Prepare the corresponding one-copy, 361-task evaluation file:
+Prepare the corresponding one-copy, 361-task file for the OpenSandbox
+evaluator:
 
 ```bash
 python examples/nemo_gym/prepare_osworld_context_compaction_data.py \
   --input /shared/data/osworld/test_nogdrive.jsonl \
   --output /shared/data/osworld/eval-361.jsonl \
-  --num-repeats 1
+  --num-repeats 1 \
+  --max-output-tokens 16384
 wc -l /shared/data/osworld/eval-361.jsonl
 # expected: 361
 ```
+
+Regenerate files prepared without `--max-output-tokens`: the script's generic
+default is 4,096 tokens per row, and the launcher cannot raise that row cap.
 
 ## 5. Configure the cluster
 
@@ -269,8 +276,14 @@ bash examples/nemo_gym/osworld_v2/submit_eval.sh checkpoint \
   /shared/private/osworld-v2.env
 ```
 
-The launcher selects the matching evaluation recipe, requests one node, and validates the resolved config on every node.
-It uses 361 tasks and four rollouts per task, but its default 100-step, top-p 1.0 OpenSandbox settings differ from the [earlier comparison](https://github.com/NVIDIA-NeMo/RL/pull/4581), which used 200 turns, top-p 0.95, and AgentENV.
+The launcher selects the matching evaluation recipe, requests one node, and
+validates the resolved config on every node. It uses binary rewards so accuracy
+and pass@4 count only fully solved tasks. Training still uses raw rewards by
+default. The current evaluator uses 361 tasks and four rollouts per task, but
+its default 100-step, top-p 1.0, 16,384-output-token OpenSandbox settings differ
+from the [earlier comparison](https://github.com/NVIDIA-NeMo/RL/pull/4581),
+which used up to 200 turns, top-p 0.95, and up to 4,096 output tokens per turn
+on AgentENV.
 Increase `OSWORLD_JOB_TIME` if 1,444 episodes exceed the default wall time.
 
 For parallel evaluation, split `eval-361.jsonl` into disjoint shards and pass
