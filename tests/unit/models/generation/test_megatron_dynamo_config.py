@@ -244,28 +244,53 @@ def test_plan_megatron_engines_lists_each_engine_in_replica_order() -> None:
         plan_megatron_engines(policy, 12)
 
 
+def test_experts_wider_than_tp_size_every_engine_and_its_nvlink_span() -> None:
+    """TP 1 / EP 2: every engine holds the 2-rank expert grid, so placement
+    hands out 2 GPUs per engine and keeps each engine inside one NVLink domain."""
+    generation = _megatron_config()
+    generation["mcore_generation_config"].update(
+        {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 2}
+    )
+    policy = _policy(generation)
+    # Replica: 1 prefill + 2 decode engines of 2 GPUs = 6 GPUs; 12 hold two.
+    roles, widths = plan_megatron_engines(policy, 12)
+    assert roles == ["prefill", "decode", "decode"] * 2
+    assert widths == [2, 2, 2] * 2
+    assert MegatronGeneration.nvlink_domain_span(policy) == 2  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"replica width 6 GPUs .* 8 inference GPUs"):
+        plan_megatron_engines(policy, 8)
+
+
 @pytest.mark.parametrize(
-    ("layout", "decode", "match"),
+    ("layout", "decode", "expected"),
     [
         pytest.param(
             {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 2},
             {},
-            None,
+            {"prefill": 4, "decode": 4},
             id="tp4_holds_ep2",
         ),
+        # Experts wider than TP: the engine grows to hold the expert grid and
+        # runs attention data-parallel over the extra ranks.
         pytest.param(
-            {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 4},
+            {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 2},
             {},
-            "expert_model_parallel_size=4",
-            id="ep_wider_than_the_engine",
+            {"prefill": 2, "decode": 2},
+            id="tp1_ep2",
+        ),
+        pytest.param(
+            {"tensor_model_parallel_size": 2, "expert_model_parallel_size": 8},
+            {},
+            {"prefill": 8, "decode": 8},
+            id="tp2_ep8",
         ),
         # Checked per role: a decode override that shrinks TP below the expert
-        # grid fails naming the role, while the prefill side stays valid.
+        # grid keeps the decode engine as wide as its experts.
         pytest.param(
             {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 2},
             {"tensor_model_parallel_size": 1},
-            r"decode engines .*mcore_generation_config\.decode_engine",
-            id="decode_override_too_narrow",
+            {"prefill": 4, "decode": 2},
+            id="decode_override_narrower_than_experts",
         ),
         # Expert TP counts toward the expert grid too, and PP multiplies both grids.
         pytest.param(
@@ -276,24 +301,28 @@ def test_plan_megatron_engines_lists_each_engine_in_replica_order() -> None:
                 "pipeline_model_parallel_size": 2,
             },
             {},
-            "not divisible",
+            {"prefill": 8, "decode": 8},
             id="etp_and_pp",
+        ),
+        # Grids that do not nest: the smallest width both divide.
+        pytest.param(
+            {"tensor_model_parallel_size": 2, "expert_model_parallel_size": 3},
+            {},
+            {"prefill": 6, "decode": 6},
+            id="tp2_ep3",
         ),
     ],
 )
-def test_engine_width_must_hold_the_expert_parallel_grid(layout, decode, match) -> None:
-    """MCore needs the engine's ranks divisible by ETP x EP x PP; refuse otherwise."""
+def test_engine_width_holds_the_dense_and_expert_grids(
+    layout, decode, expected
+) -> None:
+    """An engine spans the smallest rank count TP x PP x CP and ETP x EP x PP divide."""
     generation = _megatron_config(decode_engine=decode)
     generation["mcore_generation_config"].update(layout)
     policy = _policy(generation)
 
-    if decode:
-        assert engine_width(policy, "prefill") == 4
-    if match is None:
-        assert engine_widths(policy) == {"prefill": 4, "decode": 4}
-    else:
-        with pytest.raises(ValueError, match=match):
-            engine_widths(policy)
+    assert engine_width(policy, "prefill") == expected["prefill"]
+    assert engine_widths(policy) == expected
 
 
 @pytest.mark.parametrize(

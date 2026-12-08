@@ -1257,7 +1257,8 @@ class MegatronDynamoGeneration(GenerationInterface):
                 raise ValueError(
                     f"{err} Change policy.generation.mcore_generation_config."
                     f"{role}_engine (or the shared mcore_generation_config) "
-                    "tensor_model_parallel_size x pipeline_model_parallel_size."
+                    "tensor_model_parallel_size x pipeline_model_parallel_size, "
+                    "or expert_tensor_parallel_size x expert_model_parallel_size."
                 ) from err
         node_slots_by_engine = engine_node_slots(
             widths, self._num_gpus_per_node, nodes_per_segment

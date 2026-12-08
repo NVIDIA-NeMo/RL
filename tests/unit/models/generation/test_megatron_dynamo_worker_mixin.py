@@ -264,6 +264,7 @@ def test_dynamo_worker_builds_the_handoff_engine(engine_modules, role):
     assert worker._inference_config_overrides() == {
         "kv_transport_backend": "nixl",
         "disaggregation_role": role,
+        "reserve_recurrent_state_dummy_slot": True,
     }
     assert worker._coordinator_kwargs() == {"hostname": "10.0.0.5"}
 
@@ -758,7 +759,11 @@ def _engine_ready_worker(monkeypatch, cls, role):
 def _expected_overrides(role):
     if role is None:
         return {}
-    return {"kv_transport_backend": "nixl", "disaggregation_role": role}
+    return {
+        "kv_transport_backend": "nixl",
+        "disaggregation_role": role,
+        "reserve_recurrent_state_dummy_slot": True,
+    }
 
 
 @pytest.mark.parametrize(("cls", "role"), _HOSTS)
