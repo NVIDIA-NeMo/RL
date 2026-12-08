@@ -27,8 +27,10 @@ module tree, inspect consumer configuration, and exercise captured raw responses
 
 import asyncio
 import sys
+import threading
 import types
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -850,6 +852,70 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefi
     )
     if capture_media:
         assert captured[0].items[0].placeholder_offset == 5
+
+
+@pytest.mark.parametrize("capture_media", [False, True])
+def test_admission_prefix_and_media_run_on_the_capture_read_pool(
+    monkeypatch, capture_media
+):
+    """The prefix read uses the read pool; the media step does too unless media capture is off."""
+    threads = {}
+    admission = SimpleNamespace(
+        mode="token_in", prev_len=3, request_replay=None, generation_cut=None
+    )
+
+    async def preprocess(self, *, messages, **kwargs):
+        return None, [{"prompt_token_ids": [10, 31, 2, 11]}]
+
+    def resolve_prefix(self, admission):
+        threads["prefix"] = threading.current_thread().name
+        return [10, 31, 2]
+
+    def capture(self, engine_prompt, **kwargs):
+        threads["media"] = threading.current_thread().name
+        return None
+
+    read_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nrl-capture-read")
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", preprocess, raising=False)
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_media", capture_media, raising=False
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_read_executor", read_pool
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_admission", lambda self, r: admission
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_resolve_admission_prefix", resolve_prefix
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_request_media", capture
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_begin_request_capture", MagicMock()
+    )
+    renderers, _, _ = _build_server(monkeypatch, {})
+    renderer = renderers[0]
+    renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
+    renderer.model_config = SimpleNamespace(max_model_len=64)
+    request = SimpleNamespace(required_prefix_token_ids=None)
+    request.model_copy = lambda **kwargs: request
+    try:
+        asyncio.run(
+            renderer.preprocess_chat(
+                request, [{"role": "assistant"}, {"role": "tool"}], None, None, {}
+            )
+        )
+    finally:
+        read_pool.shutdown()
+
+    assert threads["prefix"].startswith("nrl-capture-read")
+    if capture_media:
+        assert threads["media"].startswith("nrl-capture-read")
+    else:
+        # Inline on the event loop: no thread hop when only the prompt is checked.
+        assert threads["media"] == threading.current_thread().name
 
 
 @pytest.mark.parametrize("overflows", [False, True])

@@ -14,6 +14,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import gc
 import importlib.util
 import inspect
@@ -2717,6 +2718,26 @@ def test_capture_io_without_pools_runs_on_the_default_executor() -> None:
     total, thread_name = asyncio.run(run())
     assert total == 3
     assert not thread_name.startswith("nrl-capture-")
+
+
+def test_capture_io_on_a_pool_keeps_the_callers_contextvars() -> None:
+    """Capture I/O sees the request's contextvars, as asyncio.to_thread did."""
+    var = contextvars.ContextVar("capture_io_probe", default=None)
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nrl-capture-write")
+
+    async def run() -> tuple[str | None, str]:
+        var.set("call-1")
+        return await worker._run_capture_io(
+            pool, lambda: (var.get(), threading.current_thread().name)
+        )
+
+    try:
+        value, thread_name = asyncio.run(run())
+    finally:
+        pool.shutdown()
+    assert value == "call-1"
+    assert thread_name.startswith("nrl-capture-write")
 
 
 def test_chat_disconnect_releases_capture_queued_for_finalization(
