@@ -1207,6 +1207,7 @@ def test_get_grpo_save_state_handles_legacy_checkpoint_and_filters_metrics():
         # None unless adaptive-ppo-clip is on.
         "cur_adaptive_ppo_clip_k": None,
         "next_nemo_gym_task_index": 0,
+        "gdpo_positional_reward_keys": None,
     }
     assert "total_valid_tokens" not in loaded_state
     assert not hasattr(save_state, "val:accuracy")
@@ -7548,6 +7549,32 @@ def test_gdpo_reward_weights_across_environments():
         named.compute_advantage(
             prompt_ids, None, mask, {"reward/speed": a, "reward/safety": b}
         )
+
+
+def test_gdpo_positional_binding_survives_checkpoint_resume():
+    def estimator(weights):
+        return GDPOAdvantageEstimator(
+            AdvEstimatorConfig(name="gdpo", reward_weights=weights),
+            ClippedPGLossConfig(),
+        )
+
+    state = _initial_grpo_save_state()
+    before = estimator([1.0, 0.0])
+    keys = ["reward/correctness", "reward/format"]
+    before.bind_positional_reward_keys(keys)
+    state.gdpo_positional_reward_keys = before.positional_reward_keys
+    state.total_steps = 1
+    resumed = estimator([1.0, 0.0])
+    _get_grpo_save_state(vars(state)).restore_gdpo_binding(resumed)
+    resumed.bind_positional_reward_keys(keys)
+    with pytest.raises(ValueError, match="Configure weights by component name"):
+        resumed.bind_positional_reward_keys(["reward/latency", "reward/safety"])
+
+    old_state = _get_grpo_save_state({"total_steps": 1})
+    with pytest.raises(ValueError, match="no component names"):
+        old_state.restore_gdpo_binding(estimator([1.0, 0.0]))
+    for weights in (None, [1.0, 1.0], {"correctness": 1.0, "format": 0.0}):
+        old_state.restore_gdpo_binding(estimator(weights))
 
 
 def test_gdpo_advantage_estimator_skips_trivial_leave_one_out_normalization():

@@ -34,6 +34,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
+    GDPOAdvantageEstimator,
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
@@ -574,6 +575,17 @@ class GRPOSaveState:
     # SingleController NeMo-Gym only: next per-attempt task ID. Zero keeps
     # checkpoints written before the counter was introduced loadable.
     next_nemo_gym_task_index: int = 0
+    gdpo_positional_reward_keys: Optional[list[str]] = None
+
+    def restore_gdpo_binding(self, estimator: GDPOAdvantageEstimator) -> None:
+        if not estimator.needs_positional_binding:
+            return
+        if self.gdpo_positional_reward_keys is None and self.total_steps > 0:
+            raise ValueError(
+                "This checkpoint has no component names for positional reward_weights. "
+                "Configure weights by component name to resume GDPO safely."
+            )
+        estimator.positional_reward_keys = self.gdpo_positional_reward_keys
 
 
 def _initial_grpo_save_state() -> GRPOSaveState:
@@ -3844,6 +3856,8 @@ def _grpo_train_impl(
 
     # Initialize advantage estimator
     adv_estimator = _create_advantage_estimator(master_config)
+    if isinstance(adv_estimator, GDPOAdvantageEstimator):
+        grpo_save_state.restore_gdpo_binding(adv_estimator)
 
     # Run validation at the start if configured
     # TODO: Add validation with kv scales if needed
@@ -4786,6 +4800,10 @@ def _grpo_train_impl(
                     elif hasattr(grpo_save_state, "val_reward"):
                         delattr(grpo_save_state, "val_reward")
                     grpo_save_state.consumed_samples = consumed_samples
+                    if isinstance(adv_estimator, GDPOAdvantageEstimator):
+                        grpo_save_state.gdpo_positional_reward_keys = (
+                            adv_estimator.positional_reward_keys
+                        )
                     _save_adaptive_loss_state(grpo_save_state, loss_fn)
 
                     full_metric_name = master_config.checkpointing.metric_name
@@ -5584,6 +5602,8 @@ def async_grpo_train(
 
     # Initialize advantage estimator
     adv_estimator = _create_advantage_estimator(master_config)
+    if isinstance(adv_estimator, GDPOAdvantageEstimator):
+        grpo_save_state.restore_gdpo_binding(adv_estimator)
 
     # Calculate minimum buffer size from training requirements
     # In per-prompt buffer mode, one buffer entry is 1 prompt * num_generations_per_prompt
@@ -6714,6 +6734,10 @@ def async_grpo_train(
                     elif hasattr(grpo_save_state, "val_reward"):
                         delattr(grpo_save_state, "val_reward")
                     grpo_save_state.consumed_samples = consumed_samples
+                    if isinstance(adv_estimator, GDPOAdvantageEstimator):
+                        grpo_save_state.gdpo_positional_reward_keys = (
+                            adv_estimator.positional_reward_keys
+                        )
                     _save_adaptive_loss_state(grpo_save_state, loss_fn)
 
                     full_metric_name = master_config.checkpointing.metric_name

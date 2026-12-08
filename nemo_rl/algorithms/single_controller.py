@@ -70,6 +70,7 @@ from ray.exceptions import RayActorError
 from wandb import Table
 
 from nemo_rl.algorithms import opd as opd_module
+from nemo_rl.algorithms.advantage_estimator import GDPOAdvantageEstimator
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     CHECKPOINT_MUTATION_KINDS,
     CheckpointMutationKind,
@@ -170,6 +171,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
+from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
 from nemo_rl.data_plane import (
@@ -686,6 +688,8 @@ class SingleControllerActor:
         # Loaded (or initial) GRPOSaveState from setup; _get_grpo_save_state
         # already defaulted any fields missing from older checkpoints.
         self._save_state: GRPOSaveState = actor_args.save_state
+        if isinstance(self._advantage_estimator, GDPOAdvantageEstimator):
+            self._save_state.restore_gdpo_binding(self._advantage_estimator)
         self._consumed_samples: int = actor_args.save_state.consumed_samples
         self._total_valid_tokens: int = actor_args.save_state.total_valid_tokens
 
@@ -5595,6 +5599,15 @@ class SingleControllerActor:
             validate_forest_objective(self._algo_cfg, self._master_config.loss_fn)
         if self._advantage_estimator is None:
             return meta, True
+
+        # The controller sees every batch even when different advantage actors process them.
+        if (
+            isinstance(self._advantage_estimator, GDPOAdvantageEstimator)
+            and self._advantage_estimator.needs_positional_binding
+        ):
+            keys = get_gdpo_reward_component_keys(dict.fromkeys(meta.fields or []))
+            self._advantage_estimator.bind_positional_reward_keys(keys)
+            self._save_state.gdpo_positional_reward_keys = keys
 
         # Split on prompt-group boundaries so the pool works a chunk in
         # parallel when the estimator does not require the global batch.

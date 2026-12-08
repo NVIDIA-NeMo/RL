@@ -239,11 +239,28 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
         # Optional per-reward weights w_n for the aggregation A = sum_n w_n * A_n
         # (paper: https://arxiv.org/abs/2601.05242). None => equal weights (all 1.0).
         self.reward_weights = estimator_config.reward_weights
-        self._positional_reward_keys: list[str] | None = None
+        self.positional_reward_keys: list[str] | None = None
 
     @property
     def requires_global_batch(self) -> bool:
         return True
+
+    @property
+    def needs_positional_binding(self) -> bool:
+        return (
+            isinstance(self.reward_weights, list) and len(set(self.reward_weights)) > 1
+        )
+
+    def bind_positional_reward_keys(self, keys: list[str]) -> None:
+        if not self.needs_positional_binding:
+            return
+        if self.positional_reward_keys is None:
+            self.positional_reward_keys = keys
+        elif keys != self.positional_reward_keys:
+            raise ValueError(
+                f"Positional reward_weights were bound to {self.positional_reward_keys}, "
+                f"but this batch has {keys}. Configure weights by component name."
+            )
 
     def _component_weights(self, keys: list[str]) -> list[float]:
         weights = self.reward_weights
@@ -261,14 +278,7 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
                 f"reward_weights has {len(weights)} entries but this batch has "
                 f"{len(keys)} reward components ({keys})."
             )
-        if len(set(weights)) > 1:
-            if self._positional_reward_keys is None:
-                self._positional_reward_keys = keys
-            elif keys != self._positional_reward_keys:
-                raise ValueError(
-                    f"Positional reward_weights were bound to {self._positional_reward_keys}, "
-                    f"but this batch has {keys}. Configure weights by component name."
-                )
+        self.bind_positional_reward_keys(keys)
         return weights
 
     def compute_advantage(
