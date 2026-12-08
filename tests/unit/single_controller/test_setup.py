@@ -555,6 +555,23 @@ def test_forest_restores_discovered_checkpoint(
         resolve.assert_not_called()
 
 
+def test_grpo_weights_only_resume_is_rejected_before_setup(
+    patched_factories: dict[str, Any],
+) -> None:
+    config = _make_forest_master_config()
+    config.checkpointing.enabled = True
+    config.checkpointing.save_data_plane = True
+    config.checkpointing.load_optimizer = False
+
+    with pytest.raises(
+        ValueError, match=r"SingleController GRPO.*checkpointing\.load_optimizer=false"
+    ):
+        setup_single_controller(config, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+    patched_factories["_build_trainer"].assert_not_called()
+
+
 @pytest.mark.parametrize(
     "invalid,reason",
     [

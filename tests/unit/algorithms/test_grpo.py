@@ -4285,6 +4285,57 @@ def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
     assert policy_init.call_count == int(not mismatch)
 
 
+@pytest.mark.parametrize("load_optimizer", [False, True, None])
+def test_setup_restores_optimizer_by_default_and_supports_weights_only(
+    mock_grpo_components: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    load_optimizer: bool | None,
+) -> None:
+    config = mock_grpo_components["master_config"]
+    config.grpo.val_period = 0
+    config.grpo.batch_multiplier = 1
+    config.data.update(shuffle=False, num_workers=0)
+    config.policy.update(
+        model_name="test-model",
+        automodel_cfg={"enabled": False},
+        megatron_cfg={"enabled": False},
+    )
+    config.policy["generation"]["backend"] = "megatron"
+    if load_optimizer is not None:
+        config.checkpointing.load_optimizer = load_optimizer
+
+    checkpoint = tmp_path / "step_3"
+    weights = checkpoint / "policy" / "weights"
+    optimizer = checkpoint / "policy" / "optimizer"
+    checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = checkpoint
+    checkpointer.load_training_info.return_value = None
+    checkpointer.get_resume_paths.return_value = (weights, optimizer)
+    monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
+    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
+    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
+    monkeypatch.setattr(grpo_mod, "load_dataloader_state", MagicMock())
+    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
+    monkeypatch.setattr(
+        grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
+    )
+
+    class PolicyInitReached(Exception):
+        pass
+
+    policy_init = MagicMock(side_effect=PolicyInitReached)
+    monkeypatch.setattr(grpo_mod, "Policy", policy_init)
+    with pytest.raises(PolicyInitReached):
+        grpo_mod.setup(config, MagicMock(), MagicMock(), None)
+
+    checkpointer.get_resume_paths.assert_called_once_with(checkpoint)
+    policy_init.assert_called_once()
+    kwargs = policy_init.call_args.kwargs
+    assert kwargs["weights_path"] == weights
+    assert kwargs["optimizer_path"] == (None if load_optimizer is False else optimizer)
+
+
 @pytest.mark.parametrize(
     ("kv_cache_dtype", "precision", "error"),
     [

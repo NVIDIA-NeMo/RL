@@ -2258,6 +2258,14 @@ def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
+    if (
+        master_config.grpo is not None
+        and not master_config.checkpointing.load_optimizer
+    ):
+        raise ValueError(
+            "SingleController GRPO does not support checkpointing.load_optimizer=false. "
+            "Use the legacy GRPO runner for weights-only evaluation."
+        )
     generation_config = master_config.policy.get("generation")
     if (
         generation_config is not None
