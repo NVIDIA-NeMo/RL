@@ -39,6 +39,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from nemo_rl.environments.call_selection import flatten_transition_snapshots
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     get_nemo_gym_task_input,
@@ -202,6 +203,8 @@ def _extract_reasoning_and_answer_text(result: dict[str, Any]) -> tuple[str, str
         if isinstance(response_obj, dict)
         else getattr(response_obj, "output", [])
     )
+    if isinstance(response_obj, dict) and response_obj.get("contains_transitions"):
+        output_items = flatten_transition_snapshots(output_items)
 
     reasoning_text = ""
     answer_text = ""
