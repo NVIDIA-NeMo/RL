@@ -32,6 +32,7 @@ import nemo_rl.algorithms.single_controller as controller
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     QUEUE_DEQUEUE_VERSION,
     QUEUE_TRAIN_VERSION,
+    REPLAY_BUFFER_METADATA_FILENAME,
     DataPlaneCheckpointBarrier,
     TQReplayBuffer,
 )
@@ -43,6 +44,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     create_sampler,
     required_buffer_capacity_for_config,
 )
+from nemo_rl.algorithms.rollout_checkpointing.state import ResumeSource
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     validate_single_controller_config,
@@ -71,6 +73,10 @@ class MemoryDataPlane:
 
     def put_samples(self, *, sample_ids, **kwargs):
         self.rows.update(sample_ids)
+
+    def list_sample_ids(self, *, partition_id):
+        assert partition_id == "rollouts"
+        return sorted(self.rows)
 
     def clear_samples(self, *, sample_ids, **kwargs):
         if self.fail_clear:
@@ -407,6 +413,70 @@ async def test_checkpoint_during_partial_prefetch_continues_without_duplicate_tr
     meta, count = await select(resumed, 18, count=2)
     assert count == 2
     assert meta.sample_ids == ["part1_g0", "part1_g1", "part2_g0", "part2_g1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [2, 3], ids=["complete", "partial"])
+@pytest.mark.parametrize(
+    ("bound", "reuse"),
+    [(6, True), (7, True), (6, False)],
+    ids=["out-of-bound", "at-training-bound", "regenerate"],
+)
+async def test_restore_prefetch_with_tightened_dequeue_bound(
+    tmp_path, batch_size, bound, reuse
+):
+    buffer, sampler, dp = buffer_and_sampler()
+    await publish(buffer, "newer", 17, idx=0)
+    await publish(buffer, "older", 11, idx=1)
+    sampler.start_prefetch(dequeue_version=17, num_groups=batch_size)
+    async with asyncio.timeout(2):
+        while len(buffer.queue_training_groups(18)) < 2:
+            await asyncio.sleep(0)
+    state = await snapshot(buffer)
+    await sampler.cancel_prefetch()
+    torch.save(state, tmp_path / REPLAY_BUFFER_METADATA_FILENAME)
+
+    loaded, resumed, restored_dp = buffer_and_sampler(bound=bound)
+    restored_dp.rows = dp.rows.copy()
+    ctrl = _train_pump_controller(sampler=resumed)
+    ctrl._buffer = loaded
+    ctrl._dp_client = restored_dp
+    ctrl._partition_id = "rollouts"
+    ctrl._async_cfg.max_buffered_rollouts = 3
+    ctrl._algo_cfg.num_generations_per_prompt = 2
+    ctrl._master_config.checkpointing.load_replay_buffer = reuse
+    ctrl._resume = ResumeSource(
+        path=str(tmp_path),
+        data_plane_metadata={
+            "replay_manifest_digest": state["manifest_digest"],
+            "replay_group_count": 2,
+        },
+    )
+    attach_rollout_checkpointing(ctrl)
+    restore_replay = ctrl._rollout_restorer._restore_replay_buffer
+    if not reuse:
+        assert await restore_replay() == 0
+        assert not restored_dp.rows
+        assert [
+            g["group_id"] for g in ctrl._rollout_restorer._groups_to_regenerate
+        ] == [
+            "newer",
+            "older",
+        ]
+    elif bound == 6:
+        with pytest.raises(
+            ValueError, match=r"older.*checkpointing.load_replay_buffer=false"
+        ):
+            await restore_replay()
+    else:
+        assert await restore_replay() == 2
+        if batch_size == 3:
+            await publish(loaded, "last", 17, idx=2)
+            resumed.start_prefetch(dequeue_version=17, num_groups=batch_size)
+            await asyncio.wait_for(resumed.finish_prefetch(), timeout=2)
+        meta, count = await select(resumed, 18, count=batch_size)
+        assert count == batch_size
+        assert "older_g0" in meta.sample_ids
 
 
 @pytest.mark.asyncio

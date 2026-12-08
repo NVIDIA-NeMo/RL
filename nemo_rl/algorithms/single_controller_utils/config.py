@@ -556,7 +556,7 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # what decides host-memory high-water mark on a generation-bound run.
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
-    max_inflight_prompts: int = 32
+    max_inflight_prompts: PositiveInt = 32
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).

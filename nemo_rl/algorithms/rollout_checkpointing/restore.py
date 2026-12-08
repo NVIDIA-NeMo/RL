@@ -44,7 +44,9 @@ from typing import (
 import torch
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
+    QUEUE_DEQUEUE_VERSION,
     QUEUE_PROMPT_REF,
+    QUEUE_TRAIN_VERSION,
     REPLACEMENT_RESERVE_FILENAME,
     REPLAY_BUFFER_METADATA_FILENAME,
     DataPlaneMutationCut,
@@ -390,6 +392,21 @@ class RolloutRestorer(_UsesRolloutParts):
             return 0
 
         if isinstance(self._sampler, QueueRecycleSampler):
+            # Prefetched claims bypass the next live dequeue. Check their saved
+            # admission clock in case the run tightened its bound on resume.
+            bound = self._sampler.max_staleness_versions
+            for group in groups:
+                info = group["meta"].extra_info
+                if QUEUE_TRAIN_VERSION not in info:
+                    continue
+                gap = info[QUEUE_DEQUEUE_VERSION] - group["start_weight"]
+                if not 0 <= gap < bound:
+                    raise ValueError(
+                        f"Checkpoint group {group['group_id']!r} has dequeue lag "
+                        f"{gap} outside [0, {bound}) for the current "
+                        "max_staleness_versions. Resume with "
+                        "checkpointing.load_replay_buffer=false to regenerate buffered prompts."
+                    )
             # The replay buffer restored its own permits for waiting completions.
             return restored
         # Each buffered group holds one _buffer_capacity permit. Restore fails
