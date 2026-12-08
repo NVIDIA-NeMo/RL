@@ -568,12 +568,19 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             model_slices_context_parallel_inputs(self.model)
         )
 
+        # Set by configure_forest_router_padding under Forest training when the
+        # critic's expert-bias statistics need the padding mask.
+        self._forest_router_padding_mask = False
+
         print(f"MegatronValueWorker initialized on rank {self.rank}")
         self._maybe_enable_manual_gc()
 
-    def validate_forest_execution_padding(self) -> None:
-        """Apply the policy's Forest router checks to the critic."""
-        validate_forest_routers(self.model)
+    def configure_forest_router_padding(self) -> None:
+        """Run the policy's Forest router checks; set the critic's padding mask flag."""
+        self._forest_router_padding_mask = validate_forest_routers(
+            self.model,
+            pack_sequences=self._policy_like_cfg["sequence_packing"]["enabled"],
+        )
 
     def enable_forward_pre_hook(self):
         if isinstance(self.model, DistributedDataParallel):
@@ -661,6 +668,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                     self._policy_like_cfg,
                     mbs,
                     straggler_timer=self.mcore_state.straggler_timer,
+                    create_router_padding_mask=self._forest_router_padding_mask,
                     model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
                 )
                 total_num_microbatches += int(num_microbatches)
