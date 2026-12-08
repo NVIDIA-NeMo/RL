@@ -100,9 +100,12 @@ from nemo_rl.models.policy.interfaces import (
 )
 from nemo_rl.models.policy.utils import (
     LoraRefitMode,
+    broadcast_hf_buckets_via_distributed_impl,
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_runtime_env_for_policy_worker,
+    iter_named_tensor_buckets,
+    send_hf_buckets_via_ipc_actor_impl,
 )
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 from nemo_rl.models.policy.workers.checkpoint_engine import (
@@ -1971,11 +1974,6 @@ class AutomodelPolicyWorkerImpl(
         if self.cpu_offload:
             self.model = self.move_to_cuda(self.model)
 
-        from nemo_rl.models.policy.utils import (
-            iter_named_tensor_buckets,
-            send_hf_buckets_via_ipc_actor_impl,
-        )
-
         bucket_iter = iter_named_tensor_buckets(
             self._iter_refit_params(include_draft=False),
             buffer_size_bytes=buffer_size_bytes,
@@ -1985,6 +1983,66 @@ class AutomodelPolicyWorkerImpl(
             rollout_engines=list(rollout_engines),
             worker_state=self._refit_transport_state("sglang_ipc"),
         )
+
+    @torch.no_grad()
+    @wrap_with_nvtx_name("automodel_policy_worker/update_weights_to_sglang_distributed")
+    def update_weights_to_sglang_distributed(
+        self,
+        *,
+        rollout_engines: list[ray.actor.ActorHandle],
+        rollout_engine_lock: ray.actor.ActorHandle,
+        buffer_size_bytes: int,
+        target_precision: str = "bf16",
+        sglang_quantization_cfg: dict[str, Any] | None = None,
+    ) -> None:
+        """Broadcast HF tensor buckets to disaggregated SGLang engines from rank 0."""
+        if sglang_quantization_cfg is not None:
+            configured_precision = sglang_quantization_cfg["scheme"]
+            if target_precision != configured_precision:
+                raise ValueError(
+                    "SGLang refit target precision does not match its quantization "
+                    f"config: target={target_precision!r}, "
+                    f"configured={configured_precision!r}."
+                )
+        if target_precision != "bf16":
+            raise ValueError(
+                "The Automodel policy only supports BF16 SGLang refits; "
+                f"got target_precision={target_precision!r}."
+            )
+
+        state = self._refit_transport_state("sglang_dist")
+        if self.rank == 0 and state.get("group") is None:
+            raise RuntimeError(
+                "connect_sglang_rollout_engines_distributed must be called "
+                "before update_weights_to_sglang_distributed."
+            )
+
+        if self.cpu_offload:
+            self.model = self.move_to_cuda(self.model)
+
+        try:
+            bucket_iter = iter_named_tensor_buckets(
+                self._iter_refit_params(include_draft=False),
+                buffer_size_bytes=buffer_size_bytes,
+            )
+            if self.rank != 0:
+                # FSDP2/EP full_tensor() is collective; every rank must drain the iterator.
+                for _ in bucket_iter:
+                    pass
+                return
+
+            state["weight_version"] = state.get("weight_version", 0) + 1
+            broadcast_hf_buckets_via_distributed_impl(
+                bucket_iterator=bucket_iter,
+                rollout_engines=list(rollout_engines),
+                rollout_engine_lock=rollout_engine_lock,
+                group_name=state["group_name"],
+                model_update_group=state["group"],
+                weight_version=state["weight_version"],
+            )
+        finally:
+            if self.cpu_offload:
+                self.model = self.move_to_cpu(self.model)
 
     def _checkpoint_engine_params(
         self,
