@@ -127,7 +127,7 @@ from nemo_rl.utils.timer import Timer
 def _validate_streaming_moe_aux_loss(gates: Iterable[Gate]) -> None:
     if any(gate.aux_loss_coeff != 0 for gate in gates):
         raise ValueError(
-            "AutoModel streaming requires MoE auxiliary loss coefficient=0. "
+            "AutoModel streaming and DAPO tails require MoE auxiliary loss coefficient=0. "
             "For Qwen3.5, set "
             "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
         )

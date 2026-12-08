@@ -4448,6 +4448,34 @@ def test_forest_row_multiple_depends_on_packing(packing: bool, logprobs: bool) -
         _forest_consumer_row_multiple(mc.policy, dp_size=2, logprobs_required=logprobs)
 
 
+@pytest.mark.parametrize("policy_dp", [2, 4])
+def test_automodel_dapo_validates_actual_dp_before_rollout_admission(
+    patched_factories: dict[str, Any], policy_dp: int
+) -> None:
+    register_omegaconf_resolvers()
+    raw = load_config("examples/configs/grpo_math_1B_automodel_single_controller.yaml")
+    raw.grpo.use_dynamic_sampling = True
+    raw.grpo.num_generations_per_prompt = 2
+    raw.policy.train_micro_batch_size = 1
+    raw.policy.logprob_batch_size = 1
+    master = MasterConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
+    trainer = patched_factories["fake_policy"]
+    trainer.cfg = master.policy
+    trainer.sharding_annotations.get_axis_size.return_value = policy_dp
+    with patch.object(sc_setup_mod, "RolloutManager") as rollout_manager:
+        if policy_dp == 4:
+            with pytest.raises(ValueError, match="actual policy DP=4"):
+                setup_single_controller(master, MagicMock(pad_token_id=0))
+            rollout_manager.assert_not_called()
+            trainer.run_all_workers_single_data.assert_not_called()
+        else:
+            setup_single_controller(master, MagicMock(pad_token_id=0))
+            trainer.run_all_workers_single_data.assert_any_call(
+                "validate_streaming_moe_aux_loss"
+            )
+            assert rollout_manager.call_args.kwargs["filter_zero_variance_groups"]
+
+
 def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
     patched_factories,
 ) -> None:

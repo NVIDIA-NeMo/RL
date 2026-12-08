@@ -50,11 +50,13 @@ def _manager(
 @pytest.mark.parametrize(
     ("rewards", "expected"),
     [
+        ([], True),
         ([1.0], True),
         ([0.0, 0.0, 0.0], True),
         ([1.0, 1.0], True),
         ([0.0, 1.0], False),
         ([0.5, 0.5, 0.25], False),
+        ([1.0, 1.0 + 2**-52], False),
     ],
 )
 def test_rewards_carry_no_signal(rewards, expected):

@@ -25,6 +25,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     _validate_automodel_single_controller_config,
     resolve_automodel_grpo_chunk_alignment,
+    validate_automodel_dapo_layout,
     validate_single_controller_config,
 )
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
@@ -62,7 +63,6 @@ def test_lookahead_supported(
     "path,value",
     [
         ("on_policy_distillation.enabled", True),
-        ("grpo.use_dynamic_sampling", True),
         ("token_capture.enabled", True),
         ("async_rl.sampler.name", "ready_first"),
         ("async_rl.min_groups_for_streaming_train", 0),
@@ -150,3 +150,108 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
     config["loss_fn"][option] = value
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
         _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize("lookahead", [0, 1, 2])
+def test_dapo_full_batch_supported(config: dict[str, Any], lookahead: int) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
+    prompts = config["grpo"]["num_prompts_per_step"]
+    config["async_rl"]["sampler"]["max_lookahead_versions"] = lookahead
+    config["async_rl"]["max_inflight_prompts"] = (lookahead + 1) * prompts
+    config["async_rl"]["max_buffered_rollouts"] = (lookahead + 1) * prompts
+    config["loss_fn"].update(
+        normalization="global_token_mean",
+        ratio_clip_min=0.2,
+        ratio_clip_max=0.28,
+        use_importance_sampling_correction=True,
+        force_on_policy_ratio=False,
+    )
+    master = MasterConfig(**config)
+    validate_single_controller_config(master)
+    validate_automodel_dapo_layout(master, policy_dp=2)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_dapo_rejects_independent_loss_normalization(
+    config: dict[str, Any], streaming: bool
+) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["loss_fn"]["positive_example_nll_weight"] = 0.1
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+def test_dapo_streaming_deferred(config: dict[str, Any]) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(ValueError, match="use_dynamic_sampling with streaming"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+def test_dapo_dynamic_execution_requires_joint_qualification(
+    config: dict[str, Any],
+) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["dynamic_batching"]["enabled"] = True
+    with pytest.raises(ValueError, match="policy.dynamic_batching.enabled"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+def test_dapo_pipeline_parallelism_deferred(config: dict[str, Any]) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    with pytest.raises(ValueError, match="pipeline_parallel_size"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize(
+    "dynamic,dp,generations,train_mbs,logprob_mbs,aligned",
+    [
+        (False, 2, 4, 1, 1, True),
+        (False, 2, 4, 2, 1, True),
+        (False, 2, 4, 1, 3, False),
+        (False, 2, 12, 2, 3, True),
+        (False, 4, 2, 1, 1, False),
+        (False, 2, 2, 1, 1, True),
+        (True, 2, 2, 2, 3, True),
+        (True, 4, 2, 1, 1, False),
+    ],
+)
+def test_dapo_layout_aligns_every_group(
+    config: dict[str, Any],
+    dynamic: bool,
+    dp: int,
+    generations: int,
+    train_mbs: int,
+    logprob_mbs: int,
+    aligned: bool,
+) -> None:
+    config["grpo"].update(
+        use_dynamic_sampling=True,
+        num_generations_per_prompt=generations,
+        num_prompts_per_step=12,
+    )
+    config["policy"].update(
+        train_global_batch_size=12 * generations,
+        train_micro_batch_size=train_mbs,
+        logprob_batch_size=logprob_mbs,
+    )
+    config["policy"]["dynamic_batching"]["enabled"] = dynamic
+    master = MasterConfig(**config)
+    if aligned:
+        validate_automodel_dapo_layout(master, policy_dp=dp)
+    else:
+        with pytest.raises(ValueError, match="divisible by sample_multiple"):
+            validate_automodel_dapo_layout(master, policy_dp=dp)
+
+
+@pytest.mark.parametrize("automodel,dapo", [(False, True), (True, False)])
+def test_dapo_layout_does_not_restrict_other_runs(
+    config: dict[str, Any], automodel: bool, dapo: bool
+) -> None:
+    config["policy"]["automodel_cfg"]["enabled"] = automodel
+    config["grpo"]["use_dynamic_sampling"] = dapo
+    validate_automodel_dapo_layout(MasterConfig(**config), policy_dp=128)

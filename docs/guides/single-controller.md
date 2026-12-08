@@ -19,7 +19,7 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 ### AutoModel full-batch baseline
 
 AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
+Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, and token capture are not enabled in this stage. [AutoModel Single Controller DAPO](automodel-sc-dapo.md) enables dynamic sampling for full-batch dispatch with independently shardable prompt groups and qualified loss terms.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
 

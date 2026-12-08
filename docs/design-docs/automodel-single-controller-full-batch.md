@@ -14,7 +14,7 @@ Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient sync
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope. [AutoModel Single Controller DAPO](../guides/automodel-sc-dapo.md) extends full-batch dispatch with dynamic sampling and aligned exhausted-data tails.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint

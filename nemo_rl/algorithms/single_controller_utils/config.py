@@ -2114,6 +2114,30 @@ def validate_grpo_chunk_cap_alignment(
         )
 
 
+def validate_automodel_dapo_layout(master_config: MasterConfig, policy_dp: int) -> None:
+    """Require every DAPO prompt group, including exhausted tails, to shard evenly.
+
+    Args:
+        master_config: Validated SingleController configuration.
+        policy_dp: Actual policy data-parallel size from sharding annotations.
+    """
+    automodel = master_config.policy.get("automodel_cfg")
+    if not automodel or not automodel["enabled"] or is_ppo_run(master_config):
+        return
+    grpo = master_config.grpo
+    if not grpo.use_dynamic_sampling:
+        return
+    alignment = sample_multiple(master_config.policy, policy_dp)
+    if grpo.num_generations_per_prompt % alignment:
+        raise ValueError(
+            "AutoModel DAPO requires grpo.num_generations_per_prompt "
+            f"({grpo.num_generations_per_prompt}) divisible by sample_multiple "
+            f"({alignment}, actual policy DP={policy_dp}) so every complete "
+            "prompt-group tail shards into train/logprob microbatches. "
+            "Increase generations per prompt or reduce DP/microbatch sizes."
+        )
+
+
 def resolve_automodel_grpo_chunk_alignment(
     master_config: MasterConfig, policy_dp: int
 ) -> int:
@@ -2162,14 +2186,16 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
-    # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
         "loss_fn.positive_example_nll_weight": (
-            streaming and master_config.loss_fn.positive_example_nll_weight != 0
+            (streaming or algo_cfg.use_dynamic_sampling)
+            and master_config.loss_fn.positive_example_nll_weight != 0
         ),
         "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
-        "grpo.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
+        "grpo.use_dynamic_sampling with streaming": (
+            algo_cfg.use_dynamic_sampling and streaming
+        ),
         "token_capture.enabled": master_config.token_capture.enabled,
         "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
         "async_rl.min_groups_for_streaming_train": (
@@ -2197,6 +2223,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.automodel_cfg.context_parallel_size": (
             automodel["context_parallel_size"] != 1
         ),
+        "policy.automodel_cfg.pipeline_parallel_size": (
+            algo_cfg.use_dynamic_sampling and automodel["pipeline_parallel_size"] != 1
+        ),
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
         ),
@@ -2221,6 +2250,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
+            "DAPO requires full-batch dispatch and individually shardable prompt "
+            "groups with PP=1; streaming and DAPO tails require "
+            "positive_example_nll_weight=0. "
             f"Unsupported: {', '.join(rejected)}"
         )
 

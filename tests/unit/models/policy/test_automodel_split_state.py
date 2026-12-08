@@ -396,6 +396,28 @@ def test_streaming_retains_gradients_until_one_update(
     assert worker.model.weight.grad is None
 
 
+@pytest.mark.parametrize("nominal_gbs", [4, 8, 12])
+def test_short_step_normalizes_only_accepted_tokens(
+    worker: Any, nominal_gbs: int
+) -> None:
+    worker.cfg["train_global_batch_size"] = nominal_gbs
+    worker.max_grad_norm = 100.0
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(
+        ClippedPGLossFn(ClippedPGLossConfig(normalization="global_token_mean"))
+    )
+    partial_batch(worker)
+    numerator_gradient = worker.model.weight.grad.detach().clone()
+    worker.finish_train_step()
+    expected_gradient = numerator_gradient / 2
+    torch.testing.assert_close(worker.model.weight, before - 0.1 * expected_gradient)
+    torch.testing.assert_close(
+        worker.optimizer.state[worker.model.weight]["momentum_buffer"],
+        expected_gradient,
+    )
+    assert worker.scheduler.last_epoch == 1
+
+
 def test_streaming_zero_tokens_requires_abort(worker: Any) -> None:
     worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
     partial_batch(worker, masked=True)
