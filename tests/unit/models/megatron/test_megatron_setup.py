@@ -697,6 +697,63 @@ class TestValidateModelPaths:
         with pytest.raises(ValueError, match="Unknown pretrained_checkpoint format"):
             validate_model_paths(config)
 
+    def test_pretrained_checkpoint_hf_returns_model_dir_directly(self, tmp_path):
+        """hf format: a HuggingFace model directory is used as is, with no conversion path."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        hf_dir = tmp_path / "hf_model"
+        hf_dir.mkdir()
+        (hf_dir / "config.json").write_text("{}")
+        (hf_dir / "model.safetensors").touch()
+
+        config = {
+            "model_name": "meta-llama/Llama-3.2-1B",
+            "pretrained_checkpoint": {"path": str(hf_dir), "format": "hf"},
+        }
+
+        assert validate_model_paths(config) == (
+            "meta-llama/Llama-3.2-1B",
+            str(hf_dir),
+            True,
+        )
+
+    def test_pretrained_checkpoint_hf_without_weights_raises(self, tmp_path):
+        """hf format: a directory without HuggingFace weights is rejected."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        hf_dir = tmp_path / "hf_model"
+        hf_dir.mkdir()
+        (hf_dir / "config.json").write_text("{}")
+
+        config = {
+            "model_name": "meta-llama/Llama-3.2-1B",
+            "pretrained_checkpoint": {"path": str(hf_dir), "format": "hf"},
+        }
+
+        with pytest.raises(FileNotFoundError, match="not a HuggingFace model"):
+            validate_model_paths(config)
+
+    def test_pretrained_checkpoint_exists_accepts_hf_model_dir(self, tmp_path):
+        """An HF directory counts as a pretrained checkpoint, so the model loads it.
+
+        Megatron-Bridge's ``checkpoint_exists`` is False for an HF directory, and a
+        check built on it alone would leave the model at its random initialization.
+        """
+        from nemo_rl.models.megatron.setup import _pretrained_checkpoint_exists
+
+        hf_dir = tmp_path / "hf_model"
+        hf_dir.mkdir()
+        (hf_dir / "config.json").write_text("{}")
+        (hf_dir / "model-00001-of-00002.safetensors").touch()
+        megatron_iter_dir = tmp_path / "iter_0000010"
+        megatron_iter_dir.mkdir()
+        (megatron_iter_dir / "run_config.yaml").touch()
+
+        assert _pretrained_checkpoint_exists(str(hf_dir))
+        assert _pretrained_checkpoint_exists(str(megatron_iter_dir))
+        assert not _pretrained_checkpoint_exists(str(tmp_path / "missing"))
+        assert not _pretrained_checkpoint_exists(None)
+
 
 @pytest.mark.mcore
 class TestApplyModelOverrides:
@@ -4476,6 +4533,69 @@ class TestSetupModelConfig:
         }
         assert model_cfg.masked_softmax_fusion is True
 
+    def test_hf_format_derives_provider_from_the_checkpoint_with_its_weights(
+        self, request
+    ):
+        """hf format opens the HF directory with its weights and remote code, as the conversion does."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        mocks = self._apply_patches(request)
+
+        mock_model_cfg = self._make_model_cfg_mock()
+        mock_provider = MagicMock()
+        mock_provider.to_megatron_provider.return_value = mock_model_cfg
+
+        config = {
+            "pretrained_checkpoint": {"format": "hf", "path": "/hf_model"},
+            "hf_config_overrides": {"rope_scaling": {"rope_type": "yarn"}},
+            "megatron_cfg": {},
+        }
+
+        with patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab:
+            mock_ab.from_hf_pretrained.return_value = mock_provider
+            setup_model_config(
+                config,
+                rank=0,
+                dtype=torch.bfloat16,
+                hf_model_name="test-model",
+                pretrained_path="/hf_model",
+            )
+
+        mock_ab.from_hf_pretrained.assert_called_once_with(
+            "/hf_model", trust_remote_code=True, rope_scaling={"rope_type": "yarn"}
+        )
+        mock_ab.from_hf_config.assert_not_called()
+        mock_provider.to_megatron_provider.assert_called_once_with(load_weights=False)
+        mock_model_cfg.finalize.assert_called_once()
+        create_checkpoint_config = mocks["_create_checkpoint_config"]
+        assert create_checkpoint_config.call_args.args[0] == "/hf_model"
+        assert create_checkpoint_config.return_value.hf_trust_remote_code is True
+
+    def test_hf_format_rejects_fp8_param(self, request):
+        """fp8_param reads optimizer main params from a Megatron state dict an HF directory lacks."""
+        from nemo_rl.models.megatron.setup import setup_model_config
+
+        self._apply_patches(request)
+
+        mock_provider = MagicMock()
+        mock_provider.to_megatron_provider.return_value = self._make_model_cfg_mock()
+
+        config = {
+            "pretrained_checkpoint": {"format": "hf", "path": "/hf_model"},
+            "megatron_cfg": {"fp8_cfg": {"enabled": True, "fp8_param": True}},
+        }
+
+        with patch("nemo_rl.models.megatron.setup.AutoBridge") as mock_ab:
+            mock_ab.from_hf_pretrained.return_value = mock_provider
+            with pytest.raises(ValueError, match="cannot start fp8_param training"):
+                setup_model_config(
+                    config,
+                    rank=0,
+                    dtype=torch.bfloat16,
+                    hf_model_name="test-model",
+                    pretrained_path="/hf_model",
+                )
+
     def test_megatron_lm_no_overrides_calls_autoconfig_without_extra_kwargs(
         self, request
     ):
@@ -4736,6 +4856,47 @@ class TestHandleModelImport:
             },
         )
         mock_ps.destroy_model_parallel.assert_not_called()
+
+    @pytest.mark.parametrize("fmt", ["megatron_bridge", "megatron_lm", "hf"])
+    @patch("nemo_rl.models.megatron.setup.import_model_from_hf_name")
+    def test_pretrained_checkpoint_is_not_converted(self, mock_import, fmt):
+        """Megatron-Bridge loads every pretrained checkpoint format without a conversion."""
+        from nemo_rl.models.megatron.setup import handle_model_import
+
+        config = {
+            "model_name": "test-model",
+            "megatron_cfg": {"force_reconvert_from_hf": True},
+            "pretrained_checkpoint": {"format": fmt, "path": "/ckpt"},
+        }
+
+        handle_model_import(config, "test-model", "/ckpt", pt_checkpoint_exists=True)
+
+        mock_import.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "hook",
+        ["model_post_wrap_hook", "transformer_layer_spec", "mamba_stack_spec"],
+    )
+    @patch("nemo_rl.models.megatron.setup.import_model_from_hf_name")
+    def test_hf_pretrained_checkpoint_rejects_import_hooks(self, mock_import, hook):
+        """Only the conversion's model receives import hooks, so hf format rejects them."""
+        from nemo_rl.models.megatron.setup import handle_model_import
+
+        config = {
+            "model_name": "test-model",
+            "megatron_cfg": {},
+            "pretrained_checkpoint": {"format": "hf", "path": "/hf_model"},
+        }
+
+        with pytest.raises(ValueError, match="cannot apply a model import"):
+            handle_model_import(
+                config,
+                "test-model",
+                "/hf_model",
+                pt_checkpoint_exists=True,
+                **{hook: MagicMock()},
+            )
+        mock_import.assert_not_called()
 
 
 @pytest.mark.mcore
