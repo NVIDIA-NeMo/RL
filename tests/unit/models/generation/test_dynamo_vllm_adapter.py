@@ -743,11 +743,16 @@ def test_a_gym_call_whose_reader_left_is_cancelled() -> None:
         chunks = engine.generate(_gym_call([1, 3, 4]), _Context())
         assert await anext(chunks) == {"token_ids": [10], "index": 0}
         await chunks.aclose()
+        # Inside the loop: asyncio.run() cancels whatever still runs when it
+        # returns. The loop closes the adapter's inner generator a few ticks on.
+        for _ in range(100):
+            if llm.cancelled:
+                break
+            await asyncio.sleep(0.01)
+        # The generation does not run on with nobody to answer.
+        assert llm.cancelled
 
     asyncio.run(run())
-
-    # The generation does not run on with nobody to answer.
-    assert llm.cancelled
 
 
 def test_a_gym_call_that_carries_a_trace_hands_it_to_vllm() -> None:
