@@ -9,10 +9,11 @@
 #
 # Weight updates use the packed collective by default, as for backend: megatron
 # with colocated.enabled: false; refit_transport: mcore selects Megatron-Core's
-# native refit, as the aggregated Megatron engines use. Before each refit the
-# prefill engines are suspended, then decode, without waiting for decode to
-# pull handed-off prefill blocks; after the refit every engine resumes in one
-# wave. dynamo_cfg.control_timeout_s bounds each step.
+# native refit, as the aggregated Megatron engines use. Before each refit every
+# engine is suspended in one wave, without waiting for decode to pull
+# handed-off prefill blocks; after the refit every engine resumes in one wave.
+# async_rl.generation_fleet_health.refit_timeout_s bounds each step
+# (null below: no deadline).
 defaults: grpo_math_1B_megatron_single_controller.yaml
 
 async_rl:
@@ -45,9 +46,6 @@ policy:
       startup_timeout_s: 600
       # null waits as long as generation takes, as the direct path does.
       request_timeout_s: null
-      # Bounds every control call to an engine: the refit phases and the
-      # shutdown handshake that releases handoff pins.
-      control_timeout_s: 900
       frontend_args:
         router_mode: kv
         # Keep a NeMo-Gym rollout on one decode engine while it idles up to
