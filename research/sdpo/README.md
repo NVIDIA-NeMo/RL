@@ -36,7 +36,7 @@ The project relies on a few generic hooks in core `nemo_rl`:
 - `TopkLogitsPostProcessor`: evaluate logits at caller-provided token ids (`topk_gather_indices`) and return the full-vocabulary logsumexp (`return_logsumexp`). Automodel backend only; not supported with context parallelism.
 - `Policy.get_reference_policy_topk_logits`: the same forward under the frozen reference weights.
 - `prepare_loss_input`: K+1 tail buckets (`tail_mode`) and current log-probs for distillation losses that need them.
-- `VllmGeneration.update_sampling_params`: switch between the training and validation sampling profiles.
+- Native vLLM rollouts take a per-call sampling profile (`sampling_params`), which `validate()` uses for the validation sampling settings.
 - The LiveCodeBench v6 dataset, processor and environment (`livecodebench_v6`, `livecodebench_processor`, `livecodebench`).
 
 ## Quickstart

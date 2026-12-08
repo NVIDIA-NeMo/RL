@@ -35,6 +35,7 @@ from nemo_rl.models.generation.interfaces import (
     ROUTED_EXPERTS_FALLBACK_DTYPE,
     GenerationDatumSpec,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     get_num_routed_experts,
     resolve_routed_experts_dtype,
     verify_right_padding,
@@ -896,11 +897,20 @@ class BaseVllmGenerationWorker:
         greedy: bool,
         stop_strings,
         max_new_tokens: Optional[int] = None,
+        sampling_params: Optional[GenerationSamplingParams] = None,
     ):
-        top_k_cfg = self.cfg["top_k"]
-        top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else -1)
+        """Build the vLLM SamplingParams of one request.
 
-        temperature = 0.0 if greedy else self.cfg["temperature"]
+        ``sampling_params`` replaces the configured temperature / top_p / top_k
+        for this request (e.g. the validation profile); ``greedy`` overrides
+        temperature and top_k either way.
+        """
+        if sampling_params is None:
+            sampling_params = GenerationSamplingParams.from_generation_config(self.cfg)
+        top_k = sampling_params.top_k
+        top_k_val = 1 if greedy else (top_k if top_k is not None else -1)
+
+        temperature = 0.0 if greedy else sampling_params.temperature
 
         max_tokens = (
             max_new_tokens if max_new_tokens is not None else self.cfg["max_new_tokens"]
@@ -908,7 +918,7 @@ class BaseVllmGenerationWorker:
 
         return self.SamplingParams(
             temperature=temperature,
-            top_p=self.cfg["top_p"],
+            top_p=sampling_params.top_p,
             top_k=top_k_val,
             max_tokens=max_tokens,
             logprobs=0,
@@ -918,25 +928,6 @@ class BaseVllmGenerationWorker:
             bad_words=self.cfg.get("bad_words"),
             ignore_eos=self.cfg.get("ignore_eos", False),
         )
-
-    def update_sampling_params(self, **sampling_params: Any) -> bool:
-        """Override the sampling profile read by _build_sampling_params.
-
-        Lets the driver switch between the train and validation sampling
-        profiles (generation.val_temperature / val_top_p / val_top_k) on
-        rollout paths that build SamplingParams from the worker cfg rather
-        than stamping them per request. Only temperature/top_p/top_k may be
-        overridden; a key that is absent stays unchanged (top_k=None is a
-        valid explicit value, so absence — not None — means "keep").
-        """
-        allowed = {"temperature", "top_p", "top_k"}
-        unknown = set(sampling_params) - allowed
-        if unknown:
-            raise ValueError(
-                f"update_sampling_params only accepts {sorted(allowed)}, got unknown keys {sorted(unknown)}"
-            )
-        self.cfg.update(sampling_params)
-        return True
 
     def start_gpu_profiling(self) -> None:
         """Start GPU profiling."""
@@ -1167,13 +1158,18 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
 
     @wrap_with_nvtx_name("vllm_genertion_worker/generate")
     def generate(
-        self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        greedy: bool = False,
+        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> BatchedDataDict[GenerationOutputSpec]:
         """Generate a batch of data using vLLM generation.
 
         Args:
             data: BatchedDataDict containing input_ids and input_lengths tensors
             greedy: Whether to use greedy decoding instead of sampling
+            sampling_params: Sampling profile for this call; None uses the
+                configured temperature / top_p / top_k
 
         Returns:
             BatchedDataDict conforming to GenerationOutputSpec:
@@ -1251,18 +1247,20 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                     )
                 )
 
-            sampling_params = [
+            vllm_sampling_params = [
                 self._build_sampling_params(
                     greedy=greedy,
                     stop_strings=stop_strings,
                     max_new_tokens=max_new_tokens,
+                    sampling_params=sampling_params,
                 )
                 for max_new_tokens in per_request_max_new_tokens
             ]
         else:
-            sampling_params = self._build_sampling_params(
+            vllm_sampling_params = self._build_sampling_params(
                 greedy=greedy,
                 stop_strings=stop_strings,
+                sampling_params=sampling_params,
             )
 
         # Convert inputs to vLLM format and generate outputs.
@@ -1271,7 +1269,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         use_tqdm = self.cfg["vllm_cfg"].get("use_tqdm", True)
         outputs = self.llm.generate(
             prompts,
-            sampling_params,
+            vllm_sampling_params,
             use_tqdm=use_tqdm,
             lora_request=self._native_lora_request,
         )

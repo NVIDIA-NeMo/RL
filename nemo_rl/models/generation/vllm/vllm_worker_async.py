@@ -67,6 +67,7 @@ from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     verify_right_padding,
 )
 from nemo_rl.models.generation.openai_server_utils import (
@@ -1896,6 +1897,7 @@ class VllmAsyncGenerationWorkerImpl(
         request_id: str,
         device: torch.device,
         max_new_tokens_for_sample: Optional[int] = None,
+        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> tuple[RolloutResult, Optional[Any]]:
         """Serve one rollout from this engine: its budget, sampling, generation and result.
 
@@ -1909,6 +1911,8 @@ class VllmAsyncGenerationWorkerImpl(
             device: Where to place the routed-experts tensor.
             max_new_tokens_for_sample: The rollout's own response-token cap; None keeps
                 the configured limit.
+            sampling_params: The rollout's own sampling profile; None keeps the
+                configured temperature / top_p / top_k.
 
         Returns:
             The result, and vLLM's final RequestOutput (None when no new token fits).
@@ -1920,16 +1924,17 @@ class VllmAsyncGenerationWorkerImpl(
         )
         if max_new_tokens == 0:
             return RolloutResult.nothing_generated(), None
-        sampling_params = self._build_sampling_params(
+        vllm_sampling_params = self._build_sampling_params(
             greedy=greedy,
             stop_strings=self._merge_stop_strings(
                 [stop_strings] if stop_strings else None
             ),
             max_new_tokens=max_new_tokens,
+            sampling_params=sampling_params,
         )
         final_output = None
         async for output in self.llm.generate(
-            prompt=prompt, sampling_params=sampling_params, request_id=request_id
+            prompt=prompt, sampling_params=vllm_sampling_params, request_id=request_id
         ):
             final_output = output
         if final_output is None:
@@ -1952,12 +1957,15 @@ class VllmAsyncGenerationWorkerImpl(
         self,
         data: BatchedDataDict[GenerationDatumSpec],
         greedy: bool = False,
+        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
         """Generate one sample with vLLM's AsyncLLM, yielding it when it is ready.
 
         Args:
             data: BatchedDataDict with input_ids and input_lengths for one sample.
             greedy: Whether to use greedy decoding instead of sampling.
+            sampling_params: Sampling profile for this call; None uses the
+                configured temperature / top_p / top_k.
 
         Yields:
             (0, the sample's output conforming to GenerationOutputSpec).
@@ -1993,6 +2001,7 @@ class VllmAsyncGenerationWorkerImpl(
             request_id=str(uuid.uuid4()),
             device=input_ids.device,
             max_new_tokens_for_sample=max_new_tokens_for_sample,
+            sampling_params=sampling_params,
         )
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 

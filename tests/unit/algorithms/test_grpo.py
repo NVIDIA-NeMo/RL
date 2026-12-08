@@ -115,6 +115,7 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.rollouts import calculate_rewards
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
+    GenerationSamplingParams,
     SamplerReplayConfig,
     should_use_async_rollouts,
 )
@@ -7980,29 +7981,55 @@ class TestValidateFunction:
         self, mock_grpo_components
     ):
         master_config = mock_grpo_components["master_config"]
-        # Non-gym, non-vLLM rollouts (env has no nemo_gym) with validation
+        # Native (non-Gym) rollouts on a backend other than vLLM with validation
         # sampling different from training must be rejected at setup time.
         master_config.policy["generation"].update(
             {"backend": "megatron", "val_temperature": 0.1}
         )
         master_config.env = {}
 
-        with pytest.raises(
-            AssertionError,
-            match="only supported for vLLM rollouts and for TRT-LLM NeMo-Gym",
-        ):
+        with pytest.raises(AssertionError, match="only supported for vLLM rollouts"):
             setup(master_config, MagicMock(), MagicMock(), None)
 
-    def test_val_sampling_accepted_on_plain_vllm_path(self, mock_grpo_components):
+    @pytest.mark.parametrize(
+        "dynamo,accepted", [(False, True), (True, False)], ids=["native", "dynamo"]
+    )
+    def test_val_sampling_on_native_vllm_path_needs_no_dynamo(
+        self, mock_grpo_components, dynamo, accepted
+    ):
         config = mock_grpo_components["master_config"]
         config.policy["generation"].update(
-            {"backend": "vllm", "val_temperature": 0.6, "val_top_p": 0.95}
+            {
+                "backend": "vllm",
+                "val_temperature": 0.6,
+                "val_top_p": 0.95,
+                "dynamo": dynamo,
+            }
         )
         config.env = {}
-        _validate_val_sampling(config)
 
-    def test_validation_switches_sampling_profile_on_plain_vllm_path(
-        self, mock_grpo_components
+        if accepted:
+            _validate_val_sampling(config)
+        else:
+            with pytest.raises(AssertionError, match="without Dynamo"):
+                _validate_val_sampling(config)
+
+    @pytest.mark.parametrize(
+        "val_profile,expected",
+        [
+            (
+                {"val_temperature": 0.6, "val_top_p": 0.95, "val_top_k": None},
+                GenerationSamplingParams(temperature=0.6, top_p=0.95, top_k=None),
+            ),
+            # Equal to the train profile: nothing is passed, so backends whose
+            # generate takes no profile keep working.
+            ({"val_temperature": 1.0, "val_top_p": 1.0, "val_top_k": None}, None),
+        ],
+        ids=["overridden", "same_as_train"],
+    )
+    @pytest.mark.parametrize("async_rollouts", [False, True])
+    def test_validation_passes_sampling_profile_to_native_rollout(
+        self, mock_grpo_components, val_profile, expected, async_rollouts
     ):
         mock_batch = BatchedDataDict[DatumSpec](
             {
@@ -8023,45 +8050,39 @@ class TestValidateFunction:
         mock_config.grpo.max_val_samples = 1
         mock_config.grpo.val_batch_size = 1
         mock_config.grpo.val_num_generations_per_prompt = 1
-        generation = mock_config.policy["generation"]
-        generation.update(
+        mock_config.policy["generation"].update(
             {
                 "backend": "vllm",
                 "temperature": 1.0,
                 "top_p": 1.0,
                 "top_k": None,
-                "val_temperature": 0.6,
-                "val_top_p": 0.95,
-                "val_top_k": None,
+                **val_profile,
             }
         )
         mock_config.env = {}
 
-        events = []
-        policy_generation = MagicMock()
-        policy_generation.update_sampling_params.side_effect = lambda **kw: (
-            events.append(("switch", kw)) or True
-        )
-
-        def run_rollout(*args, **kwargs):
-            events.append(("rollout", None))
-            batch = args[1]
+        def run_rollout(policy_generation, batch, *args, **kwargs):
             batch["total_reward"] = torch.tensor([1.0])
             return batch, {"mean_gen_tokens_per_sample": 1.0}
 
+        rollout_fn = (
+            "run_async_multi_turn_rollout"
+            if async_rollouts
+            else "run_multi_turn_rollout"
+        )
         with (
             patch(
-                "nemo_rl.algorithms.grpo.run_multi_turn_rollout",
-                side_effect=run_rollout,
-            ),
+                f"nemo_rl.algorithms.grpo.{rollout_fn}", side_effect=run_rollout
+            ) as mock_rollout,
             patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=False),
             patch(
-                "nemo_rl.algorithms.grpo.should_use_async_rollouts", return_value=False
+                "nemo_rl.algorithms.grpo.should_use_async_rollouts",
+                return_value=async_rollouts,
             ),
             patch("nemo_rl.algorithms.grpo.print_message_log_samples"),
         ):
             val_metrics, _ = validate(
-                policy_generation,
+                MagicMock(),
                 mock_dataloader,
                 MagicMock(),
                 {"math": MagicMock(spec=EnvironmentInterface)},
@@ -8069,11 +8090,7 @@ class TestValidateFunction:
                 master_config=mock_config,
             )
 
-        assert events == [
-            ("switch", {"temperature": 0.6, "top_p": 0.95, "top_k": None}),
-            ("rollout", None),
-            ("switch", {"temperature": 1.0, "top_p": 1.0, "top_k": None}),
-        ]
+        assert mock_rollout.call_args.kwargs["sampling_params"] == expected
         assert val_metrics["accuracy"] == pytest.approx(1.0)
 
     @pytest.mark.parametrize("backend", ["vllm", "trtllm"])

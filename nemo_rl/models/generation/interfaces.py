@@ -264,7 +264,8 @@ class GenerationConfig(TypedDict):
     # Validation-only sampling. The exemplar YAMLs default these to the train
     # values above via interpolation (${.temperature}, ...), so validation
     # samples exactly like training unless overridden. Only honored on the
-    # NeMo-Gym vLLM and TRT-LLM rollout paths (guarded in grpo.setup()); a
+    # NeMo-Gym vLLM and TRT-LLM rollout paths and on native vLLM rollouts
+    # without Dynamo (guarded in grpo.setup()). On the NeMo-Gym paths a
     # val_top_k override also needs val_temperature or val_top_p to differ, since
     # the server tells validation requests apart by those two.
     val_temperature: float

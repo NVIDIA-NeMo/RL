@@ -56,6 +56,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationInterface,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     agreed_media_columns,
     verify_right_padding,
 )
@@ -1347,9 +1348,19 @@ class VllmGeneration(GenerationInterface):
 
     @trace_fn(RLSpanGroup.GENERATION, "rl.vllm.generate")
     def generate(
-        self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        greedy: bool = False,
+        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> BatchedDataDict[GenerationOutputSpec]:
-        """Generate a batch of data using vLLM."""
+        """Generate a batch of data using vLLM.
+
+        Args:
+            data: Input data for generation.
+            greedy: Whether to use greedy decoding instead of sampling.
+            sampling_params: Sampling profile for this call; None uses the
+                configured ``temperature`` / ``top_p`` / ``top_k``.
+        """
         assert isinstance(data, BatchedDataDict), (
             f"data must be a BatchedDataDict, got type: {type(data)}"
         )
@@ -1376,7 +1387,7 @@ class VllmGeneration(GenerationInterface):
             in_sharded_axes=["data_parallel"],
             replicate_on_axes=None,  # just run on tp rank 0
             output_is_replicated=None,
-            common_kwargs={"greedy": greedy},
+            common_kwargs={"greedy": greedy, "sampling_params": sampling_params},
         )
 
         # Get results from the workers, respecting tied worker groups (only one result per tied worker group)
@@ -1475,6 +1486,7 @@ class VllmGeneration(GenerationInterface):
         method_name: str,
         data_validation_fn,
         greedy: bool = False,
+        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
         """Base async generation method that handles common worker management logic.
 
@@ -1483,6 +1495,8 @@ class VllmGeneration(GenerationInterface):
             method_name: Name of the worker method to call ('generate_async' or 'generate_text_async')
             data_validation_fn: Function to validate input data
             greedy: Whether to use greedy decoding
+            sampling_params: Sampling profile for this call ('generate_async'
+                only); None uses the configured profile
 
         Yields:
             Tuple of (original_index, BatchedDataDict containing generation result)
@@ -1527,6 +1541,7 @@ class VllmGeneration(GenerationInterface):
                 data=data,
                 method_name=method_name,
                 greedy=greedy,
+                sampling_params=sampling_params,
                 dp_shard_idx=dp_shard_idx,
                 leader_worker_idx=leader_worker_idx,
             ):
@@ -1571,6 +1586,7 @@ class VllmGeneration(GenerationInterface):
         data: BatchedDataDict[GenerationDatumSpec],
         method_name: str,
         greedy: bool,
+        sampling_params: Optional[GenerationSamplingParams],
         dp_shard_idx: int,
         leader_worker_idx: int,
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
@@ -1589,6 +1605,11 @@ class VllmGeneration(GenerationInterface):
             os.environ.get("NRL_VLLM_ASYNC_TIMEOUT_SECONDS", "900")
         )  # Default 15 minutes
 
+        # generate_text_async takes no sampling profile, so one is passed only
+        # when the caller gave one.
+        profile_kwargs = (
+            {} if sampling_params is None else {"sampling_params": sampling_params}
+        )
         # Propagate cancellation to the Ray worker and its vLLM request.
         try:
             worker_gen_proxy = self.worker_group.run_single_worker_single_data(
@@ -1596,6 +1617,7 @@ class VllmGeneration(GenerationInterface):
                 worker_idx=leader_worker_idx,
                 data=data,
                 greedy=greedy,
+                **profile_kwargs,
             )
 
             try:
@@ -1679,12 +1701,22 @@ class VllmGeneration(GenerationInterface):
             yield result
 
     async def generate_async(
-        self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        greedy: bool = False,
+        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
         """Generate responses asynchronously, yielding individual samples as they complete.
 
         This method provides per-sample streaming across all workers, yielding each
         sample result as soon as it's ready, regardless of which worker processed it.
+
+        Args:
+            data: Input data for generation.
+            greedy: Whether to use greedy decoding instead of sampling.
+            sampling_params: Sampling profile for this call; None uses the
+                configured ``temperature`` / ``top_p`` / ``top_k``. Not supported
+                for rollouts served through Dynamo.
         """
 
         def validate_generate_data(data):
@@ -1697,11 +1729,16 @@ class VllmGeneration(GenerationInterface):
             return True
 
         if self._dynamo_serves(data):
+            if sampling_params is not None:
+                raise NotImplementedError(
+                    "A per-call sampling profile is not supported for rollouts "
+                    "served through Dynamo."
+                )
             if validate_generate_data(data):
                 yield await self._generate_through_dynamo(data, greedy)
             return
         async for result in self._async_generate_base(
-            data, "generate_async", validate_generate_data, greedy
+            data, "generate_async", validate_generate_data, greedy, sampling_params
         ):
             yield result
 
@@ -2163,26 +2200,6 @@ class VllmGeneration(GenerationInterface):
         user calls shutdown().
         """
         self.shutdown()
-
-    def update_sampling_params(self, **sampling_params: Any) -> bool:
-        """Update the sampling profile (temperature/top_p/top_k) on all workers.
-
-        Used to switch between the train and validation sampling profiles
-        without rebuilding the engine. Covers both sync and async engines:
-        both build SamplingParams from the worker cfg at request time. Keys
-        that are absent stay unchanged (top_k=None is a valid explicit value).
-        Returns True if all workers report success.
-        """
-        try:
-            futures = self.worker_group.run_all_workers_single_data(
-                "update_sampling_params",
-                **sampling_params,
-            )
-            results = ray.get(futures)
-            return all(result for result in results if result is not None)
-        except Exception as e:
-            print(f"Error updating vLLM sampling params: {e}")
-            return False
 
     def invalidate_kv_cache(self) -> bool:
         """Invalidate reusable caches in vLLM (e.g., prefix/KV cache) after weight updates.

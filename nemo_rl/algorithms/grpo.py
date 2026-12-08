@@ -132,6 +132,7 @@ from nemo_rl.experience.rollouts import (
     should_mask_flagged_samples,
 )
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
@@ -675,7 +676,7 @@ class MasterConfig(BaseModel, extra="allow"):
 
 
 def _val_sampling_overridden(generation_config: dict[str, Any]) -> bool:
-    """Whether the validation sampling profile differs from the training one."""
+    """Whether validation samples differently from training."""
     return (
         generation_config["val_temperature"] != generation_config["temperature"]
         or generation_config["val_top_p"] != generation_config["top_p"]
@@ -687,25 +688,24 @@ def _validate_val_sampling(master_config: MasterConfig) -> None:
     """Reject validation sampling params that rollouts cannot honor.
 
     Validation-only sampling is honored on the NeMo-Gym vLLM and TRT-LLM
-    rollout paths (per request) and on the plain vLLM rollout path (validate()
-    switches the workers' sampling params around validation); everywhere else
+    rollout paths and on native vLLM rollouts without Dynamo; everywhere else
     validation must sample exactly like training.
     """
     generation_config = master_config.policy["generation"]
     if not _val_sampling_overridden(generation_config):
         return
-    if not should_use_nemo_gym(master_config):
-        assert generation_config["backend"] == "vllm", (
-            "generation.val_temperature/val_top_p/val_top_k differing from the "
-            "train sampling params is only supported for vLLM rollouts and for "
-            "TRT-LLM NeMo-Gym rollouts."
-        )
-        return
-    assert generation_config["backend"] in ("vllm", "trtllm"), (
+    backend = generation_config["backend"]
+    use_nemo_gym = should_use_nemo_gym(master_config)
+    assert (
+        backend == "vllm" and (use_nemo_gym or not dynamo_enabled(generation_config))
+    ) or (backend == "trtllm" and use_nemo_gym), (
         "generation.val_temperature/val_top_p/val_top_k differing from the "
-        "train sampling params is only supported for vLLM rollouts and for "
-        "TRT-LLM NeMo-Gym rollouts."
+        "train sampling params is only supported for vLLM rollouts (native "
+        "ones without Dynamo) and for TRT-LLM NeMo-Gym rollouts."
     )
+    if not use_nemo_gym:
+        # Native vLLM rollouts take the profile with each generation call.
+        return
     # NeMo-Gym requests carry only temperature/top_p; the vLLM and TRT-LLM
     # servers pin top_k to the train or validation profile, telling them apart
     # by those two.
@@ -5124,72 +5124,7 @@ def validate(
     logger: Optional[Logger] = None,
     processor: Optional[AutoProcessor] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run validation on the validation dataset.
-
-    NeMo-Gym rollouts pass the validation sampling profile per request. The
-    plain vLLM rollout paths build sampling params from the worker config, so
-    for them the workers are switched to the validation profile for the
-    duration of validation and switched back afterwards.
-    """
-    generation_config = master_config.policy["generation"]
-    switch_profile = (
-        val_dataloader is not None
-        and not should_use_nemo_gym(master_config)
-        and _val_sampling_overridden(generation_config)
-    )
-    if not switch_profile:
-        return _validate(
-            policy_generation,
-            val_dataloader,
-            tokenizer,
-            val_task_to_env,
-            step,
-            master_config,
-            logger,
-            processor,
-        )
-    if not policy_generation.update_sampling_params(
-        temperature=generation_config["val_temperature"],
-        top_p=generation_config["val_top_p"],
-        top_k=generation_config["val_top_k"],
-    ):
-        raise RuntimeError(
-            "Failed to switch the generation workers to the validation sampling profile."
-        )
-    try:
-        return _validate(
-            policy_generation,
-            val_dataloader,
-            tokenizer,
-            val_task_to_env,
-            step,
-            master_config,
-            logger,
-            processor,
-        )
-    finally:
-        if not policy_generation.update_sampling_params(
-            temperature=generation_config["temperature"],
-            top_p=generation_config["top_p"],
-            top_k=generation_config["top_k"],
-        ):
-            raise RuntimeError(
-                "Failed to switch the generation workers back to the training "
-                "sampling profile after validation."
-            )
-
-
-def _validate(
-    policy_generation: GenerationInterface,
-    val_dataloader: Optional[StatefulDataLoader],
-    tokenizer,
-    val_task_to_env: Optional[dict[str, EnvironmentInterface]],
-    step: int,
-    master_config: MasterConfig,
-    logger: Optional[Logger] = None,
-    processor: Optional[AutoProcessor] = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validation loop; see validate()."""
+    """Run validation on the validation dataset."""
     if val_dataloader is None:
         assert val_dataloader is not None or master_config.grpo.val_period == 0, (
             "val_dataloader is None, so grpo.val_period must be 0"
@@ -5212,6 +5147,21 @@ def _validate(
         # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
         total_length_tokens = 0.0
         all_message_logs = []  # Collect all message logs
+
+        generation_config = master_config.policy["generation"]
+        # Validation-only sampling (e.g. near-greedy validation); defaults to
+        # the train profile via the exemplar YAML interpolations. Training
+        # rollouts keep policy.generation.
+        val_sampling_params = GenerationSamplingParams(
+            temperature=generation_config["val_temperature"],
+            top_p=generation_config["val_top_p"],
+            top_k=generation_config["val_top_k"],
+        )
+        # Native rollouts sample with the backend's configured profile unless
+        # given one, and only vLLM accepts one (see _validate_val_sampling).
+        native_sampling_params = (
+            val_sampling_params if _val_sampling_overridden(generation_config) else None
+        )
 
         max_val_samples = master_config.grpo.max_val_samples
         val_batch_size = master_config.grpo.val_batch_size
@@ -5238,15 +5188,6 @@ def _validate(
                         processor,
                         env_config=master_config.env,
                     )
-                generation_config = master_config.policy["generation"]
-                # Validation-only sampling (e.g. near-greedy validation);
-                # defaults to the train profile via the exemplar YAML
-                # interpolations. Training rollouts keep policy.generation.
-                val_sampling_params = GenerationSamplingParams(
-                    temperature=generation_config["val_temperature"],
-                    top_p=generation_config["val_top_p"],
-                    top_k=generation_config["val_top_k"],
-                )
                 nemo_gym_rollout_result = run_nemo_gym_rollout_sync(
                     policy_generation=policy_generation,
                     input_batch=val_batch,
@@ -5296,6 +5237,7 @@ def _validate(
                     deduplicate_multimodal_data=(
                         master_config.grpo.deduplicate_multimodal_data
                     ),
+                    sampling_params=native_sampling_params,
                 )
             else:
                 val_batch, gen_metrics = run_multi_turn_rollout(
@@ -5309,6 +5251,7 @@ def _validate(
                     deduplicate_multimodal_data=(
                         master_config.grpo.deduplicate_multimodal_data
                     ),
+                    sampling_params=native_sampling_params,
                 )
 
             batch_rewards = val_batch["total_reward"].tolist()

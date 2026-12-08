@@ -716,6 +716,17 @@ def _effort_shaping_metrics(shaping: _EffortShapingMetrics) -> dict[str, float]:
     return metrics
 
 
+def _sampling_kwargs(
+    sampling_params: Optional[GenerationSamplingParams],
+) -> dict[str, GenerationSamplingParams]:
+    """Keyword arguments that carry a per-call sampling profile to a backend.
+
+    Only the vLLM backend takes one, so none is passed when there is none and
+    the backend samples with its configured profile.
+    """
+    return {} if sampling_params is None else {"sampling_params": sampling_params}
+
+
 def generate_responses(
     policy_generation: GenerationInterface,
     generation_input_data: BatchedDataDict[GenerationDatumSpec],
@@ -724,6 +735,7 @@ def generate_responses(
     input_lengths: torch.Tensor,
     include_logprobs: bool = True,
     greedy: bool = False,
+    sampling_params: Optional[GenerationSamplingParams] = None,
 ) -> tuple[BatchedDataDict[DatumSpec], list[torch.Tensor], dict[str, float | int]]:
     """Generate responses from policy using synchronous generation."""
     # Add stop_strings to generation_input_data if present in the batch
@@ -736,7 +748,7 @@ def generate_responses(
 
     # Always use synchronous generation
     generation_outputs = policy_generation.generate(
-        generation_input_data, greedy=greedy
+        generation_input_data, greedy=greedy, **_sampling_kwargs(sampling_params)
     )
 
     # Extract everything we need from the generation outputs
@@ -810,6 +822,7 @@ async def generate_responses_async(
     input_lengths: torch.Tensor,
     include_logprobs: bool = True,
     greedy: bool = False,
+    sampling_params: Optional[GenerationSamplingParams] = None,
 ) -> tuple[BatchedDataDict[DatumSpec], list[torch.Tensor], dict[str, float | int]]:
     """Async version of generate_responses that properly calls generate_async."""
     # Add stop_strings to generation_input_data if present in the batch
@@ -859,7 +872,7 @@ async def generate_responses_async(
         tuple[int, BatchedDataDict[GenerationOutputSpec]]
     ] = []
     async for original_idx, single_item_output in policy_generation.generate_async(
-        generation_input_data, greedy=greedy
+        generation_input_data, greedy=greedy, **_sampling_kwargs(sampling_params)
     ):
         collected_indexed_outputs.append((original_idx, single_item_output))
 
@@ -1095,6 +1108,7 @@ def run_multi_turn_rollout(
     max_rollout_turns: int = 999999,
     greedy: bool = False,
     deduplicate_multimodal_data: bool = False,
+    sampling_params: Optional[GenerationSamplingParams] = None,
 ) -> tuple[BatchedDataDict[DatumSpec], dict[str, Any]]:
     """Runs a multi-turn rollout loop, interacting with the environment.
 
@@ -1109,6 +1123,8 @@ def run_multi_turn_rollout(
         deduplicate_multimodal_data: Send only vLLM-ready media through the vLLM
             generation boundary while retaining compact policy media for
             logprob and training.
+        sampling_params: Sampling profile for this rollout (vLLM only); None
+            keeps the backend's configured profile.
 
     Returns:
         Tuple containing:
@@ -1186,6 +1202,7 @@ def run_multi_turn_rollout(
             tokenizer,
             input_lengths=active_input_lengths,
             greedy=greedy,
+            sampling_params=sampling_params,
         )
 
         # Record response truncation (response hit max_tokens without stop token)
@@ -1347,6 +1364,7 @@ async def async_generate_response_for_sample_turn(
     sample_multimodal_data: dict[str, Any] | None = None,
     deduplicate_multimodal_data: bool = False,
     sample_extra_env_info: dict[str, Any] | None = None,
+    sampling_params: Optional[GenerationSamplingParams] = None,
 ) -> tuple[list[dict], torch.Tensor, torch.Tensor, dict[str, float]]:
     """Generate a response for a single sample's turn using async generation.
 
@@ -1413,6 +1431,7 @@ async def async_generate_response_for_sample_turn(
         input_lengths=input_lengths,
         include_logprobs=True,
         greedy=greedy,
+        sampling_params=sampling_params,
     )
 
     # Extract results for the single sample
@@ -1432,6 +1451,7 @@ async def run_sample_multi_turn_rollout(
     max_rollout_turns: int = 999999,
     greedy: bool = False,
     deduplicate_multimodal_data: bool = False,
+    sampling_params: Optional[GenerationSamplingParams] = None,
 ) -> tuple[dict, dict[str, Any]]:
     """Run a multi-turn rollout for a single sample.
 
@@ -1511,6 +1531,7 @@ async def run_sample_multi_turn_rollout(
                 sample_multimodal_data=turn_multimodal_data,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
                 sample_extra_env_info=current_extra_env_info,
+                sampling_params=sampling_params,
             )
             current_message_log = updated_message_log
 
@@ -1750,6 +1771,7 @@ async def _run_multi_turn_rollout_async(
     max_rollout_turns: int = 999999,
     greedy: bool = False,
     deduplicate_multimodal_data: bool = False,
+    sampling_params: Optional[GenerationSamplingParams] = None,
 ) -> tuple[BatchedDataDict[DatumSpec], list[dict[str, Any]]]:
     """Run one native rollout batch and retain metrics at sample granularity."""
     batch_size = len(input_batch["message_log"])
@@ -1782,6 +1804,7 @@ async def _run_multi_turn_rollout_async(
                 max_rollout_turns=max_rollout_turns,
                 greedy=greedy,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
+                sampling_params=sampling_params,
             )
         except Exception as error:
             raise RuntimeError(f"Error in sample {i} rollout: {error}") from error
@@ -1849,6 +1872,7 @@ def run_async_multi_turn_rollout(
     max_rollout_turns: int = 999999,
     greedy: bool = False,
     deduplicate_multimodal_data: bool = False,
+    sampling_params: Optional[GenerationSamplingParams] = None,
 ) -> tuple[BatchedDataDict[DatumSpec], dict[str, Any]]:
     """Run a complete native rollout batch from a synchronous call site.
 
@@ -1864,6 +1888,8 @@ def run_async_multi_turn_rollout(
         max_seq_len: Maximum total token length for each rollout sample.
         max_rollout_turns: Maximum number of agent-environment interaction turns.
         greedy: Whether policy generation should use greedy decoding.
+        sampling_params: Sampling profile for this rollout (vLLM only); None
+            keeps the backend's configured profile.
 
     Returns:
         A tuple containing the completed rollout batch and metrics aggregated over
@@ -1882,6 +1908,7 @@ def run_async_multi_turn_rollout(
             max_rollout_turns=max_rollout_turns,
             greedy=greedy,
             deduplicate_multimodal_data=deduplicate_multimodal_data,
+            sampling_params=sampling_params,
         )
     )
     return final_batch, _aggregate_multi_turn_rollout_metrics(sample_metrics)
