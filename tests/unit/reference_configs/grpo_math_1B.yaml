@@ -560,7 +560,7 @@ policy:
       reset_encoder_cache_after_weight_update: false # Invalidate cached multimodal encoder outputs after a successful async refit. Only safe when generation is quiesced (grpo.async_grpo.in_flight_weight_updates=false).
       http_refit_server_port: null # Optional fixed port for Kubernetes targetPorts.
       zmq_refit_server_port: null # Optional fixed ZeroMQ relay port for Kubernetes targetPorts.
-    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
     vllm_kwargs: {}
     colocated:
       # true: generation shares training GPUs
