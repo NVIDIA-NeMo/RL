@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import runpy
 import sys
 
 import pytest
@@ -161,6 +162,7 @@ def test_osworld_eval_recipe_resolves_agent_profile(monkeypatch, checkpoint):
     monkeypatch.setenv("OSWORLD_GRPO_VAL_DATA", "/data/eval.jsonl")
     monkeypatch.delenv("OSWORLD_GRPO_TRAIN_DATA", raising=False)
     monkeypatch.setenv("OSWORLD_HISTORY_LAYOUT", "chat_compaction")
+    monkeypatch.setenv("OSWORLD_REWARD_MODE", "raw")
     monkeypatch.setenv("OSWORLD_EVAL_CHECKPOINT_DIR", "/checkpoints/eval")
     suffix = "checkpoint_inference_v1_parity" if checkpoint else "inference_v1_parity"
     path = CONFIG_PATH.with_name(f"grpo_nemotron_omni_30ba3b_osworld_v2_{suffix}.yaml")
@@ -174,6 +176,12 @@ def test_osworld_eval_recipe_resolves_agent_profile(monkeypatch, checkpoint):
     assert agent.history_policy.name == "fixed"
     assert dict(agent.history_policy.params) == {"keep_images": 2}
     assert agent.agent_kwargs.history_layout == "osworld"
+    gym_root = CONFIG_PATH.resolve().parents[2] / "3rdparty/Gym-workspace/Gym"
+    reward_from_score = runpy.run_path(
+        str(gym_root / "responses_api_agents/osworld_agent/reward_modes.py")
+    )["reward_from_score"]
+    assert reward_from_score(agent.reward_mode, 0.75, "DONE") == 0.0
+    assert reward_from_score(agent.reward_mode, 1.0, "DONE") == 1.0
 
 
 def test_osworld_v2_recipe_uses_expected_gym_context_management(monkeypatch):

@@ -54,16 +54,13 @@ sync_component() {
   local command
   command="$(cat <<EOF
 set -euo pipefail
-venv_python=$(printf '%q' "$venv/bin/python")
-if [[ ${OSWORLD_REFRESH_GYM_VENVS:-0} == 1 ]] \
-  || [[ ! -x "\$venv_python" ]] \
-  || ! "\$venv_python" -c $(printf '%q' "$ready_check"); then
-  $(printf '%q' "$OSWORLD_DRIVER_PYTHON") $(printf '%q' "$locked_env") \
-    --project $(printf '%q' "$component_dir") \
-    --venv $(printf '%q' "$venv") \
-    --python $(printf '%q' "$OSWORLD_COMPONENT_PYTHON") \
-    --constraint $(printf '%q' "ray==$driver_ray_version")
-fi
+# A healthy import does not establish that the cached environment matches the lock.
+$(printf '%q' "$OSWORLD_DRIVER_PYTHON") $(printf '%q' "$locked_env") \
+  --project $(printf '%q' "$component_dir") \
+  --venv $(printf '%q' "$venv") \
+  --python $(printf '%q' "$OSWORLD_COMPONENT_PYTHON") \
+  --constraint $(printf '%q' "ray==$driver_ray_version")
+$(printf '%q' "$venv/bin/python") -c $(printf '%q' "$ready_check")
 EOF
 )"
   "$OSWORLD_COMPONENT_PYTHON" "$setup_helper" --venv "$venv" --command "$command"

@@ -1367,6 +1367,14 @@ def validate_automodel_grpo_chunk_alignment(
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Check resolved SingleController components and warn about ineffective settings."""
+    if (
+        master_config.grpo is not None
+        and not master_config.checkpointing.load_optimizer
+    ):
+        raise ValueError(
+            "SingleController GRPO does not support checkpointing.load_optimizer=false. "
+            "Use the legacy GRPO runner for weights-only evaluation."
+        )
     async_config = master_config.async_rl
     algo_cfg = get_algo_config(master_config)
 
