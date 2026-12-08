@@ -46,7 +46,7 @@ class _FakeWorker(TQWorkerMixin):
 
 
 @pytest.mark.parametrize("budget", [16, 36])
-def test_dynamic_logprobs_write_back_in_sample_and_token_order(monkeypatch, budget):
+def test_dynamic_logprobs_use_driver_plan_and_preserve_row_order(monkeypatch, budget):
     lengths = torch.tensor([12, 3, 8, 4, 11, 7])
     tokens = torch.arange(6)[:, None] * 100 + torch.arange(12)[None, :]
     batch = BatchedDataDict(
@@ -95,6 +95,11 @@ def test_dynamic_logprobs_write_back_in_sample_and_token_order(monkeypatch, budg
 
     worker = _FakeWorker(client, is_leader=True)
     worker.cfg = {"dynamic_batching": {"enabled": True}}
+
+    def no_local_planning(data: BatchedDataDict) -> None:
+        pytest.fail("The driver-provided plan should be consumed without replanning")
+
+    monkeypatch.setattr(worker, "_apply_packing_prep_with_order", no_local_planning)
     monkeypatch.setattr(
         worker,
         "get_logprobs",

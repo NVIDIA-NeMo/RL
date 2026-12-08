@@ -32,16 +32,16 @@ The initial scope is text GRPO, FSDP2, TP=CP=PP=1, disaggregated async vLLM, and
 
 ```mermaid
 flowchart LR
-  selected[Selected sample IDs and lengths] --> planner[Shared driver DP planner]
-  planner --> validation[Validate every rank schedule]
-  validation --> fetch[Fetch rows and attach schedule]
+  selected[Selected sample IDs and lengths] --> budget[Check padded sample length against budget]
+  budget --> planner[Shared driver DP planner]
+  planner --> fetch[Fetch rows and attach schedule]
   fetch --> execute[AutoModel variable microbatches]
   execute --> finish[Normalize and commit once]
 ```
 
 `TQPolicy` selects the stage budget through `TQDriverMixin._packing_args`. `shard_meta_for_dp` calls the existing `BatchedDataDict.shard_by_batch_size` planner. Sorting and strided DP assignment preserve sample IDs, tags, and lengths together. Planning uses the maximum corresponding length across ranks, so each rank executes identical row boundaries and padded widths.
 
-The driver validates contiguous, nonempty interval coverage, alignment, token budgets, and agreement across DP schedules. It replaces inherited batching metadata when creating a fresh plan. Workers require both plan fields and never fall back to independent dynamic planning on SC dispatches. This enforcement is shared with MCore.
+The driver rejects samples whose padded length exceeds the stage budget, then uses the existing planner to construct common row boundaries and widths. Normal SC training and scoring dispatches attach that plan to each rank's metadata, and workers consume it. The existing shared worker fallback for calls without plan metadata is unchanged.
 
 For DP2, lengths `[3, 4, 7, 8, 11, 12]`, alignment 4, and budget 16, each rank runs `(rows=2, width=8)` followed by `(rows=1, width=12)`. Nominal GBS6 with legacy MBS2 is valid dynamically, while static batching still requires divisibility by DP times MBS.
 
@@ -66,6 +66,6 @@ It reuses the fixed full-batch smoke's checkpoint and finite-metric assertions a
 
 SC logs `train/dynamic_batching/microbatches` and `train/dynamic_batching/padded_tokens` summed across DP ranks, plus `train/dynamic_batching/shapes_per_rank` averaged across ranks. These are collected from consumed model inputs and reported only after successful full-batch execution. Use them with existing timing/GPU-memory metrics to compare a fixed workload; no universal speedup threshold is asserted.
 
-`test_dynamic_tq_matches_fixed_updates` in `tests/unit/models/policy/test_automodel_split_parity.py` uses real TQ and AutoModel workers on two GPUs, deterministic local dense and native Qwen3 MoE checkpoints, FP32, and `rtol=1e-5`, `atol=1e-7`. It compares policy/reference logprobs, losses, clipped gradient norms, final weights, and abort/retry behavior against fixed batching on identical selected data. Planner, metadata rejection, route alignment, size checks, and empty-objective behavior have targeted unit coverage.
+`test_dynamic_tq_matches_fixed_updates` in `tests/unit/models/policy/test_automodel_split_parity.py` uses real TQ and AutoModel workers on two GPUs, deterministic local dense and native Qwen3 MoE checkpoints, FP32, and `rtol=1e-5`, `atol=1e-7`. It compares policy/reference logprobs, losses, clipped gradient norms, final weights, and abort/retry behavior against fixed batching on identical selected data. Planner, oversized-input rejection, shared-plan consumption, route alignment, size checks, and empty-objective behavior have targeted unit coverage.
 
 GPU parity, EP collectives, and real generation/checkpoint/resume must be run in the qualified backend environment before claiming those layouts validated. CPU tests cannot establish distributed numerical parity or model-specific padding safety. Streaming (A12), CP (A5), and accepted-tail DAPO (A2+D1) require separate joint qualification.
