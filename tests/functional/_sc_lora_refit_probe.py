@@ -15,9 +15,12 @@
 """Fixed-token refit check for the two-GPU SingleController LoRA test."""
 
 import asyncio
+import json
 import math
+import os
 import uuid
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import ray
@@ -28,6 +31,7 @@ from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils import entrypoint_utils
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import (
@@ -39,6 +43,7 @@ SCORING_WORKER = "tests.functional._sc_lora_refit_vllm.ScoringVllmWorker"
 ASYNC_WORKER = (
     "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
 )
+RESULT_PATH_ENV = "SC_LORA_REFIT_PROBE_RESULT_PATH"
 PROMPT = "Solve this problem step by step. A shop sells 4 notebooks for 12 dollars."
 SUFFIX = (
     " Each notebook costs 12 divided by 4, which is 3 dollars."
@@ -47,13 +52,79 @@ SUFFIX = (
 
 
 def _rms(scores: torch.Tensor) -> float:
-    return scores.square().mean().sqrt().item()
+    return float(scores.square().mean().sqrt().item())
+
+
+class _BlockedRolloutGate(asyncio.Event):
+    """Keep rollout dispatch closed across super()._sync_weights()'s trailing set()."""
+
+    def __init__(self, gate: asyncio.Event) -> None:
+        super().__init__()
+        self._gate = gate
+
+    def clear(self) -> None:
+        self._gate.clear()
+
+    def set(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return self._gate.is_set()
+
+    async def wait(self) -> Literal[True]:
+        return await self._gate.wait()
+
+
+def validate_probe_config(config: MasterConfig) -> MasterConfig:
+    """Reject resolved configs that would bypass Megatron LoRA merged-refit probing."""
+    megatron = cast(dict[str, Any] | None, config.policy.get("megatron_cfg"))
+    peft = (
+        cast(dict[str, Any] | None, megatron.get("peft"))
+        if megatron and megatron.get("enabled")
+        else None
+    )
+    if not peft or not peft.get("enabled"):
+        raise ValueError(
+            "The refit probe requires policy.megatron_cfg.peft.enabled=true"
+        )
+    generation = cast(dict[str, Any] | None, config.policy.get("generation"))
+    vllm_cfg = (
+        cast(dict[str, Any] | None, generation.get("vllm_cfg")) if generation else None
+    )
+    if (
+        generation is None
+        or generation.get("backend") != "vllm"
+        or generation.get("lora_refit_mode") != "merged"
+        or not (vllm_cfg and vllm_cfg.get("async_engine"))
+        or generation.get("worker_extension_cls_fqn") != SCORING_WORKER
+    ):
+        raise ValueError(
+            "The refit probe requires async vLLM with merged refit and the scoring worker"
+        )
+    colocated = cast(dict[str, Any] | None, generation.get("colocated"))
+    if colocated and colocated.get("enabled"):
+        raise ValueError("The refit probe requires non-colocated vLLM generation")
+    if config.async_rl.trainer_warmup.enabled:
+        raise ValueError(
+            "The refit probe requires async_rl.trainer_warmup.enabled=false"
+        )
+    sampler = config.async_rl.sampler
+    if (
+        getattr(sampler, "max_lookahead_versions", 0) != 0
+        or getattr(sampler, "max_staleness_versions", 0) != 0
+        or getattr(sampler, "warmup_lookahead_versions", None) not in (None, 0)
+    ):
+        raise ValueError(
+            "The refit probe requires zero sampler lookahead/staleness so scoring runs on an idle engine"
+        )
+    return config
 
 
 @ray.remote(num_cpus=1, num_gpus=0)
 class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_class):
     async def _run_pumps(self) -> dict[str, Any]:
         self._probe_passed = False
+        self._baseline_ready = False
         self._scoring_worker_id = None
         result = await super()._run_pumps()
         if not self._probe_passed:
@@ -87,6 +158,7 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
             engine_repeat_error=engine_noise,
             repeat_noise=self._noise,
         )
+        self._baseline_ready = True
         await super()._rollout_pump()
 
     def _actor_scores(self, *, repeats: int) -> list[torch.Tensor]:
@@ -128,18 +200,31 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
     async def _sync_weights(
         self, *, calibration_data: BatchedDataDict[Any] | None = None
     ) -> int:
-        if self._trainer_version == 0 or self._probe_passed:
+        if not self._baseline_ready or self._probe_passed:
             return await super()._sync_weights(calibration_data=calibration_data)
 
-        # Do not issue more old-policy rollouts while scoring the withheld control.
-        self._rollout_permitted.clear()
-        withheld = await self._engine_scores("withheld")
-        aborted = await super()._sync_weights(calibration_data=calibration_data)
-        updated = await self._engine_scores("after_refit")
-        (actor_new,) = await asyncio.to_thread(self._actor_scores, repeats=1)
-        self._check_scores(actor_new=actor_new, withheld=withheld, updated=updated)
-        self._probe_passed = True
-        return aborted
+        assert self._trainer_version >= 1 and self._train_steps >= 1
+        assert not self._inflight_by_group_id, "Probe must not span an active rollout"
+        # Hold rollout dispatch closed across withheld scoring, refit, and fresh scoring.
+        # Wrapping the gate prevents super()._sync_weights()'s trailing set() from
+        # waking a waiting rollout coroutine into after_refit.
+        gate = self._rollout_permitted
+        gate.clear()
+        self._rollout_permitted = _BlockedRolloutGate(gate)
+        try:
+            withheld = await self._engine_scores("withheld")
+            aborted = await super()._sync_weights(calibration_data=calibration_data)
+            assert not self._inflight_by_group_id, (
+                "Probe must not span an active rollout"
+            )
+            updated = await self._engine_scores("after_refit")
+            (actor_new,) = await asyncio.to_thread(self._actor_scores, repeats=1)
+            self._check_scores(actor_new=actor_new, withheld=withheld, updated=updated)
+            self._probe_passed = True
+            return aborted
+        finally:
+            self._rollout_permitted = gate
+            gate.set()
 
     def _check_scores(
         self, *, actor_new: torch.Tensor, withheld: torch.Tensor, updated: torch.Tensor
@@ -178,33 +263,37 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
 
 def main() -> None:
     load_config = entrypoint_utils._load_config
+    watch_controller = entrypoint_utils.run_with_controller_liveness_watch
 
     def load_probe_config(
         config_path: str, overrides: list[str], *, simulator: SimulatorConfig | None
     ) -> MasterConfig:
         config = load_config(config_path, overrides, simulator=simulator)
-        megatron = config.policy.get("megatron_cfg")
-        peft = megatron.get("peft") if megatron and megatron["enabled"] else None
-        if not peft or not peft["enabled"]:
-            raise ValueError(
-                "The refit probe requires policy.megatron_cfg.peft.enabled=true"
+        return validate_probe_config(config)
+
+    def watch_probe_controller(
+        sc: ray.actor.ActorHandle, watchdog_config: WatchdogConfig
+    ) -> dict[str, Any]:
+        result = watch_controller(sc, watchdog_config)
+        if result.get("lora_refit_probe_passed") is not True:
+            raise RuntimeError(
+                "SingleController finished without executing the LoRA refit probe"
             )
-        generation = config.policy["generation"]
-        if (
-            generation is None
-            or generation["backend"] != "vllm"
-            or generation.get("lora_refit_mode") != "merged"
-            or not generation["vllm_cfg"]["async_engine"]
-            or generation.get("worker_extension_cls_fqn") != SCORING_WORKER
-        ):
-            raise ValueError(
-                "The refit probe requires async vLLM with merged refit and the scoring worker"
-            )
-        return config
+        result_path = os.environ.get(RESULT_PATH_ENV)
+        if result_path:
+            path = Path(result_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(result) + "\n", encoding="utf-8")
+        return result
 
     with (
         patch.object(entrypoint_utils, "SingleControllerActor", _RefitProbeController),
         patch.object(entrypoint_utils, "_load_config", load_probe_config),
+        patch.object(
+            entrypoint_utils,
+            "run_with_controller_liveness_watch",
+            watch_probe_controller,
+        ),
         patch.dict(
             ACTOR_ENVIRONMENT_REGISTRY,
             {SCORING_WORKER: ACTOR_ENVIRONMENT_REGISTRY[ASYNC_WORKER]},

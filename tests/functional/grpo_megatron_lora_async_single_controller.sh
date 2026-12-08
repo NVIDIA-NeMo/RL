@@ -22,6 +22,7 @@ LOG_DIR="$EXP_DIR/logs"
 JSON_METRICS="$EXP_DIR/metrics.json"
 RUN_LOG="$EXP_DIR/run.log"
 PROBE_RUN_LOG="$EXP_DIR/refit_probe.log"
+PROBE_RESULT_JSON="$EXP_DIR/refit_probe_result.json"
 export PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}"
 
 rm -rf "$EXP_DIR"
@@ -67,9 +68,12 @@ run_sc() {
 }
 
 # The convergence recipe's warmup updates are too small to separate backend BF16
-# rounding from refit error. Use one larger update only for the freshness check.
-run_sc tests/functional/_sc_lora_refit_probe.py "$PROBE_RUN_LOG" \
+# rounding from refit error. Use one larger update with zero lookahead so the
+# withheld and post-refit checks score on an idle rollout engine.
+SC_LORA_REFIT_PROBE_RESULT_PATH="$PROBE_RESULT_JSON" \
+    run_sc tests/functional/_sc_lora_refit_probe.py "$PROBE_RUN_LOG" \
     grpo.max_num_steps=1 \
+    async_rl.sampler.max_lookahead_versions=0 \
     policy.megatron_cfg.optimizer.lr=0.0005 \
     policy.megatron_cfg.scheduler.lr_warmup_iters=0 \
     policy.generation.worker_extension_cls_fqn=tests.functional._sc_lora_refit_vllm.ScoringVllmWorker \
@@ -77,10 +81,13 @@ run_sc tests/functional/_sc_lora_refit_probe.py "$PROBE_RUN_LOG" \
     logger.log_dir="$EXP_DIR/refit_probe" \
     "$@"
 
-if ! grep -Eq "^SC run complete: .*'lora_refit_probe_passed': True" "$PROBE_RUN_LOG"; then
-    echo "Missing successful Megatron LoRA refit probe result from this run" >&2
-    exit 1
-fi
+uv run --no-sync python -c '
+import json, pathlib, sys
+result = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert result.get("lora_refit_probe_passed") is True, result
+assert result.get("train_steps", 0) >= 1, result
+assert result.get("trainer_version", 0) >= 1, result
+' "$PROBE_RESULT_JSON"
 
 run_sc examples/run_grpo_single_controller.py "$RUN_LOG" \
     grpo.max_num_steps=3 \
