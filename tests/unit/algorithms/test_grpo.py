@@ -9311,8 +9311,10 @@ def test_tq_rollout_and_trainer_masked_rewards(
     meta, carry, rollout_metrics, _ = actor.rollout_to_tq(
         batch, partition_id="train", group_size=4
     )
-    actor._dp_client.get_samples.side_effect = lambda select_fields, **kwargs: (
-        actor._dp_client.put_samples.call_args.kwargs["fields"].select(*select_fields)
+    actor._dp_client.get_samples.side_effect = (
+        lambda select_fields, **kwargs: actor._dp_client.put_samples.call_args.kwargs[
+            "fields"
+        ].select(*select_fields)
     )
     actor_data = read_columns(
         actor._dp_client,
@@ -9346,8 +9348,10 @@ def test_tq_rollout_and_trainer_masked_rewards(
             rollout_metrics,
             {},
         )
-        policy.read_from_dataplane.side_effect = lambda meta, select_fields, **kwargs: (
-            BatchedDataDict({k: actor_data[k] for k in select_fields})
+        policy.read_from_dataplane.side_effect = (
+            lambda meta, select_fields, **kwargs: BatchedDataDict(
+                {k: actor_data[k] for k in select_fields}
+            )
         )
         with (
             patch.object(
@@ -9451,8 +9455,10 @@ def _tq_actor_rollout(
     meta, carry, rollout_metrics, _ = actor.rollout_to_tq(
         batch, partition_id="train", group_size=group_size
     )
-    actor._dp_client.get_samples.side_effect = lambda select_fields, **kwargs: (
-        actor._dp_client.put_samples.call_args.kwargs["fields"].select(*select_fields)
+    actor._dp_client.get_samples.side_effect = (
+        lambda select_fields, **kwargs: actor._dp_client.put_samples.call_args.kwargs[
+            "fields"
+        ].select(*select_fields)
     )
     actor_data = read_columns(
         actor._dp_client,
@@ -9486,8 +9492,10 @@ def _run_tq_train_step(
             rollout_metrics,
             {},
         )
-        policy.read_from_dataplane.side_effect = lambda _meta, select_fields, **kwargs: (
-            BatchedDataDict({k: actor_data[k] for k in select_fields})
+        policy.read_from_dataplane.side_effect = (
+            lambda _meta, select_fields, **kwargs: BatchedDataDict(
+                {k: actor_data[k] for k in select_fields}
+            )
         )
         with (
             patch.object(
