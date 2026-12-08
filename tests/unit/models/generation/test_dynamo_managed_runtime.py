@@ -483,9 +483,8 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
     monkeypatch.setattr(
         managed_runtime,
         "_ServiceProcess",
-        lambda command, *, env, label: (
-            launched.append((command, env)) or _FakeProcess()
-        ),
+        lambda command, *, env, label: launched.append((command, env))
+        or _FakeProcess(),
     )
     monkeypatch.setattr(
         managed_runtime, "_get_free_port_local", lambda low, high, **kwargs: 3000
@@ -501,7 +500,7 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
         namespace="nemo-rl-test",
         dynamo_cfg=DynamoCfg(
             frontend_args=DynamoFrontendArgs(
-                render_workers=3, prefix_cache_max_entries=7
+                render_workers=3, history_cache_max_entries=7
             )
         ),
         env={"DYN_NAMESPACE": "nemo-rl-test"},
@@ -525,7 +524,7 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
     )
     assert (
         chat_options.render_workers,
-        chat_options.prefix_cache_max_entries,
+        chat_options.history_cache_max_entries,
         chat_options.ray_address,
     ) == (
         3,
@@ -653,6 +652,7 @@ def _instance(component: str, instance_id: str, namespace: str = "ns") -> dict:
 
 _CHAT_OPTIONS = ChatProcessorOptions(
     render_workers=8,
+    history_cache_max_entries=7,
     ray_address="10.0.0.1:6379",
     capture_file="/tmp/capture.pkl",
     chat_settings_file=None,

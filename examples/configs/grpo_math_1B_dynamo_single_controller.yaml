@@ -33,7 +33,7 @@ policy:
         # Processes that render NeMo-Gym's chat calls and build their replies.
         render_workers: 8
         # Positive entry limit for each frontend's CPU token-history cache.
-        prefix_cache_max_entries: 4096
+        history_cache_max_entries: 4096
         extra_cli_args: []
         # Extra frontend environment, e.g. DYN_TCP_LISTEN_BACKLOG.
         extra_env: {}

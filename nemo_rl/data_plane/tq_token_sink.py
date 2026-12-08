@@ -42,6 +42,7 @@ import json
 import logging
 import math
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -936,6 +937,27 @@ class StagedPrefix:
         )
 
 
+@dataclass(frozen=True)
+class ChainPrefixCacheStats:
+    """Lifetime counters; a hit means any cached ancestor, including partial hits.
+
+    History rows are fetched rows before the newest key. For normal follow-up
+    calls these are the earlier turns re-read on a miss. Read counters and time
+    include successful source reads only; hit/miss counters include attempts.
+    """
+
+    max_entries: int
+    entries: int
+    hits: int
+    misses: int
+    full_hits: int
+    read_calls: int
+    rows_fetched: int
+    history_rows_fetched: int
+    evictions: int
+    read_seconds: float
+
+
 class ChainPrefixCache:
     """Worker-local cache of resolved ``staging_chain`` prefixes."""
 
@@ -945,9 +967,33 @@ class ChainPrefixCache:
         if max_entries < 1:
             raise ValueError("prefix cache max_entries must be positive")
         self._max_entries = max_entries
+        self._hits = 0
+        self._misses = 0
+        self._full_hits = 0
+        self._read_calls = 0
+        self._rows_fetched = 0
+        self._history_rows_fetched = 0
+        self._evictions = 0
+        self._read_seconds = 0.0
         self._source: TQTokenSource | None = source
         self._cache: dict[str, StagedPrefix] = {}
         self._lock = threading.Lock()
+
+    def stats(self) -> ChainPrefixCacheStats:
+        """Take a consistent snapshot without exposing tokens or staging keys."""
+        with self._lock:
+            return ChainPrefixCacheStats(
+                max_entries=self._max_entries,
+                entries=len(self._cache),
+                hits=self._hits,
+                misses=self._misses,
+                full_hits=self._full_hits,
+                read_calls=self._read_calls,
+                rows_fetched=self._rows_fetched,
+                history_rows_fetched=self._history_rows_fetched,
+                evictions=self._evictions,
+                read_seconds=self._read_seconds,
+            )
 
     def install(self, source: TQTokenSource) -> None:
         """Attach (or replace) the ``TQTokenSource`` and drop cached chains."""
@@ -979,6 +1025,13 @@ class ChainPrefixCache:
                     cached = cache[key]
                     miss_start = i + 1
             miss_keys = staging_chain[miss_start:]
+            if staging_chain:
+                if miss_start:
+                    self._hits += 1
+                else:
+                    self._misses += 1
+                if not miss_keys:
+                    self._full_hits += 1
         if not miss_keys:
             return StagedPrefix(
                 list(cached.expanded), cached.media_count, cached.media_sizes
@@ -988,13 +1041,20 @@ class ChainPrefixCache:
                 "staging source not initialized; call setup_token_capture() first"
             )
         # TQ read stays outside the lock so concurrent fetches overlap.
+        started = time.perf_counter()
         fetched = source.fetch_prefix_chains(miss_keys)
+        read_seconds = time.perf_counter() - started
         result = cached + fetched
         last_key = staging_chain[-1]
         with self._lock:
+            self._read_calls += 1
+            self._rows_fetched += len(miss_keys)
+            self._history_rows_fetched += len(miss_keys) - 1
+            self._read_seconds += read_seconds
             cache[last_key] = result
             if len(cache) > self._max_entries:
                 del cache[next(iter(cache))]
+                self._evictions += 1
         return StagedPrefix(
             list(result.expanded), result.media_count, result.media_sizes
         )

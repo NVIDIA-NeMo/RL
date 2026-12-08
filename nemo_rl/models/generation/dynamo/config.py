@@ -64,7 +64,7 @@ class DynamoFrontendArgs(BaseModel, extra="forbid"):
     render_workers: PositiveInt = 8
     # Resolved token-capture histories retained in each frontend's CPU cache.
     # A frontend shares this cache across all backend engines.
-    prefix_cache_max_entries: PositiveInt = 4096
+    history_cache_max_entries: PositiveInt = 4096
     extra_cli_args: list[str] = Field(default_factory=list)
     # Extra environment for every frontend, for settings Dynamo reads only from
     # the environment, e.g. DYN_TCP_LISTEN_BACKLOG. It may not set a variable

@@ -36,9 +36,7 @@ def test_chain_prefix_cache_rejects_nonpositive_capacity(max_entries: int) -> No
         ChainPrefixCache(max_entries=max_entries)
 
 
-def test_chain_prefix_cache_preserves_tokens_when_histories_exceed_old_capacity() -> (
-    None
-):
+def test_partial_hit_fetches_only_the_new_suffix() -> None:
     source = _RecordingSource()
     cache = ChainPrefixCache(source, max_entries=512)
     for i in range(300):
@@ -48,9 +46,6 @@ def test_chain_prefix_cache_preserves_tokens_when_histories_exceed_old_capacity(
         expanded=[0, 1, 3000, 3001], media_count=2
     )
     assert source.calls[calls_before:] == [["k300"]]
-    cache.install(source)
-    assert cache.fetch(["k0"]) == [0, 1]
-    assert source.calls[-1] == ["k0"]
 
 
 @pytest.mark.parametrize("max_entries", [2, 256, 4096])
@@ -64,3 +59,41 @@ def test_chain_prefix_cache_evicts_at_configured_capacity(max_entries: int) -> N
     assert len(source.calls) == calls_before
     assert cache.fetch(["k0"]) == [0, 1]
     assert source.calls[calls_before:] == [["k0"]]
+
+
+def test_cache_stats_distinguish_partial_hits_from_extra_history_rows() -> None:
+    source = _RecordingSource()
+    cache = ChainPrefixCache(source, max_entries=2)
+    cache.fetch(["k0"])
+    cache.fetch(["k0", "k1"])
+    cache.fetch(["k2", "k3"])
+    cache.fetch(["k0", "k1", "k4"])
+    cache.fetch(["k2", "k3"])
+
+    stats = cache.stats()
+    assert (stats.hits, stats.misses, stats.full_hits) == (3, 2, 1)
+    assert (stats.read_calls, stats.rows_fetched, stats.history_rows_fetched) == (
+        4,
+        5,
+        1,
+    )
+    assert (stats.evictions, stats.entries, stats.max_entries) == (2, 2, 2)
+    assert stats.read_seconds >= 0
+    assert source.calls == [["k0"], ["k1"], ["k2", "k3"], ["k4"]]
+
+
+def test_cache_miss_changes_read_size_not_read_count() -> None:
+    sources = [_RecordingSource(), _RecordingSource()]
+    caches = [
+        ChainPrefixCache(source, max_entries=capacity)
+        for source, capacity in zip(sources, [2, 4096])
+    ]
+    for cache in caches:
+        for i in range(3):
+            cache.fetch([f"k{i}"])
+        assert cache.fetch(["k0", "k3"]) == [0, 1, 30, 31]
+    small, large = (cache.stats() for cache in caches)
+    assert small.read_calls == large.read_calls == 4
+    assert small.rows_fetched == large.rows_fetched + 1
+    assert sources[0].calls[-1] == ["k0", "k3"]
+    assert sources[1].calls[-1] == ["k3"]

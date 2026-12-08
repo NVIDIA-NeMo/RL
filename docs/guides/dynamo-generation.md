@@ -39,7 +39,7 @@ With `dynamo: true`:
 | `frontend_args.session_affinity_max_entries` | 16,777,216 | Most sessions the frontends hold at once, across all of them; a new one past it gets HTTP 529. Entries are allocated as sessions start, so a high cap costs nothing until it is used |
 | `frontend_args.num_frontends` | 1 | Frontends, each with its own router, spread round-robin over the generation nodes. More than one adds `--router-replica-sync`: with `router_mode: kv`, each router then sees the requests the others have in flight; the other router modes balance only the requests of their own frontend. NeMo-Gym keeps each session on one frontend, and NeMo RL's own rollouts pick one at random. With more than one, NeMo RL sets NeMo-Gym's `route_around_failing_endpoints` and `endpoint_connection_retry_timeout_s: 60` on the policy model, unless the recipe sets them: a frontend that stops answering loses its sessions to the others instead of holding their calls forever |
 | `frontend_args.render_workers` | 8 | Processes in each frontend that render NeMo-Gym's chat calls and build their replies; every Gym call that frontend serves shares them. Each holds its own tokenizer and processor, about 1.7–2.3 GB. On one Grace core of a GB200, one serves about 640 single-turn calls/s, 45 for a 21K-token agentic history (22 with its prefix splice), or 200 with 1–4 images |
-| `frontend_args.prefix_cache_max_entries` | 4096 | Positive integer limiting resolved token-capture histories in each frontend's CPU FIFO cache, shared across backend engines. A cache miss re-reads the history from TransferQueue. Increase this for more concurrent multi-turn sessions when CPU memory allows; memory also grows with history length. Set 256 for the previous capacity. Native workers retain their 256-entry caches; this setting does not change vLLM's GPU KV cache |
+| `frontend_args.history_cache_max_entries` | 4096 | Positive integer limiting resolved token-capture histories in each frontend's CPU FIFO cache, shared across backend engines. On a miss, the call's TransferQueue read also fetches the earlier turns' rows; it does not add a read for a normal follow-up call. Set 256 for the previous capacity. Memory grows with history length. Native workers retain their 256-entry caches; this setting does not change vLLM's GPU KV cache. The frontend periodically logs history-cache counters and cumulative prefix-resolution time |
 | `frontend_args.extra_cli_args` | `[]` | Extra `dynamo.frontend` flags. `--dyn-chat-processor`, `--dyn-chat-processor-config` and `--custom-jinja-template` are rejected: NeMo RL renders chat itself. A flag the managed runtime already sets is rejected too |
 | `frontend_args.extra_env` | `{}` | Extra frontend environment, for settings Dynamo reads only from the environment, such as `DYN_TCP_LISTEN_BACKLOG` and `DYN_FRONTEND_FD_LIMIT_TARGET`. A frontend holds two sockets per call in flight, so it serves at most half its open-file limit at once. NeMo RL sets `DYN_FRONTEND_FD_LIMIT_TARGET` to 65,536 (about 32,000 calls); a higher value here raises the limit further, up to the hard limit. Variables the runtime manages are rejected |
 
@@ -48,32 +48,6 @@ With `vllm_cfg.enable_vllm_metrics_logger` on, the SingleController's telemetry 
 With `telemetry.vllm_native_tracing` on, NeMo RL also turns on Dynamo's trace export (`OTEL_EXPORT_ENABLED`) in the frontends and the vLLM workers. vLLM's request span then joins the trace of the frontend's request span, and Dynamo exports its own frontend and engine spans to the same collector, which it reads from the same `OTEL_EXPORTER_OTLP_*` variables. The frontend continues the caller's trace only when it accepts the call's `traceparent`: Dynamo 1.8.0.dev20261117 ignores one whose trace flags are `03`, which NeMo-Gym sends, and starts a new trace ([ai-dynamo/dynamo#19106](https://github.com/ai-dynamo/dynamo/issues/19106)).
 
 The etcd and nats-server binaries are found in `NEMO_RL_DYNAMO_BIN_DIR` when it is set (the image sets it to `/opt/dynamo/bin`), and on `PATH` otherwise.
-
-### Size frontend workers and history caches
-
-These settings address different sources of frontend work:
-
-| Setting under `frontend_args` | When to tune it | How it interacts with the history cache |
-|---|---|---|
-| `render_workers` | Increase when profiling shows rendering or reply parsing waiting for available CPU workers, and CPU cores and memory are available | Render workers use the frontend's shared history cache; adding workers does not increase its capacity or remove history-cache misses |
-| `num_frontends` | Increase when a frontend is a bottleneck and generation nodes have resources for additional frontends | Each frontend has its own history cache. Distributing sessions can reduce the active histories per cache, but session affinity does not guarantee equal load |
-| `prefix_cache_max_entries` | Increase when profiling or temporary instrumentation shows history eviction followed by repeated TQ prefix reads and reconstruction | Size for interleaved history entries per frontend, not just engine or rollout counts: later turns can leave multiple entries per rollout. A lower capacity, including 256, may suffice with fewer active histories per frontend |
-
-For a deployment serving many concurrent multi-turn sessions across several engines, the following is a starting point for measurement, not a universal recommendation or a change to the worker/frontend defaults:
-
-```yaml
-policy:
-  generation:
-    dynamo_cfg:
-      frontend_args:
-        num_frontends: 2
-        render_workers: 16
-        prefix_cache_max_entries: 4096
-```
-
-This starts 32 render processes in total, with 4096 history entries per frontend, not per render process. Budget CPU cores and memory for the render processes as well as the cached histories; history memory grows with token length, so an entry limit is not a byte limit. This CPU token-history cache is separate from vLLM's GPU KV cache and does not set the model's context length.
-
-Compare one setting at a time against a fixed workload and measure rollout wait, CPU usage, host memory, TQ prefix-read time, and history-cache misses/evictions using profiling or temporary instrumentation. The frontend queued/inflight metrics above do not by themselves identify a rendering or cache bottleneck. More render workers do not establish that a larger history cache is unnecessary; more frontends may reduce the capacity needed in each cache. Select the capacity from those measurements; the example does not establish a standalone throughput gain from increasing it.
 
 ## Which requests go through the frontend
 

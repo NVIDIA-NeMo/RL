@@ -39,11 +39,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 import threading
 import time
 import uuid
 from collections.abc import Coroutine
+from dataclasses import asdict
 from typing import Any, AsyncGenerator, Optional, TypedDict
 
 from dynamo.llm import PythonAsyncEngine
@@ -67,6 +69,7 @@ from nemo_rl.models.generation.gym_call import (
 )
 
 LOGGER = logging.getLogger(__name__)
+HISTORY_CACHE_LOG_INTERVAL_S = 30.0
 
 # The key the engine publishes its chat settings under in runtime_data.
 RUNTIME_DATA_KEY = "nemo_rl_chat"
@@ -195,6 +198,9 @@ class _CaptureSource:
         self._prefix_cache: Any = None
         # Calls run resolve_prefix on several threads at once; connect once.
         self._connect_lock = threading.Lock()
+        self._last_stats_log = time.monotonic()
+        self._resolve_calls = 0
+        self._resolve_seconds = 0.0
 
     def resolve_prefix(self, serving_admission: Any) -> list[int]:
         """The admission's prefix, read from TQ (blocking; run off the loop)."""
@@ -210,7 +216,21 @@ class _CaptureSource:
                         "connected to TQ in %.1fs",
                         time.monotonic() - started,
                     )
-        return resolve_admission_prefix(serving_admission, self._prefix_cache)
+        prefix = resolve_admission_prefix(serving_admission, self._prefix_cache)
+        now = time.monotonic()
+        with self._connect_lock:
+            self._resolve_calls += 1
+            self._resolve_seconds += now - started
+            if now - self._last_stats_log < HISTORY_CACHE_LOG_INTERVAL_S:
+                return prefix
+            self._last_stats_log = now
+            stats = {
+                **asdict(self._prefix_cache.stats()),
+                "resolve_calls": self._resolve_calls,
+                "resolve_seconds": self._resolve_seconds,
+            }
+        LOGGER.info("Dynamo history cache stats: %s", json.dumps(stats, sort_keys=True))
+        return prefix
 
     def _connect(self) -> Any:
         import ray
@@ -229,7 +249,7 @@ class _CaptureSource:
         client = build_data_plane_client(
             capture["data_plane"], bootstrap=False, segment_size=0
         )
-        cache = ChainPrefixCache(max_entries=self._options.prefix_cache_max_entries)
+        cache = ChainPrefixCache(max_entries=self._options.history_cache_max_entries)
         cache.install(
             TQTokenSource(
                 client,
