@@ -33,7 +33,8 @@ class SlidingPuzzleConfig(BaseModel, extra="allow"):
 
     Under ``env.sliding_puzzle_game.cfg.game_config`` both are upper bounds: the
     sliding-puzzle example draws each puzzle's side from ``[2, size]`` and its
-    shuffle count from ``[1, shuffle_moves]``.
+    shuffle count from ``[1, shuffle_moves]``, then rounds an even count up to
+    the next odd one, so an even ``shuffle_moves`` can give ``shuffle_moves + 1``.
     """
 
     # Board side length (3 gives a 3x3 board).
