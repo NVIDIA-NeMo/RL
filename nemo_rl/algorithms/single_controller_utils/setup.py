@@ -93,6 +93,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     resolve_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
+    validate_automodel_dapo_layout,
     validate_automodel_grpo_chunk_alignment,
     validate_single_controller_config,
 )
@@ -2484,6 +2485,7 @@ def setup_single_controller(
             policy_dp = trainer.sharding_annotations.get_axis_size("data_parallel")
             grpo_group_multiple = resolve_grpo_chunk_alignment(master_config, policy_dp)
             validate_automodel_grpo_chunk_alignment(master_config, policy_dp)
+            validate_automodel_dapo_layout(master_config, policy_dp)
             automodel = master_config.policy.get("automodel_cfg")
             if (
                 automodel
@@ -2492,6 +2494,7 @@ def setup_single_controller(
                     master_config.async_rl.min_groups_for_streaming_train
                     < algo_cfg.num_prompts_per_step
                     or master_config.policy["dynamic_batching"]["enabled"]
+                    or algo_cfg.use_dynamic_sampling
                 )
             ):
                 trainer.run_all_workers_single_data("validate_sc_moe_gates")
