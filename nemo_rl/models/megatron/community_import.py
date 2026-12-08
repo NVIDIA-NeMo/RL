@@ -78,7 +78,8 @@ def megatron_conversion_is_complete(pretrained_path: str) -> bool:
     try:
         with open(os.path.join(iteration_path, ".metadata"), "rb") as metadata_file:
             metadata = pickle.load(metadata_file)
-    except (OSError, EOFError, pickle.UnpicklingError):
+    # ValueError: the metadata was written by a torch whose layout this torch cannot restore.
+    except (OSError, EOFError, pickle.UnpicklingError, ValueError):
         return False
 
     storage_data = getattr(metadata, "storage_data", None)
