@@ -41,7 +41,7 @@ The reload API path currently supports only `policy.generation.backend: vllm`, `
 | NIXL, full weights | vLLM | Automodel or Megatron | Supports the standard full-weight FP8 loader. Automodel FP8 KV-cache scale transfer is not yet supported. |
 | NIXL, sharded experts | vLLM | Automodel or Megatron | Unquantized BF16/FP16 Triton MoE only; FP8/MXFP8 and dynamic expert placement are rejected. |
 
-Non-colocated SGLang generation is supported with a Megatron policy and `refit_transport: null`; it creates its own NCCL weight-update group. The NIXL restrictions are on the generation backend; both Megatron and Automodel policy workers can send weights. Sparse delta is currently limited to GRPO. NIXL is initialized by the GRPO and distillation setup paths; PPO currently requires colocated generation.
+Non-colocated SGLang generation is supported with a Megatron policy and `refit_transport: null` or `refit_transport: nccl_reshard` (experimental; see the NCCL reshard row above). With `null`, it creates its own NCCL weight-update group. The NIXL restrictions are on the generation backend; both Megatron and Automodel policy workers can send weights. Sparse delta is currently limited to GRPO. NIXL is initialized by the GRPO and distillation setup paths; PPO currently requires colocated generation.
 
 ## Refit Performance Options
 
@@ -171,9 +171,7 @@ policy:
 
 With vLLM, TensorRT-LLM, or Megatron generation, `offload_policy_before_refit` also works with this transport. The reshard moves only parameters, so releasing gradient buffers, optimizer state, and caches before transfer is safe.
 
-For experimental SGLang NCCL reshard, use dense Qwen2 BF16 weights with Megatron
-training and one rollout engine. Keep the engine within one node and disable
-memory offload and fault tolerance:
+For experimental SGLang NCCL reshard, use dense Qwen2 BF16 weights with Megatron training and one rollout engine. Keep the engine within one node and disable memory offload and fault tolerance:
 
 ```yaml
 policy:
@@ -198,8 +196,7 @@ policy:
         use_fault_tolerance: false
 ```
 
-SGLang's optimized path rejects MoE and quantized weights. A failed transfer
-keeps generation paused and requires restarting the run.
+SGLang's optimized path rejects MoE and quantized weights. A failed transfer latches a terminal error on the controller so generation stays paused until the run is restarted; if the failure occurs inside SGLang's custom loader, the SGLang engine process also exits.
 
 With `refit_transport: nccl_reshard`, the default transfer uses the Python implementation and logs `reshard path: xferdtensor_python (exact-transfer)`.
 To use native NCCL, set `NRL_XFERDTENSOR_NCCL=1` on both the Megatron and SGLang workers and leave `NRL_XFERDTENSOR_PYTHON` and `NRL_XFERDTENSOR_GOLDEN` unset. Verify that the refit logs `reshard path: real nccl.m2n.reshard`.

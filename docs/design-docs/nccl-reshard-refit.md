@@ -72,13 +72,7 @@ Weight-quantization scale exports associated with bulk weights are excluded from
 The feature is integrated into the `nemo_rl/weight_sync/` framework. For vLLM, `create_weight_synchronizer(...)` returns an `NcclReshardWeightSynchronizer` directly.
 For Megatron generation, the existing `MegatronWeightSynchronizer` retains ownership of the inference-engine lifecycle and delegates only the transfer to an `NcclReshardWeightSynchronizer`.
 
-For SGLang, `SGLangNcclReshardWeightSynchronizer` owns pause, cache invalidation,
-weight-update sessions and resume, and delegates communication and transfer to the
-same mover. A registered SGLang custom weight loader receives control metadata over
-HTTP; weight payloads travel over NCCL. Dense gate/up shards write into the two
-halves of SGLang's fused `gate_up_proj`; down shards write into `down_proj`.
-Miscellaneous full tensors use SGLang's standard model loader. An interrupted
-transfer is terminal and leaves serving paused until the run is restarted.
+For SGLang, `SGLangNcclReshardWeightSynchronizer` owns pause, cache invalidation, weight-update sessions and resume, and delegates communication and transfer to the same mover. A registered SGLang custom weight loader receives control metadata over HTTP; weight payloads travel over NCCL. Dense gate/up shards write into the two halves of SGLang's fused `gate_up_proj`; down shards write into `down_proj`. Miscellaneous full tensors use SGLang's standard model loader. An interrupted transfer is terminal and leaves serving paused on the controller until the run is restarted; if a failure raises inside SGLang's custom loader, the SGLang engine process also exits.
 
 ### Quantized parameter support
 

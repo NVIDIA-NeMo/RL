@@ -109,11 +109,13 @@ class SGLangGeneration(GenerationInterface):
                 "policy.generation.backend='sglang'. Set "
                 "async_rl.generation_fleet_health.enabled=false."
             )
-        # The SGLang synchronizers never reach the check in
-        # ``update_weights_from_collective``, so this is the only one on this path.
-        reject_unenforceable_refit_deadline(
-            "SGLang", master_config.async_rl.generation_fleet_health.refit_timeout_s
-        )
+        # The default SGLang synchronizer never reaches the check in
+        # ``update_weights_from_collective``; ``nccl_reshard`` enforces the
+        # deadline in its shared mover and receiver watchdog.
+        if generation_config.get("refit_transport") != "nccl_reshard":
+            reject_unenforceable_refit_deadline(
+                "SGLang", master_config.async_rl.generation_fleet_health.refit_timeout_s
+            )
 
     def __init__(
         self,

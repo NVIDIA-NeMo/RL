@@ -121,7 +121,8 @@ def create_weight_synchronizer(
             "megatron", or "trtllm").
         colocated: Whether policy and generation share the same GPUs.
         train_cluster: RayVirtualCluster for training workers. Required for
-            non-colocated deployments except SGLang, which owns its own group.
+            non-colocated deployments except SGLang with the default transport,
+            which owns its own group. SGLang with ``nccl_reshard`` requires it.
         inference_cluster: RayVirtualCluster for inference workers. Same
             requirement as ``train_cluster``.
         refit_buffer_size_gb: Optional fixed buffer size for weight staging.

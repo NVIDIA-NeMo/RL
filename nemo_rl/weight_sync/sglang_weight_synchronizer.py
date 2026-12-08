@@ -105,7 +105,7 @@ class SGLangNcclReshardWeightSynchronizer(WeightSynchronizer):
         return self._stale
 
     def init_communicator(self) -> None:
-        # GPU-side custom-loader requests require an open weight-update session.
+        # Prepares policy-side refit info only; the first sync builds the communicator.
         self._policy.prepare_refit_info()
 
     def sync_weights(
@@ -128,6 +128,7 @@ class SGLangNcclReshardWeightSynchronizer(WeightSynchronizer):
             )
             if not self._generation.invalidate_kv_cache():
                 raise RuntimeError("SGLang cache invalidation failed before reshard.")
+            # GPU-side custom-loader requests require an open weight-update session.
             self._generation.begin_weight_update()
             if not self._connected:
                 self._transport.init_communicator()

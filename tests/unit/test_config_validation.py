@@ -344,7 +344,9 @@ def _check_nccl_reshard_refit_support(config: DictConfig) -> None:
     generation = (config_dict.get("policy") or {}).get("generation") or {}
     if generation.get("refit_transport") != "nccl_reshard":
         pytest.skip("Not an nccl_reshard recipe")
-    check_nccl_reshard_refit_support(SimpleNamespace(policy=config_dict["policy"]))
+    check_nccl_reshard_refit_support(
+        SimpleNamespace(policy=config_dict["policy"]), check_model_config=False
+    )
 
 
 def _check_zero_train_gen_kl(config: DictConfig) -> None:

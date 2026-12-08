@@ -433,3 +433,108 @@ def test_shared_mover_uses_sglang_mesh_without_a_ray_worker_group() -> None:
     assert membership.world_size == 3
     assert membership.workers_per_shard == 2
     assert membership.shard_prefixes == {0: 0}
+
+
+def test_sender_payloads_bind_to_receiver_signatures(monkeypatch) -> None:
+    import inspect
+
+    sent = {}
+    gen = MagicMock()
+    gen._dispatch_nccl_reshard.side_effect = lambda op, payload: (
+        sent.__setitem__(op, payload) or []
+    )
+    membership = gen._refit_membership = MagicMock()
+    monkeypatch.setattr("ray.get", lambda refs: [])
+    SGLangGeneration.rebuild_collective(gen, membership, "ip", 1)
+    SGLangGeneration.rebuild_nccl_reshard_comm_group(
+        gen,
+        membership,
+        pp_ips=["a"],
+        pp_ports=[1],
+        pp_size=1,
+        train_ranks_per_stage=1,
+        sub_world_size=3,
+    )
+    SGLangGeneration.prepare_nccl_reshard_refit_info(gen, [{"layer_names": []}])
+    SGLangGeneration.nccl_reshard_refit(gen, 30.0)
+    assert set(sent) == {"init_collective", "init_bulk", "prepare", "refit"}
+    for operation, payload in sent.items():
+        inspect.signature(getattr(SGLangNcclReshardReceiver, operation)).bind(
+            None, **payload
+        )
+
+
+@pytest.mark.parametrize("kv_cache_dtype", [None, "auto", "bf16", "bfloat16"])
+def test_setup_accepts_unquantized_kv_cache_dtypes(kv_cache_dtype: str | None) -> None:
+    config = _config()
+    if kv_cache_dtype is not None:
+        config["generation"]["sglang_cfg"]["kv_cache_dtype"] = kv_cache_dtype
+    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+
+def test_setup_rejects_quantized_kv_cache_dtype() -> None:
+    config = _config()
+    config["generation"]["sglang_cfg"]["kv_cache_dtype"] = "fp8_e4m3"
+    with pytest.raises(ValueError, match="unquantized KV cache"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+
+def test_setup_validates_qwen2_model_type_from_policy_sglang_and_overrides(
+    monkeypatch,
+) -> None:
+    model_types = {
+        "qwen2-ckpt": "qwen2",
+        "llama-ckpt": "llama",
+    }
+
+    def fake_from_pretrained(source, trust_remote_code=True, **overrides):
+        assert trust_remote_code is True
+        return SimpleNamespace(
+            model_type=overrides.get("model_type", model_types[source])
+        )
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fake_from_pretrained)
+
+    # Valid Qwen2 policy passes.
+    valid = _config()
+    valid["model_name"] = "qwen2-ckpt"
+    check_nccl_reshard_refit_support(SimpleNamespace(policy=valid))
+
+    # Non-Qwen2 policy.model_name rejected at setup before any engine call.
+    bad_policy = _config()
+    bad_policy["model_name"] = "llama-ckpt"
+    with pytest.raises(ValueError, match="dense Qwen2 only"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=bad_policy))
+
+    # Non-Qwen2 sglang_cfg.model_path rejected even when policy.model_name is Qwen2.
+    bad_sglang_path = _config()
+    bad_sglang_path["model_name"] = "qwen2-ckpt"
+    bad_sglang_path["generation"]["sglang_cfg"]["model_path"] = "llama-ckpt"
+    with pytest.raises(ValueError, match="sglang_cfg.model_path"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=bad_sglang_path))
+
+    # Non-Qwen2 hf_config_overrides rejected at setup.
+    bad_override = _config()
+    bad_override["model_name"] = "qwen2-ckpt"
+    bad_override["hf_config_overrides"] = {"model_type": "llama"}
+    with pytest.raises(ValueError, match="dense Qwen2 only"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=bad_override))
+
+
+def test_validate_settings_allows_refit_deadline_only_for_nccl_reshard() -> None:
+    def _master(refit_transport: str | None, refit_timeout_s: float | None):
+        cfg = _config()
+        cfg["generation"]["refit_transport"] = refit_transport
+        return SimpleNamespace(
+            policy=cfg,
+            async_rl=SimpleNamespace(
+                generation_fleet_health=SimpleNamespace(
+                    enabled=False, refit_timeout_s=refit_timeout_s
+                )
+            ),
+        )
+
+    SGLangGeneration.validate_settings(_master("nccl_reshard", 300.0))
+    SGLangGeneration.validate_settings(_master(None, None))
+    with pytest.raises(NotImplementedError, match="refit_timeout_s"):
+        SGLangGeneration.validate_settings(_master(None, 300.0))

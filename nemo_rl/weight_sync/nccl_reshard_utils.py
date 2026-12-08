@@ -628,7 +628,9 @@ def check_trtllm_nccl_reshard_bulk_params(refit_info: dict[str, Any]) -> None:
         )
 
 
-def check_nccl_reshard_refit_support(master_config: Any) -> None:
+def check_nccl_reshard_refit_support(
+    master_config: Any, *, check_model_config: bool = True
+) -> None:
     """Validate ``master_config`` against every precondition of nccl_reshard_refit.
 
     Typed ``Any`` because the annotation was ``dict`` and the body reads
@@ -683,7 +685,11 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
         )
 
     if backend == "sglang":
-        violations.extend(sglang_nccl_reshard_violations(policy, generation))
+        violations.extend(
+            sglang_nccl_reshard_violations(
+                policy, generation, check_model_config=check_model_config
+            )
+        )
 
     if backend == "vllm" and vllm_kwargs.get("enable_eplb"):
         violations.append(
@@ -941,7 +947,58 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
         )
 
 
-def sglang_nccl_reshard_violations(policy: Any, generation: Any) -> list[str]:
+def _sglang_nccl_reshard_model_type_violations(
+    policy: Any, generation: Any
+) -> list[str]:
+    """Validate that the configured SGLang/policy model resolves to dense Qwen2."""
+    config = generation["sglang_cfg"]
+    hf_overrides = dict(policy.get("hf_config_overrides") or {})
+    policy_model = policy.get("model_name")
+    sglang_model = config.get("model_path")
+
+    checks: list[tuple[str, str | None, dict[str, Any]]] = []
+    if policy_model:
+        checks.append(("policy.model_name", policy_model, hf_overrides))
+    elif "model_type" in hf_overrides:
+        if hf_overrides["model_type"] != "qwen2":
+            return [
+                "SGLang NCCL reshard currently supports dense Qwen2 only "
+                f"(got hf_config_overrides model_type={hf_overrides['model_type']!r})."
+            ]
+    if sglang_model and sglang_model != policy_model:
+        checks.append(("sglang_cfg.model_path", sglang_model, {}))
+    if not checks:
+        return []
+
+    from transformers import AutoConfig
+
+    violations: list[str] = []
+    for label, source, overrides in checks:
+        if "model_type" in overrides:
+            model_type = overrides["model_type"]
+        else:
+            try:
+                model_cfg = AutoConfig.from_pretrained(
+                    source, trust_remote_code=True, **overrides
+                )
+            except Exception as exc:
+                violations.append(
+                    f"SGLang NCCL reshard could not verify model_type for "
+                    f"{label}={source!r}: {exc}"
+                )
+                continue
+            model_type = getattr(model_cfg, "model_type", None)
+        if model_type != "qwen2":
+            violations.append(
+                "SGLang NCCL reshard currently supports dense Qwen2 only "
+                f"(got {label}={source!r} with model_type={model_type!r})."
+            )
+    return violations
+
+
+def sglang_nccl_reshard_violations(
+    policy: Any, generation: Any, *, check_model_config: bool = True
+) -> list[str]:
     """Return unsupported settings for the dense BF16 SGLang reshard path."""
     config = generation["sglang_cfg"]
     server = config["sglang_server_config"]
@@ -961,7 +1018,7 @@ def sglang_nccl_reshard_violations(policy: Any, generation: Any) -> list[str]:
         violations.append("SGLang NCCL reshard requires BF16 generation weights.")
     if config.get("dtype") not in (None, "auto", "bfloat16"):
         violations.append("SGLang NCCL reshard generation dtype must be bfloat16.")
-    if config.get("kv_cache_dtype") not in (None, "auto", "bfloat16"):
+    if config.get("kv_cache_dtype") not in (None, "auto", "bf16", "bfloat16"):
         violations.append("SGLang NCCL reshard requires an unquantized KV cache.")
     if config["pp_size"] != 1 or config["ep_size"] != 1 or config["dp_size"] != 1:
         violations.append("SGLang NCCL reshard requires generation PP=EP=DP=1.")
@@ -978,6 +1035,10 @@ def sglang_nccl_reshard_violations(policy: Any, generation: Any) -> list[str]:
         )
     if config["sglang_fault_tolerance_config"].get("use_fault_tolerance"):
         violations.append("SGLang NCCL reshard engine recovery is not supported yet.")
+    if check_model_config:
+        violations.extend(
+            _sglang_nccl_reshard_model_type_violations(policy, generation)
+        )
     return violations
 
 
