@@ -1032,3 +1032,15 @@ async def test_pinned_vllm_output_loops_match_the_patch() -> None:
     finally:
         socket.close(linger=0)
         context.term()
+
+
+def test_restore_torch_jit_script_adds_a_pass_through(monkeypatch) -> None:
+    from nemo_rl.models.generation.vllm.patches import _restore_torch_jit_script
+
+    monkeypatch.delattr(torch.jit, "script")
+    _restore_torch_jit_script()
+
+    def scale(x):
+        return x * 2
+
+    assert torch.jit.script(scale) is scale

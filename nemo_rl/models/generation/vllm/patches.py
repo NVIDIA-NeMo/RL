@@ -1218,6 +1218,19 @@ def install_output_loop_yield(llm: Any, *, reader_budget_s: float) -> None:
     socket.recv_multipart = recv_multipart
 
 
+def _restore_torch_jit_script() -> None:
+    """Give ``torch.jit`` a pass-through ``script`` when the installed torch has none.
+
+    Megatron-Core reads ``torch.jit.script`` at import, and a vLLM worker imports
+    Megatron-Core when it unpickles data sent by a Megatron policy. The torch 2.16
+    nightlies no longer ship ``torch.jit.script``.
+    """
+    import torch
+
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn: fn
+
+
 def ensure_vllm_source_compat() -> None:
     """Apply interpreter-independent vLLM source-compat patches.
 
@@ -1247,6 +1260,7 @@ def _apply_vllm_patches(
     patch_logger = init_logger("vllm_patch")
 
     _forward_env_vars_to_ray_workers(extra_env_vars)
+    _restore_torch_jit_script()
     _patch_vllm_llama_eagle3_own_lm_head(patch_logger)
     _patch_vllm_ray_executor_v2_tcpstore_port(patch_logger)
     _patch_vllm_shm_broadcast_bind_retry(patch_logger)
