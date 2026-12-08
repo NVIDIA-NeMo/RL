@@ -141,13 +141,12 @@ meta.sequence_lengths:                           1204     # what seqpack uses �
 ```
 
 **Gotcha — DP-rank seq-dim alignment (`global_forward_pad_seqlen`)**:
-Each DP rank's `_fetch` would otherwise pad to its slice's local max, so two ranks in the same step could forward at different seq dims.
-That breaks any collective that assumes cross-rank shape uniformity (mcore MoE all-to-all, CP, etc.). The data plane handles this with a single per-batch cap minted on the driver:
+Each DP rank's `_fetch` would otherwise pad to its slice's local max, so two ranks in the same dispatch could forward at different seq dims.
+That breaks any collective that assumes cross-rank shape uniformity (mcore MoE all-to-all, CP, etc.). The driver gives each dispatch one shared padding target:
 
-* `TQPolicy._stamp_pad_seqlen(meta)` runs before every fan-out (`train_microbatches_from_meta`, `_logprob_dispatch`, `read_from_dataplane`).
-  Idempotent — sets `meta.extra_info["global_forward_pad_seqlen"]` to `round_up(max(meta.sequence_lengths), lcm(make_sequence_length_divisible_by, pad_to_multiple, sequence_length_round))` on first call, no-op on subsequent calls. The consuming model's configured alignment applies even when rollout metadata omits `pad_to_multiple` (for example, AutoModel HybridEP requires aligned token counts). Pre-placed training metadata uses the same constraints.
-* `shard_meta_for_dp` propagates `extra_info` to every per-rank meta via `dict(meta.extra_info)` — so all ranks see the same target.
-* Worker `_fetch` and driver `read_columns` both pass `pad_to_seqlen = meta.extra_info["global_forward_pad_seqlen"]` into `codec.materialize`, which right-pads the seq dim to that absolute target. All DP ranks within a step therefore return columns at one identical seq dim.
+* `TQDriverMixin._stamp_pad_seqlen(meta)` sets `meta.extra_info["global_forward_pad_seqlen"]` to `round_up(max(meta.sequence_lengths), lcm(make_sequence_length_divisible_by, pad_to_multiple, sequence_length_round))` if the metadata has sequence lengths and no target yet. The consuming model's configured alignment applies even when rollout metadata omits `pad_to_multiple` (for example, AutoModel HybridEP requires aligned token counts).
+* Training and logprob fan-out mint a fresh target for each dispatch's rows before `shard_meta_for_dp` propagates it to the DP shards. Pre-placed training metadata gets a fresh common target across its producer-assigned shards.
+* Worker `_fetch` and driver `read_columns` use the target carried by the metadata they receive when padding sequence-aligned columns. DP shards of one dispatch share a target; separate capped partitions in the same policy call can have different widths. A driver read of the whole batch can also use a different target from any given partition.
 
 Opt out in tests with `_fetch(..., dp_aligned_seq_len=False)` to observe per-rank local-pad behavior.
 
