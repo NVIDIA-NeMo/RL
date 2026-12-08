@@ -54,6 +54,7 @@ from nemo_rl.algorithms.single_controller_utils import (
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
     algo_config,
     logprob_passes_required,
     validate_single_controller_config,
@@ -250,6 +251,22 @@ class TestAlgoConfigSelection:
         mc = _make_master_config()
 
         assert algo_config(mc) is mc.grpo
+
+
+@pytest.mark.parametrize("make_config", [_make_master_config, _ppo_master_config])
+@pytest.mark.parametrize("real_quant", [False, True])
+def test_single_controller_real_quant_support(make_config, real_quant: bool) -> None:
+    mc = make_config(megatron_enabled=True)
+    mc.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
+    mc.policy["generation"].update(quant_cfg=None, real_quant=real_quant)
+
+    if real_quant:
+        with pytest.raises(
+            ValueError, match="real-quant.*SingleController.*GRPO or distillation"
+        ):
+            validate_single_controller_config(mc)
+    else:
+        validate_single_controller_config(mc)
 
 
 class TestPPOValidation:
@@ -721,11 +738,26 @@ class TestPPOValidation:
         with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
             validate_single_controller_config(mc)
 
-    def test_rejects_a_privileged_value_with_forest_training(self):
-        mc = self._privileged_config()
-        mc.token_capture.forest_training = True
-
-        with pytest.raises(ValueError, match="token_capture.forest_training"):
+    @pytest.mark.parametrize("value_seq_len", [351, 352])
+    @pytest.mark.parametrize("training_mode", ["whole_batch", "split"])
+    def test_forest_privileged_value_preserves_training_constraints(
+        self, value_seq_len: int, training_mode: str
+    ) -> None:
+        mc = self._privileged_config(value_seq_len=value_seq_len)
+        mc.token_capture.enabled = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
+        mc.ppo.value_training_mode = training_mode
+        for model_config in (mc.policy, mc.value):
+            model_config["megatron_cfg"]["enabled"] = True
+            model_config["sequence_packing"] = {"enabled": False}
+            model_config["logprob_batch_size"] = 1
+        if training_mode == "split":
+            with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
+                validate_single_controller_config(mc)
+        elif value_seq_len < 352:
+            with pytest.raises(ValueError, match="value.max_total_sequence_length"):
+                validate_single_controller_config(mc)
+        else:
             validate_single_controller_config(mc)
 
     def test_rejects_an_unloadable_privileged_value_prefix_builder(self):
@@ -802,7 +834,7 @@ class TestPPOValidation:
         }
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.token_capture.enabled = True
-        mc.token_capture.forest_training = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
         with pytest.raises(
             ValueError, match="Forest training does not support grpo.length_penalty"
         ):
