@@ -91,7 +91,6 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
         ("policy.generation.colocated.enabled", True),
         ("policy.generation.vllm_cfg.async_engine", False),
         ("policy.sequence_packing.enabled", True),
-        ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
@@ -179,6 +178,45 @@ def test_megatron_unchanged(config):
     check_unsupported_feature(
         MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
     )
+
+
+def test_dynamic_full_batch_supported(config):
+    config["policy"]["dynamic_batching"].update(
+        enabled=True,
+        train_mb_tokens=1024,
+        logprob_mb_tokens=2048,
+        sequence_length_round=64,
+    )
+    validate_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize(
+    "path,value,error",
+    [
+        ("async_rl.min_groups_for_streaming_train", 1, "with streaming"),
+        ("policy.dynamic_batching.sequence_length_round", 0, "sequence_length_round"),
+        ("policy.make_sequence_length_divisible_by", 3, "divisible"),
+        ("policy.dynamic_batching.train_mb_tokens", 1, "train_mb_tokens"),
+        ("policy.dynamic_batching.logprob_mb_tokens", 1, "logprob_mb_tokens"),
+        ("policy.max_total_sequence_length", 1025, "padded"),
+        ("policy.sequence_packing.enabled", True, "sequence_packing"),
+        ("grpo.use_dynamic_sampling", True, "use_dynamic_sampling"),
+        ("policy.automodel_cfg.context_parallel_size", 2, "context_parallel_size"),
+    ],
+)
+def test_dynamic_unsupported_combinations(config, path, value, error):
+    config["policy"]["dynamic_batching"].update(
+        enabled=True,
+        train_mb_tokens=1024,
+        logprob_mb_tokens=2048,
+        sequence_length_round=64,
+    )
+    raw = OmegaConf.create(config)
+    OmegaConf.update(raw, path, value, merge=False)
+    with pytest.raises(ValueError, match=error):
+        master = MasterConfig(**OmegaConf.to_container(raw, resolve=True))
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        validate_single_controller_config(master)
 
 
 @pytest.mark.parametrize(

@@ -389,3 +389,5 @@ tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-megatron-vllm-gym-single-controller
 # GDPO over the native math_multi_reward environment (GSM8K; correctness / integer /
 # format), Qwen2.5-1.5B-Instruct, on the SingleController path.
 tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-megatron-vllm-single-controller-multireward.sh
+llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-automodel-single-controller-dynamicbatch.sh
+llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch.sh

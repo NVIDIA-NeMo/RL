@@ -1,0 +1,12 @@
+defaults: ./grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml
+policy:
+  dynamic_batching:
+    enabled: true
+    train_mb_tokens: 4096
+    logprob_mb_tokens: 8192
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch
+logger:
+  log_dir: logs/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch
+  wandb:
+    name: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch

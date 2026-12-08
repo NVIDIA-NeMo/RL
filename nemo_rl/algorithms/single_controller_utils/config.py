@@ -104,7 +104,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     resolve_vllm_logprobs_mode,
 )
-from nemo_rl.models.policy import MegatronConfig, PolicyConfig
+from nemo_rl.models.policy import DynamicBatchingConfig, MegatronConfig, PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -2207,6 +2207,32 @@ def validate_automodel_grpo_chunk_alignment(
         )
 
 
+def _validate_automodel_dynamic_batching(master_config: MasterConfig) -> None:
+    """Check token budgets against the longest padded sample before allocating workers."""
+    policy = master_config.policy
+    dynamic = policy["dynamic_batching"]
+    if not dynamic["enabled"]:
+        return
+    dynamic = cast(DynamicBatchingConfig, dynamic)
+    sequence_round = dynamic["sequence_length_round"]
+    alignment = policy["make_sequence_length_divisible_by"]
+    if sequence_round <= 0 or alignment <= 0 or sequence_round % alignment:
+        raise ValueError(
+            "AutoModel SC dynamic sequence_length_round must be positive and "
+            "divisible by make_sequence_length_divisible_by"
+        )
+    padded_max = (
+        math.ceil(policy["max_total_sequence_length"] / sequence_round)
+        * sequence_round
+    )
+    for budget_key in ("train_mb_tokens", "logprob_mb_tokens"):
+        if dynamic[budget_key] <= 0 or dynamic[budget_key] < padded_max:
+            raise ValueError(
+                f"AutoModel SC dynamic {budget_key} must fit the padded "
+                f"max_total_sequence_length ({padded_max})"
+            )
+
+
 def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
     """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
     gym = master_config.env.get("nemo_gym")
@@ -2436,14 +2462,12 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             )
 
     automodel = master_config.policy.get("automodel_cfg")
-    if (
-        automodel
-        and automodel["enabled"]
-        and async_config.min_groups_for_streaming_train < 1
-    ):
-        raise ValueError(
-            "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
-        )
+    if automodel and automodel["enabled"]:
+        if async_config.min_groups_for_streaming_train < 1:
+            raise ValueError(
+                "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
+            )
+        _validate_automodel_dynamic_batching(master_config)
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(
             f"num_prompts_per_step ({algo_cfg.num_prompts_per_step}) "
