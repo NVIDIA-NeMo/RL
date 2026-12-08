@@ -54,21 +54,9 @@ policy:
         # Processes that render NeMo-Gym's chat calls and build their replies.
         render_workers: 8
         extra_cli_args: []
-      # Per-role overrides. null = use mcore_generation_config; set to give
-      # prefill and decode different layouts (Megatron reshards the KV handoff
-      # between them) or request caps. Prefill holds each finished prompt until
-      # decode claims it, so a shared max_requests can throttle prefill.
-      prefill_engine:
-        tensor_model_parallel_size: null
-        pipeline_model_parallel_size: null
-        max_requests: null
-      decode_engine:
-        tensor_model_parallel_size: null
-        pipeline_model_parallel_size: null
-        max_requests: null
     # One prefill and one decode engine per replica; every engine has the
     # layout of policy.megatron_cfg with mcore_generation_config applied, plus
-    # its role's dynamo_cfg overrides above.
+    # its role's mcore_generation_config.prefill_engine / decode_engine below.
     disaggregation:
       enabled: true
       num_prefill_engines: 1
@@ -83,6 +71,18 @@ policy:
       expose_http_server: false
       # Only read by refit_transport: mcore (then nccl or gloo).
       refit_backend: null
+      # Per-role overrides. null = use the shared value above; set to give
+      # prefill and decode different layouts (Megatron reshards the KV handoff
+      # between them) or request caps. Prefill holds each finished prompt until
+      # decode claims it, so a shared max_requests can throttle prefill.
+      prefill_engine:
+        tensor_model_parallel_size: null
+        pipeline_model_parallel_size: null
+        max_requests: null
+      decode_engine:
+        tensor_model_parallel_size: null
+        pipeline_model_parallel_size: null
+        max_requests: null
     colocated:
       enabled: false
       resources:
