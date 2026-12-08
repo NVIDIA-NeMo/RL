@@ -404,6 +404,9 @@ async def test_invalid_checkpoint_order_is_rejected_before_loading_rows():
     state = await snapshot(buffer)
     changed = copy.deepcopy(state)
     changed["queue_recycle"]["next_sequence"] = 0
+    changed["manifest_digest"] = replay.replay_manifest_digest(
+        changed["groups"], queue_recycle=changed["queue_recycle"]
+    )
     with pytest.raises(ValueError, match="queue order"):
         await restore(changed)
 

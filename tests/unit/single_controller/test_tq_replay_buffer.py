@@ -1320,6 +1320,43 @@ def _load(
 
 
 class TestReplayManifestDigest:
+    @pytest.mark.parametrize("change", ["drop", "reorder", "advance_sequence"])
+    def test_binds_pending_recycle_fifo_and_sequence(self, change: str) -> None:
+        dp = FakeDataPlaneClient()
+        source = _make_buffer(dp)
+        source.enable_queue_recycle(1)
+        for idx, group_id in enumerate(("first", "second")):
+            source.reserve(group_id=group_id, weight_version=0)
+            _run(source.commit(group_id, _make_record(prompt_idx=idx), 0, 0))
+            _run(source.recycle_queue_group(group_id))
+        state = source.metadata_state_dict(saved_capacity=1)
+        expected_digest = state["manifest_digest"]
+        pending = state["queue_recycle"]
+        if change == "drop":
+            pending["recycled_prompts"].pop()
+        elif change == "reorder":
+            pending["recycled_prompts"].reverse()
+        else:
+            pending["next_sequence"] += 1
+        restored = _make_buffer(dp)
+        restored.enable_queue_recycle(1)
+        with pytest.raises(ValueError, match="digest"):
+            _load(restored, state, expected_manifest_digest=expected_digest)
+        assert restored.peek_recycled_prompt() is None
+
+    def test_reads_legacy_rows_only_recycle_manifest(self) -> None:
+        state = _make_metadata_envelope([])
+        state["queue_recycle"] = {
+            "next_sequence": 1,
+            "recycled_prompts": [
+                {"group_id": "retry", "sample_id": "7", "task_name": "math"}
+            ],
+        }
+        restored = _make_buffer(FakeDataPlaneClient())
+        restored.enable_queue_recycle(1)
+        assert _load(restored, state) == 0
+        assert restored.peek_recycled_prompt().prompt_ref.sample_id == "7"
+
     def test_rejects_non_json_metadata_with_field_path(self):
         group = _make_group_entry("group-1", weight=1)
         assert group["meta"].tags is not None

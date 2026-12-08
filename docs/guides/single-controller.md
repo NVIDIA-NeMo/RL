@@ -460,7 +460,7 @@ checkpointing:
   save_data_plane: true
 ```
 
-The sampler examines completed groups in FIFO order. With the bound above, a gap of 7 at dequeue admits the group. A gap of 8 sends its original prompt back for generation. Prefetch can admit the next batch before the current update finishes, so a group admitted at a gap of 7 can train at a gap of 8. `queue_recycle/recycled_groups` counts recycling events since the last report and `queue_recycle/pending_prompts` measures prompts awaiting regeneration.
+The sampler examines completed groups in FIFO order. With the bound above, a gap of 7 at dequeue admits the group. A gap of 8 sends its original prompt back for generation. Prefetch can admit the next batch before the current update finishes, so a group admitted at a gap of 7 can train at a gap of 8. `train/queue_recycle/recycled_groups` counts recycling events since the last report and `train/queue_recycle/pending_prompts` measures prompts awaiting regeneration.
 
 With data-plane checkpointing, completed groups retain their queue order, selected groups retain their batch assignments, and pending prompts retain their source dataset identity. Unfinished rollouts run again after resume and may finish in a different order.
 

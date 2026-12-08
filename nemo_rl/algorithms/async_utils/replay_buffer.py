@@ -81,6 +81,7 @@ QUEUE_READY_SEQUENCE = "queue_ready_sequence"
 QUEUE_PROMPT_REF = "queue_prompt_ref"
 QUEUE_TRAIN_VERSION = "queue_train_version"
 QUEUE_DEQUEUE_VERSION = "queue_dequeue_version"
+_QUEUE_MANIFEST_PREFIX = "queue-v2:"
 
 
 class RecycledPromptState(TypedDict):
@@ -308,8 +309,12 @@ def _canonical_manifest_extra_info(value: Any, *, path: str) -> Any:
     return _canonical_manifest_value(value, path=path)
 
 
-def replay_manifest_digest(groups: list[TQReplayGroupMetadata]) -> str:
-    """Return a stable digest binding replay metadata to a TQ checkpoint."""
+def replay_manifest_digest(
+    groups: list[TQReplayGroupMetadata],
+    *,
+    queue_recycle: QueueRecycleState | None = None,
+) -> str:
+    """Bind the replay rows and, for queue-v2, the ordered retry FIFO to TQ."""
     digest_input = [
         {
             "group_id": group["group_id"],
@@ -343,12 +348,15 @@ def replay_manifest_digest(groups: list[TQReplayGroupMetadata]) -> str:
         for group_index, group in enumerate(groups)
     ]
     encoded = json.dumps(
-        digest_input,
+        {"groups": digest_input, "queue_recycle": queue_recycle}
+        if queue_recycle is not None
+        else digest_input,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    digest = hashlib.sha256(encoded).hexdigest()
+    return _QUEUE_MANIFEST_PREFIX + digest if queue_recycle is not None else digest
 
 
 class DataPlaneMutationCut:
@@ -2086,19 +2094,24 @@ class TQReplayBuffer:
                     "group_id": self._group_ids[i],
                 }
             )
+        queue_state: QueueRecycleState | None = None
+        if self._queue_capacity is not None:
+            queue_state = {
+                "next_sequence": self._queue_sequence,
+                "recycled_prompts": [p.state_dict() for p in self._recycled_prompts],
+            }
         state: TQReplayMetadataState = {
             "schema_version": REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
             "storage": REPLAY_BUFFER_METADATA_STORAGE,
             "partition_id": self._partition_id,
             "saved_capacity": saved_capacity,
-            "manifest_digest": replay_manifest_digest(groups),
+            "manifest_digest": replay_manifest_digest(
+                groups, queue_recycle=queue_state
+            ),
             "groups": groups,
         }
-        if self._queue_capacity is not None:
-            state["queue_recycle"] = {
-                "next_sequence": self._queue_sequence,
-                "recycled_prompts": [p.state_dict() for p in self._recycled_prompts],
-            }
+        if queue_state is not None:
+            state["queue_recycle"] = queue_state
         return state
 
     async def load_state_dict(
@@ -2237,7 +2250,16 @@ class TQReplayBuffer:
                     )
                 seen_sample_ids.add(sid)
 
-        actual_digest = replay_manifest_digest(groups)
+        queue_state = state.get("queue_recycle")
+        # Unprefixed native digests predate queue-state binding.
+        if expected_manifest_digest.startswith(_QUEUE_MANIFEST_PREFIX):
+            if queue_state is None:
+                raise ValueError(
+                    "Native queue manifest digest requires queue_recycle state"
+                )
+            actual_digest = replay_manifest_digest(groups, queue_recycle=queue_state)
+        else:
+            actual_digest = replay_manifest_digest(groups)
         if state["manifest_digest"] != actual_digest:
             raise ValueError(
                 "Replay-buffer metadata digest does not match its contents"
@@ -2265,7 +2287,6 @@ class TQReplayBuffer:
                 "them."
             )
 
-        queue_state = state.get("queue_recycle")
         if (queue_state is not None) != (self._queue_capacity is not None):
             raise ValueError("Checkpoint and current sampler disagree on queue_recycle")
         if queue_state is not None:
