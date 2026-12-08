@@ -36,7 +36,21 @@ mkdir -p $EXP_DIR $LOG_DIR
 cd $PROJECT_ROOT
 uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
     $PROJECT_ROOT/examples/run_grpo_single_controller.py \
-    --config $PROJECT_ROOT/examples/configs/gdpo_math_1B_megatron_single_controller.yaml \
+    --config $PROJECT_ROOT/examples/configs/grpo_math_1B_automodel_single_controller.yaml \
+    grpo.adv_estimator.name=gdpo \
+    grpo.adv_estimator.use_leave_one_out_baseline=false \
+    data.train.dataset_name=gsm8k \
+    data.train.split_validation_size=null \
+    data.train.split=train \
+    data.default.prompt_file=null \
+    data.default.system_prompt_file=examples/prompts/gsm8k.txt \
+    data.default.env_name=math_multi_reward \
+    env.math_multi_reward.num_workers=8 \
+    env.math_multi_reward.math_verify_impl=hf_math_verify \
+    policy.max_total_sequence_length=1024 \
+    policy.generation.max_new_tokens=512 \
+    policy.generation.vllm_cfg.enforce_eager=true \
+    data.max_input_seq_length=512 \
     policy.model_name=Qwen/Qwen3-0.6B \
     grpo.num_prompts_per_step=2 \
     grpo.num_generations_per_prompt=4 \

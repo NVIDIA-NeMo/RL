@@ -51,8 +51,7 @@ uv run examples/run_grpo_single_controller.py \
 
 uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
-# Smoke-level threshold; tighten after observing real runs.
-if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | map(tonumber) | max' $JSON_METRICS) -ge $MAX_STEPS ]]; then
-    uv run tests/check_metrics.py $JSON_METRICS \
-        'max(data["train/reward"]) > 0.0'
-fi
+# Require all final five reward measurements, including when training exits early.
+uv run tests/check_metrics.py "$JSON_METRICS" \
+    "set(map(str, range($MAX_STEPS - 4, $MAX_STEPS + 1))).issubset(data['train/reward'])" \
+    'mean(data["train/reward"], -5) > 1.8'

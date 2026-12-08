@@ -1697,6 +1697,16 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "preserve. Set token_capture.enabled=false to use GDPO."
         )
 
+    if (
+        algo_cfg.adv_estimator.name == "gdpo"
+        and master_config.loss_fn.use_kl_in_reward
+        and master_config.loss_fn.reference_policy_kl_penalty > 0
+    ):
+        raise NotImplementedError(
+            "GDPO does not apply KL to reward. Set loss_fn.use_kl_in_reward=false "
+            "to apply the reference-policy KL penalty in the loss."
+        )
+
     if algo_cfg.adv_estimator.name == "gdpo" and algo_cfg.reward_shaping.enabled:
         raise NotImplementedError(
             "grpo.reward_shaping adjusts only the scalar reward, which GDPO does "
