@@ -55,7 +55,6 @@ from nemo_rl.environments.nemo_gym import (
     as_nemo_gym_shard_set,
     build_reward_component_columns,
     extract_reward_components,
-    validate_reward_components_match_scalar,
 )
 from nemo_rl.environments.nemo_gym_multi_harness import (
     HARNESS_RESULT_KEY,
@@ -2105,19 +2104,6 @@ class AsyncNemoGymRolloutImpl:
 
         penalty_counts = apply_reward_penalties(
             token_results, self._reward_penalty_config
-        )
-        # Check the verifier's own reward: effort shaping and the penalties
-        # above rewrite full_result["reward"] but not its components.
-        validate_reward_components_match_scalar(
-            [
-                {
-                    **result["full_result"],
-                    "reward": result.get(
-                        "reward_original", result["full_result"]["reward"]
-                    ),
-                }
-                for result in token_results
-            ]
         )
         # A sample without components gets zeros, as on the legacy path, so a
         # verify result that omits them does not fail the group's payload.

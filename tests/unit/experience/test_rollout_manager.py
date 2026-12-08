@@ -1292,11 +1292,15 @@ def test_results_to_completions_leaves_single_reward_components_unset():
     assert completions[0].reward_components is None
 
 
-def test_results_to_completions_rejects_components_not_summing_to_reward():
-    with pytest.raises(ValueError, match="reward_components sum"):
-        _nemo_gym_impl(True)._results_to_completions(
-            [_component_result(9.0, {"correctness": 1.0, "format": 2.0})]
-        )
+def test_results_to_completions_preserves_mcqa_scalar_and_named_scores():
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
+        [_component_result(1.0, {"strict_boxed": 1.0, "normalized": 1.0})]
+    )
+    assert completions[0].reward == 1.0
+    assert completions[0].reward_components == {
+        "reward/strict_boxed": 1.0,
+        "reward/normalized": 1.0,
+    }
 
 
 def test_gate_off_keeps_the_mask_flag_in_the_per_agent_metrics():
