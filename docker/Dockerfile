@@ -295,9 +295,12 @@ COPY --from=nemo-rl docker/install_mooncake.sh /usr/local/libexec/install_moonca
 # Part of this recipe, not of the selected source: an older NRL_GIT_REF has no such script.
 COPY docker/prune_uv_cache.py /usr/local/bin/prune_uv_cache.py
 COPY --from=nemo-rl --link research/ ./research/
+# Megatron-LM also ships a megatron.bridge package; leave it out so Megatron-Bridge is the only provider.
 COPY --from=nemo-rl --link \
     --exclude=TensorRT-LLM-workspace \
     --exclude=TensorRT-LLM-workspace/** \
+    --exclude=Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge \
+    --exclude=Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/** \
     3rdparty/ ./3rdparty/
 
 RUN --mount=type=ssh \
@@ -729,7 +732,10 @@ ENV LD_LIBRARY_PATH="/opt/amazon/ofi-nccl/lib:/opt/amazon/efa/lib:${LD_LIBRARY_P
 
 # Copy in source from build context (defaults to cloned repo, can be overridden)
 # Exclude pyproject.toml and uv.lock since those may be altered by build-custom-vllm.sh
-COPY --from=nemo-rl --exclude=pyproject.toml --exclude=uv.lock . /opt/nemo-rl
+COPY --from=nemo-rl --exclude=pyproject.toml --exclude=uv.lock \
+    --exclude=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge \
+    --exclude=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/** \
+    . /opt/nemo-rl
 
 # The control-plane binaries Dynamo serving starts. Default image builds skip them.
 # Not a uv-writing RUN (install.sh only downloads etcd and nats-server), so it
