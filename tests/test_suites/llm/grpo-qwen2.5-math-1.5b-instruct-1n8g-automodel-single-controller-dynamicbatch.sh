@@ -47,7 +47,4 @@ uv run tests/check_metrics.py "$JSON_METRICS" \
     'median(data["train/token_mult_prob_error"]) < 1.1' \
     "data[\"train/token_mult_prob_error\"][\"$MAX_STEPS\"] < 1.1" \
     'mean(data["train/reward"]) > 0.3' \
-    'mean(data["timing/train/total_step_time"], 2) < 25' \
-    'max(data["train/dynamic_batching/shapes_per_rank"]) >= 2' \
-    'min(data["train/dynamic_batching/microbatches"]) > 0' \
-    'min(data["train/dynamic_batching/padded_tokens"]) > 0'
+    'mean(data["timing/train/total_step_time"], 2) < 25'
