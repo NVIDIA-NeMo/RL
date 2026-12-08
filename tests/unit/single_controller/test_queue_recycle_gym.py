@@ -204,6 +204,8 @@ async def test_gym_recycle_and_resume_preserve_prompt_and_prefetched_batch(
     ctrl._rollout_manager = manager
     ctrl._data_plane_checkpoint_barrier = buffer.data_plane_checkpoint_barrier
     ctrl._async_cfg.max_inflight_prompts = 1
+    ctrl._async_cfg.diagnostics = False
+    ctrl._rollout_permitted_waiters = 0
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
     ctrl._inflight_rollouts = 0

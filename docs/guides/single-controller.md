@@ -448,6 +448,8 @@ For start, ready, and train versions of 10, 12, and 15, the three lags are 5, 2,
 
 Materialized NeMo-Gym tasks use `task_id.taskset` as their category. Other prompts use the first nonempty value among `task_source`, `agent_ref.name`, `attribution_key`, and the task name, falling back to `unknown`. Flat Gym rows without a `task_source` therefore share a category when they share an agent.
 
+`staleness/skipped` is 1 when the controller skips the calculation because the rollout metadata is invalid. It is 0 when the calculation succeeds, including steps with no selected groups.
+
 Set `async_rl.log_staleness_buckets: true` to add scalar counts `count_0` through `count_40` and `count_ge_41` to each distribution. The default logs summaries and group counts. For each distribution with buckets enabled, the counts sum to its `num_groups`.
 
 ### FIFO prompt recycling

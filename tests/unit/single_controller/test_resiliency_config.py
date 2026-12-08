@@ -153,6 +153,28 @@ def test_queue_recycle_requires_space_for_one_waiting_group(
         validate_single_controller_config(cfg)
 
 
+def test_queue_recycle_rejects_colocated_megatron(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
+    with pytest.raises(
+        ValueError, match="queue_recycle prefetch requires non-colocated"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_positive_step_budget(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.max_num_steps = 0
+    with pytest.raises(
+        ValueError, match=r"queue_recycle requires a positive grpo\.max_num_steps"
+    ):
+        validate_single_controller_config(cfg)
+
+
 def _single_forward_config() -> MasterConfig:
     cfg = _master_config()
     cfg.loss_fn.seq_logprob_error_in_loss = True

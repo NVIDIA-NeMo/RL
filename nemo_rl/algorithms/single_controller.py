@@ -1926,6 +1926,14 @@ class SingleControllerActor:
 
     # ── the three pumps + the inline advantage stage ───────────────────────
 
+    async def _wait_for_rollout_permit(self) -> None:
+        """Track workers blocked on the refit gate, including through cancellation."""
+        self._rollout_permitted_waiters += 1
+        try:
+            await self._rollout_permitted.wait()
+        finally:
+            self._rollout_permitted_waiters -= 1
+
     async def _queue_recycle_rollout_pump(self) -> None:
         """Publish completed groups continuously, prioritizing FIFO retries.
 
@@ -2003,9 +2011,9 @@ class SingleControllerActor:
 
         async def worker() -> None:
             while True:
-                await self._rollout_permitted.wait()
+                await self._wait_for_rollout_permit()
                 prompt, group_id, work_started = await next_prompt()
-                await self._rollout_permitted.wait()
+                await self._wait_for_rollout_permit()
                 task = asyncio.current_task()
                 assert task is not None
                 self._dispatched_rollouts.add(task)
@@ -2026,6 +2034,8 @@ class SingleControllerActor:
                     self._record_rollout_timing(
                         work_started=work_started, dispatch_started=dispatch_started
                     )
+                    if self._async_cfg.diagnostics:
+                        print(f"  rollout done for group={group_id}", flush=True)
                 finally:
                     self._inflight_rollouts -= 1
                     self._dispatched_rollouts.discard(task)
@@ -2063,12 +2073,18 @@ class SingleControllerActor:
         Once every epoch is done, whatever is left in the spare pool is dispatched as
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
+        print("rollout_pump: starting", flush=True)
         if isinstance(self._sampler, QueueRecycleSampler):
-            await self._queue_recycle_rollout_pump()
+            try:
+                await self._queue_recycle_rollout_pump()
+            finally:
+                print(
+                    f"rollout_pump: stopped after {self._current_epoch} completed epoch(s)",
+                    flush=True,
+                )
             return
         sem = asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
         self._rollout_exhausted.clear()
-        print("rollout_pump: starting", flush=True)
 
         async def _dispatch_one_prompt(
             prompt: DatumSpec,
@@ -2457,11 +2473,7 @@ class SingleControllerActor:
             finally:
                 self._rollout_slot_waiters -= 1
             # wait for rollout to be permitted
-            self._rollout_permitted_waiters += 1
-            try:
-                await self._rollout_permitted.wait()
-            finally:
-                self._rollout_permitted_waiters -= 1
+            await self._wait_for_rollout_permit()
             dispatch_started = time.monotonic()
 
             task_started_event = asyncio.Event()
@@ -3917,7 +3929,9 @@ class SingleControllerActor:
                         self._train_steps,
                         error,
                     )
-                    staleness_metrics = {}
+                    staleness_metrics = {"staleness/skipped": 1.0}
+                else:
+                    staleness_metrics["staleness/skipped"] = 0.0
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
                 ) as cut:
@@ -4274,8 +4288,7 @@ class SingleControllerActor:
             self._logger.log_metrics(
                 step_metrics, step=self._train_steps, prefix="train"
             )
-            if staleness_metrics:
-                self._logger.log_metrics(staleness_metrics, step=self._train_steps)
+            self._logger.log_metrics(staleness_metrics, step=self._train_steps)
             # Must precede the step_finished=True log below. That log commits
             # the wandb step, and wandb silently discards anything logged
             # against a step it has already committed -- no exception, no

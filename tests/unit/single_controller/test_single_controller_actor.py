@@ -3813,18 +3813,19 @@ def test_train_pump_logs_group_staleness_before_the_weight_update(
     staleness_calls = [
         (index, call)
         for index, call in enumerate(calls)
-        if "staleness/total/mean" in call.args[0]
+        if "staleness/skipped" in call.args[0]
     ]
     assert ctrl._trainer_version == 6
-    if not valid_ready_version:
-        assert "Skipping staleness metrics" in caplog.text
-        assert not staleness_calls
-        ctrl._sync_weights.assert_awaited_once()
-        return
     assert len(staleness_calls) == 1
     index, call = staleness_calls[0]
     metrics = call.args[0]
     assert call.kwargs == {"step": 1}
+    if not valid_ready_version:
+        assert "Skipping staleness metrics" in caplog.text
+        assert metrics == {"staleness/skipped": 1.0}
+        ctrl._sync_weights.assert_awaited_once()
+        return
+    assert metrics["staleness/skipped"] == 0.0
     assert metrics["staleness/total/mean"] == 1
     assert metrics["staleness/total/variance"] == 1
     assert metrics["staleness/total/num_groups"] == 2

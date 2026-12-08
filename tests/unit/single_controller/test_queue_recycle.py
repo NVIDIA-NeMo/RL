@@ -704,8 +704,9 @@ async def test_controller_prefetches_before_refit_and_logs_training_gap_eight(
 
 
 @pytest.mark.asyncio
-async def test_controller_regenerates_original_prompt_before_next_fresh_prompt(
+async def test_controller_regenerates_original_prompt_before_cycling_fresh_prompts(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     buffer, sampler, _ = buffer_and_sampler()
     await publish(buffer, "old", 9, idx=0)
@@ -714,6 +715,8 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt(
     ctrl._buffer = buffer
     ctrl._data_plane_checkpoint_barrier = buffer.data_plane_checkpoint_barrier
     ctrl._async_cfg.max_inflight_prompts = 1
+    ctrl._async_cfg.diagnostics = True
+    ctrl._rollout_permitted_waiters = 0
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
     ctrl._inflight_rollouts = 0
@@ -742,7 +745,7 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt(
     monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now))
 
     def reserve(cut, prompt, *, target_step):
-        if prompt["idx"] == 1:
+        if prompt["idx"] == 1 and not paused.is_set():
             ctrl._rollout_permitted.clear()
             paused.set()
         return ledger.reserve_group(
@@ -759,12 +762,12 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt(
         generated.append(prompt)
         prompt_scopes.append(in_per_prompt_scope())
         now += 2.0
-        if len(generated) == 3:
+        if len(generated) == 4:
             ctrl._rollout_permitted.clear()
         await publish(buffer, lineage_group_id, 17, idx=prompt["idx"])
         async with ctrl._data_plane_checkpoint_barrier.mutation() as cut:
             ledger.discard_group(cut, lineage_group_id)
-        if len(generated) == 3:
+        if len(generated) == 4:
             finished.set()
         return RolloutOutcome.COMMITTED
 
@@ -777,17 +780,25 @@ async def test_controller_regenerates_original_prompt_before_next_fresh_prompt(
     task = asyncio.create_task(ctrl._rollout_pump())
     try:
         await asyncio.wait_for(paused.wait(), timeout=3)
+        assert ctrl._rollout_permitted_waiters == 1
         now += 5.0
         ctrl._rollout_permitted.set()
         await asyncio.wait_for(finished.wait(), timeout=3)
-        assert generated == [original, fresh, second]
-        assert list(ctrl._rollout_queue_wait_durations_s) == [0.0, 5.0, 7.0]
-        assert list(ctrl._rollout_completion_durations_s) == [2.0] * 3
-        assert prompt_scopes == [True] * 3
+        assert ctrl._rollout_permitted_waiters == 1
+        assert generated == [original, fresh, second, fresh]
+        assert ctrl._current_epoch == 1
+        assert list(ctrl._rollout_queue_wait_durations_s) == [0.0, 5.0, 7.0, 0.0]
+        assert list(ctrl._rollout_completion_durations_s) == [2.0] * 4
+        assert prompt_scopes == [True] * 4
         assert buffer.peek_recycled_prompt() is None
-        assert len(ledger) == 0
-        assert len(buffer.ready_queue_indices()) == 3
+        assert len(ledger) == 1
+        assert len(buffer.ready_queue_indices()) == 4
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+    assert ctrl._rollout_permitted_waiters == 0
+    output = capsys.readouterr().out
+    assert "rollout_pump: starting" in output
+    assert output.count("rollout done for group=") == 4
+    assert "rollout_pump: stopped after 1 completed epoch(s)" in output
