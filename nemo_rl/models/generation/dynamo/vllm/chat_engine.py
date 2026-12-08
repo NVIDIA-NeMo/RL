@@ -191,7 +191,9 @@ def media_router_id(mm_hash: str) -> Optional[int]:
 def router_media_key(mm_hash: str) -> str:
     """``mm_hash`` in the one form Dynamo reads a media ID from on a KV event.
 
-    The ID's 16 hex digits and 48 zeros (Dynamo's ``mark_mm_hash_for_extra_key``).
+    The ID's 16 hex digits and 48 zeros, as Dynamo marks a forwarded media hash
+    (``mark_mm_hash_for_extra_key`` in Rust; ``mark_forwarded_mm_hashes_for_routing``
+    in ``dynamo/vllm/multimodal_utils/request_processor.py``).
     vLLM puts an item's hash on the events of the blocks the item is in, so the
     engine gives vLLM this, made from the frontend's hash, in place of its own:
     a hash covers the model's path, which the two need not spell alike. An item

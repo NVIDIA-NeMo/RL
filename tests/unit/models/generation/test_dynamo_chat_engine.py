@@ -18,8 +18,12 @@ here they are replaced by what they return, so each test checks what the
 engine does between the render and the reply.
 """
 
+import ast
 import asyncio
+import importlib.util
 import json
+from collections.abc import Sequence
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -364,6 +368,22 @@ CAT, DOG, BIRD = "0a" * 32, "0b" * 32, "0c" * 32
 CAT_ID, DOG_ID, BIRD_ID = (int(mm_hash[:16], 16) for mm_hash in (CAT, DOG, BIRD))
 
 
+def _dynamos_media_marker():
+    # Read from source: dynamo.vllm.multimodal_utils imports Dynamo's vLLM integration.
+    package = Path(importlib.util.find_spec("dynamo.vllm").origin).parent
+    tree = ast.parse((package / "multimodal_utils/request_processor.py").read_text())
+    (function,) = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "mark_forwarded_mm_hashes_for_routing"
+    ]
+    namespace: dict = {}
+    code = compile(ast.Module([function], []), "request_processor.py", "exec")
+    exec(code, {"Sequence": Sequence}, namespace)
+    return namespace["mark_forwarded_mm_hashes_for_routing"]
+
+
 def _named(*media_ids: int) -> dict:
     """A block of the prompt, as the router is told it holds these images."""
     return {"mm_objects": [{"mm_hash": i, "offsets": []} for i in media_ids]}
@@ -414,10 +434,11 @@ def test_a_media_call_tells_the_router_which_blocks_hold_which_image() -> None:
     for fast_path in (False, True):
         converted = _convert_preprocessed_request(routed, fast_path)
         assert converted["mm_routing_info"] == routing_info
-    # The engine gives vLLM these keys, which carry the same IDs.
+    # The engine gives vLLM these keys, which carry the same IDs, marked as
+    # Dynamo's own code marks them.
     media = routed["extra_args"][chat_engine.CALL_KEY]["multimodal"]
     assert media["mm_hashes"] == {
-        "image": [own_id, *(h[:16] + "0" * 48 for h in (CAT, DOG, BIRD))]
+        "image": [own_id, *_dynamos_media_marker()([CAT, DOG, BIRD])]
     }
 
 
