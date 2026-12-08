@@ -110,6 +110,17 @@ class PrivilegePrefixStore:
         self._group_keys: dict[str, str] = {}
         self._refcounts: dict[str, int] = {}
 
+    def __getstate__(self) -> dict[str, Any]:
+        # The SC driver cloudpickles this store into the controller actor, and a
+        # WeakValueDictionary holds weakref callbacks that cannot be pickled.
+        state = self.__dict__.copy()
+        del state["_render_locks"]
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._render_locks = WeakValueDictionary()
+
     def _render(
         self, key: str, extra_env_info: dict[str, Any]
     ) -> tuple[torch.Tensor, dict[str, Any]]:

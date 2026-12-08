@@ -993,6 +993,7 @@ class SingleControllerActor:
                     producer_done.set()
             finally:
                 count = await self._buffer.discard_pending_post_rollouts()
+                self._post_rollout_token_counts.clear()
                 for _ in range(count):
                     self._buffer_capacity.release()
                 if self._privilege_store is not None:

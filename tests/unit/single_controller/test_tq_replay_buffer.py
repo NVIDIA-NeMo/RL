@@ -32,6 +32,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_STORAGE,
     CheckpointMutationKind,
     DataPlaneCheckpointBarrier,
+    PostWriteEnrichmentError,
     TQReplayBuffer,
     replay_manifest_digest,
 )
@@ -682,6 +683,119 @@ class TestTQReplayBufferReserveCommit:
             assert ctrl._rollout_exhausted.is_set()
             assert all(buf.ready_list)
             assert buf.claim_post_rollout() is None
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
+    @pytest.mark.parametrize("mode", ["fail", "cancel"])
+    def test_post_rollout_failure_or_cancel_cleans_pending_groups(self, mode):
+        async def exercise():
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            cls = SingleControllerActor.__ray_metadata__.modified_class
+            ctrl = cls.__new__(cls)
+            ctrl._buffer = buf
+            ctrl._buffer_capacity = asyncio.Semaphore(3)
+            ctrl._rollout_exhausted = asyncio.Event()
+            ctrl._post_rollout_processors = []
+            ctrl._post_rollout_token_counts = {"A": {0: 4}, "B": {0: 4}}
+            retained_snapshots: list[set[str]] = []
+
+            class _FakePrivilegeStore:
+                def __init__(self) -> None:
+                    self.live: set[str] = set()
+
+                async def enrich(self, meta, _env_info):
+                    self.live.add(meta.sample_ids[0].split("_")[0])
+                    return meta
+
+                def retain(self, live_group_ids):
+                    retained_snapshots.append(set(live_group_ids))
+                    self.live.intersection_update(live_group_ids)
+
+            privilege_store = _FakePrivilegeStore()
+            ctrl._privilege_store = privilege_store
+
+            ready_published = asyncio.Event()
+            a_claimed = asyncio.Event()
+            b_written = asyncio.Event()
+            release_a = asyncio.Event()
+
+            async def produce(*, defer_exhaustion):
+                assert defer_exhaustion
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="R")
+                r_rec = _make_record()
+                r_rec.extra_env_info = {"id": "R"}
+                await buf.commit("R", r_rec, 0, 0)
+                await ready_published.wait()
+                while not (buf.ready_list and buf.ready_list[0]):
+                    await asyncio.sleep(0)
+
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="A")
+                a_rec = _make_record()
+                a_rec.extra_env_info = {"id": "A"}
+                await buf.commit("A", a_rec, 0, 0)
+                await a_claimed.wait()
+
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="B")
+                b_rec = _make_record()
+                b_rec.extra_env_info = {"id": "B"}
+                await buf.commit("B", b_rec, 0, 0)
+                b_written.set()
+                release_a.set()
+                await asyncio.Future()
+
+            async def score(meta, info):
+                if info["id"] == "R":
+                    return meta.with_fields(["teacher_reference_logprobs"])
+                if info["id"] == "A":
+                    a_claimed.set()
+                    await release_a.wait()
+                    if mode == "fail":
+                        raise RuntimeError("teacher down")
+                    await asyncio.Future()
+                await asyncio.Future()
+                return meta
+
+            async def track_ready(meta, info):
+                if info["id"] == "R":
+                    ready_published.set()
+                return meta
+
+            ctrl._rollout_pump = produce
+            ctrl.register_post_rollout_processor(privilege_store.enrich)
+            ctrl.register_post_rollout_processor(score)
+            ctrl.register_post_rollout_processor(track_ready)
+
+            task = asyncio.create_task(ctrl._produce_ready_groups())
+            if mode == "fail":
+                with pytest.raises(ExceptionGroup) as exc_info:
+                    await task
+                assert (
+                    exc_info.value.subgroup(
+                        lambda err: isinstance(err, PostWriteEnrichmentError)
+                        and "group_id='A'" in str(err)
+                    )
+                    is not None
+                )
+            else:
+                await b_written.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            assert not ctrl._rollout_exhausted.is_set()
+            assert buf.group_ids == ("R",)
+            assert buf.ready_list == [True]
+            assert dp.depth() == _N_GENS
+            assert ctrl._buffer_capacity._value == 2
+            assert ctrl._post_rollout_token_counts == {}
+            assert retained_snapshots == [{"R"}]
+            assert privilege_store.live == {"R"}
+            async with buf.data_plane_checkpoint_barrier.checkpoint():
+                assert buf.group_ids == ("R",)
 
         _run(asyncio.wait_for(exercise(), timeout=5))
 
