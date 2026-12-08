@@ -69,6 +69,7 @@ def patched_model(tmp_path, monkeypatch):
         "get_mm_mapping",
         "extract_feature",
         "extract_feature_dynamic",
+        "_normalize_pixel_values",
     }
     methods = [
         node
@@ -155,6 +156,7 @@ def patched_model(tmp_path, monkeypatch):
     model.mlp1 = nn.Identity()
     model.vision_model = SimpleNamespace(load_weights=lambda weights: None)
     model.sound_encoder = None
+    model.input_norm = None
     return model, target
 
 
@@ -258,7 +260,7 @@ def test_final_norm_patch_rejects_unknown_source_atomically(tmp_path, monkeypatc
     target = tmp_path / "nano_nemotron_vl.py"
     target.write_text("class NemotronH_Nano_VL_V2: pass\n")
     monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: str(target))
-    with pytest.raises(RuntimeError, match="requires the vLLM 0.33"):
+    with pytest.raises(RuntimeError, match="requires the vLLM 0.34"):
         patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
     assert target.read_text() == "class NemotronH_Nano_VL_V2: pass\n"
 
