@@ -127,7 +127,7 @@ class PromptGroupSampler(Protocol):
                 complete
                 aligned remainder may be selected even when below this floor,
                 provided it meets ``min_prompt_groups``. Zero preserves greedy
-                selection. Custom streaming PPO samplers must honor this bound.
+                selection. Custom streaming samplers must honor this bound.
 
         Returns:
             Selected metadata and group count, or ``(None, 0)`` when the

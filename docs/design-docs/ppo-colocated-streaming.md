@@ -44,7 +44,7 @@ For batch 128 and minimum 32, selecting 88 then 32 would leave 8. The gate waits
 
 The heuristic defers the largest aligned selection rather than trimming it.
 With batch 128, minimum 32, and group alignment 1, 112 ready groups can run, but 113–127 ready groups wait for all 128. A nearly complete batch can therefore run as one chunk.
-Other algorithms and full-batch PPO retain their selection behavior.
+Full-batch execution retains its selection behavior; streaming GRPO uses the same group-alignment and tail-aware selection rules.
 
 ## Advantage normalization and support limits
 

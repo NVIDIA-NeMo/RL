@@ -459,9 +459,8 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
-        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
-        self._ppo_group_multiple = actor_args.ppo_group_multiple
-        self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
+        self._group_multiple: int = actor_args.group_multiple
+        self._min_remaining_groups: int = actor_args.min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
         # GRPO has no epoch knob: it makes one optimizer step per RL step.
         self._ppo_epochs: int = self._algo_cfg.ppo_epochs if self._is_ppo else 1
@@ -3010,15 +3009,18 @@ class SingleControllerActor:
         return target
 
     def _streaming_selection_kwargs(self) -> dict[str, int]:
-        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
-        if self._streaming_ppo:
-            return {
-                "group_multiple": self._ppo_group_multiple,
-                "min_remaining_groups": self._ppo_min_remaining_groups,
-            }
-        if self._automodel_grpo_group_multiple > 1:
-            return {"group_multiple": self._automodel_grpo_group_multiple}
-        return {}
+        """Return non-default alignment and tail bounds for streaming chunk selection."""
+        if (
+            self._async_cfg.min_groups_for_streaming_train
+            >= self._algo_cfg.num_prompts_per_step
+        ):
+            return {}
+        kwargs: dict[str, int] = {}
+        if self._group_multiple > 1:
+            kwargs["group_multiple"] = self._group_multiple
+        if self._min_remaining_groups > 0:
+            kwargs["min_remaining_groups"] = self._min_remaining_groups
+        return kwargs
 
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
@@ -3195,13 +3197,20 @@ class SingleControllerActor:
                             self._async_cfg.min_groups_for_streaming_train,
                             max_prompt_groups,
                         )
+                        call_selection_kwargs = selection_kwargs
                         if (
                             self._rollout_exhausted.is_set()
                             and self._sampler.closes_short_at_exhaustion
                         ):
                             # Nothing more will arrive, so take what is left instead of
-                            # waiting for a full chunk.
+                            # waiting for a full chunk or a larger tail.
                             min_prompt_groups = 1
+                            if "min_remaining_groups" in call_selection_kwargs:
+                                call_selection_kwargs = {
+                                    k: v
+                                    for k, v in call_selection_kwargs.items()
+                                    if k != "min_remaining_groups"
+                                }
                         selected_group_ids: list[str] = []
                         selected_training_claim_ids: list[str] = []
                         training_claim_ids_before = (
@@ -3218,7 +3227,7 @@ class SingleControllerActor:
                             current_train_weight=self._trainer_version,
                             min_prompt_groups=min_prompt_groups,
                             max_prompt_groups=max_prompt_groups,
-                            **selection_kwargs,
+                            **call_selection_kwargs,
                         )
                         assembly.selection_credits = None
                         assembly.selected_groups = groups_dispatched + num_groups
