@@ -38,6 +38,7 @@ from nemo_rl.algorithms.loss.draft import (
     streaming_vocab_parallel_soft_ce,
 )
 from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
     SEQ_LOGPROB_KEEP_MASK_KEY,
     LossFunction,
     LossInputType,
@@ -351,6 +352,7 @@ class ClippedPGLossFn(LossFunction):
         opd_full: Optional["OnPolicyDistillationFullConfig"] = None,
         *,
         seq_logprob_error_threshold: float | None = None,
+        emit_curr_logprobs: bool = False,
     ):
         """Initialize the loss and its worker normalization requirements.
 
@@ -366,7 +368,13 @@ class ClippedPGLossFn(LossFunction):
                 counts across all microbatches and data-parallel ranks, then
                 rescale gradients and normalized metrics before clipping or
                 stepping the optimizer. See ``requires_survivor_normalization``.
+            emit_curr_logprobs: Return each row's unmasked training-forward
+                logprobs under ``CURR_LOGPROBS_KEY`` so the trainer can dump
+                them. Not supported with ``opd_full``.
         """
+        if emit_curr_logprobs and opd_full is not None and opd_full.enabled:
+            raise ValueError("emit_curr_logprobs is not supported with opd_full")
+        self.emit_curr_logprobs = emit_curr_logprobs
         self.normalization = cfg.resolved_normalization
         self.seq_logprob_error_in_loss = cfg.seq_logprob_error_in_loss
         self.seq_logprob_error_threshold = seq_logprob_error_threshold
@@ -789,6 +797,12 @@ class ClippedPGLossFn(LossFunction):
             "ClippedPGLossFn requires next_token_logprobs"
         )
         curr_logprobs = next_token_logprobs
+        if self.emit_curr_logprobs:
+            row_outputs = {
+                CURR_LOGPROBS_KEY: list(curr_logprobs.detach().float().cpu().unbind(0))
+            }
+        else:
+            row_outputs = {}
         token_mask = data["token_mask"][:, 1:]
         sample_mask = data["sample_mask"]
         advantages = data["advantages"][:, 1:]
@@ -1234,6 +1248,7 @@ class ClippedPGLossFn(LossFunction):
         return loss, {
             **materialize_scalar_metrics(metric_tensors, loss.dtype),
             **seq_error_metrics,
+            **row_outputs,
         }
 
     def _opd_full_call(

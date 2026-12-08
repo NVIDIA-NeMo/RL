@@ -16,7 +16,12 @@ from typing import Any, Optional
 
 import torch
 
-from nemo_rl.algorithms.loss.interfaces import MetricNormalizer, ObjectiveReduction
+from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
+    ROW_OUTPUT_KEYS,
+    MetricNormalizer,
+    ObjectiveReduction,
+)
 from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
 from nemo_rl.utils.sequence_lengths import CpuIntTuple, to_cpu_int_tuple
 
@@ -33,6 +38,13 @@ def skips_policy_logprob_pass(
         loss_cfg.force_on_policy_ratio
         and (seq_logprob_error_threshold is None or loss_cfg.seq_logprob_error_in_loss)
     )
+
+
+def pop_curr_logprobs(metrics: list[dict[str, Any]]) -> list[torch.Tensor]:
+    """Remove any per-row ``CURR_LOGPROBS_KEY`` entries and join them in row order."""
+    return [
+        row for m in metrics if CURR_LOGPROBS_KEY in m for row in m.pop(CURR_LOGPROBS_KEY)
+    ]
 
 
 def rescale_loss_metrics(
@@ -57,6 +69,9 @@ def rescale_loss_metrics(
     }
     rescaled = {}
     for key, value in metrics.items():
+        if key in ROW_OUTPUT_KEYS:
+            rescaled[key] = value
+            continue
         if key not in normalizers:
             # Guessing a denominator would log a silently wrong value.
             raise ValueError(

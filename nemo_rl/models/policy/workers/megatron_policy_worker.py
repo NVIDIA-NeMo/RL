@@ -63,6 +63,8 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
+    ROW_OUTPUT_KEYS,
     SEQ_LOGPROB_KEEP_MASK_KEY,
     LossFunction,
     get_objective_reduction,
@@ -70,6 +72,7 @@ from nemo_rl.algorithms.loss.interfaces import (
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.loss.utils import (
     metric_normalizer_scales,
+    pop_curr_logprobs,
     rescale_loss_metrics,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
@@ -1468,6 +1471,7 @@ class MegatronPolicyWorkerImpl(
         with ctx:
             all_mb_metrics = []
             losses = []
+            curr_logprob_rows: list[torch.Tensor] = []
             total_num_microbatches = 0
             for gb_idx in range(num_global_batches):
                 gb_result = process_global_batch(
@@ -1676,7 +1680,7 @@ class MegatronPolicyWorkerImpl(
                     for x in losses_reduced:
                         loss_metrics = {}
                         for k in x.keys():
-                            if "_min" in k or "_max" in k:
+                            if "_min" in k or "_max" in k or k in ROW_OUTPUT_KEYS:
                                 loss_metrics[k] = x[k]
                             else:
                                 loss_metrics[k] = x[k] / num_global_batches
@@ -1696,6 +1700,7 @@ class MegatronPolicyWorkerImpl(
                 gb_loss_metrics = broadcast_loss_metrics_from_last_stage(
                     gb_loss_metrics
                 )
+                curr_logprob_rows.extend(pop_curr_logprobs(gb_loss_metrics))
                 if not parallel_state.is_pipeline_last_stage(ignore_virtual=True):
                     mb_losses = [x["loss"] for x in gb_loss_metrics]
 
@@ -1750,6 +1755,8 @@ class MegatronPolicyWorkerImpl(
             "grad_norm": torch.tensor([grad_norm]),
             "train_elapsed_seconds": metrics_train_elapsed,  # pragma: no cover
         }
+        if curr_logprob_rows:
+            metrics[CURR_LOGPROBS_KEY] = curr_logprob_rows
         # Read "config" via getattr-by-string so the token stays out of
         # train.__code__.co_names; with torch 2.11 cloudpickle otherwise
         # matches torch.distributed.config (a non-pickleable ConfigModuleInstance).

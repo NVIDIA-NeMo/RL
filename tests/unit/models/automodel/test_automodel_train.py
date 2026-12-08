@@ -26,7 +26,7 @@ except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
-from nemo_rl.algorithms.loss.interfaces import LossInputType
+from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, LossInputType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import (
     ProcessedInputs,
@@ -46,6 +46,7 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     model_forward,
     prepare_model_forward,
+    scale_metrics_for_global_batches,
 )
 
 
@@ -2484,3 +2485,12 @@ class TestAggregateTrainingStatistics:
 
         # Verify global_loss is on CPU
         assert metrics["global_loss"].device == torch.device("cpu")
+
+
+def test_global_batch_scaling_skips_curr_logprob_rows():
+    rows = [torch.tensor([1.0, 2.0])]
+    metrics = {"loss": 4.0, CURR_LOGPROBS_KEY: rows}
+
+    scale_metrics_for_global_batches(metrics, num_global_batches=2)
+
+    assert metrics == {"loss": 2.0, CURR_LOGPROBS_KEY: rows}

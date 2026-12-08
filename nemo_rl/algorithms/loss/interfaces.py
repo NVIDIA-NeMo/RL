@@ -27,6 +27,14 @@ from nemo_rl.utils.tensor_ops import masked_mean
 # in the loss's batch order. It is not a metric; workers pop it before reduction.
 SEQ_LOGPROB_KEEP_MASK_KEY = "seq_logprob_error_keep_mask"
 
+# Per-row training-forward logprobs: a list of 1-D CPU tensors ``[S - 1]``, one
+# per row in the loss's batch order. It is not a metric; workers pop it before reduction.
+CURR_LOGPROBS_KEY = "curr_logprobs"
+
+# Per-row outputs ride in the metrics dict but are not metrics: reducers pass
+# them through unchanged and workers join them in row order.
+ROW_OUTPUT_KEYS = frozenset({SEQ_LOGPROB_KEEP_MASK_KEY, CURR_LOGPROBS_KEY})
+
 
 class LossType(enum.Enum):
     TOKEN_LEVEL = "token_level"
