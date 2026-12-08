@@ -3665,9 +3665,8 @@ class RolloutManager:
                     if self._forest_training
                     else None
                 ),
-                reward_components=tuple(
-                    sibling.current_attempt.reward_components
-                    for sibling in self._recovery_ledger.get_group(group_id).siblings
+                reward_components=self._recovery_ledger.finalization_reward_components(
+                    group_id
                 ),
                 resolved_agent_name=resolved_agent_name,
                 attribution_key=attribution_key,

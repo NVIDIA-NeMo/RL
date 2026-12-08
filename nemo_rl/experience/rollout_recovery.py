@@ -1855,6 +1855,16 @@ class RolloutRecoveryLedger:
         self._require_sibling(record, generation_index)
         return record.gate_rollout_id(generation_index)
 
+    def finalization_reward_components(
+        self, group_id: str
+    ) -> tuple[dict[str, float] | None, ...]:
+        """Return detached reward components in sibling order without copying receipts."""
+        record = self._require_group(group_id)
+        return tuple(
+            copy.deepcopy(sibling.current_attempt.reward_components)
+            for sibling in record.siblings
+        )
+
     def finalization_routing(self, group_id: str) -> tuple[str | None, str | None]:
         """Return immutable agent/task attribution without copying sibling receipts."""
         record = self._require_group(group_id)

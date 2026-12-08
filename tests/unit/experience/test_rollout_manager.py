@@ -80,6 +80,7 @@ from nemo_rl.experience.rollout_manager import (
     _nemo_gym_task_indices,
 )
 from nemo_rl.experience.rollout_recovery import (
+    ROLLOUT_RECOVERY_SCHEMA_VERSION,
     PromptGroupPhase,
     RecoveryGranularity,
     RecoveryTargetLevel,
@@ -3977,7 +3978,7 @@ def _components_by_generation(monkeypatch, by_generation):
     return [{"generation_index": index} for index in range(len(by_generation))]
 
 
-@pytest.mark.parametrize("saved_schema", [8, 9])
+@pytest.mark.parametrize("saved_schema", [11, ROLLOUT_RECOVERY_SCHEMA_VERSION])
 def test_restored_sibling_reward_components_join_the_regenerated_siblings(
     monkeypatch, saved_schema
 ):
@@ -4011,9 +4012,8 @@ def test_restored_sibling_reward_components_join_the_regenerated_siblings(
         ),
     )
     state = ledger.state_dict()
-    if saved_schema == 8:
-        # Schema 8 has no reward_components field.
-        state["schema_version"] = 8
+    if saved_schema == 11:
+        state["schema_version"] = saved_schema
         for sibling in state["groups"][0]["siblings"]:
             for attempt in sibling["attempts"]:
                 del attempt["reward_components"]
@@ -4034,7 +4034,7 @@ def test_restored_sibling_reward_components_join_the_regenerated_siblings(
     )
     assert restored._impl.seen_generation_indices == [1]
     assert request.reward_components == (
-        None if saved_schema == 8 else sealed_components,
+        None if saved_schema == 11 else sealed_components,
         new_components,
     )
 
