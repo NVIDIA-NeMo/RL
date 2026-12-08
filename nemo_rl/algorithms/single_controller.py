@@ -3477,9 +3477,13 @@ class SingleControllerActor:
                                         await asyncio.to_thread(
                                             self._trainer.finish_inference
                                         )
-                        if not no_op_trainer and self._value_dedicated and (
-                            policy_logprobs_required
-                            or self._reference_logprobs_required
+                        if (
+                            not no_op_trainer
+                            and self._value_dedicated
+                            and (
+                                policy_logprobs_required
+                                or self._reference_logprobs_required
+                            )
                         ):
                             train_meta = await self._run_parallel_ppo_inference(
                                 train_meta,
@@ -5902,9 +5906,7 @@ class SingleControllerActor:
                 else None
             ),
         )
-        await self._ppo_worker_call(
-            self._value.finish_inference, **resident_kwargs
-        )
+        await self._ppo_worker_call(self._value.finish_inference, **resident_kwargs)
         return meta.with_fields([self._advantage_cfg.values_field])
 
     async def _stream_value_chunk(
