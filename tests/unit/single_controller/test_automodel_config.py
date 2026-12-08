@@ -71,7 +71,6 @@ def test_lookahead_supported(
         ("policy.generation.backend", "megatron"),
         ("policy.generation.colocated.enabled", True),
         ("policy.generation.vllm_cfg.async_engine", False),
-        ("policy.sequence_packing.enabled", True),
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.context_parallel_size", 2),
@@ -112,6 +111,25 @@ def test_megatron_unchanged(config):
     config["policy"]["automodel_cfg"]["enabled"] = False
     config["policy"]["sequence_packing"]["enabled"] = True
     _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_sequence_packing_supported(config, streaming):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    master = MasterConfig(**config)
+    validate_single_controller_config(master)
+    assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=2) == 1
+
+
+def test_sequence_packing_rejects_pipeline_parallelism(config):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    with pytest.raises(
+        ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
+    ):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
 @pytest.mark.parametrize(

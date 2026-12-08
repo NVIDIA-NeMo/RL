@@ -87,6 +87,7 @@ def _make_policy(
     logprob_chunk_size: int | None,
     precision: str = "bfloat16",
     torch_moe: bool = False,
+    packed: bool = False,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -127,9 +128,18 @@ def _make_policy(
         "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": "0",
     }
-    # Automodel SC rejects dynamic batching, so both paths use fixed microbatches.
+    # AutoModel SC does not support dynamic batching.
     config["dynamic_batching"]["enabled"] = False
     config["logprob_chunk_size"] = logprob_chunk_size
+    if packed:
+        config["train_global_batch_size"] = 8
+        config["make_sequence_length_divisible_by"] = 1
+        config["sequence_packing"] = {
+            "enabled": True,
+            "train_mb_tokens": 64,
+            "logprob_mb_tokens": 96,
+            "algorithm": "modified_first_fit_decreasing",
+        }
     tokenizer = get_tokenizer(config["tokenizer"])
     config["generation"] = configure_generation_config(config["generation"], tokenizer)
     policy = Policy(
@@ -206,12 +216,24 @@ def _run_sync(policy: Policy, data: BatchedDataDict) -> list[dict[str, Any]]:
     ]
 
 
-def _dispatch_batch(policy: Policy, data: BatchedDataDict) -> None:
+def _dispatch_batch(
+    policy: Policy, data: BatchedDataDict, *, uneven_packs: bool = False
+) -> None:
     worker_group = policy.worker_group
+    shards = policy._shard_for_train(data, data.size)
+    if uneven_packs:
+        assert sorted(shard.size for shard in shards) == [1, 3]
+        # Split the three-row rank's pack to exercise dummy participation on
+        # the other rank. The production planner balances pack counts.
+        for shard in shards:
+            if shard.size == 3:
+                shard.micro_batch_indices = [[(0, 1), (1, 3)]]
+                lengths = shard["input_lengths"]
+                shard.micro_batch_lengths = [[int(lengths[0]), int(lengths[1:].sum())]]
     worker_group.get_all_worker_results(
         worker_group.run_all_workers_sharded_data(
             "train_microbatch",
-            data=policy._shard_for_train(data, data.size),
+            data=shards,
             in_sharded_axes=["data_parallel"],
             replicate_on_axes=[
                 "context_parallel",
@@ -444,6 +466,80 @@ def test_partial_dispatch_matches_fp32_sync_train(tiny_fp32_model_path) -> None:
     _assert_step_metrics_match(sync_results, split_results, partial_dispatch=True)
     for expected, actual in zip(sync_weights, split_weights, strict=True):
         torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
+
+
+@pytest.mark.timeout(900)
+def test_packed_streaming_matches_full_batch(tiny_fp32_model_path) -> None:
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    data = _make_grpo_batch(8)
+    data["input_lengths"] = torch.tensor([56, 33, 12, 10, 58, 31, 11, 10])
+    data["attention_mask"] = (
+        torch.arange(SEQ_LEN)[None, :] < data["input_lengths"][:, None]
+    ).float()
+    data["token_mask"] = data["attention_mask"].clone()
+    data["token_mask"][:, :8] = 0
+    results = []
+    final_weights = []
+    for streaming in (False, True):
+        policy, cluster = _make_policy(
+            str(tiny_fp32_model_path),
+            f"automodel-packed-parity-{streaming}",
+            expert_parallel_size=1,
+            logprob_chunk_size=None,
+            packed=True,
+        )
+        try:
+            if not streaming:
+                _add_logprobs(policy, data)
+            worker_group = policy.worker_group
+            policy.prepare_for_training()
+            initial_weights = _local_weights(policy)
+            loss_fn = ClippedPGLossFn(
+                ClippedPGLossConfig(
+                    normalization="global_token_mean", force_on_policy_ratio=True
+                )
+            )
+            ray.get(
+                worker_group.run_all_workers_single_data(
+                    "begin_train_step_presharded", loss_fn=loss_fn
+                )
+            )
+            if streaming:
+                for offset in (0, 4):
+                    _dispatch_batch(
+                        policy, data.slice(offset, offset + 4), uneven_packs=True
+                    )
+            else:
+                _dispatch_batch(policy, data)
+            finished = ray.get(
+                worker_group.run_all_workers_single_data("finish_train_step_presharded")
+            )
+            results.append(
+                _aggregate_train_results(
+                    [r for r in finished if r["is_replica_leader"]]
+                )
+            )
+            final_weights.append(_local_weights(policy))
+        finally:
+            policy.shutdown()
+            cluster.shutdown()
+
+    full, streaming = results
+    assert full["grad_norm"].item() > 0
+    for key in ("loss", "grad_norm"):
+        torch.testing.assert_close(streaming[key], full[key], atol=2e-4, rtol=2e-2)
+    for initial, full_rank, streaming_rank in zip(
+        initial_weights, *final_weights, strict=True
+    ):
+        for name in initial:
+            torch.testing.assert_close(
+                streaming_rank[name] - initial[name],
+                full_rank[name] - initial[name],
+                atol=2e-6,
+                rtol=2e-2,
+                msg=f"Packed optimizer update differs for {name}",
+            )
 
 
 @pytest.mark.timeout(900)

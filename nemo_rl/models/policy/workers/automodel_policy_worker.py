@@ -133,6 +133,17 @@ def _validate_streaming_moe_aux_loss(gates: Iterable[Gate]) -> None:
         )
 
 
+def _validate_packed_moe_gates(gates: Iterable[Gate]) -> None:
+    for gate in gates:
+        if gate.aux_loss_coeff != 0 or gate.bias_update_factor > 0:
+            raise ValueError(
+                "AutoModel SC sequence packing requires zero MoE router auxiliary "
+                "loss and disabled expert bias updates. Packed and dummy "
+                "microbatches can contribute to router statistics independently "
+                "of the masked policy loss."
+            )
+
+
 @dataclass
 class _TrainStepState:
     """State owned by one SC optimizer step, independently of synchronous train."""
@@ -147,7 +158,7 @@ class _TrainStepState:
     dispatched: bool = False
     deferred_normalization: bool = False
     failed: bool = False
-    local_rows: int = 0
+    global_rows: int = 0
     num_chunks: int = 0
     all_mb_metrics: list[dict[str, Any]] = field(default_factory=list)
     metrics: Optional[dict[str, Any]] = None
@@ -728,6 +739,12 @@ class AutomodelPolicyWorkerImpl(
             module for module in self.model.modules() if isinstance(module, Gate)
         )
 
+    def validate_packed_moe_gates(self) -> None:
+        """Check the loaded routers before the initial rollout."""
+        _validate_packed_moe_gates(
+            module for module in self.model.modules() if isinstance(module, Gate)
+        )
+
     def _update_moe_gate_bias_if_supported(self) -> None:
         """Update the non-gradient MoE routing bias after the optimizer step."""
         update_moe_gate_bias = getattr(self.model, "update_moe_gate_bias", None)
@@ -1058,7 +1075,10 @@ class AutomodelPolicyWorkerImpl(
             raise RuntimeError("an SC step requires an optimizer and scheduler")
         batch_size = self.cfg["train_global_batch_size"] if gbs is None else gbs
         micro_batch_size = self.cfg["train_micro_batch_size"] if mbs is None else mbs
-        if (
+        if self.enable_seq_packing:
+            if batch_size <= 0 or batch_size % self.dp_size:
+                raise ValueError("Packed GBS must be positive and divisible by DP size")
+        elif (
             batch_size <= 0
             or micro_batch_size <= 0
             or batch_size % (self.dp_size * micro_batch_size) != 0
@@ -1108,29 +1128,48 @@ class AutomodelPolicyWorkerImpl(
             state.failed = True
             raise
 
-    def _train_microbatch_body(
-        self, state: _TrainStepState, data: BatchedDataDict[Any]
-    ) -> None:
-        """Run a dispatch, retaining numerator gradients for partial batches."""
-        sizes = torch.tensor([data.size, -data.size], device="cuda")
+    def _train_dispatch_rows(self, state: _TrainStepState, local_rows: int) -> int:
+        """Count rows in a dispatch and reject invalid rank participation."""
+        dp_group = self.dp_mesh.get_group()
+        if self.enable_seq_packing:
+            sizes = torch.tensor([local_rows, int(local_rows == 0)], device="cuda")
+            torch.distributed.all_reduce(sizes, group=dp_group)
+            global_rows, empty_ranks = sizes.tolist()
+            if empty_ranks or state.global_rows + global_rows > state.gbs:
+                raise ValueError(
+                    "AutoModel SC packing requires at least one sample on each rank "
+                    f"and at most {state.gbs} samples per step; received "
+                    f"{global_rows} samples across this dispatch with "
+                    f"{empty_ranks} empty DP ranks. Abort this step."
+                )
+            return global_rows
+
+        sizes = torch.tensor([local_rows, -local_rows], device="cuda")
         torch.distributed.all_reduce(
-            sizes, op=torch.distributed.ReduceOp.MIN, group=self.dp_mesh.get_group()
+            sizes, op=torch.distributed.ReduceOp.MIN, group=dp_group
         )
         minimum, negative_maximum = sizes.tolist()
-        local_gbs = state.gbs // self.dp_size
+        global_rows = minimum * self.dp_size
         if (
             minimum != -negative_maximum
             or minimum <= 0
             or minimum % state.mbs
-            or state.local_rows + minimum > local_gbs
+            or state.global_rows + global_rows > state.gbs
         ):
             raise ValueError(
                 f"AutoModel SC requires equal positive MBS-aligned rows on every DP rank, "
-                f"without exceeding {local_gbs} rows per step; "
+                f"without exceeding {state.gbs // self.dp_size} rows per step; "
                 f"received between {minimum} and {-negative_maximum}. Abort this step."
             )
+        return global_rows
+
+    def _train_microbatch_body(
+        self, state: _TrainStepState, data: BatchedDataDict[Any]
+    ) -> None:
+        """Run a dispatch, retaining numerator gradients for partial batches."""
+        global_rows = self._train_dispatch_rows(state, data.size)
         if not state.dispatched:
-            state.deferred_normalization = minimum < local_gbs
+            state.deferred_normalization = global_rows < state.gbs
             if state.deferred_normalization:
                 _validate_streaming_moe_aux_loss(gate for gate, _ in state.gates)
         state.dispatched = True
@@ -1168,7 +1207,7 @@ class AutomodelPolicyWorkerImpl(
                     state.loss_fn,
                     self.dp_mesh.get_group(),
                     batch_idx=0,
-                    batch_size=local_gbs,
+                    batch_size=data.size,
                 )
             global_valid_seqs = gb_result["global_valid_seqs"]
             global_valid_toks = gb_result["global_valid_toks"]
@@ -1214,7 +1253,7 @@ class AutomodelPolicyWorkerImpl(
                     dp_group=self.dp_mesh.get_group(),
                     dtype=self.dtype,
                 )
-            state.local_rows += minimum
+            state.global_rows += global_rows
             state.num_chunks += 1
 
     def _finalize_streaming_metrics(self, state: _TrainStepState) -> None:
@@ -1262,6 +1301,13 @@ class AutomodelPolicyWorkerImpl(
         if state is None or state.failed or state.num_chunks == 0:
             raise RuntimeError(
                 "finish requires a successfully completed dispatch and no failure"
+            )
+        if self.enable_seq_packing and state.global_rows != state.gbs:
+            state.failed = True
+            raise RuntimeError(
+                "AutoModel SC packing requires a complete train batch before "
+                f"the optimizer update; received {state.global_rows} of "
+                f"{state.gbs} samples. Abort this step."
             )
         if state.deferred_normalization:
             try:
