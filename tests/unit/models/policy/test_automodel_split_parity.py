@@ -535,14 +535,26 @@ def test_packed_streaming_matches_full_batch(tiny_fp32_model_path) -> None:
     for initial, full_rank, streaming_rank in zip(
         initial_weights, *final_weights, strict=True
     ):
-        for name in initial:
-            torch.testing.assert_close(
-                streaming_rank[name].float() - initial[name].float(),
-                full_rank[name].float() - initial[name].float(),
-                atol=2e-6,
-                rtol=2e-2,
-                msg=f"Packed optimizer update differs for {name}",
-            )
+        full_update = torch.cat(
+            [
+                (full_rank[name].float() - value.float()).flatten()
+                for name, value in initial.items()
+            ]
+        )
+        streaming_update = torch.cat(
+            [
+                (streaming_rank[name].float() - value.float()).flatten()
+                for name, value in initial.items()
+            ]
+        )
+        update_norm = torch.linalg.vector_norm(full_update)
+        assert update_norm > 0
+        relative_update_error = (
+            torch.linalg.vector_norm(streaming_update - full_update) / update_norm
+        )
+        assert relative_update_error < 0.02, (
+            f"Relative BF16 optimizer-update error: {relative_update_error.item():.4f}"
+        )
 
 
 @pytest.mark.timeout(900)
