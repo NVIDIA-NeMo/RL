@@ -26,12 +26,12 @@ sdpo:
   success_reward_threshold: 1.0      # all train tests must pass
   max_reprompt_len: 12288            # teacher prompt may include long error logs
   topk_logits_k: 20                  # paper Table 12 (Section 4 / LCBv6): K=20
-  teacher_regularization: "trust_region"  # paper §2.3/A.2 Eq.10: unregularized teacher diverges (Table 4; observed in run nttalvt9). Blends frozen-init logits into the distillation target.
+  teacher_regularization: "trust_region"  # paper §2.3 / A.2 Eq. 10: an unregularized teacher diverges (paper Table 4). Blends the frozen initial policy into the distillation target.
   teacher_mix_coef: 0.01             # paper Table 4: trust-region & EMA both use alpha=0.01 (alpha = weight of CURRENT policy in Eq.10); trust-region scores best there (50.6 vs EMA 49.3, frozen-ref 48.8, unregularized 36.1)
   remove_thinking_from_demo: true    # strip <think>...</think> from peer demos so {solution} slot stays content-only
   feedback_source: "combined"        # another successful rollout of the group, or the environment feedback when the group has none
-  log_sample_every_n_steps: 1        # dump one fail + one pass per step (stdout + W&B Table)
-  log_sample_max_chars: 8000         # raise for inspection so it doesn't trail behind env's 12K max_feedback_chars
+  log_sample_every_n_steps: 1        # print one failed and one successful rollout with its teacher prompt per step
+  log_sample_max_chars: 8000         # long enough to show a whole teacher prompt
 
 loss_fn:
   success_reward_threshold: 1.0

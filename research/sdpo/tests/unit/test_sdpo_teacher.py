@@ -256,7 +256,7 @@ def test_combined_mode_uses_env_feedback_only_without_a_solution():
 
 
 def test_env_feedback_mode_skips_successes():
-    """Regression: env_feedback mode only signals on failures."""
+    """env_feedback mode gives a teacher to failed rollouts only."""
     msg_logs = [
         _make_msg_log("solve this", "GOOD"),  # success
         _make_msg_log("solve this", "BAD", env_feedback="ERR"),  # failure
@@ -275,7 +275,7 @@ def test_env_feedback_mode_skips_successes():
     assert sdpo_mask.tolist() == [False, True]
 
 
-# ── align_teacher_topk: off-by-one regression ────────────────────────────────
+# ── align_teacher_topk: positions ────────────────────────────────────────────
 
 
 class _ChatMLStubTokenizer:
@@ -481,12 +481,10 @@ def test_align_teacher_topk_writes_at_predicting_logit_positions():
 
 
 def test_align_teacher_topk_first_response_token_signal_nonzero():
-    """Regression for the original bug: aligned_logits at the FIRST response
-    token's prediction position must NOT be zero.
+    """The position that predicts the first response token gets a teacher signal.
 
-    This is the position the loss includes via shifted_mask=1 but the previous
-    implementation left as zero (because it wrote at student_resp_pos rather
-    than student_resp_pos - 1)."""
+    The loss includes it through the shifted token mask, so it must be written
+    at student_resp_pos - 1, not at student_resp_pos."""
     K = 4
     student_seq_len = 6
     teacher_seq_len = 8
@@ -805,3 +803,46 @@ def test_trust_region_blends_the_reference_at_the_same_ids():
     teacher = torch.log_softmax(policy.teacher_logits, dim=-1)[0, 4, ids]
     reference = torch.log_softmax(policy.reference_logits, dim=-1)[0, 4, ids]
     assert torch.allclose(values[0, 2], 0.75 * reference + 0.25 * teacher, atol=1e-6)
+
+
+def test_print_teacher_samples_shows_the_prompt_the_teacher_gets(capsys):
+    from sdpo.algorithms.sdpo import _print_teacher_samples
+
+    tok = _ChatMLStubTokenizer()
+    tok.decode = lambda ids: "".join(chr(int(t)) for t in ids)
+    logs = [
+        _make_msg_log("What is 2+2?", "five", env_feedback="WRONG_ANSWER"),
+        _make_msg_log("What is 2+2?", "four"),
+    ]
+    rewards = torch.tensor([0.0, 1.0])
+    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+        message_logs=logs,
+        rewards=rewards,
+        num_generations=2,
+        tokenizer=tok,
+        success_reward_threshold=1.0,
+        feedback_source="combined",
+    )
+
+    _print_teacher_samples(
+        step=3,
+        message_logs=logs,
+        rewards=rewards,
+        success_threshold=1.0,
+        teacher_data=teacher_data,
+        sdpo_mask=sdpo_mask,
+        tokenizer=tok,
+        max_chars=2000,
+    )
+
+    out = capsys.readouterr().out
+    fail, passed = out.split("========== SDPO SAMPLE step=3 kind=pass")
+    assert "SDPO SAMPLE step=3 kind=fail idx=0 reward=0.00" in fail
+    assert "--- MODEL RESPONSE ---\nfive" in fail
+    assert "--- ENV FEEDBACK ---\nWRONG_ANSWER" in fail
+    # The failed rollout's teacher sees the other rollout's solution.
+    assert _teacher_prompt_text(teacher_data, 0) in fail
+    assert "four" in fail.split("--- TEACHER PROMPT ---")[1]
+    # The only success has no teacher.
+    assert "idx=1 reward=1.00" in passed
+    assert "<no teacher for this rollout>" in passed

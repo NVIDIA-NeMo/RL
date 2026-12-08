@@ -152,8 +152,9 @@ class SDPOConfig(TypedDict):
         str
     ]  # placeholders: {prompt}, {environment_output}
     combined_success_template: NotRequired[str]  # placeholders: {prompt}, {solution}
-    # Per-step env-feedback sample logging.
-    # 0 = never log samples; 1 = every step; N = every N steps.
+    # Print one failed and one successful rollout with its teacher prompt
+    # every N steps (0 = never; default 1), each text cut to
+    # log_sample_max_chars characters.
     log_sample_every_n_steps: NotRequired[int]
     log_sample_max_chars: NotRequired[int]
 
@@ -261,130 +262,50 @@ def _select_teacher_template(
     return None, {}
 
 
-def _render_teacher_prompt_for_logging(
-    msg_log: list,
-    tpl: Optional[str],
-    tpl_kwargs: dict[str, str],
-) -> str:
-    """Render the teacher template `build_sdpo_teacher_data` used, for logging."""
-    original_prompt = ""
-    for m in msg_log:
-        if m.get("role") == "user":
-            original_prompt = str(m.get("content", ""))
-            break
-
-    if tpl is None:
-        return "<no teacher signal for this sample>"
-    return tpl.format(prompt=original_prompt, **tpl_kwargs)
-
-
-def _truncate(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars] + f"\n...[truncated {len(text) - max_chars} chars]"
-
-
-def _log_env_feedback_sample(
+def _print_teacher_samples(
     *,
     step: int,
     message_logs: list,
     rewards: torch.Tensor,
     success_threshold: float,
-    num_generations: int,
-    feedback_source: str,
-    reprompt_template: str,
-    env_feedback_template: str,
-    combined_success_template: str,
+    teacher_data: BatchedDataDict[Any],
+    sdpo_mask: torch.Tensor,
+    tokenizer: TokenizerType,
     max_chars: int,
-    metrics: dict,
-    remove_thinking_from_demo: bool = False,
 ) -> None:
-    """Pick one fail + one pass sample and dump response/env-feedback/teacher-prompt.
+    """Print one failed and one successful rollout with its teacher prompt.
 
-    Writes a greppable block to stdout and (when wandb is available) attaches a
-    wandb.Table to ``metrics["sdpo/samples"]`` so the dump is browsable per step
-    in the W&B UI.
+    The teacher prompt is decoded from the teacher input itself, so it is
+    exactly what the teacher forward will see.
     """
-    B = len(message_logs)
-    fail_idx: Optional[int] = None
-    pass_idx: Optional[int] = None
-    for i in range(B):
-        r = rewards[i].item()
-        if r >= success_threshold and pass_idx is None:
-            pass_idx = i
-        elif r < success_threshold and fail_idx is None:
-            fail_idx = i
-        if pass_idx is not None and fail_idx is not None:
-            break
 
-    rows: list[list] = []
-    for kind, idx in [("fail", fail_idx), ("pass", pass_idx)]:
-        if idx is None:
+    def clip(text: str) -> str:
+        if len(text) <= max_chars:
+            return text
+        return text[:max_chars] + f"\n...[truncated {len(text) - max_chars} chars]"
+
+    solved = (rewards >= success_threshold).tolist()
+    for kind, wanted in (("fail", False), ("pass", True)):
+        if wanted not in solved:
             continue
-        msg_log = message_logs[idx]
-        reward = rewards[idx].item()
-        sample_failed = reward < success_threshold
-        response = _extract_last_assistant_content(msg_log)
-        env_feedback = _extract_environment_output(msg_log)
-
-        # Same demo and template choice as build_sdpo_teacher_data.
-        group_start = (idx // num_generations) * num_generations
-        success_indices = [
-            g
-            for g in range(num_generations)
-            if rewards[group_start + g].item() >= success_threshold
-        ]
-        peer_demo: Optional[str] = None
-        if feedback_source in ("peer_rollout", "combined"):
-            peer_demo = _find_peer_demo(
-                message_logs[group_start : group_start + num_generations],
-                success_indices,
-                idx - group_start,
-                remove_thinking_from_demo,
+        idx = solved.index(wanted)
+        if sdpo_mask[idx]:
+            # Prompt tokens precede the response tokens (token_mask == 1).
+            prompt_len = int(teacher_data["token_mask"][idx].argmax())
+            teacher_prompt = tokenizer.decode(
+                teacher_data["input_ids"][idx, :prompt_len]
             )
-        tpl, tpl_kwargs = _select_teacher_template(
-            sample_failed=sample_failed,
-            feedback_source=feedback_source,
-            reprompt_template=reprompt_template,
-            env_feedback_template=env_feedback_template,
-            combined_success_template=combined_success_template,
-            peer_demo=peer_demo,
-            env_feedback=env_feedback if sample_failed else None,
-        )
-        teacher_prompt = _render_teacher_prompt_for_logging(msg_log, tpl, tpl_kwargs)
-
-        resp_t = _truncate(response, max_chars)
-        fb_t = _truncate(env_feedback or "<no env feedback>", max_chars)
-        tp_t = _truncate(teacher_prompt, max_chars)
-
+        else:
+            teacher_prompt = "<no teacher for this rollout>"
+        env_feedback = _extract_environment_output(message_logs[idx])
         print(
-            f"\n========== SDPO SAMPLE step={step} kind={kind} idx={idx} reward={reward:.2f} ==========",
+            f"\n========== SDPO SAMPLE step={step} kind={kind} idx={idx} "
+            f"reward={rewards[idx].item():.2f} ==========\n"
+            f"--- MODEL RESPONSE ---\n{clip(_extract_last_assistant_content(message_logs[idx]))}\n"
+            f"--- ENV FEEDBACK ---\n{clip(env_feedback or '<no env feedback>')}\n"
+            f"--- TEACHER PROMPT ---\n{clip(teacher_prompt)}\n" + "=" * 70,
             flush=True,
         )
-        print(f"--- MODEL RESPONSE ---\n{resp_t}", flush=True)
-        print(f"--- ENV FEEDBACK ---\n{fb_t}", flush=True)
-        print(f"--- TEACHER PROMPT ---\n{tp_t}", flush=True)
-        print("=" * 70, flush=True)
-
-        rows.append([step, kind, reward, resp_t, fb_t, tp_t])
-
-    if rows:
-        try:
-            import wandb
-
-            metrics["sdpo/samples"] = wandb.Table(
-                columns=[
-                    "step",
-                    "kind",
-                    "reward",
-                    "response",
-                    "env_feedback",
-                    "teacher_prompt",
-                ],
-                data=rows,
-            )
-        except ImportError:
-            pass
 
 
 def _extract_environment_output(msg_log: list) -> Optional[str]:
@@ -1168,26 +1089,12 @@ def setup(
         "use_kl_in_reward": False,
     }
 
-    # grpo.setup reads everything by attribute (master_config.policy, .loss_fn,
-    # .grpo, ...) and calls master_config.model_dump(), so it needs a Pydantic
-    # model, not a dict. model_copy gives a MasterConfig carrying the original
-    # policy/env/data/logger/cluster/checkpointing plus the injected GRPO blocks.
-    # The grpo block must be a GRPOConfig model: since the main merge, grpo.setup
-    # reads it by attribute too (e.g. grpo_config.val_num_generations_per_prompt,
-    # grpo_config.adv_estimator.name) — model_copy(update=...) does NOT validate
-    # or coerce, so passing the raw stub dict crashes there. Constructing
-    # GRPOConfig also coerces the nested async_grpo/reward_*/adv_estimator dicts
-    # into their models and fills new-required fields from defaults. loss_fn must
-    # be a ClippedPGLossConfig model because grpo.setup reads
-    # loss_config.force_on_policy_ratio / ClippedPGLossFn(cfg).
-    # grpo.setup's complete attribute surface on master_config (grep-verified:
-    # `master_config\.[a-z_]+` over grpo.py) is: policy, loss_fn, env, data,
-    # grpo, logger, cluster, checkpointing, reward_penalties, data_plane,
-    # on_policy_distillation, telemetry. The
-    # SDPO MasterConfig carries the first eight; the last two are grpo-only
-    # fields with defaults, injected here so attribute access doesn't die on
-    # the duck-typed copy. If a future main merge adds another
-    # `master_config.<field>` read to grpo.setup, extend this update dict.
+    # grpo.setup reads the config by attribute, so the stubs must be the
+    # pydantic models it expects, not dicts (model_copy does not validate or
+    # coerce). reward_penalties, data_plane, on_policy_distillation and
+    # telemetry are GRPO-only fields that grpo.setup reads and the SDPO
+    # MasterConfig does not have; a new such field in grpo.setup must be added
+    # here.
     grpo_master_config = master_config.model_copy(
         update={
             "grpo": GRPOConfig(**grpo_config_stub),
@@ -1218,10 +1125,8 @@ def setup(
     # Replace the GRPO loss with the SDPO loss.
     loss_fn: LossFunction = SDPOLossFn(loss_config)
 
-    # Convert grpo save state to sdpo save state (same fields). GRPOSaveState
-    # is a dataclass since the main merge (was a TypedDict), so read by
-    # attribute; getattr keeps the old .get() default for val_reward, which
-    # the class comment says may be absent when no validation metrics exist.
+    # Convert the GRPO save state to the SDPO one (same fields). val_reward may
+    # be absent when no validation metrics exist.
     sdpo_save_state: SDPOSaveState = {
         "consumed_samples": grpo_save_state.consumed_samples,
         "current_step": grpo_save_state.current_step,
@@ -1377,9 +1282,9 @@ def sdpo_train(
         # does. Without this the engine keeps prompt KV entries computed with
         # earlier weights and reuses them after the next weight refit.
         policy_generation.finish_generation()
-        # validate() returns bare keys ("accuracy", "pass_k", ...) since the
-        # main merge; log them under the val: prefix that dashboards and
-        # checkpointing.metric_name ("val:accuracy") reference.
+        # validate() returns bare keys ("accuracy", "pass_k", ...); log them
+        # under the val: prefix that dashboards and checkpointing.metric_name
+        # ("val:accuracy") reference.
         logger.log_metrics(
             {f"val:{k}": v for k, v in val_metrics.items()}, step=total_steps
         )
@@ -1389,7 +1294,6 @@ def sdpo_train(
 
         for batch in dataloader:
             metrics: dict[str, Any] = {}
-            metrics_logging_data: dict[str, Any] = {}
 
             print(
                 f"\n{'=' * 25} Step {current_step + 1} {'=' * 25}",
@@ -1405,11 +1309,6 @@ def sdpo_train(
                     repeated_batch: BatchedDataDict[DatumSpec] = (
                         batch.repeat_interleave(num_generations)
                     )
-                    batched_flat, input_lengths = batched_message_log_to_flat_message(
-                        repeated_batch["message_log"],
-                        pad_value_dict={"token_ids": tokenizer.pad_token_id},
-                    )
-                    input_ids = batched_flat["token_ids"]
 
                 # ── Generate responses ───────────────────────────────────────
                 print(
@@ -1539,22 +1438,18 @@ def sdpo_train(
                     flush=True,
                 )
 
-                # ── Sample logging for format verification ─────────
+                # ── Print sample rollouts with their teacher prompts ──────────
                 log_every = sdpo_cfg.get("log_sample_every_n_steps", 1)
                 if log_every > 0 and ((total_steps + 1) % log_every == 0):
-                    _log_env_feedback_sample(
+                    _print_teacher_samples(
                         step=total_steps + 1,
                         message_logs=repeated_batch["message_log"],
                         rewards=rewards,
                         success_threshold=success_threshold,
-                        num_generations=num_generations,
-                        feedback_source=feedback_source,
-                        reprompt_template=reprompt_template,
-                        env_feedback_template=env_feedback_template,
-                        combined_success_template=combined_success_template,
+                        teacher_data=teacher_data,
+                        sdpo_mask=sdpo_mask,
+                        tokenizer=tokenizer,
                         max_chars=sdpo_cfg.get("log_sample_max_chars", 2000),
-                        metrics=metrics,
-                        remove_thinking_from_demo=remove_thinking,
                     )
 
                 train_data["sdpo_mask"] = sdpo_mask.float()
@@ -1669,11 +1564,10 @@ def sdpo_train(
                     # does. Without this the engine keeps prompt KV entries computed with
                     # earlier weights and reuses them after the next weight refit.
                     policy_generation.finish_generation()
-                    # validate() returns bare keys ("accuracy", "pass_k", ...)
-                    # since the main merge; keep val_metrics bare for the
-                    # checkpoint metric lookup below (it splits "val:accuracy"
-                    # and looks up "accuracy"), but log under the val: prefix
-                    # that dashboards reference.
+                    # validate() returns bare keys ("accuracy", "pass_k", ...).
+                    # Keep val_metrics bare for the checkpoint metric lookup
+                    # below (it splits "val:accuracy" and looks up "accuracy"),
+                    # but log under the val: prefix that dashboards reference.
                     metrics.update({f"val:{k}": v for k, v in val_metrics.items()})
 
                     # Update best val reward in save state
