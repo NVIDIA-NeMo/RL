@@ -205,6 +205,32 @@ def test_cross_node_tp_replicas_use_unified_placement_group():
     ]
 
 
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+def test_trtllm_generation_leaves_shared_gpu_metrics_to_training_workers(
+    tensor_parallel_size,
+):
+    """Its workers never sample GPU metrics; on shared GPUs it must not take the claim."""
+
+    class _Stop(Exception):
+        pass
+
+    with (
+        patch.object(trtllm_generation, "RayWorkerBuilder"),
+        patch.object(
+            trtllm_generation, "RayWorkerGroup", side_effect=_Stop
+        ) as worker_group,
+        patch.object(
+            TrtllmGeneration,
+            "_get_tied_worker_bundle_indices",
+            return_value=[(0, list(range(tensor_parallel_size)))],
+        ),
+        pytest.raises(_Stop),
+    ):
+        TrtllmGeneration(_Cluster(), _config(tensor_parallel_size=tensor_parallel_size))
+
+    assert worker_group.call_args.kwargs["nsys_gpu_metrics_on_shared_gpu"] is False
+
+
 @pytest.mark.asyncio
 async def test_generate_async_dispatches_round_robin_and_returns_leader_index():
     generation = _bare_generation(dp_size=2)
