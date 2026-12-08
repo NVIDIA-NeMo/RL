@@ -20,6 +20,8 @@ PROJECT_ROOT=$(realpath "$SCRIPT_DIR/../..")
 EXP_DIR="$SCRIPT_DIR/grpo_megatron_lora_async_single_controller"
 LOG_DIR="$EXP_DIR/logs"
 JSON_METRICS="$EXP_DIR/metrics.json"
+RUN_LOG="$EXP_DIR/run.log"
+PROBE_RUN_LOG="$EXP_DIR/refit_probe.log"
 export PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}"
 
 rm -rf "$EXP_DIR"
@@ -28,38 +30,63 @@ cd "$PROJECT_ROOT"
 
 # One batch of lookahead matches the legacy async test's trajectory-age limit.
 # The in-order sampler still delivers eight complete prompt groups per update.
-uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" --source="$PROJECT_ROOT/nemo_rl" \
-    examples/run_grpo_single_controller.py \
-    --config examples/configs/grpo_math_1B_megatron_single_controller.yaml \
-    policy.model_name=Qwen/Qwen2.5-0.5B \
-    policy.precision=bfloat16 \
-    policy.megatron_cfg.peft.enabled=true \
-    policy.megatron_cfg.peft.dim=32 \
-    policy.train_global_batch_size=32 \
-    policy.train_micro_batch_size=1 \
-    policy.logprob_batch_size=32 \
-    policy.generation.backend=vllm \
-    policy.generation.lora_refit_mode=merged \
-    policy.generation.colocated.enabled=false \
-    policy.generation.colocated.resources.gpus_per_node=1 \
-    policy.generation.colocated.resources.num_nodes=1 \
-    policy.generation.vllm_cfg.async_engine=true \
-    cluster.gpus_per_node=2 \
+COMMON_ARGS=(
+    --config examples/configs/grpo_math_1B_megatron_single_controller.yaml
+    policy.model_name=Qwen/Qwen2.5-0.5B
+    policy.precision=bfloat16
+    policy.megatron_cfg.peft.enabled=true
+    policy.megatron_cfg.peft.dim=32
+    policy.train_global_batch_size=32
+    policy.train_micro_batch_size=1
+    policy.logprob_batch_size=32
+    policy.generation.backend=vllm
+    policy.generation.lora_refit_mode=merged
+    policy.generation.colocated.enabled=false
+    policy.generation.colocated.resources.gpus_per_node=1
+    policy.generation.colocated.resources.num_nodes=1
+    policy.generation.vllm_cfg.async_engine=true
+    cluster.gpus_per_node=2
+    grpo.num_prompts_per_step=8
+    grpo.num_generations_per_prompt=4
+    data.shuffle=false
+    loss_fn.use_importance_sampling_correction=true
+    async_rl.sampler.name=in_order
+    async_rl.sampler.max_lookahead_versions=1
+    async_rl.min_groups_for_streaming_train=8
+    async_rl.max_inflight_prompts=16
+    async_rl.max_buffered_rollouts=16
+    checkpointing.enabled=false
+    logger.wandb_enabled=false
+)
+
+run_sc() {
+    local entrypoint=$1 log_file=$2
+    shift 2
+    uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" --source="$PROJECT_ROOT/nemo_rl" \
+        "$entrypoint" "${COMMON_ARGS[@]}" "$@" 2>&1 | tee "$log_file"
+}
+
+# The convergence recipe's warmup updates are too small to separate backend BF16
+# rounding from refit error. Use one larger update only for the freshness check.
+run_sc tests/functional/_sc_lora_refit_probe.py "$PROBE_RUN_LOG" \
+    grpo.max_num_steps=1 \
+    policy.megatron_cfg.optimizer.lr=0.0005 \
+    policy.megatron_cfg.scheduler.lr_warmup_iters=0 \
+    policy.generation.worker_extension_cls_fqn=tests.functional._sc_lora_refit_vllm.ScoringVllmWorker \
+    rollout_checkpointing.trace=true \
+    logger.log_dir="$EXP_DIR/refit_probe" \
+    "$@"
+
+if ! grep -Eq "^SC run complete: .*'lora_refit_probe_passed': True" "$PROBE_RUN_LOG"; then
+    echo "Missing successful Megatron LoRA refit probe result from this run" >&2
+    exit 1
+fi
+
+run_sc examples/run_grpo_single_controller.py "$RUN_LOG" \
     grpo.max_num_steps=3 \
-    grpo.num_prompts_per_step=8 \
-    grpo.num_generations_per_prompt=4 \
-    data.shuffle=false \
-    loss_fn.use_importance_sampling_correction=true \
-    async_rl.sampler.name=in_order \
-    async_rl.sampler.max_lookahead_versions=1 \
-    async_rl.min_groups_for_streaming_train=8 \
-    async_rl.max_inflight_prompts=16 \
-    async_rl.max_buffered_rollouts=16 \
-    checkpointing.enabled=false \
     logger.tensorboard_enabled=true \
-    logger.wandb_enabled=false \
     logger.log_dir="$LOG_DIR" \
-    "$@" 2>&1 | tee "$EXP_DIR/run.log"
+    "$@"
 
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
 

@@ -12,27 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in two-GPU regression for the first SingleController Megatron LoRA refit.
-
-Run from the repository root with two visible GPUs:
-    export PYTHONPATH="$PWD:${PYTHONPATH:-}"
-    uv run --locked -m tests.functional._sc_lora_refit_probe
-
-The trace records fixed-token scores before training, with the new weights
-withheld after the optimizer step, and after the ordinary merged refit.
-"""
+"""Fixed-token refit check for the two-GPU SingleController LoRA test."""
 
 import asyncio
 import math
-import sys
 import uuid
 from typing import Any
+from unittest.mock import patch
 
 import ray
 import torch
 
 from examples import run_grpo_single_controller
 from nemo_rl.algorithms.single_controller import SingleControllerActor
+from nemo_rl.algorithms.single_controller_utils import entrypoint_utils
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import (
@@ -60,14 +55,13 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
     async def _run_pumps(self) -> dict[str, Any]:
         self._probe_passed = False
         self._scoring_worker_id = None
-        assert self._rollout_trace.enabled, "The probe requires the rollout trace"
         result = await super()._run_pumps()
-        assert self._probe_passed, "Did not observe an optimizer step and merged refit"
-        return result
+        if not self._probe_passed:
+            raise AssertionError("No merged refit tracked a measurable LoRA update")
+        return {**result, "lora_refit_probe_passed": True}
 
     async def _rollout_pump(self) -> None:
-        # The inherited run path has completed the initial sync before either
-        # pump starts. Training cannot start before this pump supplies groups.
+        # The initial sync precedes the pumps, and training needs this pump's groups.
         tokenizer = get_tokenizer(self._master_config.policy["tokenizer"])
         prompt = tokenizer.encode(PROMPT, add_special_tokens=False)
         suffix = tokenizer.encode(SUFFIX, add_special_tokens=False)
@@ -111,7 +105,10 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
     async def _engine_scores(self, phase: str) -> torch.Tensor:
         request_id = f"sc-lora-{phase}-{uuid.uuid4().hex}"
         self._rollout_trace.emit(
-            "lora_probe_submit", phase=phase, request_id=request_id
+            "lora_probe_submit",
+            phase=phase,
+            request_id=request_id,
+            trainer_version=self._trainer_version,
         )
         worker_id, scores = await self._scoring_worker.score_fixed_suffix.remote(
             self._token_ids, suffix_start=self._suffix_start, request_id=request_id
@@ -131,23 +128,17 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
     async def _sync_weights(
         self, *, calibration_data: BatchedDataDict[Any] | None = None
     ) -> int:
-        if self._trainer_version == 0:
+        if self._trainer_version == 0 or self._probe_passed:
             return await super()._sync_weights(calibration_data=calibration_data)
 
-        assert self._trainer_version == self._train_steps == 1
-        assert not self._inflight_by_group_id, "Probe must not span an active rollout"
+        # Do not issue more old-policy rollouts while scoring the withheld control.
+        self._rollout_permitted.clear()
         withheld = await self._engine_scores("withheld")
         aborted = await super()._sync_weights(calibration_data=calibration_data)
-        # The inherited sync emitted weights_synced. No await has handed the
-        # event loop back to dispatch since that method reopened the gate.
-        self._rollout_permitted.clear()
-        try:
-            updated = await self._engine_scores("after_refit")
-            (actor_new,) = await asyncio.to_thread(self._actor_scores, repeats=1)
-            self._check_scores(actor_new=actor_new, withheld=withheld, updated=updated)
-            self._probe_passed = True
-        finally:
-            self._rollout_permitted.set()
+        updated = await self._engine_scores("after_refit")
+        (actor_new,) = await asyncio.to_thread(self._actor_scores, repeats=1)
+        self._check_scores(actor_new=actor_new, withheld=withheld, updated=updated)
+        self._probe_passed = True
         return aborted
 
     def _check_scores(
@@ -166,6 +157,7 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
         base_gap = _rms(self._engine_old - self._actor_old)
         self._rollout_trace.emit(
             "lora_probe_comparison",
+            trainer_version=self._trainer_version,
             actor_scores=actor_new.tolist(),
             actor_delta=signal,
             repeat_noise=self._noise,
@@ -185,37 +177,40 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
 
 
 def main() -> None:
-    if "--config" in sys.argv[1:]:
-        raise ValueError("The probe uses the standard Megatron SingleController config")
-    ACTOR_ENVIRONMENT_REGISTRY[SCORING_WORKER] = ACTOR_ENVIRONMENT_REGISTRY[
-        ASYNC_WORKER
-    ]
-    run_grpo_single_controller.SingleControllerActor = _RefitProbeController
-    sys.argv[1:1] = [
-        "policy.model_name=Qwen/Qwen2.5-0.5B",
-        "policy.precision=bfloat16",
-        "policy.megatron_cfg.peft.enabled=true",
-        "policy.megatron_cfg.peft.dim=32",
-        # A resolved signal after exactly one real update, despite BF16 rounding.
-        "policy.megatron_cfg.optimizer.lr=0.0005",
-        "policy.megatron_cfg.scheduler.lr_warmup_iters=0",
-        "policy.train_global_batch_size=32",
-        "policy.train_micro_batch_size=1",
-        "policy.logprob_batch_size=32",
-        "policy.generation.lora_refit_mode=merged",
-        "++policy.generation.vllm_cfg.enable_prefix_caching=false",
-        "policy.generation.vllm_cfg.logprobs_mode=raw_logprobs",
-        f"policy.generation.worker_extension_cls_fqn={SCORING_WORKER}",
-        "cluster.gpus_per_node=2",
-        "grpo.num_prompts_per_step=8",
-        "grpo.num_generations_per_prompt=4",
-        "grpo.max_num_steps=1",
-        "data.shuffle=false",
-        "async_rl.sampler.max_lookahead_versions=0",
-        "rollout_checkpointing.trace=true",
-        "logger.log_dir=logs/sc-lora-refit-probe",
-    ]
-    run_grpo_single_controller.main()
+    load_config = entrypoint_utils._load_config
+
+    def load_probe_config(
+        config_path: str, overrides: list[str], *, simulator: SimulatorConfig | None
+    ) -> MasterConfig:
+        config = load_config(config_path, overrides, simulator=simulator)
+        megatron = config.policy.get("megatron_cfg")
+        peft = megatron.get("peft") if megatron and megatron["enabled"] else None
+        if not peft or not peft["enabled"]:
+            raise ValueError(
+                "The refit probe requires policy.megatron_cfg.peft.enabled=true"
+            )
+        generation = config.policy["generation"]
+        if (
+            generation is None
+            or generation["backend"] != "vllm"
+            or generation.get("lora_refit_mode") != "merged"
+            or not generation["vllm_cfg"]["async_engine"]
+            or generation.get("worker_extension_cls_fqn") != SCORING_WORKER
+        ):
+            raise ValueError(
+                "The refit probe requires async vLLM with merged refit and the scoring worker"
+            )
+        return config
+
+    with (
+        patch.object(entrypoint_utils, "SingleControllerActor", _RefitProbeController),
+        patch.object(entrypoint_utils, "_load_config", load_probe_config),
+        patch.dict(
+            ACTOR_ENVIRONMENT_REGISTRY,
+            {SCORING_WORKER: ACTOR_ENVIRONMENT_REGISTRY[ASYNC_WORKER]},
+        ),
+    ):
+        run_grpo_single_controller.main()
 
 
 if __name__ == "__main__":

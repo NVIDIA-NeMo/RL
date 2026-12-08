@@ -30,9 +30,14 @@ class ScoringVllmWorker(VllmAsyncGenerationWorkerImpl):
         self, token_ids: list[int], *, suffix_start: int, request_id: str
     ) -> tuple[str, list[float]]:
         """Score supplied tokens through prefill, ignoring the one decoded token."""
-        if self.llm is None or self.cfg["vllm_cfg"]["enable_prefix_caching"]:
-            raise RuntimeError("Scoring requires a live engine with prefix caching off")
-        params = self.SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=0)
+        if self.llm is None:
+            raise RuntimeError("Scoring requires a live engine")
+        params = self.SamplingParams(
+            temperature=0.0,
+            max_tokens=1,
+            prompt_logprobs=0,
+            skip_reading_prefix_cache=True,
+        )
         result = None
         async with (
             asyncio.timeout(120),
