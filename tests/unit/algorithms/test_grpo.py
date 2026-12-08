@@ -6677,15 +6677,39 @@ def test_training_stops_at_validation_threshold(mock_grpo_components, train_func
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
-def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
-    """A val_at_start result meeting the threshold stops before any training."""
+@pytest.mark.parametrize(
+    ("restored_step", "val_at_resume", "should_validate"),
+    [
+        pytest.param(0, None, True, id="fresh"),
+        pytest.param(2, True, True, id="resume-enabled"),
+        pytest.param(2, False, False, id="resume-disabled"),
+        pytest.param(2, None, False, id="resume-omitted"),
+    ],
+)
+def test_training_stops_at_initial_validation(
+    mock_grpo_components, train_func, restored_step, val_at_resume, should_validate
+):
+    """Initial validation can stop training before the next optimizer step."""
     master_config = mock_grpo_components["master_config"]
-    master_config.grpo.max_num_steps = 5
-    master_config.grpo.val_period = 2
+    master_config.grpo.max_num_steps = restored_step + 1
+    master_config.grpo.val_period = 0
     master_config.grpo.val_at_start = True
+    if val_at_resume is not None:
+        master_config.grpo.val_at_resume = val_at_resume
     master_config.grpo.stop_at_validation_metric = "accuracy"
     master_config.grpo.stop_at_validation_threshold = 0.5
     master_config.grpo.val_at_end = False
+    save_state = _get_grpo_save_state(
+        {
+            "current_step": restored_step,
+            "total_steps": restored_step,
+            "consumed_samples": restored_step,
+        }
+    )
+    policy = mock_grpo_components["policy"]
+    logger = mock_grpo_components["logger"]
+    val_metrics = {"accuracy": 0.75}
+    val_timings = {"validation": 0.1}
     mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
     mock_rollout_metrics = {
         "mean_gen_tokens_per_sample": 10.0,
@@ -6694,6 +6718,8 @@ def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
     }
 
     with ExitStack() as stack:
+        # Memory snapshots query Ray even when rollouts and training are mocked.
+        stack.enter_context(patch("nemo_rl.algorithms.grpo.MemoryTracker"))
         validate_target = _enter_stop_test_mocks(
             stack,
             train_func,
@@ -6703,10 +6729,10 @@ def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
             mock_rollout_metrics,
         )
         mock_validate = stack.enter_context(
-            patch(validate_target, return_value=({"accuracy": 0.75}, {}))
+            patch(validate_target, return_value=(val_metrics, val_timings))
         )
         train_func(
-            mock_grpo_components["policy"],
+            policy,
             _mock_policy_generation(),
             mock_grpo_components["train_dataloader"],
             mock_grpo_components["val_dataloader"],
@@ -6714,15 +6740,29 @@ def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
             mock_grpo_components["loss_fn"],
             mock_grpo_components["task_to_env"],
             mock_grpo_components["val_task_to_env"],
-            mock_grpo_components["logger"],
+            logger,
             mock_grpo_components["checkpointer"],
-            _initial_grpo_save_state(),
+            save_state,
             master_config,
         )
 
-    # The initial validation already meets the threshold, so training exits
-    # before the periodic step-2/step-4 validations ever run.
-    assert [call.kwargs["step"] for call in mock_validate.call_args_list] == [0]
+    validation_logs = [
+        (call.kwargs["prefix"], *call.args)
+        for call in logger.log_metrics.call_args_list
+        if call.kwargs.get("prefix") in {"validation", "timing/validation"}
+    ]
+    if should_validate:
+        mock_validate.assert_called_once()
+        assert mock_validate.call_args.kwargs["step"] == restored_step
+        assert validation_logs == [
+            ("validation", val_metrics, restored_step),
+            ("timing/validation", val_timings, restored_step),
+        ]
+        policy.train.assert_not_called()
+    else:
+        mock_validate.assert_not_called()
+        assert not validation_logs
+        policy.train.assert_called_once()
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
