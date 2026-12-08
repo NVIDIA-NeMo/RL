@@ -1087,6 +1087,8 @@ class MegatronPolicyWorkerImpl(
         # and the version the next train() computes its forward/backward at (None: current).
         self._version_snapshots: Optional[VersionSnapshots] = None
         self._version_point: Optional[int] = None
+        # Seconds spent swapping version-point weights in train(), reported per call.
+        self._version_point_swap_s = 0.0
         log_gpu_memory_diagnostics(
             label="after_model_setup", worker_type="MegatronPolicyWorker"
         )
@@ -1759,6 +1761,9 @@ class MegatronPolicyWorkerImpl(
             mb_metrics, enabled=reduce_loss_across_cp
         )
 
+        if self._version_point_swap_s:
+            mb_metrics["version_point_swap_s"] = [self._version_point_swap_s]
+            self._version_point_swap_s = 0.0
         metrics = {
             "global_loss": global_loss.cpu(),
             "rank": torch.distributed.get_rank(),
@@ -5575,12 +5580,22 @@ class MegatronPolicyWorkerImpl(
             yield
             return
         assert self._version_snapshots is not None
+        snapshots = self._version_snapshots
+        start = time.perf_counter()
         self._drain_param_gather()
-        with self._version_snapshots.swapped_in(self._version_point):
-            try:
-                yield
-            finally:
-                self._drain_param_gather()
+        entered = None
+        try:
+            with snapshots.swapped_in(self._version_point):
+                entered = time.perf_counter()
+                self._version_point_swap_s += entered - start
+                try:
+                    yield
+                finally:
+                    self._drain_param_gather()
+                    entered = time.perf_counter()
+        finally:
+            if entered is not None:
+                self._version_point_swap_s += time.perf_counter() - entered
 
     def save_version_snapshots(self, path: str) -> None:
         """Save this rank's snapshots into a checkpoint (one file per version)."""

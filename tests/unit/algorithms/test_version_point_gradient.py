@@ -82,6 +82,7 @@ def _fake_worker(Worker, snapshots, rank=0):
         rank=rank,
         _version_snapshots=snapshots,
         _version_point=None,
+        _version_point_swap_s=0.0,
         _drain_param_gather=lambda: None,
     )
     fake.has_version_weights = lambda v: Worker.has_version_weights(fake, v)
@@ -132,6 +133,8 @@ def test_scope_swaps_in_the_snapshot_and_restores_bitwise(dtype, Worker):
         with Worker._version_point_scope(fake, enabled=True):
             raise RuntimeError("boom")
     assert _bits_equal(flat, theta_t)
+
+    assert fake._version_point_swap_s > 0
 
     # Disabled (eval) scope: no swap.
     with Worker._version_point_scope(fake, enabled=False):
