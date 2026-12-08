@@ -72,10 +72,15 @@ from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.core.quantization.utils import load_quantization_recipe
 from megatron.core.rerun_state_machine import RerunMode, get_rerun_state_machine
 from megatron.core.transformer import MegatronModule
-from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
+from megatron.core.transformer.attention import Attention
+from megatron.core.transformer.enums import (
+    AttnBackend,
+    AttnMaskType,
+    InferenceCudaGraphScope,
+)
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, unwrap_model
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.distributed.model_utils import patch_gpt_model_forward_for_linear_ce_fusion
@@ -2530,6 +2535,65 @@ def build_inference_model(
     return inference_model
 
 
+def _get_language_model(model_module: Any) -> Any:
+    """Return the GPT language model inside an unwrapped model chunk.
+
+    A text model is its own language model; VLMs nest it under
+    ``.language_model``, ``.thinker.language_model`` or
+    ``.llava_model.language_model``.
+    """
+    # Handle VLM models
+    if hasattr(model_module, "thinker"):
+        model_module = model_module.thinker
+    # NemotronVLModel / NemotronOmniModel wrap the GPT under
+    # `.llava_model.language_model`; unwrap that layer first.
+    if getattr(model_module, "llava_model", None) is not None and hasattr(
+        model_module.llava_model, "language_model"
+    ):
+        model_module = model_module.llava_model
+    if hasattr(model_module, "language_model"):
+        model_module = model_module.language_model
+    return model_module
+
+
+def _check_attention_is_causal_without_mask(model: list[MegatronModule]) -> None:
+    """Reject a model whose attention reads the dense causal mask.
+
+    With ``megatron_cfg.skip_dense_causal_attention_mask`` an unpacked
+    batch reaches the model with ``attention_mask=None``. An attention layer of
+    the ``causal`` mask type masks future tokens without it; any other type
+    (``padding``, ``arbitrary``, ``no_mask``, ...) reads the mask and would
+    attend to future tokens. Checks the language model and an attached draft
+    model, which receive the mask; a vision encoder does not.
+    """
+    offending = []
+    for chunk in model:
+        chunk = unwrap_model(chunk)
+        roots = [("", _get_language_model(chunk))]
+        draft_model = getattr(chunk, "draft_model", None)
+        if draft_model is not None:
+            roots.append(("draft_model.", draft_model))
+        seen = set()
+        for prefix, root in roots:
+            for name, module in root.named_modules():
+                if id(module) in seen:
+                    continue
+                seen.add(id(module))
+                if (
+                    isinstance(module, Attention)
+                    and module.attn_mask_type != AttnMaskType.causal
+                ):
+                    offending.append(f"{prefix}{name} ({module.attn_mask_type.name})")
+    if offending:
+        raise ValueError(
+            "megatron_cfg.skip_dense_causal_attention_mask=true requires "
+            "every attention layer that receives the attention mask to use the "
+            "causal mask type, which masks future tokens without the mask. These "
+            f"layers read the mask: {', '.join(offending)}. Set it to false for "
+            "this model."
+        )
+
+
 def setup_model_and_optimizer(
     policy_cfg: PolicyConfig,
     megatron_cfg: ConfigContainer,
@@ -2636,19 +2700,7 @@ def setup_model_and_optimizer(
                 # Handle both wrapped (Float16Module) and unwrapped models
                 if isinstance(model_module, Float16Module):
                     model_module = model_module.module
-                # Handle VLM models
-                if hasattr(model_module, "thinker"):
-                    model_module = model_module.thinker
-                # NemotronVLModel / NemotronOmniModel wrap the GPT under
-                # `.llava_model.language_model`; unwrap that layer first so the
-                # generic `.language_model.decoder.layers` walk below finds the
-                # MoE router.
-                if getattr(model_module, "llava_model", None) is not None and hasattr(
-                    model_module.llava_model, "language_model"
-                ):
-                    model_module = model_module.llava_model
-                if hasattr(model_module, "language_model"):
-                    model_module = model_module.language_model
+                model_module = _get_language_model(model_module)
                 for layer in model_module.decoder.layers:
                     if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
                         layer.mlp.router.weight.requires_grad = False
@@ -2809,6 +2861,8 @@ def setup_model_and_optimizer(
         pg_collection=pg_collection,
         wrap_with_ddp=load_optimizer,
     )
+    if policy_cfg["megatron_cfg"].get("skip_dense_causal_attention_mask"):
+        _check_attention_is_causal_without_mask(model)
 
     if load_optimizer:
         optimizer, scheduler = setup_optimizer(

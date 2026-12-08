@@ -376,6 +376,34 @@ class TestProcessMicrobatch:
         # Verify get_ltor_masks_and_position_ids was called
         mock_get_masks.assert_called_once()
 
+    @pytest.mark.parametrize("skip_dense_causal_attention_mask", [False, True])
+    def test_process_microbatch_skip_dense_causal_attention_mask(
+        self, skip_dense_causal_attention_mask
+    ):
+        """Without packing, the flag drops only the dense causal mask."""
+        from nemo_rl.models.megatron.data import process_microbatch
+
+        input_ids = torch.tensor([[1, 2, 3, 4, 0, 0], [5, 6, 7, 8, 9, 10]])
+        result = process_microbatch(
+            {"input_ids": input_ids},
+            pack_sequences=False,
+            straggler_timer=MagicMock(),
+            skip_dense_causal_attention_mask=skip_dense_causal_attention_mask,
+        )
+
+        assert torch.equal(result.input_ids, input_ids)
+        assert torch.equal(
+            result.position_ids, torch.arange(6).unsqueeze(0).expand(2, -1)
+        )
+        if skip_dense_causal_attention_mask:
+            assert result.attention_mask is None
+        else:
+            # True marks a masked position: every future token.
+            assert torch.equal(
+                result.attention_mask,
+                torch.ones(1, 1, 6, 6, dtype=torch.bool).triu(diagonal=1),
+            )
+
     def test_process_microbatch_pads_dense_mxfp8_tokens(self):
         """Dense MXFP8 batches pad all sequence tensors to a 32-token boundary."""
         from nemo_rl.models.megatron import data as megatron_data
@@ -1947,6 +1975,55 @@ class TestGetMicrobatchIterator:
         assert (
             mock_make_iterator.call_args.kwargs["create_packed_seq_padding_mask"]
             is True
+        )
+
+    @pytest.mark.parametrize(
+        ("skip_dense_causal_attention_mask", "expected"),
+        [(None, False), (False, False), (True, True)],
+        ids=["unset", "false", "true"],
+    )
+    @patch("nemo_rl.models.megatron.data.get_and_validate_seqlen")
+    @patch("nemo_rl.models.megatron.data.make_processed_microbatch_iterator")
+    def test_get_microbatch_iterator_forwards_skip_dense_causal_attention_mask(
+        self,
+        mock_make_iterator,
+        mock_get_and_validate_seqlen,
+        skip_dense_causal_attention_mask,
+        expected,
+    ):
+        from nemo_rl.models.megatron.data import get_microbatch_iterator
+
+        mock_get_and_validate_seqlen.return_value = (1, 8)
+        mock_make_iterator.return_value = iter([])
+        mock_data = MagicMock()
+        mock_data.make_microbatch_iterator.return_value = iter([])
+        mock_data.size = 2
+        megatron_cfg = {
+            "tensor_model_parallel_size": 1,
+            "sequence_parallel": False,
+            "context_parallel_size": 1,
+            "fp8_cfg": {"enabled": False},
+        }
+        if skip_dense_causal_attention_mask is not None:
+            megatron_cfg["skip_dense_causal_attention_mask"] = (
+                skip_dense_causal_attention_mask
+            )
+
+        get_microbatch_iterator(
+            data=mock_data,
+            cfg={
+                "dynamic_batching": {"enabled": False},
+                "sequence_packing": {"enabled": False},
+                "megatron_cfg": megatron_cfg,
+                "make_sequence_length_divisible_by": 1,
+            },
+            mbs=1,
+            straggler_timer=MagicMock(),
+        )
+
+        assert (
+            mock_make_iterator.call_args.kwargs["skip_dense_causal_attention_mask"]
+            is expected
         )
 
     @patch("nemo_rl.models.megatron.data.get_and_validate_seqlen")

@@ -4738,6 +4738,81 @@ class TestHandleModelImport:
         mock_ps.destroy_model_parallel.assert_not_called()
 
 
+def _attention_stack(*mask_types: str) -> torch.nn.Module:
+    """Build a module tree with one attention layer per mask type name."""
+    # Megatron is optional outside the mcore test lane.
+    from megatron.core.transformer.attention import SelfAttention
+    from megatron.core.transformer.enums import AttnMaskType
+
+    class _MaskTypeOnlyAttention(SelfAttention):
+        # The check reads only the mask type; skip Megatron's constructor.
+        def __init__(self, attn_mask_type: AttnMaskType) -> None:
+            torch.nn.Module.__init__(self)
+            self.attn_mask_type = attn_mask_type
+
+    stack = torch.nn.Module()
+    stack.decoder = torch.nn.Module()
+    stack.decoder.layers = torch.nn.ModuleList()
+    for mask_type in mask_types:
+        layer = torch.nn.Module()
+        layer.self_attention = _MaskTypeOnlyAttention(AttnMaskType[mask_type])
+        stack.decoder.layers.append(layer)
+    return stack
+
+
+@pytest.mark.mcore
+class TestCheckAttentionIsCausalWithoutMask:
+    """Tests for _check_attention_is_causal_without_mask."""
+
+    def test_accepts_causal_language_model_beside_non_causal_vision_encoder(self):
+        from nemo_rl.models.megatron.setup import (
+            _check_attention_is_causal_without_mask,
+        )
+
+        chunk = torch.nn.Module()
+        chunk.language_model = _attention_stack("causal", "causal")
+        # A vision encoder never receives the language model's attention mask.
+        chunk.vision_model = _attention_stack("no_mask")
+
+        _check_attention_is_causal_without_mask([chunk])
+
+    @pytest.mark.parametrize("mask_type", ["padding", "arbitrary", "no_mask"])
+    def test_rejects_language_model_layer_that_reads_the_mask(self, mask_type):
+        from nemo_rl.models.megatron.setup import (
+            _check_attention_is_causal_without_mask,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=rf"layers read the mask: decoder\.layers\.1\.self_attention "
+            rf"\({mask_type}\)\.",
+        ):
+            _check_attention_is_causal_without_mask(
+                [_attention_stack("causal", mask_type)]
+            )
+
+    @pytest.mark.parametrize("owner", ["gpt", "vlm"])
+    def test_rejects_draft_model_layer_that_reads_the_mask(self, owner):
+        from nemo_rl.models.megatron.setup import (
+            _check_attention_is_causal_without_mask,
+        )
+
+        if owner == "gpt":
+            # The draft is a submodule of the language model itself.
+            chunk = _attention_stack("causal")
+        else:
+            chunk = torch.nn.Module()
+            chunk.language_model = _attention_stack("causal")
+        chunk.draft_model = _attention_stack("arbitrary")
+
+        with pytest.raises(ValueError) as exc_info:
+            _check_attention_is_causal_without_mask([chunk])
+
+        message = str(exc_info.value)
+        assert message.count("draft_model.decoder.layers.0.self_attention") == 1
+        assert "draft_model.decoder.layers.0.self_attention (arbitrary)" in message
+
+
 @pytest.mark.mcore
 class TestSetupModelAndOptimizer:
     """Tests for setup_model_and_optimizer function."""
@@ -4824,6 +4899,68 @@ class TestSetupModelAndOptimizer:
         assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+    @pytest.mark.parametrize("skip_dense_causal_attention_mask", [False, True])
+    @patch("nemo_rl.models.megatron.setup._check_attention_is_causal_without_mask")
+    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
+    @patch("nemo_rl.models.megatron.setup.GlobalState")
+    @patch("nemo_rl.models.megatron.setup.initialize_megatron")
+    @patch("nemo_rl.models.megatron.setup.set_jit_fusion_options")
+    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
+    @patch("nemo_rl.models.megatron.setup.build_tokenizer")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.checkpoint_exists")
+    @patch("torch.distributed.all_reduce")
+    @patch("torch.distributed.barrier")
+    @patch("torch.tensor")
+    def test_setup_checks_attention_when_skipping_dense_causal_mask(
+        self,
+        mock_tensor,
+        mock_barrier,
+        mock_all_reduce,
+        mock_checkpoint_exists,
+        mock_get_model,
+        mock_build_tokenizer,
+        mock_init_ckpt_context,
+        mock_set_jit,
+        mock_init_megatron,
+        mock_global_state,
+        mock_pg_collection,
+        mock_check_attention,
+        skip_dense_causal_attention_mask,
+    ):
+        from nemo_rl.models.megatron.setup import setup_model_and_optimizer
+
+        mock_global_state.return_value.start_time = 0.0
+        mock_megatron_cfg = MagicMock()
+        mock_megatron_cfg.ft = None
+        mock_megatron_cfg.model.vocab_size = 32000
+        mock_megatron_cfg.model.make_vocab_size_divisible_by = 128
+        mock_megatron_cfg.model.tensor_model_parallel_size = 1
+        mock_megatron_cfg.checkpoint.load = None
+        mock_megatron_cfg.checkpoint.pretrained_checkpoint = None
+        mock_model = [MagicMock()]
+        mock_get_model.return_value = mock_model
+        mock_tensor.return_value.item.return_value = 0.0
+        mock_checkpoint_exists.return_value = False
+
+        setup_model_and_optimizer(
+            policy_cfg={
+                "megatron_cfg": {
+                    "freeze_moe_router": False,
+                    "skip_dense_causal_attention_mask": (
+                        skip_dense_causal_attention_mask
+                    ),
+                }
+            },
+            megatron_cfg=mock_megatron_cfg,
+            load_optimizer=False,
+        )
+
+        if skip_dense_causal_attention_mask:
+            mock_check_attention.assert_called_once_with(mock_model)
+        else:
+            mock_check_attention.assert_not_called()
 
 
 @pytest.mark.mcore

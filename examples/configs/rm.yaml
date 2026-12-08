@@ -93,6 +93,9 @@ policy:
       parallel_read_threads: 4  # threads per rank reading torch_dist checkpoints; 1 = off
     force_reconvert_from_hf: False # Set to True to force reconvert of the model from Hugging Face
     empty_unused_memory_level: 1
+    # Pass attention_mask=None for batches without sequence packing instead of the dense
+    # [1, 1, S, S] causal mask; requires every attention layer to use the causal mask type.
+    skip_dense_causal_attention_mask: false
     # Megatron-style manual GC: disable automatic Python GC and collect on every rank
     # together every manual_gc_interval optimizer steps (a positive integer).
     manual_gc: false
