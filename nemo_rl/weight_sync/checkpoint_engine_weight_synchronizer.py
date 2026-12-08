@@ -244,6 +244,16 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
         bucket_size_bytes = self._resolve_bucket_size_bytes()
         engine_kwargs = cfg["engine_kwargs"][backend]
 
+        generation_init_engine_refs = (
+            self._generation.init_checkpoint_engines(
+                backend, bucket_size_bytes, engine_kwargs
+            )
+            if self._is_sglang()
+            else self._run_generation(
+                "init_checkpoint_engine",
+                (backend, bucket_size_bytes, engine_kwargs),
+            )
+        )
         ray.get(
             self._run_policy(
                 "init_checkpoint_engine",
@@ -251,10 +261,7 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
                 bucket_size_bytes=bucket_size_bytes,
                 engine_kwargs=engine_kwargs,
             )
-            + self._run_generation(
-                "init_checkpoint_engine",
-                (backend, bucket_size_bytes, engine_kwargs),
-            )
+            + generation_init_engine_refs
         )
 
         policy_prepare_refs = self._run_policy("prepare_checkpoint_engine")
@@ -393,15 +400,11 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
             try:
                 transfer_started = True
                 self._transfer(kv_scales)
-            except BaseException:
-                # Close the session without masking the transfer error.
-                try:
-                    self._generation.end_weight_update()
-                except Exception as end_exc:
-                    print(
-                        "[SGLang refit] end_weight_update also failed after a "
-                        f"failed transfer (suppressed): {end_exc!r}"
-                    )
+            except BaseException as exc:
+                # A failed sender can leave a receiver blocked in the worker.
+                # end_weight_update() queues behind it on the same actor, so do
+                # not call it; latch terminal and let the job restart.
+                self._set_terminal(exc)
                 raise
             # A transfer that moved bytes but never finalized kernel layouts is
             # as unusable as a failed transfer: end must succeed too.

@@ -65,9 +65,9 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
-# Bound on the best-effort graceful shutdown during cohort rollback when no
-# health monitor exists to supply its configured per-RPC timeout.
-_ROLLBACK_GRACEFUL_SHUTDOWN_TIMEOUT_S = 30.0
+# Bound on the best-effort graceful shutdown of SGLang engines during teardown
+# when no health monitor exists to supply its configured per-RPC timeout.
+_ENGINE_SHUTDOWN_TIMEOUT_S = 30.0
 
 
 class SGLangGeneration(GenerationInterface):
@@ -246,15 +246,32 @@ class SGLangGeneration(GenerationInterface):
                 "engine to fit on one node."
             )
 
-        refs = []
-        for engine, rollout_rank_start in zip(
-            self.engines, self.engine_gpu_offsets, strict=True
-        ):
-            args = method_args
-            if checkpoint_method == "init_checkpoint_engine":
-                args = (*method_args, rollout_rank_start)
-            refs.append(getattr(engine, checkpoint_method).remote(*args))
-        return refs
+        return [
+            getattr(engine, checkpoint_method).remote(*method_args)
+            for engine in self.engines
+        ]
+
+    def init_checkpoint_engines(
+        self,
+        backend: str,
+        bucket_size_bytes: int,
+        engine_kwargs: dict[str, Any],
+    ) -> list[ray.ObjectRef]:
+        """Initialize checkpoint-engine receivers on every logical SGLang engine."""
+        if self.nodes_per_engine != 1:
+            raise NotImplementedError(
+                "SGLang checkpoint-engine refit currently requires each logical "
+                "engine to fit on one node."
+            )
+
+        return [
+            engine.init_checkpoint_engine.remote(
+                backend, bucket_size_bytes, engine_kwargs, rollout_rank_start
+            )
+            for engine, rollout_rank_start in zip(
+                self.engines, self.engine_gpu_offsets, strict=True
+            )
+        ]
 
     def init_checkpoint_engine_process_groups(
         self,
@@ -507,14 +524,9 @@ class SGLangGeneration(GenerationInterface):
         the graceful step; that is expected and tolerated. Actor kill failure
         propagates because the cohort cannot then be considered rolled back.
         """
-        graceful_timeout = (
-            self._health_monitor.check_timeout
-            if self._health_monitor is not None
-            else _ROLLBACK_GRACEFUL_SHUTDOWN_TIMEOUT_S
-        )
-        if self._health_monitor is not None:
-            for engine_id in sorted({i // self.nodes_per_engine for i in dead_indices}):
-                self._health_monitor._remove_router_worker(engine_id)
+        graceful_timeout = self._health_monitor.check_timeout
+        for engine_id in sorted({i // self.nodes_per_engine for i in dead_indices}):
+            self._health_monitor._remove_router_worker(engine_id)
         for i in dead_indices:
             engine = self.all_engines[i]
             if engine is not None:
@@ -615,7 +627,11 @@ class SGLangGeneration(GenerationInterface):
         if self.weight_synchronizer is not None:
             # ``shutdown`` is reachable twice (explicit call + ``__del__``);
             # drop the handle so teardown stays one-shot.
-            self.weight_synchronizer.shutdown()
+            try:
+                self.weight_synchronizer.shutdown()
+            except Exception as e:
+                logger.warning(f"Weight synchronizer shutdown failed: {e}")
+                ok = False
             self.weight_synchronizer = None
 
         rollout_engine_lock = getattr(self, "rollout_engine_lock", None)
@@ -629,11 +645,22 @@ class SGLangGeneration(GenerationInterface):
 
         engines = [e for e in self.all_engines if e is not None]
         if engines:
+            graceful_timeout = getattr(
+                self._health_monitor, "check_timeout", _ENGINE_SHUTDOWN_TIMEOUT_S
+            )
             try:
-                ray.get([e.shutdown.remote() for e in engines])
+                ray.get(
+                    [e.shutdown.remote() for e in engines], timeout=graceful_timeout
+                )
             except Exception as e:
                 logger.warning(f"Engine shutdown failed: {e}")
                 ok = False
+            for engine in engines:
+                try:
+                    ray.kill(engine)
+                except Exception as e:
+                    logger.warning(f"Engine kill failed: {e}")
+                    ok = False
             self.all_engines = [None] * len(self.all_engines)
 
         if self._router_actor is not None:

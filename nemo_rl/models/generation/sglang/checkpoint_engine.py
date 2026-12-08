@@ -244,11 +244,9 @@ class SGLangCheckpointEngineMixin:
                 "shard_expert_weights=true; use full-weight MoE refit instead."
             )
         if getattr(self, "checkpoint_engines", None) is not None:
-            # Receivers are built once and reused for the actor's lifetime.
-            # Engine fault tolerance (#3613) restarts a dead SGLang engine and
-            # rejoins it mid-run; after such a restart these cached receivers
-            # would hold stale NIXL registrations and rank state, so that work
-            # needs a reset hook here rather than this early return.
+            # Receivers are built once per actor and reused. A restarted engine is
+            # a new actor with no receivers, so it never takes this return; the
+            # surviving engines rebind their peers in init_rollout_process_group.
             return
 
         from nemo_rl.models.generation.sglang.utils.train_utils import (

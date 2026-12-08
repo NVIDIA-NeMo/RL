@@ -452,6 +452,7 @@ def test_none_engine_is_skipped(monitor_factory, fake_ray):
 # ---------------------------------------------------------------------------
 def _make_generation(monitor):
     gen = SGLangGeneration.__new__(SGLangGeneration)
+    gen._owns_engines = False
     gen.weight_synchronizer = None
     gen.all_engines = []
     gen.needs_offload = True
@@ -792,7 +793,7 @@ def test_server_parent_guard_is_armed_before_launch(monkeypatch, parent_alive):
 
 
 def _bare_generation_for_recover():
-    gen = _make_generation(None)
+    gen = _make_generation(MagicMock(check_timeout=30.0))
     del gen._recover
     gen.all_engines = ["survivor", None]
     gen.needs_offload = False
@@ -1050,3 +1051,62 @@ def test_rollback_deregisters_each_logical_engine_before_actor_kill(
     assert all(call.kwargs == {"timeout": 7.5} for call in shutdown_calls)
     assert gen.all_engines == [*actors[:2], None, None, None, None]
     assert gen.num_new_engines == 3
+
+
+def test_shutdown_continues_teardown_when_weight_synchronizer_raises(monkeypatch):
+    """A synchronizer failure (e.g. dead/None slot) must not skip engine/router teardown."""
+    gen = _make_generation(MagicMock(check_timeout=12.0))
+    gen._owns_engines = True
+    gen.weight_synchronizer = MagicMock()
+    gen.weight_synchronizer.shutdown.side_effect = AttributeError(
+        "'NoneType' object has no attribute 'finalize_checkpoint_engine'"
+    )
+    lock_actor = MagicMock(name="lock")
+    engine_actor = MagicMock(name="engine")
+    router_actor = MagicMock(name="router")
+    gen.rollout_engine_lock = lock_actor
+    gen.all_engines = [engine_actor, None]
+    gen._router_actor = router_actor
+
+    killed = []
+    get_calls = []
+    monkeypatch.setattr(
+        sglang_generation.ray,
+        "get",
+        lambda refs, **kwargs: get_calls.append((refs, kwargs)),
+    )
+    monkeypatch.setattr(
+        sglang_generation.ray, "kill", lambda actor: killed.append(actor)
+    )
+
+    assert gen.shutdown() is False
+    assert gen.weight_synchronizer is None
+    assert not hasattr(gen, "rollout_engine_lock")
+    assert gen.all_engines == [None, None]
+    assert gen._router_actor is None
+    assert killed == [lock_actor, engine_actor, router_actor]
+    assert any(kwargs == {"timeout": 12.0} for _, kwargs in get_calls)
+
+
+def test_init_checkpoint_engines_passes_rollout_rank_offsets():
+    """Explicit init_checkpoint_engines forwards per-engine rollout_rank_start."""
+    gen = _make_generation(None)
+    gen.num_gpus_per_engine = 2
+    gen.num_gpus_per_node = 4
+    gen.gpu_offset = 4
+    e0, e1 = MagicMock(), MagicMock()
+    gen.all_engines = [e0, e1]
+
+    refs = gen.init_checkpoint_engines("nixl", 1024, {"device": "cuda"})
+
+    assert len(refs) == 2
+    e0.init_checkpoint_engine.remote.assert_called_once_with(
+        "nixl", 1024, {"device": "cuda"}, 4
+    )
+    e1.init_checkpoint_engine.remote.assert_called_once_with(
+        "nixl", 1024, {"device": "cuda"}, 6
+    )
+
+    gen.num_gpus_per_engine = 8
+    with pytest.raises(NotImplementedError, match="fit on one node"):
+        gen.init_checkpoint_engines("nixl", 1024, {"device": "cuda"})

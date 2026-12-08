@@ -188,6 +188,11 @@ def create_weight_synchronizer(
         ]
         if generation_backend == SGLANG_BACKEND:
             sglang_cfg = generation.cfg["sglang_cfg"]
+            if generation.num_gpus_per_engine > generation.num_gpus_per_node:
+                raise NotImplementedError(
+                    "SGLang checkpoint-engine refit currently requires each "
+                    "logical engine to fit on one node."
+                )
             if sglang_cfg["dp_size"] != 1:
                 raise NotImplementedError(
                     "SGLang checkpoint-engine refit currently requires "

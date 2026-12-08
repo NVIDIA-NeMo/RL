@@ -52,6 +52,9 @@ def _mock_generation(**overrides):
     gen.cfg = {}
     # A real config uses the model's disabled default, not a truthy MagicMock.
     gen.sglang_cfg = {"sglang_cfg": {"sglang_fault_tolerance_config": {}}}
+    gen.num_gpus_per_engine = 1
+    gen.num_gpus_per_node = 1
+    gen.init_checkpoint_engines.return_value = ["generation-init"]
     gen.prepare_for_generation.return_value = True
     gen.finish_generation.return_value = True
     gen.prepare_refit_info.return_value = None
@@ -319,10 +322,11 @@ class TestCheckpointEngineWeightSynchronizer:
         """A failure after the transfer started leaves a half-updated model.
 
         Unlike a NCCL broadcast, interrupted one-sided NIXL work cannot be
-        safely redone, so the synchronizer latches terminal: the session is
-        closed (without masking the transfer error), serving and the health
-        monitor stay paused, no shutdown/finalize runs, and every later sync
-        raises immediately without issuing a single RPC.
+        safely redone, and a failed sender can leave the SGLang worker blocked
+        in its receive loop where ``end_weight_update`` would queue forever.
+        So the synchronizer latches terminal without calling ``end_weight_update``,
+        serving and the health monitor stay paused, no shutdown/finalize runs,
+        and every later sync raises immediately without issuing a single RPC.
         """
         policy = _mock_policy()
         policy.worker_group = _CheckpointWorkerGroup()
@@ -343,8 +347,8 @@ class TestCheckpointEngineWeightSynchronizer:
             sync.sync_weights()
 
         generation.begin_weight_update.assert_called_once_with()
-        # The session is still closed, with the close error suppressed if any.
-        generation.end_weight_update.assert_called_once_with()
+        # Never queue end_weight_update behind a potentially blocked receiver.
+        generation.end_weight_update.assert_not_called()
         # Terminal: no serving resume, no KV/monitor resume, no finalize --
         # even with release_after_refit=True, which normally shuts down in a
         # finally.
@@ -392,25 +396,66 @@ class TestCheckpointEngineWeightSynchronizer:
         assert sync._terminal_error is not None
         assert sync.is_stale
 
+    @patch("nemo_rl.models.generation.sglang.sglang_generation.ray")
     @patch("nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer.ray")
-    def test_sglang_transfer_error_stays_primary_when_end_also_fails(self, mock_ray):
-        """``finally`` alone would mask the transfer error with the end error."""
+    def test_sglang_sender_failure_skips_end_and_shutdown_kills_blocked_receiver(
+        self, mock_sync_ray, mock_gen_ray
+    ):
+        """End-to-end: sender failure -> no end_weight_update hang -> bounded teardown."""
+        from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+
         policy = _mock_policy()
         policy.worker_group = _CheckpointWorkerGroup()
-        generation = _mock_generation(cfg={"backend": SGLANG_BACKEND})
-        generation.run_checkpoint_engine_method.return_value = ["generation-update"]
-        generation.prepare_for_generation.return_value = None
-        generation.pause_generation_mode = "retract"
-        generation.invalidate_kv_cache.return_value = True
-        generation.end_weight_update.side_effect = RuntimeError("close also died")
-        sync = CheckpointEngineWeightSynchronizer(
-            policy, generation, _checkpoint_engine_cfg()
-        )
-        sync._checkpoint_engine_ready = True
-        mock_ray.get.side_effect = RuntimeError("transport died")
+        blocked_engine = MagicMock(name="blocked-sglang-worker")
 
-        with pytest.raises(RuntimeError, match="transport died"):
+        gen = SGLangGeneration.__new__(SGLangGeneration)
+        gen._owns_engines = True
+        gen.cfg = {"backend": SGLANG_BACKEND}
+        gen.sglang_cfg = {"sglang_cfg": {"sglang_fault_tolerance_config": {}}}
+        gen.all_engines = [blocked_engine]
+        gen.needs_offload = False
+        gen.num_gpus_per_engine = 1
+        gen.num_gpus_per_node = 1
+        gen.gpu_offset = 0
+        gen.num_new_engines = 0
+        gen.pause_generation_mode = "retract"
+        gen._health_monitor = None
+        gen._router_actor = None
+        gen._http_client = None
+        gen._async_loop = None
+        gen.rollout_engine_lock = None
+        gen.pause_generation = MagicMock()
+        gen.invalidate_kv_cache = MagicMock(return_value=True)
+        gen.begin_weight_update = MagicMock()
+        gen.end_weight_update = MagicMock(
+            side_effect=AssertionError(
+                "end_weight_update must not block on sender failure"
+            )
+        )
+        gen.continue_generation = MagicMock()
+
+        sync = CheckpointEngineWeightSynchronizer(policy, gen, _checkpoint_engine_cfg())
+        sync._checkpoint_engine_ready = True
+        gen.weight_synchronizer = sync
+
+        # Sender raises while the receiver actor stays blocked in read_message.
+        mock_sync_ray.get.side_effect = RuntimeError("sender died mid-transfer")
+
+        with pytest.raises(RuntimeError, match="sender died mid-transfer"):
             sync.sync_weights()
+
+        gen.end_weight_update.assert_not_called()
+        assert sync._terminal_error is not None
+
+        # Controller teardown: synchronizer shutdown is a zero-RPC noop, graceful
+        # engine shutdown hits its timeout, and ray.kill unblocks teardown.
+        mock_gen_ray.get.side_effect = TimeoutError("receiver still blocked")
+        assert gen.shutdown() is False
+        mock_gen_ray.get.assert_called_once()
+        assert "timeout" in mock_gen_ray.get.call_args.kwargs
+        mock_gen_ray.kill.assert_called_once_with(blocked_engine)
+        assert gen.all_engines == [None]
+        assert gen.weight_synchronizer is None
 
     @patch("nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer.ray")
     def test_sglang_pre_transfer_failure_is_not_terminal(self, mock_ray):
@@ -1046,6 +1091,20 @@ class TestCheckpointEngineFactory:
         )
 
         assert isinstance(sync, CheckpointEngineWeightSynchronizer)
+
+    def test_sglang_rejects_multi_node_logical_engine_at_setup(self):
+        generation = _mock_generation(
+            cfg=_sglang_refit_cfg(), num_gpus_per_engine=12, num_gpus_per_node=8
+        )
+        generation.pause_generation_mode = "retract"
+
+        with pytest.raises(NotImplementedError, match="fit on one node"):
+            create_weight_synchronizer(
+                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
+                generation=generation,
+                generation_backend=SGLANG_BACKEND,
+                colocated=False,
+            )
 
     @pytest.mark.parametrize(
         ("backend", "colocated", "expected"),
