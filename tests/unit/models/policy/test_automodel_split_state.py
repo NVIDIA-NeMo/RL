@@ -346,23 +346,17 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
     monkeypatch.setattr(
         implementation, "get_microbatch_iterator", get_microbatch_iterator
     )
-    monkeypatch.setattr(
-        implementation,
-        "aggregate_training_statistics",
-        lambda **kwargs: {
-            "global_loss": torch.tensor(kwargs["losses"]),
-            "grad_norm": None,
-            "all_mb_metrics": {},
-        },
-    )
 
     fail_later = False
+    executed_shapes: list[tuple[int, int]] = []
 
     def backward(*, data_iterator, global_valid_toks, **kwargs):
         results = []
         for index, processed in enumerate(data_iterator):
             if fail_later and index == 1:
                 raise RuntimeError("later microbatch failed")
+            rows, width = processed.processed_inputs.input_ids.shape
+            executed_shapes.append((rows, width))
             batch = processed.data_dict
             tokens = batch["input_ids"].float() / 12
             features = torch.stack((tokens, tokens.square()), dim=-1)
@@ -418,6 +412,7 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
             assert worker.model.weight.grad is None
             fail_later = False
             worker.begin_train_step(Mock(), gbs=3, mbs=2)
+        executed_shapes.clear()
         worker.train_microbatch(batch)
         gradient = worker.model.weight.grad.clone()
         metrics = worker.finish_train_step()
@@ -432,8 +427,9 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
         )
         assert worker.scheduler.last_epoch == 1
         if dynamic:
-            assert metrics["all_mb_metrics"]["dynamic_batching/shapes_per_rank"] == [2]
-            assert metrics["all_mb_metrics"]["dynamic_batching/padded_tokens"] == [28]
+            assert executed_shapes == [(2, 8), (1, 12)]
+        else:
+            assert executed_shapes == [(1, 12)] * 3
     torch.testing.assert_close(results[0], results[1], rtol=1e-6, atol=1e-7)
 
 

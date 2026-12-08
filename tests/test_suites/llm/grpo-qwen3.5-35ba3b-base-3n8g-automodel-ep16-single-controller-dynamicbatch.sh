@@ -48,10 +48,7 @@ uv run tests/check_metrics.py "$JSON_METRICS" \
     'max(data["train/max_seq_mult_prob_error"]) < 1000' \
     'mean(data["train/gen_kl_error"]) < 0.002' \
     'median(data["train/token_mult_prob_error"]) < 1.1' \
-    'mean(data["train/reward"]) > 0.05' \
-    'max(data["train/dynamic_batching/shapes_per_rank"]) >= 2' \
-    'min(data["train/dynamic_batching/microbatches"]) > 0' \
-    'min(data["train/dynamic_batching/padded_tokens"]) > 0'
+    'mean(data["train/reward"]) > 0.05'
 test -d "$CKPT_DIR/step_$MAX_STEPS/policy/weights"
 test -d "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer"
 

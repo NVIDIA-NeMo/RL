@@ -1192,17 +1192,6 @@ class AutomodelPolicyWorkerImpl(
                 self.dp_mesh,
                 tokenizer=self.tokenizer,
             )
-            executed_shapes: list[tuple[int, int]] = []
-            if self.cfg["dynamic_batching"]["enabled"]:
-                raw_iterator = processed_iterator
-
-                def record_shapes() -> Iterator[ProcessedMicrobatch]:
-                    for microbatch in raw_iterator:
-                        rows, width = microbatch.processed_inputs.input_ids.shape
-                        executed_shapes.append((rows, width))
-                        yield microbatch
-
-                processed_iterator = record_shapes()
             mb_results = self._forward_backward(
                 processed_iterator,
                 loss_post_processor,
@@ -1238,18 +1227,6 @@ class AutomodelPolicyWorkerImpl(
                     dp_group=self.dp_mesh.get_group(),
                     dtype=self.dtype,
                 )
-                if executed_shapes:
-                    state.metrics["all_mb_metrics"].update(
-                        {
-                            "dynamic_batching/microbatches": [len(executed_shapes)],
-                            "dynamic_batching/shapes_per_rank": [
-                                len(set(executed_shapes)) / self.dp_size
-                            ],
-                            "dynamic_batching/padded_tokens": [
-                                sum(rows * width for rows, width in executed_shapes)
-                            ],
-                        }
-                    )
             state.local_rows += minimum
             state.num_chunks += 1
 
