@@ -40,6 +40,8 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     grpo.adv_estimator.name=gdpo \
     grpo.adv_estimator.use_leave_one_out_baseline=false \
     data.train.dataset_name=gsm8k \
+    data.train.split_validation_size=0 \
+    '~data.train.seed' \
     data.default.prompt_file=null \
     data.default.system_prompt_file=examples/prompts/gsm8k.txt \
     data.default.env_name=math_multi_reward \
