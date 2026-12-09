@@ -107,6 +107,10 @@ def _load_megatron_common_state_dict(iteration_dir: Path) -> dict[str, Any]:
             f"checkpoint at {iteration_dir}. Install NeMo-RL with the `mcore` extra."
         ) from error
 
+    from nemo_rl.models.megatron.dcp_metadata import allow_pathlib_in_mcore_dcp_metadata
+
+    allow_pathlib_in_mcore_dcp_metadata()
+
     # MCore accepts Path today but deprecates it in favor of str.
     return load_common_state_dict(str(iteration_dir))
 
@@ -122,6 +126,10 @@ def _load_megatron_sharded_metadata_keys(iteration_dir: Path) -> set[str]:
             "Megatron-Core is required to inspect optimizer state in the distributed "
             f"checkpoint at {iteration_dir}. Install NeMo-RL with the `mcore` extra."
         ) from error
+
+    from nemo_rl.models.megatron.dcp_metadata import allow_pathlib_in_mcore_dcp_metadata
+
+    allow_pathlib_in_mcore_dcp_metadata()
 
     return {str(key) for key in load_sharded_metadata(str(iteration_dir))}
 
