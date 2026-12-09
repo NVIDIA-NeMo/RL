@@ -2924,11 +2924,7 @@ def _dropping_controller(*, credit_in_evict: bool):
 class _ClosesShortSampler(_OneThenEmptySampler):
     """Yields one group, then nothing: a windowed-style sampler at the end of the data."""
 
-    capabilities = dataclasses.replace(
-        _EmptySampler.capabilities,
-        uses_pooled_replacements=False,
-        closes_short_at_exhaustion=True,
-    )
+    capabilities = WindowedSampler.capabilities
 
     def __init__(self, meta: KVBatchMeta) -> None:
         super().__init__(meta)
@@ -3075,12 +3071,7 @@ def test_the_closes_short_stub_declares_what_the_windowed_sampler_does() -> None
     windowed = WindowedSampler(MagicMock(), max_staleness_versions=1)
     stub = _ClosesShortSampler(MagicMock())
 
-    for flag in (
-        "uses_pooled_replacements",
-        "closes_short_at_exhaustion",
-        "requires_shortfall_reconciliation",
-    ):
-        assert getattr(stub.capabilities, flag) == getattr(windowed.capabilities, flag)
+    assert stub.capabilities == windowed.capabilities
     for target_step in (None, 3):
         assert stub.charge_step_for_lost_group(
             target_step=target_step, assembling_version=7

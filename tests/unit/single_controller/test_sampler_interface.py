@@ -30,6 +30,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    BaseSampler,
     CustomSamplerConfig,
     InOrderSampler,
     InOrderSamplerConfig,
@@ -592,6 +593,17 @@ class TestCustomFqnSampler:
         assert isinstance(s, PromptGroupSampler)
         assert s.max_lookahead_versions == 1
 
+    def test_capabilities_replaced_in_init_are_rejected(self):
+        # Setup validated the class declaration, so the instance must keep it.
+        with pytest.raises(TypeError, match="replaced `capabilities` in __init__"):
+            create_sampler(
+                FakeBuffer(),
+                CustomSamplerConfig(
+                    target=f"{__name__}:CapabilitiesReplacedInInit",
+                    max_lookahead_versions=1,
+                ),
+            )
+
 
 def _custom(cls_name: str) -> CustomSamplerConfig:
     return CustomSamplerConfig(target=f"{__name__}:{cls_name}")
@@ -654,6 +666,11 @@ class TestRequireDropAccountingMembers:
 def test_sampler_capabilities_reject_a_non_bool_flag():
     with pytest.raises(TypeError, match="closes_short_at_exhaustion must be a bool"):
         dataclasses.replace(InOrderSampler.capabilities, closes_short_at_exhaustion=1)
+
+
+def test_a_base_sampler_without_capabilities_fails_at_construction():
+    with pytest.raises(TypeError, match="must declare"):
+        UndeclaredBaseSampler(FakeBuffer())
 
 
 class TestWindowedSelect:
@@ -1343,6 +1360,28 @@ class EchoSampler(InOrderSampler):
         supports_buffer_checkpoint=False,
         supports_training_claims=False,
     )
+
+
+class CapabilitiesReplacedInInit(EchoSampler):
+    """Replaces its validated class declaration while being constructed."""
+
+    capabilities = EchoSampler.capabilities
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.capabilities = dataclasses.replace(
+            EchoSampler.capabilities, uses_pooled_replacements=False
+        )
+
+
+class UndeclaredBaseSampler(BaseSampler):
+    """Direct BaseSampler subclass that declares no capabilities."""
+
+    async def admit(self, *, trainer_version_fn):
+        return None
+
+    async def select(self, **kwargs):
+        return None, 0
 
 
 class InheritedWeightFifoSampler(WeightFifoSampler):

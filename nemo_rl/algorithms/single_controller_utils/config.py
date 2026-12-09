@@ -1398,8 +1398,7 @@ def _validate_failure_settings(
 
     Most checks warn rather than raise: strict full batches, per-experiment sampler
     overrides, and deep spare pools can be intentional. A nonzero drop budget
-    requires a boolean class declaration of the sampler's single-weight requirement
-    and rejects policies that need a complete single-weight batch.
+    rejects policies whose ``capabilities.requires_single_weight_batch`` is true.
     """
     failure_config = async_config.rollout_failure
     drop_budget = (

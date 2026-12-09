@@ -242,6 +242,13 @@ class BaseSampler(abc.ABC):
     capabilities: ClassVar[SamplerCapabilities]
 
     def __init__(self, buffer: TQReplayBuffer) -> None:
+        capabilities = getattr(type(self), "capabilities", None)
+        if not isinstance(capabilities, SamplerCapabilities):
+            raise TypeError(
+                f"{type(self).__name__} must declare "
+                "`capabilities = SamplerCapabilities(...)` on the class, "
+                f"got {capabilities!r}"
+            )
         self._buffer = buffer
         # Pre-incremented before each admitted batch, so -1 lets the first
         # batch through a zero-staleness gate.
@@ -967,14 +974,11 @@ def sampler_capabilities(cfg: SamplerConfig) -> SamplerCapabilities:
 
     Custom classes are imported but not instantiated, allowing setup to fail
     before allocating cluster resources or triggering constructor side effects.
-    A custom class must declare its own ``capabilities``: a built-in policy's
+    Every sampler class must declare its own ``capabilities``: a parent policy's
     declaration may not hold for a subclass that overrides its behavior.
     """
     sampler_cls = _sampler_class_for_config(cfg)
-    if isinstance(cfg, CustomSamplerConfig):
-        capabilities = sampler_cls.__dict__.get("capabilities")
-    else:
-        capabilities = sampler_cls.capabilities
+    capabilities = sampler_cls.__dict__.get("capabilities")
     if not isinstance(capabilities, SamplerCapabilities):
         raise TypeError(
             f"{sampler_cls.__name__} must declare "
@@ -1048,7 +1052,7 @@ def create_sampler(
             warmup_lookahead_versions=cfg.warmup_lookahead_versions,
         )
     elif isinstance(cfg, CustomSamplerConfig):
-        sampler_capabilities(cfg)
+        declared_capabilities = sampler_capabilities(cfg)
         sampler = sampler_cls(buffer, **(cfg.model_extra or {}))
         if not isinstance(sampler, PromptGroupSampler):
             raise TypeError(
@@ -1057,6 +1061,13 @@ def create_sampler(
                 f"dispatch_index, set_dispatch_index, restore_dispatch_index, "
                 f"is_on_policy, capabilities, charge_step_for_lost_group, "
                 f"required_buffer_capacity)"
+            )
+        if sampler.capabilities != declared_capabilities:
+            raise TypeError(
+                f"{cfg.target} replaced `capabilities` in __init__: setup "
+                f"validated {declared_capabilities!r}, but the constructed "
+                f"sampler has {sampler.capabilities!r}. Declare it only in the "
+                "class body."
             )
     else:
         raise ValueError(f"unknown sampler config {type(cfg).__name__}")
