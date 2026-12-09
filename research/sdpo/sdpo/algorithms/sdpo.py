@@ -1081,23 +1081,7 @@ def setup(
     grpo_config_stub[
         "skip_reference_policy_logprobs_calculation"
     ] = not needs_reference_model
-    grpo_loss_fn_stub = {
-        "reference_policy_kl_penalty": _ref_kl_penalty,
-        "reference_policy_kl_type": "k3",
-        "kl_input_clamp_value": 20.0,
-        "kl_output_clamp_value": 10.0,
-        "ratio_clip_min": 0.2,
-        "ratio_clip_max": 0.2,
-        "ratio_clip_c": None,
-        "use_on_policy_kl_approximation": False,
-        "use_importance_sampling_correction": False,
-        "truncated_importance_sampling_ratio": None,
-        "truncated_importance_sampling_ratio_min": None,
-        "truncated_importance_sampling_type": None,
-        "sequence_level_importance_ratios": False,
-        "force_on_policy_ratio": False,
-        "use_kl_in_reward": False,
-    }
+    grpo_loss_fn_stub = {"reference_policy_kl_penalty": _ref_kl_penalty}
 
     # grpo.setup reads the config by attribute, so the stubs must be the
     # pydantic models it expects, not dicts (model_copy does not validate or
