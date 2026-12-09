@@ -161,6 +161,7 @@ def uv_py_executable(extras: Sequence[str]) -> str:
 #                Dynamo frontends' HTTP endpoints on the generation nodes
 #   1400-1999    Master address / TCPStore       (cluster.master_port_range_low/high)
 #   [3000, 4999) Shared NeMo RL generation range (policy.generation.port_range_low/high)
+#     [4000, 4100) Megatron Dynamo engine system endpoints (node-local free-port selection)
 #   5000-5999    NeMo Gym HTTP servers           (env.nemo_gym.port_range_low/high)
 #   6000         NeMo-Skills sandbox Nginx       (NEMO_SKILLS_SANDBOX_PORT; ray.sub starts one
 #                                                 sidecar per allocated node, driver included)
@@ -179,6 +180,8 @@ DEFAULT_GENERATION_PORT_RANGE_LOW = 3000
 DEFAULT_GENERATION_PORT_RANGE_HIGH = 4999
 DEFAULT_DYNAMO_CONTROL_PORT_RANGE_LOW = 1313
 DEFAULT_DYNAMO_CONTROL_PORT_RANGE_HIGH = 1400
+DEFAULT_DYNAMO_SYSTEM_PORT_RANGE_LOW = 4000
+DEFAULT_DYNAMO_SYSTEM_PORT_RANGE_HIGH = 4100
 DEFAULT_GYM_PORT_RANGE_LOW = 5000
 DEFAULT_GYM_PORT_RANGE_HIGH = 5999
 # vLLM TP/DP rendezvous ports.  Each engine gets PORTS_PER_ENGINE ports starting
@@ -570,6 +573,31 @@ def _get_gpu_id_info() -> tuple[int, str, int]:  # pragma: no cover
         if key == TOPO_RANK_KEY:
             topo_rank = int(val)
     return gpu_id, nvlink_domain, topo_rank
+
+
+@ray.remote(num_gpus=1)
+def _get_gpu_id() -> int | str:  # pragma: no cover
+    """Return the GPU id Ray assigned to the current task's bundle."""
+    return ray.get_gpu_ids()[0]
+
+
+def get_bundle_gpu_id(pg: PlacementGroup, bundle_index: int) -> int | str:
+    """Return the GPU id Ray assigned to one placement-group bundle.
+
+    Same probe as ``get_reordered_bundle``: a short task with a small GPU share (so it
+    also fits next to colocated workers) scheduled into the bundle. This is the id a
+    worker in that bundle gets from ``ray.get_gpu_ids()``.
+    """
+    return ray.get(
+        _get_gpu_id.options(
+            num_cpus=0,
+            num_gpus=0.01,
+            scheduling_strategy=PlacementGroupSchedulingStrategy(
+                placement_group=pg,
+                placement_group_bundle_index=bundle_index,
+            ),
+        ).remote()
+    )
 
 
 def get_reordered_bundle(
@@ -994,6 +1022,8 @@ class RayVirtualCluster:
             else DEFAULT_MASTER_PORT_RANGE_HIGH
         )
         self._allocated_master_ports: set[int] = set()
+        # Worker group whose workers sample nsys GPU metrics; see claim_gpu_metrics.
+        self._gpu_metrics_owner: Optional[str] = None
         self.segment_size = segment_size
         self.node_resource_constraints = node_resource_constraints
 
@@ -1259,6 +1289,26 @@ class RayVirtualCluster:
             f"Failed to find a unique master port after {max_retries} retries. "
             f"Already allocated ports: {self._allocated_master_ports}"
         )
+
+    def claim_gpu_metrics(
+        self, group_name: str, yields_shared_gpu: bool = False
+    ) -> bool:
+        """Whether this worker group samples nsys GPU metrics. One group per cluster does.
+
+        A yielding group (colocated generation) never claims shared GPUs; NeMo RL's
+        vLLM plugin applies the same rule to vLLM's internal TP workers.
+        """
+        if yields_shared_gpu and self.max_colocated_worker_groups > 1:
+            # Colocated generation: leave the shared GPUs to a training group.
+            return False
+        if self._gpu_metrics_owner in (None, group_name):
+            self._gpu_metrics_owner = group_name
+            return True
+        logger.info(
+            f"nsys GPU metrics for cluster {self.name} are in {self._gpu_metrics_owner}'s "
+            f"reports; {group_name}'s reports have none (only one process can sample a GPU)."
+        )
+        return False
 
     def _get_sorted_bundle_indices(self) -> Optional[list[int]]:
         """Gets the sorted bundle indices for the placement groups.

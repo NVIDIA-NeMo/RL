@@ -50,8 +50,9 @@ def test_legacy_in_loss_filter_rejects_excluded_reward_statistics() -> None:
     with pytest.raises(ValueError, match="masked_reward_policy.*exclude"):
         _validate_seq_logprob_error_in_loss(config)
 
-    config.grpo.masked_reward_policy = "include"
-    _validate_seq_logprob_error_in_loss(config)
+    for policy in ("include", "exclude_infra"):
+        config.grpo.masked_reward_policy = policy
+        _validate_seq_logprob_error_in_loss(config)
 
 
 @pytest.mark.parametrize(
