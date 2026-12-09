@@ -23,6 +23,7 @@ rollout state uses ``NoEnvironmentCheckpoint``.
 
 A rollout snapshot uses the interface in this order::
 
+    await env_checkpoint.wait_released()  # outside RL's save lock
     async with env_checkpoint.snapshot(path) as snapshot:  # backend paused
         async with data_plane_barrier.checkpoint() as cut:
             staging_keys = ...  # TQ's staging rows, listed once under the cut
@@ -31,12 +32,17 @@ A rollout snapshot uses the interface in this order::
                 kept = await snapshot.check_against_cut(cut, staging_keys)
             ...  # RL saves TQ, holding the ``kept`` staging rows, and its own state
     # backend resumed
+    ...  # RL publishes the snapshot and prunes old ones
+    await env_checkpoint.release(snapshot_dirs)  # every snapshot still on disk
+    # the save lock is released; the backend deletes in the background
+
+RL also releases once at the end of the run, and waits for that release.
 """
 
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Protocol
@@ -171,6 +177,37 @@ class EnvironmentCheckpoint(Protocol):
         """
         ...
 
+    async def release(self, snapshot_dirs: Iterable[Path]) -> None:
+        """Delete backend state outside RL's checkpoints that no kept snapshot needs.
+
+        A backend may keep part of a snapshot outside the snapshot directory,
+        such as a sandbox snapshot, which deleting the directory leaves
+        behind. RL calls this while the backend is not paused and RL holds its
+        save lock, after it publishes a snapshot and prunes old ones, and once
+        at the end of the run.
+
+        Returns once the backend has decided what to keep; the deletes may
+        continue in the background, after RL releases its save lock, so they
+        never hold up a trainer checkpoint. ``wait_released`` waits for them.
+
+        Best effort: a failure is reported as a warning, never raised, and the
+        next release deletes what this one left.
+
+        Args:
+            snapshot_dirs: Every rollout snapshot directory still on disk. The
+                backend keeps the state these refer to and deletes the rest.
+        """
+        ...
+
+    async def wait_released(self) -> None:
+        """Wait for a release still deleting in the background, if any.
+
+        RL waits before it pauses the backend for the next snapshot, outside
+        its save lock, so the snapshot does not stop new rollouts and then
+        queue behind the deletes. Never raises.
+        """
+        ...
+
     def is_unavailable(self, error: BaseException) -> bool:
         """Whether a failed snapshot only met a backend that was briefly unreachable.
 
@@ -206,6 +243,12 @@ class NoEnvironmentCheckpoint:
             "state, but this run's environment backend keeps none to restore"
         )
         yield RestoredEnvironmentRollouts()  # pragma: no cover
+
+    async def release(self, snapshot_dirs: Iterable[Path]) -> None:
+        del snapshot_dirs
+
+    async def wait_released(self) -> None:
+        return None
 
     def is_unavailable(self, error: BaseException) -> bool:
         del error

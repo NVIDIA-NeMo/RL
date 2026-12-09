@@ -96,6 +96,13 @@ from nemo_rl.experience.interfaces import (
     Completion,
     PromptGroupRecord,
 )
+from nemo_rl.experience.mask_sample_rules import (
+    MaskRuleStepStats,
+    MaskSampleRule,
+    aggregate_mask_rule_metrics,
+    calculate_mask_rule_metrics,
+    matching_rules,
+)
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
 from nemo_rl.experience.rollout_recovery import (
@@ -647,6 +654,10 @@ class AsyncRolloutImpl:
         self._timeouts = timeouts
         self._deadline_registry = deadline_registry
 
+    def pop_mask_rule_metrics(self) -> dict[str, float]:
+        """env.mask_sample_rules apply to NeMo-Gym responses only; nothing to report."""
+        return {}
+
     async def run_rollout(
         self,
         input_sample: DatumSpec,
@@ -1090,6 +1101,9 @@ class AsyncNemoGymRolloutImpl:
         max_rollout_turns: int,
         generation_config: GenerationConfig,
         mask_env_flagged_samples: bool = True,
+        # Operator-side mask_sample rules over the Gym response (env.mask_sample_rules);
+        # empty means the response is used as-is.
+        mask_sample_rules: Sequence[MaskSampleRule] = (),
         reward_penalty_config: Optional[dict[str, Any]] = None,
         # Optional so direct construction does not have to carry the resiliency wiring;
         # RolloutManager always passes both explicitly.
@@ -1113,6 +1127,10 @@ class AsyncNemoGymRolloutImpl:
         self._max_rollout_turns = max_rollout_turns
         self._generation_config = generation_config
         self._mask_env_flagged_samples = mask_env_flagged_samples
+        self._mask_sample_rules = tuple(mask_sample_rules)
+        # Rule hits since the last pop_mask_rule_metrics(). Unlike the per-group
+        # rollout_metrics, these also count groups that are filtered or retried.
+        self._mask_rule_step_stats = MaskRuleStepStats()
         self._log_full_result_tables = log_full_result_tables
         self._reward_penalty_config = reward_penalty_config
         self._forest_training = forest_training
@@ -1143,7 +1161,8 @@ class AsyncNemoGymRolloutImpl:
             raise ValueError("next NeMo-Gym task index must be a non-negative integer")
         self._next_nemo_gym_task_index = value
 
-    def _take_nemo_gym_task_index(self) -> int:
+    def take_nemo_gym_task_index(self) -> int:
+        """Return a fresh Gym task index, one no earlier dispatch carried."""
         task_index = self._next_nemo_gym_task_index
         self._next_nemo_gym_task_index += 1
         return task_index
@@ -1172,6 +1191,7 @@ class AsyncNemoGymRolloutImpl:
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
+        task_indices: Optional[Mapping[int, int]] = None,
     ) -> PromptGroupRecord:
         """Run num_generations_per_prompt rollouts for one prompt.
 
@@ -1183,6 +1203,8 @@ class AsyncNemoGymRolloutImpl:
                 zero agent changes).
             dispatch_recorder: Recovery-ledger hooks that mark each submission
                 dispatched and unwind rows Gym refuses at checkpoint admission.
+            task_indices: The Gym task index of each generation index's row.
+                Without it, every row takes one fresh index.
 
         Returns:
             PromptGroupRecord with num_generations_per_prompt completions.
@@ -1193,7 +1215,10 @@ class AsyncNemoGymRolloutImpl:
 
         rollout_inputs = self._build_inputs(
             input_sample,
-            task_index=self._take_nemo_gym_task_index(),
+            task_index=(
+                self.take_nemo_gym_task_index() if task_indices is None else None
+            ),
+            task_indices=task_indices,
             rollout_ids=rollout_ids,
             generation_indices=generation_indices,
         )
@@ -1288,11 +1313,17 @@ class AsyncNemoGymRolloutImpl:
         self,
         input_sample: DatumSpec,
         *,
-        task_index: int,
+        task_index: Optional[int] = None,
+        task_indices: Optional[Mapping[int, int]] = None,
         rollout_ids: Optional[list[str]] = None,
         generation_indices: Optional[list[int]] = None,
     ) -> list[dict]:
-        """Build N row dicts from input_sample, applying generation config params."""
+        """Build N row dicts from input_sample, applying generation config params.
+
+        Rows take ``task_index``, or each its own entry of ``task_indices``.
+        """
+        if (task_index is None) == (task_indices is None):
+            raise ValueError("pass exactly one of task_index and task_indices")
         # Build a template row from the input_sample's extra_env_info, applying generation params.
         template_row: dict = copy.deepcopy(input_sample["extra_env_info"])  # type: ignore
         # One fresh ID per run_rollout attempt, shared by all sibling rows.
@@ -1301,6 +1332,9 @@ class AsyncNemoGymRolloutImpl:
         # ID would reuse an earlier attempt's key. Unlike the async collector,
         # this is NOT the prompt's dataloader position. Do not mutate the source
         # sample. Row-level redispatch reuses these rows and keeps the same ID.
+        # A row that continues a restored episode instead keeps the index it was
+        # first sent with (``task_indices``): Gym resumes the episode only for
+        # the task it recorded, whose ID a row without one takes from it.
         template_row[NEMO_GYM_TASK_INDEX_KEY] = task_index
         # This path trains on every rollout it collects, so none skips capture.
         template_row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
@@ -1339,9 +1373,13 @@ class AsyncNemoGymRolloutImpl:
             raise ValueError(
                 "generation_indices must be unique and within the prompt group"
             )
+        if task_indices is not None and set(indices) - set(task_indices):
+            raise ValueError("task_indices must cover every generation index")
         rows = []
         for i in indices:
             row = copy.deepcopy(template_row)
+            if task_indices is not None:
+                row[NEMO_GYM_TASK_INDEX_KEY] = task_indices[i]
             row["_rowidx"] = i
             row[NEMO_GYM_GROUP_ID_KEY] = group_id
             row[NEMO_GYM_GROUP_ATTEMPT_KEY] = group_attempt
@@ -1587,7 +1625,7 @@ class AsyncNemoGymRolloutImpl:
                     # recovery records inherit the current mask and reward semantics.
                     # Completion callbacks are token-capture receipt-only, making this
                     # conversion lightweight and safe to repeat during group metrics.
-                    row_completions, _ = self._results_to_completions([result])
+                    row_completions, _, _ = self._results_to_completions([result])
                     await on_completion(rowidx, row_completions[0])
                 if timing_metrics is not None:
                     env_timing_metrics = timing_metrics
@@ -1861,8 +1899,8 @@ class AsyncNemoGymRolloutImpl:
             prompt_message_log = completed_results[0]["input_message_log"]
             _tensorize_by_key(prompt_message_log, "token_ids")
             # Apply per-row penalties before conversion, then group length adjustments below.
-            completions, penalty_counts = self._results_to_completions(
-                completed_results
+            completions, penalty_counts, mask_rule_stats = self._results_to_completions(
+                completed_results, record_rule_hits=True
             )
             length_metrics: dict[str, float] = {}
             if (
@@ -1923,6 +1961,15 @@ class AsyncNemoGymRolloutImpl:
                     sum("receipt" not in result for result in completed_results),
                 )
             )
+            mask_rule_counts, mask_rule_any_count = mask_rule_stats
+            rollout_metrics.update(
+                calculate_mask_rule_metrics(
+                    mask_rule_counts,
+                    self._mask_sample_rules,
+                    len(completed_results),
+                    any_count=mask_rule_any_count,
+                )
+            )
 
         rollout_metrics.update(env_timing_metrics)
         for handle in shard_set.all_handles:
@@ -1971,8 +2018,8 @@ class AsyncNemoGymRolloutImpl:
         return shard_set.checkpoint_instance_for_handle(handle).instance_id
 
     def _results_to_completions(
-        self, results: list[dict]
-    ) -> tuple[list[Completion], dict[str, int]]:
+        self, results: list[dict], *, record_rule_hits: bool = False
+    ) -> tuple[list[Completion], dict[str, int], tuple[dict[str, int], int]]:
         """Apply configured penalties and convert a Gym result batch.
 
         Receipt-mode (token-capture) results are token-free — the message_log
@@ -2008,12 +2055,55 @@ class AsyncNemoGymRolloutImpl:
                 }
             return extras
 
+        # Operator rules (env.mask_sample_rules) set the same flag from fields the
+        # Gym response already carries. The flag is added to each completion's
+        # env_extras after the gate above, so an explicit rule is honored even
+        # when the environment's own flags are dropped. Matched against the raw
+        # reward, before penalties. Idempotent: the streamed per-row conversion
+        # and the group conversion see one result.
+        rule_matches = [
+            matching_rules(result["full_result"], self._mask_sample_rules)
+            for result in results
+        ]
+        mask_rule_counts: dict[str, int] = {}
+        mask_rule_reward_sums: dict[str, float] = {}
+        mask_rule_any_count = 0
+        for result, matched in zip(results, rule_matches):
+            if not matched:
+                continue
+            mask_rule_any_count += 1
+            reward = float(result["full_result"].get("reward") or 0.0)
+            for rule_name in matched:
+                mask_rule_counts[rule_name] = mask_rule_counts.get(rule_name, 0) + 1
+                mask_rule_reward_sums[rule_name] = (
+                    mask_rule_reward_sums.get(rule_name, 0.0) + reward
+                )
+        mask_rule_stats = (mask_rule_counts, mask_rule_any_count)
+        if record_rule_hits and self._mask_sample_rules:
+            # Only the group-level conversion records, so the streamed per-row
+            # conversion of the same result does not double count.
+            self._mask_rule_step_stats.rollouts_seen += len(results)
+            self._mask_rule_step_stats.any_count += mask_rule_any_count
+            for name, count in mask_rule_counts.items():
+                self._mask_rule_step_stats.counts[name] = (
+                    self._mask_rule_step_stats.counts.get(name, 0) + count
+                )
+                self._mask_rule_step_stats.reward_sums[name] = (
+                    self._mask_rule_step_stats.reward_sums.get(name, 0.0)
+                    + mask_rule_reward_sums.get(name, 0.0)
+                )
+
         penalty_counts = apply_reward_penalties(
             token_results, self._reward_penalty_config
         )
         completions = []
-        for result in results:
+        for result, matched in zip(results, rule_matches):
             env_extras = dict(completion_extras(result["full_result"]))
+            if matched:
+                env_extras["instance_config"] = {
+                    **(env_extras.get("instance_config") or {}),
+                    MASK_SAMPLE: True,
+                }
             attribution_key = get_nemo_gym_attribution_key(result)
             if attribution_key is not None:
                 env_extras["attribution_key"] = attribution_key
@@ -2058,7 +2148,15 @@ class AsyncNemoGymRolloutImpl:
                     reward_original=result.get("reward_original"),
                 )
             )
-        return completions, penalty_counts
+        return completions, penalty_counts, mask_rule_stats
+
+    def pop_mask_rule_metrics(self) -> dict[str, float]:
+        """Drain the step-level env.mask_sample_rules hits as ``mask_rules/*`` metrics."""
+        out = aggregate_mask_rule_metrics(
+            self._mask_rule_step_stats, self._mask_sample_rules
+        )
+        self._mask_rule_step_stats = MaskRuleStepStats()
+        return out
 
     def _compute_reward_penalty_metrics(
         self, penalty_counts: dict[str, int], num_results: int
@@ -2257,6 +2355,35 @@ class AsyncNemoGymRolloutImpl:
         return rollout_metrics
 
 
+def _nemo_gym_task_indices(
+    record: PromptGroupRecoveryRecord,
+    generation_indices: Sequence[int],
+    impl: AsyncNemoGymRolloutImpl,
+) -> dict[int, int]:
+    """Choose the Gym task index each dispatched row carries.
+
+    An attempt that continues a restored Gym episode keeps the index it was
+    first sent with: Gym resumes the episode only for the task it recorded, and
+    a row without its own task ID takes that ID from the index. Every other row
+    shares one fresh index, so a restarted attempt never reuses keys the
+    attempt it replaces may have left in Gym.
+    """
+    fresh: Optional[int] = None
+    task_indices: dict[int, int] = {}
+    for index in generation_indices:
+        attempt = record.siblings[index].current_attempt
+        if (
+            attempt.environment_attempt > 0
+            and attempt.environment_task_index is not None
+        ):
+            task_indices[index] = attempt.environment_task_index
+            continue
+        if fresh is None:
+            fresh = impl.take_nemo_gym_task_index()
+        task_indices[index] = fresh
+    return task_indices
+
+
 @dataclass(frozen=True)
 class _LedgerDispatchRecorder:
     """Bind one prompt group's ledger attempts to its physical Gym submissions."""
@@ -2264,6 +2391,8 @@ class _LedgerDispatchRecorder:
     manager: RolloutManager
     group_id: str
     environment_instance_id: Optional[str]
+    # The Gym task index each generation index's row carries.
+    environment_task_indices: Optional[Mapping[int, int]] = None
 
     @asynccontextmanager
     async def submitting(
@@ -2288,6 +2417,7 @@ class _LedgerDispatchRecorder:
                         self.group_id,
                         generation_indices=reserved,
                         environment_instance_id=self.environment_instance_id,
+                        environment_task_indices=self.environment_task_indices,
                     )
 
             yield mark_dispatched
@@ -2340,6 +2470,7 @@ class RolloutManager:
         generation_config: Optional[GenerationConfig] = None,
         use_nemo_gym: bool = False,
         mask_env_flagged_samples: bool = True,
+        mask_sample_rules: Sequence[MaskSampleRule] = (),
         policy_failure_kinds: Collection[str] | None = None,
         reward_penalty_config: Optional[dict[str, Any]] = None,
         tq_buffer: Optional[TQReplayBuffer] = None,
@@ -2403,6 +2534,7 @@ class RolloutManager:
             generation_config=generation_config,
             # Only used by AsyncNemoGymRolloutImpl; AsyncRolloutImpl ignores these.
             mask_env_flagged_samples=mask_env_flagged_samples,
+            mask_sample_rules=mask_sample_rules,
             log_full_result_tables=log_full_result_tables,
             reward_penalty_config=reward_penalty_config,
             # None means "no deadlines", which is what async_rl's own defaults resolve
@@ -2457,6 +2589,10 @@ class RolloutManager:
     ) -> None:
         """Resume live clocks after one owner releases its pause."""
         self._request_deadlines.resume(holder)
+
+    def pop_mask_rule_metrics(self) -> dict[str, float]:
+        """Step-level ``mask_rules/*`` hits since the last call ({} on the native impl)."""
+        return self._impl.pop_mask_rule_metrics()
 
     @property
     def recovery_ledger(self) -> RolloutRecoveryLedger:
@@ -2623,6 +2759,7 @@ class RolloutManager:
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
+        task_indices: Optional[Mapping[int, int]] = None,
     ) -> PromptGroupRecord:
         if rollout_ids is None:
             assert generation_indices is None
@@ -2630,8 +2767,14 @@ class RolloutManager:
             assert recovery_granularity is RecoveryGranularity.SIBLING
             assert environment_instance_id is None
             assert dispatch_recorder is None
+            assert task_indices is None
             # Legacy path: keep the impl call signature byte-identical.
             return await self._impl.run_rollout(input_sample)
+        # Only the Gym impl stamps task indices on its rows, so the native impl's
+        # signature stays as it was.
+        gym_task_indices = (
+            {} if task_indices is None else {"task_indices": task_indices}
+        )
         return await self._impl.run_rollout(
             input_sample,
             rollout_ids=rollout_ids,
@@ -2640,6 +2783,7 @@ class RolloutManager:
             recovery_granularity=recovery_granularity,
             environment_instance_id=environment_instance_id,
             dispatch_recorder=dispatch_recorder,
+            **gym_task_indices,
         )
 
     def _voting_rewards(self, record: PromptGroupRecord) -> list[float]:
@@ -3399,12 +3543,17 @@ class RolloutManager:
             try:
                 if pending_indices:
                     dispatch_recorder: Optional[RolloutDispatchRecorder] = None
+                    task_indices: Optional[dict[int, int]] = None
                     if isinstance(self._impl, AsyncNemoGymRolloutImpl):
+                        task_indices = _nemo_gym_task_indices(
+                            recovery_group, pending_indices, self._impl
+                        )
                         # The Gym impl marks each submission once Ray accepts it.
                         dispatch_recorder = _LedgerDispatchRecorder(
                             manager=self,
                             group_id=group_id,
                             environment_instance_id=environment_instance_id,
+                            environment_task_indices=task_indices,
                         )
                     else:
                         async with self._recovery_mutation() as cut:
@@ -3422,6 +3571,7 @@ class RolloutManager:
                         recovery_granularity=recovery_group.recovery_granularity,
                         environment_instance_id=environment_instance_id,
                         dispatch_recorder=dispatch_recorder,
+                        task_indices=task_indices,
                     )
                     # A retry of only the unsealed siblings would under-report
                     # the group, so keep metrics only when every sibling ran.
