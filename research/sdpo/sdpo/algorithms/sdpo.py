@@ -1011,6 +1011,27 @@ def setup(
     sdpo_config = master_config.sdpo
     loss_config = master_config.loss_fn
 
+    # get_logits_at_indices is Automodel-only and has no context parallelism,
+    # and the teacher is aligned to the last assistant turn only.
+    automodel_cfg = master_config.policy["automodel_cfg"]
+    if not automodel_cfg["enabled"]:
+        raise NotImplementedError("SDPO needs the Automodel backend.")
+    if automodel_cfg["context_parallel_size"] != 1:
+        raise NotImplementedError("SDPO does not support context parallelism.")
+    if sdpo_config.max_rollout_turns != 1:
+        raise NotImplementedError("SDPO aligns the teacher to a single assistant turn.")
+    # The update loop trains whole train_global_batch_size chunks only; a
+    # remainder would be silently skipped.
+    num_rollouts = (
+        sdpo_config.num_prompts_per_step * sdpo_config.num_generations_per_prompt
+    )
+    update_size = master_config.policy["train_global_batch_size"]
+    if num_rollouts % update_size != 0:
+        raise ValueError(
+            f"policy.train_global_batch_size ({update_size}) must divide "
+            f"num_prompts_per_step * num_generations_per_prompt ({num_rollouts})."
+        )
+
     # Build a GRPO-compatible master config by mapping shared fields.
     # grpo.setup only reads grpo_config for: num_prompts_per_step,
     # num_generations_per_prompt, max_num_steps, max_num_epochs, seed,
