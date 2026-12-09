@@ -123,22 +123,22 @@ class SDPOConfig(TypedDict):
     val_at_end: bool
     max_val_samples: int
     seed: int
-    # Rollouts per validation prompt (paper Table 12 §4 uses 4); val:accuracy
-    # averages over all of them. Default 1.
+    # Rollouts per validation prompt; val:accuracy averages over all of them.
+    # Default 1.
     val_num_generations_per_prompt: NotRequired[int]
     # SDPO-specific
     success_reward_threshold: float  # reward >= this counts as "successful"
     max_reprompt_len: int  # max tokens in teacher prompt
     topk_logits_k: int  # K in top-k logit distillation
-    # Teacher regularization (paper §2.3).
+    # Teacher regularization.
     # "none" (default): the teacher is the current policy conditioned on
     #   feedback; the paper's ablation shows that this eventually diverges.
     # "trust_region": the teacher's log-probs at the distillation ids are
     #   blended with those of the frozen initial policy:
     #   (1 - teacher_mix_coef) * log p_init + teacher_mix_coef * log p_teacher.
     teacher_regularization: NotRequired[str]
-    # Weight of the current policy in the blend (paper Eq. 10's alpha;
-    # default 0.01). Only read with teacher_regularization="trust_region".
+    # Weight of the current policy in the blend (default 0.01). Only read with
+    # teacher_regularization="trust_region".
     teacher_mix_coef: NotRequired[float]
     reprompt_template: NotRequired[str]  # uses {prompt} and {solution} placeholders
     remove_thinking_from_demo: NotRequired[bool]  # strip <think>…</think> from demos
@@ -802,7 +802,7 @@ def project_student_topk_to_teacher(
     each frame, so student prediction position ``S_prompt + j - 1`` pairs with
     teacher prediction position ``T_prompt + j - 1``. The teacher's logits are
     then evaluated at these ids (``Policy.get_logits_at_indices``), i.e. at the
-    student's top-k (paper §2.2), and ``align_teacher_topk`` maps the gathered
+    student's top-k, and ``align_teacher_topk`` maps the gathered
     logits back to student positions.
 
     Positions that are not response-token predictions are filled with vocab
@@ -861,12 +861,10 @@ def compute_teacher_targets(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Distillation targets for ``train_data`` under the policy's current weights.
 
-    The ids are the student's top-k at every position (paper §2.2: "only
-    computing the top-K logits of the student and the corresponding logits of
-    the teacher"). The targets are the teacher's log-probs over the full
-    vocabulary at those ids, optionally blended with the frozen initial
-    policy's, and aligned to student positions. The policy must be in
-    logprob-inference mode.
+    The ids are the student's top-k at every position. The targets are the
+    teacher's log-probs over the full vocabulary at those ids, optionally
+    blended with the frozen initial policy's, and aligned to student
+    positions. The policy must be in logprob-inference mode.
 
     Returns:
         (teacher_topk_logits, teacher_topk_indices), aligned to the student
@@ -1244,9 +1242,7 @@ def sdpo_train(
     make_div_by = policy_cfg.get("make_sequence_length_divisible_by", 1)
 
     teacher_regularization = sdpo_cfg.get("teacher_regularization", "none")
-    teacher_mix_coef = float(
-        sdpo_cfg.get("teacher_mix_coef", 0.01)
-    )  # paper Table 4: alpha = 0.01
+    teacher_mix_coef = float(sdpo_cfg.get("teacher_mix_coef", 0.01))
     if teacher_regularization not in ("none", "trust_region"):
         raise ValueError(
             f"sdpo.teacher_regularization must be 'none' or 'trust_region', got {teacher_regularization!r}"

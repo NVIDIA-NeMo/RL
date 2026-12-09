@@ -125,7 +125,7 @@ def _make_msg_log(prompt: str, response: str, env_feedback: str | None = None):
 
 
 def test_combined_mode_signals_both_successes_and_failures():
-    """Paper Table 2: combined mode distills on every rollout in a group.
+    """Combined mode distills on every rollout in a group.
 
     Group of 4: 2 successes + 2 failures. With at least one peer success,
     all 4 should get a teacher signal.
@@ -511,7 +511,7 @@ def test_align_teacher_topk_first_response_token_signal_nonzero():
     )
 
 
-# ── project_student_topk_to_teacher: student-selected indices (paper §2.2) ───
+# ── project_student_topk_to_teacher: student-selected indices ────────────────
 
 
 def test_project_student_topk_writes_at_teacher_prediction_positions():
