@@ -197,7 +197,7 @@ def test_build_sampling_params_supports_async_greedy_and_sampling_modes():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
-        logprobs_mode="processed",
+        logprobs_mode="raw",
         logprobs_simple_format=True,
     )
 
@@ -212,6 +212,23 @@ def test_build_sampling_params_supports_async_greedy_and_sampling_modes():
         include_stop_str_in_output=True,
         logprobs=True,
         logprobs_mode="processed",
+        logprobs_simple_format=True,
+    )
+
+    worker.TrtSamplingParams.reset_mock()
+    worker.cfg["temperature"] = 1.0
+    worker.cfg["top_p"] = 1.0
+    worker.cfg["top_k"] = None
+    worker._build_sampling_params(greedy=False)
+    worker.TrtSamplingParams.assert_called_once_with(
+        temperature=1.0,
+        top_p=1.0,
+        top_k=0,
+        max_tokens=4,
+        stop_token_ids=[9],
+        include_stop_str_in_output=True,
+        logprobs=True,
+        logprobs_mode="raw",
         logprobs_simple_format=True,
     )
 
