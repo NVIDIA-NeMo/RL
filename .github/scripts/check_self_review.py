@@ -121,11 +121,11 @@ def evaluate(
             return (
                 "failure",
                 "Self-review found without the review-pr-team footer — rerun "
-                f"/review-pr-team {pr_number} in a fresh Claude Code or Codex session",
+                f"/review-pr-team {pr_number} in a fresh Claude Code, Codex or Devin session",
             )
         return (
             "failure",
-            f"No self-review — run /review-pr-team {pr_number} in a fresh Claude Code or Codex session",
+            f"No self-review — run /review-pr-team {pr_number} in a fresh Claude Code, Codex or Devin session",
         )
     latest = max(own, key=lambda r: r.submitted_at)
     reason = not_accepted_reason(parse_marker(latest.body), policy, main_rev)

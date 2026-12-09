@@ -14,26 +14,28 @@
 """Who is running this review, and may it count as a self-review?
 
 Reads facts, not the model's own claim: harness and version from environment variables,
-model from the harness's session transcript, effort from Claude's CLAUDE_EFFORT
-environment variable or Codex's transcript, and the skill revision from the
-REVISION file next to this copy of the skill.
+model from the harness's session transcript or database, effort from Claude's
+CLAUDE_EFFORT environment variable, Codex's transcript or Devin's model UID, and the
+skill revision from the REVISION file next to this copy of the skill.
 
     review_identity.py preflight --pr N             # exit 2: this session wrote the PR's code
                                                     # exit 3: self-review with a harness/model/effort not allowed
     review_identity.py footer --pr N --head SHA     # the review-body footer: one `nemo-rl-review: …` line
 
 Standard library only, and runs on the older system `python3` some harnesses use (e.g. Codex).
-Needs the GitHub CLI `gh`, logged in, to read the PR, even in Codex sessions that use HTTP elsewhere.
+Needs the GitHub CLI `gh`, logged in, to read the PR, even in Codex or Devin sessions that use HTTP elsewhere.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -45,6 +47,7 @@ REPO = "NVIDIA-NeMo/RL"
 MARKER = "nemo-rl-review"
 
 CLAUDE_EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+DEVIN_EDIT_TOOLS = {"edit", "write", "notebook_edit"}
 # Codex writes patches inside code text, where line breaks may be a literal "\n".
 _PATCH_FILE = re.compile(r"\*\*\* (?:Update|Add|Delete) File: ([^\s\\'\"]+)")
 _PATCH_BODY = re.compile(r"\*\*\* Begin Patch.*?(?:\*\*\* End Patch|$)", re.S)
@@ -58,14 +61,15 @@ _GIT_OPTS_WITH_VALUE = {"-c", "--git-dir", "--work-tree", "--namespace"}
 
 @dataclass
 class Identity:
-    harness: str  # "claude-code", "codex" or "unknown"
+    harness: str  # "claude-code", "codex", "devin" or "unknown"
     version: str
     model: str
     effort: str
     transcript: Path | None
+    session_id: str | None = None
 
     def label(self) -> str:
-        names = {"claude-code": "Claude Code", "codex": "Codex"}
+        names = {"claude-code": "Claude Code", "codex": "Codex", "devin": "Devin"}
         return f"{names.get(self.harness, self.harness)} {self.version}"
 
 
@@ -80,6 +84,32 @@ def _jsonl(path: Path):
                 yield json.loads(line)
             except json.JSONDecodeError:
                 continue
+
+
+def _sqlite(path: Path, query: str, params: tuple = ()) -> list[tuple]:
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con:
+        return con.execute(query, params).fetchall()
+
+
+def _devin_session_id(cli_dir: Path) -> str | None:
+    locks = {
+        int(text): p.stem
+        for p in (cli_dir / "session_locks").glob("*.lock")
+        if (text := p.read_text().strip()).isdigit()
+    }
+    if not locks:
+        return None
+    out = subprocess.run(
+        ["ps", "-eo", "pid=,ppid="], check=True, capture_output=True, text=True
+    ).stdout
+    ppids = {
+        int(a): int(b)
+        for a, b in (line.split() for line in out.splitlines() if line.strip())
+    }
+    pid = os.getppid()
+    while pid > 1 and pid not in locks:
+        pid = ppids.pop(pid, 0)
+    return locks.get(pid)
 
 
 def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Identity:
@@ -121,6 +151,25 @@ def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Ident
         return Identity(
             "codex", env.get("CODEX_VERSION", "unknown"), model, effort, transcript
         )
+    if env.get("AI_AGENT", "").startswith("devin_") and env.get("CHISEL_SESSION_DB"):
+        db = Path(env["CHISEL_SESSION_DB"])
+        sid = _devin_session_id(db.parent)
+        rows = (
+            _sqlite(db, "SELECT model FROM sessions WHERE id = ?", (sid,))
+            if sid and db.is_file()
+            else []
+        )
+        transcript = db if rows else None
+        raw_model = rows[0][0] if rows and rows[0][0] else "unknown"
+        base, _, tail = raw_model.rpartition("-")
+        model, effort = (
+            (base, tail)
+            if base and tail in POLICY["effort_order"]["devin"]
+            else (raw_model, "unknown")
+        )
+        parts = env["AI_AGENT"].split("_")
+        version = parts[1].replace("-", ".") if len(parts) >= 2 else "unknown"
+        return Identity("devin", version, model, effort, transcript, session_id=sid)
     return Identity("unknown", "unknown", "unknown", "unknown", None)
 
 
@@ -128,7 +177,9 @@ def not_allowed_reason(ident: Identity) -> str | None:
     """Return why this harness/model/effort can't count as a self-review, or None if it can."""
     models = POLICY["allowed_models"].get(ident.harness)
     if models is None:
-        return f"harness `{ident.harness}` is not allowed; use Claude Code or Codex"
+        return (
+            f"harness `{ident.harness}` is not allowed; use Claude Code, Codex or Devin"
+        )
     if ident.model not in models:
         return f"model `{ident.model}` is not allowed with {ident.harness}; use one of {', '.join(models)}"
     order = POLICY["effort_order"][ident.harness]
@@ -276,14 +327,14 @@ def _js_strings(code: str) -> list[str]:
 
 
 def same_session_evidence(
-    transcript: Path | None, pr_files: list[str], repo_root: str
+    transcript: Path | None,
+    pr_files: list[str],
+    repo_root: str,
+    session_id: str | None = None,
 ) -> list[str]:
     """Lines of evidence that this session edited the PR's files or committed in this repo."""
     if transcript is None:
         return []
-    # Subagents (Agent tool, forks) log their tool calls in <sid>/subagents/, not in <sid>.jsonl.
-    subagents = sorted((transcript.with_suffix("") / "subagents").glob("*.jsonl"))
-    rows = [row for path in [transcript, *subagents] for row in _jsonl(path)]
     pr_set = set(pr_files)
     evidence = []
 
@@ -292,57 +343,107 @@ def same_session_evidence(
         if committed:
             evidence.append("ran git commit/push in this repo")
 
-    failed = {  # Claude Code tool calls whose result was an error
-        block.get("tool_use_id")
-        for row in rows
-        if row.get("type") == "user"
-        for block in (row.get("message") or {}).get("content") or []
-        if isinstance(block, dict)
-        and block.get("type") == "tool_result"
-        and block.get("is_error")
-    }
-    codex_cwd = None
-    for row in rows:
-        if row.get("type") == "assistant":  # Claude Code
-            cwd = row.get("cwd") or None
-            for block in (row.get("message") or {}).get("content") or []:
-                if (
-                    not isinstance(block, dict)
-                    or block.get("type") != "tool_use"
-                    or block.get("id") in failed
-                ):
-                    continue
-                args = block.get("input") or {}
-                if block.get("name") in CLAUDE_EDIT_TOOLS:
-                    path = args.get("file_path") or args.get("notebook_path") or ""
-                    record([_repo_path(path, cwd, repo_root) or ""], False)
-                if block.get("name") == "Bash":
-                    record(*_shell_actions(args.get("command", ""), cwd, repo_root))
-        payload = row.get("payload") or {}
-        if row.get("type") == "turn_context":  # Codex
-            codex_cwd = payload.get("cwd") or codex_cwd
-        if row.get("type") != "response_item":
-            continue
-        if payload.get("type") in ("custom_tool_call", "function_call"):  # Codex
-            # Patches (apply_patch, or a patch passed to a command) name their files.
-            text = payload.get("input") or payload.get("arguments") or ""
-            record(
-                [
-                    _repo_path(p, codex_cwd, repo_root) or ""
-                    for p in _PATCH_FILE.findall(text)
-                ],
-                False,
+    if transcript.suffix == ".db":  # sqlite
+        assert session_id is not None
+        cwd_rows = _sqlite(
+            transcript,
+            "SELECT working_directory FROM sessions WHERE id = ?",
+            (session_id,),
+        )
+        devin_cwd = cwd_rows[0][0] if cwd_rows else None
+
+        failed_devin = {
+            tid
+            for (tid,) in _sqlite(
+                transcript,
+                "SELECT tool_call_id FROM tool_call_state WHERE session_id = ? "
+                "AND json_extract(tool_call_update_json, '$.status') IN ('failed', 'cancelled', 'error')",
+                (session_id,),
             )
-        if payload.get("type") == "custom_tool_call":  # Codex code mode
-            code = _PATCH_BODY.sub("", payload.get("input") or "")
-            workdir = _JS_WORKDIR.search(code)
-            shell_dir = _resolve(codex_cwd, workdir.group(1)) if workdir else codex_cwd
-            for literal in _js_strings(code):
-                record(*_shell_actions(literal, shell_dir, repo_root))
-        if payload.get("type") == "function_call":  # Codex exec_command / shell
-            command, workdir = _function_call_command(payload.get("arguments") or "")
-            shell_dir = _resolve(codex_cwd, workdir) if workdir else codex_cwd
-            record(*_shell_actions(_PATCH_BODY.sub("", command), shell_dir, repo_root))
+        }
+
+        for (raw,) in _sqlite(
+            transcript,
+            "SELECT chat_message FROM message_nodes WHERE session_id = ?",
+            (session_id,),
+        ):
+            for tc in json.loads(raw).get("tool_calls") or []:
+                if tc.get("id") in failed_devin:
+                    continue
+                name, args = tc.get("name"), tc.get("arguments") or {}
+                if name in DEVIN_EDIT_TOOLS:
+                    path = args.get("file_path") or args.get("notebook_path") or ""
+                    record([_repo_path(path, devin_cwd, repo_root) or ""], False)
+                elif name == "exec":
+                    workdir = args.get("workdir")
+                    shell_dir = _resolve(devin_cwd, workdir) if workdir else devin_cwd
+                    record(
+                        *_shell_actions(args.get("command", ""), shell_dir, repo_root)
+                    )
+    else:  # jsonl
+        # Subagents (Agent tool, forks) log their tool calls in <sid>/subagents/, not in <sid>.jsonl.
+        subagents = sorted((transcript.with_suffix("") / "subagents").glob("*.jsonl"))
+        rows = [row for path in [transcript, *subagents] for row in _jsonl(path)]
+
+        failed = {  # Claude Code tool calls whose result was an error
+            block.get("tool_use_id")
+            for row in rows
+            if row.get("type") == "user"
+            for block in (row.get("message") or {}).get("content") or []
+            if isinstance(block, dict)
+            and block.get("type") == "tool_result"
+            and block.get("is_error")
+        }
+
+        codex_cwd = None
+        for row in rows:
+            if row.get("type") == "assistant":  # Claude Code
+                cwd = row.get("cwd") or None
+                for block in (row.get("message") or {}).get("content") or []:
+                    if (
+                        not isinstance(block, dict)
+                        or block.get("type") != "tool_use"
+                        or block.get("id") in failed
+                    ):
+                        continue
+                    args = block.get("input") or {}
+                    if block.get("name") in CLAUDE_EDIT_TOOLS:
+                        path = args.get("file_path") or args.get("notebook_path") or ""
+                        record([_repo_path(path, cwd, repo_root) or ""], False)
+                    if block.get("name") == "Bash":
+                        record(*_shell_actions(args.get("command", ""), cwd, repo_root))
+            payload = row.get("payload") or {}
+            if row.get("type") == "turn_context":  # Codex
+                codex_cwd = payload.get("cwd") or codex_cwd
+            if row.get("type") != "response_item":
+                continue
+            if payload.get("type") in ("custom_tool_call", "function_call"):  # Codex
+                # Patches (apply_patch, or a patch passed to a command) name their files.
+                text = payload.get("input") or payload.get("arguments") or ""
+                record(
+                    [
+                        _repo_path(p, codex_cwd, repo_root) or ""
+                        for p in _PATCH_FILE.findall(text)
+                    ],
+                    False,
+                )
+            if payload.get("type") == "custom_tool_call":  # Codex code mode
+                code = _PATCH_BODY.sub("", payload.get("input") or "")
+                workdir = _JS_WORKDIR.search(code)
+                shell_dir = (
+                    _resolve(codex_cwd, workdir.group(1)) if workdir else codex_cwd
+                )
+                for literal in _js_strings(code):
+                    record(*_shell_actions(literal, shell_dir, repo_root))
+            if payload.get("type") == "function_call":  # Codex exec_command / shell
+                command, workdir = _function_call_command(
+                    payload.get("arguments") or ""
+                )
+                shell_dir = _resolve(codex_cwd, workdir) if workdir else codex_cwd
+                record(
+                    *_shell_actions(_PATCH_BODY.sub("", command), shell_dir, repo_root)
+                )
+
     return sorted(set(evidence))
 
 
@@ -456,7 +557,10 @@ def main(argv: list[str] | None = None) -> int:
         ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True
     ).stdout.strip()
     evidence = same_session_evidence(
-        ident.transcript, [f["path"] for f in pr["files"]], repo_root or "/"
+        ident.transcript,
+        [f["path"] for f in pr["files"]],
+        repo_root or "/",
+        session_id=ident.session_id,
     )
     if evidence:
         print(
@@ -465,13 +569,13 @@ def main(argv: list[str] | None = None) -> int:
             + "), so its review would be biased."
         )
         print(
-            f"Open a fresh Claude Code or Codex session and run /review-pr-team {args.pr} there."
+            f"Open a fresh Claude Code, Codex or Devin session and run /review-pr-team {args.pr} there."
         )
         return 2
     if kind == "self" and (reason := not_allowed_reason(ident)):
         print(f"STOP: this can't count as a self-review: {reason}.")
         print(
-            f"Run /review-pr-team {args.pr} in a fresh Claude Code or Codex session with an allowed model."
+            f"Run /review-pr-team {args.pr} in a fresh Claude Code, Codex or Devin session with an allowed model."
         )
         return 3
     if me is None:

@@ -1,6 +1,6 @@
 ---
 name: review-pr-team
-description: Deep parallel review of NVIDIA-NeMo/RL pull requests using Claude Code agent teams or Codex collaboration agents. Coordinates specialist, adversarial, and comment-editing passes, then presents all surviving findings for approval before staging a pending GitHub review. Use for /review-pr-team, $review-pr-team, or a requested team review with a PR number.
+description: Deep parallel review of NVIDIA-NeMo/RL pull requests using Claude Code agent teams, Codex collaboration agents, or Devin CLI subagents. Coordinates specialist, adversarial, and comment-editing passes, then presents all surviving findings for approval before staging a pending GitHub review. Use for /review-pr-team, $review-pr-team, or a requested team review with a PR number.
 when_to_use: Deep multi-agent review of a PR; '/review-pr-team <number>'; 'team review PR', 'thorough parallel review'. Requires CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1.
 argument-hint: "<pr-number>"
 allowed-tools:
@@ -29,6 +29,8 @@ Review a pull request using a coordinated team of specialized agents.
 
 **Codex**: invoke as `$review-pr-team <pr-number>`. Read [Codex runtime](runtime/codex.md) before Phase 0; it maps the tool names used below (`Agent`, `TaskCreate`, `TaskList`, `TaskUpdate`, `SendMessage`, `AskUserQuestion`) to Codex operations and covers GitHub access without `gh`. The Claude Code requirement and sandbox setting above do not apply in Codex. Claude Code follows the remaining workflow as written. Codex applies the runtime adapter to its execution and dispatched prompts; review criteria remain shared.
 
+**Devin CLI**: invoke as `/review-pr-team <pr-number>`. Read [Devin runtime](runtime/devin.md) before Phase 0; it maps the tool names used below (`Agent`, `TaskCreate`, `TaskList`, `TaskUpdate`, `SendMessage`, `AskUserQuestion`) to Devin subagent operations (`run_subagent`, `read_subagent`, `resume`), specifies subagent profile/model parity and leader-brokered handoffs, and covers GitHub access without `gh`. The Claude Code requirement and sandbox setting above do not apply in Devin CLI; review criteria and approval gates remain shared.
+
 ---
 
 ## Phase 0: Parse & Validate
@@ -43,13 +45,13 @@ If invalid, ask the user for a valid PR number.
 
 ### 0.1 Preflight: who is reviewing (MANDATORY, before anything else)
 
-Run this skill's own copy of the identity script (the one next to this file, never another copy). This script needs the GitHub CLI `gh`, logged in, in both Claude Code and Codex. In Codex it is the only step that does; the rest can use the HTTP path in [Codex runtime](runtime/codex.md). If `gh` is missing, the script says so and exits; ask the user to install `gh` and run `gh auth login`.
+Run this skill's own copy of the identity script (the one next to this file, never another copy). This script needs the GitHub CLI `gh`, logged in, in Claude Code, Codex and Devin CLI. In Codex and Devin CLI it is the only step that does; the rest can use the HTTP path in [Codex runtime](runtime/codex.md) or [Devin runtime](runtime/devin.md). If `gh` is missing, the script says so and exits; ask the user to install `gh` and run `gh auth login`.
 
 ```bash
 python3 <this skill's directory>/scripts/review_identity.py preflight --pr $PRNUM
 ```
 
-- **Exit 2 — STOP.** This session wrote code in this PR (its transcript shows edits to the PR's files, by an edit tool or by a shell command, or a commit/push in this repo). A review from the session that wrote the code is biased. Do not review and do not post anything. Tell the user: "Open a fresh Claude Code or Codex session and run /review-pr-team $PRNUM there."
+- **Exit 2 — STOP.** This session wrote code in this PR (its transcript shows edits to the PR's files, by an edit tool or by a shell command, or a commit/push in this repo). A review from the session that wrote the code is biased. Do not review and do not post anything. Tell the user: "Open a fresh Claude Code, Codex or Devin session and run /review-pr-team $PRNUM there."
 - **Exit 3 — STOP.** The user is the PR author, so this is a self-review, and the harness, model or effort is not on the allow-list (`self-review-policy.json`; e.g. Sonnet, or effort below medium). Do not review. Show the script's message and tell the user to rerun in a fresh session with an allowed model.
 - **Exit 0** — continue. Remember the printed review kind (`self` or `expert`) for Phase 3. A bot app token, such as Autobot's, gets HTTP 403 on `gh api user` because no user is behind it. The script prints `expert (bot-app-token)` and `OK (bot-app-token)`. A bot review is never a self-review. Continue without asking anyone. Any other `gh api user` failure (not logged in, network) stops the script with an error: fix `gh auth` and rerun. If it printed `WARNING: no session log found, so same-session edits could not be checked` instead of `OK`, the script could not find this session's log (for example, history saving is off), so it could not check for edits. Tell the user, and continue only if they confirm this session did not write the PR. A self-review cannot get here: without a log the model is unknown, so it already stopped with exit 3.
 
