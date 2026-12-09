@@ -423,10 +423,16 @@ def test_pipeline_parallel_preallocation_checks(config, mutate, match):
 
 
 @pytest.mark.parametrize("lookahead", [0, 1, 2])
-def test_dapo_full_batch_supported(config: dict[str, Any], lookahead: int) -> None:
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_dapo_supported(
+    config: dict[str, Any], lookahead: int, streaming: bool
+) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
     config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
     prompts = config["grpo"]["num_prompts_per_step"]
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+        config["async_rl"]["max_groups_for_streaming_train"] = 1
     config["async_rl"]["sampler"]["max_lookahead_versions"] = lookahead
     config["async_rl"]["max_inflight_prompts"] = (lookahead + 1) * prompts
     config["async_rl"]["max_buffered_rollouts"] = (lookahead + 1) * prompts
@@ -441,6 +447,7 @@ def test_dapo_full_batch_supported(config: dict[str, Any], lookahead: int) -> No
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
     validate_automodel_dapo_layout(master, policy_dp=2)
+    assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=2) == 1
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -457,19 +464,13 @@ def test_dapo_rejects_independent_loss_normalization(
         )
 
 
-def test_dapo_streaming_deferred(config: dict[str, Any]) -> None:
-    config["grpo"]["use_dynamic_sampling"] = True
-    config["async_rl"]["min_groups_for_streaming_train"] = 1
-    with pytest.raises(ValueError, match="use_dynamic_sampling with streaming"):
-        check_unsupported_feature(
-            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
-        )
-
-
+@pytest.mark.parametrize("streaming", [False, True])
 def test_dapo_dynamic_execution_requires_joint_qualification(
-    config: dict[str, Any],
+    config: dict[str, Any], streaming: bool
 ) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
     config["policy"]["dynamic_batching"]["enabled"] = True
     with pytest.raises(ValueError, match="policy.dynamic_batching.enabled"):
         check_unsupported_feature(

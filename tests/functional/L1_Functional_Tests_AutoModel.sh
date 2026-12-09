@@ -57,6 +57,7 @@ run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_streaming_sm
     policy.dynamic_batching.enabled=true \
     policy.dynamic_batching.train_mb_tokens=1024 \
     policy.dynamic_batching.logprob_mb_tokens=2048
+run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_dapo_smoke.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then

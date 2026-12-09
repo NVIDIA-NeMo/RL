@@ -340,6 +340,10 @@ def _run_split(
                 )
                 for batch in batches:
                     _dispatch_batch(policy, batch)
+                    if partial_dispatch:
+                        policy.prepare_for_lp_inference(keep_train_buffers=True)
+                        policy.get_logprobs(_logprob_inputs(batch))
+                        policy.prepare_for_training()
                 if abort:
                     ray.get(
                         worker_group.run_all_workers_single_data(
@@ -536,8 +540,11 @@ def test_partial_dispatch_matches_fp32_sync_train(tiny_fp32_model_path) -> None:
 
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
+@pytest.mark.parametrize(
+    "partial_dispatch", [False, True], ids=["one_chunk", "streaming"]
+)
 def test_exhausted_tail_matches_direct_accepted_rows(
-    request: pytest.FixtureRequest, expert_parallel_size: int
+    request: pytest.FixtureRequest, expert_parallel_size: int, partial_dispatch: bool
 ) -> None:
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
@@ -555,6 +562,7 @@ def test_exhausted_tail_matches_direct_accepted_rows(
         logprob_chunk_size=None,
         precision="float32",
         torch_moe=True,
+        batch_size=8,
     )
     accepted_rows = policy.cfg["train_global_batch_size"] // 2
     data = _make_grpo_batch(accepted_rows)
@@ -573,15 +581,18 @@ def test_exhausted_tail_matches_direct_accepted_rows(
         logprob_chunk_size=None,
         precision="float32",
         torch_moe=True,
+        batch_size=8,
     )
     try:
-        split_results = _run_split(policy, data)
+        split_results = _run_split(policy, data, partial_dispatch=partial_dispatch)
         split_weights = _local_weights(policy)
     finally:
         policy.shutdown()
         cluster.shutdown()
 
-    _assert_step_metrics_match(sync_results, split_results)
+    _assert_step_metrics_match(
+        sync_results, split_results, partial_dispatch=partial_dispatch
+    )
     for expected, actual in zip(sync_weights, split_weights, strict=True):
         torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
 

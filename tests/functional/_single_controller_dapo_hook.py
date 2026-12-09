@@ -41,6 +41,7 @@ _ACCEPTED = {
     "below_floor": {1, 3, 5, 7, 9, 10, 11, 12},
     "empty": set(),
     "budget": set(),
+    "budget_after_dispatch": {0, 1, 2, 3},
 }
 
 
@@ -63,6 +64,13 @@ class _ScriptedRollout:
 
     async def run_rollout(self, sample: DatumSpec) -> PromptGroupRecord:
         prompt_idx = sample["idx"]
+        if self.scenario == "budget_after_dispatch" and prompt_idx >= 4:
+            async with asyncio.timeout(300):
+                while not (
+                    self.events_path.exists()
+                    and '"event": "dispatch"' in self.events_path.read_text()
+                ):
+                    await asyncio.sleep(0.1)
         accepted = prompt_idx in _ACCEPTED[self.scenario]
         await asyncio.sleep(0.001 * (prompt_idx % 3))
         completions = []
@@ -121,6 +129,10 @@ class _RecordingTrainer:
             group_ids=[tag[GROUP_ID_TAG] for tag in meta.tags],
         )
 
+    def begin_train_step(self, *args: Any, **kwargs: Any) -> None:
+        self._delegate.begin_train_step(*args, **kwargs)
+        append_event(self._events_path, "begin")
+
     def finish_train_step(self) -> dict[str, Any]:
         result = self._delegate.finish_train_step()
         append_event(
@@ -156,7 +168,7 @@ def _scripted_data(tokenizer: Any, *args: Any, **kwargs: Any) -> tuple:
             extra_env_info=None,
             task_name="math",
         )
-        for prompt_idx in range(30 if scenario == "budget" else 20)
+        for prompt_idx in range(30 if scenario.startswith("budget") else 20)
     ]
     return samples, None, {}, {}
 
@@ -172,6 +184,12 @@ def _setup_scripted(
     assert master_config.grpo.max_num_steps == 1
     assert not master_config.data["shuffle"]
     events_path = Path(os.environ["DAPO_TEST_EVENTS"])
+    append_event(
+        events_path,
+        "configuration",
+        streaming=master_config.async_rl.min_groups_for_streaming_train < 10,
+        chunk_cap=master_config.async_rl.max_groups_for_streaming_train,
+    )
     actor_args, timings = _original_setup(master_config, tokenizer, *args, **kwargs)
     actor_args.rollout_manager._impl = _ScriptedRollout(
         actor_args.rollout_manager._impl,
@@ -192,15 +210,25 @@ def check_events() -> None:
         for line in Path(os.environ["DAPO_TEST_EVENTS"]).read_text().splitlines()
     ]
     generated = [event for event in events if event["event"] == "generated"]
+    configurations = [event for event in events if event["event"] == "configuration"]
+    assert len(configurations) == 1, events
+    streaming = configurations[0]["streaming"]
+    chunk_cap = configurations[0]["chunk_cap"]
+    begins = [event for event in events if event["event"] == "begin"]
     finishes = [event for event in events if event["event"] == "finish"]
+    aborts = [event for event in events if event["event"] == "abort"]
     dispatches = [event for event in events if event["event"] == "dispatch"]
     assert any(not event["accepted"] for event in generated), events
     generated_ids = [event["prompt_idx"] for event in generated]
     assert len(generated_ids) == len(set(generated_ids)), generated_ids
-    if scenario == "budget":
+    assert len(begins) == int(bool(dispatches)), events
+    if scenario.startswith("budget"):
         assert len(generated) <= 20
-        assert not finishes and not dispatches, events
-        return
+        assert not finishes, events
+        if scenario == "budget":
+            assert not dispatches, events
+            return
+        assert streaming and dispatches, events
     assert {
         event["prompt_idx"] for event in generated if event["accepted"]
     } == _ACCEPTED[scenario]
@@ -208,18 +236,29 @@ def check_events() -> None:
         sample_id for event in dispatches for sample_id in event["sample_ids"]
     ]
     assert len(sample_ids) == len(set(sample_ids))
+    group_ids = [group_id for event in dispatches for group_id in event["group_ids"]]
+    assert Counter(group_ids) == Counter({group_id: 4 for group_id in group_ids})
+    for event in dispatches:
+        assert len(set(event["group_ids"])) <= chunk_cap, event
+        assert set(Counter(event["group_ids"]).values()) == {4}, event
+    if dispatches:
+        assert Counter(
+            prompt_idx for event in dispatches for prompt_idx in event["prompt_ids"]
+        ) == Counter({prompt_idx: 4 for prompt_idx in _ACCEPTED[scenario]})
+        assert len(set(group_ids)) == len(_ACCEPTED[scenario])
+        if streaming and scenario != "budget_after_dispatch":
+            assert len(dispatches) > 1, events
     if scenario in ("full", "tail"):
-        assert len(finishes) == len(dispatches) == 1, events
-        assert Counter(dispatches[0]["prompt_ids"]) == Counter(
-            {prompt_idx: 4 for prompt_idx in _ACCEPTED[scenario]}
-        )
-        assert len(set(dispatches[0]["group_ids"])) == len(_ACCEPTED[scenario])
-        assert not any(event["event"] == "abort" for event in events)
+        assert len(finishes) == 1 and dispatches, events
+        if not streaming:
+            assert len(dispatches) == 1, events
+        assert not aborts, events
     else:
         assert not finishes, events
-        if dispatches:
-            assert scenario == "below_floor"
-            assert any(event["event"] == "abort" for event in events)
+        if scenario == "below_floor":
+            assert dispatches and len(aborts) == 1, events
+        elif scenario == "empty":
+            assert not dispatches and not aborts, events
 
 
 if __name__ == "__main__":

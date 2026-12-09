@@ -521,7 +521,7 @@ With data-plane checkpointing, completed groups retain their queue order, select
 
 ## Dynamic sampling
 
-AutoModel supports dynamic sampling with full-batch dispatch. The [DAPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n4g-automodel-single-controller.yaml) uses `in_order`, disaggregated async vLLM, TP=CP=PP=1 and fixed microbatches.
+AutoModel supports dynamic sampling with full-batch or streaming dispatch. The [DAPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml) uses `in_order`, disaggregated async vLLM, TP=CP=PP=1 and fixed microbatches.
 Set `loss_fn.positive_example_nll_weight` and MoE auxiliary-loss coefficients to zero.
 Each prompt group must shard evenly across policy DP and train and logprob microbatches. At data exhaustion, a short step that meets the training threshold uses the actual valid counts for normalization.
 
