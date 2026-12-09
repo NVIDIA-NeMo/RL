@@ -76,37 +76,40 @@ When these build arguments are set, the corresponding `uv sync --extra` commands
 > [!NOTE]
 > If you skip vLLM, SGLang, or TRT-LLM during the build but later try to use those backends at runtime, the dependencies will be fetched and built on-demand. This may add significant setup time on first use.
 
-## Overriding Packages in the vLLM Worker Venvs
+## Overriding Packages in the Worker Venvs
 
-`VLLM_VENV_PACKAGE_OVERRIDES` installs the listed packages over the locked ones in every worker venv that carries the `vllm` extra. It is empty by default. Use it to run a newer vLLM than the one `uv.lock` pins, on a torch built for a newer CUDA toolkit, which the lock cannot express for a single extra:
+`VENV_PACKAGE_OVERRIDES_DIR` names a directory of requirements files, one per extra (`<extra>.txt`). The build installs each file over the locked packages in every worker venv that carries that extra. It is empty by default, so the default image holds exactly what `uv.lock` pins.
+
+Use it for a package set that `uv.lock` cannot express for a single extra. `docker/venv_overrides/rubin` is the set for Rubin (VR200) GPUs, which need a newer CUDA toolkit, torch and Triton than the lock pins:
 
 ```sh
 docker buildx build -f docker/Dockerfile \
-    --build-arg VLLM_VENV_PACKAGE_OVERRIDES=vllm==0.34.0,torch==2.15.0+cu134,torchvision==0.29.2+cu134,torchaudio==2.11.1+cu134,triton==3.9.0,nvidia-cublas==13.7.0.27 \
-    --tag <registry>/nemo-rl:latest \
+    --build-arg BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.10-cuda13.4-devel-ubuntu24.04 \
+    --build-arg SKIP_TRTLLM_BUILD=1 \
+    --build-arg VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin \
+    --tag <registry>/nemo-rl:rubin \
     .
 ```
 
-The value is a comma-separated list of requirements, normally exact pins. Override torch together with its companion packages (torchvision, torchaudio): torchaudio refuses to import next to a torch built for a different CUDA version. Packages come from PyPI and from `VLLM_VENV_PACKAGE_OVERRIDES_INDEX`, a comma-separated list of extra indexes (default: the PyTorch cu134 index).
+TensorRT-LLM does not build on that base image yet, hence `SKIP_TRTLLM_BUILD=1`.
 
-The list may include `vllm` itself and nightly wheels. The listed requirements also override what the installed packages ask for, so a vLLM wheel that pins an older torch still installs next to the torch you list. A requirement that names a pre-release allows one for that package:
+| File | Venvs it changes | What it installs |
+|---|---|---|
+| `vllm.txt` | venvs with the `vllm` extra | vLLM 0.34.0 on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio, Triton and cuBLAS |
+| `mcore.txt` | venvs with the `mcore` extra | Triton 3.9.0 and the flash-linear-attention release that supports it |
+| `automodel.txt` | venvs with the `automodel` extra | the same as `mcore.txt` |
 
-```sh
---build-arg VLLM_VENV_PACKAGE_OVERRIDES_INDEX=https://download.pytorch.org/whl/nightly/cu135,https://download.pytorch.org/whl/nightly/cu134,https://wheels.vllm.ai/4f0ecfff6be6f4d28ba91ad4d44b43b4100d4f2d \
---build-arg VLLM_VENV_PACKAGE_OVERRIDES=vllm==0.34.0rc1.dev1193,torch==2.16.0.dev20261116+cu135,torchvision==0.30.0.dev20261116+cu134,torchaudio==2.11.0.dev20261116+cu134
-```
+Rules for a requirements file:
 
-When the overridden venv has a Triton wheel with its own `ptxas-blackwell`, the build also sets `TRITON_PTXAS_BLACKWELL_PATH` to it for that venv (through a `.pth` file, unless the variable is already set). Otherwise flashinfer points Triton at the base image's `ptxas`, which can be too old for the GPU the overridden torch targets.
+- **Exact pins.** The listed requirements also override what the installed packages ask for, so a vLLM wheel that pins an older torch still installs next to the torch you list.
+- **Torch with its companions.** Override torch together with torchvision and torchaudio: torchaudio refuses to import next to a torch built for a different CUDA version.
+- **Training venvs keep the locked torch.** The compiled training extensions are built against it, so `mcore.txt` and `automodel.txt` hold only packages that do not link to torch.
 
-`MCORE_VENV_PACKAGE_OVERRIDES` does the same for the worker venvs that carry the `mcore` extra, with the same index list. It is also empty by default. The compiled training extensions are built against the locked torch, so use it for packages that do not link to torch, such as a Triton whose compiler knows a newer GPU:
+Packages come from PyPI and from `VENV_PACKAGE_OVERRIDES_INDEX`, a comma-separated list of extra indexes (default: the PyTorch cu134 index).
 
-```sh
---build-arg MCORE_VENV_PACKAGE_OVERRIDES=triton==3.9.0
-```
+When an overridden venv has a Triton wheel with its own `ptxas-blackwell`, the build also sets `TRITON_PTXAS_BLACKWELL_PATH` to it for that venv (through a `.pth` file, unless the variable is already set). Otherwise flashinfer points Triton at the base image's `ptxas`, which can be too old for the GPU the overridden torch targets.
 
-`AUTOMODEL_VENV_PACKAGE_OVERRIDES` does the same for the worker venvs that carry the `automodel` extra. It is also empty by default.
-
-None of the three arguments changes a venv that carries the `modelopt` extra. The NVFP4 quantization kernels in ModelOpt call a Triton API that Triton 3.9 removed, so those venvs keep the locked packages and do not run on Rubin.
+A venv that carries the `modelopt` extra is never changed. The NVFP4 quantization kernels in ModelOpt call a Triton API that Triton 3.9 removed, so those venvs keep the locked packages and do not run on Rubin.
 
 The overridden venvs no longer match `uv.lock`. Anything that rebuilds them from the lock restores the locked packages: `uv sync`, `uv run --extra vllm`, `NRL_FORCE_REBUILD_VENVS=true`, or a `NEMO_RL_VENV_DIR` that points away from the prebuilt venvs.
 

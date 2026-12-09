@@ -1,0 +1,6 @@
+# Rubin (VR200, sm_107): the Triton whose compiler knows sm_107. The compiled training
+# extensions are built against the locked torch, so only packages that do not link to
+# torch belong here.
+triton==3.9.0
+flash-linear-attention==0.6.0
+fla-core==0.6.0

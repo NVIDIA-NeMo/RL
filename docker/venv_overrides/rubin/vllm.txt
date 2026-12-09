@@ -1,0 +1,10 @@
+# Rubin (VR200, sm_107): vLLM on a torch built for CUDA 13.4, with the Triton whose
+# compiler knows sm_107. Override torch together with torchvision and torchaudio:
+# torchaudio refuses to import next to a torch built for a different CUDA version.
+vllm==0.34.0
+torch==2.15.0+cu134
+torchvision==0.29.2+cu134
+torchaudio==2.11.1+cu134
+triton==3.9.0
+nvidia-cublas==13.7.0.27
+transformers==5.22.0
