@@ -1263,13 +1263,13 @@ def test_reserved_http_server_port_is_selected_by_worker_rank(
 
 def test_model_owned_packing_capability_is_detected():
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
-        _model_self_packs_for_cp,
+        model_self_packs_for_cp,
     )
 
     class ModelOwnedPackingModel:
         model_owns_packing = True
 
-    assert _model_self_packs_for_cp(ModelOwnedPackingModel())
+    assert model_self_packs_for_cp(ModelOwnedPackingModel())
 
 
 def test_model_owned_mtp_loss_mask_packing_capability_is_detected():
@@ -1346,10 +1346,10 @@ def test_collect_mtp_hf_layer_names_empty_inputs():
 
 def test_regular_model_does_not_delegate_packing():
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
-        _model_self_packs_for_cp,
+        model_self_packs_for_cp,
     )
 
-    assert not _model_self_packs_for_cp(object())
+    assert not model_self_packs_for_cp(object())
 
 
 def test_model_cp_slicing_capability_is_detected():
@@ -2129,10 +2129,10 @@ def test_qwen3vl_type_fallback_still_delegates_packing():
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
 
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
-        _model_self_packs_for_cp,
+        model_self_packs_for_cp,
     )
 
-    assert _model_self_packs_for_cp(Qwen3VLModel.__new__(Qwen3VLModel))
+    assert model_self_packs_for_cp(Qwen3VLModel.__new__(Qwen3VLModel))
 
 
 class _FakeTrainableModel:
@@ -3711,9 +3711,9 @@ def test_worker_initialization_preserves_only_restored_rng(
             "setup_distributed",
             "handle_model_import",
             "validate_megatron_config",
-            "_model_self_packs_for_cp",
-            "_model_has_chunkwise_cp",
-            "_model_needs_router_padding_mask",
+            "model_self_packs_for_cp",
+            "model_has_chunkwise_cp",
+            "model_needs_router_padding_mask",
             "_model_self_packs_mtp_loss_mask",
             "model_slices_context_parallel_inputs",
             "model_media_placeholder_token_id",

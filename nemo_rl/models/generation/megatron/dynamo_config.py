@@ -38,6 +38,10 @@ from nemo_rl.models.generation.megatron.config import (
     merged_inference_megatron_cfg,
 )
 
+# Dynamo component each role registers under: the frontend's prefill router
+# sends the prefill leg to "prefill" and the decode leg to "backend".
+DYNAMO_COMPONENT_BY_ROLE: dict[Role, str] = {"prefill": "prefill", "decode": "backend"}
+
 # How the engines take new weights. None is NeMo RL's packed collective: train
 # rank zero exports HF tensors and broadcasts them to every engine rank, which
 # imports them into Megatron. "mcore" is Megatron-Core's native refit, where
