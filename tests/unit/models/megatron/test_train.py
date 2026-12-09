@@ -93,8 +93,8 @@ class TestModelForward:
         assert torch.equal(result, mock_output)
         mock_model.assert_called_once()
 
-    def test_model_forward_filters_unsupported_optional_kwargs(self):
-        """Models whose forward() omits optional kwargs (e.g. padding_mask/fp32_output) must not TypeError."""
+    def test_model_forward_omits_unsupported_fp32_output_only(self):
+        """Models whose forward() omits fp32_output skip defer_fp32_logits without dropping required kwargs."""
         from nemo_rl.models.megatron.train import model_forward
 
         received: dict[str, Any] = {}
@@ -119,8 +119,22 @@ class TestModelForward:
             "nemo_rl.models.megatron.train.get_model_config",
             return_value=SimpleNamespace(sequence_parallel=False),
         ):
-            with pytest.warns(UserWarning, match="does not accept optional kwargs"):
+            with pytest.warns(UserWarning, match="does not accept 'fp32_output'"):
                 result = model_forward(
+                    model=model,
+                    data_dict=mock_data_dict,
+                    input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
+                    position_ids=torch.tensor([[0, 1, 2]]),
+                    attention_mask=torch.ones(1, 3),
+                    defer_fp32_logits=True,
+                )
+
+            assert result.shape == (1, 3, 4)
+            assert received["packed_seq_params"] is None
+
+            # Correctness-critical kwargs such as padding_mask must still fail loudly.
+            with pytest.raises(TypeError, match="padding_mask"):
+                model_forward(
                     model=model,
                     data_dict=mock_data_dict,
                     input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
@@ -129,9 +143,6 @@ class TestModelForward:
                     padding_mask=torch.ones(1, 3, dtype=torch.bool),
                     defer_fp32_logits=True,
                 )
-
-        assert result.shape == (1, 3, 4)
-        assert received["packed_seq_params"] is None
 
     def test_model_forward_with_straggler_timer(self):
         """Test model_forward uses straggler_timer context manager when provided."""
