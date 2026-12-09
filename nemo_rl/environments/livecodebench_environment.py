@@ -71,7 +71,6 @@ class LiveCodeBenchEnvMetadata(TypedDict):
     function_name: NotRequired[str]
     platform: NotRequired[str]
     question_id: NotRequired[str]
-    environment_output: NotRequired[str]
 
 
 INCORRECT_FORMAT_FEEDBACK = (
@@ -548,15 +547,11 @@ class LiveCodeBenchEnvironment(EnvironmentInterface[LiveCodeBenchEnvMetadata]):
         feedbacks = [feedback for _, feedback in graded]
 
         rewards = torch.tensor([reward for reward, _ in graded], dtype=torch.float32)
-        new_metadata: list[LiveCodeBenchEnvMetadata] = [
-            {**meta, "environment_output": feedback}  # type: ignore[typeddict-item]
-            for meta, feedback in zip(metadata, feedbacks)
-        ]
         return EnvironmentReturn(
             observations=[
                 {"role": "environment", "content": feedback} for feedback in feedbacks
             ],
-            metadata=new_metadata,
+            metadata=list(metadata),
             next_stop_strings=[None] * len(message_log_batch),
             rewards=rewards,
             terminateds=torch.ones_like(rewards, dtype=torch.bool),
