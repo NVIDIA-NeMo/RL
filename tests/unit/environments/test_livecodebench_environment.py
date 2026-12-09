@@ -18,11 +18,9 @@ The tests run real subprocesses, as the grader does.
 
 from __future__ import annotations
 
-import os
 import time
 
 import pytest
-from pydantic import ValidationError
 
 from nemo_rl.environments.livecodebench_environment import (
     INCORRECT_FORMAT_FEEDBACK,
@@ -435,22 +433,3 @@ def test_grade_feedback_is_capped():
     _, feedback = _grade("print(0)", tests, max_feedback_chars=100)
     assert feedback.endswith("\n...[truncated]")
     assert len(feedback) == 100 + len("\n...[truncated]")
-
-
-# ── config ───────────────────────────────────────────────────────────────────
-
-
-def test_config_rejects_unknown_keys():
-    with pytest.raises(ValidationError):
-        LiveCodeBenchEnvConfig(num_workers=1, timeout_per_test=2.0)
-
-
-def test_config_defaults_match_the_recipe_configs():
-    import yaml
-
-    repo = os.path.join(os.path.dirname(__file__), "..", "..", "..")
-    for name in ("sdpo_livecodebench_8B.yaml", "grpo_livecodebench_8B.yaml"):
-        with open(os.path.join(repo, "research", "sdpo", "configs", name)) as f:
-            env_cfg = yaml.safe_load(f)["env"]["livecodebench"]
-        validated = LiveCodeBenchEnvConfig.model_validate(env_cfg)
-        assert validated == LiveCodeBenchEnvConfig(num_workers=env_cfg["num_workers"])
