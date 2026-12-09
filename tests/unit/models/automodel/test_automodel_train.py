@@ -2486,6 +2486,7 @@ class TestAggregateTrainingStatistics:
         assert metrics["global_loss"].device == torch.device("cpu")
 
 
+@pytest.mark.automodel
 class TestLogitsAtIndicesPostProcessor:
     """LogitsAtIndicesPostProcessor: logits at caller-given ids, with logsumexp."""
 
