@@ -353,7 +353,7 @@ def test_composed_native_vision_refit(
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
     from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
     from vllm.model_executor.models.utils import AutoWeightsLoader
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from nemo_rl.modelopt.models.generation.vllm_quant_backend import (
         VllmQuantInternalWorkerExtension,
@@ -418,10 +418,23 @@ def test_composed_native_vision_refit(
         runner.vllm_config = VllmConfig()
         runner.vllm_config.model_config = config
         runner.lora_config = None
-        runner.mm_budget = None
-        runner.encoder_cache = {}
-        runner.late_interaction_runner = {}
-        runner.drafter = None
+
+        class _EncoderCache:
+            # The two reset hooks the v2 runner forwards to its encoder cache.
+            def __init__(self):
+                self.encoder_outputs: dict[str, torch.Tensor] = {}
+                self.mm_inputs: dict[str, torch.Tensor] = {}
+
+            def reset_encoder_cache(self):
+                self.encoder_outputs.clear()
+
+            def reset_mm_cache(self):
+                self.mm_inputs.clear()
+
+        runner.encoder_cache = _EncoderCache()
+        runner.pooling_runner = None
+        runner.ec_connector = SimpleNamespace(reset=lambda: None)
+        runner.speculator = None
         worker_cls = (
             VllmQuantInternalWorkerExtension
             if real_quant
@@ -539,8 +552,8 @@ def test_composed_native_vision_refit(
                     post_unpack_func([item])
 
             monkeypatch.setattr(vllm_backend, "packed_broadcast_consumer", consume)
-            runner.encoder_cache["stale"] = inputs
-            runner.late_interaction_runner["stale"] = inputs
+            runner.encoder_cache.encoder_outputs["stale"] = inputs
+            runner.encoder_cache.mm_inputs["stale"] = inputs
             with set_current_vllm_config(runner.vllm_config):
                 if scale_source == "unverified":
                     if real_quant:
@@ -554,7 +567,8 @@ def test_composed_native_vision_refit(
             for name, param in model.named_parameters():
                 torch.testing.assert_close(param, expected[name], rtol=0, atol=0)
                 assert param.data_ptr() == pointers[name]
-            assert not runner.encoder_cache and not runner.late_interaction_runner
+            assert not runner.encoder_cache.encoder_outputs
+            assert not runner.encoder_cache.mm_inputs
             assert "load_weights" not in vars(model)
             if device == "cuda":
                 if graph is None:
