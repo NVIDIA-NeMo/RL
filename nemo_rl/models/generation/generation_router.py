@@ -281,7 +281,12 @@ class GenerationRouterImpl:
         status = 500 if self._serving else self._no_healthy_backend_status
         return web.json_response(
             {
-                "error": f"backend failed: {type(error).__name__}: {error}",
+                "error": {
+                    "message": f"backend failed: {type(error).__name__}: {error}",
+                    "type": "server_error",
+                    "param": None,
+                    "code": "backend_failed",
+                },
                 "backend": backend,
             },
             status=status,
