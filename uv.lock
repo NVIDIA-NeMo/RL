@@ -1726,14 +1726,14 @@ wheels = [
 
 [[package]]
 name = "fastokens"
-version = "0.3.2"
+version = "0.3.7"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ca/3f/4ee9fc097929f968488ec5ebafd9e8a46e274d249f93ae9b54083bcca69d/fastokens-0.3.2.tar.gz", hash = "sha256:ec05db1572579da4033dc2b326abf9635d5897770fb835f40972f83e50e3fb29", size = 751735, upload-time = "2026-09-14T07:50:35.456Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/4a/c429ec77a6755daa18ddd3bd69cc3c0b18bb8384ec78d52bc7aa472544f8/fastokens-0.3.7.tar.gz", hash = "sha256:ab020ad1c9ef883615813571e66e73057f4ca379c0ff3f1eb8681ec03bd46c13", size = 990610, upload-time = "2026-11-26T14:11:46.731Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ec/31/037aa44e32d173d03e53f2f51fc7bd0f0e5cc21acd62d3fba869c50baeb7/fastokens-0.3.2-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:d077e3b0bd04cc3da6d0f6ac9fff7b9ea1ae95c6a08fee5226d77bbc3764911c", size = 3419118, upload-time = "2026-09-14T07:50:21.709Z" },
-    { url = "https://files.pythonhosted.org/packages/4d/2c/b5e9aa3887dc8605a78f4b9ad479fd1adda9d67ce33c2bf94a8688a09da8/fastokens-0.3.2-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:cbb29fae028d39a2020d01dfe587e1774a516b6d28641b70e83a285d460bdfb8", size = 3426723, upload-time = "2026-09-14T07:50:14.133Z" },
-    { url = "https://files.pythonhosted.org/packages/9b/99/3d54e5fefe4e7bc4681377216d5519ee4e8e71fe6d6cfb792a951882d63e/fastokens-0.3.2-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:54a2b96c336ee0d5ea4d93b672a77f39e2f6f5eff3e5d76d528858d18694f2d5", size = 3510430, upload-time = "2026-09-14T07:50:27.532Z" },
-    { url = "https://files.pythonhosted.org/packages/2e/57/eb32f03ec104858ecb90af3bde1bc0df5f6abf5ff3a9b0149c70aeb9706b/fastokens-0.3.2-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:9ea2fc3aa9f9d9d30a3e723844d9a79547a49bc8e2778aeacdb4150a73091aa7", size = 3764203, upload-time = "2026-09-14T07:50:33.893Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/37/0f99bb7c5eb223de831d0c353500e006783dc6885462e8b15d22dcc18ef9/fastokens-0.3.7-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:6ad522f19802d998d9588227aa09a169a87118eb0c83b2c212b45516b35dbff2", size = 3848871, upload-time = "2026-11-26T14:11:35.912Z" },
+    { url = "https://files.pythonhosted.org/packages/35/ed/d1322eccd3c9c61566dca0bd4386036b0792a87434ad6a0379a38ce291bd/fastokens-0.3.7-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:73ae8ab4a7c09b7912596c70263b3f72b45e49b28d31e15722fb8ca32fa3ac2e", size = 3850446, upload-time = "2026-11-26T14:11:29.231Z" },
+    { url = "https://files.pythonhosted.org/packages/96/d3/1a7b5d15144719d33d17a7c18833500e23bb26cab7e59f17c0051e9e738c/fastokens-0.3.7-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:afc754f8520cd0f7dc60dd3e90a1ec9a617ed8ca922c06578030c850f504be2e", size = 3935252, upload-time = "2026-11-26T14:11:40.511Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/e0/c3075f0358fe68f854aea5bb4d527d86f9eb9f20b129bb0d853991b610ac/fastokens-0.3.7-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:0b1aaf9da11c5c51d0feb9a56adbe70646ecf6fbe5b444b2416616ac2c934ded", size = 4203663, upload-time = "2026-11-26T14:11:45.194Z" },
 ]
 
 [[package]]
