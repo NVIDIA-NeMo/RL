@@ -11,22 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Self-Distilled Policy Optimization (SDPO).
+"""Self-Distillation Policy Optimization (SDPO).
 
 Reference: Hübotter et al. (2026) "Reinforcement Learning via Self-Distillation"
            arXiv:2601.20802
 
-This module implements SDPO on NeMo-RL.  The key idea is:
- - Roll out the policy (same as GRPO).
- - For each prompt group find successful responses (reward >= threshold).
- - For every sample build a "teacher" input: original prompt prepended with a
-   successful demonstration.  If no demonstration is available the sample is
-   excluded from the distillation loss.
- - Compute teacher top-k logits (current model, enriched context) and align
-   them to the student sequence positions.
- - Train with logit-level KL distillation (SDPOLossFn) summed
-   over the response tokens, with an optional tail-correction term for vocab
-   outside the top-k.
+Each training step:
+- Roll out the policy and score the responses, as in GRPO.
+- Build a teacher input for every rollout: the original prompt extended with
+  feedback (another successful rollout of the same group, or the
+  environment's textual output), followed by the rollout's own response. A
+  rollout without feedback gets no teacher and is excluded from the loss.
+- Before every optimizer update, take the student's top-k token ids at each
+  response position and evaluate the teacher's log-probs at those ids.
+- Train with the logit-level divergence of SDPOLossFn over the k ids plus one
+  remainder bucket: the token mean per rollout, averaged over the rollouts.
 """
 
 import os

@@ -1,12 +1,12 @@
 # SDPO on GSM8K with Qwen2.5-1.5B-Instruct
 #
-# Self-Distilled Policy Optimization (SDPO):
+# Self-Distillation Policy Optimization (SDPO):
 #   arXiv:2601.20802, Hübotter et al. 2026
 #
 # For each prompt group the model's own high-reward rollouts serve as
-# "demonstrations".  The loss is a top-k logit-level KL between the policy
+# "demonstrations". The loss is a top-k logit-level KL between the policy
 # conditioned on the demonstration (self-teacher) and the policy without the
-# demonstration (student), summed over the response tokens.
+# demonstration (student): the token mean per rollout, averaged over rollouts.
 
 sdpo:
   num_prompts_per_step: 16           # number of distinct prompts per step
@@ -21,13 +21,12 @@ sdpo:
   val_batch_size: 256
   seed: 42
   # SDPO-specific
-  success_reward_threshold: 1.0      # reward must equal 1.0 to count as "successful"
+  success_reward_threshold: 1.0      # a rollout with reward >= 1.0 counts as successful
   max_reprompt_len: 4096             # max tokens in the reprompted teacher prompt
   topk_logits_k: 100                 # K in top-k logit distillation
   remove_thinking_from_demo: false   # strip <think>…</think> from demonstrations
 
 loss_fn:
-  success_reward_threshold: 1.0      # kept in sync with sdpo.success_reward_threshold
   kl_type: "reverse"                 # "reverse", "js" or "forward"
 
 checkpointing:

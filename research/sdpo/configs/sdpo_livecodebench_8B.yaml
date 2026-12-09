@@ -37,7 +37,6 @@ sdpo:
   log_sample_max_chars: 8000         # long enough to show a whole teacher prompt
 
 loss_fn:
-  success_reward_threshold: 1.0
   kl_type: "reverse"                 # "js" and "forward" are also available
   rollout_importance_sampling_clip: 2  # truncated importance sampling over rollout prefixes, needed with several off-policy updates per step
 

@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for SDPO teacher-input construction helpers.
+"""Unit tests for SDPO teacher construction.
 
-Focuses on the env-feedback teacher path added for the LCBv6 recipe — in
-particular the helper that extracts the environment's textual feedback from
-a rollout message log.
+Covers the teacher prompt for each feedback source, the alignment of teacher
+and student positions, the teacher targets and the sample printout.
 """
 
 from __future__ import annotations

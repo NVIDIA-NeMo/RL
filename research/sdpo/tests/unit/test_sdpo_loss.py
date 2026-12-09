@@ -39,7 +39,6 @@ def _avg(metrics: dict, name: str) -> float:
 def _loss_fn(kl_type: str = "reverse", clip: float | None = None) -> SDPOLossFn:
     return SDPOLossFn(
         {
-            "success_reward_threshold": 1.0,
             "kl_type": kl_type,
             "rollout_importance_sampling_clip": clip,
         }
@@ -302,11 +301,17 @@ def test_unknown_kl_type_is_rejected(kl_type):
 
 @pytest.mark.parametrize(
     "removed_key",
-    ["tail_mode", "loss_agg_mode", "zero_outside_topk", "mixed_kl_weight"],
+    [
+        "tail_mode",
+        "loss_agg_mode",
+        "zero_outside_topk",
+        "mixed_kl_weight",
+        "success_reward_threshold",
+    ],
 )
 def test_removed_config_keys_are_rejected(removed_key):
     with pytest.raises(ValidationError):
-        SDPOLossConfig(success_reward_threshold=1.0, **{removed_key: "x"})
+        SDPOLossConfig(**{removed_key: "x"})
 
 
 def test_loss_declares_full_vocabulary_log_probs():

@@ -52,8 +52,8 @@ _VERSION_TAG_TO_FILE = {
 _SPLITS = ("train", "validation")
 _STARTER_CODE_PROMPTS = ("starter_code", "signature")
 
-# Instruction that opens every prompt; the wording of the reference
-# implementation, which states its own time limit.
+# Instruction that opens every prompt. The time limit it states is part of the
+# prompt text only; the environment enforces its own limit per test.
 _CODE_PROMPT_PREAMBLE = (
     "You are a coding expert. You will be given a coding problem, and you "
     "need to write a correct Python program that matches the specification "

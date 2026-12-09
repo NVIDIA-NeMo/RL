@@ -35,8 +35,6 @@ _KL_TYPES = ("reverse", "js", "forward")
 class SDPOLossConfig(BaseModel, extra="forbid"):
     """Configuration for the SDPO (Self-Distillation Policy Optimization) loss."""
 
-    # Minimum reward for a rollout to count as successful (used by sdpo_train).
-    success_reward_threshold: float
     # Divergence between student and teacher: "reverse" KL(student || teacher)
     # (paper, with feedback), "js" Jensen-Shannon (paper, without feedback) or
     # "forward" KL(teacher || student).
