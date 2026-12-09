@@ -87,17 +87,22 @@ def _jsonl(path: Path):
 
 
 def _sqlite(path: Path, query: str, params: tuple = ()) -> list[tuple]:
-    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con:
+    with contextlib.closing(
+        sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    ) as con:
         return con.execute(query, params).fetchall()
 
 
 def _devin_session_id(cli_dir: Path) -> str | None:
-    locks = {
-        int(text): p.stem
-        for p in (cli_dir / "session_locks").glob("*.lock")
-        if (text := p.read_text().strip()).isdigit()
-    }
-    if not locks:
+    by_pid: dict[int, list[str]] = {}
+    for p in (cli_dir / "session_locks").glob("*.lock"):
+        try:
+            text = p.read_text().strip()
+        except OSError:
+            continue
+        if text.isdigit():
+            by_pid.setdefault(int(text), []).append(p.stem)
+    if not by_pid:
         return None
     out = subprocess.run(
         ["ps", "-eo", "pid=,ppid="], check=True, capture_output=True, text=True
@@ -107,9 +112,11 @@ def _devin_session_id(cli_dir: Path) -> str | None:
         for a, b in (line.split() for line in out.splitlines() if line.strip())
     }
     pid = os.getppid()
-    while pid > 1 and pid not in locks:
+    while pid > 1 and pid not in by_pid:
         pid = ppids.pop(pid, 0)
-    return locks.get(pid)
+    sids = by_pid.get(pid)
+    # Return None when multiple locks share a PID (e.g. daemon/collision) instead of guessing.
+    return sids[0] if sids and len(sids) == 1 else None
 
 
 def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Identity:
@@ -151,7 +158,7 @@ def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Ident
         return Identity(
             "codex", env.get("CODEX_VERSION", "unknown"), model, effort, transcript
         )
-    if env.get("AI_AGENT", "").startswith("devin_") and env.get("CHISEL_SESSION_DB"):
+    if env.get("CHISEL_SESSION_DB"):
         db = Path(env["CHISEL_SESSION_DB"])
         sid = _devin_session_id(db.parent)
         rows = (
@@ -167,8 +174,11 @@ def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Ident
             if base and tail in POLICY["effort_order"]["devin"]
             else (raw_model, "unknown")
         )
-        parts = env["AI_AGENT"].split("_")
-        version = parts[1].replace("-", ".") if len(parts) >= 2 else "unknown"
+        ai_agent = env.get("AI_AGENT", "")
+        parts = ai_agent.split("_") if ai_agent.startswith("devin_") else []
+        version = (
+            parts[1].replace("-", ".") if len(parts) >= 2 and parts[1] else "unknown"
+        )
         return Identity("devin", version, model, effort, transcript, session_id=sid)
     return Identity("unknown", "unknown", "unknown", "unknown", None)
 
@@ -370,11 +380,20 @@ def same_session_evidence(
             for tc in json.loads(raw).get("tool_calls") or []:
                 if tc.get("id") in failed_devin:
                     continue
-                name, args = tc.get("name"), tc.get("arguments") or {}
-                if name in DEVIN_EDIT_TOOLS:
+                name, args = tc.get("name"), tc.get("arguments")
+                if name in DEVIN_EDIT_TOOLS and isinstance(args, dict):
                     path = args.get("file_path") or args.get("notebook_path") or ""
                     record([_repo_path(path, devin_cwd, repo_root) or ""], False)
-                elif name == "exec":
+                elif name == "apply_patch" and args:
+                    text = args if isinstance(args, str) else json.dumps(args)
+                    record(
+                        [
+                            _repo_path(p, devin_cwd, repo_root) or ""
+                            for p in _PATCH_FILE.findall(text)
+                        ],
+                        False,
+                    )
+                elif name in ("exec", "shell_command") and isinstance(args, dict):
                     workdir = args.get("workdir")
                     shell_dir = _resolve(devin_cwd, workdir) if workdir else devin_cwd
                     record(
