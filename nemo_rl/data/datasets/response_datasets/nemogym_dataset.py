@@ -63,9 +63,8 @@ class NemoGymDataset(RawDataset):
         # builder materializes a reusable Arrow cache instead of retaining the
         # entire source file as a Python list of strings. Pre-converted Arrow,
         # Parquet, and save_to_disk datasets are accepted as well.
-        # The rows stay memory-mapped from HF_DATASETS_CACHE and pickle by file
-        # path, so every process that unpickles this dataset (e.g. the async GRPO
-        # trajectory collector actor) must see HF_DATASETS_CACHE at the same path.
+        # Direct serialization of the memory-mapped table requires the same cache
+        # path on the receiver. Async GRPO detaches the Arrow table before handoff.
         self.dataset = load_dataset_from_path(
             data_path, data_split=None, preserve_jsonl_rows=True
         )

@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 from datasets import Dataset
+from torch.utils.data import ConcatDataset
 from torchdata.stateful_dataloader import StatefulDataLoader
 from torchdata.stateful_dataloader.sampler import RandomSampler
 
@@ -49,17 +50,8 @@ class AsyncGRPODataloaderSpec:
         checkpoint_path: str | None,
     ) -> "AsyncGRPODataloaderSpec":
         """Detach Arrow cache files while leaving row processing lazy."""
-        dataset = dataloader.dataset
-        if isinstance(dataset, AllTaskProcessedDataset):
-            raw_dataset = dataset.dataset
-            detached = _detach_arrow_cache(raw_dataset)
-            if detached is not raw_dataset:
-                dataset = copy(dataset)
-                dataset.dataset = detached
-        else:
-            dataset = _detach_arrow_cache(dataset)
         return cls(
-            dataset=dataset,
+            dataset=_detach_arrow_cache(dataloader.dataset),
             batch_size=dataloader.batch_size,
             shuffle=shuffle,
             drop_last=dataloader.drop_last,
@@ -94,6 +86,15 @@ class AsyncGRPODataloaderSpec:
 
 
 def _detach_arrow_cache(dataset: Any) -> Any:
+    if isinstance(dataset, AllTaskProcessedDataset):
+        detached = _detach_arrow_cache(dataset.dataset)
+        if detached is dataset.dataset:
+            return dataset
+        processed = copy(dataset)
+        processed.dataset = detached
+        return processed
+    if isinstance(dataset, ConcatDataset):
+        return ConcatDataset([_detach_arrow_cache(child) for child in dataset.datasets])
     if not isinstance(dataset, Dataset) or not dataset.cache_files:
         return dataset
     formatting = dataset.format
