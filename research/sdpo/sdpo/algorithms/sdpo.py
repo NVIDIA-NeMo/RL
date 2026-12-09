@@ -250,16 +250,11 @@ def _select_teacher_template(
         if env_feedback is not None:
             return env_feedback_template, {"environment_output": env_feedback}
     elif feedback_source == "combined":
-        if not sample_failed:
-            if peer_demo is not None:
-                return combined_success_template, {"solution": peer_demo}
-        elif peer_demo is not None and env_feedback is not None:
-            # The environment's feedback is used only when there is no solution.
+        # A peer's solution wins; the environment's feedback is used only without one.
+        if peer_demo is not None:
             return combined_success_template, {"solution": peer_demo}
-        elif env_feedback is not None:
+        elif sample_failed and env_feedback is not None:
             return env_feedback_template, {"environment_output": env_feedback}
-        elif peer_demo is not None:
-            return reprompt_template, {"solution": peer_demo}
     return None, {}
 
 
