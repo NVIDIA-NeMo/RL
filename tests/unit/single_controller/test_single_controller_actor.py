@@ -265,6 +265,7 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         bootstrap_identity=None,
         rollout_checkpoint_load_metrics=None,
         restored_from_rollout_snapshot=False,
+        automodel_grpo_group_multiple=1,
         ppo_group_multiple=1,
         ppo_min_remaining_groups=0,
         forest_step_row_multiple=1,
@@ -2764,6 +2765,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._trainer_warmup_task = None
     ctrl._is_ppo = False
     ctrl._streaming_ppo = False
+    ctrl._automodel_grpo_group_multiple = 1
     ctrl._value_dedicated = False
     ctrl._ppo_epochs = 1
     ctrl._critic_ppo_epochs = 1
@@ -3826,6 +3828,68 @@ def test_run_pumps_snapshots_generation_before_dispatch(
         asyncio.run(ctrl._run_pumps())
 
     assert events == ["snapshot", "dispatch"]
+
+
+@pytest.mark.parametrize("train_fails", [False, True])
+def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
+    monkeypatch, train_fails: bool
+) -> None:
+    """The last release must keep only the checkpoints left once pruning has finished."""
+    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
+    ctrl = controller_cls.__new__(controller_cls)
+    events: list[str] = []
+
+    async def train_pump() -> None:
+        if train_fails:
+            raise RuntimeError("train pump failed")
+
+    async def forever() -> None:
+        await asyncio.Event().wait()
+
+    async def release_environment_state() -> None:
+        events.append("release")
+
+    ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._weight_synchronizer = SimpleNamespace(is_stale=False, shutdown=MagicMock())
+    ctrl._rollout_manager = SimpleNamespace(
+        set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
+    )
+    ctrl._trainer_version = 0
+    ctrl._train_steps = 0
+    ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
+    ctrl._trainer_warmup_kwargs = None
+    ctrl._trainer_warmup_task = None
+    ctrl._gen = SimpleNamespace(snapshot_step_metrics=MagicMock())
+    ctrl._master_config = SimpleNamespace(
+        rollout_checkpointing=SimpleNamespace(telemetry_interval_s=None)
+    )
+    ctrl._gen_fleet = None
+    ctrl._engine_supervisor = None
+    ctrl._finalizer_actors = []
+    ctrl._storage_units = []
+    ctrl._rollout_trace = SimpleNamespace(close=MagicMock())
+    ctrl._train_data_dump = None
+    ctrl._logger = SimpleNamespace(finish=MagicMock())
+    ctrl._finish_pending_save = AsyncMock()
+    ctrl._checkpointer = SimpleNamespace(
+        shutdown=lambda: events.append("checkpointer shutdown")
+    )
+    ctrl._rollout_snapshots = SimpleNamespace(
+        release_environment_state=release_environment_state
+    )
+    ctrl._train_pump = train_pump
+    ctrl._rollout_pump = forever
+    ctrl._stall_watchdog_pump = forever
+    monkeypatch.setattr(single_controller, "rollout_snapshots_enabled", lambda _: False)
+    monkeypatch.setattr(single_controller, "stop_storage_units", AsyncMock())
+
+    if train_fails:
+        with pytest.raises(RuntimeError, match="train pump failed"):
+            asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
+    else:
+        asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
+
+    assert events == ["checkpointer shutdown", "release"]
 
 
 class _RowDataPlane(_NoOpDataPlane):

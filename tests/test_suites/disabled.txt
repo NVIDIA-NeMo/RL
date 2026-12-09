@@ -113,3 +113,6 @@ tests/test_suites/llm/grpo-nemotron35-lightning-30ba3b-8n4g-megatron-te-nvfp4-pe
 # Mixed MXFP8-attention / NVFP4-MLP real-quant comparison against the W4A16
 # control. A manual qualification run, not worth nightly budget.
 tests/test_suites/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-mxfp8-nvfp4-mixed.sh
+
+# On-demand AutoModel SC streaming comparison. The nightly GPU-hour budget is full.
+tests/test_suites/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-streaming.sh
