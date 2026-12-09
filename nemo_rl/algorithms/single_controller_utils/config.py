@@ -504,6 +504,10 @@ class TrainerWarmupConfig(BaseModel, extra="allow"):
 
 
 class AsyncRLConfig(BaseModel, extra="allow"):
+    # Opt in to whole-group rollout, then exclusive trainer use of the same GPUs.
+    strict_colocated_rollout: bool = False
+    rollout_drain_timeout_s: PositiveFloat = 3600.0
+
     # Stream every consumed sample's untruncated token tensors to JSONL. Files
     # are published only after the optimizer step completes; disabled by default.
     log_full_train_data: bool = False
@@ -1716,17 +1720,54 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "requires non-colocated vLLM rollout. Disable nvfp4_pertoken_rollout "
             "or use the supported GRPO entry point examples/run_grpo.py."
         )
+    if async_config.strict_colocated_rollout:
+        if (
+            generation_config["backend"] != "vllm"
+            or not generation_config["colocated"]["enabled"]
+            or not cast(VllmConfig, generation_config)["vllm_cfg"]["async_engine"]
+            or is_ppo_run(master_config)
+            or should_use_nemo_gym(master_config)
+            or master_config.token_capture.enabled
+        ):
+            raise ValueError(
+                "strict_colocated_rollout requires native GRPO with colocated async vLLM."
+            )
+        sampler = async_config.sampler
+        if (
+            not isinstance(sampler, InOrderSamplerConfig)
+            or sampler.peak_lookahead_versions != 0
+        ):
+            raise ValueError(
+                "strict_colocated_rollout requires in_order sampling with zero lookahead."
+            )
+        if master_config.checkpointing.enabled or rollout_snapshots_enabled(
+            master_config
+        ):
+            raise ValueError(
+                "Disable checkpointing and rollout snapshots for strict_colocated_rollout."
+            )
+        if (
+            async_config.rollout_failure.max_skipped_prompts
+            or async_config.rollout_failure.max_consecutive_dropped_prompts
+        ):
+            raise ValueError(
+                "strict_colocated_rollout requires fail-fast rollout exhaustion."
+            )
     if generation_config["colocated"]["enabled"]:
-        if generation_config["backend"] != "megatron":
+        if (
+            generation_config["backend"] != "megatron"
+            and not async_config.strict_colocated_rollout
+        ):
             raise ValueError(
                 "The SingleController path requires policy.generation.colocated.enabled=false "
                 f"for the {generation_config['backend']!r} backend: SC drives rollout via "
                 "RolloutManager.generate_and_push, which is only supported on the disaggregated "
-                "async engine. Colocated generation is supported only with backend='megatron'."
+                "async engine unless async_rl.strict_colocated_rollout=true is set for vLLM."
             )
         if async_config.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step:
             raise ValueError(
-                "colocated megatron generation requires async_rl.min_groups_for_streaming_train "
+                f"colocated {generation_config['backend']} generation requires "
+                "async_rl.min_groups_for_streaming_train "
                 f"({async_config.min_groups_for_streaming_train}) == "
                 f"num_prompts_per_step ({algo_cfg.num_prompts_per_step})."
             )

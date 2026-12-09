@@ -72,11 +72,13 @@ class IPCWeightSynchronizer(WeightSynchronizer):
         timer: Optional[Timer] = None,
         kv_scales: Optional[dict[str, float]] = None,
     ) -> None:
+        self._stale = True
         self._policy.offload_before_refit()
-        self._generation.prepare_for_generation(tags=["weights"])
 
         sync_succeeded = False
         try:
+            if self._generation.prepare_for_generation(tags=["weights"]) is False:
+                raise RuntimeError("vLLM failed to wake weights for IPC refit")
             timer_context = (
                 timer.time("prepare_for_generation/transfer_and_update_weights")
                 if timer is not None
@@ -103,7 +105,11 @@ class IPCWeightSynchronizer(WeightSynchronizer):
             sync_succeeded = True
         finally:
             self._policy.offload_after_refit()
-            self._generation.prepare_for_generation(tags=["kv_cache"])
+            if (
+                sync_succeeded
+                and self._generation.prepare_for_generation(tags=["kv_cache"]) is False
+            ):
+                raise RuntimeError("vLLM failed to wake the KV cache after IPC refit")
 
         self._stale = not sync_succeeded
 
