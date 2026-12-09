@@ -496,6 +496,7 @@ class TestBackendErrorHandling:
                 # OpenAI's envelope, so a harness client reads a retryable server error.
                 payload = json.loads(body)
                 assert payload["error"]["type"] == "server_error"
+                assert payload["error"]["code"] == "backend_failed"
                 assert payload["error"]["message"].startswith("backend failed: ")
                 assert payload["backend"] == wedged.url
 
