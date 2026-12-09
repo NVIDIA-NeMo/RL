@@ -8,3 +8,7 @@ torchaudio==2.11.1+cu134
 triton==3.9.0
 nvidia-cublas==13.7.0.27
 transformers==5.22.0
+# vLLM 0.34.0 requires flashinfer-python 0.7.3. Its two kernel packages must have the same
+# version: the trtllm-gen attention backend (Blackwell) loads kernels built for its exact release.
+flashinfer-cubin==0.7.3
+flashinfer-jit-cache==0.7.3

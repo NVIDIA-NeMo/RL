@@ -759,7 +759,7 @@ RUN git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallo
 # gets the locked packages back. Every venv with the extra is changed, not only the
 # vLLM engines (see nemo_rl/distributed/actor_environments.py).
 ARG VENV_PACKAGE_OVERRIDES_DIR=
-ARG VENV_PACKAGE_OVERRIDES_INDEX=https://download.pytorch.org/whl/cu134
+ARG VENV_PACKAGE_OVERRIDES_INDEX=https://download.pytorch.org/whl/cu134,https://flashinfer.ai/whl/,https://flashinfer.ai/whl/cu130
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
 # Same materialize/sync-back/strip dance as the dependency-install and
