@@ -631,12 +631,20 @@ def apply_group_length_penalties_from_inputs(
                 "option off for this agent."
             )
 
-        # The inputs were measured in this length_type already.
-        params.pop("length_type")
+        # The inputs carry lengths measured in this length_type; mixing units would skew the group.
+        group_lt = params.pop("length_type")
+        expect_all_generated = group_lt == "all_generated_tokens"
 
         for k in range(group_size):
             idx = g + k
             sample = inputs[idx]
+            if sample.all_generated_tokens != expect_all_generated:
+                raise ValueError(
+                    f"agent {agent_name!r} uses length_type={group_lt!r}, but "
+                    f"inputs[{idx}] has all_generated_tokens="
+                    f"{sample.all_generated_tokens}. Measure the inputs with "
+                    "prepare_length_penalty_input under the same config."
+                )
             if sample.all_generated_tokens:
                 # Reasoning/answer stay 0; the config rejects settings that read them.
                 total_lengths[idx] = generated_lengths[idx]
