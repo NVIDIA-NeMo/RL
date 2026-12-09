@@ -6,7 +6,7 @@
 # For each prompt group the model's own high-reward rollouts serve as
 # "demonstrations".  The loss is a top-k logit-level KL between the policy
 # conditioned on the demonstration (self-teacher) and the policy without the
-# demonstration (student), summed over the response tokens (paper Eq. 1).
+# demonstration (student), summed over the response tokens.
 
 sdpo:
   num_prompts_per_step: 16           # number of distinct prompts per step
@@ -23,12 +23,12 @@ sdpo:
   # SDPO-specific
   success_reward_threshold: 1.0      # reward must equal 1.0 to count as "successful"
   max_reprompt_len: 4096             # max tokens in the reprompted teacher prompt
-  topk_logits_k: 100                 # K in top-k logit distillation (paper §A.2)
+  topk_logits_k: 100                 # K in top-k logit distillation
   remove_thinking_from_demo: false   # strip <think>…</think> from demonstrations
 
 loss_fn:
   success_reward_threshold: 1.0      # kept in sync with sdpo.success_reward_threshold
-  kl_type: "reverse"                 # "reverse", "js" (the paper's setting without feedback) or "forward"
+  kl_type: "reverse"                 # "reverse", "js" or "forward"
 
 checkpointing:
   enabled: true

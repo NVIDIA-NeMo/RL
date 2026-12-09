@@ -19,10 +19,6 @@ size of its output. The reward is 1 when all tests pass and 0 otherwise. The
 environment also returns textual feedback: one runtime-error block, one
 time-limit block, or the shortest wrong-answer blocks.
 
-Grading rules and the feedback format follow the SDPO paper
-(arXiv:2601.20802, Appendix F.3) and its reference implementation
-(github.com/lasgroup/SDPO).
-
 The subprocess is not a security sandbox: generated code runs with the
 permissions of the grading worker.
 """

@@ -1,9 +1,9 @@
 # GRPO baseline on LiveCodeBench v6 with Qwen3-8B, for comparison with
-# sdpo_livecodebench_8B.yaml (paper Section 4: SDPO 48.8 vs GRPO 41.2 at step 80).
+# sdpo_livecodebench_8B.yaml.
 #
 # Same model, data, environment, prompt, rollout batch (32 questions x 8),
 # sequence lengths and validation protocol as the SDPO config. GRPO settings
-# follow the paper's GRPO hyperparameter table (arXiv:2601.20802): mini batch
+# follow the GRPO hyperparameter table (Table 13) of arXiv:2601.20802: mini batch
 # of 8 questions (4 off-policy updates per rollout step), lr 1e-6 with 10
 # warmup steps, unnormalized group-mean advantages, clip-higher eps_high 0.28,
 # truncated rollout importance sampling at 2, no KL penalty.
@@ -15,25 +15,25 @@ defaults: ../../../examples/configs/grpo_math_1B.yaml
 grpo:
   num_prompts_per_step: 32
   num_generations_per_prompt: 8
-  normalize_rewards: false           # paper: GRPO advantage without std normalization
+  normalize_rewards: false           # advantage without std normalization
   use_leave_one_out_baseline: false
   max_num_epochs: 100
   max_num_steps: 90
-  val_period: 5                    # validation every 5 steps, as in the reference run
+  val_period: 5                    # validation every 5 steps
   val_at_start: true
   val_at_end: true
   max_val_samples: 131
   val_batch_size: 64
-  val_num_generations_per_prompt: 4  # paper: 4 validation rollouts per question
+  val_num_generations_per_prompt: 4
   seed: 42
 
 loss_fn:
-  reference_policy_kl_penalty: 0.0   # paper: KL coefficient 0
+  reference_policy_kl_penalty: 0.0
   ratio_clip_min: 0.2
-  ratio_clip_max: 0.28               # paper: eps_high 0.28
+  ratio_clip_max: 0.28
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: "tis"
-  truncated_importance_sampling_ratio: 2.0   # paper: rollout IS clip 2
+  truncated_importance_sampling_ratio: 2.0
 
 checkpointing:
   checkpoint_dir: "results/grpo_lcbv6_8b"
@@ -41,8 +41,8 @@ checkpointing:
 policy:
   model_name: "Qwen/Qwen3-8B"
   tokenizer:
-    chat_template_kwargs: {"enable_thinking": false}   # paper: thinking off
-  train_global_batch_size: 64        # paper: mini batch 8 questions x 8 rollouts
+    chat_template_kwargs: {"enable_thinking": false}
+  train_global_batch_size: 64        # 8 questions x 8 rollouts
   train_micro_batch_size: 1
   generation_batch_size: 16
   logprob_batch_size: ${policy.train_micro_batch_size}
@@ -57,25 +57,25 @@ policy:
     enabled: true
   optimizer:
     kwargs:
-      lr: 1.0e-6                     # paper: 1e-6
+      lr: 1.0e-6
       weight_decay: 0.01
   scheduler:
     - name: "torch.optim.lr_scheduler.LinearLR"
       kwargs:
         start_factor: 0.1
         end_factor: 1.0
-        total_iters: 10              # paper: 10 warmup steps
+        total_iters: 10
     - name: "torch.optim.lr_scheduler.ConstantLR"
       kwargs:
         factor: 1.0
         total_iters: 10000000000
     - milestones: [10]
   generation:
-    max_new_tokens: 8192             # paper: max response length 8192
+    max_new_tokens: 8192
     temperature: 1.0
     top_p: 1.0
-    val_temperature: 0.6             # paper: validation temperature 0.6
-    val_top_p: 0.95                  # paper: validation top-p 0.95
+    val_temperature: 0.6
+    val_top_p: 0.95
     vllm_cfg:
       tensor_parallel_size: 2
       gpu_memory_utilization: 0.35
@@ -85,12 +85,12 @@ data:
   max_input_seq_length: ${policy.max_total_sequence_length}
   train:
     dataset_name: livecodebench_v6
-    starter_code_prompt: "signature"   # plain function signature, as in the reference dataset ("starter_code": the full starter code block)
+    starter_code_prompt: "signature"   # plain function signature ("starter_code": the full starter code block)
     split: "train"
     split_validation_size: 0         # validation is its own split below
   validation:
     dataset_name: livecodebench_v6
-    starter_code_prompt: "signature"   # plain function signature, as in the reference dataset ("starter_code": the full starter code block)
+    starter_code_prompt: "signature"   # plain function signature ("starter_code": the full starter code block)
     split: "validation"
   default:
     prompt_file: null
@@ -101,7 +101,7 @@ data:
 env:
   livecodebench:
     num_workers: 16
-    timeout_per_test_seconds: 6.0      # wall clock per test, interpreter start-up included; the prompt quotes the reference text ("1 second")
+    timeout_per_test_seconds: 6.0      # wall clock per test, interpreter start-up included; the prompt text says "1 second"
     max_feedback_chars: 2000
     max_failed_tests_in_feedback: 2
     max_input_chars_per_test: 250

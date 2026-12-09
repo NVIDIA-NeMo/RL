@@ -18,8 +18,7 @@ contest date from February to May 2025. Each problem's private test cases are
 the ground truth. The train split exposes a fixed random half of them as the
 reward signal and the validation split exposes all of them, so both splits
 hold the same problems and the training tests are a subset of the validation
-tests. This is the protocol of the SDPO paper (arXiv:2601.20802, Section 4)
-and its reference implementation (github.com/lasgroup/SDPO).
+tests.
 """
 
 from __future__ import annotations
