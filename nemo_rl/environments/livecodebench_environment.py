@@ -311,7 +311,8 @@ def _run_in_subprocess(
             stdout=stdout,
             stderr=stderr,
             cwd=workdir,
-            env={**os.environ, **_SINGLE_THREAD_ENV},
+            # Solutions are untrusted model output: pass no credentials from the worker env.
+            env={"PATH": os.environ.get("PATH", ""), **_SINGLE_THREAD_ENV},
             start_new_session=True,
         )
         try:
