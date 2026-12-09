@@ -1,11 +1,13 @@
 {
   "allowed_models": {
     "claude-code": ["claude-opus-5-5", "claude-fable-5-2", "claude-fable-5-1"],
-    "codex": ["gpt-6-astra", "gpt-6.1-sol"]
+    "codex": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra"],
+    "devin": ["gemini-4-carbon", "gemini-4-neon"]
   },
   "effort_order": {
     "claude-code": ["low", "medium", "high", "xhigh", "max"],
-    "codex": ["minimal", "low", "medium", "high", "xhigh"]
+    "codex": ["minimal", "low", "medium", "high", "xhigh"],
+    "devin": ["low", "medium", "high", "xhigh"]
   },
   "min_effort": "medium",
   "max_revision_lag": 3
