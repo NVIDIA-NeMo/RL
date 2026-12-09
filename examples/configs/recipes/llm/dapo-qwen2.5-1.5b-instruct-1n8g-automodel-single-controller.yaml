@@ -25,7 +25,7 @@ policy:
     max_new_tokens: 3072
     colocated:
       resources:
-        gpus_per_node: 2
+        gpus_per_node: 4
 data:
   max_input_seq_length: 1024
 checkpointing:
@@ -36,4 +36,4 @@ logger:
   wandb:
     name: dapo-qwen2.5-1.5b-automodel-single-controller
 cluster:
-  gpus_per_node: 4
+  gpus_per_node: 8

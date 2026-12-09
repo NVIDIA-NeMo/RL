@@ -16,12 +16,16 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/common.env"
+
+# ===== BEGIN CONFIG =====
 NUM_NODES=1
-GPUS_PER_NODE=4
+GPUS_PER_NODE=8
 STEPS_PER_RUN=100
 MAX_STEPS=100
-NUM_RUNS=1
+NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))
 NUM_MINUTES=120
+# ===== END CONFIG =====
+
 exit_if_max_steps_reached
 cd "$PROJECT_ROOT"
 uv run examples/run_grpo_single_controller.py --config "$CONFIG_PATH" \
@@ -30,6 +34,7 @@ uv run examples/run_grpo_single_controller.py --config "$CONFIG_PATH" \
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS" \
     --error-on-conflicts --allow-conflicts-prefix rollout/
 uv run tests/check_metrics.py "$JSON_METRICS" \
+    "set(data[\"train/loss\"]) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
     'all_finite(data["train/loss"])' 'all_finite(data["train/grad_norm"])' \
     'max(data["train/zero_variance_prompt_groups"]) > 0' \
     'max(data["train/replaced_prompt_groups"]) > 0' \

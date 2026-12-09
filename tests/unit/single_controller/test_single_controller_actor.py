@@ -3476,6 +3476,60 @@ def test_data_exhausted_step_respects_batch_floor(
     assert ctrl._sync_weights.await_count == int(not skipped)
 
 
+@pytest.mark.parametrize("accepted_groups", [0, 8, 9, 10])
+def test_dapo_streamed_step_commits_or_aborts_all_chunks(
+    monkeypatch: pytest.MonkeyPatch, accepted_groups: int
+) -> None:
+    metas = [
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=[f"group-{group_index}-sample-{sample}" for sample in range(4)],
+            fields=[],
+            sequence_lengths=[1] * 4,
+            tags=[
+                {"weight_version": 0, GROUP_ID_TAG: f"group-{group_index}"}
+                for _ in range(4)
+            ],
+        )
+        for group_index in range(accepted_groups)
+    ]
+    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    ctrl._algo_cfg.num_prompts_per_step = 10
+    ctrl._algo_cfg.num_generations_per_prompt = 4
+    ctrl._algo_cfg.use_dynamic_sampling = True
+    ctrl._dynamic_sampling_enabled = True
+    ctrl._rollout_runtime.steps_allowed_short.add(0)
+    ctrl._rollout_runtime.batch_shortfall[0] = 10 - accepted_groups
+    ctrl._async_cfg.max_groups_for_streaming_train = 1
+    ctrl._trainer.begin_train_step = MagicMock()
+    ctrl._trainer.train_microbatches_from_meta = MagicMock()
+    ctrl._trainer.abort_train_step = MagicMock()
+    ctrl._trainer.finish_train_step = MagicMock(return_value={})
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    skipped = accepted_groups < 9
+    assert ctrl._trainer.begin_train_step.call_count == int(accepted_groups > 0)
+    assert ctrl._trainer.train_microbatches_from_meta.call_count == accepted_groups
+    assert [
+        call.args[0].sample_ids
+        for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
+    ] == [meta.sample_ids for meta in metas]
+    assert ctrl._trainer.abort_train_step.call_count == int(
+        skipped and accepted_groups > 0
+    )
+    assert ctrl._trainer.finish_train_step.call_count == int(not skipped)
+    assert ctrl._sync_weights.await_count == int(not skipped)
+    assert ctrl._consumed_samples == (0 if skipped else accepted_groups)
+    assert ctrl._buffer_capacity._value == 2 + accepted_groups
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["skipped_step"] == int(skipped)
+
+
 def test_skipped_exhausted_step_allows_later_admitted_step_to_train(
     monkeypatch,
 ) -> None:

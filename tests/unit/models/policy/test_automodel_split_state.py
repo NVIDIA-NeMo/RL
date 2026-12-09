@@ -396,9 +396,10 @@ def test_streaming_retains_gradients_until_one_update(
     assert worker.model.weight.grad is None
 
 
-@pytest.mark.parametrize("nominal_gbs", [4, 8, 12])
+@pytest.mark.parametrize("nominal_gbs", [8, 12])
+@pytest.mark.parametrize("num_chunks", [1, 2, 3])
 def test_short_step_normalizes_only_accepted_tokens(
-    worker: Any, nominal_gbs: int
+    worker: Any, nominal_gbs: int, num_chunks: int
 ) -> None:
     worker.cfg["train_global_batch_size"] = nominal_gbs
     worker.max_grad_norm = 100.0
@@ -406,10 +407,14 @@ def test_short_step_normalizes_only_accepted_tokens(
     worker.begin_train_step(
         ClippedPGLossFn(ClippedPGLossConfig(normalization="global_token_mean"))
     )
-    partial_batch(worker)
+    for _ in range(num_chunks):
+        partial_batch(worker)
+        torch.testing.assert_close(worker.model.weight, before)
+        assert not worker.optimizer.state
+        assert worker.scheduler.last_epoch == 0
     numerator_gradient = worker.model.weight.grad.detach().clone()
     worker.finish_train_step()
-    expected_gradient = numerator_gradient / 2
+    expected_gradient = numerator_gradient / (2 * num_chunks)
     torch.testing.assert_close(worker.model.weight, before - 0.1 * expected_gradient)
     torch.testing.assert_close(
         worker.optimizer.state[worker.model.weight]["momentum_buffer"],

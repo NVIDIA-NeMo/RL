@@ -2193,9 +2193,6 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             and master_config.loss_fn.positive_example_nll_weight != 0
         ),
         "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
-        "grpo.use_dynamic_sampling with streaming": (
-            algo_cfg.use_dynamic_sampling and streaming
-        ),
         "token_capture.enabled": master_config.token_capture.enabled,
         "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
         "async_rl.min_groups_for_streaming_train": (
@@ -2250,7 +2247,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
-            "DAPO requires full-batch dispatch and individually shardable prompt "
+            "DAPO requires individually shardable prompt "
             "groups with PP=1; streaming and DAPO tails require "
             "positive_example_nll_weight=0. "
             f"Unsupported: {', '.join(rejected)}"

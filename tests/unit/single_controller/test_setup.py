@@ -4449,8 +4449,9 @@ def test_forest_row_multiple_depends_on_packing(packing: bool, logprobs: bool) -
 
 
 @pytest.mark.parametrize("policy_dp", [2, 4])
+@pytest.mark.parametrize("streaming", [False, True])
 def test_automodel_dapo_validates_actual_dp_before_rollout_admission(
-    patched_factories: dict[str, Any], policy_dp: int
+    patched_factories: dict[str, Any], policy_dp: int, streaming: bool
 ) -> None:
     register_omegaconf_resolvers()
     raw = load_config("examples/configs/grpo_math_1B_automodel_single_controller.yaml")
@@ -4458,6 +4459,8 @@ def test_automodel_dapo_validates_actual_dp_before_rollout_admission(
     raw.grpo.num_generations_per_prompt = 2
     raw.policy.train_micro_batch_size = 1
     raw.policy.logprob_batch_size = 1
+    if streaming:
+        raw.async_rl.min_groups_for_streaming_train = 1
     master = MasterConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
     trainer = patched_factories["fake_policy"]
     trainer.cfg = master.policy

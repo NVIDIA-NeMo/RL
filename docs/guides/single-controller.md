@@ -19,7 +19,7 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 ### AutoModel full-batch baseline
 
 AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, and token capture are not enabled in this stage. [AutoModel Single Controller DAPO](automodel-sc-dapo.md) enables dynamic sampling for full-batch dispatch with independently shardable prompt groups and qualified loss terms.
+Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, and token capture are not enabled in this stage. AutoModel also supports [dynamic sampling](#dynamic-sampling) with the restrictions listed there.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
 
@@ -29,7 +29,7 @@ The same full-batch lifecycle and gradient clipping operate on AutoModel's exper
 
 One full-batch dispatch still runs multiple backend forward/backward passes.
 The optimizer and scheduler advance once, in `finish_train_step`.
-A failed dispatch or commit ends the run, which is then restarted from a checkpoint; in this stage `abort_train_step` is exercised only by unit tests.
+A failed dispatch or commit ends the run, which is then restarted from a checkpoint. An exhausted DAPO step below the train/skip floor aborts without an optimizer update.
 The existing synchronous AutoModel training path retains its broader configuration support.
 
 Run the checkpoint/resume integration smoke on two GPUs:
@@ -432,6 +432,16 @@ Field definitions:
 - `defer_async_checkpoint_finalize` — with `policy.megatron_cfg.checkpoint.async_save: true`, finalizes an async policy checkpoint at a later step boundary, once every rank's background write is done, instead of from a background thread whose blocking finalize holds the policy workers until the write lands. The train pump polls at the top of each step, before the step's first policy-worker call; the next save and training exit still finalize blocking, and so does teardown after a failure. `tmp_step_N` is renamed to `step_N` only after that finalize, and resume reads only `step_N`, so a crash in that window — typically one step — resumes from the previous checkpoint. It cannot be combined with rollout snapshots taken while training continues (`rollout_checkpointing.snapshot_attempt_interval_s`, or `snapshot_on_trainer_checkpoint` with turn-level recovery), and setup rejects that combination: a snapshot anchors on `step_N`, which a deferred finalize publishes only after training has moved past step N. The snapshot at the `checkpoint_must_save_by` deadline is allowed: that save publishes `step_N` in the background right away, and the run then stops. Only non-colocated generation gains: a colocated refit, and PPO's per-chunk critic handoff, block on the finalize anyway. Time spent finalizing at a step boundary is reported as `timing/train/checkpoint_finalize`. Leave it `false` (the default) when `async_save` is off; setup rejects that combination.
 
 ## Dynamic sampling
+
+AutoModel supports dynamic sampling with full-batch or streaming dispatch; see the [DAPO recipe](../../examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml). In addition to the AutoModel restrictions above, it requires:
+
+| Setting | AutoModel DAPO requirement |
+|---|---|
+| Sampler and parallelism | `in_order`, TP=CP=PP=1, fixed microbatches |
+| Group alignment | `num_generations_per_prompt % (actual_DP × lcm(train_micro_batch_size, logprob_batch_size)) == 0`, so every whole-group chunk or exhausted tail shards evenly |
+| Independently normalized losses | `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on loaded native MoE gates |
+
+At data exhaustion, accepted groups at or above `async_rl.rollout_failure.min_step_batch_fraction` train with actual valid counts; below-floor steps discard any accumulated gradients. Streaming remains experimental and requires the model-specific numerical qualification described above.
 
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](dapo.md). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
 
