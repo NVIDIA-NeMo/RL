@@ -680,6 +680,14 @@ class TestForwardWithPostProcessingFn:
 
         mock_model_forward.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("mp_initialized", "is_last_stage", "expect_scaled"),
+        [
+            (False, False, True),
+            (True, True, True),
+            (True, False, False),
+        ],
+    )
     @patch(
         "nemo_rl.models.megatron.train.get_tensor_model_parallel_rank", return_value=0
     )
@@ -688,24 +696,33 @@ class TestForwardWithPostProcessingFn:
     @patch(
         "nemo_rl.models.megatron.train.get_context_parallel_world_size", return_value=1
     )
+    @patch("nemo_rl.models.megatron.train.model_parallel_is_initialized")
+    @patch("nemo_rl.models.megatron.train.is_pipeline_last_stage")
     @patch("nemo_rl.models.megatron.train.model_forward")
     @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
     def test_forward_applies_temperature_scaling_for_loss(
         self,
         mock_temp_scaling,
         mock_model_forward,
+        mock_is_last_stage,
+        mock_mp_init,
         mock_cp_size,
         mock_cp_grp,
         mock_tp_grp,
         mock_tp_rank,
+        mp_initialized,
+        is_last_stage,
+        expect_scaled,
     ):
-        """Test that forward_with_post_processing_fn applies temperature scaling for LossPostProcessor."""
+        """Test that forward_with_post_processing_fn scales logits for LossPostProcessor only on the last PP stage."""
         from nemo_rl.models.megatron.data import ProcessedMicrobatch
         from nemo_rl.models.megatron.train import (
             LossPostProcessor,
             forward_with_post_processing_fn,
         )
 
+        mock_mp_init.return_value = mp_initialized
+        mock_is_last_stage.return_value = is_last_stage
         mock_tp_grp.return_value = MagicMock()
         mock_cp_grp.return_value = MagicMock()
 
@@ -738,75 +755,7 @@ class TestForwardWithPostProcessingFn:
             sampling_params=sampling_params,
         )
 
-        # Verify apply_temperature_scaling was called with the output tensor and cfg
-        mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
-
-    @pytest.mark.parametrize("is_last_stage", [False, True])
-    @patch(
-        "nemo_rl.models.megatron.train.get_tensor_model_parallel_rank", return_value=0
-    )
-    @patch("nemo_rl.models.megatron.train.get_tensor_model_parallel_group")
-    @patch("nemo_rl.models.megatron.train.get_context_parallel_group")
-    @patch(
-        "nemo_rl.models.megatron.train.get_context_parallel_world_size", return_value=1
-    )
-    @patch(
-        "nemo_rl.models.megatron.train.model_parallel_is_initialized", return_value=True
-    )
-    @patch("nemo_rl.models.megatron.train.is_pipeline_last_stage")
-    @patch("nemo_rl.models.megatron.train.model_forward")
-    @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
-    def test_forward_guards_temperature_scaling_by_pipeline_last_stage(
-        self,
-        mock_temp_scaling,
-        mock_model_forward,
-        mock_is_last_stage,
-        mock_mp_init,
-        mock_cp_size,
-        mock_cp_grp,
-        mock_tp_grp,
-        mock_tp_rank,
-        is_last_stage,
-    ):
-        """Temperature scaling runs only on the last pipeline stage when PP is initialized."""
-        from nemo_rl.models.megatron.data import ProcessedMicrobatch
-        from nemo_rl.models.megatron.train import (
-            LossPostProcessor,
-            forward_with_post_processing_fn,
-        )
-
-        mock_is_last_stage.return_value = is_last_stage
-        mock_tp_grp.return_value = MagicMock()
-        mock_cp_grp.return_value = MagicMock()
-
-        output_tensor = torch.randn(2, 10, 100)
-        mock_model_forward.return_value = output_tensor
-
-        processed_mb = ProcessedMicrobatch(
-            data_dict=MagicMock(),
-            input_ids=torch.tensor([[1, 2, 3]]),
-            input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
-            attention_mask=torch.ones(1, 3),
-            position_ids=torch.tensor([[0, 1, 2]]),
-            packed_seq_params=None,
-            cu_seqlens_padded=None,
-        )
-
-        cfg = {
-            "sequence_packing": {"enabled": False},
-            "generation": {"temperature": 0.8, "top_p": 1.0, "top_k": None},
-        }
-        post_processor = LossPostProcessor(loss_fn=MagicMock(), cfg=cfg)
-        sampling_params = TrainingSamplingParams(temperature=0.8)
-
-        forward_with_post_processing_fn(
-            data_iterator=iter([processed_mb]),
-            model=MagicMock(),
-            post_processing_fn=post_processor,
-            sampling_params=sampling_params,
-        )
-
-        if is_last_stage:
+        if expect_scaled:
             mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
         else:
             mock_temp_scaling.assert_not_called()

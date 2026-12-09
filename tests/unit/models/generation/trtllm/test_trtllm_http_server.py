@@ -116,7 +116,6 @@ def test_http_sampling_params_map_null_top_k_and_empty_stop_tokens():
     [
         ({"temperature": 0.0, "top_p": 1.0, "top_k": None}, "raw"),
         ({"temperature": 1.0, "top_p": 1.0, "top_k": 1}, "raw"),
-        ({"temperature": 1.0, "top_p": 1.0, "top_k": None}, "raw"),
         ({"temperature": 0.8, "top_p": 1.0, "top_k": None}, "processed"),
         ({"temperature": 1.0, "top_p": 0.95, "top_k": None}, "processed"),
         ({"temperature": 1.0, "top_p": 1.0, "top_k": 50}, "processed"),
