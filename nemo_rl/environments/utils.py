@@ -28,6 +28,11 @@ from nemo_rl.utils.venvs import (
 # replace a real training error with an indefinite hang.
 DEFAULT_ENV_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
+# Ray restarts an environment actor, replaying its in-flight calls, at most this many
+# times per run: a one-off crash is absorbed, but a step() that keeps killing the actor
+# (e.g. out of memory) ends the run instead of replaying forever while the caller blocks.
+ENV_ACTOR_MAX_RESTARTS = 3
+
 
 # Environment registry entry schema.
 class EnvRegistryEntry(TypedDict, total=False):
