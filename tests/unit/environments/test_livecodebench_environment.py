@@ -309,6 +309,25 @@ def test_memory_limit_surfaces_as_memory_error():
     assert "MemoryError" in feedback
 
 
+def test_typing_names_of_the_shown_signature_need_no_import():
+    code = "def f(nums: List[int]) -> int:\n    return sum(nums)"
+    passed, kind, feedback = _run_one_test(
+        code, _functional("[1, 2, 3]", "6"), "f", _cfg()
+    )
+    assert (passed, kind, feedback) == (True, "", "")
+
+
+def test_stdin_solution_can_use_the_prelude_modules():
+    code = "d = deque([int(input())])\nprint(math.gcd(d[0], 12))"
+    assert _run_one_test(code, _stdin("18\n", "6\n"), None, _cfg())[0] is True
+
+
+def test_prelude_keeps_the_builtin_three_argument_pow():
+    # `from math import *` shadows pow; the prelude restores the built-in.
+    code = "print(pow(2, 10, 1000))"
+    assert _run_one_test(code, _stdin("", "24\n"), None, _cfg())[0] is True
+
+
 # ── feedback text ────────────────────────────────────────────────────────────
 
 

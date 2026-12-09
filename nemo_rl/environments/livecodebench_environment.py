@@ -115,6 +115,49 @@ resource.setrlimit(resource.RLIMIT_FSIZE, (output_bytes, output_bytes))
 with open(solution_path) as f:
     code = compile(f.read(), "Solution.py", "exec")
 namespace = {"__name__": "__main__"}
+# The prelude of the official LiveCodeBench harness (import_string in
+# lcb_runner/evaluation/testing_util.py), unchanged. A solution that copies
+# the shown `List[int]` signature without importing typing is then not a
+# NameError. `from builtins import *` restores the built-in names that the
+# star imports before it shadow (math.pow).
+PRELUDE = '''\
+from string import *
+from re import *
+from datetime import *
+from collections import *
+from heapq import *
+from bisect import *
+from copy import *
+from math import *
+from random import *
+from statistics import *
+from itertools import *
+from functools import *
+from operator import *
+from io import *
+from sys import *
+from json import *
+from builtins import *
+from typing import *
+import string
+import re
+import datetime
+import collections
+import heapq
+import bisect
+import copy
+import math
+import random
+import statistics
+import itertools
+import functools
+import operator
+import io
+import sys
+import json
+sys.setrecursionlimit(50000)
+'''
+exec(PRELUDE, namespace)
 
 if mode == "stdin":
     exec(code, namespace)
