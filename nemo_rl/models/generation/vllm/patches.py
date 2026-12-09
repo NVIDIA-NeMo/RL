@@ -457,24 +457,22 @@ def _patch_vllm_shm_broadcast_bind_retry(logger) -> None:
 
 
 def _patch_vllm_radio_layerscale_loader(logger) -> None:
-    """Load explicit RADIO LayerScale weights and initialize folded weights.
+    """Give RADIO LayerScale weights the checkpoint did not supply their identity value.
 
-    ``RadioVisionEncoderLayer`` scales each residual branch by ``ls1``/``ls2``
-    (``... + self.attn(...) * self.ls1``), but ``RadioModel.load_weights``
-    discards those entries for legacy ``radio_model.*`` checkpoints, and folded
-    checkpoints ship no LayerScale tensors at all. NeMo-RL forces
+    ``RadioLayer`` scales each residual branch by ``layer_scale{1,2}.lambda1``.
+    Folded checkpoints ship no LayerScale tensors at all. NeMo-RL forces
     ``load_format=dummy`` because weights arrive by refit, so anything the
     loader does not populate keeps its random initialization: the vision tower
     then multiplies every residual branch by noise. The failure is silent --
     unchanged step time, a collapsed reward, and a large
     train/token_mult_prob_error.
 
-    Applied as two INDEPENDENT edits rather than one block replacement, each
-    anchored on text that is stable across loader variants. Both anchors are
-    verified against stock vLLM 0.33.0. Custom vLLM builds that
-    reshape the surrounding loader body (for example by gating the legacy
-    branch or adding a native-name mapping branch) still take the required
-    edit, where matching the whole body as one snippet would silently no-op.
+    vLLM 0.35's ``RadioModel.load_weights`` loads both checkpoint layouts
+    through ``AutoWeightsLoader`` (its name mapper routes legacy ``ls{1,2}``
+    names to ``layer_scale{1,2}.lambda1``), so explicit LayerScale weights
+    already load. This patch adds the fill for the missing ones at the tail of
+    that loader, using ``config.layerscale_value`` (1.0 when the config omits
+    it). The anchor is verified against stock vLLM 0.35.0.
 
     Refit calls ``load_weights`` once per size-limited batch, so names loaded
     by any earlier call are remembered on the module and never re-filled.
@@ -485,90 +483,50 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
         logger.warning("Could not locate radio.py for the LayerScale loader patch.")
         return
 
-    # Edit 1 (optional): stop discarding explicit LayerScale weights from legacy
-    # radio_model.* checkpoints. Stock vLLM drops native-format
-    # layer_scale{1,2}.lambda1 names entirely; only custom builds with a native
-    # name mapping route them to ls{1,2}.
-    skip_old = """                    # Skip layer-scale entries that vLLM doesn't use
-                    if suffix in {"ls1", "ls2"} or suffix.startswith(("ls1.", "ls2.")):
-                        continue
+    old_snippet = """        return loaded
+
+    def _extract_final(
 """
-    skip_new = ""
-
-    # Edit 2 (required): give every LayerScale parameter the checkpoint did not
-    # supply the configured identity factor instead of dummy-init noise.
-    # RadioConfig defaults initializer_factor=1.0, and getattr keeps this safe
-    # for configs that omit it. This is the edit that matters for the folded
-    # checkpoints we train on, which contain no ls1/ls2 tensors whatsoever.
-    old_snippet = """                loaded_params.add(vllm_key)
-
-        return loaded_params
-"""
-    # Upgrade sources already patched by main's eager-fill form of this patch.
-    previous_snippet = """                loaded_params.add(vllm_key)
-
-        initializer_factor = getattr(self.config, "initializer_factor", 1.0)
+    new_snippet = """        layerscale_value = getattr(self.config, "layerscale_value", 1.0)
         # Refit calls load_weights once per batch. Remember every LayerScale name
-        # any batch has loaded, so a later batch does not reset it to the factor.
+        # any batch has loaded, so a later batch does not reset it to the value.
         ever_loaded_ls = getattr(self, "_nemo_rl_loaded_layerscale", set())
-        ever_loaded_ls.update(n for n in loaded_params if n.endswith((".ls1", ".ls2")))
+        ever_loaded_ls.update(n for n in loaded if n.endswith(".lambda1"))
         self._nemo_rl_loaded_layerscale = ever_loaded_ls
-        for ls_name, ls_param in params_dict.items():
-            if ls_name.endswith((".ls1", ".ls2")) and ls_name not in ever_loaded_ls:
-                ls_param.data.fill_(initializer_factor)
-                loaded_params.add(ls_name)
-
-        return loaded_params
-"""
-    new_snippet = """                loaded_params.add(vllm_key)
-
-        initializer_factor = getattr(self.config, "initializer_factor", 1.0)
-        ever_loaded_ls = getattr(self, "_nemo_rl_loaded_layerscale", set())
-        ever_loaded_ls.update(n for n in loaded_params if n.endswith((".ls1", ".ls2")))
-        self._nemo_rl_loaded_layerscale = ever_loaded_ls
-        for ls_name, ls_param in params_dict.items():
+        for ls_name, ls_param in self.named_parameters():
             if (
-                ls_name.endswith((".ls1", ".ls2"))
+                ls_name.endswith(".lambda1")
                 and ls_name not in ever_loaded_ls
                 and not ls_param.is_meta
             ):
+                from vllm.model_executor.model_loader.weight_utils import (
+                    default_weight_loader,
+                )
+
                 # Native reload defers defaults until the complete refit ends.
                 weight_loader = getattr(ls_param, "weight_loader", default_weight_loader)
-                weight_loader(ls_param, torch.full_like(ls_param, initializer_factor))
+                weight_loader(ls_param, torch.full_like(ls_param, layerscale_value))
                 ever_loaded_ls.add(ls_name)
-                loaded_params.add(ls_name)
+                loaded.add(ls_name)
+        return loaded
 
-        return loaded_params
+    def _extract_final(
 """
 
     with _locked_file_patch(file_to_patch) as (content, write_back):
         if new_snippet in content:
             logger.info("vLLM RADIO LayerScale loader patch already applied.")
             return
-
-        updated = content
-        skip_removed = skip_old in updated
-        if skip_removed:
-            updated = updated.replace(skip_old, skip_new, 1)
-
-        if previous_snippet in updated:
-            updated = updated.replace(previous_snippet, new_snippet, 1)
-        elif old_snippet in updated:
-            updated = updated.replace(old_snippet, new_snippet, 1)
-        else:
+        if content.count(old_snippet) != 1:
             # Without the fill loop the parameters stay at dummy init.
             raise RuntimeError(
                 "Could not apply vLLM RADIO LayerScale loader patch: the "
                 f"load_weights tail anchor was not found in {file_to_patch}. "
                 "LayerScale parameters would keep their dummy initialization."
             )
-        write_back(updated)
+        write_back(content.replace(old_snippet, new_snippet, 1))
 
-    logger.info(
-        "Successfully patched vLLM RADIO LayerScale loading "
-        "(explicit legacy-skip removed: %s).",
-        skip_removed,
-    )
+    logger.info("Successfully patched vLLM RADIO LayerScale loading.")
 
 
 def _patch_vllm_radio_native_loader(logger) -> None:
@@ -1009,10 +967,10 @@ def _immutable_revision(model_config: "ModelConfig") -> str | None:
 
 
 def _is_identity_radio(radio_config: Any) -> bool:
-    # vLLM builds its own RadioConfig and sets ls1/ls2 to initializer_factor.
+    # vLLM builds a Transformers RadioConfig; its LayerScales start at layerscale_value.
     return (
         getattr(radio_config, "model_type", None) == "radio"
-        and getattr(radio_config, "initializer_factor", None) == 1.0
+        and getattr(radio_config, "layerscale_value", None) == 1.0
     )
 
 
@@ -1109,7 +1067,8 @@ def finalize_radio_layerscale_loading(
 
     updates = []
     for prefix, layer in radio.named_modules():
-        names = {name for name in ("ls1", "ls2") if name in layer._parameters}
+        # vLLM 0.35's RadioLayerScale holds its scale as ``lambda1``.
+        names = {name for name in ("lambda1",) if name in layer._parameters}
         if not names:
             continue
         info = get_layerwise_info(layer)

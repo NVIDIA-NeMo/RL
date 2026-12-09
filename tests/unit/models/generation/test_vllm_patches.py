@@ -248,19 +248,18 @@ def test_radio_layerscale_patch_anchor_still_matches_installed_vllm(
     """Pin the RADIO loader shape used by the source patch."""
     content = patched_radio_source.read_text()
     assert _RADIO_MARKER in content
-    assert "Skip layer-scale entries that vLLM doesn't use" not in content
     ast.parse(content)
 
 
 @pytest.mark.vllm
-def test_radio_layerscale_patch_loads_explicit_and_initializes_folded_weights(
+def test_radio_layerscale_patch_initializes_folded_weights(
     patched_radio_source,
 ):
     content = patched_radio_source.read_text()
-    assert 'vllm_key = f"model.encoder.layers.{layer_idx}.{suffix}"' in content
-    assert 'ls_name.endswith((".ls1", ".ls2"))' in content
+    assert "loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)" in content
+    assert 'ls_name.endswith(".lambda1")' in content
     assert "and not ls_param.is_meta" in content
-    assert "loaded_params.add(ls_name)" in content
+    assert "loaded.add(ls_name)" in content
 
 
 @pytest.mark.vllm
@@ -268,7 +267,10 @@ def test_radio_layerscale_patch_keeps_values_loaded_by_earlier_refit_batches(
     patched_radio_source,
 ):
     """Refit calls load_weights once per batch; a later batch must not reset LayerScale."""
-    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    from collections.abc import Iterable
+
+    from vllm.model_executor.models.radio import RadioModel
+    from vllm.model_executor.models.utils import AutoWeightsLoader
 
     tree = ast.parse(patched_radio_source.read_text())
     radio_model = next(
@@ -281,48 +283,55 @@ def test_radio_layerscale_patch_keeps_values_loaded_by_earlier_refit_batches(
         for node in radio_model.body
         if isinstance(node, ast.FunctionDef) and node.name == "load_weights"
     )
-    namespace = {"default_weight_loader": default_weight_loader, "torch": torch}
+    namespace = {
+        "AutoWeightsLoader": AutoWeightsLoader,
+        "Iterable": Iterable,
+        "logger": logging.getLogger(__name__),
+        "torch": torch,
+    }
     exec(
         compile(ast.Module(body=[load_weights], type_ignores=[]), "<radio>", "exec"),
         namespace,
     )
 
+    class _LayerScale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lambda1 = torch.nn.Parameter(torch.full((4,), float("nan")))
+
     class _Layer(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.ls1 = torch.nn.Parameter(torch.full((4,), float("nan")))
-            self.ls2 = torch.nn.Parameter(torch.full((4,), float("nan")))
+            self.layer_scale1 = _LayerScale()
+            self.layer_scale2 = _LayerScale()
 
     class _Encoder(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.layers = torch.nn.ModuleList([_Layer()])
-
-    class _Inner(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.encoder = _Encoder()
+            self.layer = torch.nn.ModuleList([_Layer()])
 
     class _Radio(torch.nn.Module):
+        hf_to_vllm_mapper = RadioModel.hf_to_vllm_mapper
+
         def __init__(self):
             super().__init__()
-            self.config = SimpleNamespace(initializer_factor=1.0)
-            self.model = _Inner()
+            self.config = SimpleNamespace(layerscale_value=1.0)
+            self.encoder = _Encoder()
 
     model = _Radio()
-    layer = model.model.encoder.layers[0]
+    layer = model.encoder.layer[0]
     with torch.no_grad():
         namespace["load_weights"](
             model, [("radio_model.model.blocks.0.ls1", torch.full((4,), 0.1))]
         )
-        assert torch.allclose(layer.ls1, torch.full((4,), 0.1))
-        assert torch.allclose(layer.ls2, torch.ones(4))
+        assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
+        assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
 
         # A later batch carrying no vision weights (e.g. LLM-only) must not
-        # reset the explicitly loaded ls1 back to initializer_factor.
+        # reset the explicitly loaded scale back to layerscale_value.
         namespace["load_weights"](model, [])
-    assert torch.allclose(layer.ls1, torch.full((4,), 0.1))
-    assert torch.allclose(layer.ls2, torch.ones(4))
+    assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
+    assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
 
 
 @pytest.mark.vllm
@@ -347,7 +356,7 @@ def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
     assert not patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, config)
 
 
-_IDENTITY_RADIO = SimpleNamespace(model_type="radio", initializer_factor=1.0)
+_IDENTITY_RADIO = SimpleNamespace(model_type="radio", layerscale_value=1.0)
 _REVISION = "a" * 40  # any immutable 40-hex commit
 
 
@@ -361,7 +370,7 @@ def _write_index(path, *vision_keys):
     [
         (_IDENTITY_RADIO, None, True),
         (_IDENTITY_RADIO, "vision_model.radio_model.model.blocks.0.ls1", False),
-        (SimpleNamespace(model_type="radio", initializer_factor=0.5), None, False),
+        (SimpleNamespace(model_type="radio", layerscale_value=0.5), None, False),
         (SimpleNamespace(model_type=""), None, False),
     ],
 )
@@ -448,17 +457,8 @@ def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
 
 
 @pytest.mark.vllm
-def test_vision_loader_patches_upgrade_existing_outputs(
-    patched_radio_source, tmp_path, monkeypatch
-):
+def test_vision_loader_patches_upgrade_existing_outputs(tmp_path, monkeypatch):
     import vllm
-
-    previous, current = patch_snippets(_RADIO_PATCH_FN, "previous_snippet")
-    patched_radio_source.write_text(
-        patched_radio_source.read_text().replace(current, previous, 1)
-    )
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-    assert current in patched_radio_source.read_text()
 
     model_file = tmp_path / "nano_nemotron_vl.py"
     source = Path(vllm.__file__).parent / "model_executor/models/nano_nemotron_vl.py"

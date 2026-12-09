@@ -389,19 +389,18 @@ def test_composed_native_vision_refit(
         model._vision_final_layernorm_enabled = False
         radio = radio_module.RadioModel.__new__(radio_module.RadioModel)
         nn.Module.__init__(radio)
-        radio.config = SimpleNamespace(model_type="radio", initializer_factor=1.0)
-        radio.model = nn.Module()
-        radio.model.encoder = nn.Module()
+        radio.config = SimpleNamespace(model_type="radio", layerscale_value=1.0)
+        radio.encoder = nn.Module()
         layer = nn.Module()
-        layer.ls1 = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
-        layer.ls2 = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
-        layer.attn = nn.Module()
-        layer.attn.proj = nn.Linear(4, 4).bfloat16()
-        radio.model.encoder.layers = nn.ModuleList([layer])
-        radio.model.patch_generator = nn.Module()
-        radio.model.patch_generator.video_embedder = nn.Linear(
-            4, 4, bias=False
-        ).bfloat16()
+        for index in (1, 2):
+            scale = nn.Module()
+            scale.lambda1 = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            setattr(layer, f"layer_scale{index}", scale)
+        layer.attention = nn.Module()
+        layer.attention.proj = nn.Linear(4, 4).bfloat16()
+        radio.encoder.layer = nn.ModuleList([layer])
+        radio.embeddings = nn.Module()
+        radio.embeddings.video_patch_projection = nn.Linear(4, 4, bias=False).bfloat16()
         model.vision_model = radio
         DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(model, config)
         expected = {name: param.clone() for name, param in model.named_parameters()}
@@ -435,15 +434,15 @@ def test_composed_native_vision_refit(
         }
         for leaf in ("weight", "bias"):
             mapping[f"vision_model.encoder.layer.0.attention.output.dense.{leaf}"] = (
-                f"vision_model.model.encoder.layers.0.attn.proj.{leaf}"
+                f"vision_model.encoder.layer.0.attention.proj.{leaf}"
             )
         for index in (1, 2):
             mapping[f"vision_model.encoder.layer.0.layer_scale{index}.lambda1"] = (
-                f"vision_model.model.encoder.layers.0.ls{index}"
+                f"vision_model.encoder.layer.0.layer_scale{index}.lambda1"
             )
         mapping[
             "vision_model.radio_model.model.patch_generator.video_embedder.weight"
-        ] = "vision_model.model.patch_generator.video_embedder.weight"
+        ] = "vision_model.embeddings.video_patch_projection.weight"
         index_keys = {
             name: "weights.safetensors"
             for name in mapping
@@ -454,22 +453,28 @@ def test_composed_native_vision_refit(
         )
 
         def forward():
-            features = layer.attn.proj(inputs) * layer.ls1 + inputs * layer.ls2
-            features = features + radio.model.patch_generator.video_embedder(inputs)
+            features = (
+                layer.attention.proj(inputs) * layer.layer_scale1.lambda1
+                + inputs * layer.layer_scale2.lambda1
+            )
+            features = features + radio.embeddings.video_patch_projection(inputs)
             return model.mlp1(model._apply_vision_final_layernorm(features))
 
         def reference():
             state = expected
-            prefix = "vision_model.model.encoder.layers.0."
+            prefix = "vision_model.encoder.layer.0."
             features = nn.functional.linear(
                 inputs,
-                state[prefix + "attn.proj.weight"],
-                state[prefix + "attn.proj.bias"],
+                state[prefix + "attention.proj.weight"],
+                state[prefix + "attention.proj.bias"],
             )
-            features = features * state[prefix + "ls1"] + inputs * state[prefix + "ls2"]
+            features = (
+                features * state[prefix + "layer_scale1.lambda1"]
+                + inputs * state[prefix + "layer_scale2.lambda1"]
+            )
             features = features + nn.functional.linear(
                 inputs,
-                state["vision_model.model.patch_generator.video_embedder.weight"],
+                state["vision_model.embeddings.video_patch_projection.weight"],
             )
             features = nn.functional.layer_norm(
                 features.float(),
@@ -493,7 +498,9 @@ def test_composed_native_vision_refit(
             if step == 0 and scale_source != "explicit":
                 names = [name for name in names if "layer_scale" not in name]
                 for index in (1, 2):
-                    expected[f"vision_model.model.encoder.layers.0.ls{index}"].fill_(1)
+                    expected[
+                        f"vision_model.encoder.layer.0.layer_scale{index}.lambda1"
+                    ].fill_(1)
             elif step == 2:
                 names = [name for name in names if name.startswith("mlp1.")]
             elif step == 3:
