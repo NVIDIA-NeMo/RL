@@ -109,6 +109,10 @@ LiveCodeBench v6 with Qwen3-8B: 131 validation problems, 4 samples per problem, 
 | GRPO, this project | 42.3 ± 1.1 | 41.9 ± 1.1 | 42.1 ± 0.9 |
 | Paper | 50.6 ± 0.9 (Table 4) | 48.8 ± 0.6 SDPO, 41.2 GRPO (Table 9) | |
 
+![Validation accuracy on LiveCodeBench v6: mean and standard deviation over 3 seeds for SDPO, the reference implementation and GRPO](assets/livecodebench_val_accuracy.png)
+
+Lines are the mean of 3 seeds and bands are ± one standard deviation. Diamonds are the paper's values at step 80.
+
 The reference implementation is [lasgroup/SDPO](https://github.com/lasgroup/SDPO) with its trust-region teacher, run unchanged on the same hardware. SDPO in this project is about 6 points above GRPO and about 1 point below the reference implementation's mean, inside that implementation's seed spread.
 
 Per-seed validation accuracy:
