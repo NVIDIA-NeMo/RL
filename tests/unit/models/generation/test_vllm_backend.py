@@ -4896,6 +4896,32 @@ def test_disable_draft_module_sharing_forces_ownership():
                 module._should_share = original
 
 
+@pytest.mark.vllm
+def test_disable_draft_module_sharing_without_the_legacy_proposer(monkeypatch):
+    """vLLM >= 0.34 has no llm_base_proposer; the _should_share overrides still apply."""
+    import sys
+
+    from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
+    from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    from nemo_rl.models.generation.vllm.vllm_backend import (
+        disable_draft_module_sharing,
+    )
+
+    modules = (eagle_utils, dspark_utils, dflash_utils)
+    for module in modules:
+        # raising=False: dspark defines no _should_share on some vLLM releases.
+        monkeypatch.setattr(module, "_should_share", None, raising=False)
+    # A None entry makes the import raise ImportError, as on vLLM >= 0.34.
+    monkeypatch.setitem(sys.modules, "vllm.v1.spec_decode.llm_base_proposer", None)
+
+    disable_draft_module_sharing()
+
+    for module in modules:
+        assert module._should_share(None, "has_own_embed_tokens", None, None) is False
+
+
 class _FakeHfToVllmMapper:
     """Stands in for vLLM's WeightsMapper: only `_map_name` is consulted."""
 

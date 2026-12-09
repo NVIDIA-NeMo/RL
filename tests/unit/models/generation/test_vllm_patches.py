@@ -418,6 +418,36 @@ def test_radio_layerscale_patch_is_idempotent(patched_radio_source, monkeypatch)
     assert patched_radio_source.read_text() == before
 
 
+def test_radio_layerscale_patch_applies_the_034_loader_edit(tmp_path, monkeypatch):
+    """The 0.34 branch is taken whenever the 0.34 loader tail is present, on any vLLM."""
+    old_snippet, new_snippet = patch_snippets(
+        _RADIO_PATCH_FN, "old_snippet_034", "new_snippet_034"
+    )
+    source = tmp_path / "radio.py"
+    source.write_text("class RadioModel:\n" + old_snippet + "        pass\n")
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+
+    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
+    patched = source.read_text()
+    assert new_snippet in patched
+
+    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
+    assert source.read_text() == patched
+
+
+def test_radio_native_loader_patch_is_skipped_on_vllm_034(monkeypatch, caplog):
+    def _must_not_read(_relative):
+        raise AssertionError("the native loader patch read vLLM sources on 0.34")
+
+    monkeypatch.setattr(patches, "_installed_vllm_release", lambda: (0, 34))
+    monkeypatch.setattr(patches, "_get_vllm_file", _must_not_read)
+
+    with caplog.at_level(logging.INFO):
+        patches._patch_vllm_radio_native_loader(logging.getLogger(__name__))
+
+    assert "native loader patch skipped" in caplog.text
+
+
 def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
     (tmp_path / "model.safetensors").touch()
     config = SimpleNamespace(
