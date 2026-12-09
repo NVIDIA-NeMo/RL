@@ -227,6 +227,7 @@ _CHECKPOINT_DURATION_PHASES = {
     "snapshot_commit_seconds": "publication",
     "trainer_publish_wait_seconds": "trainer_publish_wait",
     "gym_parked_seconds": "gym_parked",
+    "gym_release_seconds": "gym_release",
     "total_load_seconds": "total",
     "snapshot_resolution_seconds": "snapshot_resolution",
     "dataloader_load_seconds": "dataloader_load",

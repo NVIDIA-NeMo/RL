@@ -11,33 +11,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Forest training-batch helpers."""
-
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 import torch
 
+from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
-from nemo_rl.data_plane.schema import forest_step_padding_id
+from nemo_rl.data_plane.schema import ROUTER_EXCLUDED_ROWS, forest_step_padding_id
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
-
-if TYPE_CHECKING:
-    from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 
 
 async def pad_forest_step_rows(
     dp_client: Any,
-    barrier: "DataPlaneCheckpointBarrier",
+    barrier: DataPlaneCheckpointBarrier,
     meta: KVBatchMeta,
     row_multiple: int,
 ) -> tuple[KVBatchMeta, Optional[KVBatchMeta]]:
     """Pad a Forest training batch once to the policy and critic row multiple.
 
     Pad rows copy the last row under new sample IDs with ``sample_mask``
-    zeroed, so they extend the last group: the advantage stage splits a batch
-    by group only when each group's rows are contiguous. Returns the padded
-    meta and the pad rows' meta for post-step cleanup, or ``(meta, None)``.
+    zeroed and router-excluded, so they extend the last group: the advantage
+    stage splits a batch by group only when each group's rows are contiguous.
+    Returns the padded meta and the pad rows' meta for post-step cleanup, or
+    ``(meta, None)``.
     """
     num_pad = -meta.size % row_multiple
     if num_pad == 0:
@@ -57,6 +54,8 @@ async def pad_forest_step_rows(
         select_fields=list(meta.fields or []),
     )
     fields["sample_mask"] = torch.zeros_like(fields["sample_mask"])
+    # Copies are not data, so routers skip them even when the source is real.
+    fields[ROUTER_EXCLUDED_ROWS] = torch.ones_like(fields[ROUTER_EXCLUDED_ROWS])
     # Ownerless padding of the source's dispatch group.
     tag = (
         dict(meta.tags[source])

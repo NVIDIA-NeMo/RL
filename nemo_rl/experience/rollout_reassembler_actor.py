@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import ray
 
@@ -149,8 +149,13 @@ class RolloutReassemblerActorConfig:
     # media rows in this geometry for groups without media), ``None`` otherwise.
     media_columns: Optional[MediaColumnSpec]
     top_logprobs: int
+    # ``token_capture.forest.penalty_scope``; None without Forest.
+    forest_penalty_scope: Literal["scored_segment", "all_segments"] | None
     # grpo.agent_overrides is set: stamp rows with their agent name.
     stamp_agent_names: bool = False
+    # ``token_capture.forest.owner_failure_scope`` and ``mask_uncontinued_roots``.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    mask_uncontinued_roots: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None
     length_penalty_config: LengthPenaltyConfig | None = None
     effort_config: EffortLevelsConfig | None = None
@@ -198,7 +203,10 @@ class RolloutReassemblerActor:  # pragma: no cover
             tokenizer=tokenizer,
             thinking_tags=config.thinking_tags,
             top_logprobs=config.top_logprobs,
+            forest_penalty_scope=config.forest_penalty_scope,
             stamp_agent_names=config.stamp_agent_names,
+            owner_failure_scope=config.owner_failure_scope,
+            mask_uncontinued_roots=config.mask_uncontinued_roots,
         )
 
     def mooncake_checkpoint(self, body: dict[str, Any]) -> dict[str, Any] | None:
