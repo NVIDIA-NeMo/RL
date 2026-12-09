@@ -512,6 +512,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         lora = automodel.get("lora_cfg")
         lora_enabled = bool(lora and lora["enabled"])
         draft = get_draft_config(policy)
+        is_vlm = policy.get("is_vlm")
         dapo = grpo is not None and grpo.use_dynamic_sampling
 
         # streaming training
@@ -545,13 +546,20 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 and "expert_weight_format" in lora
                 and lora.get("expert_weight_format") != "unquantized"
             ),
-            "policy.is_vlm": policy.get("is_vlm"),
-            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
+            "policy.is_vlm with LoRA": is_vlm and lora_enabled,
+            "policy.is_vlm with non-vLLM generation": is_vlm and backend != "vllm",
+            "policy.is_vlm with context_parallel_size > 1": (
+                is_vlm and automodel["context_parallel_size"] > 1
+            ),
+            "policy.tokenizer.use_processor": (
+                policy["tokenizer"].get("use_processor") and not is_vlm
+            ),
             "policy.draft.enabled": draft is not None and draft.enabled,
             "policy.quant_cfg": policy.get("quant_cfg") is not None,
             "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
             # algorithm and rollouts
             "ppo": ppo is not None,
+            "policy.is_vlm with streaming": is_vlm and streaming,
             "loss_fn.positive_example_nll_weight": (
                 loss_fn.positive_example_nll_weight != 0
             ),
@@ -578,6 +586,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion=(
                     "use full-parameter or LoRA GRPO on text in bf16 or fp32 with TP=1, "
                     "in_order sampling and no prompt drops, or switch to Megatron. "
+                    "For VLM, use full-batch, full-parameter GRPO with CP=1 and vLLM. "
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
                 ),
