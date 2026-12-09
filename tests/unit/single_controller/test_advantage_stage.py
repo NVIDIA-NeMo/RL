@@ -38,7 +38,6 @@ from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarr
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     RewardScalingConfig,
-    _initial_grpo_save_state,
     add_grpo_token_loss_masks_and_generation_logprobs,
 )
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
@@ -639,7 +638,9 @@ def test_gdpo_discovers_components_and_matches_legacy(scaling: bool) -> None:
     store = _RowStore(rows)
     algo = GRPOConfig(
         seq_logprob_error_threshold=None,
-        adv_estimator=AdvEstimatorConfig(name="gdpo", reward_weights=[0.5, 2.0]),
+        adv_estimator=AdvEstimatorConfig(
+            name="gdpo", reward_weights={"a": 0.5, "b": 2.0}
+        ),
         reward_scaling=RewardScalingConfig(
             enabled=scaling,
             source_min=0.0,
@@ -1429,29 +1430,6 @@ def test_unshardable_estimator_sends_the_whole_batch_to_one_actor() -> None:
     assert [call for actor in ctrl._advantage_actors for call in actor.calls] == [
         NUM_GROUPS * GROUP_SIZE
     ]
-
-
-def test_gdpo_pool_validates_bound_keys_before_dispatch() -> None:
-    rows = _rows()
-    for row in rows.values():
-        row["reward/a"] = row["total_reward"]
-        row["reward/b"] = row["total_reward"]
-    algo = GRPOConfig(
-        adv_estimator=AdvEstimatorConfig(name="gdpo", reward_weights=[1, 0])
-    )
-    ctrl = _controller(
-        "gdpo", 2, _RowStore(rows), stage_config=_config(algo=algo, shardable=False)
-    )
-    ctrl._save_state = _initial_grpo_save_state()
-    asyncio.run(
-        ctrl._advantage_stage(_pool_meta().with_fields(["reward/b", "reward/a"]))
-    )
-    assert ctrl._save_state.gdpo_positional_reward_keys == ["reward/a", "reward/b"]
-    with pytest.raises(ValueError, match="Configure weights by component name"):
-        asyncio.run(
-            ctrl._advantage_stage(_pool_meta().with_fields(["reward/c", "reward/d"]))
-        )
-    assert [len(actor.calls) for actor in ctrl._advantage_actors] == [1, 0]
 
 
 def _run_with_scaling(

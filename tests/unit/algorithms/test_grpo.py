@@ -1207,7 +1207,6 @@ def test_get_grpo_save_state_handles_legacy_checkpoint_and_filters_metrics():
         # None unless adaptive-ppo-clip is on.
         "cur_adaptive_ppo_clip_k": None,
         "next_nemo_gym_task_index": 0,
-        "gdpo_positional_reward_keys": None,
     }
     assert "total_valid_tokens" not in loaded_state
     assert not hasattr(save_state, "val:accuracy")
@@ -7490,7 +7489,7 @@ def test_gdpo_advantage_estimator_single_reward():
 
 
 def test_gdpo_advantage_estimator_reward_weights():
-    """GDPO per-reward weights: uniform weights match the default; non-uniform differ; wrong length raises."""
+    """GDPO per-reward weights: uniform weights match the default; non-uniform differ; missing key raises."""
     loss_config = ClippedPGLossConfig()
     prompt_ids = torch.tensor([[0], [0], [0]])
     mask = torch.ones(3, 2)
@@ -7511,14 +7510,16 @@ def test_gdpo_advantage_estimator_reward_weights():
     default = run(None)
 
     # Any positive uniform scaling is invariant after the final per-batch normalization.
-    assert torch.allclose(default, run([2.0, 2.0]), atol=1e-5)
+    assert torch.allclose(default, run({"correctness": 2.0, "format": 2.0}), atol=1e-5)
 
     # Non-uniform weights change the advantages.
-    assert not torch.allclose(default, run([1.0, 0.25]), atol=1e-3)
+    assert not torch.allclose(
+        default, run({"correctness": 1.0, "format": 0.25}), atol=1e-3
+    )
 
-    # Wrong number of weights -> ValueError.
-    with pytest.raises(ValueError):
-        run([1.0])
+    # Missing component weight -> ValueError.
+    with pytest.raises(ValueError, match="missing weights.*format"):
+        run({"correctness": 1.0})
 
 
 def test_gdpo_reward_weights_across_environments():
@@ -7535,46 +7536,16 @@ def test_gdpo_reward_weights_across_environments():
             ClippedPGLossConfig(),
         )
 
-    positional = estimator([1.0, 0.0])
-    expected = positional.compute_advantage(prompt_ids, None, mask, first)
-    with pytest.raises(ValueError, match="Configure weights by component name"):
-        positional.compute_advantage(prompt_ids, None, mask, second)
-
-    named = estimator({"correctness": 1, "format": 0, "latency": 0, "safety": 1})
-    for batch in (first, second):
-        torch.testing.assert_close(
-            named.compute_advantage(prompt_ids, None, mask, batch), expected
-        )
+    named = estimator(
+        {"correctness": 1.0, "format": 0.0, "latency": 0.0, "safety": 1.0}
+    )
+    first_adv = named.compute_advantage(prompt_ids, None, mask, first)
+    second_adv = named.compute_advantage(prompt_ids, None, mask, second)
+    torch.testing.assert_close(first_adv, second_adv)
     with pytest.raises(ValueError, match="missing weights.*speed"):
         named.compute_advantage(
             prompt_ids, None, mask, {"reward/speed": a, "reward/safety": b}
         )
-
-
-def test_gdpo_positional_binding_survives_checkpoint_resume():
-    def estimator(weights):
-        return GDPOAdvantageEstimator(
-            AdvEstimatorConfig(name="gdpo", reward_weights=weights),
-            ClippedPGLossConfig(),
-        )
-
-    state = _initial_grpo_save_state()
-    before = estimator([1.0, 0.0])
-    keys = ["reward/correctness", "reward/format"]
-    before.bind_positional_reward_keys(keys)
-    state.gdpo_positional_reward_keys = before.positional_reward_keys
-    state.total_steps = 1
-    resumed = estimator([1.0, 0.0])
-    _get_grpo_save_state(vars(state)).restore_gdpo_binding(resumed)
-    resumed.bind_positional_reward_keys(keys)
-    with pytest.raises(ValueError, match="Configure weights by component name"):
-        resumed.bind_positional_reward_keys(["reward/latency", "reward/safety"])
-
-    old_state = _get_grpo_save_state({"total_steps": 1})
-    with pytest.raises(ValueError, match="no component names"):
-        old_state.restore_gdpo_binding(estimator([1.0, 0.0]))
-    for weights in (None, [1.0, 1.0], {"correctness": 1.0, "format": 0.0}):
-        old_state.restore_gdpo_binding(estimator(weights))
 
 
 def test_gdpo_advantage_estimator_skips_trivial_leave_one_out_normalization():

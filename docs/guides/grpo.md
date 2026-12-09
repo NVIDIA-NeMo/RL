@@ -969,7 +969,7 @@ grpo:
     reward_weights: {correctness: 1.0, format: 0.5, schema_valid: 0.25}
 ```
 
-Omitting `reward_weights` gives every component weight 1.0. A list such as `[1.0, 0.5, 0.25]` binds weights in alphabetical order and must match the number of components. An estimator using unequal positional weights rejects a change in the component names across batches. The checkpoint records this binding. To resume an older checkpoint that lacks component names, specify unequal weights by name.
+Omitting `reward_weights` gives every component weight 1.0.
 
 #### Comparing GDPO against a GRPO baseline
 

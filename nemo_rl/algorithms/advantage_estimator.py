@@ -68,7 +68,7 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     full_group_std: Optional[bool] = None
     use_leave_one_out_baseline: bool = True
     # GDPO specific: optional per-component weights w_n for the aggregation.
-    reward_weights: dict[str, float] | list[float] | None = None
+    reward_weights: dict[str, float] | None = None
     # Reinforce++ specific
     minus_baseline: bool = True
     # OPD specific: TROPD proximal-teacher weight alpha in (0, 1]. The advantage
@@ -239,47 +239,20 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
         # Optional per-reward weights w_n for the aggregation A = sum_n w_n * A_n
         # (paper: https://arxiv.org/abs/2601.05242). None => equal weights (all 1.0).
         self.reward_weights = estimator_config.reward_weights
-        self.positional_reward_keys: list[str] | None = None
 
     @property
     def requires_global_batch(self) -> bool:
         return True
 
-    @property
-    def needs_positional_binding(self) -> bool:
-        return (
-            isinstance(self.reward_weights, list) and len(set(self.reward_weights)) > 1
-        )
-
-    def bind_positional_reward_keys(self, keys: list[str]) -> None:
-        if not self.needs_positional_binding:
-            return
-        if self.positional_reward_keys is None:
-            self.positional_reward_keys = keys
-        elif keys != self.positional_reward_keys:
-            raise ValueError(
-                f"Positional reward_weights were bound to {self.positional_reward_keys}, "
-                f"but this batch has {keys}. Configure weights by component name."
-            )
-
     def _component_weights(self, keys: list[str]) -> list[float]:
         weights = self.reward_weights
         if weights is None:
             return [1.0] * len(keys)
-        if isinstance(weights, dict):
-            names = [key.removeprefix("reward/") for key in keys]
-            missing = [name for name in names if name not in weights]
-            if missing:
-                raise ValueError(f"reward_weights is missing weights for {missing}")
-            return [weights[name] for name in names]
-
-        if len(weights) != len(keys):
-            raise ValueError(
-                f"reward_weights has {len(weights)} entries but this batch has "
-                f"{len(keys)} reward components ({keys})."
-            )
-        self.bind_positional_reward_keys(keys)
-        return weights
+        names = [key.removeprefix("reward/") for key in keys]
+        missing = [name for name in names if name not in weights]
+        if missing:
+            raise ValueError(f"reward_weights is missing weights for {missing}")
+        return [weights[name] for name in names]
 
     def compute_advantage(
         self,
