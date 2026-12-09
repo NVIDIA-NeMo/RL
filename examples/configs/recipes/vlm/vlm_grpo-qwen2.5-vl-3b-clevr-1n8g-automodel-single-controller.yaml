@@ -5,6 +5,7 @@ grpo:
   num_generations_per_prompt: 8
   val_period: 0
 checkpointing:
+  save_data_plane: true
   metric_name: null
   checkpoint_dir: results/qwen2.5-vl-3b-clevr-automodel-sc
 data_plane:
