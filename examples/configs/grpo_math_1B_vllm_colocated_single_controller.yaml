@@ -1,0 +1,24 @@
+# SingleController GRPO with synchronous colocated rollout. Run with:
+# uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_math_1B_vllm_colocated_single_controller.yaml
+defaults: grpo_math_1B_automodel_single_controller.yaml
+
+grpo:
+  max_num_steps: 3
+
+policy:
+  generation:
+    colocated:
+      enabled: true
+      resources:
+        num_nodes: null
+        gpus_per_node: null
+
+async_rl:
+  strict_colocated_rollout: true
+  rollout_failure:
+    min_step_batch_fraction: 1.0
+
+logger:
+  log_dir: logs/grpo-vllm-colocated-single-controller
+  wandb:
+    name: grpo-vllm-colocated-single-controller

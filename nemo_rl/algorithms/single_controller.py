@@ -212,6 +212,7 @@ from nemo_rl.experience.reward_penalties import (
 from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
 )
+from nemo_rl.experience.rollout_version_gate import RolloutVersionGate
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
@@ -366,6 +367,7 @@ class SingleControllerActor:
     # AbstractPolicyWorker.model_update_group is: the stall watchdog reads it on every
     # tick, and it must exist on any instance the watchdog can reach.
     _recovering_from_refit: bool = False
+    _colocated_rollout_gate: RolloutVersionGate | None = None
 
     # Declared on the class for the same reason, and because every pump reaches
     # for it: ``None`` makes ``managed_span`` fall back to the process-global
@@ -765,6 +767,11 @@ class SingleControllerActor:
         # Gate: cleared during _sync_weights, set when generation may proceed
         self._rollout_permitted: asyncio.Event = asyncio.Event()
         self._rollout_permitted.set()
+        self._colocated_rollout_gate = (
+            RolloutVersionGate(self._rollout_permitted)
+            if self._async_cfg.strict_colocated_rollout
+            else None
+        )
 
         # Set only after _rollout_pump exhausts its configured epochs and all
         # dispatched tasks finish successfully. Rollout failures propagate
@@ -934,6 +941,8 @@ class SingleControllerActor:
         # The RefitActor proxy answers is_stale with blocking calls to the actor.
         if await asyncio.to_thread(lambda: self._weight_synchronizer.is_stale):
             await self._sync_weights()
+        elif self._colocated_rollout_gate is not None:
+            self._colocated_rollout_gate.publish(self._trainer_version)
         self._rollout_manager.set_weight_version(self._trainer_version)
         self._rollout_manager.set_tally_step_provider(
             lambda: self._step_assembler.assembling_version
@@ -1889,6 +1898,15 @@ class SingleControllerActor:
         log_step_metrics(self._logger, metrics, self._train_steps, scope)
 
     # ── the three pumps + the inline advantage stage ───────────────────────
+    async def _generate_native_group(
+        self, prompt: Any, **kwargs: Any
+    ) -> RolloutOutcome:
+        gate = self._colocated_rollout_gate
+        if gate is None:
+            return await self._rollout_manager.generate_and_push(prompt, **kwargs)
+        async with gate.admit():
+            return await self._rollout_manager.generate_and_push(prompt, **kwargs)
+
     async def _rollout_pump(self) -> None:
         """Continuously dispatch rollout tasks until cancellation.
 
@@ -2110,7 +2128,7 @@ class SingleControllerActor:
                                 rollout_span = NO_SPAN
                             with per_prompt_scope(), rollout_span:
                                 if lineage_group_id is None:
-                                    outcome = await self._rollout_manager.generate_and_push(
+                                    outcome = await self._generate_native_group(
                                         prompt,
                                         target_step=target_step,
                                         inflight_registry=self._inflight_by_group_id,
@@ -2118,7 +2136,7 @@ class SingleControllerActor:
                                         + filtered_replacements,
                                     )
                                 else:
-                                    outcome = await self._rollout_manager.generate_and_push(
+                                    outcome = await self._generate_native_group(
                                         prompt,
                                         target_step=target_step,
                                         inflight_registry=self._inflight_by_group_id,
@@ -3207,10 +3225,18 @@ class SingleControllerActor:
                     # The gate reopens at the post-step _sync_weights wake, or after the save on save-bound steps.
                     if self._gen.blocks_training():
                         self._rollout_permitted.clear()
+                        gate = self._colocated_rollout_gate
+                        if gate is not None:
+                            with self._timer.time("drain_rollout_groups"):
+                                await gate.close_and_drain(
+                                    self._async_cfg.rollout_drain_timeout_s
+                                )
                         # Deadline clocks measure inference service time, not wall clock:
                         # the switch to training must not tick them down.
                         self._rollout_manager.suspend_request_deadlines()
-                        await asyncio.to_thread(self._gen.finish_generation)
+                        slept = await asyncio.to_thread(self._gen.finish_generation)
+                        if gate is not None and not slept:
+                            raise RuntimeError("vLLM did not release the shared GPUs")
 
                     if self._forest_step_row_multiple > 1:
                         with self._timer.time("data_processing"):
@@ -5304,6 +5330,26 @@ class SingleControllerActor:
             The number of stale in-flight rollout groups aborted before the
             weight synchronization.
         """
+        gate = self._colocated_rollout_gate
+        if gate is not None:
+            # The training boundary has already drained and put vLLM to sleep.
+            # IPC wakes weights for transfer, offloads the trainer, then wakes KV.
+            await gate.close_and_drain(self._async_cfg.rollout_drain_timeout_s)
+            await asyncio.to_thread(self._trainer.sync_params_before_refit)
+            await self._sync_weights_within(None, "colocated")
+            if not await asyncio.to_thread(self._gen.invalidate_kv_cache):
+                raise RuntimeError(
+                    "vLLM did not reset its prefix cache after colocated refit"
+                )
+            self._record_refit_landed(self._refit_participants())
+            self._rollout_manager.set_weight_version(self._trainer_version)
+            self._rollout_trace.emit(
+                "weights_synced", weight_version=self._trainer_version
+            )
+            self._rollout_manager.resume_request_deadlines()
+            gate.publish(self._trainer_version)
+            return 0
+
         self._rollout_permitted.clear()
 
         # TODO(#2625): Abort unconditionally once Gym-path abort is validated;

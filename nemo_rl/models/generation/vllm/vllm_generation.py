@@ -1765,6 +1765,10 @@ class VllmGeneration(GenerationInterface):
         output["gen_leader_worker_idx"] = [int(engine_data["gen_leader_worker_idx"])]
         return 0, output
 
+    def blocks_training(self) -> bool:
+        """A colocated vLLM fleet must sleep before training uses the GPUs."""
+        return self.cfg["colocated"]["enabled"]
+
     def prepare_for_generation(self, *args: Any, **kwargs: Any) -> bool:
         """Wake workers up for colocated inference."""
         # non-colocated no need to wake up
