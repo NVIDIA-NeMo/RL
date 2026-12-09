@@ -128,29 +128,31 @@ def extract_generation_logprobs(
 
 def _flat_logprob_arrays(
     logprobs: Any,
-) -> tuple[list[int], list[int], list[int], list[float]] | None:
-    """Return vLLM ``FlatLogprobs``' arrays, or ``None`` for per-position mappings.
+) -> tuple[Sequence[int], Sequence[int], Sequence[int], Sequence[float]] | None:
+    """Return vLLM ``FlatLogprobs``' columns, or ``None`` for per-position mappings.
 
     Indexing a ``FlatLogprobs`` position builds a dict of ``Logprob`` objects,
-    one per stored candidate; reading the arrays builds none.
+    one per stored candidate; reading the columns builds none. Since vLLM 0.35
+    the columns are read-only sequence views over numpy arrays, not lists.
     """
-    starts = getattr(logprobs, "start_indices", None)
-    ends = getattr(logprobs, "end_indices", None)
-    candidate_ids = getattr(logprobs, "token_ids", None)
-    values = getattr(logprobs, "logprobs", None)
-    if (
-        isinstance(starts, list)
-        and isinstance(ends, list)
-        and isinstance(candidate_ids, list)
-        and isinstance(values, list)
+    columns = tuple(
+        getattr(logprobs, name, None)
+        for name in ("start_indices", "end_indices", "token_ids", "logprobs")
+    )
+    if all(
+        isinstance(column, Sequence) and not isinstance(column, (str, bytes))
+        for column in columns
     ):
-        return starts, ends, candidate_ids, values
+        return cast(
+            "tuple[Sequence[int], Sequence[int], Sequence[int], Sequence[float]]",
+            columns,
+        )
     return None
 
 
 def _select_flat_logprobs(
     token_ids: Sequence[int],
-    flat: tuple[list[int], list[int], list[int], list[float]],
+    flat: tuple[Sequence[int], Sequence[int], Sequence[int], Sequence[float]],
     *,
     start: int,
     where: str = "",

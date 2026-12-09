@@ -97,9 +97,12 @@ def test_request_state_has_the_fields_a_read_takes():
 def test_flat_logprobs_keeps_the_arrays_the_read_slices():
     from vllm.logprobs import FlatLogprobs
 
-    assert {"start_indices", "end_indices", "token_ids", "logprobs"} <= set(
-        FlatLogprobs.__dataclass_fields__
-    )
+    from nemo_rl.models.generation.vllm.utils import _flat_logprob_arrays
+
+    flat = FlatLogprobs()
+    for name in ("start_indices", "end_indices", "token_ids", "logprobs"):
+        assert hasattr(flat, name), name
+    assert _flat_logprob_arrays(flat) is not None
 
 
 def test_bad_words_expand_to_token_id_lists():
