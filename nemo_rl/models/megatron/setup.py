@@ -2674,15 +2674,22 @@ def setup_model_and_optimizer(
                 megatron_model = [megatron_model]
             frozen = 0
             for model_module in megatron_model:
+                if isinstance(model_module, Float16Module):
+                    model_module = model_module.module
                 for name, param in model_module.named_parameters():
                     if freeze_pattern.search(name):
                         param.requires_grad = False
                         frozen += 1
-            if frozen == 0:
-                warnings.warn(
+            total_frozen = frozen
+            if torch.distributed.is_initialized():
+                device = "cuda" if torch.distributed.get_backend() == "nccl" else "cpu"
+                count = torch.tensor([frozen], dtype=torch.int64, device=device)
+                torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
+                total_frozen = int(count.item())
+            if total_frozen == 0:
+                raise ValueError(
                     f"policy.megatron_cfg.freeze_params_regex={freeze_params_regex!r} "
-                    "matched 0 parameters on this rank.",
-                    stacklevel=2,
+                    "matched 0 parameters across all ranks."
                 )
 
         pre_wrap_hook.extend([freeze_by_regex])
@@ -3401,7 +3408,8 @@ class MoEFloat16Module(Float16Module):
             module = module.language_model
         if hasattr(module, "decoder") and hasattr(module.decoder, "layers"):
             for layer in module.decoder.layers:
-                mlp = getattr(layer, "mlp", None)
+                inner = getattr(layer, "inner_layer", layer)
+                mlp = getattr(inner, "mlp", None)
                 router = getattr(mlp, "router", None) if mlp is not None else None
                 if router is not None and hasattr(
                     router, "_maintain_float32_expert_bias"

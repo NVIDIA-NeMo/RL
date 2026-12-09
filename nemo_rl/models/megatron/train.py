@@ -89,22 +89,29 @@ PostProcessingFunction = Union[
 ]
 
 
-_WARNED_DROPPED_FORWARD_KWARGS: set[tuple[str, tuple[str, ...]]] = set()
+_FORWARD_ACCEPTS_FP32_OUTPUT_CACHE: dict[type, bool] = {}
+_WARNED_UNSUPPORTED_FP32_OUTPUT: set[str] = set()
 
 
-def _forward_keywords(model: Any) -> Optional[frozenset[str]]:
-    """Return accepted keyword parameter names of ``model.forward``, or ``None`` if ``**kwargs`` is accepted."""
+def _forward_accepts_fp32_output(model: Any) -> bool:
+    """Return whether ``unwrap_model(model).forward`` accepts ``fp32_output``."""
     core_model = unwrap_model(model)
+    cls = type(core_model)
+    cached = _FORWARD_ACCEPTS_FP32_OUTPUT_CACHE.get(cls)
+    if cached is not None:
+        return cached
     forward = getattr(core_model, "forward", None)
     if forward is None:
-        return None
+        return True
     try:
         params = inspect.signature(forward).parameters
     except (TypeError, ValueError):
-        return None
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return None
-    return frozenset(params)
+        return True
+    accepts = "fp32_output" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    _FORWARD_ACCEPTS_FP32_OUTPUT_CACHE[cls] = accepts
+    return accepts
 
 
 def _prepare_padding_mask_for_model(
@@ -271,36 +278,22 @@ def model_forward(
         additional_kwargs["media_token_validity_mask"] = media_token_validity_mask
 
     if defer_fp32_logits:
-        additional_kwargs["fp32_output"] = False
+        if _forward_accepts_fp32_output(model):
+            additional_kwargs["fp32_output"] = False
+        else:
+            model_cls_name = type(unwrap_model(model)).__name__
+            if model_cls_name not in _WARNED_UNSUPPORTED_FP32_OUTPUT:
+                _WARNED_UNSUPPORTED_FP32_OUTPUT.add(model_cls_name)
+                warnings.warn(
+                    f"{model_cls_name}.forward() does not accept 'fp32_output'; "
+                    "omitting defer_fp32_logits hint.",
+                    stacklevel=2,
+                )
     if use_fused_linear_logprobs and labels_cp_sharded is None:
         additional_kwargs["labels"] = input_ids_cp_sharded
         # Only pass this kwarg when linear CE fusion is enabled. Older Megatron-LM
         # GPTModel.forward signatures do not accept it.
         additional_kwargs["return_logprobs_for_linear_ce_fusion"] = True
-
-    accepted_kwargs = _forward_keywords(model)
-    if accepted_kwargs is not None:
-        # Never drop explicit linear-CE fusion requests silently; those should
-        # fail loudly if the model does not support them.
-        dropped = tuple(
-            sorted(
-                k
-                for k in additional_kwargs
-                if k not in accepted_kwargs
-                and k != "return_logprobs_for_linear_ce_fusion"
-            )
-        )
-        if dropped:
-            for k in dropped:
-                additional_kwargs.pop(k, None)
-            warn_key = (type(unwrap_model(model)).__name__, dropped)
-            if warn_key not in _WARNED_DROPPED_FORWARD_KWARGS:
-                _WARNED_DROPPED_FORWARD_KWARGS.add(warn_key)
-                warnings.warn(
-                    f"{warn_key[0]}.forward() does not accept optional kwargs "
-                    f"{list(dropped)}; dropping them.",
-                    stacklevel=2,
-                )
 
     with straggler_timer() if straggler_timer is not None else nullcontext():
         output_tensor = model(

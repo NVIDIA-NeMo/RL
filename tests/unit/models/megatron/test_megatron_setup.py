@@ -4835,6 +4835,21 @@ class TestSetupModelAndOptimizer:
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
+    def test_moe_float16_module_re_enables_float32_bias_through_inner_layer(self):
+        """MoEFloat16Module.re_enable_float32_expert_bias unwraps inner_layer wrappers."""
+        from nemo_rl.models.megatron.setup import MoEFloat16Module
+
+        maintain_bias = MagicMock()
+        router = SimpleNamespace(_maintain_float32_expert_bias=maintain_bias)
+        wrapped_layer = SimpleNamespace(
+            inner_layer=SimpleNamespace(mlp=SimpleNamespace(router=router))
+        )
+        fake_model = SimpleNamespace(decoder=SimpleNamespace(layers=[wrapped_layer]))
+        moe_fp16 = MoEFloat16Module.__new__(MoEFloat16Module)
+        moe_fp16.module = fake_model
+        moe_fp16.re_enable_float32_expert_bias()
+        maintain_bias.assert_called_once()
+
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup.GlobalState")
     @patch("nemo_rl.models.megatron.setup.initialize_megatron")
@@ -4916,6 +4931,11 @@ class TestSetupModelAndOptimizer:
         hooks[0](mod)
         assert mod.layer.indexer.weight.requires_grad is False
         assert mod.layer.proj.weight.requires_grad is True
+
+        unmatched = torch.nn.Module()
+        unmatched.proj = torch.nn.Linear(4, 4, bias=False)
+        with pytest.raises(ValueError, match="matched 0 parameters across all ranks"):
+            hooks[0](unmatched)
 
 
 @pytest.mark.mcore
