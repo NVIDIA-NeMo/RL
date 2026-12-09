@@ -97,17 +97,18 @@ TensorRT-LLM does not build on that base image yet, hence `SKIP_TRTLLM_BUILD=1`.
 |---|---|---|
 | `vllm.txt` | venvs with the `vllm` extra | vLLM 0.34.0 on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio, Triton and cuBLAS |
 | `mcore.txt` | venvs with the `mcore` extra | Triton 3.9.0 and the flash-linear-attention release that supports it |
-| `automodel.txt` | venvs with the `automodel` extra | the same as `mcore.txt` |
 
 Rules for a requirements file:
 
 - **Exact pins.** The listed requirements also override what the installed packages ask for, so a vLLM wheel that pins an older torch still installs next to the torch you list.
 - **Torch with its companions.** Override torch together with torchvision and torchaudio: torchaudio refuses to import next to a torch built for a different CUDA version.
-- **Training venvs keep the locked torch.** The compiled training extensions are built against it, so `mcore.txt` and `automodel.txt` hold only packages that do not link to torch.
+- **Training venvs keep the locked torch.** The compiled training extensions are built against it, so `mcore.txt` holds only packages that do not link to torch.
 
 Packages come from PyPI and from `VENV_PACKAGE_OVERRIDES_INDEX`, a comma-separated list of extra indexes (default: the PyTorch cu134 index).
 
 When an overridden venv has a Triton wheel with its own `ptxas-blackwell`, the build also sets `TRITON_PTXAS_BLACKWELL_PATH` to it for that venv (through a `.pth` file, unless the variable is already set). Otherwise flashinfer points Triton at the base image's `ptxas`, which can be too old for the GPU the overridden torch targets.
+
+The Rubin set has no file for the `automodel` extra: the pinned Automodel does not import on Triton 3.9, so Automodel training does not run on Rubin yet.
 
 A venv that carries the `modelopt` extra is never changed. The NVFP4 quantization kernels in ModelOpt call a Triton API that Triton 3.9 removed, so those venvs keep the locked packages and do not run on Rubin.
 
