@@ -2645,3 +2645,21 @@ class TestTQReplayBufferRewardComponentFill:
                 0.0,
                 0.0,
             ]
+
+    def test_failed_claim_does_not_write_phantom_reward_components_to_ready_siblings(
+        self,
+    ):
+        dp = RewardColumnDataPlaneClient()
+        buf = _make_buffer(dp)
+        self._add(buf, {"reward/a": [1.0, 0.0]})
+        without = self._add(buf, {})
+        buf.reserve(weight_version=0, target_step=None)
+
+        with pytest.raises(RuntimeError, match="only ready replay groups"):
+            _run(buf.claim_for_training([0, 1, 2]))
+
+        assert len(dp.put_calls) == 2
+        assert "reward/a" not in (buf.meta_list[1].fields or [])
+        assert not any(
+            s in dp.reward_columns.get("reward/a", {}) for s in without.sample_ids
+        )

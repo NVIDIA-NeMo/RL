@@ -1676,13 +1676,14 @@ class TQReplayBuffer:
         async with self._data_plane_checkpoint_barrier.mutation(
             "group_removals"
         ) as cut:
-            await self._fill_missing_reward_components_unlocked(cut, claim_group_ids)
-            return await self._remove_groups_unlocked(
+            claimed = await self._remove_groups_unlocked(
                 cut,
                 claim_group_ids,
                 clear_data_plane=False,
                 retain_training_claims=True,
             )
+            await self._fill_missing_reward_components_unlocked(cut, claim_group_ids)
+            return claimed
 
     async def _fill_missing_reward_components_unlocked(
         self, cut: DataPlaneMutationCut, group_ids: list[str]
@@ -1701,21 +1702,14 @@ class TQReplayBuffer:
         """
         cut.require_live()
         metas = {
-            group_id: self.meta_list[self._group_ids.index(group_id)]
-            for group_id in group_ids
-            if group_id in self._group_ids
+            group_id: self._training_claims[group_id]["meta"] for group_id in group_ids
         }
         component_fields = get_gdpo_reward_component_keys(
             dict.fromkeys(
-                field
-                for meta in metas.values()
-                if meta is not None
-                for field in (meta.fields or [])
+                field for meta in metas.values() for field in (meta.fields or [])
             )
         )
         for group_id, meta in metas.items():
-            if meta is None:
-                continue
             missing = [
                 field for field in component_fields if field not in (meta.fields or [])
             ]
@@ -1734,7 +1728,7 @@ class TQReplayBuffer:
                     batch_size=[meta.size],
                 ),
             )
-            self.meta_list[self._group_ids.index(group_id)] = meta.with_fields(missing)
+            self._training_claims[group_id]["meta"] = meta.with_fields(missing)
 
     def training_owned_replay_groups(self) -> list[TQReplayGroupMetadata]:
         """Return open-step canonical metadata in sampler selection order."""
