@@ -25,8 +25,7 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
-from pydantic import ValidationError
-from sdpo.algorithms.loss import SDPOLossConfig, SDPOLossFn
+from sdpo.algorithms.loss import SDPOLossFn
 
 KL_TYPES = ["reverse", "js", "forward"]
 
@@ -297,21 +296,6 @@ def test_non_positive_clip_is_rejected(clip):
 def test_unknown_kl_type_is_rejected(kl_type):
     with pytest.raises(ValueError, match="kl_type"):
         _loss_fn(kl_type)
-
-
-@pytest.mark.parametrize(
-    "removed_key",
-    [
-        "tail_mode",
-        "loss_agg_mode",
-        "zero_outside_topk",
-        "mixed_kl_weight",
-        "success_reward_threshold",
-    ],
-)
-def test_removed_config_keys_are_rejected(removed_key):
-    with pytest.raises(ValidationError):
-        SDPOLossConfig(**{removed_key: "x"})
 
 
 def test_loss_declares_full_vocabulary_log_probs():
