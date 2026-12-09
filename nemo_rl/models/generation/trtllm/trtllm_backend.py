@@ -25,8 +25,10 @@ Injected into TRT-LLM's RayGPUWorker via ``ray_worker_extension_cls``.
 
 import gc
 import inspect
+import json
 import os
 import re
+import sys
 import time
 from collections import OrderedDict
 from typing import Any, Optional
@@ -235,7 +237,7 @@ class NcclExtension(WorkerExtension):
                 # _handle_control_request synchronizes before releasing the
                 # barrier control_action waits on.
                 if self._dsv41_lm() is not None:
-                    items, _verify = self._dsv41_delta_begin()
+                    items = self._dsv41_delta_begin()
                     self.begin_weight_update()
                     if self._dsv41_units_now is None or len(self._dsv41_units_now) > 0:
                         packed_broadcast_consumer(
@@ -419,27 +421,26 @@ class NcclExtension(WorkerExtension):
         )
 
     # ------------------------------------------------------------------ #
-    #  DeepSeek-V4.1: per-layer & delta refit via DeepseekV41WeightLoader
+    #  DeepSeek-V4.1: per-layer & delta refit via model_loader.reload
     # ------------------------------------------------------------------ #
-    def _dsv41_lm(self):
+    def _dsv41_lm(self) -> Any:
         cached = self._dsv41_lm_cache
         if cached is None:
             cached = False
-            try:
-                from tensorrt_llm._torch.models.modeling_deepseekv41 import (
-                    DeepseekV41ForCausalLM,
-                )
-            except ImportError:
-                DeepseekV41ForCausalLM = None
-            if DeepseekV41ForCausalLM is not None:
-                for module in self.engine.model_engine.model.modules():
-                    if isinstance(module, DeepseekV41ForCausalLM):
+            # Only inspect sys.modules: if this engine holds a DeepseekV41ForCausalLM,
+            # its module is already loaded, avoiding heavy imports on other models.
+            mod = sys.modules.get("tensorrt_llm._torch.models.modeling_deepseekv41")
+            dsv41_cls = getattr(mod, "DeepseekV41ForCausalLM", None)
+            modules_fn = getattr(self.engine.model_engine.model, "modules", None)
+            if dsv41_cls is not None and callable(modules_fn):
+                for module in modules_fn():
+                    if isinstance(module, dsv41_cls):
                         cached = module
                         break
             self._dsv41_lm_cache = cached
         return cached or None
 
-    def _dsv41_group(self, name: str):
+    def _dsv41_group(self, name: str) -> Any:
         """Decoder layer index, 'global', or None for tensors the engine does not hold."""
         if name.startswith(self._DSV41_DROP_PREFIXES) or name in self._DSV41_DROP_KEYS:
             return None
@@ -451,7 +452,7 @@ class NcclExtension(WorkerExtension):
         match = self._DSV41_LAYER_RE.match(name)
         return int(match.group(1)) if match is not None else "global"
 
-    def _dsv41_group_or_none(self, name: str):
+    def _dsv41_group_or_none(self, name: str) -> Any:
         if ".engram.embed." in name:
             return None
         return self._dsv41_group(name)
@@ -461,9 +462,9 @@ class NcclExtension(WorkerExtension):
         pretrained = getattr(model_config, "pretrained_config", None)
         return getattr(pretrained, "_name_or_path", None)
 
-    def _dsv41_prepare(self, state_dict_info: dict) -> None:
+    def _dsv41_prepare(self, state_dict_info: dict[str, Any]) -> None:
         lm = self._dsv41_lm()
-        plan: dict = {}
+        plan: dict[Any, int] = {}
         for name in state_dict_info:
             group = self._dsv41_group(name)
             if group is not None:
@@ -475,7 +476,7 @@ class NcclExtension(WorkerExtension):
                 f"DeepSeek-V4.1 refit: missing tensors for layers {missing[:8]}"
                 f"{' or embedding/head' if 'global' not in plan else ''}"
             )
-        local: dict = {}
+        local: dict[int, Optional[frozenset[int]]] = {}
         for name, module in lm.named_modules():
             match = self._DSV41_MOE_MODULE_RE.search(name)
             if match is None:
@@ -491,21 +492,20 @@ class NcclExtension(WorkerExtension):
         self._dsv41_check_layout(state_dict_info)
         self._dsv41_plan, self._dsv41_local = plan, local
 
-    def _dsv41_check_layout(self, state_dict_info: dict) -> None:
+    def _dsv41_check_layout(self, state_dict_info: dict[str, Any]) -> None:
         """Validate that exported shapes/dtypes match the checkpoint's native MXFP4/FP8 layout."""
-        import json
-
+        # Optional dependency; only needed when validating against a local checkpoint index.
         from safetensors import safe_open
 
         ckpt = self._dsv41_checkpoint_dir()
-        index = os.path.join(ckpt or "", "model.safetensors.index.json")
+        if not ckpt:
+            return
+        index = os.path.join(ckpt, "model.safetensors.index.json")
         if not os.path.exists(index):
             return
         with open(index) as f:
             weight_map = json.load(f)["weight_map"]
-        sent = {
-            name for name in state_dict_info if self._dsv41_group(name) is not None
-        }
+        sent = {name for name in state_dict_info if self._dsv41_group(name) is not None}
         unknown = sorted(sent - set(weight_map))
         by_shard: dict = {}
         for name in sent - set(unknown):
@@ -661,7 +661,7 @@ class NcclExtension(WorkerExtension):
             flush=True,
         )
 
-    def _dsv41_delta_prepare(self, marker) -> None:
+    def _dsv41_delta_prepare(self, marker: tuple[torch.Size, torch.dtype]) -> None:
         names = [
             name for name in self.state_dict_info if self._dsv41_group(name) is not None
         ]
@@ -672,7 +672,7 @@ class NcclExtension(WorkerExtension):
             )
         num_layers = _dsv41_delta.num_layers_of(names)
         units = _dsv41_delta.num_units(num_layers)
-        if tuple(marker[0]) != (units + 1,) or num_layers != len(
+        if tuple(marker[0]) != (units,) or num_layers != len(
             self._dsv41_lm().model.layers
         ):
             raise ValueError(
@@ -684,19 +684,20 @@ class NcclExtension(WorkerExtension):
         }
         self._dsv41_delta_num_units = units
 
-    def _dsv41_delta_begin(self):
+    def _dsv41_delta_begin(self) -> Any:
         units = self._dsv41_delta_units
         self._dsv41_plan_now = self._dsv41_units_now = None
         if units is None:
-            return iter(self.state_dict_info.items()), False
+            return iter(self.state_dict_info.items())
         count = self._dsv41_delta_num_units
-        mask = torch.zeros(count + 1, dtype=torch.uint8, device="cuda")
+        mask = torch.zeros(count, dtype=torch.uint8, device="cuda")
         self.model_update_group.broadcast(mask, src=0)
         torch.cuda.current_stream().synchronize()
         return self._dsv41_delta_select(mask.tolist())
 
-    def _dsv41_delta_select(self, mask: list):
+    def _dsv41_delta_select(self, mask: list[int]) -> Any:
         units, count = self._dsv41_delta_units, self._dsv41_delta_num_units
+        assert units is not None
         selected = {unit for unit in range(count) if mask[unit]}
         num_layers = (count - 1) // 2
         others = {u for u in range(count) if u == 2 * num_layers or u % 2 == 0}
@@ -715,12 +716,12 @@ class NcclExtension(WorkerExtension):
             for name, info in self.state_dict_info.items()
             if units[name] in selected
         ]
-        plan: dict = {}
+        plan: dict[Any, int] = {}
         for name, _info in items:
             group = self._dsv41_group(name)
             plan[group] = plan.get(group, 0) + 1
         self._dsv41_units_now, self._dsv41_plan_now = selected, plan
-        return iter(items), bool(mask[count])
+        return iter(items)
 
     # ------------------------------------------------------------------ #
     #  nccl_reshard (shard-to-shard) refit

@@ -395,3 +395,71 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
     assert all(sent[name].dtype == fp8 for name in quantized)
     assert all(sent[name] is incoming[name] for name in attention)
     assert all(sent[name] is incoming[name] for name in kept)
+
+
+def test_dsv41_per_layer_and_delta_refit_filters_non_local_experts():
+    from nemo_rl.models.generation.trtllm import trtllm_backend as backend
+    from nemo_rl.utils import dsv41_delta_refit
+
+    extension, _, _, model_loader, _ = _extension(backend)
+
+    class _FakeMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.initial_local_expert_ids = [0]
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = torch.nn.Module()
+            self.mlp.experts = _FakeMoE()
+
+    lm = torch.nn.Module()
+    lm.config = SimpleNamespace(num_hidden_layers=2)
+    lm.model = torch.nn.Module()
+    lm.model.layers = torch.nn.ModuleList([_FakeLayer(), _FakeLayer()])
+    extension._dsv41_lm_cache = lm
+
+    t = torch.ones(2, 2, dtype=torch.bfloat16)
+    info = {
+        "embed.weight": (t.shape, t.dtype),
+        "layers.0.attn.q.weight": (t.shape, t.dtype),
+        "layers.0.ffn.experts.0.w1.weight": (t.shape, t.dtype),
+        "layers.0.ffn.experts.1.w1.weight": (t.shape, t.dtype),
+        "layers.1.attn.q.weight": (t.shape, t.dtype),
+        "layers.1.ffn.experts.0.w1.weight": (t.shape, t.dtype),
+        dsv41_delta_refit.MARKER: (torch.Size([5]), torch.uint8),
+    }
+    extension.prepare_refit_info(info)
+    assert extension._dsv41_delta_num_units == 5
+
+    # Full pass (all 5 units selected): expert 1 on layer 0 is non-local and dropped.
+    items = list(extension._dsv41_delta_select([1, 1, 1, 1, 1]))
+    assert len(items) == 6
+    extension._dsv41_receive([(name, t) for name, _ in items])
+    extension._dsv41_flush()
+    extension._dsv41_delta_base_ok = True
+
+    reloaded_full = [set(c.args[1].keys()) for c in model_loader.reload.call_args_list]
+    assert reloaded_full == [
+        {"layers.0.attn.q.weight", "layers.0.ffn.experts.0.w1.weight"},
+        {"layers.1.attn.q.weight", "layers.1.ffn.experts.0.w1.weight"},
+        {"embed.weight"},
+    ]
+
+    # Delta pass skipping both routed-expert units (units 1 and 3).
+    model_loader.reload.reset_mock()
+    delta_items = list(extension._dsv41_delta_select([1, 0, 1, 0, 1]))
+    assert [name for name, _ in delta_items] == [
+        "embed.weight",
+        "layers.0.attn.q.weight",
+        "layers.1.attn.q.weight",
+    ]
+    extension._dsv41_receive([(name, t) for name, _ in delta_items])
+    extension._dsv41_flush()
+    model_loader.reload.assert_called_once()
+    assert set(model_loader.reload.call_args.args[1].keys()) == {
+        "embed.weight",
+        "layers.0.attn.q.weight",
+        "layers.1.attn.q.weight",
+    }
