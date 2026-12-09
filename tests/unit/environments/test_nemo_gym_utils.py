@@ -30,7 +30,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import ray.exceptions
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
@@ -333,6 +333,35 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
 
 
 @pytest.mark.parametrize(
+    ("rules", "expected"),
+    [
+        (None, ()),
+        (
+            [{"field": "response.metadata.ng_termination_reason", "equals": "x"}],
+            ("response.metadata.ng_termination_reason",),
+        ),
+    ],
+)
+def test_build_nemo_gym_config_carries_the_mask_rule_fields(
+    detected_uv_dirs, rules, expected
+):
+    env_configs = _env_configs()
+    if rules is not None:
+        env_configs["mask_sample_rules"] = rules
+
+    cfg = build_nemo_gym_config(
+        env_configs,
+        base_urls=["http://vllm-0"],
+        model_name="test-model",
+        enable_router_replay=False,
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+    )
+
+    assert cfg["mask_sample_rule_fields"] == expected
+
+
+@pytest.mark.parametrize(
     ("configured", "expected"),
     [
         ({}, ("/opt/nemo-gym/.uv-cache", "/opt/nemo-gym/venvs")),
@@ -422,6 +451,9 @@ def _stub_gym_spinup(run_helper):
     cli.RunHelper = lambda: run_helper
     config = types.ModuleType("nemo_gym.config")
     config.MODEL_CALL_SAMPLING_BLOCK = "model_call_sampling"
+    # Gym keeps the head server on the port RL picked (5000 below).
+    global_config = types.ModuleType("nemo_gym.global_config")
+    global_config.get_global_config_dict = lambda: {"head_server": {"port": 5000}}
     rollout_collection = types.ModuleType("nemo_gym.rollout_collection")
     rollout_collection.RolloutCollectionHelper = MagicMock
     server_utils = types.ModuleType("nemo_gym.server_utils")
@@ -435,6 +467,7 @@ def _stub_gym_spinup(run_helper):
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
                 "nemo_gym.config": config,
+                "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,
                 "nemo_gym.server_utils": server_utils,
             },
@@ -449,7 +482,10 @@ def _stub_gym_spinup(run_helper):
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("forest_training", [False, True])
-def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monkeypatch):
+@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo"])
+def test_spinup_passes_parent_resolution_to_gym(
+    forest_training, generation_backend, tmp_path, monkeypatch
+):
     from nemo_gym.token_id_capture.config import TokenIdCaptureConfig
 
     monkeypatch.setenv("NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN", "test-control")
@@ -465,8 +501,9 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
                 "forest": {
                     "enabled": forest_training,
                     "selection_policy": "returned_history",
+                    "max_rows_per_rollout": None,
                 },
-                "generation_backend": "vllm",
+                "generation_backend": generation_backend,
                 "capture_dir": str(tmp_path),
                 "control_auth_token": "test-control",
             },
@@ -487,6 +524,12 @@ def test_spinup_passes_parent_resolution_to_gym(forest_training, tmp_path, monke
         "source_history" if forest_training else "fingerprint"
     )
     assert "framework_owned_context" not in config["token_id_capture"]
+
+    expected_system_suffix = forest_training and generation_backend == "vllm"
+    assert capture.allow_system_suffix is expected_system_suffix
+    assert (
+        "allow_system_suffix" in config["token_id_capture"]
+    ) is expected_system_suffix
 
 
 def test_spinup_stops_local_gym_servers_when_external_services_time_out():
@@ -618,6 +661,7 @@ def test_build_nemo_gym_config_router_replay_off_uses_default_dtype(
         {
             **token_capture,
             "capture_dir": "/capture/gym-instances/nemo_gym/replica-0",
+            "capture_root": "/capture",
         }
         if token_capture is not None
         else None
@@ -731,6 +775,7 @@ def test_an_unsharded_job_gets_the_registry_runtime_env(
     assert cfg["token_capture"] == {
         **token_capture,
         "capture_dir": "/tmp/cap/gym-instances/nemo_gym/replica-0",
+        "capture_root": "/tmp/cap",
     }
     assert token_capture == {"enabled": True, "capture_dir": "/tmp/cap"}
     assert cfg["checkpoint_instance"].instance_id == "nemo_gym/replica-0"
@@ -1326,6 +1371,72 @@ def test_build_nemo_gym_actors_unsharded_makes_exactly_one_actor(
     )
 
 
+@pytest.mark.parametrize("guard", [False, True])
+@pytest.mark.parametrize("source", ["common", "shard", "inherited"])
+@pytest.mark.parametrize(
+    "settings,override,rejected",
+    [
+        ({"keep_rounds": 1}, {}, True),
+        ({"keep_rounds": 1}, {"keep_rounds": None}, False),
+        ({"context_history": {"enabled": True}}, {}, True),
+        (
+            {"context_history": {"enabled": True}},
+            {"context_history": {"enabled": False}},
+            False,
+        ),
+        (
+            {"context_history": {"enabled": True}},
+            {"context_history": {"policy": {"type": "identity"}}},
+            False,
+        ),
+    ],
+)
+def test_sharded_rewritten_history_checks_effective_config_before_allocating(
+    detected_uv_dirs, guard, source, settings, override, rejected
+):
+    agent = {"responses_api_agents": {"browsecomp_agent": settings}}
+    env_configs = _shard_env_configs(
+        shards=[{"name": "judged", "config_paths": ["judge.yaml"]}],
+    )
+    gym = env_configs["nemo_gym"]
+    shard = gym["shards"][0]
+    if source == "common":
+        gym["common_overrides"] = {"agent": agent}
+    elif source == "inherited":
+        gym["agent"] = agent
+        shard["inherited_overlays"] = ["agent"]
+    else:
+        override = OmegaConf.to_container(OmegaConf.merge(settings, override))
+    shard["overrides"] = {
+        "agent": {"responses_api_agents": {"browsecomp_agent": override}}
+    }
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        kwargs = dict(
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=False,
+            token_capture={
+                "enabled": True,
+                "capture_dir": "/capture",
+                "forest": {"enabled": True, "invalidate_rewritten_history": guard},
+            },
+        )
+        if guard and rejected:
+            with pytest.raises(
+                ValueError, match="invalidate_rewritten_history.*judged"
+            ):
+                build_nemo_gym_actors(env_configs, **kwargs)
+            assert cluster.events == []
+            assert cluster.actors == []
+        else:
+            build_nemo_gym_actors(env_configs, **kwargs)
+            assert len(cluster.actors) == 1
+
+
 def test_build_nemo_gym_config_keeps_the_policy_api_key_out_of_gyms_config(
     detected_uv_dirs,
 ):
@@ -1475,6 +1586,8 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
     assert checkpoint["control_auth_token"] not in {"", "secret"}
     # A lost resume reopens Gym after three control timeouts, not Gym's 600s.
     assert checkpoint["lease_grace_seconds"] == 180.0
+    # No state root was given, so Gym keeps its own default.
+    assert "state_dir" not in checkpoint
     assert (
         config["initial_global_config_dict"]["policy_model"]["responses_api_models"][
             "vllm_model"
@@ -1482,6 +1595,8 @@ def test_unsharded_checkpointing_discovers_the_actor_at_startup(detected_uv_dirs
         is True
     )
     assert token_capture["capture_dir"] == "/capture"
+    # The actor needs the run's root to clean up the layers above its own directory.
+    assert config["token_capture"]["capture_root"] == "/capture"
 
 
 @pytest.mark.nemo_gym
@@ -1510,6 +1625,35 @@ def test_checkpoint_lease_grace_follows_the_control_timeout(detected_uv_dirs):
     checkpoint = cluster.actor_configs[0]["initial_global_config_dict"]["checkpoint"]
     assert checkpoint["lease_grace_seconds"] == 60.0
     assert CheckpointSettings.model_validate(checkpoint).lease_grace_seconds == 60.0
+
+
+@pytest.mark.nemo_gym
+def test_gym_accepts_the_checkpoint_state_dir(detected_uv_dirs):
+    """Gym servers that checkpoint sandboxes refuse to start without it."""
+    from nemo_gym._checkpoint.settings import CheckpointSettings
+
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        nemo_gym_mod.build_nemo_gym_actors(
+            _env_configs(),
+            base_urls=["http://vllm-0"],
+            model_name="test-model",
+            tokenizer=_TOKENIZER,
+            enable_router_replay=False,
+            use_fastokens=False,
+            turn_checkpointing_enabled=True,
+            token_capture={
+                "enabled": True,
+                "capture_dir": "/capture",
+                "control_auth_token": "secret",
+            },
+            checkpoint_state_root="/run/checkpoints/gym_checkpoint_state",
+        )
+
+    checkpoint = cluster.actor_configs[0]["initial_global_config_dict"]["checkpoint"]
+    assert CheckpointSettings.model_validate(checkpoint).state_dir == (
+        "/run/checkpoints/gym_checkpoint_state/gym-instances/nemo_gym/replica-0"
+    )
 
 
 def test_checkpointing_leaves_the_callers_policy_model_untouched(detected_uv_dirs):
@@ -1866,6 +2010,7 @@ def test_shards_get_stable_isolated_checkpoint_namespaces(detected_uv_dirs):
             use_fastokens=False,
             turn_checkpointing_enabled=True,
             token_capture=token_capture,
+            checkpoint_state_root="/run/gym_state",
         )
 
     assert [
@@ -1877,6 +2022,16 @@ def test_shards_get_stable_isolated_checkpoint_namespaces(detected_uv_dirs):
         "/capture/gym-instances/judged/replica-0",
         "/capture/gym-instances/tools/replica-0",
         "/capture/gym-instances/tools/replica-1",
+    ]
+    # Each instance is its own Gym deployment, with its own record of the
+    # sandbox snapshots its releases delete.
+    assert [
+        config["initial_global_config_dict"]["checkpoint"]["state_dir"]
+        for config in cluster.actor_configs
+    ] == [
+        "/run/gym_state/gym-instances/judged/replica-0",
+        "/run/gym_state/gym-instances/tools/replica-0",
+        "/run/gym_state/gym-instances/tools/replica-1",
     ]
     for actor in cluster.actors:
         actor.initialize_checkpoint_adapter.remote.assert_called_once_with()

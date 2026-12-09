@@ -45,6 +45,8 @@ grpo:
     overlong_buffer_penalty: 1
     max_response_length: ${policy.max_total_sequence_length}
     stop_properly_penalty_coef: null
+    clamp_overlong_penalty: false
+    combine_stop_properly_and_overlong: false
 
   # Advantage Estimator Configuration
   # Options: "grpo" (default) or "reinforce_plus_plus"
@@ -611,7 +613,8 @@ policy:
       kv_cache_dtype: "auto"
       logprobs_mode: processed_logprobs
       fp32_lm_head: ${policy.megatron_cfg.fp32_lm_head} # Compute vLLM logits with an fp32 LM head.
-      # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights.
+      # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights for generic refit.
+      # Per-token NVFP4 rollout uses native reload automatically over the default transport (CUDA IPC / NCCL).
       refit_with_reload_api: false
       tensor_parallel_size: 1
       pipeline_parallel_size: 1
@@ -635,7 +638,7 @@ policy:
       reset_encoder_cache_after_weight_update: false # Invalidate cached multimodal encoder outputs after a successful async refit. Only safe when generation is quiesced (grpo.async_grpo.in_flight_weight_updates=false).
       http_refit_server_port: null # Optional fixed port for Kubernetes targetPorts.
       zmq_refit_server_port: null # Optional fixed ZeroMQ relay port for Kubernetes targetPorts.
-    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
     vllm_kwargs: {}
     colocated:
       # true: generation shares training GPUs
