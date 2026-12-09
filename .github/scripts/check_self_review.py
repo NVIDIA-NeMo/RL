@@ -247,6 +247,14 @@ def _rev_at(gh: GitHub, ref: str) -> int:
         return 0
 
 
+def _can_post_status(event_name: str, pr: dict) -> bool:
+    """Fork review events have a read-only token, even with `statuses: write`."""
+    if event_name in {"pull_request_review", "pull_request_review_comment"}:
+        head_repo = pr["head"].get("repo")
+        return head_repo is not None and head_repo["id"] == pr["base"]["repo"]["id"]
+    return True
+
+
 def main() -> int:
     gh = GitHub(os.environ["REPO"], os.environ["GITHUB_TOKEN"])
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
@@ -273,17 +281,22 @@ def main() -> int:
         policy=policy,
         main_rev=main_rev,
     )
-    run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{gh.repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
-    gh.call(
-        "POST",
-        f"/statuses/{head}",
-        {
-            "state": state,
-            "description": description,
-            "context": CONTEXT,
-            "target_url": run_url,
-        },
-    )
+    if _can_post_status(os.environ.get("GITHUB_EVENT_NAME", ""), pr):
+        run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{gh.repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+        gh.call(
+            "POST",
+            f"/statuses/{head}",
+            {
+                "state": state,
+                "description": description,
+                "context": CONTEXT,
+                "target_url": run_url,
+            },
+        )
+    else:
+        print(
+            "Fork review event: read-only token; the next PR push or edit will refresh the commit status."
+        )
     print(f"{CONTEXT}: {state} — {description}")
 
     changed = [f["filename"] for f in gh.pages(f"/pulls/{number}/files")]

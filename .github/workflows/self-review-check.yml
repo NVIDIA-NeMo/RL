@@ -17,9 +17,9 @@
 # Warning-only for now: not a required status check.
 # The script and the policy are always read from the default branch, never from the PR.
 # GitHub has no trigger for "review thread resolved", so the status refreshes on the next
-# push, edit, review or review comment. For PRs from forks, review events get a read-only
-# token and can't post a status; the next push or edit refreshes it (an Autobot hook on the
-# review-thread webhook can fix both later).
+# push, edit, review or review comment. Fork review and review-comment events still run
+# validation but skip the commit status write because their token is read-only. The next
+# push or edit refreshes the status for those PRs.
 name: Check self-review
 
 on:
