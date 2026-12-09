@@ -111,4 +111,4 @@ Clipping uses `scale_grads_and_clip_grad_norm(pp_enabled=True, num_label_tokens=
 
 - Only 1F1B. Interleaved and V-shaped schedules place several stages on one rank and would need per-rank lists of stages, optimizers, and schedulers.
 - Inputs that a model's `get_pipeline_kwargs_chunk_dims` hook splits along a non-batch dimension, such as multimodal M-RoPE `position_ids`, are rejected when a batch is planned.
-- SingleController PP training (split lifecycle) is not enabled yet and is rejected at setup and in `begin_train_step`; SingleController streaming updates also need an upstream fix that preserves gradients across stage re-initialization.
+- SingleController full-batch PP training (`min_groups_for_streaming_train == num_prompts_per_step`) is supported through the split lifecycle (`begin_train_step` / `train_microbatch` / `finish_train_step` / `abort_train_step`). SingleController streaming PP updates remain rejected because they need an upstream fix that preserves gradients across stage re-initialization.
