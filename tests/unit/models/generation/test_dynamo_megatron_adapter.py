@@ -84,7 +84,7 @@ class _Stream:
 
 
 class _MegatronLLMEngine:
-    """Megatron-LM's adapter: its legs read the stream through _stream_chunks."""
+    """Megatron-LM's adapter: its final chunk carries policy_epoch in engine_data."""
 
     def __init__(self, config, registration_model=None):
         self.config = config
@@ -110,12 +110,7 @@ class _MegatronLLMEngine:
                 "disaggregated_params": {},
             }
             return
-        stream = _Stream(self.items)
-        async for chunk in self._stream_chunks(stream, request["token_ids"], None):
-            yield chunk
-
-    async def _stream_chunks(self, stream, prompt_token_ids, params):
-        async for item in stream:
+        async for item in _Stream(self.items):
             if "partial" in item:
                 yield {
                     "token_ids": item["partial"]["new_tokens"],
@@ -123,7 +118,7 @@ class _MegatronLLMEngine:
                 }
             else:
                 final = item["final"]
-                yield {
+                chunk = {
                     "token_ids": [],
                     "log_probs": [],
                     "finish_reason": "stop",
@@ -131,6 +126,11 @@ class _MegatronLLMEngine:
                         "completion_tokens": len(final["generated_tokens"])
                     },
                 }
+                if final.get("policy_epoch") is not None:
+                    chunk["engine_data"] = {
+                        "policy_epoch": [list(b) for b in final["policy_epoch"]]
+                    }
+                yield chunk
 
 
 @pytest.fixture
@@ -472,7 +472,7 @@ def test_an_uncaptured_call_answers_with_its_tokens_in_one_chunk(modules, logpro
     }
 
 
-def test_a_captured_call_is_staged_from_the_final_record(modules):
+def test_a_captured_call_is_staged_with_the_final_chunks_policy_epoch(modules):
     host = _Host()
     engine = _engine(modules, "decode", host)
     engine.items = _ITEMS
@@ -488,12 +488,22 @@ def test_a_captured_call_is_staged_from_the_final_record(modules):
         "prompt_token_ids": [1, 5, 6, EOS, 3, 4],
         "generated_token_ids": [9, EOS],
         "generated_log_probs": [-0.5, -0.1],
-        "final_record": {"generated_tokens": [9, EOS], "policy_epoch": [[0, 3]]},
+        "policy_epoch": [[0, 3]],
     }
     assert chunk["engine_data"]["result"] == {
         "ng_commit_coords": {"partition": "staging", "row": 4}
     }
     assert "log_probs" not in chunk["engine_data"]["output"]
+
+
+def test_a_captured_call_without_policy_epoch_is_staged_without_one(modules):
+    host = _Host()
+    engine = _engine(modules, "decode", host)
+    engine.items = [*_ITEMS[:-1], {"final": {"generated_tokens": [9, EOS]}}]
+    _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
+
+    ((_, staged),) = host.staged
+    assert staged["policy_epoch"] is None
 
 
 def test_a_captured_call_is_staged_once_and_sends_no_offload_params(modules):

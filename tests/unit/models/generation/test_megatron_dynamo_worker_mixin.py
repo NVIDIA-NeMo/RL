@@ -987,7 +987,7 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
             prompt_token_ids=[1],
             generated_token_ids=[2],
             generated_log_probs=[-0.1],
-            final_record={},
+            policy_epoch=None,
         )
 
     stager = MagicMock()
@@ -998,7 +998,7 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
         prompt_token_ids=[1],
         generated_token_ids=[2],
         generated_log_probs=[-0.1],
-        final_record={"policy_epoch": [[0, 7]]},
+        policy_epoch=[[0, 7]],
     )
 
     assert coords == {"row": 3}

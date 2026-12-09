@@ -519,7 +519,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         prompt_token_ids: list[int],
         generated_token_ids: list[int],
         generated_log_probs: list[float],
-        final_record: dict[str, Any],
+        policy_epoch: Optional[list[list[int]]],
     ) -> dict[str, Any]:
         """Stage a NeMo-Gym call this engine's Dynamo adapter served; return its coords.
 
@@ -540,10 +540,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             prompt_token_ids=prompt_token_ids,
             generated_token_ids=generated_token_ids,
             generated_log_probs=generated_log_probs,
-            # DRAFT: assumes the engine's serialized final record carries the
-            # request's policy_epoch boundaries, as DynamicInferenceRequest's
-            # dataclass fields do.
-            policy_epoch=final_record.get("policy_epoch"),
+            policy_epoch=policy_epoch,
         )
 
     def _start_dynamo_event_reporter(
