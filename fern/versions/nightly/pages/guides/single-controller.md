@@ -25,6 +25,8 @@ Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, di
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
 
+With the current SGLang pin (`sglang-miles@3003d70f`), BF16 MoE models that auto-select `flashinfer_trtllm` on GB200 (for example, Qwen3/Qwen3.5, NemotronH, and GLM-4 MoE) require `policy.generation.sglang_cfg.moe_runner_backend: triton` for hot refit.
+
 Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
 Configure `policy.automodel_cfg.expert_parallel_size` and a compatible dispatcher for the model and allocated training GPUs.
 The same full-batch lifecycle and gradient clipping operate on AutoModel's expert mesh.
