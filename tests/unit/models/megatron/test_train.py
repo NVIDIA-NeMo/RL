@@ -741,15 +741,22 @@ class TestForwardWithPostProcessingFn:
         # Verify apply_temperature_scaling was called with the output tensor and cfg
         mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
 
-    @patch("nemo_rl.models.megatron.train.get_tensor_model_parallel_rank", return_value=0)
+    @pytest.mark.parametrize("is_last_stage", [False, True])
+    @patch(
+        "nemo_rl.models.megatron.train.get_tensor_model_parallel_rank", return_value=0
+    )
     @patch("nemo_rl.models.megatron.train.get_tensor_model_parallel_group")
     @patch("nemo_rl.models.megatron.train.get_context_parallel_group")
-    @patch("nemo_rl.models.megatron.train.get_context_parallel_world_size", return_value=1)
-    @patch("nemo_rl.models.megatron.train.model_parallel_is_initialized", return_value=True)
-    @patch("nemo_rl.models.megatron.train.is_pipeline_last_stage", return_value=False)
+    @patch(
+        "nemo_rl.models.megatron.train.get_context_parallel_world_size", return_value=1
+    )
+    @patch(
+        "nemo_rl.models.megatron.train.model_parallel_is_initialized", return_value=True
+    )
+    @patch("nemo_rl.models.megatron.train.is_pipeline_last_stage")
     @patch("nemo_rl.models.megatron.train.model_forward")
     @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
-    def test_forward_skips_temperature_scaling_on_non_last_pipeline_stage(
+    def test_forward_guards_temperature_scaling_by_pipeline_last_stage(
         self,
         mock_temp_scaling,
         mock_model_forward,
@@ -759,19 +766,21 @@ class TestForwardWithPostProcessingFn:
         mock_cp_grp,
         mock_tp_grp,
         mock_tp_rank,
+        is_last_stage,
     ):
-        """Non-last PP stages output hidden states, not logits, and must not scale by temperature."""
+        """Temperature scaling runs only on the last pipeline stage when PP is initialized."""
         from nemo_rl.models.megatron.data import ProcessedMicrobatch
         from nemo_rl.models.megatron.train import (
             LossPostProcessor,
             forward_with_post_processing_fn,
         )
 
+        mock_is_last_stage.return_value = is_last_stage
         mock_tp_grp.return_value = MagicMock()
         mock_cp_grp.return_value = MagicMock()
 
-        hidden_states = torch.randn(2, 10, 100)
-        mock_model_forward.return_value = hidden_states
+        output_tensor = torch.randn(2, 10, 100)
+        mock_model_forward.return_value = output_tensor
 
         processed_mb = ProcessedMicrobatch(
             data_dict=MagicMock(),
@@ -797,7 +806,10 @@ class TestForwardWithPostProcessingFn:
             sampling_params=sampling_params,
         )
 
-        mock_temp_scaling.assert_not_called()
+        if is_last_stage:
+            mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
+        else:
+            mock_temp_scaling.assert_not_called()
 
     def test_forward_with_direct_labels_routes_model_loss_without_temperature_scaling(
         self,
