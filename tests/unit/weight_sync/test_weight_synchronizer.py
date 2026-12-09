@@ -1583,6 +1583,52 @@ class TestFactory:
         )
         assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
+    def test_non_colocated_missing_clusters_raises(self):
+        policy = _mock_policy()
+        gen = _mock_generation()
+        with pytest.raises(ValueError, match="train_cluster"):
+            create_weight_synchronizer(
+                policy=policy,
+                generation=gen,
+                generation_backend=VLLM_BACKEND,
+                colocated=False,
+            )
+
+    def test_unknown_backend_raises(self):
+        policy = _mock_policy()
+        gen = _mock_generation()
+        with pytest.raises(ValueError, match="Unknown generation backend"):
+            create_weight_synchronizer(
+                policy=policy,
+                generation=gen,
+                generation_backend="vlllm",
+                colocated=True,
+            )
+
+    def test_negative_refit_buffer_size_raises(self):
+        policy = _mock_policy()
+        gen = _mock_generation()
+        with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
+            create_weight_synchronizer(
+                policy=policy,
+                generation=gen,
+                generation_backend=VLLM_BACKEND,
+                colocated=True,
+                refit_buffer_size_gb=-1,
+            )
+
+    def test_zero_refit_buffer_size_raises(self):
+        policy = _mock_policy()
+        gen = _mock_generation()
+        with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
+            create_weight_synchronizer(
+                policy=policy,
+                generation=gen,
+                generation_backend=VLLM_BACKEND,
+                colocated=True,
+                refit_buffer_size_gb=0,
+            )
+
 
 def test_connect_sglang_rollout_engines_distributed_lifecycle():
     """Only rank 0 owns the SGLang NCCL group; reconnect tears down the stale group."""
@@ -1629,49 +1675,3 @@ def test_connect_sglang_rollout_engines_distributed_lifecycle():
         )
         assert worker._refit_transport_state("sglang_dist")["group"] is second_group
         assert mock_connect.call_count == 2
-
-    def test_non_colocated_missing_clusters_raises(self):
-        policy = _mock_policy()
-        gen = _mock_generation()
-        with pytest.raises(ValueError, match="train_cluster"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend=VLLM_BACKEND,
-                colocated=False,
-            )
-
-    def test_unknown_backend_raises(self):
-        policy = _mock_policy()
-        gen = _mock_generation()
-        with pytest.raises(ValueError, match="Unknown generation backend"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend="vlllm",
-                colocated=True,
-            )
-
-    def test_negative_refit_buffer_size_raises(self):
-        policy = _mock_policy()
-        gen = _mock_generation()
-        with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend=VLLM_BACKEND,
-                colocated=True,
-                refit_buffer_size_gb=-1,
-            )
-
-    def test_zero_refit_buffer_size_raises(self):
-        policy = _mock_policy()
-        gen = _mock_generation()
-        with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend=VLLM_BACKEND,
-                colocated=True,
-                refit_buffer_size_gb=0,
-            )
