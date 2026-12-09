@@ -46,16 +46,13 @@ uv run examples/run_grpo_single_controller.py \
 # Convert tensorboard logs to json
 uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
-# Only run metrics if the target step is reached
-if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | map(tonumber) | max' $JSON_METRICS) -ge $MAX_STEPS ]]; then
-    uv run tests/check_metrics.py $JSON_METRICS \
-        "set(data[\"train/loss\"]) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
-        'all_finite(data["train/loss"])' \
-        'all_finite(data["train/grad_norm"])' \
-        'median(data["train/token_mult_prob_error"]) < 1.1' \
-        "data[\"train/token_mult_prob_error\"][\"$MAX_STEPS\"] < 1.1" \
-        'mean(data["timing/train/total_step_time"], 2) < 25'
+uv run tests/check_metrics.py $JSON_METRICS \
+    "set(data[\"train/loss\"]) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
+    'all_finite(data["train/loss"])' \
+    'all_finite(data["train/grad_norm"])' \
+    'median(data["train/token_mult_prob_error"]) < 1.1' \
+    "data[\"train/token_mult_prob_error\"][\"$MAX_STEPS\"] < 1.1" \
+    'mean(data["timing/train/total_step_time"], 2) < 25'
 
-    # Clean up checkpoint directory after successful run to save space.
-    rm -rf "$CKPT_DIR"
-fi
+# Clean up checkpoint directory after successful run to save space.
+rm -rf "$CKPT_DIR"
