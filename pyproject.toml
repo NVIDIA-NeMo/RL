@@ -172,7 +172,7 @@ automodel = [
   "mamba-ssm",
   "causal-conv1d",
   "nv-grouped-gemm",
-  "transformer-engine[pytorch,core_cu13] @ git+https://github.com/NVIDIA/TransformerEngine.git@v2.14.1",
+  "transformer-engine[pytorch,core_cu13]==2.18.0",
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
 ]
 vllm = [
@@ -251,8 +251,8 @@ mcore = [
   # megatron-bridge is installed straight from the submodule's own pyproject.toml, so its
   # dependencies (transformers, transformer-engine, megatron-core[dev,mlm] -> nvidia-modelopt,
   # onnxscript, flash-linear-attention, ...) flow transitively and pick up upstream changes on
-  # every submodule bump + `uv lock`. Do not mirror them here. transformer-engine's exact
-  # version is still pinned globally via [tool.uv] override-dependencies.
+  # every submodule bump + `uv lock`. Do not mirror them here. transformer-engine comes
+  # from Megatron-LM's own pin (only its metadata is mirrored, see dependency-metadata).
   # [te]/[ssm] activate megatron-bridge's transformer-engine and mamba-ssm/causal-conv1d extras.
   # megatron-core is intentionally NOT listed: it flows from megatron-bridge's own
   # dependency megatron-core[dev,mlm] and its [tool.uv.sources] path mapping, so Megatron-LM
@@ -491,6 +491,7 @@ environments = [
 preview = true # Enable preview features like extra-build-dependencies
 no-build-isolation-package = [
   "transformer-engine-torch",
+  "transformer-engine",
   "flash-attn",
   "mamba-ssm",
   "causal-conv1d",
@@ -527,7 +528,6 @@ override-dependencies = [
     "nvidia-cudnn-frontend==1.25.0",
     "apache-tvm-ffi==0.1.11",
   ] },
-  "transformer-engine[pytorch,core_cu13]==2.18.0",
   "nvidia-cublas==13.5.1.27; sys_platform != 'darwin'",
   "nvidia-cudnn-cu13==9.26.0.51; sys_platform != 'darwin'",
   # NCCL 2.30.4 fixes a context-parallel hang on GB200 when GPUs are non-contiguous;
@@ -676,6 +676,7 @@ conflicts = [
 flash-attn = [{ requirement = "torch", match-runtime = true }]
 # Git-sourced packages CAN use match-runtime = true if we provide dependency-metadata
 deep_ep = [{ requirement = "torch", match-runtime = true }]
+transformer-engine = [{ requirement = "torch", match-runtime = true }]
 transformer-engine-torch = [{ requirement = "torch", match-runtime = true }]
 mamba-ssm = [{ requirement = "torch", match-runtime = true }]
 causal-conv1d = [{ requirement = "torch", match-runtime = true }]
@@ -694,6 +695,24 @@ torch-memory-saver = { TMS_CUDA_MAJOR = "13" }
 # `Killed "$CICC_PATH/cicc"`) on both x86 and aarch64. 4 jobs x 4 threads built cleanly on
 # both architectures (2h47m aarch64, ~2h x86 alongside TE/flash-mla).
 flash-attn = { MAX_JOBS = "4" }
+
+# Megatron-core picks transformer-engine (a git rev in Megatron-LM's [tool.uv.sources]).
+# Building it to read metadata needs CUDA, so mirror Megatron-LM's metadata here; keep in
+# sync with 3rdparty/Megatron-LM/pyproject.toml on every bump.
+[[tool.uv.dependency-metadata]]
+name = "transformer-engine"
+version = "2.22.0+d05e4b83"
+requires-dist = [
+  "pydantic<2.14",
+  "importlib-metadata>=1.0",
+  "packaging",
+  "torch>=2.8",
+  "einops",
+  "onnxscript",
+  "onnx",
+  "nvdlfw-inspect",
+  "nvidia-cudnn-frontend>=1.31.0",
+]
 
 # uv locks flashinfer-jit-cache's requirements from its aarch64 wheel, which also lists the
 # aarch64-only sm110a/sm121a wheels; restate them with platform markers so x86_64 installs work.
