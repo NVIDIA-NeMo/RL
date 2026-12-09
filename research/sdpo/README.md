@@ -60,7 +60,7 @@ LiveCodeBench v6 with Qwen3-8B (the paper's rich-feedback setting):
 uv run --locked --no-sync python run_sdpo.py --config configs/sdpo_livecodebench_8B.yaml
 ```
 
-Any config value can be overridden on the command line, for example `sdpo.max_num_steps=20 logger.wandb_enabled=true`.
+Any config value can be overridden on the command line, for example `sdpo.max_num_steps=20 sdpo.seed=1`. The LiveCodeBench configs log to Weights & Biases by default; pass `logger.wandb_enabled=false` to turn that off.
 
 ## Configs
 
@@ -100,4 +100,40 @@ bash tests/functional/sdpo.sh   # 2 training steps on GSM8K, needs 1 GPU
 
 ## Results
 
-Reproduction results are not included yet.
+LiveCodeBench v6 with Qwen3-8B: 131 validation problems, 4 samples per problem, validation accuracy in %. Each run is 90 training steps on one node with 8 GPUs. Values are the mean ± standard deviation over 3 seeds (42, 1, 2).
+
+| | Best up to step 90 | Step 80 | Step 90 |
+|---|---|---|---|
+| SDPO, this project | 48.3 ± 0.8 | 47.8 ± 1.3 | 48.2 ± 0.6 |
+| SDPO, reference implementation | 49.5 ± 2.0 | 48.9 ± 2.8 | 49.4 ± 2.1 |
+| GRPO, this project | 42.3 ± 1.1 | 41.9 ± 1.1 | 42.1 ± 0.9 |
+| Paper | 50.6 ± 0.9 (Table 4) | 48.8 ± 0.6 SDPO, 41.2 GRPO (Table 9) | |
+
+The reference implementation is [lasgroup/SDPO](https://github.com/lasgroup/SDPO) with its trust-region teacher, run unchanged on the same hardware. SDPO in this project is about 6 points above GRPO and about 1 point below the reference implementation's mean, inside that implementation's seed spread.
+
+Per-seed validation accuracy:
+
+| Run | Seed | 0 | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 90 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| SDPO | 42 | 31.5 | 40.3 | 43.1 | 45.4 | 45.6 | 47.1 | 47.1 | 48.1 | 48.5 | 48.3 |
+| SDPO | 1 | 31.5 | 36.6 | 42.9 | 44.7 | 45.6 | 46.6 | 46.8 | 46.4 | 46.4 | 47.5 |
+| SDPO | 2 | 31.5 | 39.9 | 42.4 | 45.4 | 46.0 | 48.3 | 48.9 | 48.5 | 48.7 | 48.7 |
+| GRPO | 42 | 29.4 | 28.8 | 33.6 | 34.2 | 37.2 | 37.6 | 41.0 | 41.4 | 41.6 | 42.8 |
+| GRPO | 1 | 29.4 | 29.4 | 30.7 | 34.7 | 34.5 | 38.6 | 39.7 | 40.1 | 43.1 | 42.4 |
+| GRPO | 2 | 29.4 | 30.3 | 33.4 | 35.1 | 37.2 | 39.5 | 38.7 | 39.1 | 41.0 | 41.0 |
+
+### Reproducing
+
+SDPO, one run per seed, from `research/sdpo` (about 13 hours on 8 GPUs):
+
+```bash
+uv run --locked --no-sync python run_sdpo.py --config configs/sdpo_livecodebench_8B.yaml sdpo.seed=42
+```
+
+GRPO baseline, one run per seed, from the repository root (about 4 hours on 8 GPUs):
+
+```bash
+uv run python examples/run_grpo.py --config research/sdpo/configs/grpo_livecodebench_8B.yaml grpo.seed=42
+```
+
+Both configs validate at step 0 and then every 5 steps. The reported number is the `Accuracy` line of each validation: the share of the 131 × 4 validation samples that pass all tests of their problem. "Best up to step 90" is the highest validation of a run from step 5 to step 90.

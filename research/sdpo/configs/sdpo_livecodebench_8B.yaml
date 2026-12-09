@@ -58,7 +58,7 @@ policy:
   train_micro_batch_size: 1
   generation_batch_size: 16
   logprob_batch_size: ${policy.train_micro_batch_size}
-  max_total_sequence_length: 32768   # Qwen3-8B native; combined-mode teacher = problem + peer demo + env feedback + response
+  max_total_sequence_length: 32768   # Qwen3-8B native; teacher prompt = problem + (peer solution or env feedback) + response
   precision: "bfloat16"
   logprob_chunk_size: null
   offload_optimizer_for_logprob: false

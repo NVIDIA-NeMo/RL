@@ -79,4 +79,4 @@ It should be noted that because we use `uv`, even if we must disable tests becau
 
 - **[flow_grpo](flow_grpo/)** - Experimental Flow-GRPO image diffusion training with Automodel and Diffusers
 
-- **[sdpo](sdpo/)** - SDPO (Self-Distillation Policy Optimization, arXiv:2601.20802) and the SDPO+GRPO hybrid for language models
+- **[sdpo](sdpo/)** - SDPO (Self-Distillation Policy Optimization, arXiv:2601.20802) for language models
