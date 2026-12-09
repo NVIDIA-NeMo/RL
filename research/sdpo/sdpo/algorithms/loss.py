@@ -178,11 +178,8 @@ class SDPOLossFn(LossFunction):
                 "data['generation_logprobs'] (rollout-policy logprobs)."
             )
             max_len = per_token_loss.shape[1]
-            # Prefer unfiltered logprobs when top-k/top-p training filtering is
-            # active, consistent with the unfiltered rollout logprobs.
-            current_logprobs = data.get(
-                "curr_logprobs_unfiltered", next_token_logprobs
-            ).detach()[:, :max_len]
+            # next_token_logprobs is unfiltered, like the rollout logprobs.
+            current_logprobs = next_token_logprobs.detach()[:, :max_len]
             rollout_logprobs = data["generation_logprobs"][:, 1:][:, :max_len]
             rollout_is_ratio = torch.exp(current_logprobs - rollout_logprobs)
             per_token_loss = per_token_loss * rollout_is_ratio.clamp(
