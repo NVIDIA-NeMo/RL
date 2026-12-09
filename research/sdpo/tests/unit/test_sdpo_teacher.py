@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import torch
 from sdpo.algorithms.sdpo import (
+    _DEFAULT_REPROMPT_TEMPLATE,
+    _DEFAULT_ENV_FEEDBACK_TEMPLATE,
+    _DEFAULT_COMBINED_SUCCESS_TEMPLATE,
     _aggregate_loss_metrics,
     _extract_environment_output,
     align_teacher_topk,
@@ -68,6 +71,23 @@ def test_extract_environment_output_picks_most_recent_env_turn():
         {"role": "environment", "content": "second error"},
     ]
     assert _extract_environment_output(msg_log) == "second error"
+
+
+def _build_teacher_data(**kwargs):
+    """build_sdpo_teacher_data with the settings most tests share."""
+    settings = {
+        "success_reward_threshold": 1.0,
+        "reprompt_template": _DEFAULT_REPROMPT_TEMPLATE,
+        "remove_thinking_from_demo": False,
+        "max_reprompt_len": 8192,
+        "pad_token_id": 0,
+        "make_seq_len_divisible_by": 1,
+        "feedback_source": "peer_rollout",
+        "env_feedback_template": _DEFAULT_ENV_FEEDBACK_TEMPLATE,
+        "combined_success_template": _DEFAULT_COMBINED_SUCCESS_TEMPLATE,
+        "max_total_sequence_length": None,
+    }
+    return build_sdpo_teacher_data(**{**settings, **kwargs})
 
 
 class _StubTokenizer:
@@ -138,7 +158,7 @@ def test_combined_mode_signals_both_successes_and_failures():
     rewards = torch.tensor([1.0, 0.0, 1.0, 0.0])
 
     tokenizer = _StubTokenizer()
-    _, sdpo_mask = build_sdpo_teacher_data(
+    _, sdpo_mask = _build_teacher_data(
         message_logs=msg_logs,
         rewards=rewards,
         num_generations=4,
@@ -159,7 +179,7 @@ def test_combined_mode_falls_back_to_env_only_when_no_peer():
     rewards = torch.tensor([0.0, 0.0])
 
     tokenizer = _StubTokenizer()
-    _, sdpo_mask = build_sdpo_teacher_data(
+    _, sdpo_mask = _build_teacher_data(
         message_logs=msg_logs,
         rewards=rewards,
         num_generations=2,
@@ -183,7 +203,7 @@ def test_only_success_in_group_gets_no_teacher():
     ]
     rewards = torch.tensor([1.0, 0.0])
 
-    _, sdpo_mask = build_sdpo_teacher_data(
+    _, sdpo_mask = _build_teacher_data(
         message_logs=msg_logs,
         rewards=rewards,
         num_generations=2,
@@ -202,7 +222,7 @@ def test_success_gets_another_rollouts_response_as_demo():
     rewards = torch.tensor([1.0, 1.0])
 
     tokenizer = _StubTokenizer()
-    build_sdpo_teacher_data(
+    _build_teacher_data(
         message_logs=msg_logs,
         rewards=rewards,
         num_generations=2,
@@ -225,7 +245,7 @@ def test_combined_mode_uses_env_feedback_only_without_a_solution():
     rewards = torch.tensor([1.0, 0.0])
 
     tokenizer = _StubTokenizer()
-    build_sdpo_teacher_data(
+    _build_teacher_data(
         message_logs=msg_logs,
         rewards=rewards,
         num_generations=2,
@@ -239,7 +259,7 @@ def test_combined_mode_uses_env_feedback_only_without_a_solution():
 
     # No solution in the group: the env output is still used.
     tokenizer = _StubTokenizer()
-    _, sdpo_mask = build_sdpo_teacher_data(
+    _, sdpo_mask = _build_teacher_data(
         message_logs=[
             _make_msg_log("solve this", "BAD1", env_feedback="ERR1"),
             _make_msg_log("solve this", "BAD2", env_feedback="ERR2"),
@@ -263,7 +283,7 @@ def test_env_feedback_mode_skips_successes():
     rewards = torch.tensor([1.0, 0.0])
 
     tokenizer = _StubTokenizer()
-    _, sdpo_mask = build_sdpo_teacher_data(
+    _, sdpo_mask = _build_teacher_data(
         message_logs=msg_logs,
         rewards=rewards,
         num_generations=2,
@@ -352,7 +372,7 @@ def test_pre_rendered_prompt_is_not_chat_templated_twice():
     ]
     rewards = torch.tensor([0.0, 1.0])
 
-    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+    teacher_data, sdpo_mask = _build_teacher_data(
         message_logs=logs,
         rewards=rewards,
         num_generations=2,
@@ -382,7 +402,7 @@ def test_raw_prompt_still_goes_through_chat_template():
         _make_msg_log("What is 2+2?", "five"),
         _make_msg_log("What is 2+2?", "four"),
     ]
-    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+    teacher_data, sdpo_mask = _build_teacher_data(
         message_logs=logs,
         rewards=torch.tensor([0.0, 1.0]),
         num_generations=2,
@@ -404,7 +424,7 @@ def test_pre_rendered_prompt_requires_template_to_start_with_prompt():
     rendered = tok.render([{"role": "user", "content": "What is 2+2?"}])
     logs = [_make_msg_log(rendered, "five"), _make_msg_log(rendered, "four")]
     with pytest.raises(ValueError, match="already chat-templated"):
-        build_sdpo_teacher_data(
+        _build_teacher_data(
             message_logs=logs,
             rewards=torch.tensor([0.0, 1.0]),
             num_generations=2,
@@ -652,7 +672,7 @@ def test_teacher_longer_than_max_total_sequence_length_gets_no_signal():
         reprompt_template="{prompt}\n\nCorrect solution:\n\n{solution}",
     )
 
-    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+    teacher_data, sdpo_mask = _build_teacher_data(
         **kwargs, max_total_sequence_length=student_len
     )
     assert sdpo_mask.tolist() == [False, False]
@@ -660,7 +680,7 @@ def test_teacher_longer_than_max_total_sequence_length_gets_no_signal():
     # No teacher: the sequence is the student's own rollout, so it still fits.
     assert int(teacher_data["input_lengths"][0]) == student_len
 
-    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+    teacher_data, sdpo_mask = _build_teacher_data(
         **kwargs, max_total_sequence_length=10_000
     )
     assert sdpo_mask.tolist() == [True, True]
@@ -814,7 +834,7 @@ def test_print_teacher_samples_shows_the_prompt_the_teacher_gets(capsys):
         _make_msg_log("What is 2+2?", "four"),
     ]
     rewards = torch.tensor([0.0, 1.0])
-    teacher_data, sdpo_mask = build_sdpo_teacher_data(
+    teacher_data, sdpo_mask = _build_teacher_data(
         message_logs=logs,
         rewards=rewards,
         num_generations=2,

@@ -30,7 +30,7 @@ $PY run_sdpo.py \
   sdpo.val_at_start=false \
   sdpo.val_at_end=false \
   sdpo.val_period=0 \
-  +sdpo.feedback_source=env_feedback \
+  sdpo.feedback_source=env_feedback \
   policy.train_global_batch_size=8 \
   policy.train_micro_batch_size=1 \
   cluster.gpus_per_node=1 \

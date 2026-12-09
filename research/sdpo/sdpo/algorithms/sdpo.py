@@ -30,7 +30,7 @@ Each training step:
 
 import os
 import re
-from typing import Any, NotRequired, Optional, TypedDict, TypeVar
+from typing import Any, Literal, NotRequired, Optional, TypedDict, TypeVar
 
 import numpy as np
 import torch
@@ -108,7 +108,7 @@ _DEFAULT_COMBINED_SUCCESS_TEMPLATE = (
 )
 
 
-class SDPOConfig(TypedDict):
+class SDPOConfig(BaseModel, extra="allow"):
     """Top-level SDPO training configuration."""
 
     num_prompts_per_step: int
@@ -123,39 +123,41 @@ class SDPOConfig(TypedDict):
     max_val_samples: int
     seed: int
     # Rollouts per validation prompt; val:accuracy averages over all of them.
-    # Default 1.
-    val_num_generations_per_prompt: NotRequired[int]
+    val_num_generations_per_prompt: int = 1
     # SDPO-specific
     success_reward_threshold: float  # reward >= this counts as "successful"
     max_reprompt_len: int  # max tokens in teacher prompt
     topk_logits_k: int  # K in top-k logit distillation
     # Teacher regularization.
-    # "none" (default): the teacher is the current policy conditioned on
-    #   feedback; the paper's ablation shows that this eventually diverges.
+    # "none": the teacher is the current policy conditioned on feedback; the
+    #   paper's ablation shows that this eventually diverges.
     # "trust_region": the teacher's log-probs at the distillation ids are
     #   blended with those of the frozen initial policy:
     #   (1 - teacher_mix_coef) * log p_init + teacher_mix_coef * log p_teacher.
-    teacher_regularization: NotRequired[str]
-    # Weight of the current policy in the blend (default 0.01). Only read with
+    teacher_regularization: Literal["none", "trust_region"] = "none"
+    # Weight of the current policy in the blend. Only read with
     # teacher_regularization="trust_region".
-    teacher_mix_coef: NotRequired[float]
-    reprompt_template: NotRequired[str]  # uses {prompt} and {solution} placeholders
-    remove_thinking_from_demo: NotRequired[bool]  # strip <think>…</think> from demos
+    teacher_mix_coef: float = 0.01
+    # Placeholders: {prompt}, {solution}.
+    reprompt_template: str = _DEFAULT_REPROMPT_TEMPLATE
+    remove_thinking_from_demo: bool = False  # strip <think>…</think> from demos
     # What the teacher is shown. A rollout is never shown its own response.
-    # "peer_rollout" (default): another successful rollout of the same group.
+    # "peer_rollout": another successful rollout of the same group.
     # "env_feedback": the environment's feedback on the failed attempt.
     # "combined": another successful rollout when the group has one,
     #   otherwise the environment's feedback (failed rollouts only).
-    feedback_source: NotRequired[str]
-    env_feedback_template: NotRequired[
-        str
-    ]  # placeholders: {prompt}, {environment_output}
-    combined_success_template: NotRequired[str]  # placeholders: {prompt}, {solution}
+    feedback_source: Literal["peer_rollout", "env_feedback", "combined"] = (
+        "peer_rollout"
+    )
+    # Placeholders: {prompt}, {environment_output}.
+    env_feedback_template: str = _DEFAULT_ENV_FEEDBACK_TEMPLATE
+    # Placeholders: {prompt}, {solution}.
+    combined_success_template: str = _DEFAULT_COMBINED_SUCCESS_TEMPLATE
     # Print one failed and one successful rollout with its teacher prompt
-    # every N steps (0 = never; default 1), each text cut to
-    # log_sample_max_chars characters.
-    log_sample_every_n_steps: NotRequired[int]
-    log_sample_max_chars: NotRequired[int]
+    # every N steps (0 = never), each text cut to log_sample_max_chars
+    # characters.
+    log_sample_every_n_steps: int = 1
+    log_sample_max_chars: int = 2000
 
 
 class SDPOSaveState(TypedDict):
@@ -417,16 +419,17 @@ def build_sdpo_teacher_data(
     rewards: torch.Tensor,
     num_generations: int,
     tokenizer: TokenizerType,
-    success_reward_threshold: float = 1.0,
-    reprompt_template: str = _DEFAULT_REPROMPT_TEMPLATE,
-    remove_thinking_from_demo: bool = False,
-    max_reprompt_len: int = 8192,
-    pad_token_id: int = 0,
-    make_seq_len_divisible_by: int = 1,
-    feedback_source: str = "peer_rollout",
-    env_feedback_template: str = _DEFAULT_ENV_FEEDBACK_TEMPLATE,
-    combined_success_template: str = _DEFAULT_COMBINED_SUCCESS_TEMPLATE,
-    max_total_sequence_length: Optional[int] = None,
+    *,
+    success_reward_threshold: float,
+    reprompt_template: str,
+    remove_thinking_from_demo: bool,
+    max_reprompt_len: int,
+    pad_token_id: int,
+    make_seq_len_divisible_by: int,
+    feedback_source: str,
+    env_feedback_template: str,
+    combined_success_template: str,
+    max_total_sequence_length: Optional[int],
 ) -> tuple[BatchedDataDict, torch.Tensor]:
     """Build teacher-input sequences for SDPO self-distillation.
 
@@ -963,12 +966,10 @@ def _run_validation(
     validate_cfg = master_config.model_copy(
         update={
             "grpo": GRPOConfig(
-                max_val_samples=sdpo_cfg["max_val_samples"],
-                val_batch_size=sdpo_cfg["val_batch_size"],
-                max_rollout_turns=sdpo_cfg["max_rollout_turns"],
-                val_num_generations_per_prompt=sdpo_cfg.get(
-                    "val_num_generations_per_prompt", 1
-                ),
+                max_val_samples=sdpo_cfg.max_val_samples,
+                val_batch_size=sdpo_cfg.val_batch_size,
+                max_rollout_turns=sdpo_cfg.max_rollout_turns,
+                val_num_generations_per_prompt=sdpo_cfg.val_num_generations_per_prompt,
             ),
         }
     )
@@ -1016,20 +1017,18 @@ def setup(
     # val_period, val_batch_size, val_at_start, val_at_end, max_val_samples,
     # max_rollout_turns, and a handful of optional flags.
     grpo_config_stub = {
-        "num_prompts_per_step": sdpo_config["num_prompts_per_step"],
-        "num_generations_per_prompt": sdpo_config["num_generations_per_prompt"],
-        "max_rollout_turns": sdpo_config["max_rollout_turns"],
-        "max_num_epochs": sdpo_config["max_num_epochs"],
-        "max_num_steps": sdpo_config["max_num_steps"],
-        "val_period": sdpo_config["val_period"],
-        "val_batch_size": sdpo_config["val_batch_size"],
-        "val_at_start": sdpo_config["val_at_start"],
-        "val_at_end": sdpo_config["val_at_end"],
-        "max_val_samples": sdpo_config["max_val_samples"],
-        "val_num_generations_per_prompt": sdpo_config.get(
-            "val_num_generations_per_prompt", 1
-        ),
-        "seed": sdpo_config["seed"],
+        "num_prompts_per_step": sdpo_config.num_prompts_per_step,
+        "num_generations_per_prompt": sdpo_config.num_generations_per_prompt,
+        "max_rollout_turns": sdpo_config.max_rollout_turns,
+        "max_num_epochs": sdpo_config.max_num_epochs,
+        "max_num_steps": sdpo_config.max_num_steps,
+        "val_period": sdpo_config.val_period,
+        "val_batch_size": sdpo_config.val_batch_size,
+        "val_at_start": sdpo_config.val_at_start,
+        "val_at_end": sdpo_config.val_at_end,
+        "max_val_samples": sdpo_config.max_val_samples,
+        "val_num_generations_per_prompt": sdpo_config.val_num_generations_per_prompt,
+        "seed": sdpo_config.seed,
         # GRPO-specific flags that SDPO doesn't use — set safe defaults
         "normalize_rewards": False,
         "use_leave_one_out_baseline": False,
@@ -1058,9 +1057,7 @@ def setup(
     # discarded), and loads the frozen reference model iff the stub's
     # reference_policy_kl_penalty is positive. The trust-region teacher needs
     # that model, so the stub carries a tiny penalty that nothing else reads.
-    needs_reference_model = (
-        sdpo_config.get("teacher_regularization", "none") == "trust_region"
-    )
+    needs_reference_model = sdpo_config.teacher_regularization == "trust_region"
     _ref_kl_penalty = 1e-12 if needs_reference_model else 0.0
     # grpo.setup asserts that skip_reference_policy_logprobs_calculation=True
     # is only combined with penalty == 0. The flag only gates grpo's own train
@@ -1216,36 +1213,28 @@ def sdpo_train(
     current_step = sdpo_save_state["current_step"]
     total_steps = sdpo_save_state["total_steps"]
     current_epoch = sdpo_save_state["current_epoch"]
-    max_num_steps = sdpo_cfg["max_num_steps"]
-    max_num_epochs = sdpo_cfg["max_num_epochs"]
+    max_num_steps = sdpo_cfg.max_num_steps
+    max_num_epochs = sdpo_cfg.max_num_epochs
     consumed_samples = sdpo_save_state["consumed_samples"]
     total_valid_tokens = sdpo_save_state.get("total_valid_tokens", 0)
-    val_at_start = sdpo_cfg["val_at_start"]
-    val_at_end = sdpo_cfg["val_at_end"]
-    val_period = sdpo_cfg["val_period"]
+    val_at_start = sdpo_cfg.val_at_start
+    val_at_end = sdpo_cfg.val_at_end
+    val_period = sdpo_cfg.val_period
     colocated_inference = policy_cfg["generation"]["colocated"]["enabled"]
 
-    num_generations = sdpo_cfg["num_generations_per_prompt"]
-    success_threshold = sdpo_cfg["success_reward_threshold"]
-    max_reprompt_len = sdpo_cfg["max_reprompt_len"]
-    topk_logits_k = sdpo_cfg["topk_logits_k"]
-    reprompt_template = sdpo_cfg.get("reprompt_template", _DEFAULT_REPROMPT_TEMPLATE)
-    remove_thinking = sdpo_cfg.get("remove_thinking_from_demo", False)
-    feedback_source = sdpo_cfg.get("feedback_source", "peer_rollout")
-    env_feedback_template = sdpo_cfg.get(
-        "env_feedback_template", _DEFAULT_ENV_FEEDBACK_TEMPLATE
-    )
-    combined_success_template = sdpo_cfg.get(
-        "combined_success_template", _DEFAULT_COMBINED_SUCCESS_TEMPLATE
-    )
-    make_div_by = policy_cfg.get("make_sequence_length_divisible_by", 1)
+    num_generations = sdpo_cfg.num_generations_per_prompt
+    success_threshold = sdpo_cfg.success_reward_threshold
+    max_reprompt_len = sdpo_cfg.max_reprompt_len
+    topk_logits_k = sdpo_cfg.topk_logits_k
+    reprompt_template = sdpo_cfg.reprompt_template
+    remove_thinking = sdpo_cfg.remove_thinking_from_demo
+    feedback_source = sdpo_cfg.feedback_source
+    env_feedback_template = sdpo_cfg.env_feedback_template
+    combined_success_template = sdpo_cfg.combined_success_template
+    make_div_by = policy_cfg["make_sequence_length_divisible_by"]
 
-    teacher_regularization = sdpo_cfg.get("teacher_regularization", "none")
-    teacher_mix_coef = float(sdpo_cfg.get("teacher_mix_coef", 0.01))
-    if teacher_regularization not in ("none", "trust_region"):
-        raise ValueError(
-            f"sdpo.teacher_regularization must be 'none' or 'trust_region', got {teacher_regularization!r}"
-        )
+    teacher_regularization = sdpo_cfg.teacher_regularization
+    teacher_mix_coef = sdpo_cfg.teacher_mix_coef
     if teacher_regularization == "trust_region" and not (0.0 <= teacher_mix_coef < 1.0):
         raise ValueError(
             f"sdpo.teacher_mix_coef must be in [0, 1) for the trust-region teacher "
@@ -1329,7 +1318,7 @@ def sdpo_train(
                             tokenizer=tokenizer,
                             task_to_env=task_to_env,
                             max_seq_len=policy_cfg["max_total_sequence_length"],
-                            max_rollout_turns=sdpo_cfg["max_rollout_turns"],
+                            max_rollout_turns=sdpo_cfg.max_rollout_turns,
                             greedy=False,
                         )
                     else:
@@ -1339,7 +1328,7 @@ def sdpo_train(
                             tokenizer=tokenizer,
                             task_to_env=task_to_env,
                             max_seq_len=policy_cfg["max_total_sequence_length"],
-                            max_rollout_turns=sdpo_cfg["max_rollout_turns"],
+                            max_rollout_turns=sdpo_cfg.max_rollout_turns,
                             greedy=False,
                         )
 
@@ -1434,7 +1423,7 @@ def sdpo_train(
                 )
 
                 # ── Print sample rollouts with their teacher prompts ──────────
-                log_every = sdpo_cfg.get("log_sample_every_n_steps", 1)
+                log_every = sdpo_cfg.log_sample_every_n_steps
                 if log_every > 0 and ((total_steps + 1) % log_every == 0):
                     _print_teacher_samples(
                         step=total_steps + 1,
@@ -1444,7 +1433,7 @@ def sdpo_train(
                         teacher_data=teacher_data,
                         sdpo_mask=sdpo_mask,
                         tokenizer=tokenizer,
-                        max_chars=sdpo_cfg.get("log_sample_max_chars", 2000),
+                        max_chars=sdpo_cfg.log_sample_max_chars,
                     )
 
                 train_data["sdpo_mask"] = sdpo_mask.float()
@@ -1452,7 +1441,7 @@ def sdpo_train(
                 # Shuffle the step's rollouts, so that each optimizer update
                 # mixes rollouts of several questions.
                 shuffle_gen = torch.Generator().manual_seed(
-                    int(sdpo_cfg["seed"]) + total_steps
+                    int(sdpo_cfg.seed) + total_steps
                 )
                 shuffle_perm = torch.randperm(
                     train_data["input_ids"].shape[0], generator=shuffle_gen

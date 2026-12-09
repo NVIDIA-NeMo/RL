@@ -19,12 +19,18 @@ sdpo:
   val_at_end: false
   max_val_samples: 256
   val_batch_size: 256
+  val_num_generations_per_prompt: 1
   seed: 42
   # SDPO-specific
   success_reward_threshold: 1.0      # a rollout with reward >= 1.0 counts as successful
   max_reprompt_len: 4096             # max tokens in the reprompted teacher prompt
   topk_logits_k: 100                 # K in top-k logit distillation
+  teacher_regularization: "none"     # "none" or "trust_region" (blend with the frozen initial policy)
+  teacher_mix_coef: 0.01             # weight of the current policy in the trust-region blend
   remove_thinking_from_demo: false   # strip <think>…</think> from demonstrations
+  feedback_source: "peer_rollout"    # "peer_rollout", "env_feedback" or "combined"
+  log_sample_every_n_steps: 1        # print one failed and one successful rollout with its teacher prompt (0 = never)
+  log_sample_max_chars: 2000         # characters shown per printed text
 
 loss_fn:
   kl_type: "reverse"                 # "reverse", "js" or "forward"
