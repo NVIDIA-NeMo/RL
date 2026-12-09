@@ -69,6 +69,8 @@ def patched_model(tmp_path, monkeypatch):
         "get_mm_mapping",
         "extract_feature",
         "extract_feature_dynamic",
+        # vLLM 0.35's extractors normalize pixels through this method first.
+        "_normalize_pixel_values",
     }
     methods = [
         node
@@ -226,6 +228,8 @@ def test_final_norm_applied_before_projection_in_both_paths(patched_model, frame
         )
         model.mlp1.bias.copy_(torch.tensor([1.0, -0.5, 2.0, -1.0]))
     model.vision_model = lambda pixels, **kwargs: (None, features)
+    # No on-device input normalization: the pixels pass through unchanged.
+    model.input_norm = None
     model.patch_size = model.video_temporal_patch_size = 1
     model.downsample_ratio = 1
     model.pixel_shuffle = lambda features, **kwargs: features
@@ -258,7 +262,7 @@ def test_final_norm_patch_rejects_unknown_source_atomically(tmp_path, monkeypatc
     target = tmp_path / "nano_nemotron_vl.py"
     target.write_text("class NemotronH_Nano_VL_V2: pass\n")
     monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: str(target))
-    with pytest.raises(RuntimeError, match="requires the vLLM 0.33"):
+    with pytest.raises(RuntimeError, match="requires the vLLM 0.35"):
         patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
     assert target.read_text() == "class NemotronH_Nano_VL_V2: pass\n"
 
