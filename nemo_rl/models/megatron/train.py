@@ -447,9 +447,8 @@ def forward_with_post_processing_fn(
             packed_seq_params=packed_seq_params,
         )
 
-    # Apply temperature scaling only on the last pipeline stage (where output_tensor
-    # holds vocabulary logits rather than inter-stage hidden states) and only for
-    # sampling-oriented post-processors. Loss computation uses unscaled logits.
+    # Non-last pipeline stages output inter-stage hidden states, not logits.
+    # Only scale logits for sampling-oriented post-processors (not direct SFT labels).
     if (
         (not model_parallel_is_initialized() or is_pipeline_last_stage())
         and labels_cp_sharded is None
