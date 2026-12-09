@@ -190,6 +190,7 @@ class TQValue(TQDriverMixin, Value):
         gbs: Optional[int] = None,
         mbs: Optional[int] = None,
         timer: Optional[Timer] = None,
+        train_fields: tuple[str, ...] = DP_VALUE_TRAIN_FIELDS,
         privilege_prefixes: Optional[dict[str, torch.Tensor]] = None,
     ) -> dict[str, Any]:
         """1-hop counterpart to train. One call is one optimizer step.
@@ -201,6 +202,7 @@ class TQValue(TQDriverMixin, Value):
             gbs: Global batch size; defaults to the config's train_global_batch_size.
             mbs: Micro batch size; defaults to the config's train_micro_batch_size.
             timer: Optional timer for nested value_training measurements.
+            train_fields: Columns the workers fetch for this step.
             privilege_prefixes: Privileged value only; see get_values_from_meta.
 
         Returns:
@@ -212,7 +214,7 @@ class TQValue(TQDriverMixin, Value):
         spa, dba = self._packing_args("train_mb_tokens")
         train_meta = self._isolated_meta(
             meta,
-            fields=list(DP_VALUE_TRAIN_FIELDS),
+            fields=list(train_fields),
             task_name="value_train",
             include_multimodal=self.cfg["megatron_cfg"]["enabled"],
         )

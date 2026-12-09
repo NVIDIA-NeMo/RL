@@ -347,6 +347,7 @@ class MegatronGenerationMixin:
         self.inference_context = None
         self.inference_wrapped_model = None
         self.base_url = None
+        self.coordinator_addr = None
         self._inference_engine_initialized = False
         self._inference_engine_asleep = (
             True  # Start paused since we begin with training
