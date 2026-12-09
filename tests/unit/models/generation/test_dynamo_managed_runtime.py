@@ -619,7 +619,7 @@ def test_shutdown_logs_the_kv_events_the_router_applied(
     )
 
     # Calls waiting in a frontend are in no engine's counts.
-    assert runtime.frontend_load() == {
+    assert managed_runtime.frontend_load(runtime.frontend_urls) == {
         "dynamo_frontend_queued_requests": {0: [7.0]},
         "dynamo_frontend_inflight_requests": {0: [9.0]},
     }
