@@ -2404,6 +2404,29 @@ def _create_draft_pre_wrap_hook(
     return draft_pre_wrap_hook
 
 
+def _allow_pathlib_in_mcore_dcp_metadata() -> None:
+    """Let Megatron-core's restricted DCP ``.metadata`` unpickler accept this Python's path classes.
+
+    The allowlist names ``pathlib.PosixPath``, but Python 3.13 pickles it as
+    ``pathlib._local.PosixPath``, so loading any DCP checkpoint fails with
+    "Refusing to unpickle disallowed class".
+    """
+    import pathlib
+
+    from megatron.core import safe_globals
+
+    unpickler = getattr(safe_globals, "SafeDCPUnpickler", None)
+    if unpickler is None:
+        return
+    unpickler._SAFE_CLASSES = unpickler._SAFE_CLASSES | {
+        (cls.__module__, cls.__name__)
+        for cls in (pathlib.PosixPath, pathlib.PurePosixPath)
+    }
+
+
+_allow_pathlib_in_mcore_dcp_metadata()
+
+
 _BRIDGE_SIGNAL_HANDLER_PATCHED = False
 
 
