@@ -66,6 +66,7 @@ from nemo_rl.models.automodel.pipeline_parallel import (
     plan_execution_batches,
     release_pipeline_runtime_state,
 )
+from nemo_rl.models.automodel.packed_attention import configure_qwen35_packed_attention
 from nemo_rl.models.automodel.router_replay import (
     microbatch_replay_context,
     router_replay_gates,
@@ -84,7 +85,6 @@ from nemo_rl.models.automodel.train import (
     TopkLogitsPostProcessor,
     aggregate_training_statistics,
     automodel_forward_backward,
-    configure_qwen35_packed_attention,
     forward_with_post_processing_fn,
     prepare_model_forward,
 )

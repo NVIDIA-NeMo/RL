@@ -34,6 +34,7 @@ from nemo_rl.models.automodel.data import (
     check_sequence_dim,
     make_processed_microbatch_iterator,
 )
+from nemo_rl.models.automodel.packed_attention import configure_qwen35_packed_attention
 from nemo_rl.models.automodel.train import (
     LogprobsPostProcessor,
     LossPostProcessor,
@@ -42,7 +43,6 @@ from nemo_rl.models.automodel.train import (
     TopkLogitsPostProcessor,
     apply_temperature_scaling,
     automodel_forward_backward,
-    configure_qwen35_packed_attention,
     extract_logits,
     forward_with_post_processing_fn,
     model_forward,
