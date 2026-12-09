@@ -108,11 +108,9 @@ def resolve_generation_class(
 
         return SGLangGeneration
     if backend == "megatron":
-        from nemo_rl.models.generation.megatron.megatron_generation import (
-            MegatronGeneration,
-        )
+        from nemo_rl.models.generation.megatron import megatron_generation_cls
 
-        return MegatronGeneration
+        return megatron_generation_cls(generation_config)
     if backend == "trtllm":
         from nemo_rl.models.generation.trtllm import TrtllmGeneration
 
@@ -160,11 +158,12 @@ def configure_generation_config(
             "extend the training worker instead."
         )
 
-    if dynamo_enabled(config) and config["backend"] != "vllm":
+    if dynamo_enabled(config) and config["backend"] not in ("vllm", "megatron"):
         raise ValueError(
-            "policy.generation.dynamo=true serves NeMo RL's vLLM workers through "
-            f"Dynamo and does not apply to backend={config['backend']!r}. Set "
-            "policy.generation.backend=vllm, or remove policy.generation.dynamo."
+            "policy.generation.dynamo=true serves NeMo RL's vLLM workers or "
+            "Megatron prefill/decode engines through Dynamo and does not apply to "
+            f"backend={config['backend']!r}. Set policy.generation.backend=vllm or "
+            "policy.generation.backend=megatron, or remove policy.generation.dynamo."
         )
     if config.get("dynamo_cfg") is not None and not dynamo_enabled(config):
         raise ValueError(
@@ -239,16 +238,6 @@ def configure_generation_config(
                     "sleeps while the policy trains, and the Dynamo frontend would "
                     "keep routing requests to it."
                 )
-            vllm_cfg = config["vllm_cfg"]
-            if vllm_cfg["expert_parallel_size"] > vllm_cfg["tensor_parallel_size"]:
-                # Data parallelism inside vLLM: above DP rank 0, vLLM rejects the
-                # per-engine ipc:// KV-event endpoint (dynamo_kv_events_config).
-                raise ValueError(
-                    "policy.generation.dynamo=true does not serve data parallelism "
-                    "inside vLLM yet (vllm_cfg.expert_parallel_size > "
-                    "tensor_parallel_size). Set expert_parallel_size <= "
-                    "tensor_parallel_size, or remove policy.generation.dynamo."
-                )
             if not config["vllm_cfg"]["async_engine"]:
                 # Dynamo serves the engine's AsyncLLM, so turning the async engine
                 # on is the switch; settings Dynamo cannot serve are rejected above.
@@ -284,13 +273,12 @@ def configure_generation_config(
                 )
             colocated = config.get("colocated")
             if not export_cpu_offload and (
-                colocated is None
-                or not colocated["enabled"]
-                or config.get("refit_transport") is not None
+                colocated is None or config.get("refit_transport") is not None
             ):
                 raise ValueError(
                     "generation.real_quant_export_cpu_offload=false requires "
-                    "colocated CUDA-IPC refit with no explicit refit_transport"
+                    "colocated CUDA-IPC or non-colocated collective refit "
+                    "with no explicit refit_transport"
                 )
 
         # set load_format
