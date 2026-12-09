@@ -14,6 +14,8 @@
 
 """Verify SGLang NCCL reshard views match SGLang's real Qwen2MLP fused layout."""
 
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +28,24 @@ from nemo_rl.models.generation.sglang.utils.nccl_reshard import (
 
 pytestmark = pytest.mark.sglang
 
+# tests/unit/models/generation has no __init__.py, so pytest's default "prepend"
+# import mode puts it on sys.path and registers this test package as top-level
+# "sglang", hiding the installed library.
+_SHADOWING_DIR = Path(__file__).resolve().parents[1]
+
+
+def _unshadow_sglang(monkeypatch) -> None:
+    """Let ``import sglang`` resolve to the installed library for this test."""
+    monkeypatch.setattr(
+        sys,
+        "path",
+        [p for p in sys.path if Path(p or ".").resolve() != _SHADOWING_DIR],
+    )
+    for name, module in list(sys.modules.items()):
+        module_file = getattr(module, "__file__", None) or ""
+        if name.split(".")[0] == "sglang" and str(_SHADOWING_DIR) in module_file:
+            monkeypatch.delitem(sys.modules, name)
+
 
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_qwen2_mlp_fused_gate_up_and_down_match_sglang_loader(
@@ -34,6 +54,7 @@ def test_qwen2_mlp_fused_gate_up_and_down_match_sglang_loader(
     """Compare build_sglang_refit_param_map views against real Qwen2ForCausalLM.load_weights."""
     from transformers import Qwen2Config
 
+    _unshadow_sglang(monkeypatch)
     from sglang.srt.models import qwen2 as qwen2_mod
     from sglang.srt.runtime_context import get_context, get_parallel
 
