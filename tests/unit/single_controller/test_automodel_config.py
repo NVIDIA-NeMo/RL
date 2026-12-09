@@ -133,6 +133,43 @@ def test_sequence_packing_rejects_pipeline_parallelism(config):
 
 
 @pytest.mark.parametrize(
+    "train_budget,logprob_budget,dispatcher,error",
+    [
+        (9000, 9000, "hybridep", "train_mb_tokens to be a multiple of 64"),
+        (8960, 9024, "hybridep", "logprob_mb_tokens .* to be at most"),
+        (8960, 8960, "hybridep", None),
+        (8960, 8900, "hybridep", None),
+        (9000, 9000, "torch", None),
+    ],
+)
+def test_hybridep_sequence_packing_budget(
+    config: dict[str, Any],
+    train_budget: int,
+    logprob_budget: int,
+    dispatcher: str,
+    error: str | None,
+) -> None:
+    policy = config["policy"]
+    policy["sequence_packing"].update(
+        enabled=True,
+        train_mb_tokens=train_budget,
+        logprob_mb_tokens=logprob_budget,
+    )
+    policy["automodel_cfg"]["automodel_kwargs"] = {
+        "backend": {
+            "_target_": "nemo_automodel.components.models.common.BackendConfig",
+            "dispatcher": dispatcher,
+        }
+    }
+    master = MasterConfig(**config)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_single_controller_config(master)
+    else:
+        validate_single_controller_config(master)
+
+
+@pytest.mark.parametrize(
     "prompts,generations,min_groups,error",
     [
         (8, 4, 1, None),

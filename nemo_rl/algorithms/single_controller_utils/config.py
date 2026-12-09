@@ -2231,6 +2231,26 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             f"Unsupported: {', '.join(rejected)}"
         )
 
+    packing = policy["sequence_packing"]
+    backend = automodel.get("automodel_kwargs", {}).get("backend", {})
+    if packing["enabled"] is True and backend.get("dispatcher") == "hybridep":
+        train_budget = packing["train_mb_tokens"]
+        logprob_budget = packing["logprob_mb_tokens"]
+        # HybridEP specializes its combine kernel in chunks of 64 tokens.
+        if train_budget % 64:
+            raise ValueError(
+                "AutoModel SC HybridEP sequence packing requires "
+                "policy.sequence_packing.train_mb_tokens to be a multiple of 64 "
+                f"(the padded input width for both stages); got {train_budget}."
+            )
+        if logprob_budget > train_budget:
+            raise ValueError(
+                "AutoModel SC HybridEP sequence packing requires "
+                f"policy.sequence_packing.logprob_mb_tokens ({logprob_budget}) "
+                "to be at most train_mb_tokens "
+                f"({train_budget}), which sets the padded input width."
+            )
+
 
 def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
     """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
