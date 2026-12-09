@@ -31,8 +31,10 @@ from nemo_rl.algorithms.advantage_estimator import (
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.grpo import (
+    MaskedRewardPolicy,
     RewardScalingConfig,
     _raise_if_single_controller_masking_options_set,
+    _votes_by_dataset_weight,
     aggregate_rollout_metrics,
     compute_and_apply_seq_logprob_error_masking,
     extract_initial_prompt_messages,
@@ -88,6 +90,7 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.rollouts import (
     run_async_multi_turn_rollout,
     run_multi_turn_rollout,
@@ -210,9 +213,17 @@ class PPOConfig(BaseModel, extra="allow"):
     skip_reference_policy_logprobs_calculation: bool = True
     seed: int = 42
     overlong_filtering: bool = False
-    masked_reward_policy: Literal["include", "exclude"] = Field(
+    masked_reward_policy: MaskedRewardPolicy = Field(
         default="exclude",
-        description="SingleController PPO whitening: exclude loss-masked rows or include all real response tokens; loss masks are unchanged.",
+        description=(
+            "SingleController PPO whitening participation: exclude loss-masked rows, "
+            "include nonzero pre-filter sample weights, or exclude_infra to drop "
+            "infrastructure-failed rollouts; loss masks are unchanged."
+        ),
+    )
+    # Gym failure kinds the policy caused; read only by "exclude_infra". Exact match.
+    policy_failure_kinds: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_POLICY_FAILURE_KINDS)
     )
     # whether to enable dynamic sampling, i.e.
     # whether to discard prompts whose rewards have zero standard deviation
@@ -255,12 +266,13 @@ class PPOConfig(BaseModel, extra="allow"):
 
     @model_validator(mode="after")
     def validate_masked_reward_policy(self) -> "PPOConfig":
-        if self.masked_reward_policy == "include" and (
+        if _votes_by_dataset_weight(self) and (
             self.adv_estimator.name != "gae"
             or not self.adv_estimator.normalize_advantages
         ):
             raise ValueError(
-                "ppo.masked_reward_policy=include requires GAE with normalize_advantages=true"
+                f"ppo.masked_reward_policy={self.masked_reward_policy} requires GAE "
+                "with normalize_advantages=true"
             )
         return self
 

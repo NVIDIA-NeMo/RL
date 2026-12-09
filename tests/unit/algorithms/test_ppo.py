@@ -37,6 +37,7 @@ from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointManager
 from nemo_rl.utils.logger import LoggerConfig
@@ -2614,15 +2615,26 @@ def _validate_async_ppo_entry_config(
     _validate_async_ppo_config(master_config, generation)
 
 
-def test_ppo_include_masked_rewards_requires_whitening() -> None:
+def test_ppo_masked_reward_policy_defaults() -> None:
+    cfg = PPOConfig()
+    assert cfg.masked_reward_policy == "exclude"
+    assert cfg.policy_failure_kinds == list(DEFAULT_POLICY_FAILURE_KINDS)
+
+
+@pytest.mark.parametrize("policy", ["include", "exclude_infra"])
+def test_ppo_include_masked_rewards_requires_whitening(policy: str) -> None:
+    PPOConfig(
+        masked_reward_policy=policy,
+        adv_estimator=GAEConfig(normalize_advantages=True),
+    )
     with pytest.raises(ValueError, match="normalize_advantages=true"):
         PPOConfig(
-            masked_reward_policy="include",
+            masked_reward_policy=policy,
             adv_estimator=GAEConfig(normalize_advantages=False),
         )
     with pytest.raises(ValueError, match="requires GAE"):
         PPOConfig(
-            masked_reward_policy="include", adv_estimator=GAEConfig(name="raw_reward")
+            masked_reward_policy=policy, adv_estimator=GAEConfig(name="raw_reward")
         )
 
 
@@ -2631,6 +2643,11 @@ def test_ppo_include_masked_rewards_requires_whitening() -> None:
     [
         ("split", "exclude", "value_training_mode=split.*SingleController"),
         ("whole_batch", "include", "masked_reward_policy=include.*SingleController"),
+        (
+            "whole_batch",
+            "exclude_infra",
+            "masked_reward_policy=exclude_infra.*SingleController",
+        ),
     ],
 )
 def test_legacy_ppo_entrypoint_rejects_single_controller_options(

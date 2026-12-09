@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import torch
 
@@ -44,12 +44,13 @@ from nemo_rl.algorithms.advantage_estimator import (
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    LogicalOwnerBatch,
     build_logical_owner_batch,
 )
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
+    _advantage_valid_mask,
     _apply_async_sample_masks,
-    _binary_participation,
     _clip_grpo_advantages,
     _votes_by_dataset_weight,
     compute_and_apply_seq_logprob_error_masking,
@@ -121,6 +122,28 @@ def validate_forest_estimator(estimator: Any, *, is_ppo: bool) -> None:
         raise ValueError(
             "Forest logical owners require the standard GRPO estimator or PPO's GAE"
         )
+
+
+def _statistics_participation_mask(
+    *,
+    sample_mask: torch.Tensor,
+    final_sample_mask: torch.Tensor,
+    algo: GRPOConfig | PPOConfig,
+    owner_batch: LogicalOwnerBatch | None = None,
+) -> torch.Tensor:
+    """Binary row-level statistics participation shared by GRPO and PPO.
+
+    Under ``include`` and ``exclude_infra``, rows with a nonzero pre-filter
+    ``sample_mask`` participate (infrastructure failures under ``exclude_infra``,
+    unusable dataset rows, rejection placeholders, and execution padding all
+    arrive with ``sample_mask == 0``). Under ``exclude``, only rows with a
+    nonzero ``final_sample_mask`` participate. Forest execution padding
+    (``row_owner < 0``) is always excluded.
+    """
+    valid = _advantage_valid_mask(final_sample_mask, algo, sample_mask)
+    if owner_batch is not None:
+        valid = valid * (owner_batch.row_owner >= 0).to(valid.dtype)
+    return valid
 
 
 def _train_fields_for_step(
@@ -702,15 +725,12 @@ class AdvantageComputer:
                 ),
             )
         mask = token_mask * final_sample_mask.unsqueeze(-1)
-        # Binary participation (grpo._binary_participation): include and
-        # exclude_infra vote by dataset weight, as the other trainers do
-        # (grpo._include_valid_mask); exclude by the final loss weight. See
-        # "Masked rewards in advantage statistics" in docs/guides/grpo.md.
-        # PPO's GAE ignores valid_mask.
-        participation = final_sample_mask
-        if not cfg.is_ppo and _votes_by_dataset_weight(cast(GRPOConfig, cfg.algo)):
-            participation = sample_mask
-        advantage_valid_mask = _binary_participation(participation)
+        advantage_valid_mask = _statistics_participation_mask(
+            sample_mask=sample_mask,
+            final_sample_mask=final_sample_mask,
+            algo=cfg.algo,
+            owner_batch=owner_batch,
+        )
 
         repeated_batch: dict[str, torch.Tensor] = {
             "total_reward": rewards,
@@ -740,14 +760,11 @@ class AdvantageComputer:
         if cfg.is_ppo:
             kwargs["values"] = tensor_field(data, adv_cfg.values_field)
 
-        gae_mask = mask
-        if cfg.is_ppo and cfg.algo.masked_reward_policy == "include":
-            real_rows = (
-                (owner_batch.row_owner >= 0).to(token_mask.dtype)
-                if owner_batch is not None
-                else torch.ones_like(final_sample_mask)
-            )
-            gae_mask = token_mask * real_rows.unsqueeze(-1)
+        gae_mask = (
+            token_mask * advantage_valid_mask.unsqueeze(-1)
+            if cfg.is_ppo and _votes_by_dataset_weight(cfg.algo)
+            else mask
+        )
 
         # Training predicts token t from position t - 1, so token_mask[:, 1:]
         # is the exact mask used when global_valid_toks and the loss are built.

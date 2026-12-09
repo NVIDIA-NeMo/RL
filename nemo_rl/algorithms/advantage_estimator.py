@@ -26,10 +26,13 @@ Every group-relative estimator (GRPO, GDPO, Reinforce++) accepts a binary
 ``valid_mask`` and must honor it. GRPO training selects this mask with
 ``grpo.masked_reward_policy`` independently of the sample loss mask: ``include``
 lets every row with a nonzero dataset weight vote in the group statistics and
-the batch normalization, masked rewards too; ``exclude_infra`` (the default)
+the batch normalization, masked rewards too; ``exclude_infra`` (the GRPO default)
 does the same after ingestion gives infrastructure-masked rows a dataset weight
-of 0; ``exclude`` lets only rows with a nonzero loss weight vote. Token-capture placeholder rows and
-over-length prompts (dataset weight 0) never vote. Reinforce++ also
+of 0; ``exclude`` lets only rows with a nonzero loss weight vote. SingleController
+PPO shares the same three policies via ``ppo.masked_reward_policy`` (default
+``exclude``) to build its per-token GAE and whitening mask without changing the
+policy or critic loss masks. Token-capture placeholder rows, execution padding,
+and over-length prompts (dataset weight 0) never vote. Reinforce++ also
 receives a ``normalization_mask`` for its token-level statistics; the loss mask
 is unchanged.
 Forest deduplicates segments before estimation so each logical rollout contributes
