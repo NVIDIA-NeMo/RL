@@ -32,15 +32,21 @@ uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" 
     grpo.num_generations_per_prompt=4 grpo.seq_logprob_error_threshold=1000 \
     async_rl.min_groups_for_streaming_train=1 +async_rl.max_groups_for_streaming_train=1 \
     policy.train_micro_batch_size=1 policy.max_total_sequence_length=1024 \
+    policy.sequence_packing.enabled=true policy.sequence_packing.train_mb_tokens=4096 \
+    policy.sequence_packing.logprob_mb_tokens=4096 \
     policy.generation.max_new_tokens=512 policy.generation.vllm_cfg.enforce_eager=true \
     data.max_input_seq_length=512 logger.monitor_gpus=false \
     logger.log_dir="$RUN_DIR/logs" "$@" 2>&1 | tee "$RUN_DIR/train.log"
 
 uv run tests/json_dump_tb_logs.py "$RUN_DIR/logs" \
     --output_path "$RUN_DIR/metrics.json" --error-on-conflicts --allow-conflicts-prefix rollout/
+# Compare packed trainer logprobs with rollout logprobs kept in sample order.
 uv run tests/check_metrics.py "$RUN_DIR/metrics.json" \
     'set(data["train/policy_train_dispatches"]) == {"1", "2"}' \
     'sorted(data["train/policy_train_dispatches"].values()) == [2, 2]' \
     'all_finite(data["train/loss"])' \
-    'all_finite(data["train/grad_norm"])'
-echo "PASS: AutoModel SC streaming ($RUN_DIR)"
+    'all_finite(data["train/grad_norm"])' \
+    'all_finite(data["train/gen_kl_error"])' \
+    'max(data["train/gen_kl_error"]) < 0.002' \
+    'max(data["train/num_masked_seqs_by_logprob_error"]) == 0'
+echo "PASS: AutoModel SC streaming with sequence packing ($RUN_DIR)"

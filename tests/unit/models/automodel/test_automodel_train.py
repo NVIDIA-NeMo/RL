@@ -159,6 +159,23 @@ def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
         assert not torch.equal(packed[:, :12], changed[:, :12])
         torch.testing.assert_close(packed[:, 12:26], changed[:, 12:26])
 
+        for start, end in ((0, 12), (12, 26)):
+            sequence = tokens[:, start:end]
+            standalone = model(
+                input_ids=sequence,
+                position_ids=torch.arange(end - start).unsqueeze(0),
+                use_cache=False,
+            ).logits
+            next_tokens = sequence[:, 1:].unsqueeze(-1)
+            packed_logprobs = packed[:, start : end - 1].float().log_softmax(-1)
+            standalone_logprobs = standalone[:, :-1].float().log_softmax(-1)
+            torch.testing.assert_close(
+                packed_logprobs.gather(-1, next_tokens),
+                standalone_logprobs.gather(-1, next_tokens),
+                rtol=0,
+                atol=0.003,
+            )
+
 
 @pytest.fixture
 def mock_tokenizer():
