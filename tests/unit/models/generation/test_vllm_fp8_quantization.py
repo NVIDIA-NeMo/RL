@@ -2584,11 +2584,12 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
 
     fp8_module.process_weights_after_loading_moe(method, layer)
     if change_layout != "none":
-        # On a layout change vLLM keeps the parameter object and gives it new
-        # storage; later refits must then reuse that storage.
+        # On a layout change vLLM keeps the parameter object; later refits must
+        # then reuse its storage. Since vLLM 0.34 a converted tensor no larger
+        # than the loaded one is copied into the existing storage instead of
+        # rebinding, so the first conversion may or may not move it.
         for name, param in params.items():
             assert getattr(layer, name) is param
-            assert param.data_ptr() != pointers[name]
         pointers = {name: param.data_ptr() for name, param in params.items()}
     for _ in range(2):
         fp8_module.process_weights_after_loading_moe(method, layer)

@@ -5249,10 +5249,17 @@ def test_prepare_reload_weight_iterator_drops_tied_aliases(
 @pytest.mark.vllm
 def test_vllm_exposes_the_tied_embedding_detector_the_refit_filter_relies_on():
     """If upstream renames it, `_tied_embedding_aliases` silently returns {} and
-    tied-embedding refits regress to the 0.29 alias assertion."""
+    tied-embedding refits regress to the 0.29 alias assertion.
+
+    vLLM 0.35 removed the alias assertion itself (``_check_skipped_aliases``)
+    but still skips aliases through the same detector, which is what the refit
+    filter must match.
+    """
+    import inspect
+
     from vllm.model_executor.models.utils import (  # noqa: F401
         AutoWeightsLoader,
         _get_tied_embedding_params,
     )
 
-    assert hasattr(AutoWeightsLoader, "_check_skipped_aliases")
+    assert "_get_tied_embedding_params(" in inspect.getsource(AutoWeightsLoader)
