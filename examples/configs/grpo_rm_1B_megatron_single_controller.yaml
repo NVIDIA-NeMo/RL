@@ -2,10 +2,17 @@
 # environment instead of the math verifier. Run with:
 # uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
 #
+# Training and Megatron generation share GPUs (colocated), as in grpo_rm_1B.yaml.
 # The reward model gets its own GPUs (env.reward_model.resources). On one node
-# they come out of cluster.gpus_per_node, next to the trainer and the
-# non-colocated generation GPUs; on more nodes the reward model takes whole nodes.
-defaults: grpo_math_1B_megatron_single_controller.yaml
+# they come out of cluster.gpus_per_node; on more nodes the reward model takes
+# whole nodes.
+defaults: grpo_math_1B_megatron_generation_colocated_single_controller.yaml
+
+policy:
+  generation:
+    mcore_generation_config:
+      # Required by refit_transport=mcore (set by the colocated exemplar).
+      refit_backend: nccl
 
 data:
   default:
@@ -48,6 +55,6 @@ env:
     max_grad_norm: null
 
 cluster:
-  # One GPU each for training, generation and the reward model.
-  gpus_per_node: 3
+  # One GPU shared by training and generation, one for the reward model.
+  gpus_per_node: 2
   num_nodes: 1

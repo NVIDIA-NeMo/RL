@@ -16,10 +16,11 @@
 # SingleController sibling of grpo_rm_env.sh: GRPO rewarded by a reward-model
 # environment (env.reward_model) on the native (non-Gym) rollout path.
 #
-# Same workload as the legacy test, with two SC differences: SC has no colocated
-# vLLM, so the node is 3 GPUs (trainer, generation, reward model) instead of 2;
-# and SC trains one optimizer step per rollout batch, so the global batch is the
-# full 2x4 rollout instead of two minibatches of 4.
+# Same workload and 2-GPU layout as the legacy test: training and generation share
+# one GPU (SC colocates only Megatron generation, so that replaces colocated vLLM)
+# and the reward model gets the other. SC trains one optimizer step per rollout
+# batch, so the global batch is the full 2x4 rollout instead of two minibatches
+# of 4.
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 PROJECT_ROOT=$(realpath $SCRIPT_DIR/../..)
@@ -48,7 +49,7 @@ uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJE
     grpo.max_num_steps=2 \
     policy.train_global_batch_size=8 \
     policy.train_micro_batch_size=1 \
-    cluster.gpus_per_node=3 \
+    cluster.gpus_per_node=2 \
     cluster.num_nodes=1 \
     env.reward_model.model_name=Skywork/Skywork-Reward-V2-Qwen3-0.6B \
     env.reward_model.resources.gpus_per_node=1 \

@@ -603,15 +603,35 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
     constructs it before the student clusters exist. The student clusters must
     leave those GPUs free, or each side waits on a placement group the other
     holds. Same split as legacy GRPO setup: on one node the reward model shares
-    the node with the student; on more, it takes whole nodes.
+    the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
+    no native environments, so they reserve nothing.
     """
+    if should_use_nemo_gym(master_config):
+        return 0, 0
     env_names = extract_necessary_env_names(cast(dict[str, Any], master_config.data))
     if "reward_model" not in env_names:
         return 0, 0
     resources = master_config.env["reward_model"]["resources"]
+    rm_nodes = resources["num_nodes"]
+    rm_gpus_per_node = resources["gpus_per_node"]
+    if rm_nodes <= 0 or rm_gpus_per_node <= 0:
+        raise ValueError(
+            "env.reward_model.resources requires positive num_nodes and "
+            f"gpus_per_node; got num_nodes={rm_nodes}, gpus_per_node={rm_gpus_per_node}."
+        )
+    if rm_gpus_per_node > master_config.cluster.gpus_per_node:
+        raise ValueError(
+            f"env.reward_model.resources.gpus_per_node={rm_gpus_per_node} exceeds "
+            f"cluster.gpus_per_node={master_config.cluster.gpus_per_node}."
+        )
     if master_config.cluster.num_nodes == 1:
-        return 0, resources["gpus_per_node"]
-    return resources["num_nodes"], 0
+        if rm_nodes != 1:
+            raise ValueError(
+                f"env.reward_model.resources.num_nodes={rm_nodes} exceeds "
+                "cluster.num_nodes=1."
+            )
+        return 0, rm_gpus_per_node
+    return rm_nodes, 0
 
 
 def _build_clusters(
