@@ -81,6 +81,7 @@ def _rendered(**fields) -> RenderedCall:
             "admission": None,
             "serving_admission": None,
             "verify_retained_media": False,
+            "rewritten_history": False,
             "has_media": False,
             "request": {"model": "model", "max_tokens": None},
             "request_max_tokens": None,
@@ -339,6 +340,16 @@ def test_a_media_call_forwards_the_request_it_rendered() -> None:
         "body": body,
         "template_token_ids": [1, 3, 4],
     }
+
+
+@pytest.mark.parametrize("rewritten_history", [False, True])
+def test_a_root_forwards_rewritten_history(rewritten_history: bool) -> None:
+    pool = _Pool(_rendered(rewritten_history=rewritten_history))
+    router = _Router()
+    _serve(pool, router, _call({}), _Capture())
+    (routed,) = router.requests
+    plan = routed["extra_args"][chat_engine.CALL_KEY]["prepared_prompt"]
+    assert plan["rewritten_history"] is rewritten_history
 
 
 def test_a_token_in_call_splices_the_prefix_staged_in_tq() -> None:

@@ -13,6 +13,12 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
+class SystemMessageReordered(ValueError):
+    """A captured chat template cannot preserve a late system instruction."""
+
+    code = "system_message_reordered"
+
+
 @dataclass(frozen=True)
 class CaptureInputDecision:
     """Commit a continuation link or start a new context segment."""
@@ -20,6 +26,22 @@ class CaptureInputDecision:
     storage: "CaptureAdmission"
     serving: "CaptureAdmission | None"
     verify_retained_media: bool
+    rewritten_history: bool
+
+
+def rewrites_history(admission: "CaptureAdmission | None") -> bool:
+    """Whether Gym rooted a later call whose history holds assistant output.
+
+    A new text root cannot establish the captured lineage of these assistant
+    turns. An explicitly identified first call is not a rewrite.
+    """
+    return (
+        admission is not None
+        and admission.mode == "text"
+        and admission.root_reason not in (None, "first_call")
+        and admission.request_replay is not None
+        and any(item.role == "assistant" for item in admission.request_replay.items)
+    )
 
 
 def decide_capture_input(
@@ -27,6 +49,7 @@ def decide_capture_input(
     *,
     messages: list[dict[str, Any]],
     allow_empty_tool_content: bool = False,
+    rendered_prefix_is_stable: bool = False,
 ) -> CaptureInputDecision:
     """Verify the converted boundary and renderer for a Gym-selected candidate.
 
@@ -35,12 +58,13 @@ def decide_capture_input(
     Managed roots retain media validation; legacy admissions are unchanged.
     ``allow_empty_tool_content`` is a worker-proven rendering fact, not a
     harness option. It permits only null/empty Chat assistant tool content.
+    System suffixes also require proof of a stable rendered historical prefix.
     """
     # Optional Gym contracts are required only on a captured serving request.
     from nemo_gym.token_id_capture.staging.records import CaptureAdmission
 
     if admission.mode != "candidate" and admission.request_replay is None:
-        return CaptureInputDecision(admission, admission, False)
+        return CaptureInputDecision(admission, admission, False, False)
     root = CaptureAdmission(
         capture_key=admission.capture_key,
         model_call_id=admission.model_call_id,
@@ -54,17 +78,26 @@ def decide_capture_input(
     previous = admission.candidate_replay
     if current is None or current.render_digest is None:
         raise ValueError("Missing current source/render evidence")
+    rewritten_history = any(item.role == "assistant" for item in current.items)
     if admission.mode == "text":
-        return CaptureInputDecision(root, root_serving, True)
+        return CaptureInputDecision(
+            root, root_serving, True, rewrites_history(admission)
+        )
     if previous is None or admission.requires_empty_tool_content_equivalence is None:
         raise ValueError("Missing candidate source-match proof")
     if (
         admission.requires_empty_tool_content_equivalence
         and not allow_empty_tool_content
     ):
-        return CaptureInputDecision(root, root_serving, True)
+        return CaptureInputDecision(root, root_serving, True, rewritten_history)
     suffix = current.items[previous.item_count :]
     suffix_roles = [item.role for item in suffix]
+    if "system" in suffix_roles and not rendered_prefix_is_stable:
+        LOGGER.warning(
+            "Call %s: the template renders the history differently once a system message follows it; starting a new segment.",
+            admission.model_call_id,
+        )
+        return CaptureInputDecision(root, root_serving, True, rewritten_history)
     # The supported converter preserves these observations as separate messages.
     # Prove its cut explicitly; counting EOS tokens cannot establish this boundary.
     boundary = len(messages) - len(suffix)
@@ -81,7 +114,7 @@ def decide_capture_input(
             admission.model_call_id,
             admission.parent_call_id,
         )
-        return CaptureInputDecision(root, root_serving, True)
+        return CaptureInputDecision(root, root_serving, True, rewritten_history)
     serving = CaptureAdmission(
         capture_key=admission.capture_key,
         model_call_id=admission.model_call_id,
@@ -93,7 +126,7 @@ def decide_capture_input(
         required_prefix_token_ids=admission.required_prefix_token_ids,
         generation_cut=admission.generation_cut,
     )
-    return CaptureInputDecision(serving, serving, True)
+    return CaptureInputDecision(serving, serving, True, False)
 
 
 def resolve_capture_input(
@@ -102,6 +135,7 @@ def resolve_capture_input(
     messages: list[dict[str, Any]],
     conversation: list[dict[str, Any]],
     renderer_is_hf: bool,
+    rendered_prefix_is_stable: bool = False,
 ) -> CaptureInputDecision:
     """:func:`decide_capture_input` with the rendering fact the serving host proves.
 
@@ -115,10 +149,12 @@ def resolve_capture_input(
         messages: The request's messages, before rendering.
         conversation: The rendered conversation the template saw.
         renderer_is_hf: The host renders with vLLM's ``HfRenderer``.
+        rendered_prefix_is_stable: The full render begins with its historical render.
     """
     return decide_capture_input(
         admission,
         messages=messages,
+        rendered_prefix_is_stable=rendered_prefix_is_stable,
         allow_empty_tool_content=(
             renderer_is_hf
             and bool(conversation)

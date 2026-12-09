@@ -45,6 +45,7 @@ from vllm.entrypoints.serve.exception_handling.error_response import (
 from vllm.exceptions import GracefulHTTPError, VLLMClientError, VLLMValidationError
 
 from nemo_rl.data.captured_media import MediaCaptureRejected
+from nemo_rl.models.generation.capture_context import SystemMessageReordered
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
     splice_prefix_tokens,
@@ -269,6 +270,9 @@ class RenderedPrompt(Protocol):
     @property
     def verify_retained_media(self) -> bool: ...
 
+    @property
+    def rewritten_history(self) -> bool: ...
+
     # The output budget the request asked for; None when it set none.
     @property
     def request_max_tokens(self) -> Optional[int]: ...
@@ -292,6 +296,7 @@ class PreparedPrompt:
     admission: Any
     serving_admission: Any
     verify_retained_media: bool
+    rewritten_history: bool
 
     @property
     def begin_call_prefix_token_ids(self) -> Optional[list[int]]:
@@ -312,6 +317,7 @@ class PreparedPrompt:
             "admission": _admission_json(self.admission),
             "serving_admission": _admission_json(self.serving_admission),
             "verify_retained_media": self.verify_retained_media,
+            "rewritten_history": self.rewritten_history,
         }
 
     @classmethod
@@ -342,6 +348,7 @@ class PreparedPrompt:
             admission=admission,
             serving_admission=serving_admission,
             verify_retained_media=wire["verify_retained_media"],
+            rewritten_history=wire["rewritten_history"],
         )
 
 
@@ -408,6 +415,7 @@ async def prepare_prompt(
         admission=rendered.admission,
         serving_admission=rendered.serving_admission,
         verify_retained_media=rendered.verify_retained_media,
+        rewritten_history=rendered.rewritten_history,
     )
 
 
@@ -528,6 +536,7 @@ async def start_capture(
         prompt_token_ids,
         admission=admission,
         prefix_token_ids=plan.begin_call_prefix_token_ids,
+        rewritten_history=plan.rewritten_history,
         media=media,
         generation_cut=None if restored is None else restored.saved,
         generation_cut_routed_experts=(
@@ -581,9 +590,9 @@ def error_reply(error: Exception) -> Optional[ErrorReply]:
     message = str(error)
     # Gym detects a context overflow by this text.
     overflow = "maximum context length" in message
-    if isinstance(error, MediaCaptureRejected):
+    if isinstance(error, (MediaCaptureRejected, SystemMessageReordered)):
         # First, since it is a ValueError too. A stable code lets Gym and the
-        # worker log tell a retained-media re-tile from an engine error.
+        # worker log distinguish a capture refusal from an engine error.
         return ErrorReply(
             status=400,
             message=message,
