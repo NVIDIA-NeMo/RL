@@ -32,9 +32,10 @@ def test_qwen2_mlp_fused_gate_up_and_down_match_sglang_loader(
     monkeypatch, tp_size: int
 ) -> None:
     """Compare build_sglang_refit_param_map views against real Qwen2ForCausalLM.load_weights."""
+    from transformers import Qwen2Config
+
     from sglang.srt.models import qwen2 as qwen2_mod
     from sglang.srt.runtime_context import get_context, get_parallel
-    from transformers import Qwen2Config
 
     hidden_size = 4
     intermediate_size = 8
