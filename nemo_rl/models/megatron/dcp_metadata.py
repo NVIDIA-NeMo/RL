@@ -11,20 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Compatibility shim for Megatron-core's restricted DCP ``.metadata`` unpickler."""
+"""Compatibility shim for Megatron-core's restricted DCP ``.metadata`` unpickler.
 
+Importing ``megatron.core`` swaps the ``pickle`` that torch DCP uses to read
+``.metadata`` for a restricted unpickler, process-wide. Its allowlist names
+``pathlib.PosixPath``, but Python 3.13 pickles it as ``pathlib._local.PosixPath``,
+so every DCP load in that process fails with "Refusing to unpickle disallowed
+class", including Automodel checkpoint loads.
+"""
+
+import importlib.abc
 import pathlib
+import sys
+from types import ModuleType
+
+_SAFE_GLOBALS_MODULE = "megatron.core.safe_globals"
 
 
-def allow_pathlib_in_mcore_dcp_metadata() -> None:
-    """Let Megatron-core's restricted DCP ``.metadata`` unpickler accept this Python's path classes.
-
-    The allowlist names ``pathlib.PosixPath``, but Python 3.13 pickles it as
-    ``pathlib._local.PosixPath``, so loading any DCP checkpoint fails with
-    "Refusing to unpickle disallowed class". Safe to call more than once.
-    """
-    from megatron.core import safe_globals
-
+def _extend_allowlist(safe_globals: ModuleType) -> None:
     unpickler = getattr(safe_globals, "SafeDCPUnpickler", None)
     if unpickler is None:
         return
@@ -32,3 +36,39 @@ def allow_pathlib_in_mcore_dcp_metadata() -> None:
         (cls.__module__, cls.__name__)
         for cls in (pathlib.PosixPath, pathlib.PurePosixPath)
     }
+
+
+class _PatchAfterImportFinder(importlib.abc.MetaPathFinder):
+    """Extends the allowlist as soon as ``megatron.core.safe_globals`` finishes importing."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != _SAFE_GLOBALS_MODULE:
+            return None
+        for finder in sys.meta_path:
+            if finder is self:
+                continue
+            find_spec = getattr(finder, "find_spec", None)
+            spec = find_spec(fullname, path, target) if find_spec else None
+            if spec is not None and spec.loader is not None:
+                break
+        else:
+            return None
+
+        loader = spec.loader
+        exec_module = loader.exec_module
+
+        def exec_and_patch(module: ModuleType) -> None:
+            exec_module(module)
+            _extend_allowlist(module)
+
+        loader.exec_module = exec_and_patch
+        return spec
+
+
+def install_dcp_metadata_allowlist_patch() -> None:
+    """Apply the allowlist extension now, or right after Megatron-core is first imported."""
+    if _SAFE_GLOBALS_MODULE in sys.modules:
+        _extend_allowlist(sys.modules[_SAFE_GLOBALS_MODULE])
+        return
+    if not any(isinstance(f, _PatchAfterImportFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _PatchAfterImportFinder())

@@ -88,7 +88,6 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     resolve_boundary_ignore_patterns,
 )
 from nemo_rl.models.megatron import ckpt_parallel_read
-from nemo_rl.models.megatron.dcp_metadata import allow_pathlib_in_mcore_dcp_metadata
 from nemo_rl.models.megatron.draft.optimizer import (
     build_draft_optimizer_override_provider,
 )
@@ -2403,9 +2402,6 @@ def _create_draft_pre_wrap_hook(
         return model
 
     return draft_pre_wrap_hook
-
-
-allow_pathlib_in_mcore_dcp_metadata()
 
 
 _BRIDGE_SIGNAL_HANDLER_PATCHED = False

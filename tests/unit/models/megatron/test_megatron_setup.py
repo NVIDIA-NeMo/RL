@@ -109,16 +109,12 @@ class _SerializableModelConfig:
 
 @pytest.mark.mcore
 def test_mcore_dcp_metadata_unpickler_accepts_this_pythons_posix_path():
-    """DCP ``.metadata`` with a PosixPath loads through Megatron-core's restricted unpickler."""
+    """DCP ``.metadata`` with this Python's PosixPath loads through Megatron-core's restricted unpickler."""
     import io
 
+    # Importing nemo_rl installs the allowlist extension for Megatron-core.
     from megatron.core.safe_globals import SafeDCPUnpickler
 
-    from nemo_rl.models.megatron.dcp_metadata import (
-        allow_pathlib_in_mcore_dcp_metadata,
-    )
-
-    allow_pathlib_in_mcore_dcp_metadata()
     payload = pickle.dumps({"path": Path("/ckpt/__0_0.distcp")})
 
     assert SafeDCPUnpickler(io.BytesIO(payload)).load() == {
