@@ -106,9 +106,34 @@ def test_http_sampling_params_map_null_top_k_and_empty_stop_tokens():
         stop_token_ids=None,
         include_stop_str_in_output=True,
         logprobs=True,
-        logprobs_mode="processed",
+        logprobs_mode="raw",
         logprobs_simple_format=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("sampling_config", "expected_mode"),
+    [
+        ({"temperature": 0.0, "top_p": 1.0, "top_k": None}, "raw"),
+        ({"temperature": 1.0, "top_p": 1.0, "top_k": 1}, "raw"),
+        ({"temperature": 1.0, "top_p": 1.0, "top_k": None}, "raw"),
+        ({"temperature": 0.8, "top_p": 1.0, "top_k": None}, "processed"),
+        ({"temperature": 1.0, "top_p": 0.95, "top_k": None}, "processed"),
+        ({"temperature": 1.0, "top_p": 1.0, "top_k": 50}, "processed"),
+    ],
+)
+def test_http_sampling_params_selects_logprobs_mode(sampling_config, expected_mode):
+    """Use processed logprobs only when non-greedy sampling transforms logits."""
+    sampling_params_cls = MagicMock()
+
+    _build_sampling_params(
+        sampling_params_cls,
+        sampling_config=sampling_config,
+        stop_token_ids=None,
+        max_tokens=8,
+    )
+
+    assert sampling_params_cls.call_args.kwargs["logprobs_mode"] == expected_mode
 
 
 def test_response_text_excludes_stops_without_mutating_training_tokens():
