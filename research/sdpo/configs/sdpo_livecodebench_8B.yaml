@@ -56,7 +56,7 @@ policy:
     name: ${policy.model_name}
     chat_template_kwargs: {"enable_thinking": false}
   hf_config_overrides: {}
-  train_global_batch_size: 8         # 1 question x 8 rollouts: 32 sequential off-policy updates per rollout step; pairs with loss_fn.rollout_importance_sampling_clip
+  train_global_batch_size: 8         # 8 shuffled rollouts per update: 32 sequential off-policy updates per rollout step; pairs with loss_fn.rollout_importance_sampling_clip
   train_micro_batch_size: 1
   generation_batch_size: 16
   logprob_batch_size: ${policy.train_micro_batch_size}
