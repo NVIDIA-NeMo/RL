@@ -22,6 +22,7 @@ launches the services and waits to see the engines.
 """
 
 import atexit
+import http.client
 import json
 import logging
 import os
@@ -230,7 +231,8 @@ def frontend_load(frontend_urls: Sequence[str]) -> dict[str, dict[int, list[floa
     for index, frontend_url in enumerate(frontend_urls):
         try:
             metrics = _read_metrics(f"{frontend_url.removesuffix('/v1')}/metrics")
-        except (urllib.error.URLError, TimeoutError):
+        # A connection reset or cut off mid-read is no URLError.
+        except (OSError, http.client.HTTPException):
             continue
         for match in _FRONTEND_LOAD.finditer(metrics):
             samples = load[match["name"]].setdefault(index, [0.0])
