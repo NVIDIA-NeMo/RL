@@ -98,7 +98,9 @@ def test_unsupported(config, path, value):
 def test_vlm_full_batch_with_processor(config):
     config["policy"]["is_vlm"] = True
     config["policy"]["tokenizer"]["use_processor"] = True
-    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"]["num_prompts_per_step"]
+    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"][
+        "num_prompts_per_step"
+    ]
     validate_single_controller_config(MasterConfig(**config))
     config["async_rl"]["min_groups_for_streaming_train"] = 1
     with pytest.raises(ValueError, match="Unsupported: .*policy.is_vlm"):
