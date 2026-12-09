@@ -3813,9 +3813,11 @@ class _TopkDistillationLossStub:
     zero_outside_topk = False
     kl_type = "reverse"
 
-    def __init__(self, full_vocab_topk_logprobs=None):
+    def __init__(self, full_vocab_topk_logprobs=None, needs_next_token_logprobs=None):
         if full_vocab_topk_logprobs is not None:
             self.full_vocab_topk_logprobs = full_vocab_topk_logprobs
+        if needs_next_token_logprobs is not None:
+            self.needs_next_token_logprobs = needs_next_token_logprobs
 
 
 @pytest.mark.parametrize("declared", [None, False])
@@ -3864,3 +3866,38 @@ def test_distillation_loss_input_keeps_full_vocab_logprobs_when_declared():
         torch.gather(torch.log_softmax(logits, dim=-1), -1, indices)[:, :-1],
     )
     assert loss_input["H_all"] is None
+
+
+@pytest.mark.parametrize("declared", [None, False, True])
+def test_distillation_loss_input_adds_sampled_token_logprobs_when_declared(declared):
+    torch.manual_seed(0)
+    B, S, V, K = 2, 4, 12, 3
+    logits = torch.randn(B, S, V)
+    input_ids = torch.randint(0, V, (B, S))
+    indices = torch.topk(logits, K, dim=-1).indices
+    teacher_logprobs = torch.gather(
+        torch.log_softmax(torch.randn(B, S, V), dim=-1), -1, indices
+    )
+    data = BatchedDataDict(
+        {
+            "input_ids": input_ids,
+            "teacher_topk_logits": teacher_logprobs,
+            "teacher_topk_indices": indices,
+        }
+    )
+
+    loss_input, _ = prepare_loss_input(
+        logits,
+        data,
+        _TopkDistillationLossStub(
+            full_vocab_topk_logprobs=True, needs_next_token_logprobs=declared
+        ),
+    )
+
+    if declared:
+        expected = torch.gather(
+            torch.log_softmax(logits[:, :-1], dim=-1), -1, input_ids[:, 1:, None]
+        ).squeeze(-1)
+        torch.testing.assert_close(loss_input["next_token_logprobs"], expected)
+    else:
+        assert "next_token_logprobs" not in loss_input

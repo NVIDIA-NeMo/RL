@@ -107,6 +107,11 @@ class SDPOLossFn(LossFunction):
                 f"got {self.rollout_importance_sampling_clip}"
             )
 
+    @property
+    def needs_next_token_logprobs(self) -> bool:
+        """Contract with prepare_loss_input: the importance weights need them."""
+        return self.rollout_importance_sampling_clip is not None
+
     def __call__(
         self,
         student_topk_logprobs: torch.Tensor,

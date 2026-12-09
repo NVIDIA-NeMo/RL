@@ -489,11 +489,10 @@ def prepare_loss_input(
             "teacher_topk_logprobs": teacher_topk_logprobs,
             "H_all": H_all,
         }
-        # A distillation loss with a rollout importance-sampling clip needs the
-        # current logprobs at the sampled tokens (detached inside the loss) to
-        # form the pi_theta / pi_rollout ratio. DistillationLossFn has no such
-        # knob, hence the getattr.
-        if getattr(loss_fn, "rollout_importance_sampling_clip", None) is not None:
+        # A loss that sets needs_next_token_logprobs (see LossFunction) also
+        # gets the current logprobs at the sampled tokens, e.g. to form a
+        # pi_theta / pi_rollout ratio.
+        if getattr(loss_fn, "needs_next_token_logprobs", False):
             loss_input["next_token_logprobs"] = get_next_token_logprobs_from_logits(
                 input_ids=data["input_ids"],
                 next_token_logits=logits,
