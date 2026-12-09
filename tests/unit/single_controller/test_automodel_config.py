@@ -80,7 +80,6 @@ def test_lookahead_supported(
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
         ("policy.automodel_cfg.lora_cfg.enabled", True),
-        ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
         ("policy.draft.enabled", True),
         ("policy.quant_cfg", "fp8"),
@@ -94,6 +93,16 @@ def test_unsupported(config, path, value):
         _validate_automodel_single_controller_config(
             MasterConfig(**OmegaConf.to_container(raw, resolve=True))
         )
+
+
+def test_vlm_full_batch_with_processor(config):
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"]["num_prompts_per_step"]
+    validate_single_controller_config(MasterConfig(**config))
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(ValueError, match="Unsupported: .*policy.is_vlm"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
 def test_ppo_unsupported(config):

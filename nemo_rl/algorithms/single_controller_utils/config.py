@@ -2218,10 +2218,10 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         ),
         "policy.automodel_cfg.sequence_parallel": automodel["sequence_parallel"],
         "policy.automodel_cfg.lora_cfg.enabled": lora is not None and lora["enabled"],
-        "policy.is_vlm": bool(policy.get("is_vlm")),
+        "policy.is_vlm": bool(policy.get("is_vlm")) and streaming,
         "policy.tokenizer.use_processor": bool(
             policy["tokenizer"].get("use_processor")
-        ),
+        ) and not policy.get("is_vlm"),
         "policy.draft.enabled": draft is not None and draft.enabled,
         "policy.quant_cfg": policy.get("quant_cfg") is not None,
         "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
@@ -2229,7 +2229,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
     if rejected:
         raise ValueError(
-            "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
+            "AutoModel SC supports full-batch VLM GRPO or text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
