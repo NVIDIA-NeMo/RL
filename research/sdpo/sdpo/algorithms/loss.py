@@ -79,7 +79,7 @@ class SDPOLossFn(LossFunction):
     rollouts. Rollouts without a teacher (sdpo_mask=0) contribute zero.
     """
 
-    loss_type = LossType.TOKEN_LEVEL
+    loss_type = LossType.SEQUENCE_LEVEL
     input_type = LossInputType.DISTILLATION
     # Contract with prepare_loss_input (see LossFunction): student and teacher
     # arrive as full-vocabulary log-probs at the K ids, which the remainder
