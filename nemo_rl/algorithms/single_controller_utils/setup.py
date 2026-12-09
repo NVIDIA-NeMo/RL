@@ -535,16 +535,18 @@ def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
 def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
     """GPUs one generation instance spans: the unit kept inside one NVLink domain.
 
-    vLLM: TP x PP. SGLang: gpus_per_server already covers every parallelism
+    vLLM: max(TP, EP) x PP. SGLang: gpus_per_server already covers every parallelism
     dimension. Megatron: the NVLink-domain span of the generation parallelism.
     """
     generation_config = cast(dict[str, Any], master_config.policy["generation"])
     backend = generation_config["backend"]
     if backend == "vllm":
         vllm_cfg = generation_config["vllm_cfg"]
-        return vllm_cfg["tensor_parallel_size"] * vllm_cfg.get(
-            "pipeline_parallel_size", 1
+        # The expert group spans attention DP and TP at each pipeline stage.
+        stage_width = max(
+            vllm_cfg["tensor_parallel_size"], vllm_cfg.get("expert_parallel_size", 1)
         )
+        return stage_width * vllm_cfg.get("pipeline_parallel_size", 1)
     if backend == "sglang":
         return generation_config["sglang_cfg"].get("gpus_per_server", 1)
     if backend == "megatron":

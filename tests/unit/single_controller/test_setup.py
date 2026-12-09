@@ -6566,6 +6566,42 @@ def test_build_inference_only_cluster_pins_multi_node_instances_to_a_domain(
     assert inference_cluster.kwargs["node_resource_constraints"] is constraints
 
 
+@pytest.mark.parametrize(
+    ("tp", "ep", "pp", "expected"),
+    [(1, 8, 1, 8), (2, 1, 3, 6), (2, 8, 2, 16), (4, None, 1, 4)],
+)
+def test_inference_gpus_per_instance_spans_the_vllm_expert_group(tp, ep, pp, expected):
+    master_config = _inference_only_master_config(num_nodes=4, gpus_per_node=4)
+    vllm_cfg = {"tensor_parallel_size": tp, "pipeline_parallel_size": pp}
+    if ep is not None:
+        vllm_cfg["expert_parallel_size"] = ep
+    master_config.policy["generation"]["vllm_cfg"] = vllm_cfg
+
+    assert sc_setup_mod._inference_gpus_per_instance(master_config) == expected
+
+
+def test_build_inference_only_cluster_pins_the_expert_group_to_a_domain(
+    fake_cluster_cls, monkeypatch
+):
+    """TP1/EP8 over 4-GPU nodes spans two nodes, as TP8 does."""
+    master_config = _inference_only_master_config(
+        num_nodes=4, gpus_per_node=4, segment_size=2
+    )
+    master_config.policy["generation"]["vllm_cfg"]["expert_parallel_size"] = 8
+    seen: dict[str, Any] = {}
+
+    def fake_prepare(segment_size, num_nodes, *, topology=None, role="training"):
+        seen.update(segment_size=segment_size, num_nodes=num_nodes, role=role)
+        return [{"domain-a": 1.0}] * 4, [], {}
+
+    monkeypatch.setattr(sc_setup_mod, "prepare_segment_topology", fake_prepare)
+
+    inference_cluster = sc_setup_mod._build_inference_only_cluster(master_config)
+
+    assert seen == {"segment_size": 2, "num_nodes": 4, "role": "inference"}
+    assert inference_cluster.kwargs["segment_size"] == 2
+
+
 def test_build_inference_only_cluster_skips_topology_when_nodes_do_not_divide(
     fake_cluster_cls, monkeypatch, capsys
 ):
