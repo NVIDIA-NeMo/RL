@@ -58,8 +58,8 @@ dependencies = [
   # torchaudio and torchcodec are NOT installed in the container image.
   # Run tools/install_audio_deps.sh before using audio features or audio tests.
   # Keep the base range compatible with every backend-specific pin (5.5.4 through
-  # 5.16.1). Environments without a backend extra resolve to the upper bound.
-  "transformers>=5.5.0,<=5.16.1",
+  # 5.18.0). Environments without a backend extra resolve to the upper bound.
+  "transformers>=5.5.0,<=5.18.0",
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
@@ -176,11 +176,12 @@ automodel = [
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
 ]
 vllm = [
-  # ABI of the vLLM 0.33.0 cu130 wheels.
+  # ABI of the vLLM 0.35.0 cu130 wheels.
   "torch==2.14.0",
-  "torchvision==0.29.0",
+  "torchvision==0.29.2",
   "apache-tvm-ffi==0.1.11",
-  "transformers==5.16.1",
+  # vLLM 0.35 needs huggingface-hub>=2.0; 5.18.0 is the first transformers that allows it.
+  "transformers==5.18.0",
   "tilelang==0.1.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "cuda-python",
   # No standalone deep_gemm: the vLLM wheel ships its own prebuilt DeepGEMM
@@ -190,24 +191,24 @@ vllm = [
   # headers reject, and NeMo-RL's vLLM engines use vLLM's default
   # allgather_reducescatter all2all backend, which does not need it.
   # PyPI publishes the default cu130 wheels for both supported architectures.
-  # https://github.com/vllm-project/vllm/releases/tag/v0.33.0
-  "vllm==0.33.0",
+  # https://github.com/vllm-project/vllm/releases/tag/v0.35.0
+  "vllm==0.35.0",
   "num2words>=0.5.14",
-  "flashinfer-python==0.7.2.post1",
-  "flashinfer-cubin==0.7.2.post1",
-  "flashinfer-jit-cache==0.7.2.post1",
-  # flashinfer-jit-cache 0.7.2 is a meta package over one wheel per GPU arch. They only
+  "flashinfer-python==0.7.6.post1",
+  "flashinfer-cubin==0.7.6.post1",
+  "flashinfer-jit-cache==0.7.6.post1",
+  # flashinfer-jit-cache 0.7.6 is a meta package over one wheel per GPU arch. They only
   # exist on the flashinfer cu130 index, and [tool.uv.sources] index pins only apply to
   # direct requirements, so each one is named here.
   # sm110a and sm121a ship aarch64 wheels only (see the matching override-dependencies).
-  "flashinfer-jit-cache-sm80==0.7.2.post1",
-  "flashinfer-jit-cache-sm89==0.7.2.post1",
-  "flashinfer-jit-cache-sm90a==0.7.2.post1",
-  "flashinfer-jit-cache-sm100a==0.7.2.post1",
-  "flashinfer-jit-cache-sm103a==0.7.2.post1",
-  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-  "flashinfer-jit-cache-sm120f==0.7.2.post1",
-  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm80==0.7.6.post1",
+  "flashinfer-jit-cache-sm89==0.7.6.post1",
+  "flashinfer-jit-cache-sm90a==0.7.6.post1",
+  "flashinfer-jit-cache-sm100a==0.7.6.post1",
+  "flashinfer-jit-cache-sm103a==0.7.6.post1",
+  "flashinfer-jit-cache-sm110a==0.7.6.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6.post1",
+  "flashinfer-jit-cache-sm121a==0.7.6.post1; platform_machine == 'aarch64'",
   "nvidia-cutlass-dsl[cu13]==4.8.0",
   # Dynamo serving (policy.generation.dynamo=true) hosts these vLLM workers behind
   # dynamo.frontend through Dynamo's engine-agnostic backend SDK. Only the base
@@ -419,7 +420,14 @@ torch = [
   { index = "pypi", marker = "sys_platform == 'darwin'" },
 ]
 torchvision = [
-  { index = "pytorch-cu130", marker = "sys_platform != 'darwin'" },
+  # vLLM 0.35 needs torchvision 0.29.2, which the cu130 index does not carry. The PyPI
+  # 0.29.2 wheel is built for CUDA 13 against torch's stable ABI (it bundles
+  # libcudart.so.13), so it runs on torch 2.14.0+cu130.
+  { index = "pypi", marker = "sys_platform != 'darwin'", extra = "vllm" },
+  { index = "pytorch-cu130", marker = "sys_platform != 'darwin'", extra = "automodel" },
+  { index = "pytorch-cu130", marker = "sys_platform != 'darwin'", extra = "mcore" },
+  { index = "pytorch-cu130", marker = "sys_platform != 'darwin'", extra = "sglang" },
+  { index = "pytorch-cu130", marker = "sys_platform != 'darwin'", extra = "trtllm" },
   { index = "pypi", marker = "sys_platform == 'darwin'" },
 ]
 triton = [
@@ -524,8 +532,11 @@ override-dependencies = [
   ] },
   # uv reads flashinfer-jit-cache's requirements from its aarch64 wheel, which also lists
   # these two aarch64-only GPU-arch wheels; without the marker an x86_64 sync fails on them.
-  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+  # The vllm and mcore extras pin different flashinfer releases, so each gets its own line.
+  "flashinfer-jit-cache-sm110a==0.7.6.post1; platform_machine == 'aarch64' and extra == 'vllm'",
+  "flashinfer-jit-cache-sm121a==0.7.6.post1; platform_machine == 'aarch64' and extra == 'vllm'",
+  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64' and extra == 'mcore'",
+  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64' and extra == 'mcore'",
   # Preserve TRT-LLM's existing frontend and TVM-FFI overrides without constraining Megatron.
   { package = { name = "tensorrt-llm" }, dependencies = [
     "nvidia-cudnn-frontend==1.25.0",
