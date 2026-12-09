@@ -312,7 +312,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 dapo and automodel["context_parallel_size"] != 1
             ),
             "policy.generation.backend": dapo and backend != "vllm",
-            "grpo.use_dynamic_sampling with streaming": dapo and streaming,
             "token_capture.enabled": token_capture.enabled,
             "async_rl.sampler.name": async_rl.sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
