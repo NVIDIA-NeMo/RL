@@ -36,12 +36,14 @@ import ast
 import asyncio
 import importlib.metadata
 import inspect
+import json
 import logging
 import os
 import shutil
 import sys
 import textwrap
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -56,18 +58,10 @@ from tests.unit.models.generation.vllm_patch_source_utils import (
 
 _RADIO_SOURCE = "model_executor/models/radio.py"
 _RADIO_PATCH_FN = "_patch_vllm_radio_layerscale_loader"
-_RADIO_MARKER = "ls_param.data.fill_(initializer_factor)"
+_RADIO_MARKER = "and not ls_param.is_meta"
 _GLM_DSA_SOURCE = "model_executor/models/deepseek_v2.py"
 _GLM_DSA_PATCH_FN = "_patch_vllm_glm_decoder_sequence_parallel_moe"
 _GLM_DSA_MARKER = 'getattr(config, "model_type", None) != "glm_moe_dsa"'
-_MOE_SOURCE = "model_executor/layers/fused_moe/runner/moe_runner.py"
-_MOE_PATCH_FN = "_patch_vllm_moe_routed_experts_capture"
-_MOE_MARKER = "NeMo-RL patch (routed-experts capture for router replay)"
-_CAPTURER_SOURCE = "model_executor/layers/fused_moe/routed_experts_capturer.py"
-_CAPTURER_PATCH_FN = "_patch_vllm_routed_experts_capture_router_fallback"
-_CAPTURER_MARKER = (
-    "NeMo-RL patch (router fallback for monolithic routed-experts capture)"
-)
 
 
 @pytest.fixture
@@ -264,19 +258,6 @@ def patched_glm_dsa_source(tmp_path, monkeypatch):
     return copied
 
 
-@pytest.fixture
-def patched_moe_source(tmp_path, monkeypatch):
-    """The installed monolithic MoE runner, unpatched then patched in tmp."""
-    copied = write_unpatched_copy(
-        _MOE_SOURCE, _MOE_PATCH_FN, tmp_path / "moe_runner.py"
-    )
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
-    assert patches._patch_vllm_moe_routed_experts_capture(
-        logging.getLogger(__name__), required=True
-    )
-    return copied
-
-
 @pytest.mark.vllm
 def test_radio_layerscale_patch_anchor_still_matches_installed_vllm(
     patched_radio_source,
@@ -293,15 +274,16 @@ def test_radio_layerscale_patch_loads_explicit_and_initializes_folded_weights(
     patched_radio_source,
 ):
     content = patched_radio_source.read_text()
-    assert "ls_param.data.fill_(initializer_factor)" in content
     if _installed_vllm_is_at_least_034():
         # AutoWeightsLoader-based loader: LayerScale lives in layer_scale{1,2}.lambda1.
         assert 'ls_name.endswith(".lambda1")' in content
+        assert "ls_param.data.fill_(initializer_factor)" in content
         assert "loaded.add(ls_name)" in content
     else:
         assert 'vllm_key = f"model.encoder.layers.{layer_idx}.{suffix}"' in content
         assert 'ls_name.endswith((".ls1", ".ls2"))' in content
         assert "loaded_params.add(ls_name)" in content
+    assert "and not ls_param.is_meta" in content
 
 
 @pytest.mark.vllm
@@ -326,7 +308,7 @@ def test_radio_layerscale_patch_keeps_values_loaded_by_earlier_refit_batches(
         for node in radio_model.body
         if isinstance(node, ast.FunctionDef) and node.name == "load_weights"
     )
-    namespace = {"default_weight_loader": default_weight_loader}
+    namespace = {"default_weight_loader": default_weight_loader, "torch": torch}
     exec(
         compile(ast.Module(body=[load_weights], type_ignores=[]), "<radio>", "exec"),
         namespace,
@@ -436,16 +418,155 @@ def test_radio_layerscale_patch_is_idempotent(patched_radio_source, monkeypatch)
     assert patched_radio_source.read_text() == before
 
 
-def test_radio_layerscale_patch_warns_on_unknown_source(monkeypatch, tmp_path, caplog):
+def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
+    (tmp_path / "model.safetensors").touch()
+    config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        hf_config=SimpleNamespace(vision_config=SimpleNamespace(model_type="")),
+    )
+    assert not patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, config)
+
+
+_IDENTITY_RADIO = SimpleNamespace(model_type="radio", initializer_factor=1.0)
+_REVISION = "a" * 40  # any immutable 40-hex commit
+
+
+def _write_index(path, *vision_keys):
+    weight_map = {key: "model.safetensors" for key in vision_keys}
+    path.write_text(json.dumps({"weight_map": weight_map}))
+
+
+@pytest.mark.parametrize(
+    "radio_config, ls_key, expected",
+    [
+        (_IDENTITY_RADIO, None, True),
+        (_IDENTITY_RADIO, "vision_model.radio_model.model.blocks.0.ls1", False),
+        (SimpleNamespace(model_type="radio", initializer_factor=0.5), None, False),
+        (SimpleNamespace(model_type=""), None, False),
+    ],
+)
+def test_radio_identity_uses_the_constructed_radio_config(
+    tmp_path, radio_config, ls_key, expected
+):
+    keys = ["vision_model.radio_model.model.blocks.0.attn.qkv.weight"]
+    if ls_key is not None:
+        keys.append(ls_key)
+    _write_index(tmp_path / "model.safetensors.index.json", *keys)
+    # The published checkpoint's remote-code config: empty model_type, no layerscale_value.
+    model_config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        hf_config=SimpleNamespace(vision_config=SimpleNamespace(model_type="")),
+    )
+    assert (
+        patches._radio_has_identity_checkpoint(radio_config, model_config) is expected
+    )
+
+
+def test_radio_index_prefetch_fills_an_empty_generation_cache(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    cache: dict[tuple[str, str, str], str] = {}
+    source = tmp_path / "remote-index.json"
+    _write_index(source, "vision_model.radio_model.model.blocks.0.attn.qkv.weight")
+
+    def fake_download(repo_id, filename, *, revision):
+        cache[(repo_id, filename, revision)] = str(source)
+        return str(source)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo_id, filename, *, revision: cache.get((repo_id, filename, revision)),
+    )
+    model_config = SimpleNamespace(
+        model="nvidia/radio-model",
+        revision=None,
+        hf_config=SimpleNamespace(
+            _commit_hash=_REVISION, vision_config=SimpleNamespace(model_type="")
+        ),
+    )
+    model = SimpleNamespace(vision_model=SimpleNamespace(config=_IDENTITY_RADIO))
+
+    assert patches.uses_identity_radio(model)
+    assert not patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, model_config)
+    patches.prefetch_radio_checkpoint_index(model_config)
+    assert patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, model_config)
+
+
+@pytest.mark.parametrize("failure", ["offline", "proxy", "bug"])
+def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
+    monkeypatch, caplog, failure
+):
+    import httpx
+    import huggingface_hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    error = {
+        "offline": LocalEntryNotFoundError("offline"),
+        "proxy": httpx.ProxyError("proxy refused"),
+        "bug": TypeError("bad call"),
+    }[failure]
+
+    def fake_download(repo_id, filename, *, revision):
+        raise error
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    model_config = SimpleNamespace(
+        model="nvidia/radio-model",
+        revision=None,
+        hf_config=SimpleNamespace(_commit_hash=_REVISION),
+    )
+
+    if failure == "bug":
+        with pytest.raises(TypeError, match="bad call"):
+            patches.prefetch_radio_checkpoint_index(model_config)
+    else:
+        patches.prefetch_radio_checkpoint_index(model_config)
+        assert "RADIO refits that omit LayerScales will fail" in caplog.text
+
+
+@pytest.mark.vllm
+def test_vision_loader_patches_upgrade_existing_outputs(
+    patched_radio_source, tmp_path, monkeypatch
+):
+    import vllm
+
+    previous, current = patch_snippets(_RADIO_PATCH_FN, "previous_snippet")
+    patched_radio_source.write_text(
+        patched_radio_source.read_text().replace(current, previous, 1)
+    )
+    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
+    assert current in patched_radio_source.read_text()
+
+    model_file = tmp_path / "nano_nemotron_vl.py"
+    source = Path(vllm.__file__).parent / "model_executor/models/nano_nemotron_vl.py"
+    model_file.write_text(source.read_text())
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: str(model_file))
+    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
+    previous, current = patch_snippets(
+        "_patch_vllm_radio_final_layernorm", "previous_loader", "hook_loader"
+    )
+    model_file.write_text(model_file.read_text().replace(current, previous, 1))
+    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
+    patches._patch_vllm_nano_vl_projector_loader(logging.getLogger(__name__))
+    final = model_file.read_text()
+    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
+    patches._patch_vllm_nano_vl_projector_loader(logging.getLogger(__name__))
+    assert model_file.read_text() == final
+
+
+def test_radio_layerscale_patch_raises_on_unknown_source(monkeypatch, tmp_path):
     radio_source = tmp_path / "radio.py"
     radio_source.write_text("class RadioModel:\n    pass\n")
     monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(radio_source))
 
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(RuntimeError, match="load_weights tail anchor was not found"):
         patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
 
     assert radio_source.read_text() == "class RadioModel:\n    pass\n"
-    assert "load_weights tail anchor was not found" in caplog.text
 
 
 @pytest.mark.vllm
@@ -459,14 +580,68 @@ def test_glm_decoder_sp_moe_patch_anchor_still_matches_installed_vllm(
 
 
 @pytest.mark.vllm
-def test_moe_routed_experts_patch_anchor_still_matches_installed_vllm(
-    patched_moe_source,
+@pytest.mark.parametrize(
+    "relative_source", ["compilation/decorators.py", "compilation/backends.py"]
+)
+def test_compile_cache_per_device_patch_anchor_still_matches_installed_vllm(
+    tmp_path, monkeypatch, relative_source
 ):
-    content = patched_moe_source.read_text()
-    assert _MOE_MARKER in content
-    assert "self.router.select_experts(" in content
-    assert 'getattr(self.router, "capture_fn", None)' in content
+    """If vLLM renames its per-rank cache folders, the patch must fail here, not in a job."""
+    copied = write_unpatched_copy(
+        relative_source, "_patch_vllm_compile_cache_per_device", tmp_path / "src.py"
+    )
+    # The patch visits both files; the second visit sees the copy already patched.
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
+    patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
+    content = copied.read_text()
+    assert "_dev{torch.cuda.current_device()}" in content
     ast.parse(content)
+
+
+def test_compile_cache_per_device_patch_edits_each_file_once(tmp_path, monkeypatch):
+    # One stand-in per vLLM file, so dropping either path from the patch fails here.
+    source = '"""vLLM stand-in."""\nimport torch\n\nfolder = f"rank_{rank}_{dp_rank}"\n'
+    files = {}
+
+    def stand_in(relative):
+        if relative not in files:
+            files[relative] = tmp_path / relative.replace("/", "_")
+            files[relative].write_text(source)
+        return str(files[relative])
+
+    monkeypatch.setattr(patches, "_get_vllm_file", stand_in)
+    patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
+    assert sorted(files) == ["compilation/backends.py", "compilation/decorators.py"]
+    patched = {rel: path.read_text() for rel, path in files.items()}
+    for content in patched.values():
+        assert 'f"rank_{rank}_{dp_rank}_dev{torch.cuda.current_device()}"' in content
+
+    patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
+    assert {rel: path.read_text() for rel, path in files.items()} == patched
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # vLLM renamed the folder
+        '"""x"""\nimport torch\n\nfolder = f"rank_{rank}"\n',
+        # no module-level torch import for the new f-string to use
+        'folder = f"rank_{rank}_{dp_rank}"\n',
+        # two matches: the patch cannot tell which one names the folder
+        '"""x"""\nimport torch\n\na = f"rank_{rank}_{dp_rank}"\nb = f"rank_{rank}_{dp_rank}"\n',
+    ],
+)
+def test_compile_cache_per_device_patch_fails_closed_when_vllm_changed(
+    monkeypatch, tmp_path, source
+):
+    path = tmp_path / "decorators.py"
+    path.write_text(source)
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(path))
+    with pytest.raises(
+        RuntimeError, match="per-device cache folder patch does not match"
+    ):
+        patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
+    assert path.read_text() == source
 
 
 @pytest.mark.vllm
@@ -498,62 +673,6 @@ def test_glm_decoder_sp_moe_patch_warns_on_unknown_source(
 
 
 @pytest.mark.vllm
-def test_moe_routed_experts_patch_is_idempotent(patched_moe_source, monkeypatch):
-    before = patched_moe_source.read_text()
-    monkeypatch.setattr(
-        patches, "_get_vllm_file", lambda _relative: str(patched_moe_source)
-    )
-
-    assert patches._patch_vllm_moe_routed_experts_capture(
-        logging.getLogger(__name__), required=True
-    )
-    assert patched_moe_source.read_text() == before
-
-
-def test_moe_routed_experts_patch_fails_closed_when_required(monkeypatch, tmp_path):
-    moe_source = tmp_path / "moe_runner.py"
-    moe_source.write_text("class MoERunner:\n    pass\n")
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(moe_source))
-
-    with pytest.raises(RuntimeError, match="expected code snippet not found"):
-        patches._patch_vllm_moe_routed_experts_capture(
-            logging.getLogger(__name__), required=True
-        )
-
-
-@pytest.fixture
-def patched_capturer_source(tmp_path, monkeypatch):
-    """The installed routed-experts binder, unpatched then patched in tmp."""
-    copied = write_unpatched_copy(
-        _CAPTURER_SOURCE, _CAPTURER_PATCH_FN, tmp_path / "routed_experts_capturer.py"
-    )
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
-    assert patches._patch_vllm_routed_experts_capture_router_fallback(
-        logging.getLogger(__name__), required=True
-    )
-    return copied
-
-
-@pytest.mark.vllm
-def test_capture_router_fallback_patch_anchor_still_matches_installed_vllm(
-    patched_capturer_source,
-):
-    content = patched_capturer_source.read_text()
-    assert _CAPTURER_MARKER in content
-    # The patched monolithic block runs from the marker to the original raise.
-    monolithic_branch = content.split(_CAPTURER_MARKER, 1)[1]
-    monolithic_branch = monolithic_branch.split("not supported with monolithic", 1)[0]
-    # In-kernel capture still wins when the kernel supports it ...
-    assert "routing_sink = RoutedExpertsSink(" in monolithic_branch
-    # ... and a kernel without it now falls back to the router instead of raising.
-    assert "module.router.set_capture_fn(capture_fn)" in monolithic_branch
-    assert monolithic_branch.index("RoutedExpertsSink(") < monolithic_branch.index(
-        "module.router.set_capture_fn"
-    )
-    ast.parse(content)
-
-
-@pytest.mark.vllm
 def test_every_vllm_source_patch_applies_to_installed_vllm(
     monkeypatch, tmp_path, caplog
 ):
@@ -561,8 +680,7 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
 
     Most source patches only log a warning when their anchor is gone, so a vLLM
     bump can drop one without failing anything until a GPU job hits it. This
-    turns every such warning into a test failure, with the optional
-    routed-experts capture patches required, so a new vLLM pin is checked
+    turns every such warning into a test failure, so a new vLLM pin is checked
     against every patch at once.
     """
     installed = patches._get_vllm_file
@@ -587,7 +705,7 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
     patch_logger.addHandler(caplog.handler)
     try:
         with caplog.at_level(logging.WARNING, logger="vllm_patch"):
-            patches._apply_vllm_patches(require_moe_routed_experts_capture=True)
+            patches._apply_vllm_patches()
     finally:
         patch_logger.removeHandler(caplog.handler)
 
@@ -603,113 +721,6 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
     for path in copies.values():
         with open(path) as f:
             ast.parse(f.read(), filename=path)
-
-
-@pytest.mark.vllm
-def test_capture_router_fallback_patch_is_idempotent(
-    patched_capturer_source, monkeypatch
-):
-    before = patched_capturer_source.read_text()
-    monkeypatch.setattr(
-        patches, "_get_vllm_file", lambda _relative: str(patched_capturer_source)
-    )
-
-    assert patches._patch_vllm_routed_experts_capture_router_fallback(
-        logging.getLogger(__name__), required=True
-    )
-    assert patched_capturer_source.read_text() == before
-
-
-def test_capture_router_fallback_patch_fails_closed_when_required(
-    monkeypatch, tmp_path
-):
-    source = tmp_path / "routed_experts_capturer.py"
-    source.write_text("def bind_routed_experts_capturer(model, capturer):\n    pass\n")
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
-
-    with pytest.raises(RuntimeError, match="expected code snippet not found"):
-        patches._patch_vllm_routed_experts_capture_router_fallback(
-            logging.getLogger(__name__), required=True
-        )
-    assert source.read_text().startswith("def bind_routed_experts_capturer")
-
-
-def test_capture_router_fallback_patch_binds_router_for_unsupported_kernel(
-    monkeypatch, tmp_path
-):
-    """Execute the patched binder body against stand-ins for both kernel kinds."""
-
-    old_snippet, _new_snippet = patch_snippets(_CAPTURER_PATCH_FN)
-    source = tmp_path / "routed_experts_capturer.py"
-    source.write_text(
-        "def bind(module, quant_method, fused_experts, capture_fn, "
-        "FusedMoEExpertsMonolithic, BaseRouter):\n"
-        "    num_bound = 0\n"
-        "    if True:\n"
-        "        if quant_method.is_monolithic:\n"
-        + old_snippet
-        + "        return num_bound\n"
-    )
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
-    assert patches._patch_vllm_routed_experts_capture_router_fallback(
-        logging.getLogger(__name__), required=True
-    )
-    namespace: dict = {}
-    exec(compile(source.read_text(), str(source), "exec"), namespace)
-
-    class Monolithic:
-        moe_config = object()
-
-        def __init__(self, supports):
-            self.supports = supports
-
-        def supports_routing_replay_capture(self):
-            return self.supports
-
-    class Sink:
-        def __init__(self, moe_config, fn):
-            self.moe_config = moe_config
-            self.capture_fn = fn
-
-    namespace["RoutedExpertsSink"] = Sink
-
-    class Router:
-        def __init__(self):
-            self.bound = None
-
-        def set_capture_fn(self, fn):
-            self.bound = fn
-
-    capture_fn = object()
-    quant_method = SimpleNamespace(is_monolithic=True)
-
-    def new_module(router):
-        return SimpleNamespace(
-            router=router, routed_experts=SimpleNamespace(routing_sink=None)
-        )
-
-    kernel, router = Monolithic(True), Router()
-    module = new_module(router)
-    assert (
-        namespace["bind"](module, quant_method, kernel, capture_fn, Monolithic, Router)
-        == 1
-    )
-    sink = module.routed_experts.routing_sink
-    assert sink.capture_fn is capture_fn and sink.moe_config is kernel.moe_config
-    assert router.bound is None
-
-    kernel, router = Monolithic(False), Router()
-    module = new_module(router)
-    assert (
-        namespace["bind"](module, quant_method, kernel, capture_fn, Monolithic, Router)
-        == 1
-    )
-    assert module.routed_experts.routing_sink is None and router.bound is capture_fn
-
-    kernel = Monolithic(False)
-    module = new_module(object())
-    with pytest.raises(ValueError, match="not supported with monolithic"):
-        namespace["bind"](module, quant_method, kernel, capture_fn, Monolithic, Router)
 
 
 def _install_fake_vllm_modules(monkeypatch):
@@ -734,77 +745,36 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         "_patch_vllm_radio_layerscale_loader",
         "_patch_vllm_radio_native_loader",
         "_patch_vllm_radio_final_layernorm",
+        "_patch_vllm_nano_vl_projector_loader",
         "_patch_vllm_glm_decoder_sequence_parallel_moe",
     ):
         monkeypatch.setattr(patches, patch_name, lambda _logger: None)
-    monkeypatch.setattr(
-        patches,
-        "_patch_vllm_moe_routed_experts_capture",
-        lambda _logger, *, required=False: True,
-    )
-    monkeypatch.setattr(
-        patches,
-        "_patch_vllm_routed_experts_capture_router_fallback",
-        lambda _logger, *, required=False: True,
-    )
 
 
-@pytest.mark.parametrize("require_capture", [False, True])
-def test_apply_vllm_patches_threads_routed_experts_capture_requirement(
-    monkeypatch, require_capture: bool
-):
+def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
     _install_fake_vllm_modules(monkeypatch)
     captured_extra_env_vars = []
-    capture_requirements = []
     _stub_vllm_patches(monkeypatch, captured_extra_env_vars)
-    monkeypatch.setattr(
-        patches,
-        "_patch_vllm_moe_routed_experts_capture",
-        lambda _logger, *, required: capture_requirements.append(required) or True,
-    )
-    fallback_requirements = []
-    monkeypatch.setattr(
-        patches,
-        "_patch_vllm_routed_experts_capture_router_fallback",
-        lambda _logger, *, required: fallback_requirements.append(required) or True,
-    )
 
-    patches._apply_vllm_patches(
-        extra_env_vars=["USER_VAR"],
-        require_moe_routed_experts_capture=require_capture,
-    )
+    patches._apply_vllm_patches(extra_env_vars=["USER_VAR"])
 
-    assert capture_requirements == [require_capture]
-    # The router fallback is required exactly when the capture patch is.
-    assert fallback_requirements == [require_capture]
     assert captured_extra_env_vars == [["USER_VAR"]]
 
 
-@pytest.mark.parametrize("require_capture", [False, True])
-def test_vllm_worker_threads_routed_experts_capture_into_source_patches(
-    monkeypatch,
-    require_capture: bool,
-):
+def test_vllm_worker_forwards_extra_env_vars_to_source_patches(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_worker
 
     patch_calls = []
     monkeypatch.setattr(
         vllm_worker,
         "_apply_vllm_patches",
-        lambda *, extra_env_vars, require_moe_routed_experts_capture: (
-            patch_calls.append(
-                {
-                    "extra_env_vars": extra_env_vars,
-                    "require_moe_routed_experts_capture": require_moe_routed_experts_capture,
-                }
-            )
-        ),
+        lambda *, extra_env_vars: patch_calls.append(extra_env_vars),
     )
 
     vllm_worker.BaseVllmGenerationWorker(
         {
             "model_name": "model",
-            "vllm_kwargs": {"enable_return_routed_experts": require_capture},
+            "vllm_kwargs": {},
             "vllm_cfg": {
                 "tensor_parallel_size": 1,
                 "pipeline_parallel_size": 1,
@@ -817,12 +787,7 @@ def test_vllm_worker_threads_routed_experts_capture_into_source_patches(
         extra_env_vars=["EXPLICIT_VAR"],
     )
 
-    assert patch_calls == [
-        {
-            "extra_env_vars": ["EXPLICIT_VAR"],
-            "require_moe_routed_experts_capture": require_capture,
-        }
-    ]
+    assert patch_calls == [["EXPLICIT_VAR"]]
 
 
 @pytest.mark.parametrize(

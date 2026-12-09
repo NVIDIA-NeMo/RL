@@ -56,6 +56,7 @@ def _env(harness):
     env = object.__new__(NemoGym.__ray_metadata__.modified_class)
     env._forest_training = True
     env._selection_policy = "returned_history"
+    env._max_rows_per_rollout = None
     env.cfg = {}
 
     async def control(method, path):
@@ -163,7 +164,6 @@ def test_forest_seals_failed_owner_without_claiming_its_pending_write():
     buffer = _FakeCaptureBuffer()
     manager = _make_capture_manager(buffer)
     manager._forest_training = True
-    manager._execution_row_multiple = 1
 
     async def completed(
         _sample, *, rollout_ids, generation_indices, on_completion, **kwargs
@@ -232,8 +232,10 @@ def test_actor_creation_preserves_foundation_no_replay_defaults(
         token_capture={
             "enabled": True,
             "capture_dir": "/capture",
-            "forest_training": forest_training,
-            "selection_policy": "returned_history",
+            "forest": {
+                "enabled": forest_training,
+                "selection_policy": "returned_history",
+            },
         },
     )
     assert created is actor
@@ -366,7 +368,6 @@ def test_forest_retry_and_restart_reuse_durable_selection(
             recovery_config=RolloutRecoveryConfig(target_level=granularity),
         )
         manager._forest_training = True
-        manager._execution_row_multiple = 1
         return manager
 
     manager = make_manager()
