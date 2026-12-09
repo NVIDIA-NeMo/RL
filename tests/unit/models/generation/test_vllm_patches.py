@@ -492,7 +492,7 @@ def test_radio_layerscale_patch_raises_on_unknown_source(monkeypatch, tmp_path):
 def test_glm_decoder_sp_moe_patch_anchor_still_matches_installed_vllm(
     patched_glm_dsa_source,
 ):
-    """Pin the vLLM 0.25.1 decoder-level SP-MoE source shape."""
+    """Pin the vLLM 0.35 decoder-level SP-MoE source shape."""
     content = patched_glm_dsa_source.read_text()
     assert _GLM_DSA_MARKER in content
     ast.parse(content)
@@ -588,7 +588,7 @@ def test_glm_decoder_sp_moe_patch_warns_on_unknown_source(
         )
 
     assert model_source.read_text() == "class DeepseekV2DecoderLayer:\n    pass\n"
-    assert "vLLM 0.25.1 source shape was not found" in caplog.text
+    assert "vLLM 0.35 source shape was not found" in caplog.text
 
 
 @pytest.mark.vllm

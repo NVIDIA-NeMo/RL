@@ -749,14 +749,11 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
         return
 
     old_snippet = """        self.use_sequence_parallel_moe = (
-            parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
-            and is_moe_layer
+            parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
 """
     new_snippet = """        self.use_sequence_parallel_moe = (
             parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
             and is_moe_layer
             # vLLM 0.25.1's decoder-level SP-MoE path corrupts iterative
             # decoding for GLM-5.1/5.2. Retain the vLLM 0.24 MoE-local path.
@@ -771,7 +768,7 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
         if old_snippet not in content:
             logger.warning(
                 "Could not apply vLLM GLM decoder SP-MoE patch: expected "
-                "vLLM 0.25.1 source shape was not found in %s.",
+                "vLLM 0.35 source shape was not found in %s.",
                 file_to_patch,
             )
             return
