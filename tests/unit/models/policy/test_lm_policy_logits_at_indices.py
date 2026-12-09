@@ -85,3 +85,48 @@ def test_logsumexp_is_absent_unless_requested():
     out = policy.get_logits_at_indices(data, torch.zeros(1, 2, 1, dtype=torch.long))
 
     assert set(out.keys()) == {"logits"}
+
+
+def test_logits_at_indices_are_returned_in_input_order_with_sequence_packing():
+    B, S, K = 4, 6, 2
+    lengths = torch.tensor([2, 6, 3, 5])  # packing sorts by length
+    data = BatchedDataDict(
+        {
+            "input_ids": torch.zeros(B, S, dtype=torch.long),
+            "input_lengths": lengths,
+        }
+    )
+    indices = torch.arange(B * S * K).reshape(B, S, K)
+
+    policy = Policy.__new__(Policy)
+    policy.sharding_annotations = MagicMock()
+    policy.sharding_annotations.get_axis_size.return_value = 2
+    policy.use_dynamic_batches = False
+    policy.use_sequence_packing = True
+    policy.sequence_packing_args = {
+        "algorithm": "modified_first_fit_decreasing",
+        "input_key": "input_ids",
+        "input_lengths_key": "input_lengths",
+        "sequence_length_pad_multiple": 1,
+    }
+    policy.cfg = {"sequence_packing": {"logprob_mb_tokens": 12}}
+    policy.worker_group = MagicMock()
+    shards_seen = {}
+
+    def run_all(method, *, data, **kwargs):
+        shards_seen["data"] = data
+        return "futures"
+
+    policy.worker_group.run_all_workers_sharded_data.side_effect = run_all
+    # Each worker echoes its shard's ids as "logits".
+    policy.worker_group.get_all_worker_results.side_effect = lambda _: [
+        {"logits": shard[LOGIT_INDICES_KEY].float()} for shard in shards_seen["data"]
+    ]
+
+    out = policy.get_logits_at_indices(data, indices)
+
+    # Workers saw a permuted order...
+    seen = torch.cat([s[LOGIT_INDICES_KEY] for s in shards_seen["data"]])
+    assert not torch.equal(seen, indices)
+    # ...but the caller gets its own order back.
+    assert torch.equal(out["logits"], indices.float())
