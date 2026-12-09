@@ -1340,6 +1340,19 @@ class AutomodelPolicyWorkerImpl(
         release_moe_dispatcher_state(self.model)
         self._train_step_state = None
 
+    def _check_pipeline_logprobs_allowed(self) -> None:
+        """Reject PP logprob inference while a dispatched SC train step holds gradients."""
+        if (
+            self.pipeline is not None
+            and self._train_step_state is not None
+            and self._train_step_state.dispatched
+        ):
+            raise RuntimeError(
+                "Pipeline-parallel logprob inference cannot run while an SC "
+                "train step holds accumulated gradients: schedule.eval() "
+                "clears FSDP gradients when re-initializing stages."
+            )
+
     @wrap_with_nvtx_name("automodel_policy_worker/get_logprobs")
     def get_logprobs(
         self,
@@ -1361,16 +1374,7 @@ class AutomodelPolicyWorkerImpl(
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
         """
-        if (
-            self.pipeline is not None
-            and self._train_step_state is not None
-            and self._train_step_state.dispatched
-        ):
-            raise RuntimeError(
-                "Pipeline-parallel logprob inference cannot run while an SC "
-                "train step holds accumulated gradients: schedule.eval() "
-                "clears FSDP gradients when re-initializing stages."
-            )
+        self._check_pipeline_logprobs_allowed()
         self.timer.start("get_logprobs")
         logprob_batch_size = (
             micro_batch_size
@@ -1825,6 +1829,7 @@ class AutomodelPolicyWorkerImpl(
                   is different from the current policy, making filtered logprobs incompatible.
         On exit: Restores original references and re-flips cuda/cpu, restores sampling_params.
         """
+        self._check_pipeline_logprobs_allowed()
         with torch.no_grad():
             # Save train model state_dict
             curr_state_dict = get_cpu_state_dict(
@@ -1856,17 +1861,18 @@ class AutomodelPolicyWorkerImpl(
 
             # - self.model is the original reference_model, now on CUDA
             # - curr_state_dict is the train model, now on CPU
-            yield
+            try:
+                yield
+            finally:
+                # Restore sampling_params
+                self.sampling_params = saved_sampling_params
 
-            # Restore sampling_params
-            self.sampling_params = saved_sampling_params
-
-            # Restore train model state_dict
-            for k, v in reference_model_state_items(
-                self.model, lora_enabled=self.lora_enabled
-            ):
-                val = to_local_if_dtensor(v)
-                val.copy_(curr_state_dict[k])
+                # Restore train model state_dict
+                for k, v in reference_model_state_items(
+                    self.model, lora_enabled=self.lora_enabled
+                ):
+                    val = to_local_if_dtensor(v)
+                    val.copy_(curr_state_dict[k])
 
     def _add_noise_to_weights(self) -> None:
         """Add small Gaussian noise to the weights of the model. Note that this is used for testing purposes only."""
