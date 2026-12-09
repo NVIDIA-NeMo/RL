@@ -1361,6 +1361,16 @@ class AutomodelPolicyWorkerImpl(
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
         """
+        if (
+            self.pipeline is not None
+            and self._train_step_state is not None
+            and self._train_step_state.dispatched
+        ):
+            raise RuntimeError(
+                "Pipeline-parallel logprob inference cannot run while an SC "
+                "train step holds accumulated gradients: schedule.eval() "
+                "clears FSDP gradients when re-initializing stages."
+            )
         self.timer.start("get_logprobs")
         logprob_batch_size = (
             micro_batch_size
@@ -1382,12 +1392,6 @@ class AutomodelPolicyWorkerImpl(
         )
 
         if self.pipeline is not None:
-            if self._train_step_state is not None and self._train_step_state.dispatched:
-                raise RuntimeError(
-                    "Pipeline-parallel logprob inference cannot run while an SC "
-                    "train step holds accumulated gradients: schedule.eval() "
-                    "clears FSDP gradients when re-initializing stages."
-                )
             return_data = BatchedDataDict[LogprobOutputSpec]()
             return_data["logprobs"] = self._get_pipeline_logprobs(
                 data,
