@@ -32,6 +32,8 @@ generation:
     enforce_eager: False
     # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights.
     refit_with_reload_api: false
+    # false: rank 0 sends every tensor of the NCCL refit; true: the policy names the sender of each.
+    refit_per_tensor_sources: false
   colocated:
     # true: generation shares training GPUs
     # false: uses dedicated generation resources

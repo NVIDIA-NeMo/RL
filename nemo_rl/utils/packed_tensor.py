@@ -14,8 +14,9 @@
 
 import math
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from functools import lru_cache
+from itertools import repeat
 from typing import Any, List, Tuple
 
 import torch
@@ -37,6 +38,28 @@ def get_num_buffers():
     return int(os.getenv("NRL_REFIT_NUM_BUFFERS", "2"))
 
 
+def _broadcast_sources(group, src: int, sources: Sequence[int]) -> None:
+    """Broadcast ``sources`` from ``src``; every other producer checks that it holds the same list."""
+    sent = torch.tensor(list(sources), dtype=torch.int64, device="cuda")
+    if group.rank == src:
+        group.broadcast(sent, src=src)
+        return
+    received = torch.empty_like(sent)
+    group.broadcast(received, src=src)
+    if not torch.equal(received, sent):
+        raise ValueError(
+            f"Refit rank {group.rank} names other senders for the refit tensors than "
+            f"rank {src}; every producer must pass the same sources"
+        )
+
+
+def _receive_sources(group, src: int, count: int) -> list[int]:
+    """The sender of each of the ``count`` refit tensors, as ``src`` broadcasts them."""
+    received = torch.empty(count, dtype=torch.int64, device="cuda")
+    group.broadcast(received, src=src)
+    return received.tolist()
+
+
 def packed_broadcast_producer(
     iterator,
     group,
@@ -46,8 +69,14 @@ def packed_broadcast_producer(
     buffer_size_bytes: int | None = None,
     num_buffers: int | None = None,
     use_legacy_packing: bool = False,
+    sources: Sequence[int] | None = None,
 ):
     """Broadcast a list of tensors in a packed manner.
+
+    The iterator and the packing run on the caller's current stream, so their
+    allocations reuse the memory that stream's allocator cache holds. Each
+    broadcast runs on a side stream after waiting for the caller's stream, so
+    packing one buffer overlaps the broadcast of the one before.
 
     Args:
         iterator: iterator of model parameters. Returns a tuple of (name, tensor)
@@ -58,6 +87,13 @@ def packed_broadcast_producer(
         num_buffers: number of alternating CUDA buffers. Uses the default when unset.
         use_legacy_packing: pack an oversized tensor with the ones before it, as
             vLLM's own consumer expects, instead of sending it in its own broadcast.
+        sources: the group rank that broadcasts each tensor the iterator yields, in
+            order, or None for ``src`` to broadcast every tensor. ``src`` first
+            broadcasts the list, which the consumer receives with ``sourced=True``.
+            A buffer holds the tensors of one sender. A rank packs only the buffers
+            it sends and receives the others into an empty buffer, so for a tensor
+            it does not send the iterator may yield a meta tensor of its shape and
+            dtype.
 
     Returns:
         None
@@ -65,6 +101,11 @@ def packed_broadcast_producer(
     """
     if buffer_size_bytes is not None and buffer_size_bytes <= 0:
         raise ValueError("buffer_size_bytes must be > 0")
+    if sources is not None and use_legacy_packing:
+        raise ValueError(
+            "vLLM's own consumer receives every tensor from one sender; sources need "
+            "packed_broadcast_consumer(sourced=True)"
+        )
     target_packed_tensor_size = (
         get_target_packed_tensor_size()
         if buffer_size_bytes is None
@@ -72,100 +113,114 @@ def packed_broadcast_producer(
     )
 
     num_buffers = get_num_buffers() if num_buffers is None else num_buffers
+    export_stream = torch.cuda.current_stream()
     streams = [torch.cuda.Stream() for _ in range(num_buffers)]
     buffer_idx = 0
     pending_tensor = None
 
     packing_tensor_list = [[] for _ in range(num_buffers)]
     packing_tensor_sizes = [0 for _ in range(num_buffers)]
+    packing_sources = [src for _ in range(num_buffers)]
     packed_tensors = [
         torch.empty(0, dtype=torch.uint8, device="cuda") for _ in range(num_buffers)
     ]
+    senders: Iterator[int] = repeat(src)
+    if sources is not None:
+        _broadcast_sources(group, src, sources)
+        senders = iter(sources)
 
-    # The iterator is driven from alternating streams, but the work it enqueues
-    # for one item (e.g. an FSDP2 all-gather whose completion ``full_tensor()``
-    # registers only on the stream that was current at the time) may be read by
-    # the *next* item on the other stream: the state-dict adapter yields several
-    # per-expert views of one gathered tensor, and a multi-GB expert parameter
-    # always straddles a buffer boundary. Carry the previous stream's export
-    # dependencies over to the new stream with an event recorded *before* the
-    # previous broadcast is issued, so packing of buffer k+1 still overlaps the
-    # broadcast of buffer k and no host synchronization is added.
-    export_done: torch.cuda.Event | None = None
+    def pack(idx: int) -> torch.Tensor:
+        tensors = packing_tensor_list[idx]
+        if tensors[0].is_meta:
+            # Another rank sends this buffer; receive it.
+            return torch.empty(
+                packing_tensor_sizes[idx], dtype=torch.uint8, device="cuda"
+            )
+        return tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
+
+    def broadcast(idx: int) -> None:
+        # The buffer's tensors were allocated on the export stream; they stay
+        # referenced until this side stream is synchronized below.
+        streams[idx].wait_stream(export_stream)
+        with torch.cuda.stream(streams[idx]):  # type: ignore[arg-type]
+            group.broadcast(packed_tensors[idx], src=packing_sources[idx])
+
     while True:
         # Move to the next buffer
         buffer_idx = (buffer_idx + 1) % num_buffers
-        # Synchronize the current stream
+        # Wait for this buffer's previous broadcast before its tensors are released
         streams[buffer_idx].synchronize()
-        if export_done is not None:
-            streams[buffer_idx].wait_event(export_done)
-        # Start tasks for the new buffer in a new stream
-        with torch.cuda.stream(streams[buffer_idx]):  # type: ignore[arg-type]
-            try:
-                # Initialize the packing tensor list and sizes
-                packing_tensor_list[buffer_idx] = []
-                packing_tensor_sizes[buffer_idx] = 0
-                # Pack the tensors
-                while True:
-                    if pending_tensor is None:
-                        # Apply backend specific post processing and then convert to linearized uint8 tensor.
-                        # contiguous() is required because the upstream iterator may
-                        # yield non-contiguous tensors that view(...) cannot handle.
-                        tensor = post_iter_func(next(iterator))
-                        if tensor.device.type != "cuda":
-                            # Everything here is concatenated into one buffer and
-                            # broadcast over a CUDA collective, so a single host
-                            # tensor anywhere in the stream fails the cat. The
-                            # producer owns its buffer's device rather than
-                            # trusting every upstream exporter to agree.
-                            tensor = tensor.to(torch.cuda.current_device())
-                        tensor = tensor.contiguous().reshape(-1).view(torch.uint8)
-                    else:
-                        tensor = pending_tensor
-                        pending_tensor = None
-                    if (
-                        not use_legacy_packing
-                        and packing_tensor_list[buffer_idx]
-                        and tensor.numel() > target_packed_tensor_size
-                    ):
-                        pending_tensor = tensor
-                        break
-                    packing_tensor_list[buffer_idx].append(tensor)
-                    packing_tensor_sizes[buffer_idx] += tensor.numel()
-                    if packing_tensor_sizes[buffer_idx] > target_packed_tensor_size:
-                        break
-                # Pack the tensors and call broadcast collective
-                packed_tensors[buffer_idx] = (
-                    packing_tensor_list[buffer_idx][0]
-                    if len(packing_tensor_list[buffer_idx]) == 1
-                    else torch.cat(packing_tensor_list[buffer_idx], dim=0)
-                )
-                export_done = torch.cuda.Event()
-                export_done.record(streams[buffer_idx])
-                group.broadcast(packed_tensors[buffer_idx], src=src)
-                if (
-                    len(packing_tensor_list[buffer_idx]) == 1
-                    and packing_tensor_sizes[buffer_idx] > target_packed_tensor_size
-                ):
-                    # Oversized tensor: drain its collective and free it before
-                    # materializing the next one.
-                    for idx, stream in enumerate(streams):
-                        stream.synchronize()
-                        packing_tensor_list[idx].clear()
-                        packed_tensors[idx] = torch.empty(
-                            0, dtype=torch.uint8, device="cuda"
+        try:
+            # Initialize the packing tensor list and sizes
+            packing_tensor_list[buffer_idx] = []
+            packing_tensor_sizes[buffer_idx] = 0
+            # Pack the tensors
+            while True:
+                if pending_tensor is None:
+                    # Apply backend specific post processing and then convert to linearized uint8 tensor.
+                    # contiguous() is required because the upstream iterator may
+                    # yield non-contiguous tensors that view(...) cannot handle.
+                    tensor = post_iter_func(next(iterator))
+                    sender = next(senders, None)
+                    if sender is None:
+                        raise ValueError(
+                            "The iterator yields more tensors than the sources name"
                         )
-                    del tensor
-            except StopIteration:
-                # do the last broadcast if there are remaining tensors
-                if len(packing_tensor_list[buffer_idx]) > 0:
-                    packed_tensors[buffer_idx] = (
-                        packing_tensor_list[buffer_idx][0]
-                        if len(packing_tensor_list[buffer_idx]) == 1
-                        else torch.cat(packing_tensor_list[buffer_idx], dim=0)
+                    if sources is not None and sender != group.rank:
+                        # Only the size counts on a rank that receives the tensor.
+                        tensor = torch.empty(
+                            tensor.numel() * tensor.element_size(),
+                            dtype=torch.uint8,
+                            device="meta",
+                        )
+                    elif tensor.device.type != "cuda":
+                        # Everything here is concatenated into one buffer and
+                        # broadcast over a CUDA collective, so a single host
+                        # tensor anywhere in the stream fails the cat. The
+                        # producer owns its buffer's device rather than
+                        # trusting every upstream exporter to agree.
+                        tensor = tensor.to(torch.cuda.current_device())
+                    tensor = tensor.contiguous().reshape(-1).view(torch.uint8)
+                else:
+                    tensor, sender = pending_tensor
+                    pending_tensor = None
+                if packing_tensor_list[buffer_idx] and (
+                    sender != packing_sources[buffer_idx]
+                    or (
+                        not use_legacy_packing
+                        and tensor.numel() > target_packed_tensor_size
                     )
-                    group.broadcast(packed_tensors[buffer_idx], src=src)
-                break
+                ):
+                    pending_tensor = tensor, sender
+                    break
+                if not packing_tensor_list[buffer_idx]:
+                    packing_sources[buffer_idx] = sender
+                packing_tensor_list[buffer_idx].append(tensor)
+                packing_tensor_sizes[buffer_idx] += tensor.numel()
+                if packing_tensor_sizes[buffer_idx] > target_packed_tensor_size:
+                    break
+            # Pack the tensors and call broadcast collective
+            packed_tensors[buffer_idx] = pack(buffer_idx)
+            broadcast(buffer_idx)
+            if (
+                len(packing_tensor_list[buffer_idx]) == 1
+                and packing_tensor_sizes[buffer_idx] > target_packed_tensor_size
+            ):
+                # Oversized tensor: drain its collective and free it before
+                # materializing the next one.
+                for idx, stream in enumerate(streams):
+                    stream.synchronize()
+                    packing_tensor_list[idx].clear()
+                    packed_tensors[idx] = torch.empty(
+                        0, dtype=torch.uint8, device="cuda"
+                    )
+                del tensor
+        except StopIteration:
+            # do the last broadcast if there are remaining tensors
+            if len(packing_tensor_list[buffer_idx]) > 0:
+                packed_tensors[buffer_idx] = pack(buffer_idx)
+                broadcast(buffer_idx)
+            break
 
     # Join all packing/broadcast side streams before returning. Without this,
     # the caller may mutate or offload the source weights while the final
@@ -173,6 +228,10 @@ def packed_broadcast_producer(
     # PyNcclCommunicator enqueues on the current stream without blocking).
     for s in streams:
         s.synchronize()
+    if sources is not None and next(senders, None) is not None:
+        raise ValueError(
+            f"The iterator yielded fewer tensors than the {len(sources)} sources name"
+        )
 
 
 def _packed_broadcast_consumer_batches(
@@ -181,6 +240,7 @@ def _packed_broadcast_consumer_batches(
     src: int,
     *,
     num_buffers: int | None = None,
+    sourced: bool = False,
 ) -> Iterator[list[tuple[str, torch.Tensor]]]:
     """Yield unpacked batches while retaining ownership of their receive buffers."""
 
@@ -232,10 +292,16 @@ def _packed_broadcast_consumer_batches(
 
     packing_tensor_meta_data = [[] for _ in range(num_buffers)]
     packing_tensor_sizes = [0 for _ in range(num_buffers)]
+    packing_sources = [src for _ in range(num_buffers)]
     offsets = [0 for _ in range(num_buffers)]
     packed_tensors = [
         torch.empty(0, dtype=torch.uint8, device="cuda") for _ in range(num_buffers)
     ]
+    senders: Iterator[int] = repeat(src)
+    if sourced:
+        metadata = list(iterator)
+        senders = iter(_receive_sources(group, src, len(metadata)))
+        iterator = iter(metadata)
 
     try:
         while True:
@@ -254,15 +320,24 @@ def _packed_broadcast_consumer_batches(
                         if pending_meta_data is None:
                             name, (shape, dtype) = next(iterator)
                             tensor_size = math.prod(shape) * dtype.itemsize
+                            sender = next(senders)
                         else:
-                            name, shape, dtype, tensor_size = pending_meta_data
+                            name, shape, dtype, tensor_size, sender = pending_meta_data
                             pending_meta_data = None
-                        if (
-                            packing_tensor_meta_data[buffer_idx]
-                            and tensor_size > target_packed_tensor_size
+                        if packing_tensor_meta_data[buffer_idx] and (
+                            sender != packing_sources[buffer_idx]
+                            or tensor_size > target_packed_tensor_size
                         ):
-                            pending_meta_data = (name, shape, dtype, tensor_size)
+                            pending_meta_data = (
+                                name,
+                                shape,
+                                dtype,
+                                tensor_size,
+                                sender,
+                            )
                             break
+                        if not packing_tensor_meta_data[buffer_idx]:
+                            packing_sources[buffer_idx] = sender
                         packing_tensor_meta_data[buffer_idx].append(
                             (name, shape, dtype, offsets[buffer_idx], tensor_size)
                         )
@@ -276,7 +351,9 @@ def _packed_broadcast_consumer_batches(
                         dtype=torch.uint8,
                         device="cuda",
                     )
-                    group.broadcast(packed_tensors[buffer_idx], src=src)
+                    group.broadcast(
+                        packed_tensors[buffer_idx], src=packing_sources[buffer_idx]
+                    )
                     yield unpack_tensor(
                         packed_tensors[buffer_idx],
                         packing_tensor_meta_data[buffer_idx],
@@ -299,7 +376,9 @@ def _packed_broadcast_consumer_batches(
                             dtype=torch.uint8,
                             device="cuda",
                         )
-                        group.broadcast(packed_tensors[buffer_idx], src=src)
+                        group.broadcast(
+                            packed_tensors[buffer_idx], src=packing_sources[buffer_idx]
+                        )
                         yield unpack_tensor(
                             packed_tensors[buffer_idx],
                             packing_tensor_meta_data[buffer_idx],
@@ -323,6 +402,7 @@ def packed_broadcast_consumer(
     return_iterator: bool = False,
     *,
     num_buffers: int | None = None,
+    sourced: bool = False,
 ) -> Iterator[tuple[str, torch.Tensor]] | None:
     """Consume a packed tensor as callbacks or a lazy weight iterator.
 
@@ -338,13 +418,16 @@ def packed_broadcast_consumer(
             NRL_REFIT_NUM_BUFFERS default when unset. Chunk boundaries only
             depend on the packed-buffer target size, so the producer and
             consumer may use different buffer counts.
+        sourced: receive from ``src`` the sender of each tensor first, as
+            ``packed_broadcast_producer`` broadcasts its ``sources``, and receive
+            each tensor from its sender.
 
     Returns:
         A lazy iterator when ``return_iterator`` is True, otherwise None.
 
     """
     batches = _packed_broadcast_consumer_batches(
-        iterator, group, src, num_buffers=num_buffers
+        iterator, group, src, num_buffers=num_buffers, sourced=sourced
     )
     if return_iterator:
 

@@ -168,6 +168,11 @@ class VllmSpecificArgs(TypedDict):
     # False so existing IPC/NCCL refit behavior keeps using NeMo-RL's legacy
     # loader path.
     refit_with_reload_api: NotRequired[bool]
+    # Have the policy name the rank that sends each tensor of the non-colocated
+    # NCCL refit, so a tensor that one policy rank holds whole goes out from that
+    # rank instead of reaching rank 0 first. Default false: rank 0 sends every
+    # tensor. Needs the Megatron policy and refit_transport: null.
+    refit_per_tensor_sources: NotRequired[bool]
     # A filepath that can be imported to register a vLLM reasoning parser
     reasoning_parser_plugin: NotRequired[str]
 
@@ -410,6 +415,31 @@ def validate_vllm_quantization_config(config: VllmConfig) -> None:
             "policy.generation.vllm_cfg.refit_prequantize is not supported with "
             "refit_with_reload_api; prequantized refit uses receiver scale names "
             "that are not accepted by vLLM's native reload path."
+        )
+
+
+def validate_vllm_refit_per_tensor_sources(config: VllmConfig) -> None:
+    """Reject refit_per_tensor_sources outside the NCCL refit that reads it."""
+    vllm_cfg = config.get("vllm_cfg")
+    if vllm_cfg is None or not vllm_cfg.get("refit_per_tensor_sources"):
+        return
+    if config["colocated"]["enabled"]:
+        raise ValueError(
+            "policy.generation.vllm_cfg.refit_per_tensor_sources applies to the "
+            "non-colocated NCCL refit; colocated refit goes through CUDA IPC. "
+            "Set it false or colocated.enabled=false."
+        )
+    if config.get("refit_transport") is not None:
+        raise ValueError(
+            "policy.generation.vllm_cfg.refit_per_tensor_sources applies to "
+            "refit_transport=null; got "
+            f"refit_transport={config.get('refit_transport')!r}. Set it false."
+        )
+    if vllm_cfg.get("refit_prequantize"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.refit_per_tensor_sources is not supported "
+            "with refit_prequantize; the policy names one sender per tensor of its "
+            "refit metadata, and prequantized refit adds scale tensors to it."
         )
 
 

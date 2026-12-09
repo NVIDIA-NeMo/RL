@@ -274,7 +274,9 @@ def _make_incomplete_coverage_collective_extension(monkeypatch, vllm_backend):
         lambda: SimpleNamespace(rank_in_group=0, world_size=1),
     )
 
-    def consume(*, iterator, group, src, post_unpack_func, num_buffers=None):
+    def consume(
+        *, iterator, group, src, post_unpack_func, num_buffers=None, sourced=False
+    ):
         post_unpack_func([("model.weight", torch.ones(2))])
 
     monkeypatch.setattr(vllm_backend, "packed_broadcast_consumer", consume)
@@ -1926,7 +1928,9 @@ def test_native_collective_refit_uses_one_transport_buffer(monkeypatch):
     ext._weight_update_lifecycle = lifecycle
     observed_num_buffers = None
 
-    def consume(*, iterator, group, src, post_unpack_func, num_buffers=None):
+    def consume(
+        *, iterator, group, src, post_unpack_func, num_buffers=None, sourced=False
+    ):
         nonlocal observed_num_buffers
         observed_num_buffers = num_buffers
 
@@ -2090,7 +2094,10 @@ async def test_async_prepare_refit_info_unions_worker_names(monkeypatch):
 
 
 @pytest.mark.vllm
-def test_update_weights_from_collective_uses_legacy_loader_by_default(monkeypatch):
+@pytest.mark.parametrize("refit_per_tensor_sources", [False, True])
+def test_update_weights_from_collective_uses_legacy_loader_by_default(
+    monkeypatch, refit_per_tensor_sources
+):
     from nemo_rl.models.generation.vllm import vllm_backend
 
     call_order = []
@@ -2107,13 +2114,14 @@ def test_update_weights_from_collective_uses_legacy_loader_by_default(monkeypatc
         assert weights == [("model.weight", "weight-value")]
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, num_buffers=None
+        iterator, group, src, post_unpack_func, num_buffers=None, sourced=False
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
         assert group is ext.model_update_group
         assert src == 0
         assert num_buffers is None
+        assert sourced is refit_per_tensor_sources
         post_unpack_func([("model.weight", "weight-value")])
 
     ext._weight_update_lifecycle = lifecycle
@@ -2128,7 +2136,13 @@ def test_update_weights_from_collective_uses_legacy_loader_by_default(monkeypatc
         lambda: call_order.append("empty_cache"),
     )
 
-    assert ext.update_weights_from_collective(refit_with_reload_api=False) is True
+    assert (
+        ext.update_weights_from_collective(
+            refit_with_reload_api=False,
+            refit_per_tensor_sources=refit_per_tensor_sources,
+        )
+        is True
+    )
     assert call_order == [
         "lifecycle",
         "broadcast",
@@ -2140,7 +2154,10 @@ def test_update_weights_from_collective_uses_legacy_loader_by_default(monkeypatc
 
 
 @pytest.mark.vllm
-def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypatch):
+@pytest.mark.parametrize("refit_per_tensor_sources", [False, True])
+def test_update_weights_from_collective_uses_native_reload_when_enabled(
+    monkeypatch, refit_per_tensor_sources
+):
     from nemo_rl.models.generation.vllm import vllm_backend
 
     call_order = []
@@ -2154,6 +2171,7 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
         return_iterator=False,
         *,
         num_buffers=None,
+        sourced=False,
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
@@ -2162,6 +2180,7 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
         assert post_unpack_func is None
         assert return_iterator is True
         assert num_buffers is None
+        assert sourced is refit_per_tensor_sources
         return iter([("model.weight", "weight-value")])
 
     def reload_weights(*, weights_iterator):
@@ -2187,7 +2206,13 @@ def test_update_weights_from_collective_uses_native_reload_when_enabled(monkeypa
         lambda: call_order.append("empty_cache"),
     )
 
-    assert ext.update_weights_from_collective(refit_with_reload_api=True) is True
+    assert (
+        ext.update_weights_from_collective(
+            refit_with_reload_api=True,
+            refit_per_tensor_sources=refit_per_tensor_sources,
+        )
+        is True
+    )
     assert call_order == [
         "broadcast",
         "config_enter",
@@ -2216,10 +2241,17 @@ def test_collective_reload_uses_runner_config_and_restores_previous_context(
     )
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, return_iterator=False, num_buffers=None
+        iterator,
+        group,
+        src,
+        post_unpack_func,
+        return_iterator=False,
+        num_buffers=None,
+        sourced=False,
     ):
         # Only native layerwise refit forces a single receive buffer.
         assert num_buffers is None
+        assert sourced is False
         assert list(iterator) == [("model.weight", expected_state_info)]
         assert group is ext.model_update_group
         assert src == 0
@@ -2245,7 +2277,9 @@ def test_collective_reload_uses_runner_config_and_restores_previous_context(
     original_config = get_current_vllm_config_or_none()
     with set_current_vllm_config(previous_config):
         assert (
-            ext._update_weights_from_collective(refit_with_reload_api=True)
+            ext._update_weights_from_collective(
+                refit_with_reload_api=True, refit_per_tensor_sources=False
+            )
             is not reload_raises
         )
         assert get_current_vllm_config_or_none() is previous_config
@@ -2289,6 +2323,7 @@ def test_update_weights_from_collective_reload_closes_abandoned_iterator(monkeyp
         return_iterator=False,
         *,
         num_buffers=None,
+        sourced=False,
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
@@ -2297,6 +2332,7 @@ def test_update_weights_from_collective_reload_closes_abandoned_iterator(monkeyp
         assert post_unpack_func is None
         assert return_iterator is True
         assert num_buffers is None
+        assert sourced is False
         return weight_iterator
 
     def reload_weights(*, weights_iterator):
@@ -2599,12 +2635,13 @@ def test_update_weights_from_collective_preserves_mtp_batched_loading(monkeypatc
         assert weights == [("model.weight", "weight-value")]
 
     def packed_broadcast_consumer(
-        iterator, group, src, post_unpack_func, num_buffers=None
+        iterator, group, src, post_unpack_func, num_buffers=None, sourced=False
     ):
         call_order.append("broadcast")
         assert list(iterator) == [("model.weight", expected_state_info)]
         assert group is ext.model_update_group
         assert src == 0
+        assert sourced is False
         post_unpack_func([("model.weight", "weight-value")])
 
     ext._load_weights = load_weights
@@ -2953,7 +2990,12 @@ def test_native_lora_collective_clones_buffers_and_installs_adapter(monkeypatch)
     monkeypatch.setattr(vllm_backend.gc, "collect", lambda: None)
     monkeypatch.setattr(vllm_backend.torch.cuda, "empty_cache", lambda: None)
 
-    assert ext._update_weights_from_collective(refit_with_reload_api=False) is True
+    assert (
+        ext._update_weights_from_collective(
+            refit_with_reload_api=False, refit_per_tensor_sources=False
+        )
+        is True
+    )
     assert set(installed) == set(ext.state_dict_info)
     torch.testing.assert_close(installed["model.layer.lora_A.weight"], source_a)
     torch.testing.assert_close(installed["model.layer.lora_B.weight"], source_b)
@@ -3235,7 +3277,7 @@ def test_native_lora_ipc_clones_buffers_and_installs_adapter(
     ("method_name", "expected_rpc_args"),
     [
         ("update_weights_via_ipc_zmq", tuple()),
-        ("update_weights_from_collective", (None, True)),
+        ("update_weights_from_collective", (None, True, True)),
     ],
 )
 @pytest.mark.parametrize(
@@ -3248,7 +3290,13 @@ def test_sync_weight_updates_check_every_internal_worker(
     from nemo_rl.models.generation.vllm.vllm_worker import VllmGenerationWorkerImpl
 
     worker = VllmGenerationWorkerImpl.__new__(VllmGenerationWorkerImpl)
-    worker.cfg = {"vllm_cfg": {"async_engine": False, "refit_with_reload_api": True}}
+    worker.cfg = {
+        "vllm_cfg": {
+            "async_engine": False,
+            "refit_with_reload_api": True,
+            "refit_per_tensor_sources": True,
+        }
+    }
     worker.llm = SimpleNamespace(collective_rpc=MagicMock(return_value=worker_results))
 
     assert getattr(worker, method_name)() is expected
@@ -3267,7 +3315,7 @@ def test_sync_weight_updates_check_every_internal_worker(
         (
             "update_weights_from_collective_async",
             "update_weights_from_collective",
-            (None, True),
+            (None, True, True),
         ),
     ],
 )
@@ -3287,6 +3335,7 @@ async def test_async_weight_updates_check_every_internal_worker(
         "vllm_cfg": {
             "async_engine": True,
             "refit_with_reload_api": True,
+            "refit_per_tensor_sources": True,
             "reset_encoder_cache_after_weight_update": True,
         }
     }

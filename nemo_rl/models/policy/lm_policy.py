@@ -183,6 +183,16 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "training backend (policy.megatron_cfg.enabled=true); Automodel "
                 "does not implement TE NVFP4 training."
             )
+        if (
+            generation_config.get("backend") == "vllm"
+            and generation_config["vllm_cfg"].get("refit_per_tensor_sources")
+            and not megatron_enabled
+        ):
+            raise ValueError(
+                "policy.generation.vllm_cfg.refit_per_tensor_sources requires the "
+                "Megatron training backend (policy.megatron_cfg.enabled=true); the "
+                "Automodel policy sends every refit tensor from rank 0."
+            )
         validate_fp32_lm_head_config(
             config,
             megatron_enabled=megatron_enabled,
