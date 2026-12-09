@@ -133,6 +133,54 @@ class PolicyInterface(ABC):
         """
         pass
 
+    def get_logits_at_indices(
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        indices: torch.Tensor,
+        micro_batch_size: Optional[int] = None,
+        timer: Optional[Timer] = None,
+        return_logsumexp: bool = False,
+    ) -> BatchedDataDict[LogitsAtIndicesOutputSpec]:
+        """Get the per-position logits at caller-given token ids.
+
+        Optional: a policy that does not support it raises
+        ``NotImplementedError``.
+
+        Args:
+            data: Inputs (``input_ids``, ``input_lengths``).
+            indices: [B, S, k] global vocabulary ids for every input position.
+            micro_batch_size: Overrides the configured ``logprob_batch_size``.
+            timer: Optional timer.
+            return_logsumexp: Also return the logsumexp over the full
+                vocabulary, so that ``logits - logsumexp[..., None]`` are
+                log-probabilities.
+
+        Returns:
+            ``logits`` [B, S, k] and, if requested, ``logsumexp`` [B, S].
+            Positions are not shifted for next-token alignment.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement get_logits_at_indices"
+        )
+
+    def get_reference_policy_logits_at_indices(
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        indices: torch.Tensor,
+        micro_batch_size: Optional[int] = None,
+        timer: Optional[Timer] = None,
+        return_logsumexp: bool = False,
+    ) -> BatchedDataDict[LogitsAtIndicesOutputSpec]:
+        """``get_logits_at_indices`` under the frozen reference-policy weights.
+
+        Optional: a policy that does not support it raises
+        ``NotImplementedError``.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement "
+            "get_reference_policy_logits_at_indices"
+        )
+
     @abstractmethod
     def train(
         self,
