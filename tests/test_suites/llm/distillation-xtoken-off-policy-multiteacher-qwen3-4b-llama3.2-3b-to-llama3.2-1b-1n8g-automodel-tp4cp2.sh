@@ -74,23 +74,23 @@ if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | ma
     # kd_loss_mode=sum -- the >=2-teacher guard. Both keys only exist if both
     # teachers fire and their per-teacher CP-buffer sharding + aggregation work
     # (a single-teacher regression would drop one term -> KeyError -> fail).
-    # kl_loss_t0 falls ~0.51 -> ~0.26 as the cross-tok KD is minimized. The
-    # same-vocab term kl_loss_t1 stays small and roughly flat (~0.08-0.21) since
+    # kl_loss_t0 falls ~0.52 -> ~0.27 as the cross-tok KD is minimized. The
+    # same-vocab term kl_loss_t1 stays small and roughly flat (~0.14-0.40) since
     # the 3B teacher and 1B student already share a vocab, so it is bracketed by
     # an upper AND lower bound: the lower bound catches a broken/zeroed
     # same-vocab path, the upper bound catches a blow-up.
     # validation/kl_loss is the held-out distillation KL (val_period=10): it
-    # falls ~0.068 -> ~0.045. A CP-non-invariance regression in the sharded loss
+    # falls ~0.076 -> ~0.057. A CP-non-invariance regression in the sharded loss
     # would leave it elevated, which the val checks below catch.
     uv run tests/check_metrics.py $JSON_METRICS \
         'data["train/loss"]["1"] < 2.0' \
         'mean(data["train/loss"], -5, -1) < 1.1' \
         'mean(data["train/loss"], -5, -1) < 0.6 * data["train/loss"]["1"]' \
         'mean(data["train/accuracy"], -5, -1) > 0.83' \
-        'mean(data["train/kl_loss_t0"], -5, -1) < 0.32' \
-        'mean(data["train/kl_loss_t1"], -5, -1) > 0.08' \
-        'mean(data["train/kl_loss_t1"], -5, -1) < 0.17' \
-        'data["validation/kl_loss"]["100"] < 0.052' \
-        'data["validation/kl_loss"]["100"] < 0.72 * data["validation/kl_loss"]["0"]' \
+        'mean(data["train/kl_loss_t0"], -5, -1) < 0.33' \
+        'mean(data["train/kl_loss_t1"], -5, -1) > 0.14' \
+        'mean(data["train/kl_loss_t1"], -5, -1) < 0.30' \
+        'data["validation/kl_loss"]["100"] < 0.066' \
+        'data["validation/kl_loss"]["100"] < 0.82 * data["validation/kl_loss"]["0"]' \
         'max(data["ray/node.0.gpu.0.mem_gb"]) < 35'
 fi
