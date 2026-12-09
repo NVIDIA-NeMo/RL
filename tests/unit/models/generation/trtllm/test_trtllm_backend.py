@@ -400,7 +400,8 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
 def test_glm5_next_filter_drops_vision_and_unconfigured_mtp_layers():
     from nemo_rl.models.generation.trtllm import trtllm_backend as backend
 
-    extension, _, _, _, _ = _extension(backend)
+    extension, _, model, _, _ = _extension(backend)
+    model.mm_encoder = None
     extension._glm5_next_lm = SimpleNamespace(
         schedule=SimpleNamespace(num_layers=45),
         mtp_layers=[],
@@ -420,14 +421,106 @@ def test_glm5_next_filter_drops_vision_and_unconfigured_mtp_layers():
         "lm_head.weight",
     ]
 
+    # When mm_encoder is present (multimodal engine), vision weights are preserved.
+    extension.engine.model_engine.model.mm_encoder = object()
+    kept_vlm = [name for name, _ in extension._glm5_next_filter(weights)]
+    assert "model.visual.patch_embed.weight" in kept_vlm
+    assert "model.language_model.layers.45.mlp.gate.weight" not in kept_vlm
 
-def test_moe_weight_owner_remaps_glm5_language_model_prefix():
+
+def test_glm5_next_stages_non_expert_owners_across_buckets(monkeypatch):
+    """Fused projections split across broadcast buckets reload together per owner."""
     from nemo_rl.models.generation.trtllm import trtllm_backend as backend
 
-    extension, _, _, _, _ = _extension(backend)
-    owner = object()
+    extension, _, model, model_loader, _ = _extension(backend)
+    model.mm_encoder = None
+    extension._glm5_next_lm = SimpleNamespace(
+        schedule=SimpleNamespace(num_layers=2),
+        mtp_layers=[],
+    )
+    t = torch.ones(2, 2)
+    state_dict_info = {
+        "model.language_model.layers.0.mlp.gate_proj.weight": (t.shape, t.dtype),
+        "model.language_model.layers.0.mlp.up_proj.weight": (t.shape, t.dtype),
+        "model.language_model.layers.1.mlp.experts.0.gate_proj.weight": (
+            t.shape,
+            t.dtype,
+        ),
+        "lm_head.weight": (t.shape, t.dtype),
+        "model.visual.patch_embed.weight": (t.shape, t.dtype),
+    }
+    extension.prepare_refit_info(state_dict_info)
+    extension.model_update_group = object()
+
+    # Split layer 0's gate_proj and up_proj across two buckets.
+    buckets = [
+        [
+            ("model.language_model.layers.0.mlp.gate_proj.weight", t),
+            ("model.language_model.layers.1.mlp.experts.0.gate_proj.weight", t),
+            ("model.visual.patch_embed.weight", t),
+        ],
+        [
+            ("model.language_model.layers.0.mlp.up_proj.weight", t),
+            ("lm_head.weight", t),
+        ],
+    ]
+
+    def packed_consumer(*, post_unpack_func, **_):
+        for bucket in buckets:
+            post_unpack_func(bucket)
+
+    monkeypatch.setattr(backend, "packed_broadcast_consumer", packed_consumer)
+    assert extension.update_weights_from_collective() is True
+
+    reloaded_key_sets = [
+        set(c.args[1].keys()) for c in model_loader.reload.call_args_list
+    ]
+    assert reloaded_key_sets == [
+        {"model.language_model.layers.1.mlp.experts.0.gate_proj.weight"},
+        {
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "model.language_model.layers.0.mlp.up_proj.weight",
+        },
+        {"lm_head.weight"},
+    ]
+    assert extension._glm5_next_staged is None
+
+
+def test_moe_weight_owner_and_direct_load_remap_glm5_experts():
+    from nemo_rl.models.generation.trtllm import trtllm_backend as backend
+
+    extension, _, _, model_loader, _ = _extension(backend)
+    extension._glm5_next_lm = SimpleNamespace(
+        schedule=SimpleNamespace(num_layers=4),
+        mtp_layers=[],
+    )
+    owner = MagicMock()
     extension._moe_weight_owner_map = {"llm.model.layers.3.mlp.experts": owner}
     assert (
         extension._moe_weight_owner("model.language_model.layers.3.mlp.experts")
         is owner
+    )
+
+    def _filter_weights(prefix, weights):
+        pfx = prefix + "."
+        return {k[len(pfx) :]: v for k, v in weights.items() if k.startswith(pfx)}
+
+    mapper = SimpleNamespace(
+        preprocess_weights=lambda w: None,
+        filter_weights=_filter_weights,
+        is_special_instance_module=lambda _m: False,
+    )
+    model_loader.weight_mapper = mapper
+    t = torch.zeros(2, 2)
+    leftover = extension._load_expert_weights_direct(
+        {
+            "model.language_model.layers.3.mlp.experts.0.gate_proj.weight": t,
+            "model.language_model.layers.3.mlp.experts.0.up_proj.weight": t,
+            "model.language_model.layers.3.mlp.experts.0.down_proj.weight": t,
+        }
+    )
+    assert leftover == {}
+    owner.load_weights.assert_called_once_with(
+        weights=[{"0.w1.weight": t, "0.w3.weight": t, "0.w2.weight": t}],
+        allow_partial_loading=True,
     )
