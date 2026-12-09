@@ -14,7 +14,7 @@ Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient sync
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, colocation, and streaming dispatches are outside the supported scope.
+Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint
@@ -76,7 +76,7 @@ Training still accumulates the complete batch before one optimizer step.
 The Gemma4 E2B recipe above was also run for 50 steps at `max_lookahead_versions: 4` with both capacities at `5 × num_prompts_per_step`.
 The lag climbed one version per step and held at four from step five onward; mean `gen_kl_error` was 4.6e-4 and the median token-multiplier error 1.009, matching the lookahead-one nightly.
 This is a functional check, not a convergence study.
-Sampler warmup overrides and partial streaming dispatch remain unsupported for AutoModel SC.
+Sampler warmup overrides remain unsupported for AutoModel SC. For partial streaming dispatch, see the [AutoModel streaming guide](../guides/single-controller.md#automodel-streaming).
 
 ## Interfaces and ownership
 
@@ -109,7 +109,7 @@ At most one logical optimizer step can be open; the one-dispatch restriction is 
 | Operation | Preconditions | Work and ownership |
 | --- | --- | --- |
 | Begin | Idle, valid batch configuration | Snapshot router load counters; clear gradients; open state. |
-| Dispatch | Open, no attempted dispatch | Check every DP rank has GBS/DP rows; compute all backend microbatches; retain gradients and metrics. |
+| Dispatch | Open | Validate the local row count on every DP rank. Compute backend microbatches and retain gradients and metrics across dispatches. |
 | Finish | Dispatch completed | Clip, optimizer step, existing MoE gate-bias hook, scheduler step; return metrics; release step. |
 | Abort | Open or idle | Restore pre-step router load counters and discard gradients; no optimizer/scheduler update; idempotent. |
 
@@ -117,10 +117,9 @@ The MoE gate-bias update at finish and the router-load restore at abort are cove
 The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so they do not exercise these paths.
 
 Mark dispatch attempted before execution.
-A failure requires abort before a new step; a second dispatch cannot double-count gradients.
+A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
 In this stage the controller never aborts an open step, because no supported configuration closes a step short: abort is exercised only by unit tests, and a failed dispatch ends the run.
-DP row validation uses a collective minimum/maximum before forward collectives.
-It rejects short and oversized batches.
+DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive MBS-aligned rows on every DP rank without exceeding the remaining local step batch. Full-batch admission supplies the entire batch. Streaming can supply partial batches.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.
@@ -193,8 +192,7 @@ See [Checkpointing and Replay Recovery](../guides/single-controller.md#checkpoin
 
 ## Extension boundaries
 
-Later streaming work replaces the one-dispatch guard with accumulation accounting and defines cross-chunk normalization/FSDP synchronization.
-It retains the four public lifecycle methods and existing numerical primitives.
+Streaming accumulates partial dispatches and normalizes across the complete step before clipping and committing. Full-batch execution retains its one-dispatch constraint. Both modes use the same four lifecycle methods and existing numerical primitives.
 Lookahead and sampler selection remain controller concerns.
 Packing/dynamic batching need a distinct row-count/participation contract.
 Broader parallelism and model features receive capability-specific tests rather than dense-versus-MoE implementations.
