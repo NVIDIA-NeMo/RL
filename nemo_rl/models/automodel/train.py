@@ -106,27 +106,37 @@ def _squeeze_qwen35_packed_te_inputs(
 
 
 def configure_qwen35_packed_attention(model: nn.Module) -> None:
-    """Connect NeMo RL's packing metadata to AutoModel's native Qwen3.5-MoE."""
+    """Connect NeMo RL's packing metadata to AutoModel's native Qwen3.5."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
-    if model_type not in ("qwen3_5_moe", "qwen3_5_moe_text"):
+    if model_type not in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
         return
 
+    from nemo_automodel.components.models.qwen3_5.model import (
+        Qwen3_5ForCausalLM,
+        Qwen3_5ForConditionalGeneration,
+    )
     from nemo_automodel.components.models.qwen3_5_moe.model import (
         Qwen3_5MoeForCausalLM,
         Qwen3_5MoeForConditionalGeneration,
-        _Qwen3_5MoeAttention,
+    )
+    from nemo_automodel.components.models.qwen3_next.layers import (
+        Qwen3NextAttention,
     )
 
     if not isinstance(
-        model, (Qwen3_5MoeForCausalLM, Qwen3_5MoeForConditionalGeneration)
+        model,
+        (
+            Qwen3_5ForCausalLM,
+            Qwen3_5ForConditionalGeneration,
+            Qwen3_5MoeForCausalLM,
+            Qwen3_5MoeForConditionalGeneration,
+        ),
     ):
-        raise ValueError("Qwen3.5-MoE packing requires the native AutoModel model")
+        raise ValueError("Qwen3.5 packing requires the native AutoModel model")
     if model.backend.attn != "te" or model.backend.rope_fusion:
-        raise ValueError(
-            "Qwen3.5-MoE packing requires TE attention and rope_fusion=false"
-        )
+        raise ValueError("Qwen3.5 packing requires TE attention and rope_fusion=false")
     for attention in model.modules():
-        if isinstance(attention, _Qwen3_5MoeAttention):
+        if isinstance(attention, Qwen3NextAttention):
             attention.attn_module.register_forward_pre_hook(
                 _squeeze_qwen35_packed_te_inputs, with_kwargs=True
             )

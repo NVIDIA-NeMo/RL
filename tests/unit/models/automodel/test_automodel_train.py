@@ -69,17 +69,21 @@ def _prepare_cp1(
 
 @pytest.mark.automodel
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA and TE")
-def test_qwen35_moe_packing_preserves_document_boundaries():
+@pytest.mark.parametrize("model_kind", ["dense", "dense_conditional", "moe"])
+def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
     from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.qwen3_5.model import (
+        Qwen3_5ForCausalLM,
+        Qwen3_5ForConditionalGeneration,
+    )
     from nemo_automodel.components.models.qwen3_5_moe.model import Qwen3_5MoeForCausalLM
-    from transformers import Qwen3_5MoeTextConfig
+    from transformers import Qwen3_5Config, Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
-    config = Qwen3_5MoeTextConfig(
-        vocab_size=128,
+    vocab_size = 128
+    config_kwargs = dict(
+        vocab_size=vocab_size,
         hidden_size=128,
         intermediate_size=128,
-        moe_intermediate_size=64,
-        shared_expert_intermediate_size=64,
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
         num_attention_heads=2,
@@ -89,12 +93,34 @@ def test_qwen35_moe_packing_preserves_document_boundaries():
         linear_num_value_heads=2,
         linear_key_head_dim=32,
         linear_value_head_dim=32,
-        num_experts=4,
-        num_experts_per_tok=2,
-        router_aux_loss_coef=0.0,
         tie_word_embeddings=False,
         dtype=torch.bfloat16,
     )
+    if model_kind == "moe":
+        config = Qwen3_5MoeTextConfig(
+            **config_kwargs,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_experts=4,
+            num_experts_per_tok=2,
+            router_aux_loss_coef=0.0,
+        )
+        model_class = Qwen3_5MoeForCausalLM
+    elif model_kind == "dense_conditional":
+        config = Qwen3_5Config(
+            text_config=config_kwargs,
+            vision_config=dict(
+                depth=1,
+                hidden_size=64,
+                intermediate_size=128,
+                num_heads=4,
+                out_hidden_size=128,
+            ),
+        )
+        model_class = Qwen3_5ForConditionalGeneration
+    else:
+        config = Qwen3_5TextConfig(**config_kwargs)
+        model_class = Qwen3_5ForCausalLM
     backend = BackendConfig(
         attn="te",
         linear="torch",
@@ -106,13 +132,13 @@ def test_qwen35_moe_packing_preserves_document_boundaries():
     )
     torch.manual_seed(42)
     with torch.device("cuda"), torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-        model = Qwen3_5MoeForCausalLM.from_config(config, backend=backend).eval()
+        model = model_class.from_config(config, backend=backend).eval()
         for parameter in model.parameters():
             parameter.normal_(0, 0.02)
         configure_qwen35_packed_attention(model)
-        tokens = torch.randint(0, config.vocab_size, (1, 32))
+        tokens = torch.randint(0, vocab_size, (1, 32))
         changed_tokens = tokens.clone()
-        changed_tokens[:, :12] = (changed_tokens[:, :12] + 1) % config.vocab_size
+        changed_tokens[:, :12] = (changed_tokens[:, :12] + 1) % vocab_size
         lengths = torch.tensor([12, 14])
         position_ids = torch.cat((torch.arange(12), torch.arange(14), torch.zeros(6)))
         position_ids = position_ids.to(torch.long).unsqueeze(0)
