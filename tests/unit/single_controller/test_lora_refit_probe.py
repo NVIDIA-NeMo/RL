@@ -31,7 +31,7 @@ from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
 )
 from nemo_rl.utils.config import register_omegaconf_resolvers
-from tests.functional import _sc_lora_refit_probe as probe
+from tests.functional import _sc_lora_refit_probe_support as probe
 
 _PROBE_CONTROLLER_CLS = probe._RefitProbeController.__ray_metadata__.modified_class
 _BASE_CONTROLLER_CLS = SingleControllerActor.__ray_metadata__.modified_class
@@ -273,7 +273,7 @@ def test_sync_weights_skips_before_baseline_and_after_pass_and_rejects_inflight(
         asyncio.run(controller._sync_weights())
 
 
-def test_main_enforces_completion_signal_and_writes_result_file(
+def test_run_probe_enforces_completion_signal_and_writes_result_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     result_file = tmp_path / "probe_result.json"
@@ -294,7 +294,7 @@ def test_main_enforces_completion_signal_and_writes_result_file(
     monkeypatch.setattr(run_grpo_single_controller, "main", run_without_probe_flag)
 
     with pytest.raises(RuntimeError, match="without executing the LoRA refit probe"):
-        probe.main()
+        probe.run_probe()
     assert not result_file.exists()
 
     monkeypatch.setattr(
@@ -306,7 +306,7 @@ def test_main_enforces_completion_signal_and_writes_result_file(
             "lora_refit_probe_passed": True,
         },
     )
-    probe.main()
+    probe.run_probe()
     saved = json.loads(result_file.read_text(encoding="utf-8"))
     assert saved == {
         "train_steps": 1,
