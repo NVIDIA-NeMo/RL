@@ -18,7 +18,7 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step`.
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
 Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
@@ -51,6 +51,28 @@ uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.p
 ```
 
 See the [AutoModel full-batch design](../design-docs/automodel-single-controller-full-batch.md) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
+
+### AutoModel streaming
+
+Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
+The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
+Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
+The sampler aligns chunks to both training and logprob microbatches on every DP rank.
+For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
+Setup rejects a streaming floor that rounds up to the whole step.
+The sampler may return the entire step when it is already ready.
+`train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
+
+Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
+Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
+FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
+This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.
+
+Recovery from an interrupted streaming step restores the last committed checkpoint and its rollout metadata.
+
+Streaming is experimental.
+BF16 gradient differences require fixed-input qualification for each model and recipe.
+Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run reward curves do not replace that check.
 
 ### Mandatory settings
 
@@ -320,6 +342,19 @@ Gym leases are renewed throughout. Gym resumes as soon as the cut is captured, b
 
 Gym keeps a rollout it retired, or continued through a restore, refused by ID on every participant until the controller forgets it. Before each prepare, while Gym is idle, SC retires the episodes it dropped since the last snapshot and then forgets them, together with restored rollouts whose continued attempt has since sealed; RL never sends those rollout IDs again. A deployment that refuses the forget gets the retire again and then the forget. Forgetting is best effort: a deployment that still refuses keeps its rollouts queued for the next snapshot, since each costs one small entry, and the snapshot goes ahead.
 
+Some Gym servers keep part of a checkpoint outside it, such as a sandbox snapshot per session, which deleting a rollout snapshot leaves behind. After each rollout snapshot is published and older ones are pruned, and once more when the run ends, SC releases Gym: it names the Gym checkpoints that the published rollout snapshots still on disk use, and each server that reports `keeps_external_state` deletes what only other checkpoints used. Gym deletes in the background after SC releases its save lock, so a trainer checkpoint never waits for it; the next rollout snapshot waits for a release still running, and logs its duration as `gym_release_seconds`. Releasing is best effort: a release that fails, or that cannot read a snapshot's `gym_checkpoint.json`, is logged as a warning, and the next release deletes what it left. A snapshot whose `gym_checkpoint.json` reads but is not valid cannot be restored, so its Gym checkpoint is left out with a warning. Each Gym deployment records that state in its own Gym `checkpoint.state_dir`, which SC sets to `<checkpointing.checkpoint_dir>/gym_checkpoint_state/gym-instances/<shard>/replica-<n>`, so every run and its restarts have their own. Gym locks it with `flock` across nodes: on Lustre, the checkpoint directory's filesystem must be mounted with `-o flock`, not `localflock`. Rollout snapshots, and so `rollout_recovery.target_level` `turn` or `prefix`, do not support an `msc://` `checkpointing.checkpoint_dir` yet; SC rejects that config at startup.
+
+A run keeps the sandbox snapshots of every checkpoint still on disk when it ends, whether it finishes or crashes, so that a later run can resume from them. The sandbox service never expires them, and deleting the checkpoint directory does not delete them. Once you no longer need a run's checkpoints, delete its sandbox snapshots first, while the checkpoint directory still holds each deployment's `state_dir_id`. With OpenSandbox, run Gym's snapshot tool from an environment with NeMo Gym installed; leave out `--reap` to list the snapshots without deleting them:
+
+```bash
+for id_file in <checkpoint_dir>/gym_checkpoint_state/gym-instances/*/*/state_dir_id; do
+  python -m nemo_gym.sandbox.providers.opensandbox.snapshots \
+    --connection-config <opensandbox-connection.yaml> \
+    --name-prefix "ng-$(cat "$id_file")-" \
+    --reap
+done
+```
+
 `rollout_recovery.gym_prepare_timeout_s` (default 300 seconds) bounds how long Gym gets to park its in-flight steps; raise it for long agent or environment steps. Every other Gym control call keeps `token_capture.control_timeout_s`. A snapshot whose Gym cannot park in time, or is unavailable, is skipped and retried under the `max_consecutive_failures` budget. The stall watchdog keeps counting while Gym is parked, so setup requires `async_rl.stall_watchdog.stall_timeout_s` to exceed `gym_prepare_timeout_s + 2 * token_capture.control_timeout_s`; raise it together with the prepare timeout.
 
 Gym state is saved only in rollout snapshots. A trainer checkpoint never pauses Gym, so a slow or unavailable Gym cannot fail it. It wakes the snapshot loop, which captures Gym anchored to it as soon as the checkpoint is durable.
@@ -556,8 +591,9 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   A group in which no rollout carried media (an all-text prompt in a mixed dataset) is published with empty media rows in the partition's pinned pixel dtype and patch width, so its keys can share a train fetch with media keys.
   Compaction, mixed image/video conversations, native audio, video token pruning, static tiling (`image_num_patches`), other processor families, and `token_capture.defer_routed_experts_to_policy: true` are not supported.
 - Multi-Teacher On-Policy Distillation (MOPD) is supported for text-only NeMo Gym rollouts; multimodal/VLM MOPD is not yet supported. See [Multi-Teacher On-Policy Distillation](../about/algorithms/mopd.md#running-mopd).
+- Multi-reward native environments (for example `math_multi_reward`) are supported: the rollout payload carries one `reward/<name>` column per reward component, and `total_reward` is their sum.
 - Train backend: Megatron supports the configurations described in this guide.
-  AutoModel is limited to the [full-batch baseline](#automodel-full-batch-baseline); the streaming and broader sampler options elsewhere in this guide do not apply to AutoModel yet.
+  AutoModel supports the [full-batch baseline](#automodel-full-batch-baseline) and [streaming GRPO](#automodel-streaming).
 - Generation backend: vLLM, Megatron and SGLang generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](dynamo-generation.md).
   - Megatron: both non-colocated and colocated modes.

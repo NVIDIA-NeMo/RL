@@ -1712,6 +1712,20 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    async def checkpoint_release(
+        self,
+        checkpoint_id: str,
+        kept: tuple[str, ...],
+        *,
+        deadline_ts: float,
+    ) -> dict[str, str]:
+        """Delete external state, such as sandbox snapshots, no kept checkpoint uses."""
+        return await self._require_checkpoint_adapter().release(
+            checkpoint_id,
+            kept,
+            deadline_ts=deadline_ts,
+        )
+
     async def checkpoint_commit(
         self,
         checkpoint_id: str,
@@ -3406,11 +3420,14 @@ def _build_gym_actor_config(
     mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymConfig:
     """Turn one already-resolved Gym config mapping into a ``NemoGymConfig``.
 
     Shared by the unsharded path and by each shard, so every actor gets the
     same treatment of NeMo-RL-side keys regardless of how it was composed.
+    With ``turn_checkpointing_enabled``, a ``checkpoint_state_root`` gives this
+    instance its ``checkpoint.state_dir`` under it.
     """
     postprocess_cfg = NemoGymPostprocessConfig.model_validate(nemo_gym_dict)
     nemo_gym_dict = {
@@ -3509,6 +3526,11 @@ def _build_gym_actor_config(
             "lease_grace_seconds": 3.0
             * float(instance_token_capture.get("control_timeout_s") or 60.0),
         }
+        if checkpoint_state_root is not None:
+            # Required by Gym servers that checkpoint sandboxes.
+            nemo_gym_dict["checkpoint"]["state_dir"] = str(
+                checkpoint_instance.state_dir(checkpoint_state_root)
+            )
         # The copy above is shallow; keep the caller's policy_model untouched.
         nemo_gym_dict["policy_model"] = copy.deepcopy(
             nemo_gym_dict.get("policy_model", {})
@@ -3891,6 +3913,7 @@ def build_nemo_gym_actors(
     policy_api_key: Optional[str] = None,
     pg_ready_timeout: float = DEFAULT_SHARD_PG_READY_TIMEOUT_SECONDS,
     spinup_timeout: float = DEFAULT_SHARD_SPINUP_TIMEOUT_SECONDS,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
     """Create and spin up every NeMo-Gym actor this job needs.
 
@@ -3908,6 +3931,11 @@ def build_nemo_gym_actors(
         generation_prefix_cuts_enabled: Let Gym cut active model calls at a
             checkpoint so a restore resumes them from their decoded prefix.
             Requires ``turn_checkpointing_enabled``.
+        checkpoint_state_root: An absolute directory that belongs to this run
+            and its restarts. With ``turn_checkpointing_enabled``, each actor's
+            Gym servers record under it the external state their checkpoints
+            keep, such as sandbox snapshots, which Gym servers that checkpoint
+            sandboxes require.
 
     Returns:
         A :class:`NemoGymShardSet` whose actors are all running and validated.
@@ -3937,6 +3965,7 @@ def build_nemo_gym_actors(
             token_capture=token_capture,
             policy_api_key=policy_api_key,
             multi_harness=multi_harness,
+            checkpoint_state_root=checkpoint_state_root,
         )
 
     return _build_sharded_gym_actors(
@@ -3955,6 +3984,7 @@ def build_nemo_gym_actors(
         pg_ready_timeout=pg_ready_timeout,
         spinup_timeout=spinup_timeout,
         multi_harness=multi_harness,
+        checkpoint_state_root=checkpoint_state_root,
     )
 
 
@@ -3972,6 +4002,7 @@ def _build_single_gym_actor(
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
     multi_harness: MultiHarnessConfig | None = None,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
     """Start one actor and read its resolved taskset routes."""
     actor_config = _build_gym_actor_config(
@@ -3989,6 +4020,7 @@ def _build_single_gym_actor(
         mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
+        checkpoint_state_root=checkpoint_state_root,
     )
 
     actor_options: dict[str, Any] = {
@@ -4050,6 +4082,7 @@ def _build_sharded_gym_actors(
     pg_ready_timeout: float,
     spinup_timeout: float,
     multi_harness: MultiHarnessConfig | None = None,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
     instances = _shard_instances(plan)
 
@@ -4157,6 +4190,7 @@ def _build_sharded_gym_actors(
                     mask_sample_rule_fields=mask_sample_rule_fields,
                     token_capture=token_capture,
                     policy_api_key=policy_api_key,
+                    checkpoint_state_root=checkpoint_state_root,
                 )
             )
             shard_set.handles.setdefault(shard.name, []).append(actor)

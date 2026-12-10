@@ -17,6 +17,7 @@
 import asyncio
 import math
 from collections import defaultdict
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -697,15 +698,6 @@ def test_preserves_existing_grpo_normalization_and_leave_one_out(
     torch.testing.assert_close(data["advantages"], expected[[0, 0, 1, 1, 1, 2]])
 
 
-@pytest.mark.parametrize("filtering", [False, True])
-def test_overlong_filter_flag_is_respected_for_all_owner_segments(filtering):
-    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
-    data["truncated"][1] = True
-    ctrl = _controller(meta, data, grpo={"overlong_filtering": filtering})
-    asyncio.run(ctrl._advantage_stage(meta))
-    assert data["sample_mask"].tolist() == ([0, 0, 1] if filtering else [1, 1, 1])
-
-
 def test_agent_overrides_apply_to_whole_forest_owners():
     """grpo.agent_overrides on Forest owners: each group comes out as a run with
     its agent's settings run-wide, and a truncated segment drops its whole owner
@@ -945,11 +937,12 @@ def test_unsupported_forest_estimator_or_objective_is_rejected(grpo, loss):
     assert not ctrl._dp_client.puts
 
 
-def _ppo_controller(meta, data, **gae):
+def _ppo_controller(meta, data, *, masked_reward_policy="exclude", **gae):
     """The GRPO harness above, switched to PPO with per-row GAE."""
     ctrl = _controller(meta, data)
     config = PPOConfig(
         num_generations_per_prompt=ctrl._algo_cfg.num_generations_per_prompt,
+        masked_reward_policy=masked_reward_policy,
         adv_estimator=GAEConfig(gae_lambda=1.0, gae_gamma=1.0, **gae),
     )
     ctrl._algo_cfg = config
@@ -1037,6 +1030,35 @@ def test_forest_ppo_whitening_excludes_masked_rows_and_execution_padding() -> No
     )
     torch.testing.assert_close(data["advantages"], expected)
     assert data["advantages"][2:].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("mask_field", ["mask_sample", "sample_mask"])
+def test_ppo_masked_reward_policy_changes_whitening_not_loss(mask_field: str) -> None:
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
+    data = _with_values(data, seed=1)
+    data[mask_field][2] = True if mask_field == "mask_sample" else 0.0
+    data["token_mask"][-1] = torch.tensor([0.0, 1.0, 1.0])
+    inputs = data.clone()
+    results = {}
+    for policy in ("exclude", "include"):
+        current = inputs.clone()
+        ctrl = _ppo_controller(meta, current, masked_reward_policy=policy)
+        asyncio.run(ctrl._advantage_stage(meta))
+        results[policy] = current["advantages"].clone()
+        assert current["sample_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
+        assert current["advantages"][2:].count_nonzero() == 0
+    keep = torch.tensor([1.0, 1.0, 0.0, 0.0])
+    real = torch.tensor([1.0, 1.0, 1.0, 0.0]).unsqueeze(-1)
+    expected, _ = ctrl._advantage_estimator.compute_advantage(
+        prompt_ids=None,
+        rewards=inputs["total_reward"].float(),
+        mask=inputs["token_mask"] * real,
+        values=inputs["values"],
+    )
+    torch.testing.assert_close(
+        results["include"], expected * inputs["token_mask"] * keep.unsqueeze(-1)
+    )
+    assert not torch.allclose(results["include"], results["exclude"])
 
 
 def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
@@ -1266,3 +1288,70 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
     assert valid
     # Two prompt groups and two actors, yet one call over every row.
     assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
+
+
+def _with_failure_scope(ctrl, scope: str, *, uncontinued_roots: bool = False):
+    ctrl._advantage_stage_config = replace(
+        ctrl._advantage_stage_config,
+        owner_failure_scope=scope,
+        finalizer_masks_rows=scope == "row" or uncontinued_roots,
+    )
+    ctrl._advantage_computer = AdvantageComputer(
+        ctrl._dp_client,
+        config=ctrl._advantage_stage_config,
+        advantage_estimator=ctrl._advantage_estimator,
+    )
+    return ctrl
+
+
+@pytest.mark.parametrize("scope", ["owner", "row"])
+@pytest.mark.parametrize("filtering", [False, True])
+def test_overlong_filter_flag_is_respected_for_all_owner_segments(filtering, scope):
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    data["truncated"][1] = True
+    ctrl = _with_failure_scope(
+        _controller(meta, data, grpo={"overlong_filtering": filtering}), scope
+    )
+    asyncio.run(ctrl._advantage_stage(meta))
+    if not filtering:
+        expected = [1, 1, 1]
+    else:
+        expected = [1, 0, 1] if scope == "row" else [0, 0, 1]
+    assert data["sample_mask"].tolist() == expected
+
+
+@pytest.mark.parametrize("scope", ["owner", "row"])
+def test_finalizer_masked_rows_stay_masked_without_failing_their_owner(scope):
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    data["sample_mask"][1] = 0  # A retried root the finalizer masked.
+    ctrl = _with_failure_scope(_controller(meta, data), scope, uncontinued_roots=True)
+    asyncio.run(ctrl._advantage_stage(meta))
+    assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0]
+    expected = torch.tensor([-0.5, 0.0, 0.5])
+    torch.testing.assert_close(data["advantages"][:, 0], expected)
+
+
+@pytest.mark.parametrize("scope", ["owner", "row"])
+def test_row_scope_filters_logprob_errors_per_segment(scope):
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    data["prev_logprobs"] = torch.zeros(3, 3)
+    data["generation_logprobs"] = torch.zeros(3, 3)
+    data["generation_logprobs"][1, 2] = -5.0  # Only slot 0's second segment.
+    ctrl = _with_failure_scope(
+        _controller(
+            meta,
+            data,
+            grpo={"seq_logprob_error_threshold": 2.0},
+            policy_logprobs_required=True,
+        ),
+        scope,
+    )
+    asyncio.run(ctrl._advantage_stage(meta))
+    if scope == "row":
+        assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0]
+        torch.testing.assert_close(
+            data["advantages"][:, 0], torch.tensor([-0.5, 0.0, 0.5])
+        )
+    else:
+        assert data["sample_mask"].tolist() == [0.0, 0.0, 1.0]
+        torch.testing.assert_close(data["advantages"][:, 0], torch.zeros(3))
