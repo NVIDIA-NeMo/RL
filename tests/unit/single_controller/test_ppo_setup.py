@@ -1036,7 +1036,7 @@ class TestDynamicSamplingValidation:
             target="tests.unit.single_controller.test_sampler_interface:NoDropAccounting"
         )
 
-        with pytest.raises(TypeError, match="requires_single_weight_batch"):
+        with pytest.raises(TypeError, match="capabilities = SamplerCapabilities"):
             validate_single_controller_config(mc)
 
     def test_rejects_custom_fixed_weight_policy_before_cluster_allocation(self):
