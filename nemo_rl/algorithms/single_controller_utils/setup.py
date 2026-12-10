@@ -103,6 +103,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
+from nemo_rl.data.interfaces import CustomTrainingData
 from nemo_rl.data.multimodal_utils import (
     WIRE_MULTIMODAL_FIELDS,
     per_token_multimodal_schema,
@@ -187,21 +188,6 @@ from nemo_rl.utils.logger import should_log_nemo_gym_full_result_tables
 from nemo_rl.utils.path_utils import is_msc_path
 from nemo_rl.weight_sync import WeightSynchronizer, create_weight_synchronizer
 from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
-
-
-@dataclass
-class CustomTrainingData:
-    """Datasets and environments a custom entrypoint builds itself.
-
-    Passed to ``setup_single_controller`` in place of what it would otherwise
-    build from the config's ``data`` and ``env`` sections. Native rollout path
-    only: NeMo-Gym brings up its own environments.
-    """
-
-    train_dataset: Any
-    # Unused until SC runs validation; kept so a builder returns both splits.
-    val_dataset: Any
-    task_to_env: dict[str, EnvironmentInterface]
 
 
 @dataclass
@@ -1466,21 +1452,25 @@ def setup_single_controller(
             training run. With the ``no_op`` train backend no trainer is built:
             every node is an inference node, a ``NoOpTrainer`` bootstraps the
             data plane, and the refit is a ``NoOpWeightSynchronizer``.
-        training_data: Datasets and environments built by a custom entrypoint
-            (e.g. examples/run_grpo_sliding_puzzle_single_controller.py), used
-            instead of building them from ``data`` and ``env``. None for the
-            config-driven path.
+        training_data: Datasets and environments built in code, used instead
+            of building them from ``data`` and ``env``. When None and
+            ``data.custom_training_data_builder`` is set, setup calls that
+            function to build them (e.g. the sliding puzzle task).
 
     Returns:
         A tuple of (pre-built SC actor args, driver-side per-phase timings
         logged by the SC actor).
     """
     validate_single_controller_config(master_config)
-    if training_data is not None and should_use_nemo_gym(master_config):
+    training_data_builder = master_config.data.get("custom_training_data_builder")
+    if (training_data is not None or training_data_builder) and should_use_nemo_gym(
+        master_config
+    ):
         raise ValueError(
-            "Custom training data (setup_single_controller(training_data=...)) "
-            "needs the native rollout path; NeMo-Gym brings up its own "
-            "environments. Set env.should_use_nemo_gym=false."
+            "Custom training data (data.custom_training_data_builder or "
+            "setup_single_controller(training_data=...)) needs the native rollout "
+            "path; NeMo-Gym brings up its own environments. Set "
+            "env.should_use_nemo_gym=false."
         )
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
@@ -2075,6 +2065,13 @@ def setup_single_controller(
 
         _clamp_max_num_steps(master_config, train_dataloader)
         return train_dataset, val_dataset, train_env_handles, train_dataloader
+
+    if training_data is None and training_data_builder:
+        from hydra.utils import get_method
+
+        # Starts the task's environment actors, so it runs after every
+        # config check above.
+        training_data = get_method(training_data_builder)(master_config, tokenizer)
 
     # Loading a large dataset is minutes of single-threaded parsing on the driver,
     # and on the NeMo-Gym + vLLM + non-colocated path no worker build needs it:

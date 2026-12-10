@@ -14,7 +14,8 @@
 # limitations under the License.
 
 # SingleController sibling of grpo_multiturn.sh: multi-turn sliding puzzle GRPO
-# through a custom entrypoint that builds its own dataset and environment.
+# through the standard SC entrypoint, with the dataset and environment built in
+# code by data.custom_training_data_builder.
 # SC trains one optimizer step per rollout batch, so the global batch is the
 # full 2x4 rollout (set by the config) instead of the legacy 4.
 #
@@ -42,7 +43,8 @@ mkdir -p $EXP_DIR $LOG_DIR
 
 cd $PROJECT_ROOT
 uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-    $PROJECT_ROOT/examples/run_grpo_sliding_puzzle_single_controller.py \
+    $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+    --config examples/configs/grpo_sliding_puzzle_single_controller.yaml \
     policy.model_name=Qwen/Qwen2.5-0.5B-Instruct \
     cluster.gpus_per_node=2 \
     grpo.max_rollout_turns=5 \

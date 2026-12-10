@@ -14,15 +14,14 @@
 
 """Driver-side launch path shared by the SingleController entrypoints.
 
-``examples/run_grpo_single_controller.py`` (training),
-``examples/run_single_controller_simulator.py`` (simulator) and custom
-entrypoints such as ``examples/run_grpo_sliding_puzzle_single_controller.py``
-parse their own flags and hand over to :func:`run_single_controller`.
+``examples/run_grpo_single_controller.py`` (training) and
+``examples/run_single_controller_simulator.py`` (simulator) parse their own
+flags and hand over to :func:`run_single_controller`.
 """
 
 import pprint
 import sys
-from typing import Any, Callable, Optional, cast
+from typing import Any, Optional, cast
 
 import ray
 from omegaconf import OmegaConf
@@ -33,10 +32,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     is_ppo_run,
 )
-from nemo_rl.algorithms.single_controller_utils.setup import (
-    CustomTrainingData,
-    setup_single_controller,
-)
+from nemo_rl.algorithms.single_controller_utils.setup import setup_single_controller
 from nemo_rl.algorithms.single_controller_utils.simulator import (
     SimulatorConfig,
     apply_simulator_node_count,
@@ -225,9 +221,6 @@ def run_single_controller(
     overrides: list[str],
     *,
     simulator_config_path: Optional[str] = None,
-    build_training_data: Optional[
-        Callable[[MasterConfig, PreTrainedTokenizerBase], CustomTrainingData]
-    ] = None,
 ) -> None:
     """Load an SC recipe, bring up the SingleControllerActor and run it to completion.
 
@@ -236,10 +229,6 @@ def run_single_controller(
         overrides: Hydra-style overrides from the command line.
         simulator_config_path: The simulator YAML of a simulator run, whose
             trainer is a stand-in; None for a training run.
-        build_training_data: For a custom entrypoint, builds its own datasets and
-            environments from the loaded config and tokenizer. Called once Ray is
-            up, so it may start environment actors. None builds them from the
-            config's ``data`` and ``env`` sections.
     """
     # The training loop runs in SingleControllerActor, whose flush=True prints only
     # reach this driver: Ray forwards actor output here without flushing. When the
@@ -304,18 +293,9 @@ def run_single_controller(
             # No child spans here: parallel init runs in threads, which do not
             # carry the OTel context. The breakdown comes from the
             # rl.setup.duration metric.
-            training_data = None
-            if build_training_data is not None:
-                with setup_span("custom_training_data"):
-                    training_data = build_training_data(config, tokenizer)
-
             with setup_span("workers"):
                 actor_args, setup_timing_metrics = setup_single_controller(
-                    config,
-                    tokenizer,
-                    processor=processor,
-                    simulator=simulator,
-                    training_data=training_data,
+                    config, tokenizer, processor=processor, simulator=simulator
                 )
 
         placement = _controller_placement()

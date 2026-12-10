@@ -1,9 +1,9 @@
 # SingleController variant of grpo_sliding_puzzle.yaml: multi-turn GRPO on the
 # sliding puzzle game. Run with:
-# uv run examples/run_grpo_sliding_puzzle_single_controller.py --config examples/configs/grpo_sliding_puzzle_single_controller.yaml
+# uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_sliding_puzzle_single_controller.yaml
 #
-# The entrypoint builds the puzzle dataset and environment itself, so the
-# inherited data section is not used for training.
+# data.custom_training_data_builder builds the puzzle dataset and environment in
+# code, so the inherited dataset settings are not used for training.
 defaults: grpo_math_1B_automodel_single_controller.yaml
 
 grpo:
@@ -28,6 +28,9 @@ policy:
       max_model_len: ${policy.max_total_sequence_length}
 
 data:
+  # Function (master_config, tokenizer) -> CustomTrainingData that SC calls
+  # instead of building datasets and environments from data/env.
+  custom_training_data_builder: nemo_rl.environments.games.sliding_puzzle_data.build_puzzle_data
   add_system_prompt: false
   shuffle: false # disable dataloader shuffle, shuffle is handled within the dataset
 

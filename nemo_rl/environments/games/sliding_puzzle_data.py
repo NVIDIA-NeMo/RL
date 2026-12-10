@@ -16,18 +16,23 @@
 
 import itertools
 import random
-from typing import Any, Iterator, Mapping, cast
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 
 from torch.utils.data import IterableDataset
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
+from nemo_rl.data.interfaces import CustomTrainingData, DatumSpec, LLMMessageLogType
 from nemo_rl.environments.games.sliding_puzzle import (
     SlidingPuzzleConfig,
     SlidingPuzzleEnv,
     SlidingPuzzleGameLogic,
     SlidingPuzzleMetadata,
 )
+
+if TYPE_CHECKING:
+    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+
+TASK_NAME = "sliding_puzzle_game"
 
 
 def generate_puzzle_datum(
@@ -167,3 +172,29 @@ def setup_puzzle_data(
     val_task_to_env = task_to_env
 
     return training_dataset, validation_dataset, task_to_env, val_task_to_env
+
+
+def build_puzzle_data(
+    config: "MasterConfig", tokenizer: PreTrainedTokenizerBase
+) -> CustomTrainingData:
+    """Build the puzzle dataset and environment, sized as run_grpo_sliding_puzzle.py does.
+
+    SingleController calls this when the config sets
+    ``data.custom_training_data_builder`` to its dotted path.
+    """
+    ds_length = (
+        config.grpo.num_prompts_per_step
+        * config.grpo.num_generations_per_prompt
+        * config.grpo.max_num_steps
+    )
+    dataset, val_dataset, task_to_env, _ = setup_puzzle_data(
+        tokenizer=tokenizer,
+        env_cfg=config.env,
+        task_name=TASK_NAME,
+        length=ds_length,
+        val_length=config.grpo.max_val_samples,
+        add_system_prompt=config.data["add_system_prompt"],
+    )
+    return CustomTrainingData(
+        train_dataset=dataset, val_dataset=val_dataset, task_to_env=task_to_env
+    )
