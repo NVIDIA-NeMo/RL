@@ -1255,9 +1255,11 @@ def test_real_vllm_video_replacement_round_trips(dp, temporal_patch_size):
     tokens = replacement.full
     frames = torch.arange(48, dtype=torch.float32).reshape(4, 3, 2, 2)
     processor = object.__new__(NanoNemotronVLMultiModalProcessor)
+    # As vLLM 0.35's processor emits them: one pixel tensor per video.
     hf_inputs = BatchFeature(
         data={
-            "pixel_values_flat_video": frames,
+            "pixel_values_flat_video": [frames],
+            "video_frame_sizes": torch.tensor([[2, 2]]),
             "video_num_patches": torch.tensor([4]),
             "frames_indices": torch.tensor([[0, 3, 6, 9]]),
             "frame_duration_ms": torch.tensor([100]),
