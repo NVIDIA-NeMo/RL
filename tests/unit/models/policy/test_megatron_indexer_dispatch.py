@@ -63,6 +63,8 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
         is DSAIndexerLossAutoScaler.set_loss_scale
     }
     assert dsa_variants
+    # SSA providers can supply their own loss-scale hook outside the default dispatch.
+    indexer_variants = dsa_variants | {"ssa"}
 
     dp_group = object()
     monkeypatch.setattr(parallel_state, "get_data_parallel_group", lambda: dp_group)
@@ -76,7 +78,7 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
         # Stop at the optimizer boundary before any real Megatron collectives.
         raise ReachedGradientFinalization
 
-    for variant in sorted(variants):
+    for variant in sorted(variants | {"ssa"}):
         indexer = torch.nn.Parameter(torch.ones(4))
         indexer.main_grad = torch.ones_like(indexer)
         worker = object.__new__(MegatronPolicyWorkerImpl)
@@ -106,7 +108,7 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
 
         divisor = (
             8
-            if normalization == "group_token_mean" and variant in dsa_variants
+            if normalization == "group_token_mean" and variant in indexer_variants
             else policy_divisor
         )
         torch.testing.assert_close(
