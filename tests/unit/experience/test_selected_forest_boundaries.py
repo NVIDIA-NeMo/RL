@@ -1874,7 +1874,7 @@ def test_owner_reward_penalty_reaches_reinforce_pp_after_step_padding(
         select_fields=padded.fields,
     )
     grpo, loss = _forest_reinforce_pp_settings()
-    grpo.num_generations_per_prompt = len(owners)
+    grpo["num_generations_per_prompt"] = len(owners)
     ctrl = _controller(padded, data, grpo=grpo, loss=loss)
     _, valid = asyncio.run(ctrl._advantage_stage(padded))
     assert valid
