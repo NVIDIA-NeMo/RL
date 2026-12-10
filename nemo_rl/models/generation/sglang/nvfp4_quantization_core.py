@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 
+from nemo_rl.models.generation.sglang.mxfp8_quantization_core import strip_weight_suffix
 from nemo_rl.models.generation.sglang.quantization_utils import (
     HF_MOE_EXPERT_NAME_MARKERS,
 )
@@ -59,13 +60,6 @@ GATED_PAIR_FAMILIES = (
 )
 
 
-def strip_weight_suffix(weight_key: str) -> str:
-    """Remove the trailing ``.weight`` from an HF parameter name."""
-    if not weight_key.endswith(".weight"):
-        raise ValueError(f"Expected key ending with '.weight', got: {weight_key}")
-    return weight_key[: -len(".weight")]
-
-
 def is_nvfp4_quantization_config(config: dict[str, Any] | None) -> bool:
     """Return whether ``config`` describes the ModelOpt NVFP4 layout."""
     if not isinstance(config, dict):
@@ -74,16 +68,6 @@ def is_nvfp4_quantization_config(config: dict[str, Any] | None) -> bool:
         config.get("quant_algo") == "NVFP4"
         and config.get("group_size") == NVFP4_GROUP_SIZE
     )
-
-
-def is_bf16_source_checkpoint(config: dict[str, Any]) -> bool:
-    """Return whether an HF checkpoint contains ordinary high-precision weights."""
-    quantization_config = (
-        config.get("quantization_config", {}) if isinstance(config, dict) else {}
-    )
-    if not isinstance(quantization_config, dict) or not quantization_config:
-        return True
-    return quantization_config.get("quant_method") in (None, "", "bf16")
 
 
 def is_moe_expert_weight_name(name: str) -> bool:

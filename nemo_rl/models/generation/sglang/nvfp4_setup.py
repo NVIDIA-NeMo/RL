@@ -29,10 +29,13 @@ from typing import Any
 import torch
 
 from nemo_rl.models.generation.sglang.config import SglangQuantizationConfig
+from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+    is_bf16_source_checkpoint,
+    strip_weight_suffix,
+)
 from nemo_rl.models.generation.sglang.nvfp4_quantization_core import (
     NVFP4_GROUP_SIZE,
     NVFP4_QUANTIZATION_CONFIG,
-    is_bf16_source_checkpoint,
     is_moe_expert_weight_name,
     is_nvfp4_quantization_config,
     nvfp4_quantized_entries,
@@ -40,7 +43,6 @@ from nemo_rl.models.generation.sglang.nvfp4_quantization_core import (
     quantize_nvfp4_pair,
     should_quantize_nvfp4,
     split_gated_pair_name,
-    strip_weight_suffix,
 )
 from nemo_rl.models.generation.sglang.quantization_utils import (
     build_dynamic_skip_substrings,

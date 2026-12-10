@@ -35,6 +35,8 @@ from nemo_rl.models.generation.sglang.utils import patches
         patches._patch_sglang_non_gated_fp8_moe,
         patches._patch_sglang_mxfp8_moe_scale_layout,
         patches._patch_sglang_mxfp8_moe_hidden_size,
+        patches._patch_sglang_nvfp4_cutedsl_refit_padding,
+        patches._patch_sglang_nvfp4_cutedsl_refit_scales,
     ],
 )
 def test_upstream_anchor_drift_does_not_overwrite_files(tmp_path, monkeypatch, patcher):
@@ -279,6 +281,8 @@ def test_installed_sglang_patches_preserve_hidden_padding_during_refit(
         "srt/layers/quantization/fp8.py",
         "srt/layers/moe/moe_runner/flashinfer_trtllm.py",
         "srt/layers/moe/fused_moe_triton/layer.py",
+        "srt/layers/moe/moe_runner/flashinfer_cutedsl.py",
+        "srt/layers/quantization/modelopt_quant.py",
     )
     files = {}
     installed_sglang = distribution("sglang")
@@ -296,6 +300,8 @@ def test_installed_sglang_patches_preserve_hidden_padding_during_refit(
         patches._patch_sglang_non_gated_fp8_moe,
         patches._patch_sglang_mxfp8_moe_scale_layout,
         patches._patch_sglang_mxfp8_moe_hidden_size,
+        patches._patch_sglang_nvfp4_cutedsl_refit_padding,
+        patches._patch_sglang_nvfp4_cutedsl_refit_scales,
     )
     for patcher in patchers:
         patcher()
