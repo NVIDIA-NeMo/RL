@@ -63,7 +63,7 @@ dependencies = [
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   "nvidia-nvshmem-cu13>=3.6.5; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')", # for deep_ep build
   "swanlab",
   "pyzmq",
@@ -370,7 +370,7 @@ docs = [
   "sphinx-reredirects",        # Preserves URLs when documentation pages move
   "myst_parser",               # For our markdown docs
   "nvidia-sphinx-theme",       # Our NVIDIA theme
-  "gitpython>=3.1.45",         # To git-related information
+  "gitpython>=3.2.1",          # To git-related information
   "python-dotenv",             # For environment variable management
   "sphinxcontrib-mermaid",     # For Mermaid diagram support
   "swagger-plugin-for-sphinx", # For Swagger/OpenAPI documentation
@@ -565,7 +565,7 @@ override-dependencies = [
   # override would otherwise force an incompatible downgrade).
   "xgrammar>=0.2.1,<1.0.0",
   # Override dependencies to address CVEs
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   # Override langchain-core to address CVE GHSA-qh6h-p6c9-ff54 (path traversal in load_prompt)
   "langchain-core>=1.2.22",
   # Override outlines for Python 3.13 support
