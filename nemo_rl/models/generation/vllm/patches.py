@@ -724,6 +724,51 @@ def _patch_vllm_nano_vl_projector_loader(logger) -> None:
     logger.info("Patched Nano Nemotron VL projector parameter loading.")
 
 
+def _patch_vllm_generation_config_stop_set(logger) -> None:
+    """Make EOS ids from generation_config.json stop generation (vLLM #69815).
+
+    vLLM 0.35 freezes ``stop_token_ids`` into ``_stop_token_ids_set`` when a
+    SamplingParams is built, and the scheduler checks only that set.
+    ``update_from_generation_config`` adds the model's generation_config EOS ids
+    afterwards without refreshing it. NeMo RL starts vLLM with
+    ``skip_tokenizer_init``, so those ids are the only EOS vLLM knows: a model
+    whose chat turn ends with one (Moonlight's ``<|im_end|>``) never stops.
+    """
+    import sys
+
+    file_to_patch = _get_vllm_file("sampling_params.py")
+    old_snippet = "                    self.stop_token_ids = list(eos_ids)\n"
+    new_snippet = (
+        old_snippet
+        + "                    self._stop_token_ids_set = frozenset(self.stop_token_ids)\n"
+    )
+    with _locked_file_patch(file_to_patch) as (content, write_back):
+        if new_snippet not in content:
+            if content.count(old_snippet) != 1:
+                raise RuntimeError(
+                    "generation_config stop-set patch requires vLLM 0.35's "
+                    "SamplingParams.update_from_generation_config"
+                )
+            write_back(content.replace(old_snippet, new_snippet, 1))
+            logger.info("Patched SamplingParams to refresh its stop-token set.")
+
+    # Processes that imported vLLM before the file edit keep the old method.
+    module = sys.modules.get("vllm.sampling_params")
+    if module is None:
+        return
+    sampling_params_cls = module.SamplingParams
+    original = sampling_params_cls.update_from_generation_config
+    if getattr(original, "_nemo_rl_refreshes_stop_set", False):
+        return
+
+    def update_from_generation_config(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._stop_token_ids_set = frozenset(self.stop_token_ids or ())
+
+    update_from_generation_config._nemo_rl_refreshes_stop_set = True
+    sampling_params_cls.update_from_generation_config = update_from_generation_config
+
+
 def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
     """Restore the vLLM 0.24 decoder boundary for GLM DSA models.
 
@@ -1104,6 +1149,7 @@ def _apply_vllm_patches(
     _patch_vllm_llama_eagle3_own_lm_head(patch_logger)
     _patch_vllm_ray_executor_v2_tcpstore_port(patch_logger)
     _patch_vllm_shm_broadcast_bind_retry(patch_logger)
+    _patch_vllm_generation_config_stop_set(patch_logger)
     _patch_vllm_radio_layerscale_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)

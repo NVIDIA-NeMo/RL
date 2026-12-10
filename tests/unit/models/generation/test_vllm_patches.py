@@ -644,6 +644,36 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
             ast.parse(f.read(), filename=path)
 
 
+@pytest.mark.vllm
+def test_generation_config_eos_joins_the_stop_set(monkeypatch, tmp_path):
+    """An EOS id only in generation_config.json must stop generation.
+
+    The scheduler checks ``stop_token_ids_set``; without the patch, the ids
+    ``update_from_generation_config`` merges never reach it (vLLM #69815).
+    """
+    from vllm.sampling_params import SamplingParams
+
+    source = tmp_path / "sampling_params.py"
+    source.write_text(Path(patches._get_vllm_file("sampling_params.py")).read_text())
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+    # The patch also wraps the already-imported class; restore it afterwards.
+    monkeypatch.setattr(
+        SamplingParams,
+        "update_from_generation_config",
+        SamplingParams.update_from_generation_config,
+    )
+
+    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
+    patched = source.read_text()
+    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
+    assert source.read_text() == patched
+    ast.parse(patched)
+
+    params = SamplingParams(max_tokens=4, stop_token_ids=[3])
+    params.update_from_generation_config({"eos_token_id": [7, 9]}, None)
+    assert {3, 7, 9} <= params.stop_token_ids_set
+
+
 def _install_fake_vllm_modules(monkeypatch):
     vllm_module = types.ModuleType("vllm")
     logger_module = types.ModuleType("vllm.logger")
@@ -663,6 +693,7 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         "_patch_vllm_llama_eagle3_own_lm_head",
         "_patch_vllm_ray_executor_v2_tcpstore_port",
         "_patch_vllm_shm_broadcast_bind_retry",
+        "_patch_vllm_generation_config_stop_set",
         "_patch_vllm_radio_layerscale_loader",
         "_patch_vllm_radio_final_layernorm",
         "_patch_vllm_nano_vl_projector_loader",
