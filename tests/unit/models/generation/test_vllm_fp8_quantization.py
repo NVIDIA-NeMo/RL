@@ -1144,7 +1144,12 @@ def test_process_mxfp8_moe_initializes_kernel_once(
         weight_block_size=[32, 32],
         get_fused_moe_quant_config=make_quant_config,
     )
-    kernel = object()
+    kernel = types.SimpleNamespace(
+        fused_experts=types.SimpleNamespace(
+            process_weights_after_loading=lambda layer: None,
+            keep_constants=lambda layer: None,
+        )
+    )
     kernel_calls = []
     shuffle_calls = []
 
@@ -1302,7 +1307,12 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         intermediate_size=32 * tp_size,
         moe_parallel_config=types.SimpleNamespace(tp_size=tp_size),
     )
-    kernel = object()
+    kernel = types.SimpleNamespace(
+        fused_experts=types.SimpleNamespace(
+            process_weights_after_loading=lambda layer: None,
+            keep_constants=lambda layer: None,
+        )
+    )
     kernel_configs = []
     quant_method = types.SimpleNamespace(
         moe=moe_config,
@@ -2566,16 +2576,20 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
         converted[name] = torch.ones(target_shape, dtype=target_dtype)
     layer.w13_input_scale = None
     layer.w2_input_scale = None
-    monkeypatch.setattr(
-        vllm_fp8,
-        "convert_to_fp8_moe_kernel_format",
-        lambda **_kwargs: tuple(value.clone() for value in converted.values()),
-    )
+    import inspect
+
+    signature = inspect.signature(vllm_fp8.convert_to_fp8_moe_kernel_format)
+
+    def convert(**kwargs):
+        signature.bind(**kwargs)  # TypeError on any kwarg the installed vLLM lacks
+        return tuple(value.clone() for value in converted.values())
+
+    monkeypatch.setattr(vllm_fp8, "convert_to_fp8_moe_kernel_format", convert)
     kernel = object()
     quant_config = object()
     method = types.SimpleNamespace(
         weight_scale_name="weight_scale_inv",
-        fp8_backend=object(),
+        experts_cls=object(),
         moe_kernel=kernel,
         get_fused_moe_quant_config=lambda _layer: quant_config,
     )
@@ -2623,7 +2637,7 @@ def test_process_fp8_moe_rejects_non_dsv4_layout_change(
     layer.w13_input_scale = None
     layer.w2_input_scale = None
     method = types.SimpleNamespace(
-        weight_scale_name="weight_scale_inv", fp8_backend=object()
+        weight_scale_name="weight_scale_inv", experts_cls=object()
     )
 
     def convert(**_kwargs):
@@ -2676,7 +2690,7 @@ def test_process_fp8_moe_dsv4_shape_change_after_restore(fp8_module, monkeypatch
     )
     method = types.SimpleNamespace(
         weight_scale_name="weight_scale_inv",
-        fp8_backend=object(),
+        experts_cls=object(),
         moe_kernel=object(),
         get_fused_moe_quant_config=lambda _layer: object(),
     )
@@ -2714,7 +2728,11 @@ def test_deepseek_v4_two_refits_preserve_kernel_fp32_scale_references(
 
     def make_kernel(*, moe_quant_config, **_kwargs):
         kernel = types.SimpleNamespace(
-            fused_experts=types.SimpleNamespace(quant_config=moe_quant_config)
+            fused_experts=types.SimpleNamespace(
+                quant_config=moe_quant_config,
+                process_weights_after_loading=lambda layer: None,
+                keep_constants=lambda layer: None,
+            )
         )
         kernels.append(kernel)
         return kernel
