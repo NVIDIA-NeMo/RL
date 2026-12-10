@@ -13,14 +13,19 @@
 # limitations under the License.
 
 import asyncio
+import functools
+import importlib.metadata
 import json
 import os
 import time
+import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
+
+from packaging.version import Version
 
 if TYPE_CHECKING:
     import torch
@@ -29,6 +34,84 @@ if TYPE_CHECKING:
 # Keep this module free of NeMo RL imports, including lazy ones inside
 # functions: tools/external_gym_vllm/serve_vllm_on_ray.py loads it by path and
 # calls _apply_vllm_patches in serving containers that do not install NeMo RL.
+
+# PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
+# that was checked on this vLLM release.
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+
+
+class PackedCaptureLogprobs:
+    """Install packed histories for captured FINAL_ONLY requests, with or without top-k."""
+
+    def __init__(
+        self,
+        processor: Any,
+        is_captured: Callable[[], bool],
+        *,
+        history_factory: Callable[..., Any],
+    ) -> None:
+        installed = importlib.metadata.version("vllm")
+        if Version(installed).release[:2] != _PACKED_CAPTURE_VLLM_RELEASE:
+            expected = ".".join(map(str, _PACKED_CAPTURE_VLLM_RELEASE))
+            raise RuntimeError(
+                "packed_capture_logprobs replaces vLLM's private request state, "
+                f"checked on vLLM {expected}.x; vLLM {installed} is installed. "
+                "Re-check nemo_rl.models.generation.vllm.patches.PackedCaptureLogprobs."
+            )
+        # vLLM is optional outside the generation worker's environment.
+        from vllm.logprobs import FlatLogprobs, Logprob
+        from vllm.sampling_params import RequestOutputKind
+
+        self._processor = processor
+        self._original = processor.add_request
+        self._closed = False
+
+        @functools.wraps(self._original)
+        def add_request(request: Any, *args: Any, **kwargs: Any) -> Any:
+            result = self._original(request, *args, **kwargs)
+            if not is_captured():
+                return result
+            state = processor.request_states[request.request_id]
+            lp = state.logprobs_processor
+            if (
+                lp is None
+                or not isinstance(lp.logprobs, FlatLogprobs)
+                # -1 asks for every vocabulary entry; packing keeps fixed-width rows.
+                or lp.num_logprobs < 0
+                or lp.num_prompt_logprobs is not None
+                or state.output_kind != RequestOutputKind.FINAL_ONLY
+            ):
+                return result
+            if len(lp.logprobs):
+                raise RuntimeError("Install packed capture before the first token")
+            width = lp.num_logprobs + 1
+            history = history_factory(Logprob, width=width)
+            lp.logprobs = history
+            reference = weakref.ref(lp)
+
+            def update(lists: Any) -> None:
+                current = reference()
+                if current is None:
+                    raise RuntimeError("Captured logprob processor was released")
+                token_ids, values, ranks, _ = lists
+                before = len(history)
+                # vLLM pads every row to the step's widest top-k; native vLLM keeps
+                # the sampled token and this request's own top-k, the first columns.
+                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+                current.cumulative_logprob = history.cumulative_after(
+                    current.cumulative_logprob, start=before
+                )
+
+            lp._update_sample_logprobs = update
+            return result
+
+        self._wrapper = add_request
+        processor.add_request = add_request
+
+    def close(self) -> None:
+        if not self._closed and self._processor.add_request is self._wrapper:
+            self._processor.add_request = self._original
+        self._closed = True
 
 
 def _get_vllm_file(relative_path: str) -> str:
@@ -188,6 +271,9 @@ def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
     logger.info("Successfully patched llama_eagle3 lm_head ownership.")
 
 
+# RayExecutorV2 is also patched at runtime by nemo_rl/utils/vllm_nsight_plugin.py
+# (wraps _build_runtime_env; swaps the executor module's `ray` for per-worker GPU
+# metrics). Check both on a vLLM bump.
 def _patch_vllm_ray_executor_v2_tcpstore_port(logger) -> None:
     """Keep RayExecutorV2's TCPStore port out of the MessageQueue's scan range.
 
@@ -989,173 +1075,6 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
     logger.info("Successfully disabled decoder-level SP-MoE for GLM DSA models.")
 
 
-def _patch_vllm_moe_routed_experts_capture(logger, *, required: bool = False) -> bool:
-    """Fire the routed-experts capture hook on the monolithic fused-MoE path.
-
-    ``RoutedExpertsCapturer`` (used by router replay / R3) is driven by the
-    ``capture_fn`` that only fires inside ``BaseRouter._select_experts``. But
-    ``MoERunner._apply_quant_method`` calls ``select_experts`` only on the
-    *modular* kernel branch; *monolithic* kernels (e.g. the FlashInfer TRT-LLM
-    NVFP4-per-token fused MoE) compute top-k routing internally via
-    ``forward_monolithic`` and never call it. The capture buffer therefore
-    stays zero, and the returned ``routed_experts`` are all-zero -> Megatron's
-    router replay sees duplicate expert ids and dies with "Split sizes doesn't
-    match total dim 0" in the MoE all_to_all during get_logprobs.
-
-    This inserts an explicit ``select_experts`` call on the monolithic branch,
-    guarded by ``capture_fn is not None`` so it only runs during rollout when
-    routing capture is active (no cost otherwise).
-    """
-    try:
-        file_to_patch = _get_vllm_file(
-            "model_executor/layers/fused_moe/runner/moe_runner.py"
-        )
-    except RuntimeError:
-        message = "Could not locate moe_runner.py for routed-experts capture patch."
-        if required:
-            raise RuntimeError(message) from None
-        logger.warning(message)
-        return False
-
-    marker = "NeMo-RL patch (routed-experts capture for router replay)"
-    old_snippet = (
-        "        if self.routed_experts.quant_method.is_monolithic:\n"
-        "            # Monolithic kernels: pass router_logits to routed_experts\n"
-        "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
-        "            fused_out = self.routed_experts.forward_monolithic("
-    )
-    new_snippet = (
-        "        if self.routed_experts.quant_method.is_monolithic:\n"
-        "            # Monolithic kernels: pass router_logits to routed_experts\n"
-        "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
-        "            # NeMo-RL patch (routed-experts capture for router replay): "
-        "monolithic MoE kernels compute top-k routing\n"
-        "            # inside the fused kernel and never call router.select_experts,\n"
-        "            # so the RoutedExpertsCapturer hook never fires and returned\n"
-        "            # routes are all-zero. Fire it explicitly when capture is on.\n"
-        '            if getattr(self.router, "capture_fn", None) is not None:\n'
-        "                self.router.select_experts(\n"
-        "                    hidden_states=hidden_states,\n"
-        "                    router_logits=router_logits,\n"
-        "                    topk_indices_dtype=self._quant_method.topk_indices_dtype,\n"
-        "                    input_ids=input_ids,\n"
-        "                )\n"
-        "            fused_out = self.routed_experts.forward_monolithic("
-    )
-
-    with _locked_file_patch(file_to_patch) as (content, write_back):
-        if marker in content:
-            logger.info("MoE routed-experts capture patch already applied.")
-            return True
-        if old_snippet not in content:
-            message = (
-                "Could not apply MoE routed-experts capture patch: expected "
-                f"code snippet not found in {file_to_patch}. The vLLM version "
-                "may have changed."
-            )
-            if required:
-                raise RuntimeError(message)
-            logger.warning(message)
-            return False
-        content = content.replace(old_snippet, new_snippet, 1)
-        write_back(content)
-
-    logger.info("Successfully patched MoE routed-experts capture (monolithic path).")
-    return True
-
-
-def _patch_vllm_routed_experts_capture_router_fallback(
-    logger, *, required: bool = False
-) -> bool:
-    """Let monolithic MoE kernels without in-kernel capture use the router hook.
-
-    ``routed_experts_capturer.bind_routed_experts_capturer`` requires a
-    monolithic kernel to report ``supports_routing_replay_capture()`` and then
-    gives the layer a ``RoutedExpertsSink`` whose buffer the kernel fills with
-    ``routing_replay_out``; any other monolithic kernel is rejected with
-    ``ValueError``. NeMo-RL's NVFP4 per-token kernel is the one FlashInfer
-    launch that has not been validated with a replay buffer attached, so it
-    reports no in-kernel capture (see
-    ``nvfp4_pertoken.host_captured_experts_cls``). Such kernels fall back to
-    ``router.set_capture_fn`` — the hook that
-    ``_patch_vllm_moe_routed_experts_capture`` fires on the monolithic branch.
-    """
-    try:
-        file_to_patch = _get_vllm_file(
-            "model_executor/layers/fused_moe/routed_experts_capturer.py"
-        )
-    except RuntimeError:
-        message = (
-            "Could not locate routed_experts_capturer.py for the routed-experts "
-            "capture router-fallback patch."
-        )
-        if required:
-            raise RuntimeError(message) from None
-        logger.warning(message)
-        return False
-
-    marker = "NeMo-RL patch (router fallback for monolithic routed-experts capture)"
-    old_snippet = (
-        "            if not (\n"
-        "                isinstance(fused_experts, FusedMoEExpertsMonolithic)\n"
-        "                and fused_experts.supports_routing_replay_capture()\n"
-        "            ):\n"
-        "                raise ValueError(\n"
-        '                    "Routed-experts capture is not supported with monolithic "\n'
-        '                    f"MoE kernel {type(fused_experts).__name__}."\n'
-        "                )\n"
-        "            module.routed_experts.routing_sink = RoutedExpertsSink(\n"
-        "                fused_experts.moe_config, capture_fn\n"
-        "            )\n"
-        "            num_bound += 1\n"
-    )
-    new_snippet = (
-        "            # NeMo-RL patch (router fallback for monolithic routed-experts capture):\n"
-        "            # a monolithic kernel that does not capture routing itself is\n"
-        "            # captured through the router; NeMo-RL's moe_runner patch fires\n"
-        "            # router.select_experts on the monolithic branch when capture_fn is set.\n"
-        "            if (\n"
-        "                isinstance(fused_experts, FusedMoEExpertsMonolithic)\n"
-        "                and fused_experts.supports_routing_replay_capture()\n"
-        "            ):\n"
-        "                module.routed_experts.routing_sink = RoutedExpertsSink(\n"
-        "                    fused_experts.moe_config, capture_fn\n"
-        "                )\n"
-        "                num_bound += 1\n"
-        "            elif isinstance(module.router, BaseRouter):\n"
-        "                module.router.set_capture_fn(capture_fn)\n"
-        "                num_bound += 1\n"
-        "            else:\n"
-        "                raise ValueError(\n"
-        '                    "Routed-experts capture is not supported with monolithic "\n'
-        '                    f"MoE kernel {type(fused_experts).__name__}."\n'
-        "                )\n"
-    )
-
-    with _locked_file_patch(file_to_patch) as (content, write_back):
-        if marker in content:
-            logger.info("Routed-experts capture router-fallback patch already applied.")
-            return True
-        if old_snippet not in content:
-            message = (
-                "Could not apply the routed-experts capture router-fallback patch: "
-                f"expected code snippet not found in {file_to_patch}. The vLLM "
-                "version may have changed."
-            )
-            if required:
-                raise RuntimeError(message)
-            logger.warning(message)
-            return False
-        content = content.replace(old_snippet, new_snippet, 1)
-        write_back(content)
-
-    logger.info(
-        "Successfully patched routed-experts capture (router fallback for "
-        "monolithic kernels)."
-    )
-    return True
-
-
 _RADIO_INDEX_FILE = "model.safetensors.index.json"
 
 
@@ -1473,7 +1392,6 @@ def ensure_vllm_source_compat() -> None:
 def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
-    require_moe_routed_experts_capture: bool = False,
 ) -> None:
     # Import lazily so importing the worker module does not import vLLM.
     from vllm.logger import init_logger
@@ -1489,9 +1407,3 @@ def _apply_vllm_patches(
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
-    _patch_vllm_moe_routed_experts_capture(
-        patch_logger, required=require_moe_routed_experts_capture
-    )
-    _patch_vllm_routed_experts_capture_router_fallback(
-        patch_logger, required=require_moe_routed_experts_capture
-    )
