@@ -22,7 +22,9 @@ focusing on:
 - Loss/logprobs/topk post-processors
 """
 
+import warnings
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import MagicMock, patch
@@ -92,57 +94,6 @@ class TestModelForward:
 
         assert torch.equal(result, mock_output)
         mock_model.assert_called_once()
-
-    def test_model_forward_omits_unsupported_fp32_output_only(self):
-        """Models whose forward() omits fp32_output skip defer_fp32_logits without dropping required kwargs."""
-        from nemo_rl.models.megatron.train import model_forward
-
-        received: dict[str, Any] = {}
-
-        class _StrictForwardModel(torch.nn.Module):
-            def forward(
-                self,
-                input_ids,
-                position_ids,
-                attention_mask,
-                packed_seq_params=None,
-            ):
-                received["input_ids"] = input_ids
-                received["packed_seq_params"] = packed_seq_params
-                return torch.zeros(1, 3, 4)
-
-        mock_data_dict = MagicMock()
-        mock_data_dict.get_multimodal_dict.return_value = {}
-        model = _StrictForwardModel()
-
-        with patch(
-            "nemo_rl.models.megatron.train.get_model_config",
-            return_value=SimpleNamespace(sequence_parallel=False),
-        ):
-            with pytest.warns(UserWarning, match="does not accept 'fp32_output'"):
-                result = model_forward(
-                    model=model,
-                    data_dict=mock_data_dict,
-                    input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
-                    position_ids=torch.tensor([[0, 1, 2]]),
-                    attention_mask=torch.ones(1, 3),
-                    defer_fp32_logits=True,
-                )
-
-            assert result.shape == (1, 3, 4)
-            assert received["packed_seq_params"] is None
-
-            # Correctness-critical kwargs such as padding_mask must still fail loudly.
-            with pytest.raises(TypeError, match="padding_mask"):
-                model_forward(
-                    model=model,
-                    data_dict=mock_data_dict,
-                    input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
-                    position_ids=torch.tensor([[0, 1, 2]]),
-                    attention_mask=torch.ones(1, 3),
-                    padding_mask=torch.ones(1, 3, dtype=torch.bool),
-                    defer_fp32_logits=True,
-                )
 
     def test_model_forward_with_straggler_timer(self):
         """Test model_forward uses straggler_timer context manager when provided."""
@@ -379,7 +330,7 @@ class TestModelForward:
         assert result is padding_mask
 
     def test_model_forward_with_defer_fp32_logits(self):
-        """Test model_forward passes fp32_output when defer_fp32_logits is True."""
+        """Test model_forward passes fp32_output when accepted by the call chain and omits it otherwise."""
         from nemo_rl.models.megatron.train import model_forward
 
         mock_model = MagicMock()
@@ -387,9 +338,8 @@ class TestModelForward:
 
         mock_data_dict = MagicMock()
         mock_data_dict.get_multimodal_dict.return_value = {}
-
-        model_forward(
-            model=mock_model,
+        call_forward = partial(
+            model_forward,
             data_dict=mock_data_dict,
             input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
             position_ids=torch.tensor([[0, 1, 2]]),
@@ -397,8 +347,65 @@ class TestModelForward:
             defer_fp32_logits=True,
         )
 
-        call_kwargs = mock_model.call_args[1]
-        assert call_kwargs["fp32_output"] is False
+        call_forward(model=mock_model)
+        assert mock_model.call_args[1]["fp32_output"] is False
+
+        seen_fp32_output: list[bool] = []
+
+        class _StrictForwardModel(torch.nn.Module):
+            def forward(
+                self, input_ids, position_ids, attention_mask, packed_seq_params=None
+            ):
+                return torch.zeros(1, 3, 4)
+
+        class _Float16Wrapper(torch.nn.Module):
+            def __init__(self, module: torch.nn.Module):
+                super().__init__()
+                self.module = module
+
+            def forward(self, *inputs, fp32_output: bool = True, **kwargs):
+                seen_fp32_output.append(fp32_output)
+                return self.module(*inputs, **kwargs)
+
+        class _DDPWrapper(torch.nn.Module):
+            def __init__(self, module: torch.nn.Module):
+                super().__init__()
+                self.module = module
+
+            def forward(self, *inputs, **kwargs):
+                return self.module(*inputs, **kwargs)
+
+        # Wrapper chain with Float16Module consumes fp32_output even though the inner model omits it.
+        wrapped = _DDPWrapper(_Float16Wrapper(_StrictForwardModel()))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = call_forward(model=wrapped)
+        assert out.shape == (1, 3, 4)
+        assert seen_fp32_output == [False]
+        assert caught == []
+
+        # Without Float16Module (e.g. fp32), omit fp32_output with a once-only warning,
+        # while still raising on correctness-critical kwargs such as padding_mask.
+        unwrapped_ddp = _DDPWrapper(_StrictForwardModel())
+        with patch(
+            "nemo_rl.models.megatron.train.get_model_config",
+            return_value=SimpleNamespace(sequence_parallel=False),
+        ):
+            with pytest.warns(
+                UserWarning,
+                match=r"_StrictForwardModel\.forward\(\) does not accept 'fp32_output'",
+            ):
+                call_forward(model=unwrapped_ddp)
+            with warnings.catch_warnings(record=True) as second_caught:
+                warnings.simplefilter("always")
+                call_forward(model=unwrapped_ddp)
+            assert second_caught == []
+
+            with pytest.raises(TypeError, match="padding_mask"):
+                call_forward(
+                    model=unwrapped_ddp,
+                    padding_mask=torch.ones(1, 3, dtype=torch.bool),
+                )
 
     @pytest.mark.parametrize(
         ("model_slices_context_parallel_inputs", "keeps_position_ids"),
