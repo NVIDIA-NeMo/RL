@@ -539,6 +539,7 @@ async def _dynamo(
     capture = chat_engine._CaptureSource(
         ChatProcessorOptions(
             render_workers=1,
+            history_cache_max_entries=7,
             ray_address="",
             capture_file="",
             chat_settings_file=None,

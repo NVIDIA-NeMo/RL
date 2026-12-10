@@ -211,6 +211,7 @@ def _options(chat_settings_file: str | None = None) -> dict:
     """The chat processor config Dynamo hands the provider, as parsed JSON."""
     return ChatProcessorOptions(
         render_workers=3,
+        history_cache_max_entries=7,
         ray_address="10.0.0.1:6379",
         capture_file="/chat/capture.pkl",
         chat_settings_file=chat_settings_file,
@@ -654,3 +655,85 @@ def test_registration_keeps_render_workers_built_from_the_same_settings(
     assert len(pools) == (1 if kept else 2)
     ((built_spec, model_dir),) = pools[-1].built
     assert (built_spec["generation"], model_dir) == (generation, built_from)
+
+
+@pytest.mark.nemo_gym
+def test_capture_source_uses_the_frontends_configured_history_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Deferred: only this test needs the optional TQ dependencies.
+    import ray
+
+    from nemo_rl import data_plane
+    from nemo_rl.data_plane import tq_token_sink
+
+    reads: list[list[str]] = []
+
+    def fetch_prefix_chains(keys: list[str]) -> tq_token_sink.StagedPrefix:
+        reads.append(list(keys))
+        return tq_token_sink.StagedPrefix(expanded=[int(key) for key in keys])
+
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        data_plane, "build_data_plane_client", lambda *a, **kw: object()
+    )
+    monkeypatch.setattr(
+        tq_token_sink,
+        "TQTokenSource",
+        lambda *a, **kw: SimpleNamespace(fetch_prefix_chains=fetch_prefix_chains),
+    )
+    monkeypatch.setattr(
+        chat_engine,
+        "read_chat_capture",
+        lambda path: {
+            "data_plane": {},
+            "staging_partition": "staging",
+            "capture_media": False,
+        },
+    )
+    source = chat_engine._CaptureSource(ChatProcessorOptions(**_options()))
+    cache = source._connect()
+    for i in range(8):
+        assert cache.fetch([str(i)]) == [i]
+    reads.clear()
+    assert cache.fetch(["1"]) == [1]
+    assert reads == []
+    assert cache.fetch(["0"]) == [0]
+    assert reads == [["0"]]
+
+
+@pytest.mark.nemo_gym
+def test_capture_source_periodically_logs_history_stats(monkeypatch, caplog) -> None:
+    # Deferred: the TQ dependency is only needed by capture-specific tests.
+    from nemo_rl.data_plane.tq_token_sink import ChainPrefixCache, StagedPrefix
+
+    clock = [0.0]
+    monkeypatch.setattr(chat_engine.time, "monotonic", lambda: clock[0])
+    source = chat_engine._CaptureSource(ChatProcessorOptions(**_options()))
+
+    def fetch_prefix_chains(keys):
+        clock[0] += 0.25
+        return StagedPrefix(expanded=[1, 2])
+
+    cache = ChainPrefixCache(SimpleNamespace(fetch_prefix_chains=fetch_prefix_chains))
+    monkeypatch.setattr(source, "_connect", lambda: cache)
+    admission = SimpleNamespace(
+        mode="token_in", staging_chain=["private-key"], required_prefix_token_ids=[]
+    )
+    with caplog.at_level("INFO", logger=chat_engine.__name__):
+        assert source.resolve_prefix(admission) == [1, 2]
+        assert not any(
+            "history cache stats:" in record.message for record in caplog.records
+        )
+        clock[0] = 31.0
+        assert source.resolve_prefix(admission) == [1, 2]
+    message = next(
+        record.message
+        for record in caplog.records
+        if "history cache stats:" in record.message
+    )
+    stats = json.loads(message.split("stats: ", 1)[1])
+    assert (stats["hits"], stats["misses"], stats["full_hits"]) == (1, 1, 1)
+    assert stats["resolve_calls"] == 2
+    assert stats["resolve_seconds"] == pytest.approx(0.25)
+    assert "private-key" not in message

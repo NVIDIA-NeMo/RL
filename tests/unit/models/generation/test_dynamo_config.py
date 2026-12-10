@@ -154,6 +154,7 @@ def _frontend_argv(cfg: DynamoCfg) -> list[str]:
         dynamo_cfg=cfg,
         chat_options=ChatProcessorOptions(
             render_workers=cfg.frontend_args.render_workers,
+            history_cache_max_entries=cfg.frontend_args.history_cache_max_entries,
             ray_address="10.0.0.1:6379",
             capture_file="/chat/capture.pkl",
             chat_settings_file=None,

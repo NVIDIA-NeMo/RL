@@ -498,7 +498,11 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
     base_url = host.start(
         frontend_python="/venvs/vllm/bin/python",
         namespace="nemo-rl-test",
-        dynamo_cfg=DynamoCfg(frontend_args=DynamoFrontendArgs(render_workers=3)),
+        dynamo_cfg=DynamoCfg(
+            frontend_args=DynamoFrontendArgs(
+                render_workers=3, history_cache_max_entries=7
+            )
+        ),
         env={"DYN_NAMESPACE": "nemo-rl-test"},
         ray_address="10.0.0.1:6379",
         serves_chat=serves_chat,
@@ -518,8 +522,13 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
     chat_options = ChatProcessorOptions(
         **json.loads(command[command.index("--dyn-chat-processor-config") + 1])
     )
-    assert (chat_options.render_workers, chat_options.ray_address) == (
+    assert (
+        chat_options.render_workers,
+        chat_options.history_cache_max_entries,
+        chat_options.ray_address,
+    ) == (
         3,
+        7,
         "10.0.0.1:6379",
     )
     # NeMo-Gym's checkpoint generation cuts are a route on the same port.
@@ -643,6 +652,7 @@ def _instance(component: str, instance_id: str, namespace: str = "ns") -> dict:
 
 _CHAT_OPTIONS = ChatProcessorOptions(
     render_workers=8,
+    history_cache_max_entries=7,
     ray_address="10.0.0.1:6379",
     capture_file="/tmp/capture.pkl",
     chat_settings_file=None,
