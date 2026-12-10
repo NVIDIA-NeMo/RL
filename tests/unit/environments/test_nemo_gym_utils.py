@@ -3348,7 +3348,7 @@ def test_read_env_file_parses_without_a_shell(tmp_path):
     path = tmp_path / "secrets.env"
     path.write_text(
         "# judge\nA_URL=https://x/v1\nexport B_KEY='s3cr=t'\n\nC_MODEL=\"m\"\n"
-        "D_EMPTY=\nE_CMD=$(whoami)\n"
+        "D_EMPTY=\nE_CMD=$(whoami)\nF_NOTE=v # note\nG_HASH=a#b\n"
     )
     assert read_env_file(str(path)) == {
         "A_URL": "https://x/v1",
@@ -3357,12 +3357,30 @@ def test_read_env_file_parses_without_a_shell(tmp_path):
         "D_EMPTY": "",
         # Values are taken literally; nothing is expanded or executed.
         "E_CMD": "$(whoami)",
+        "F_NOTE": "v",
+        "G_HASH": "a#b",
     }
 
     for bad in ("not a pair\n", "1KEY=v\n", "A KEY=v\n"):
         path.write_text(bad)
         with pytest.raises(ValueError, match="not a KEY=VALUE line"):
             read_env_file(str(path))
+    for bad in ("K='abc\n", 'K="v" # note\n'):
+        path.write_text(bad)
+        with pytest.raises(ValueError, match="unclosed quote"):
+            read_env_file(str(path))
+
+
+def test_read_env_file_errors_name_the_line_not_its_content(tmp_path):
+    from nemo_rl.environments.nemo_gym import read_env_file
+
+    path = tmp_path / "secrets.env"
+    path.write_text("A_URL=https://x/v1\nJUDGE_KEY: sk-judge\n")
+    with pytest.raises(
+        ValueError, match=r"secrets\.env:2: not a KEY=VALUE line"
+    ) as exc:
+        read_env_file(str(path))
+    assert "sk-judge" not in str(exc.value)
 
 
 def test_gym_secrets_env_file_loads_into_the_actor_environment(tmp_path, monkeypatch):
@@ -3372,7 +3390,9 @@ def test_gym_secrets_env_file_loads_into_the_actor_environment(tmp_path, monkeyp
     )
 
     monkeypatch.delenv(NEMO_GYM_SECRETS_ENV_FILE_VAR, raising=False)
-    monkeypatch.delenv("NRL_TEST_JUDGE_KEY", raising=False)
+    # The loader sets this behind monkeypatch's back; seed it so teardown removes it.
+    monkeypatch.setenv("NRL_TEST_JUDGE_KEY", "")
+    monkeypatch.delenv("NRL_TEST_JUDGE_KEY")
     assert _load_gym_secrets_env_file() == []
     assert "NRL_TEST_JUDGE_KEY" not in os.environ
 
@@ -3385,3 +3405,9 @@ def test_gym_secrets_env_file_loads_into_the_actor_environment(tmp_path, monkeyp
     assert os.environ["NRL_TEST_JUDGE_KEY"] == "sk-test"
     assert os.environ["NRL_TEST_JUDGE_URL"] == "http://judge"
     monkeypatch.delenv("NRL_TEST_JUDGE_KEY")
+
+    # Names NeMo RL generates per job are refused, and nothing is loaded.
+    path.write_text("NRL_TEST_JUDGE_KEY=sk-test\nNEMO_RL_POLICY_API_KEY=stale\n")
+    with pytest.raises(ValueError, match="NEMO_RL_POLICY_API_KEY"):
+        _load_gym_secrets_env_file()
+    assert "NRL_TEST_JUDGE_KEY" not in os.environ

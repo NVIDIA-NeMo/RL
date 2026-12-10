@@ -2697,7 +2697,8 @@ def test_spinup_loads_gym_secrets_before_starting_gym_servers(tmp_path, monkeypa
     NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
 
     assert env_at_start == ["sk-judge"]
-    assert "sk-judge" not in str(started[-1])
+    # Gym must get the reference, not the value; each server resolves it itself.
+    assert started[-1]["judge"]["api_key"] == "${oc.env:NRL_TEST_JUDGE_KEY}"
 
 
 def _fake_gym_run_helper(monkeypatch, gym_mod, gym_cli, gym_rollout_collection):

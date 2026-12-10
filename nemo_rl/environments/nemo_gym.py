@@ -786,7 +786,7 @@ NEMO_GYM_SECRETS_ENV_FILE_VAR = "NEMO_GYM_SECRETS_ENV_FILE"
 def read_env_file(path: str) -> dict[str, str]:
     """Parse ``KEY=VALUE`` lines (optional ``export``, quotes, ``#`` comments) without a shell."""
     values: dict[str, str] = {}
-    for raw in Path(path).read_text().splitlines():
+    for lineno, raw in enumerate(Path(path).read_text().splitlines(), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -794,9 +794,18 @@ def read_env_file(path: str) -> dict[str, str]:
         key, sep, value = line.partition("=")
         key, value = key.strip(), value.strip()
         if not sep or not key.isidentifier():
-            raise ValueError(f"{path}: not a KEY=VALUE line: {key!r}")
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            # Name the line, never its text: a bad line in a secrets file is often a value.
+            raise ValueError(f"{path}:{lineno}: not a KEY=VALUE line")
+        if value[:1] in ("'", '"'):
+            # A quoted value must end with its own quote; anything after it is an error.
+            if len(value) < 2 or value[-1] != value[0]:
+                raise ValueError(
+                    f"{path}: {key}: unclosed quote or text after a quoted value"
+                )
             value = value[1:-1]
+        else:
+            # As in a shell, a `#` after a space starts a comment.
+            value = value.split(" #", 1)[0].rstrip()
         values[key] = value
     return values
 
@@ -816,6 +825,19 @@ def _load_gym_secrets_env_file() -> list[str]:
     if not secrets_file:
         return []
     secrets_env = read_env_file(secrets_file)
+    # NeMo RL generates these per job; a copy in the file would silently replace them.
+    reserved = sorted(
+        secrets_env.keys()
+        & {
+            _POLICY_API_KEY_ENV,
+            _TOKEN_CAPTURE_CONTROL_ENV,
+            NEMO_GYM_SECRETS_ENV_FILE_VAR,
+        }
+    )
+    if reserved:
+        raise ValueError(
+            f"{secrets_file} sets {', '.join(reserved)}, which NeMo RL sets itself"
+        )
     os.environ.update(secrets_env)
     return sorted(secrets_env)
 
