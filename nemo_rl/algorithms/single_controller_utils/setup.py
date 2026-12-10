@@ -1619,17 +1619,33 @@ def setup_single_controller(
                 UserWarning,
                 stacklevel=2,
             )
-    # Exit drain holds the time-guard checkpoint until the next step's batch is
-    # complete, so that batch reaches the next job through the replay-buffer
-    # checkpoint. Only in_order stamps the next batch as target_step ==
-    # trainer_version, which is the readiness the drain waits on. The checkpointing
-    # prerequisites are checked by CheckpointingConfig itself.
-    if master_config.checkpointing.exit_drain_max_s is not None and not isinstance(
+    exit_drain_max_s = master_config.checkpointing.exit_drain_max_s
+    # Only in_order stamps the next batch target_step == trainer_version, which the
+    # exit drain waits on. CheckpointingConfig checks the checkpointing prerequisites.
+    if exit_drain_max_s is not None and not isinstance(
         master_config.async_rl.sampler, InOrderSamplerConfig
     ):
         raise ValueError(
             "checkpointing.exit_drain_max_s requires async_rl.sampler.name="
             f"'in_order', got {master_config.async_rl.sampler.name!r}"
+        )
+    if exit_drain_max_s is not None and generation_config["colocated"]["enabled"]:
+        # A colocated engine is stood down for the save, so nothing completes in a hold.
+        raise ValueError(
+            "checkpointing.exit_drain_max_s requires "
+            "policy.generation.colocated.enabled=false"
+        )
+    stall_watchdog = master_config.async_rl.stall_watchdog
+    if (
+        exit_drain_max_s is not None
+        and stall_watchdog.stall_action == "abort"
+        and exit_drain_max_s >= stall_watchdog.stall_timeout_s
+    ):
+        # The watchdog keeps running during the hold, and its abort cancels the held save.
+        raise ValueError(
+            f"checkpointing.exit_drain_max_s ({exit_drain_max_s}) must be < "
+            f"async_rl.stall_watchdog.stall_timeout_s ({stall_watchdog.stall_timeout_s}) "
+            "when stall_action='abort'"
         )
 
     assert generation_config is not None, (

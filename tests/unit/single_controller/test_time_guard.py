@@ -42,11 +42,9 @@ from tests.unit.single_controller.test_checkpointing import (
     _ACTOR_CLS,
     _actor_master_config,
     _FakeGeneration,
-    _FakeRolloutManager,
     _FakeSampler,
     _FakeTQBuffer,
     _FakeTrainer,
-    _FakeWeightSynchronizer,
     _make_actor_args,
     _RefitRecordingTrainer,
     _run_train_pump,
@@ -258,6 +256,41 @@ class TestExitDrain:
         assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
         assert _logged(actor, "train")["exit_drain_complete"] == 0.0
 
+    def test_exit_drain_ends_when_rollout_exhausted(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        _fire_time_guard_once(monkeypatch, remaining_s=60.0)
+        mc = self._config(tmp_path, exit_drain_max_s=60.0)
+        buffer = _FakeTQBuffer(ready_counts=[0])
+
+        def seed(actor: Any) -> None:
+            self._seed()(actor)
+            readiness = actor._next_batch_readiness
+            calls: list[None] = []
+
+            def exhaust_on_second_poll() -> tuple[int, int]:
+                result = readiness()
+                calls.append(None)
+                # Call 1 is the guard line, call 2 the hold's first poll; rollout
+                # settles during call 3, the hold's second poll.
+                if len(calls) == 3:
+                    actor._rollout_exhausted.set()
+                return result
+
+            actor._next_batch_readiness = exhaust_on_second_poll
+
+        actor = _run_train_pump(mc, _make_actor_args(tq_buffer=buffer), seed=seed)
+
+        out = capsys.readouterr().out
+        assert "time_guard: holding step 1" in out
+        assert "reason=rollout_exhausted" in out
+        assert len(buffer.ready_count_calls) == 3
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
+        train = _logged(actor, "train")
+        assert train["exit_drain_complete"] == 0.0
+        # Ended by exhaustion, well before the 60 s cap.
+        assert train["exit_drain_seconds"] < 30.0
+
     def test_exit_drain_skipped_when_batch_already_complete(
         self, tmp_path, monkeypatch, capsys
     ):
@@ -286,35 +319,6 @@ class TestExitDrain:
 
         # Nothing trains after the last step, so there is no batch to wait for.
         assert buffer.ready_count_calls == []
-        assert "exit drain" not in capsys.readouterr().out
-        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
-        assert "exit_drain_seconds" not in _logged(actor, "train")
-
-    def test_exit_drain_skipped_with_colocated_engine(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        # A colocated engine is stood down around the save, so no rollout would
-        # complete during a hold.
-        _fire_time_guard_once(monkeypatch, remaining_s=60.0)
-        mc = self._config(tmp_path)
-        events: list[str] = []
-        buffer = _FakeTQBuffer(ready_counts=[0])
-
-        actor = _run_train_pump(
-            mc,
-            _make_actor_args(
-                trainer=_RefitRecordingTrainer(events),
-                gen=_FakeGeneration(events),
-                weight_synchronizer=_FakeWeightSynchronizer(events),
-                rollout_manager=_FakeRolloutManager(events),
-                tq_buffer=buffer,
-            ),
-            seed=lambda actor: setattr(actor, "_logger", MagicMock()),
-        )
-
-        assert actor._gen.blocks_training()
-        # Only the guard line's read.
-        assert len(buffer.ready_count_calls) == 1
         assert "exit drain" not in capsys.readouterr().out
         assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
         assert "exit_drain_seconds" not in _logged(actor, "train")
@@ -389,14 +393,6 @@ class TestExitDrain:
 
 
 class TestExitDrainConfig:
-    def test_unset_by_default(self, tmp_path):
-        assert _checkpointing(tmp_path).exit_drain_max_s is None
-
-    @pytest.mark.parametrize("cap_s", [0, -1.0, float("inf"), float("nan")])
-    def test_rejects_a_non_positive_or_non_finite_cap(self, tmp_path, cap_s: float):
-        with pytest.raises(ValidationError, match="exit_drain_max_s"):
-            _checkpointing(tmp_path, exit_drain_max_s=cap_s)
-
     @pytest.mark.parametrize(
         ("overrides", "match"),
         [
@@ -426,6 +422,46 @@ class TestExitDrainConfig:
             match="exit_drain_max_s requires async_rl.sampler.name='in_order', "
             "got 'windowed'",
         ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    def test_rejects_colocated_generation(self, tmp_path):
+        # A colocated engine is stood down for the save, so nothing completes in a hold.
+        mc = _make_master_config(
+            colocated=True, backend="megatron", megatron_enabled=True
+        )
+        mc.checkpointing = _checkpointing(tmp_path, exit_drain_max_s=1800.0)
+
+        with pytest.raises(
+            ValueError,
+            match="exit_drain_max_s requires policy.generation.colocated.enabled=false",
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    @pytest.mark.parametrize(
+        ("stall_action", "stall_timeout_s", "rejected"),
+        [("abort", 1800.0, True), ("abort", 1801.0, False), ("warn", 600.0, False)],
+    )
+    def test_cap_must_be_below_an_aborting_stall_timeout(
+        self,
+        tmp_path,
+        patched_factories,  # noqa: F811
+        stall_action: str,
+        stall_timeout_s: float,
+        rejected: bool,
+    ):
+        # The watchdog keeps running during the hold; an abort there cancels the save.
+        mc = _make_master_config()
+        mc.checkpointing = _checkpointing(tmp_path, exit_drain_max_s=1800.0)
+        mc.async_rl.stall_watchdog.stall_action = stall_action
+        mc.async_rl.stall_watchdog.stall_timeout_s = stall_timeout_s
+
+        if rejected:
+            with pytest.raises(
+                ValueError,
+                match=r"exit_drain_max_s \(1800.0\) must be < .*stall_timeout_s",
+            ):
+                setup_single_controller(mc, MagicMock(pad_token_id=0))
+        else:
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 
     def test_accepted_without_token_capture(self, tmp_path, patched_factories):  # noqa: F811

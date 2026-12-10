@@ -2852,7 +2852,7 @@ class SingleControllerActor:
         target = self._target_groups_for_step(target_step)
         return self._buffer.ready_count_for_target_step(target_step), target
 
-    async def _hold_save_for_next_batch(self) -> tuple[float, str, int, int]:
+    async def _hold_save_for_next_batch(self) -> tuple[float, str]:
         """Hold the time-guard checkpoint until the next step's batch is complete.
 
         Runs once the guard has fired and the just-finished step is about to be saved
@@ -2864,11 +2864,12 @@ class SingleControllerActor:
         it never will be), ``checkpointing.exit_drain_max_s`` elapses, or
         ``checkpoint_must_save_by`` is reached. It must never prevent the save, so an
         error ends the hold rather than propagating. Cancellation does propagate: a job
-        killed mid-hold resumes from the previous checkpoint, the bounded cost of
-        keeping this step in memory only for the length of the hold.
+        killed mid-hold, or a run ended mid-hold by a sibling task (generation fleet
+        exhausted, environment health abort), resumes from the previous checkpoint, the
+        bounded cost of keeping this step in memory only for the length of the hold.
 
         Returns:
-            (seconds held, reason the hold ended, ready groups, target groups).
+            (seconds held, reason the hold ended).
         """
         step = self._train_steps
         target_step = self._trainer_version
@@ -2920,7 +2921,7 @@ class SingleControllerActor:
             f"ready {ready}/{target}; saving step {step}",
             flush=True,
         )
-        return duration_s, reason, ready, target
+        return duration_s, reason
 
     def _streaming_selection_kwargs(self) -> dict[str, int]:
         """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
@@ -4126,20 +4127,15 @@ class SingleControllerActor:
                 )
                 step_metrics.update(reward_metrics)
 
-                # Exit drain: the guard fired, so this save is the job's last. Hold it
-                # until the next step's batch is complete, so the next job restores that
-                # batch from the replay-buffer checkpoint instead of regenerating it.
-                # Only with an engine that serves alongside training: a colocated
-                # engine is stood down around the save, so nothing would complete.
+                # The guard fired, so this save is the job's last: hold it until the next
+                # batch is complete, so the next job restores that batch whole.
                 if (
                     exit_drain_max_s is not None
                     and should_save_by_timeout
                     and will_save_checkpoint
                     and not is_last_step
-                    and not defer_refit_for_save
-                    and not self._gen.blocks_training()
                 ):
-                    drain_s, drain_reason, _, _ = await self._hold_save_for_next_batch()
+                    drain_s, drain_reason = await self._hold_save_for_next_batch()
                     exit_drain_seconds = drain_s
                     step_metrics["exit_drain_seconds"] = drain_s
                     step_metrics["exit_drain_complete"] = float(

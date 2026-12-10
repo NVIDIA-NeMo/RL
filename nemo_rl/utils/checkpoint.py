@@ -237,7 +237,8 @@ class CheckpointingConfig(BaseModel, extra="allow"):
             job restores that batch from the replay-buffer checkpoint instead of
             regenerating it. The hold also ends at the deadline itself. None
             disables it. Requires ``checkpoint_must_save_by``,
-            ``save_data_plane=true`` and the in_order sampler.
+            ``save_data_plane=true``, the in_order sampler and non-colocated
+            generation.
     """
 
     enabled: bool

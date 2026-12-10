@@ -272,8 +272,8 @@ checkpointing:
 ```
 
 - The hold ends at the first of: the batch is complete, rollout is exhausted, `exit_drain_max_s` elapses, or the `checkpoint_must_save_by` deadline itself is reached. The checkpoint is then saved in every case, including when reading the batch fails.
-- It runs only with generation that serves alongside training; a colocated engine is stood down for the save. It is skipped on the last step.
-- The held step lives only in memory: a job killed mid-hold resumes from the checkpoint before it.
+- It runs only with generation that serves alongside training: setup rejects it with `policy.generation.colocated.enabled: true`, because a colocated engine is stood down for the save. It is skipped on the last step.
+- The held step lives only in memory: a job killed mid-hold, or a run ended mid-hold by a generation fleet or environment health failure, resumes from the checkpoint before it. With `async_rl.stall_watchdog.stall_action: abort`, setup requires `exit_drain_max_s` below `stall_timeout_s`, so a stall during the hold cannot end the run before the save.
 - Requires `checkpointing.enabled: true`, `save_data_plane: true`, `checkpoint_must_save_by`, and the `in_order` sampler, which stamps the next batch with the step it trains.
 - The guard line gains `next_batch_ready=<ready>/<needed>`. The step logs `train/exit_drain_seconds` and `train/exit_drain_complete`, and `timing/train/exit_drain`; the hold is excluded from `timing/train/total_step_time`.
 
