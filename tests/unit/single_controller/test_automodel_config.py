@@ -113,20 +113,24 @@ def test_megatron_unchanged(config):
     _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
-def test_dynamic_full_batch_supported(config):
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_dynamic_batching_supported(config, streaming):
     config["policy"]["dynamic_batching"].update(
         enabled=True,
         train_mb_tokens=1024,
         logprob_mb_tokens=2048,
         sequence_length_round=64,
     )
+    if streaming:
+        config["async_rl"].update(
+            min_groups_for_streaming_train=1, max_groups_for_streaming_train=1
+        )
     validate_single_controller_config(MasterConfig(**config))
 
 
 @pytest.mark.parametrize(
     "path,value,error",
     [
-        ("async_rl.min_groups_for_streaming_train", 1, "with streaming"),
         ("policy.dynamic_batching.sequence_length_round", 0, "sequence_length_round"),
         ("policy.make_sequence_length_divisible_by", 3, "divisible"),
         ("policy.dynamic_batching.train_mb_tokens", 1, "train_mb_tokens"),
@@ -183,7 +187,11 @@ def test_streaming_aligns_whole_prompt_groups(
 
 
 @pytest.mark.parametrize("option,value", [("positive_example_nll_weight", 0.1)])
-def test_streaming_rejects_independent_loss_normalization(config, option, value):
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_streaming_rejects_independent_loss_normalization(
+    config, option, value, dynamic
+):
+    config["policy"]["dynamic_batching"]["enabled"] = dynamic
     config["async_rl"]["min_groups_for_streaming_train"] = 1
     config["loss_fn"][option] = value
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):

@@ -334,7 +334,12 @@ def test_dynamic_rejects_invalid_sizes(worker, gbs, mbs):
     assert worker._train_step_state is None
 
 
-def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monkeypatch):
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize("normalization", ["global_token_mean", "sequence_mean"])
+@pytest.mark.parametrize("masked_prefix", [False, True])
+def test_dynamic_partitions_preserve_gradients_and_optimizer_state(
+    worker, monkeypatch, streaming, normalization, masked_prefix
+):
     worker.dp_size = 1
     worker.cfg.update(
         sequence_packing={"enabled": False},
@@ -350,10 +355,10 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
     fail_later = False
     executed_shapes: list[tuple[int, int]] = []
 
-    def backward(*, data_iterator, global_valid_toks, **kwargs):
+    def backward(*, data_iterator, global_valid_toks, global_valid_seqs, **kwargs):
         results = []
-        for index, processed in enumerate(data_iterator):
-            if fail_later and index == 1:
+        for processed in data_iterator:
+            if fail_later and executed_shapes:
                 raise RuntimeError("later microbatch failed")
             rows, width = processed.processed_inputs.input_ids.shape
             executed_shapes.append((rows, width))
@@ -361,8 +366,17 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
             tokens = batch["input_ids"].float() / 12
             features = torch.stack((tokens, tokens.square()), dim=-1)
             predictions = worker.model(features).squeeze(-1)
-            mask = batch["token_mask"] * batch["sample_mask"][:, None]
-            loss = ((predictions - 0.5).square() * mask).sum() / global_valid_toks
+            token_losses = (predictions - 0.5).square() * batch["token_mask"]
+            if normalization == "global_token_mean":
+                loss = (
+                    token_losses.sum(dim=1) * batch["sample_mask"]
+                ).sum() / global_valid_toks
+            else:
+                loss = (
+                    token_losses.sum(dim=1)
+                    / batch["token_mask"].sum(dim=1).clamp_min(1)
+                    * batch["sample_mask"]
+                ).sum() / global_valid_seqs
             loss.backward()
             results.append(
                 (
@@ -383,8 +397,19 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
             (torch.arange(12)[None, :] < torch.tensor([3, 7, 11])[:, None])
             & (torch.arange(12)[None, :] > 0)
         ).float(),
-        sample_mask=torch.tensor([1.0, 0.0, 1.0]),
+        sample_mask=torch.tensor([0.0 if masked_prefix else 1.0, 0.0, 1.0]),
     )
+    gradients = []
+    original_clip = implementation.scale_grads_and_clip_grad_norm
+
+    def capture_gradient(*args, **kwargs):
+        gradients.append(worker.model.weight.grad.clone())
+        return original_clip(*args, **kwargs)
+
+    monkeypatch.setattr(
+        implementation, "scale_grads_and_clip_grad_norm", capture_gradient
+    )
+    loss_fn = ClippedPGLossFn(ClippedPGLossConfig(normalization=normalization))
     initial = deepcopy(worker.model.state_dict())
     initial_optimizer = deepcopy(worker.optimizer.state_dict())
     initial_scheduler = deepcopy(worker.scheduler.state_dict())
@@ -394,14 +419,23 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
         worker.optimizer.load_state_dict(initial_optimizer)
         worker.scheduler.load_state_dict(initial_scheduler)
         worker.cfg["dynamic_batching"]["enabled"] = dynamic
+        dispatches = (batch,)
         if dynamic:
-            batch.micro_batch_indices = [[[0, 2], [2, 3]]]
-            batch.micro_batch_lengths = [[8, 12]]
-        worker.begin_train_step(Mock(), gbs=3, mbs=2 if dynamic else 1)
+            if streaming:
+                dispatches = (batch.slice(0, 2), batch.slice(2, 3))
+                for dispatch, width in zip(dispatches, (8, 12), strict=True):
+                    dispatch.micro_batch_indices = [[[0, dispatch.size]]]
+                    dispatch.micro_batch_lengths = [[width]]
+            else:
+                batch.micro_batch_indices = [[[0, 2], [2, 3]]]
+                batch.micro_batch_lengths = [[8, 12]]
+        worker.begin_train_step(loss_fn, gbs=3, mbs=2 if dynamic else 1)
         if dynamic:
+            executed_shapes.clear()
             fail_later = True
             with pytest.raises(RuntimeError, match="later microbatch failed"):
-                worker.train_microbatch(batch)
+                for dispatch in dispatches:
+                    worker.train_microbatch(dispatch)
             assert worker.model.weight.grad is not None
             torch.testing.assert_close(worker.model.state_dict(), initial)
             assert not worker.optimizer.state
@@ -411,14 +445,16 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(worker, monke
             worker.abort_train_step()
             assert worker.model.weight.grad is None
             fail_later = False
-            worker.begin_train_step(Mock(), gbs=3, mbs=2)
+            worker.begin_train_step(loss_fn, gbs=3, mbs=2)
         executed_shapes.clear()
-        worker.train_microbatch(batch)
-        gradient = worker.model.weight.grad.clone()
+        for dispatch in dispatches:
+            worker.train_microbatch(dispatch)
+        torch.testing.assert_close(worker.model.state_dict(), initial)
+        assert worker.scheduler.last_epoch == 0
         metrics = worker.finish_train_step()
         results.append(
             (
-                gradient,
+                gradients[-1],
                 deepcopy(worker.model.state_dict()),
                 deepcopy(worker.optimizer.state_dict()),
                 metrics["global_loss"],

@@ -57,7 +57,7 @@ See the [AutoModel full-batch design](../design-docs/automodel-single-controller
 Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
 The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
 Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
-The sampler aligns chunks to both training and logprob microbatches on every DP rank.
+With static batching, the sampler aligns chunks to both training and logprob microbatches on every DP rank. With dynamic batching, chunks need only align to the DP split; each dispatch is independently divided into synchronized token-budget microbatches.
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
 Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
