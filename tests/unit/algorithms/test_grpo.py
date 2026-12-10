@@ -7407,6 +7407,37 @@ def test_grpo_advantage_estimator_skips_trivial_leave_one_out_normalization():
     assert torch.isfinite(result).all()
 
 
+@pytest.mark.parametrize("reward_value", [0.95, 0.1, 3.7])
+@pytest.mark.parametrize("group_size", [8, 16])
+@pytest.mark.parametrize("leave_one_out", [True, False])
+@pytest.mark.parametrize("normalize_rewards", [True, False])
+def test_grpo_advantage_estimator_uniform_group_advantage_is_exactly_zero(
+    reward_value, group_size, leave_one_out, normalize_rewards
+):
+    """A fully uniform reward group must return exactly zero advantages.
+
+    Regression test: with a leave-one-out baseline, the float32 baseline
+    matmul can land one ulp away from the reward for some rows (for
+    example 5.96e-08 at reward 0.95, group size 8), and the trivial-group
+    normalization skip left that residue in the returned advantages.
+    """
+    estimator_config = AdvEstimatorConfig.model_construct(
+        use_leave_one_out_baseline=leave_one_out,
+        normalize_rewards=normalize_rewards,
+    )
+    estimator = GRPOAdvantageEstimator(estimator_config, ClippedPGLossConfig())
+    prompt_ids = torch.zeros(group_size, 1, dtype=torch.long)
+    rewards = torch.full((group_size,), reward_value)
+
+    result = estimator.compute_advantage(
+        prompt_ids=prompt_ids,
+        rewards=rewards,
+        mask=torch.ones(group_size, 3),
+    )
+
+    assert torch.equal(result, torch.zeros(group_size, 3))
+
+
 def test_grpo_advantage_estimator_small_nonzero_std():
     """Test GRPOAdvantageEstimator with small but non-zero std values.
 
