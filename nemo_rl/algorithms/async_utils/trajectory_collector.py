@@ -309,12 +309,14 @@ class AsyncTrajectoryCollector:
         self._fatal_error_message: str | None = None
 
     def _calculate_target_weights(self, generation_weight_version: int) -> list[int]:
-        """Calculate target weight versions for given generation weight version.
+        """Return the look-ahead target versions for a generation weight version.
 
-        The list of versions returned enumerate the possible version a generation
-        server can target. These versions are looped over to see what training
-        step they can target. If all target versions are exhausted, this generation
-        server will remain idle until the next weight update.
+        Before the first refit this also includes the initial version itself.
+        ``_candidate_target_weights`` adds the current version's own target, for
+        the full set a generation server may fill. These versions are looped over
+        to see what training step they can target. If all target versions are
+        exhausted, this generation server stays idle until the next weight update
+        or worker release.
 
         Example:
         generation_weight_version = 10
@@ -339,16 +341,14 @@ class AsyncTrajectoryCollector:
         return [generation_weight_version + i for i in range(1, generation_lead + 1)]
 
     def _candidate_target_weights(self, generation_weight_version: int) -> list[int]:
-        """Targets this generation version may fill, short current target first.
+        """Return this version's own target first, then its look-ahead targets.
 
-        ``_calculate_target_weights`` only looks ahead, so a target that is
-        still short when the weights advance to it can never be completed: the
-        trainer waits for it and the collector only generates for later steps.
-        That happens when a target is gap-filled from a partial batch (e.g. a
-        frontier-aligned resume that regenerates abandoned ordinals) and the
-        refit lands before the rest of the target was reserved. Trajectories
-        generated at version T are valid for target T (age 0), so offer T
-        itself first; it is skipped whenever T is already full or consumed.
+        The trainer at version T waits for target T, but
+        ``_calculate_target_weights`` only looks ahead after the first refit,
+        so it leaves T out. A target still short when the weights reach it
+        (for example, a partial gap-fill right after a checkpoint resume)
+        would then never be filled. Trajectories generated at version T are
+        valid for target T (age 0). Callers skip T when it is full or consumed.
         """
         targets = self._calculate_target_weights(generation_weight_version)
         if generation_weight_version not in targets:
@@ -550,17 +550,19 @@ class AsyncTrajectoryCollector:
                     print("▶️ Refit completed, resuming collection")
 
                 # Check if generation limits require pausing collection
-                if self._should_pause_for_generation_limits() and self.running:
-                    self._generation_limit_cleared.clear()
-
+                # Clear first, so a wake that lands during the check is kept.
+                self._generation_limit_cleared.clear()
+                if not (self._should_pause_for_generation_limits() and self.running):
+                    self._generation_limit_cleared.set()
+                else:
                     # Only log warning once per weight version
                     if self._last_limit_warning_version != self.current_weight_version:
-                        target_weights = self._calculate_target_weights(
+                        target_weights = self._candidate_target_weights(
                             self.current_weight_version
                         )
                         print(
                             f"⏸️ Pausing collection: all target weights {target_weights} for weight version {self.current_weight_version} "
-                            f"already exist in buffer. Waiting for weight update..."
+                            f"already exist in buffer. Waiting for a weight update or a worker release..."
                         )
                         self._last_limit_warning_version = self.current_weight_version
 
@@ -1285,14 +1287,7 @@ class AsyncTrajectoryCollector:
         self._generation_limit_cleared.set()
 
     def _drain_thread(self, thread: _threading.Thread, deadline: float) -> None:
-        """Join *thread*, re-arming the pause events until it exits or time is up.
-
-        Re-armed every pass rather than set once, because the loop checks
-        ``running`` and *then* clears an event: a single set landing in that
-        window is swallowed by the clear, and the wait that follows it has
-        nothing left to release it -- the driver is on its way to ``ray.kill``,
-        so no refit or weight update is coming.
-        """
+        """Join *thread*, re-arming the pause events until it exits or time is up."""
         while self._may_still_run(thread):
             if time.monotonic() >= deadline:
                 return
@@ -1671,11 +1666,8 @@ class AsyncTrajectoryCollector:
             self._release_target(target_weight_version)
             with self._threads_lock:
                 self._inflight_threads.discard(_threading.current_thread())
-            # A worker that succeeds but leaves its target short (a gap-fill
-            # from a carried-over remainder, e.g. right after checkpoint
-            # resume) must also wake the loop: otherwise it stays parked in the
-            # generation-limit wait, which only set_weight_version() clears,
-            # while the trainer waits for that very target -> deadlock.
+            # A target left short needs another batch now; otherwise the loop stays
+            # paused until set_weight_version() while the trainer waits for it.
             if wake_generation_limits_after_cleanup or (
                 self.running and self._target_still_short(target_weight_version)
             ):
@@ -1691,9 +1683,14 @@ class AsyncTrajectoryCollector:
                     self._max_trajectory_age_steps,
                 )
             )
-        except Exception:
-            return False
-        return isinstance(needed, int) and needed > 0
+        except ray.exceptions.RayError as e:
+            # Wake on error: an extra wake only re-checks, a missed one hangs.
+            print(
+                f"⚠️ Could not check target {target_weight_version}; "
+                f"waking the collection loop: {e!r}"
+            )
+            return True
+        return needed > 0
 
     @staticmethod
     def _build_task_index_map(
