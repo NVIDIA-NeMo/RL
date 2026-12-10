@@ -41,7 +41,9 @@ grep -F -q \
 grep -q "\[fp4_cfg\] TE per-module precision recipe loaded" "$RUN_LOG"
 grep -q "\[fp4_cfg\] verified routed-expert NVFP4 coverage" "$RUN_LOG"
 grep -q "\[nvfp4_pertoken\] inventory: selected [1-9]" "$RUN_LOG"
-grep -F -q "Using 'FLASHINFER_TRTLLM' NvFp4 MoE backend" "$RUN_LOG"
+# vLLM 0.35 logs the chosen NVFP4 MoE backend only at debug level. The
+# per-token marker below proves FLASHINFER_TRTLLM: the per-token method
+# refuses every other backend.
 grep -q "ordinary linears remain BF16" "$RUN_LOG"
 grep -q "\[nvfp4_pertoken\] per-token NVFP4 activation scaling active" "$RUN_LOG"
 REFIT_COUNT=$(grep -F -c "[nvfp4_pertoken] refit: quantized" "$RUN_LOG" || true)
