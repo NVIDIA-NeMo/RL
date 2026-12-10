@@ -20,7 +20,6 @@ engine does between the render and the reply.
 
 import asyncio
 import json
-from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -41,7 +40,6 @@ from nemo_rl.models.generation.dynamo.managed_runtime import (  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.render_pool import (  # noqa: E402
     RenderedCall,
-    RenderPool,
 )
 from nemo_rl.models.generation.gym_call import (  # noqa: E402
     GYM_EXTRAS_ANNOTATION_PREFIX,
@@ -585,51 +583,23 @@ def test_render_workers_start_at_registration_only_where_chat_is_served(
     assert started == ([3] if exposes_chat else [])
 
 
-def test_every_render_worker_is_launched_before_the_import_thread_starts(
-    monkeypatch,
-) -> None:
-    class _Executor:
-        def __init__(self) -> None:
-            self.jobs: list[Future] = []
+def test_render_workers_start_after_the_calls_steps_are_imported(monkeypatch) -> None:
+    order: list[str] = []
 
-        def submit(self, fn, *args) -> Future:
-            # Where the real executor launches a worker process.
-            self.jobs.append(Future())
-            return self.jobs[-1]
+    class _Pool:
+        async def start(self) -> None:
+            order.append("workers start")
 
-        def shutdown(self, **kwargs) -> None:
-            pass
+    async def import_steps(func, /, *args) -> None:
+        order.append("import")
 
-    executor = _Executor()
-    launched_before_the_thread: list[int] = []
-    to_thread = asyncio.to_thread
+    monkeypatch.setattr(asyncio, "to_thread", import_steps)
 
-    def start_thread(func, /, *args):
-        launched_before_the_thread.append(len(executor.jobs))
-        return to_thread(func, *args)
-
-    monkeypatch.setattr(RenderPool, "_start", lambda self: executor)
-    monkeypatch.setattr(asyncio, "to_thread", start_thread)
-
-    async def start() -> None:
-        pool = RenderPool(workers=3)
-        pool.build({}, "/snapshots/model")
-        started = asyncio.ensure_future(chat_engine._start_chat_workers(pool))
-        async with asyncio.timeout(60):
-            while len(executor.jobs) < 3:
-                await asyncio.sleep(0)
-        for job in executor.jobs:
-            job.set_result(
-                {"turn_end_token_ids": [EOS], "max_model_len": 1, "build_seconds": 0.0}
-            )
-        await started
-        pool.shutdown()
-
-    asyncio.run(start())
+    asyncio.run(chat_engine._start_chat_workers(_Pool()))
 
     # A process launched while the import sets environment variables can get a
-    # corrupt environment, so the thread starts only once all three are launched.
-    assert launched_before_the_thread == [3]
+    # corrupt environment, so the workers start only once the import is done.
+    assert order == ["import", "workers start"]
 
 
 @pytest.mark.parametrize(

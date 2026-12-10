@@ -47,7 +47,7 @@ import uuid
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
-from typing import Any, Callable, Coroutine, Optional, TypedDict
+from typing import Any, Callable, Optional, TypedDict
 
 LOGGER = logging.getLogger(__name__)
 
@@ -482,24 +482,15 @@ class RenderPool:
                 self._executor = self._start()
             raise
 
-    def start(self) -> Coroutine[Any, Any, None]:
+    async def start(self) -> None:
         """Start every worker now: one job each, submitted while none is idle.
 
-        The worker processes are launched when this returns. Await the result
-        for the first to be ready, which takes :meth:`build`'s settings.
+        Returns when the first is ready, which takes :meth:`build`'s settings.
         """
-        loop = asyncio.get_running_loop()
-        # Eager tasks submit their jobs in this call, not when first scheduled.
-        jobs = [
-            asyncio.eager_task_factory(loop, self._submit(_info))
-            for _ in range(self._workers)
-        ]
-        return self._first_ready(jobs, time.monotonic())
-
-    async def _first_ready(
-        self, jobs: list[asyncio.Task[dict[str, Any]]], started: float
-    ) -> None:
-        infos = await asyncio.gather(*jobs)
+        started = time.monotonic()
+        infos = await asyncio.gather(
+            *(self._submit(_info) for _ in range(self._workers))
+        )
         self._info = infos[0]
         ready = time.monotonic()
         assert self._built_at is not None
