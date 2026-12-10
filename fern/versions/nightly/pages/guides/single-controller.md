@@ -522,7 +522,7 @@ With data-plane checkpointing, completed groups retain their queue order, select
 
 AutoModel supports dynamic sampling with full-batch or streaming dispatch. The [DAPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml) uses `in_order`, disaggregated async vLLM, TP=CP=PP=1 and fixed microbatches.
 Set `loss_fn.positive_example_nll_weight` and MoE auxiliary-loss coefficients to zero.
-Each prompt group must shard evenly across policy DP and train and logprob microbatches. At data exhaustion, a short step that meets the training threshold uses the actual valid counts for normalization.
+The sampler aligns each dispatch to the actual policy data-parallel size and the train and active logprob microbatch sizes. Several prompt groups can satisfy this requirement together. At data exhaustion, a short step that meets the training threshold uses the actual valid counts for normalization.
 
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](/guides/dapo). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
 

@@ -2201,30 +2201,6 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
     return group_multiple
 
 
-def validate_automodel_dapo_layout(master_config: MasterConfig, policy_dp: int) -> None:
-    """Require every DAPO prompt group, including exhausted tails, to shard evenly.
-
-    Args:
-        master_config: Validated SingleController configuration.
-        policy_dp: Actual policy data-parallel size from sharding annotations.
-    """
-    automodel = master_config.policy.get("automodel_cfg")
-    if not automodel or not automodel["enabled"] or is_ppo_run(master_config):
-        return
-    grpo = master_config.grpo
-    if not grpo.use_dynamic_sampling:
-        return
-    alignment = sample_multiple(master_config.policy, policy_dp)
-    if grpo.num_generations_per_prompt % alignment:
-        raise ValueError(
-            "AutoModel DAPO requires grpo.num_generations_per_prompt "
-            f"({grpo.num_generations_per_prompt}) divisible by sample_multiple "
-            f"({alignment}, actual policy DP={policy_dp}) so every complete "
-            "prompt-group tail shards into train/logprob microbatches. "
-            "Increase generations per prompt or reduce DP/microbatch sizes."
-        )
-
-
 def validate_automodel_grpo_chunk_alignment(
     master_config: MasterConfig, policy_dp: int
 ) -> None:
