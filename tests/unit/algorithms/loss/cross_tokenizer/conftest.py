@@ -40,7 +40,7 @@ SYNTH_TOP_K = 2
 
 @pytest.fixture(autouse=True)
 def _reset_projection_caches():
-    """Clear x_token projection caches between tests so fixture paths don't collide."""
+    """Clear projection caches between tests so fixture paths don't collide."""
     _SPARSE_PROJECTION_CACHE.clear()
     _TOPK_PROJECTION_CACHE.clear()
     yield
