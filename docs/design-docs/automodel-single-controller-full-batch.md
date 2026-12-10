@@ -7,14 +7,14 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](../guides/single-controller.md) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1, fixed or full-batch dynamic microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1, fixed or dynamic microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Full-batch AutoModel SC dynamic batching uses synchronized token-budget microbatches. Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint
@@ -120,7 +120,7 @@ The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so 
 Mark dispatch attempted before execution.
 A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
 In this stage the controller never aborts an open step, because no supported configuration closes a step short: abort is exercised only by unit tests, and a failed dispatch ends the run.
-DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch; static batching additionally requires MBS alignment. Full-batch admission supplies the entire batch. Static streaming can supply partial batches.
+DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch; static batching additionally requires MBS alignment. Full-batch admission supplies the entire batch. Streaming can supply partial batches.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.
@@ -179,7 +179,7 @@ The Qwen3.5 HybridEP recipe sets `make_sequence_length_divisible_by: 64`.
 This provides aligned input shapes for HybridEP's default 64-token chunks: its combine kernel requires the configured per-rank token capacity to be a multiple of the chunk size.
 For a longest sequence of 2336, the padded target is 2368.
 TQ honors the configured alignment; it does not infer the dispatcher's requirements or change its chunk size.
-The generic TQ calculation also handles dynamic-rounding constraints; full-batch AutoModel SC requires that rounding satisfy the model's configured alignment.
+The generic TQ calculation also handles dynamic-rounding constraints; AutoModel SC requires that rounding satisfy the model's configured alignment.
 
 ## Checkpoint and recovery boundary
 
@@ -195,7 +195,7 @@ See [Checkpointing and Replay Recovery](../guides/single-controller.md#checkpoin
 
 Streaming accumulates partial dispatches and normalizes across the complete step before clipping and committing. Full-batch execution retains its one-dispatch constraint. Both modes use the same four lifecycle methods and existing numerical primitives.
 Lookahead and sampler selection remain controller concerns.
-Dynamic batching requires equal positive rows across DP ranks and a shared token-budget schedule. Packing requires separate qualification.
+Dynamic batching requires equal positive rows across DP ranks and a shared token-budget schedule per dispatch. Packing requires separate qualification.
 Broader parallelism and model features receive capability-specific tests rather than dense-versus-MoE implementations.
 
 ## Matched training curves
