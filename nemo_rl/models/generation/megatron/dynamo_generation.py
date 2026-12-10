@@ -47,9 +47,11 @@ from nemo_rl.experience.failures import GenerationUnavailable
 from nemo_rl.models.generation.disagg_layout import ROLES, Role
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.dynamo.managed_runtime import (
+    RUNTIME_DATA_KEY,
     ManagedDynamoRuntime,
     wait_for_engine_registrations,
 )
+from nemo_rl.models.generation.dynamo.megatron.chat_backend import megatron_chat_spec
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationInterface,
@@ -75,6 +77,8 @@ if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+    from nemo_rl.data.captured_media import MediaColumnSpec
+    from nemo_rl.data_plane.interfaces import DataPlaneConfig
     from nemo_rl.distributed.worker_groups import RayWorkerGroup
     from nemo_rl.models.policy.lm_policy import Policy
     from nemo_rl.weight_sync.membership import RefitMembership
@@ -406,6 +410,13 @@ class MegatronDynamoEngineHandle:
     def set_rollout_weight_version(self, version: int) -> list[ray.ObjectRef]:
         return self._all("set_rollout_weight_version", version=version)
 
+    def setup_token_capture(
+        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+    ) -> list[ray.ObjectRef]:
+        return self._all(
+            "setup_token_capture", dp_cfg=dp_cfg, staging_partition=staging_partition
+        )
+
     def liveness_ref(self) -> ray.ObjectRef:
         return self.leader.is_alive.remote()
 
@@ -463,17 +474,20 @@ class MegatronDynamoGeneration(GenerationInterface):
         """Reject what prefill/decode engines behind the Dynamo frontend cannot serve."""
         MegatronGeneration.validate_settings(master_config)
         policy_config = master_config.policy
-        # The raw flag, checked first: should_use_nemo_gym() asserts on
-        # expose_http_server, which this mode never sets.
-        if master_config.env.get("should_use_nemo_gym"):
-            # Gym needs a server URL before generation is built; the frontend's
-            # is known only once the runtime is up.
-            raise NotImplementedError(
-                "NeMo-Gym rollouts are not yet served through the Dynamo frontend "
-                "with policy.generation.dynamo=true; set env.should_use_nemo_gym="
-                "false or leave policy.generation.dynamo false."
-            )
         validate_megatron_dynamo_generation(policy_config["generation"])
+        if (
+            master_config.env.get("should_use_nemo_gym")
+            and not (
+                policy_config["generation"]["mcore_generation_config"][
+                    "expose_http_server"
+                ]
+            )
+        ):
+            raise ValueError(
+                "env.should_use_nemo_gym=true with policy.generation.dynamo=true "
+                "needs mcore_generation_config.expose_http_server=true: the "
+                "Dynamo frontend serves NeMo-Gym's chat calls only when it is set."
+            )
         if policy_config["generation"].get("ignore_eos"):
             raise ValueError(
                 "policy.generation.ignore_eos must be false with "
@@ -533,9 +547,10 @@ class MegatronDynamoGeneration(GenerationInterface):
         takes. Its placement groups stay unmaterialized, or the engines' GPUs
         would be booked twice.
         ``policy`` (colocation) and ``processor`` (VLM prompts) are refused;
-        ``name_prefix``, ``skip_weight_load`` and ``reserved_http_server_ports``
-        do not apply, since every engine is built with ``skip_weight_load=True``
-        and serves no HTTP server of its own.
+        ``name_prefix`` and ``skip_weight_load`` do not apply, since every engine
+        is built with ``skip_weight_load=True``. NeMo-Gym calls the frontend
+        (:attr:`client_base_urls`), whose chat engine renders each call for the
+        engines.
 
         Args:
             config: PolicyConfig for the Megatron model.
@@ -545,7 +560,7 @@ class MegatronDynamoGeneration(GenerationInterface):
             name_prefix: Unused; each engine names its own worker group.
             processor: Must be None; the frontend serves text prompts only.
             skip_weight_load: Unused; every engine defers its weights to the refit.
-            reserved_http_server_ports: Unused; the engines expose no HTTP server.
+            reserved_http_server_ports: Must be None; no engine serves HTTP.
 
         Raises:
             ValueError: On an engine wider than a node that is not a whole
@@ -563,13 +578,18 @@ class MegatronDynamoGeneration(GenerationInterface):
             raise NotImplementedError(
                 "Megatron engines behind Dynamo serve text prompts only."
             )
+        if reserved_http_server_ports is not None:
+            raise ValueError(
+                "Megatron engines behind Dynamo serve no HTTP server of their own; "
+                "NeMo-Gym calls the Dynamo frontend (client_base_urls)."
+            )
         assert cluster is not None, "Megatron engines behind Dynamo need a cluster."
         # The state the weight synchronizer and setup read off a generation object.
         self._policy_config = config
         # validate_megatron_dynamo_generation below checks it is a Megatron one.
         self.cfg = cast(MCoreGenerationConfig, config["generation"])
         self._dynamo_cfg = dynamo_cfg(self.cfg)
-        # The frontend URL once the engines serve; the engines expose no HTTP server.
+        # No engine serves HTTP: NeMo-Gym calls the frontend (client_base_urls).
         self.dp_openai_server_base_urls: list[Optional[str]] = []
         # Installed by setup via create_weight_synchronizer.
         self.weight_synchronizer: Optional[WeightSynchronizer] = None
@@ -610,22 +630,31 @@ class MegatronDynamoGeneration(GenerationInterface):
                 # same release as every engine.
                 frontend_python=self.engine_python(),
                 ray_address=ray.get_runtime_context().gcs_address,
-                # NeMo-Gym reaches these engines through their own chat proxies,
-                # not the frontend's chat engine.
-                serves_chat=False,
+                chat_backend="megatron",
+                # NeMo-Gym's chat calls need the flag; the frontend's chat
+                # engine serves them.
+                serves_chat=bool(
+                    self.cfg["mcore_generation_config"]["expose_http_server"]
+                ),
             )
             self._dynamo_runtime = runtime
             # The frontends run on the engines' nodes, spread round-robin. Not
             # cluster.get_node_ids(): that would materialize the parent
             # cluster's placement groups and book the engines' GPUs twice.
             runtime.start(frontend_node_ids=self._engine_node_ids())
+            if runtime.serves_chat:
+                # Megatron's chat settings come from the config alone, so the
+                # frontends build their render workers while the engines load;
+                # each engine registers the same settings.
+                runtime.publish_chat_settings(
+                    {RUNTIME_DATA_KEY: megatron_chat_spec(self.cfg)}
+                )
         except Exception:
             self.shutdown()
             raise
         self._dynamo_namespace = runtime.namespace
         self._dynamo_engine_env = runtime.engine_env
         self._dynamo_frontend_urls = tuple(runtime.frontend_urls)
-        self.dp_openai_server_base_urls = list(self._dynamo_frontend_urls)
         print(
             f"  [Dynamo] Forwarding rollouts to {list(self._dynamo_frontend_urls)}",
             flush=True,
@@ -1193,8 +1222,14 @@ class MegatronDynamoGeneration(GenerationInterface):
                         manager_env=dict(engine_env),
                         model_name=model_name,
                         served_model_name=model_name,
-                        # Native rollouts post token-ID completions; chat stays off.
-                        endpoint_types=["completions"],
+                        # Native rollouts post token-ID completions. NeMo-Gym's chat
+                        # calls need the chat route too: Dynamo builds it (and hands it
+                        # to the frontend's chat engine) only for a chat model.
+                        endpoint_types=(
+                            ["chat", "completions"]
+                            if self.cfg["mcore_generation_config"]["expose_http_server"]
+                            else ["completions"]
+                        ),
                         engine_start_timeout_s=self._dynamo_cfg.startup_timeout_s,
                         excluded_ports=sorted(used_ports),
                     ),
@@ -1257,6 +1292,77 @@ class MegatronDynamoGeneration(GenerationInterface):
             raise GenerationUnavailable(str(error)) from error
         output["gen_leader_worker_idx"] = [0]
         yield 0, output
+
+    @property
+    def client_base_urls(self) -> list[Optional[str]]:
+        """Where OpenAI clients such as NeMo-Gym send requests: every Dynamo frontend."""
+        return list(self._dynamo_frontend_urls)
+
+    def setup_token_capture(
+        self,
+        dp_cfg: "DataPlaneConfig",
+        staging_partition: str,
+        *,
+        capture_media: bool = False,
+        media_family: str | None = None,
+        top_logprobs: int = 0,
+        generation_prefix_cuts_enabled: bool = False,
+        generation_cut_control_token: str | None = None,
+        generation_cut_control_timeout_s: float | None = None,
+        prefix_write_max_rows: int,
+        prefix_write_max_tokens: int,
+        prefix_writers: int,
+        prefix_read_max_rows: int,
+    ) -> "Optional[MediaColumnSpec]":
+        """Stage NeMo-Gym's captured calls on the engines, prefixes read in the frontend.
+
+        The frontend's chat engine reads a call's token-capture prefix from TQ
+        and splices it before routing (``publish_chat_capture``); the decode
+        engine that generates the call stages it from its rank zero with the
+        stager the workers' ``setup_token_capture`` builds there (kept on the
+        worker, not attached to the engine).
+
+        Raises:
+            NotImplementedError: For media capture, sampler top-k or generation
+                cuts, none of which these engines serve.
+        """
+        del media_family
+        if top_logprobs != 0:
+            raise NotImplementedError(
+                "Megatron engines behind Dynamo do not capture sampler top-k"
+            )
+        if generation_prefix_cuts_enabled:
+            raise NotImplementedError(
+                "generation-prefix recovery is not implemented for Megatron inference"
+            )
+        if capture_media:
+            raise NotImplementedError(
+                "Megatron engines behind Dynamo serve text prompts only"
+            )
+        # Every engine marks capture set up, so set_rollout_weight_version
+        # stamps them all; only decode engines build a stager and TQ client
+        # (MegatronDynamoGenerationMixin.setup_token_capture), since prefill
+        # never stages. No engine gets Megatron-LM's engine-side hooks.
+        self._call_engines(
+            range(self.num_engines),
+            lambda handle: handle.setup_token_capture(dp_cfg, staging_partition),
+            what="setup_token_capture",
+            # No deadline of its own, as on the other generation backends.
+            deadline=None,
+        )
+        if self._dynamo_runtime is None:
+            raise RuntimeError(
+                "setup_token_capture runs on the driver's MegatronDynamoGeneration, "
+                "which owns the frontend; a pickled copy cannot publish to it"
+            )
+        self._dynamo_runtime.publish_chat_capture(
+            dp_cfg=dp_cfg,
+            staging_partition=staging_partition,
+            capture_media=False,
+            generation_cut_control_token=None,
+            generation_cut_control_timeout_s=generation_cut_control_timeout_s,
+        )
+        return None
 
     # ------------------------------------------------------------------
     # Engine lifecycle

@@ -44,6 +44,11 @@ if TYPE_CHECKING:
     )
     from megatron.inference.integrations.dynamo.telemetry import EngineEventReporter
 
+    from nemo_rl.data.captured_media import MediaColumnSpec
+    from nemo_rl.data_plane.interfaces import DataPlaneConfig
+    from nemo_rl.models.generation.megatron.token_capture import (
+        TQMegatronTokenStager,
+    )
     from nemo_rl.models.policy import PolicyConfig
 
 
@@ -116,6 +121,13 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
 
     Any further override of a ``MegatronGenerationMixin`` method must fall back
     the same way; ``test_megatron_dynamo_worker_mixin`` lists the guarded ones.
+
+    Token capture behind Dynamo installs none of the engine-side Megatron-LM
+    hooks the base class does (``engine.prompt_preparer`` and
+    ``engine.payload_stager``): the frontend reads the capture prefix and
+    splices it, and the decode engine's adapter stages each finished call
+    through ``stage_dynamo_gym_call``. So no engine prepares or stages a
+    request itself, and a call never carries ``offload_params``.
     """
 
     cfg: dict[str, Any]
@@ -124,6 +136,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
     coordinator_addr: Optional[str]
     _inference_loop: Optional[asyncio.AbstractEventLoop]
     _inference_engine_initialized: bool
+    _token_capture_enabled: bool
 
     @property
     def _disaggregation_role(self) -> Role | None:
@@ -149,6 +162,9 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         # What start_dynamo_endpoint returned; kept so a repeat call reads the
         # same ports and handoff owner.
         self._dynamo_endpoint_metadata: Optional[dict[str, Any]] = None
+        # Decode rank zero only: the stager setup_token_capture builds for
+        # stage_dynamo_gym_call. Never attached to the engine.
+        self._dynamo_gym_stager: Optional["TQMegatronTokenStager"] = None
 
     def _inference_config_overrides(self) -> dict[str, Any]:
         role = self._disaggregation_role
@@ -310,8 +326,9 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         from dynamo.common.backend import Worker
         from dynamo.common.model_fetch import fetch_model
         from megatron.inference.integrations.dynamo.args import Config
-        from megatron.inference.integrations.dynamo.llm_engine import (
-            MegatronLLMEngine,
+
+        from nemo_rl.models.generation.dynamo.megatron.adapter import (
+            NemoRLMegatronLLMEngine,
         )
 
         node_ip = _get_node_ip_local()
@@ -369,11 +386,13 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
                 if model_path.exists()
                 else str(await fetch_model(model_name, ignore_weights=True))
             )
-            engine = MegatronLLMEngine(config, registration_model)
+            # Megatron-LM's adapter, serving NeMo-Gym's chat calls too: they
+            # are staged here, on the rank that holds the capture stager.
+            engine = NemoRLMegatronLLMEngine(config, registration_model, host=self)
             # This is NeMo RL's process: Dynamo's setup would replace its root
             # handler and level.
             worker_config = dataclasses.replace(
-                MegatronLLMEngine.worker_config(config, registration_model),
+                NemoRLMegatronLLMEngine.worker_config(config, registration_model),
                 configure_logging=False,
             )
             # Dynamo's Worker installs SIGTERM/SIGINT handlers in this actor
@@ -414,6 +433,115 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             return "cancelled"
         error = future.exception()
         return "exited" if error is None else repr(error)
+
+    def _setup_openai_api_server(self) -> Optional[str]:
+        """Start no server: NeMo-Gym calls the Dynamo frontend, never an engine.
+
+        The frontend's chat engine renders each call and sends it to the
+        engines through Dynamo (``dynamo/megatron/adapter.py``), so the base
+        class's per-engine Megatron-LM server, which would call this engine's
+        coordinator directly and bypass the prefill/decode split, is not
+        started. A worker without a role starts the base class's server.
+        """
+        if self._disaggregation_role is None:
+            return super()._setup_openai_api_server()
+        return None
+
+    def dynamo_chat_spec(self) -> dict[str, Any]:
+        """The chat settings this engine registers with the frontend."""
+        # Deferred: the Dynamo chat backend is only loaded behind Dynamo.
+        from nemo_rl.models.generation.dynamo.megatron.chat_backend import (
+            megatron_chat_spec,
+        )
+
+        return megatron_chat_spec(self.cfg["generation"])
+
+    def setup_token_capture(
+        self,
+        dp_cfg: "DataPlaneConfig",
+        staging_partition: str,
+        *,
+        capture_media: bool = False,
+    ) -> Optional["MediaColumnSpec"]:
+        """Build the stager ``stage_dynamo_gym_call`` uses; attach nothing to the engine.
+
+        Unlike the base class, no ``prompt_preparer`` or ``payload_stager``
+        goes on the engine: behind Dynamo the frontend splices the capture
+        prefix and the adapter stages the finished call, so an engine-side
+        hook would only see calls it must not touch. Only a decode engine's
+        rank zero builds the stager (and its TQ client): prefill engines
+        generate nothing and never stage. Every rank still marks capture set
+        up, so ``set_rollout_weight_version`` stamps prefill engines too.
+
+        Raises:
+            NotImplementedError: For media capture, which these engines do not serve.
+            RuntimeError: The engine is not built yet.
+        """
+        if self._disaggregation_role is None:
+            return super().setup_token_capture(
+                dp_cfg, staging_partition, capture_media=capture_media
+            )
+        if capture_media:
+            raise NotImplementedError(
+                "Megatron engines behind Dynamo serve text prompts only"
+            )
+        engine = self.dynamic_inference_engine
+        if engine is None:
+            raise RuntimeError(
+                "Megatron token capture requires an initialized inference engine"
+            )
+        self._token_capture_enabled = True
+        if self._disaggregation_role != "decode" or not engine.is_mp_coordinator:
+            return None
+        if self._dynamo_gym_stager is not None:
+            return None
+
+        from nemo_rl.data_plane import build_data_plane_client
+        from nemo_rl.data_plane.tq_token_sink import TQTokenSink
+        from nemo_rl.models.generation.megatron.token_capture import (
+            TQMegatronTokenStager,
+        )
+
+        # Own no segment, as the base class's capture does.
+        dp_client = build_data_plane_client(dp_cfg, bootstrap=False, segment_size=0)
+        self._dynamo_gym_stager = TQMegatronTokenStager(
+            TQTokenSink(dp_client, staging_partition=staging_partition),
+            # Router replay is refused behind Dynamo
+            # (MegatronDynamoGeneration.validate_settings).
+            require_routed_experts=False,
+        )
+        return None
+
+    def stage_dynamo_gym_call(
+        self,
+        admission: dict[str, Any],
+        *,
+        prompt_token_ids: list[int],
+        generated_token_ids: list[int],
+        generated_log_probs: list[float],
+        policy_epoch: Optional[list[list[int]]],
+    ) -> dict[str, Any]:
+        """Stage a NeMo-Gym call this engine's Dynamo adapter served; return its coords.
+
+        Runs on a decode engine's rank zero, off the inference loop, with the
+        stager ``setup_token_capture`` built.
+
+        Raises:
+            RuntimeError: Token capture was never set up on this engine.
+        """
+        stager = self._dynamo_gym_stager
+        if stager is None:
+            raise RuntimeError(
+                "a captured NeMo-Gym call reached a Megatron engine behind Dynamo "
+                "before token capture was set up on it"
+            )
+        return stager.stage_completed(
+            admission,
+            prompt_token_ids=prompt_token_ids,
+            generated_token_ids=generated_token_ids,
+            generated_log_probs=generated_log_probs,
+            policy_epoch=policy_epoch,
+        )
 
     def _start_dynamo_event_reporter(
         self, parent_event_address: str

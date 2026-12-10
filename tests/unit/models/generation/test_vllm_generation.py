@@ -59,17 +59,14 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
 from nemo_rl.models.generation.prefix_recovery.write_pipeline import PREFIX_WRITE_LIMITS
-from nemo_rl.models.generation.vllm import (
-    VllmConfig,
-    VllmGeneration,
-    generation_cut_route,
-)
+from nemo_rl.models.generation import generation_cut_route
+from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.generation.vllm.generation_cut_route import (
+from nemo_rl.models.generation.generation_cut_route import (
     CUT_REPLY_MARGIN_S,
     FRONTEND_CUT_ROUTE,
     GENERATION_CUT_ROUTE,
