@@ -174,10 +174,7 @@ async def _load_checkpoint_engine_weights(
         del typed_batches, serialized_by_dtype, keepalive_buckets
 
     if loaded_tensors == 0:
-        # Every receiver drained empty. Bumping the weight version and
-        # reporting success here would let a sender that shipped nothing look
-        # like a completed refit, and the run would keep rolling out on stale
-        # weights with no error pointing at why.
+        # An empty transfer must not look like a completed refit.
         raise RuntimeError(
             "SGLang checkpoint-engine refit received no tensors from any "
             "checkpoint engine; the policy side sent nothing."
@@ -257,9 +254,7 @@ class SGLangCheckpointEngineMixin:
         monkey_patch_torch_reductions()
         self._checkpoint_engine_rollout_rank_start = rollout_rank_start
         self._checkpoint_engine_target_devices = self._checkpoint_engine_devices()
-        # Publish only after every constructor succeeds: the early return above
-        # keys on a non-None attribute, so a partially built list would make
-        # every retry a silent no-op.
+        # Publish only after every constructor succeeds, or the early return turns retries into no-ops.
         engines: list["CheckpointEngine"] = []
         for device in self._checkpoint_engine_target_devices:
             rank_engine_kwargs = dict(engine_kwargs)

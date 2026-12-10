@@ -7,7 +7,8 @@ policy:
   generation:
     backend: "sglang"
     use_async_rollouts: false
-    # Non-colocated SGLang supports refit_transport: null (NCCL group) or nixl.
+    # Non-colocated SGLang supports refit_transport: nixl. null uses SGLang's own
+    # NCCL weight-update group, which requires policy.megatron_cfg.enabled=true.
     sglang_cfg:
       quantization:
         scheme: bf16

@@ -40,7 +40,10 @@ from nemo_rl.models.generation.sglang.config import (
     SGLangConfig,
     SGLangFaultToleranceConfig,
 )
-from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
+from nemo_rl.models.generation.sglang.fault_tolerance import (
+    RecoveryRollbackError,
+    RolloutHealthMonitor,
+)
 from nemo_rl.models.generation.sglang.sglang_router import _start_router
 from nemo_rl.models.generation.sglang.sglang_worker import SGLangGenerationWorker
 from nemo_rl.models.generation.sglang.utils.async_utils import AsyncLoopThread
@@ -459,13 +462,7 @@ class SGLangGeneration(GenerationInterface):
         port_cursors: dict[int, int] = {}
         pre_attempt_count = self.num_new_engines
         try:
-            # ``_start_engines`` publishes the replacement actors into
-            # ``all_engines`` and rewrites ``num_new_engines`` before their init
-            # is awaited, so a partially initialized cohort is already visible.
-            # Everything up to and including the offload transition is one
-            # attempt: a failure anywhere must restore the ``None`` slots —
-            # they, not a count for actors that never finished recovering,
-            # drive the next attempt.
+            # _start_engines publishes the cohort before init finishes; any failure must restore the None slots.
             handles, _ = self._start_engines(port_cursors)
             if handles:
                 ray.get(handles)
@@ -502,10 +499,6 @@ class SGLangGeneration(GenerationInterface):
             try:
                 self._rollback_replacement_cohort(dead_indices, pre_attempt_count)
             except BaseException as rollback_exc:
-                from nemo_rl.models.generation.sglang.fault_tolerance import (
-                    RecoveryRollbackError,
-                )
-
                 raise RecoveryRollbackError(
                     "Engine recovery failed and the replacement-cohort rollback "
                     f"also failed ({rollback_exc!r}); engine state is "

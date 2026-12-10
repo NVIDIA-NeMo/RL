@@ -199,10 +199,7 @@ def create_weight_synchronizer(
                     "sglang_cfg.dp_size=1."
                 )
             if sglang_cfg["pp_size"] != 1:
-                # One receiver is created per engine GPU, but SGLang indexes
-                # ``serialized_named_tensors`` by TP rank, and with pp_size>1
-                # the engine has tp_size = num_gpus_per_engine // pp_size TP
-                # ranks. The payload list would be pp_size times too long.
+                # SGLang indexes per-rank payloads by TP rank; pp_size>1 breaks that mapping.
                 raise NotImplementedError(
                     "SGLang checkpoint-engine refit currently requires "
                     "sglang_cfg.pp_size=1."
@@ -218,10 +215,7 @@ def create_weight_synchronizer(
                 ).use_fault_tolerance
                 and checkpoint_engine_config["backend"] != "nixl"
             ):
-                # Engine recovery rebinds receivers through the built-in NIXL
-                # disconnect-before-connect path; custom checkpoint engines have
-                # no reconnect contract, so a restart would silently reuse
-                # stale transport state.
+                # Only the built-in NIXL engine can disconnect and rebind peers after a restart.
                 raise NotImplementedError(
                     "SGLang checkpoint-engine refit with use_fault_tolerance=true "
                     "supports only the built-in 'nixl' backend, got "
@@ -234,17 +228,13 @@ def create_weight_synchronizer(
 
             scheme = get_sglang_quantization_scheme(dict(sglang_cfg["quantization"]))
             if scheme != "bf16":
-                # The checkpoint-engine sender streams raw BF16 tensors and does
-                # not run the quantized weight-group expansion, so a quantized
-                # scheme would silently ship wrong bytes.
+                # The sender streams raw BF16 tensors and does no quantized expansion.
                 raise NotImplementedError(
                     "SGLang checkpoint-engine refit currently supports only the "
                     f"'bf16' quantization scheme, got {scheme!r}."
                 )
             if generation.pause_generation_mode == "in_place":
-                # Same reason the sibling SGLang synchronizer rejects it: the
-                # refit pause has to drop in-flight decode state, and in_place
-                # keeps KV entries produced by the outgoing weights.
+                # in_place keeps KV entries built from the outgoing weights.
                 raise ValueError(
                     "pause_generation_mode='in_place' is unsafe for weight refit "
                     "because it preserves KV cache entries created by the "
@@ -280,9 +270,10 @@ def create_weight_synchronizer(
         )
 
     if generation_backend == SGLANG_BACKEND:
-        # NOTE: this must stay *below* the checkpoint-engine guard above,
-        # which rejects non-vLLM backends. Hoisting it would hand a
-        # checkpoint-engine config to the SGLang synchronizer instead.
+        # NOTE: this must stay *below* the checkpoint-engine branch above,
+        # which returns CheckpointEngineWeightSynchronizer for SGLang when
+        # refit_transport selects a checkpoint engine. Hoisting it would hand
+        # that config to the SGLang NCCL/IPC synchronizer instead.
         #
         # SGLang owns its own weight-update process group, established
         # lazily on the first refit, so it needs neither cluster handle.

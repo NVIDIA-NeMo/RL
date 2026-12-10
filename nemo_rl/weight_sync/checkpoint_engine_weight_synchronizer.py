@@ -21,6 +21,7 @@ import ray
 from nemo_rl.models.generation.constants import SGLANG_BACKEND
 from nemo_rl.models.generation.interfaces import CheckpointEngineConfig
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
+from nemo_rl.models.generation.sglang.fault_tolerance import RecoveryRollbackError
 from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_rank_prefixes
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import (
@@ -75,9 +76,7 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
 
     def init_communicator(self) -> None:
         self._raise_if_terminal()
-        # SGLang's checkpoint-engine path builds its topology below and does not
-        # consume the legacy refit metadata.  Gathering it would needlessly
-        # materialize every sharded policy tensor on every training rank.
+        # SGLang builds its own topology and does not read the legacy refit metadata.
         if not self._is_sglang():
             initialize_refit_metadata(self._policy, self._generation)
         self._ensure_ready_and_consume_count()
@@ -87,9 +86,7 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
             self._terminal_error = exc
 
     def _raise_if_terminal(self) -> None:
-        # A failed rebind or a failure after a transfer started leaves NIXL
-        # state (and possibly the served model) in an unknown condition; the
-        # latch guarantees no later sync can issue RPCs over it.
+        """Refuse further RPCs once NIXL state is unknown."""
         if self._terminal_error is not None:
             raise RuntimeError(
                 "Checkpoint-engine synchronizer is in a terminal error state "
@@ -106,17 +103,15 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
         """(Re)initialize the communicator; consume SGLang's new-engine count.
 
         ``_start_engines`` reports both the startup fleet and every recovered
-        cohort through ``num_new_engines`` — consuming it only after a
-        successful setup keeps a failed setup retryable and stops the first
-        ordinary refit from being misclassified as crash recovery.
+        cohort through ``num_new_engines``. Consuming it only after a successful
+        setup stops the first ordinary refit from being misclassified as crash
+        recovery. A failed setup latches a terminal error instead of retrying.
         """
         needs_init = not self._checkpoint_engine_ready
         try:
             self._ensure_checkpoint_engine_ready()
         except BaseException as exc:
-            # NIXL prepare()/add_remote_agent() are not transactional: a retry
-            # over their partial state silently skips or double-registers, so a
-            # failed (re)bind is terminal until that is fixed upstream.
+            # NIXL prepare()/add_remote_agent() are not safe to retry after a partial failure.
             self._set_terminal(exc)
             raise
         if needs_init and self._is_sglang():
@@ -125,23 +120,14 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
     def _sglang_recover_and_rebind(self) -> None:
         """Restart dead engines and rebind the paired NIXL fabric to them."""
         if self._use_fault_tolerance():
-            from nemo_rl.models.generation.sglang.fault_tolerance import (
-                RecoveryRollbackError,
-            )
-
             try:
-                # Always probe (it pauses the monitor and finds dead slots);
-                # a plain failure here rolled the cohort back inside
-                # ``_recover`` and is retryable on the next sync.
+                # A plain failure was already rolled back inside _recover, so it is retryable.
                 self._generation.recover_updatable_engines()
             except RecoveryRollbackError as exc:
                 self._set_terminal(exc)
                 raise
             except BaseException:
-                # The cohort was rolled back to ``None`` slots; readiness must
-                # not survive that — a no-op init or teardown over restored
-                # slots would trust peers the next successful recovery is
-                # about to replace. Retryable, so no terminal latch.
+                # Slots were rolled back to None, so force a full rebind next time.
                 self._checkpoint_engine_ready = False
                 raise
             _, num_new_engines, _, _ = self._generation.get_updatable_engines()
@@ -379,15 +365,7 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
         redone next refit; interrupted one-sided NIXL work cannot).
         """
         self._generation.prepare_for_generation(tags=["weights"])
-        # Cleanup is two-phase, split at "did the transfer start":
-        # - Before any bucket moved, nothing changed the served weights, so a
-        #   failure releases every acquired state (KV pool re-acquired, monitor
-        #   resumed, serving readmitted) and stays retryable.
-        # - Once the transfer starts, a failure of the transfer OR of
-        #   end_weight_update leaves a half-updated model and possibly
-        #   in-flight NIXL work: latch terminal, keep serving and the health
-        #   monitor paused, and let the primary exception propagate. Job abort
-        #   is the recovery mechanism.
+        # Failures before the transfer starts are retryable; after it, terminal.
         transfer_started = False
         try:
             self._generation.pause_generation(
@@ -401,9 +379,7 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
                 transfer_started = True
                 self._transfer(kv_scales)
             except BaseException as exc:
-                # A failed sender can leave a receiver blocked in the worker.
-                # end_weight_update() queues behind it on the same actor, so do
-                # not call it; latch terminal and let the job restart.
+                # end_weight_update() would queue behind a blocked receiver on the same actor.
                 self._set_terminal(exc)
                 raise
             # A transfer that moved bytes but never finalized kernel layouts is
@@ -423,17 +399,13 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
                     f"failed (suppressed): {cleanup_exc!r}"
                 )
             raise
-        # Success: re-acquire the KV pool (this also resumes the #3613 health
-        # monitor) before readmitting requests.
+        # Re-acquire the KV pool (this also resumes the health monitor) before readmitting requests.
         self._generation.prepare_for_generation(tags=["kv_cache"])
         self._generation.continue_generation()
 
     def shutdown(self) -> None:
         if self._terminal_error is not None:
-            # After a terminal rebind/transfer failure the NIXL state is
-            # unknown and possibly in-flight; ``finalize_checkpoint_engine``
-            # is not idempotent over it. Zero RPCs — drop readiness so normal
-            # controller teardown stays a no-op too.
+            # NIXL state is unknown after a terminal failure, so finalize is not safe.
             self._checkpoint_engine_ready = False
             return
         if not self._checkpoint_engine_ready:

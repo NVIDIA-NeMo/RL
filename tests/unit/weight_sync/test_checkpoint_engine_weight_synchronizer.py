@@ -227,6 +227,26 @@ class TestCheckpointEngineWeightSynchronizer:
         sync._ensure_checkpoint_engine_ready.assert_not_called()
 
     @patch("nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer.ray")
+    def test_vllm_init_communicator_failure_is_terminal(self, mock_ray):
+        """vLLM shares the latch: NIXL prepare() is not safe to retry."""
+        sync = _checkpoint_sync(mock_ray)
+        sync._ensure_checkpoint_engine_ready = MagicMock(
+            side_effect=RuntimeError("nixl prepare died")
+        )
+
+        with pytest.raises(RuntimeError, match="nixl prepare died"):
+            sync.init_communicator()
+        assert sync._terminal_error is not None
+
+        sync._policy.worker_group.calls.clear()
+        mock_ray.reset_mock()
+        with pytest.raises(RuntimeError, match="terminal error state"):
+            sync.sync_weights()
+        assert sync._policy.worker_group.calls == []
+        assert sync._generation.worker_group.calls == []
+        mock_ray.get.assert_not_called()
+
+    @patch("nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer.ray")
     def test_sglang_init_skips_legacy_refit_metadata(self, _mock_ray):
         policy = _mock_policy()
         generation = _mock_generation(cfg={"backend": SGLANG_BACKEND})

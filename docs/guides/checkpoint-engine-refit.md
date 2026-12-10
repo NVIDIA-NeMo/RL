@@ -61,7 +61,7 @@ Key settings:
 
 The built-in NIXL topology is paired policy-to-rollout transfer, so allocate at least as many policy workers as rollout workers.
 
-The driver queries fixed total GPU memory from every policy and vLLM worker before creating the engines and uses the smallest capacity. It multiplies that capacity by `update_weights_bucket_memory_ratio` and rounds down to a MiB. For example, the default `0.05` selects a 4 GiB bucket on an 80 GiB GPU. Because NIXL uses two buffers, that configuration reserves about 8 GiB per participating engine. The selected size is fixed for the synchronizer lifetime.
+The driver queries fixed total GPU memory from every policy and generation worker before creating the engines and uses the smallest capacity. It multiplies that capacity by `update_weights_bucket_memory_ratio` and rounds down to a MiB. For example, the default `0.05` selects a 4 GiB bucket on an 80 GiB GPU. Because NIXL uses two buffers, that configuration reserves about 8 GiB per participating engine. The selected size is fixed for the synchronizer lifetime.
 
 ## Runtime Setup
 
@@ -69,6 +69,7 @@ NIXL must be importable in every participating environment:
 
 - policy worker environment
 - vLLM worker environment, including async vLLM workers
+- SGLang generation worker environment
 
 Keep refit selection and NIC/rail selection in YAML or Hydra overrides so they are captured in the logged run configuration. Prefer `refit_cfg.nixl.backend_init_params.device_list` for a validated topology.
 Cluster-wide `UCX_*` environment variables remain useful for UCX behavior that NIXL does not expose through `backend_init_params`:
@@ -204,6 +205,12 @@ Each vLLM update should also print:
 
 ```text
 [vLLM refit] Loaded ... via checkpoint engine; bytes=... total=... receive=... load=...
+```
+
+Each SGLang update should print:
+
+```text
+[SGLang refit] Loaded ... rank-local tensors in ... batches via checkpoint engine; bytes=... total=...
 ```
 
 Use `tools/refit_verifier.py` for a refit correctness smoke test:
