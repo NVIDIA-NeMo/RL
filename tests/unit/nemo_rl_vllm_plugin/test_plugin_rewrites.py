@@ -24,13 +24,12 @@ import importlib
 import inspect
 
 import pytest
-from nemo_rl_vllm_plugin import compile_cache, distributed, models, moe
+from nemo_rl_vllm_plugin import compile_cache, distributed, models
 from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR
 
 pytestmark = pytest.mark.vllm
 
 M = "vllm.model_executor.models"
-FUSED_MOE = "vllm.model_executor.layers.fused_moe"
 
 # (module, owner within the module or "" for a module function, function, fix,
 #  sha256 of the function's source in the supported vLLM)
@@ -104,20 +103,6 @@ REWRITES = [
         "__init__",
         models.keep_glm_moe_local_sequence_parallel,
         "bfbe4abc03a31f475a6a954a1ddaf53958afe5c59d200019d43502eac5c1cc1d",  # pragma: allowlist secret
-    ),
-    (
-        f"{FUSED_MOE}.runner.moe_runner",
-        "MoERunner",
-        "_apply_quant_method",
-        moe.capture_monolithic_routes,
-        "85ef322fafd4662686de1ed8020612eb27b8c1f8e2c018d03eb962f8766e89c9",  # pragma: allowlist secret
-    ),
-    (
-        f"{FUSED_MOE}.routed_experts_capturer",
-        "",
-        "bind_routed_experts_capturer",
-        moe.capture_through_router_when_kernel_cannot,
-        "16f8f68f9d2aecae42c7d3eb0e11ec2eb5f2f7b6328aae39cb0aa5f84700da85",  # pragma: allowlist secret
     ),
     (
         "vllm.distributed.device_communicators.shm_broadcast",
@@ -261,19 +246,3 @@ def test_stacked_load_weights_rewrites_compose():
     ):
         for _, new in edits:
             assert new in source
-
-
-def test_routed_experts_binder_is_rebound_where_imported_by_name(restore):
-    """vLLM's aux-output worker imports bind_routed_experts_capturer by name; it must
-    call the rewritten binder, not the one it bound at import."""
-    import vllm.distributed.aux_output_connector.worker as worker
-    from vllm.model_executor.layers.fused_moe import routed_experts_capturer
-
-    restore(worker, "bind_routed_experts_capturer")
-    moe.capture_through_router_when_kernel_cannot()
-    moe._rebind_in_aux_output_worker()
-    assert (
-        worker.bind_routed_experts_capturer
-        is routed_experts_capturer.bind_routed_experts_capturer
-    )
-    assert hasattr(worker.bind_routed_experts_capturer, ORIGINAL_ATTR)

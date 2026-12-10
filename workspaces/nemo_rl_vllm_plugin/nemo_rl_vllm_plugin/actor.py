@@ -18,8 +18,12 @@ Not applied by ``register()``: NeMo RL calls them on the engine it built.
 """
 
 import asyncio
+import functools
+import importlib.metadata
 import os
 import time
+import weakref
+from collections.abc import Callable
 from typing import Any
 
 
@@ -109,3 +113,84 @@ def forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
         var.strip() for var in (*existing.split(","), *env_vars_to_copy) if var.strip()
     }
     os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(sorted(merged))
+
+
+# PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
+# that was checked on this vLLM release.
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+
+
+class PackedCaptureLogprobs:
+    """Install packed histories for captured FINAL_ONLY requests, with or without top-k."""
+
+    def __init__(
+        self,
+        processor: Any,
+        is_captured: Callable[[], bool],
+        *,
+        history_factory: Callable[..., Any],
+    ) -> None:
+        from packaging.version import Version
+
+        installed = importlib.metadata.version("vllm")
+        if Version(installed).release[:2] != _PACKED_CAPTURE_VLLM_RELEASE:
+            expected = ".".join(map(str, _PACKED_CAPTURE_VLLM_RELEASE))
+            raise RuntimeError(
+                "packed_capture_logprobs replaces vLLM's private request state, "
+                f"checked on vLLM {expected}.x; vLLM {installed} is installed. "
+                "Re-check nemo_rl_vllm_plugin.actor.PackedCaptureLogprobs."
+            )
+        # vLLM is optional outside the generation worker's environment.
+        from vllm.logprobs import FlatLogprobs, Logprob
+        from vllm.sampling_params import RequestOutputKind
+
+        self._processor = processor
+        self._original = processor.add_request
+        self._closed = False
+
+        @functools.wraps(self._original)
+        def add_request(request: Any, *args: Any, **kwargs: Any) -> Any:
+            result = self._original(request, *args, **kwargs)
+            if not is_captured():
+                return result
+            state = processor.request_states[request.request_id]
+            lp = state.logprobs_processor
+            if (
+                lp is None
+                or not isinstance(lp.logprobs, FlatLogprobs)
+                # -1 asks for every vocabulary entry; packing keeps fixed-width rows.
+                or lp.num_logprobs < 0
+                or lp.num_prompt_logprobs is not None
+                or state.output_kind != RequestOutputKind.FINAL_ONLY
+            ):
+                return result
+            if len(lp.logprobs):
+                raise RuntimeError("Install packed capture before the first token")
+            width = lp.num_logprobs + 1
+            history = history_factory(Logprob, width=width)
+            lp.logprobs = history
+            reference = weakref.ref(lp)
+
+            def update(lists: Any) -> None:
+                current = reference()
+                if current is None:
+                    raise RuntimeError("Captured logprob processor was released")
+                token_ids, values, ranks, _ = lists
+                before = len(history)
+                # vLLM pads every row to the step's widest top-k; native vLLM keeps
+                # the sampled token and this request's own top-k, the first columns.
+                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+                current.cumulative_logprob = history.cumulative_after(
+                    current.cumulative_logprob, start=before
+                )
+
+            lp._update_sample_logprobs = update
+            return result
+
+        self._wrapper = add_request
+        processor.add_request = add_request
+
+    def close(self) -> None:
+        if not self._closed and self._processor.add_request is self._wrapper:
+            self._processor.add_request = self._original
+        self._closed = True

@@ -80,6 +80,9 @@ class ReassemblyRequest:
     # Taskset or flat-agent attribution, persisted with sealed receipts.
     attribution_key: Optional[str] = None
 
+    # A missing category tag counts toward the "unknown" group in staleness metrics.
+    rollout_category: str | None = None
+
     @property
     def capture_receipts(self) -> tuple[Optional[dict[str, Any]], ...]:
         """Return cleanup receipts only after validating Forest capture ownership."""
@@ -153,6 +156,9 @@ class RolloutReassemblerActorConfig:
     forest_penalty_scope: Literal["scored_segment", "all_segments"] | None
     # grpo.agent_overrides is set: stamp rows with their agent name.
     stamp_agent_names: bool = False
+    # ``token_capture.forest.owner_failure_scope`` and ``mask_uncontinued_roots``.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    mask_uncontinued_roots: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None
     length_penalty_config: LengthPenaltyConfig | None = None
     effort_config: EffortLevelsConfig | None = None
@@ -202,6 +208,8 @@ class RolloutReassemblerActor:  # pragma: no cover
             top_logprobs=config.top_logprobs,
             forest_penalty_scope=config.forest_penalty_scope,
             stamp_agent_names=config.stamp_agent_names,
+            owner_failure_scope=config.owner_failure_scope,
+            mask_uncontinued_roots=config.mask_uncontinued_roots,
         )
 
     def mooncake_checkpoint(self, body: dict[str, Any]) -> dict[str, Any] | None:
@@ -247,6 +255,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             mask_sample=list(request.mask_sample),
             fallback_weight_version=request.fallback_weight_version,
             prompt_idx=request.prompt_idx,
+            rollout_category=request.rollout_category,
             loss_multiplier=request.loss_multiplier,
             infra_failure=list(request.infra_failure)
             if request.infra_failure is not None
