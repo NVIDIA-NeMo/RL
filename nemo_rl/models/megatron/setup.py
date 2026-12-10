@@ -2413,12 +2413,19 @@ def _create_freeze_params_regex_hook(
         model_chunks = (
             megatron_model if isinstance(megatron_model, list) else [megatron_model]
         )
+        matched_count = 0
         for model_module in model_chunks:
             if isinstance(model_module, Float16Module):
                 model_module = model_module.module
             for name, param in model_module.named_parameters():
                 if freeze_pattern.search(name):
                     param.requires_grad = False
+                    matched_count += 1
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        print(
+            f"freeze_params_regex={freeze_params_regex!r}: matched {matched_count} "
+            f"parameter tensors locally on rank {rank}"
+        )
 
     return freeze_by_regex
 
@@ -2685,8 +2692,11 @@ def setup_model_and_optimizer(
     freeze_params_regex = cast(MegatronConfig, policy_cfg["megatron_cfg"]).get(
         "freeze_params_regex"
     )
-    if freeze_params_regex:
-        pre_wrap_hook.append(_create_freeze_params_regex_hook(freeze_params_regex))
+    freeze_by_regex_hook = (
+        _create_freeze_params_regex_hook(freeze_params_regex)
+        if freeze_params_regex
+        else None
+    )
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:
@@ -2822,6 +2832,9 @@ def setup_model_and_optimizer(
 
     if additional_pre_wrap_hooks:
         pre_wrap_hook.extend(additional_pre_wrap_hooks)
+
+    if freeze_by_regex_hook is not None:
+        pre_wrap_hook.append(freeze_by_regex_hook)
 
     # Model, optimizer, and learning rate.
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()

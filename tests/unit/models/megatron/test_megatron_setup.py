@@ -4810,24 +4810,35 @@ class TestSetupModelAndOptimizer:
         policy_cfg = {
             "megatron_cfg": {
                 "freeze_moe_router": True,  # Enable MoE router freezing
+                "freeze_config": {"unfreeze_indexer": True},
                 "freeze_params_regex": r"^decoder\.indexer\.",
             }
         }
+
+        def _replace_indexer(model_module):
+            target = (
+                model_module.module
+                if isinstance(model_module, Float16Module)
+                else model_module
+            )
+            target.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
 
         result = setup_model_and_optimizer(
             policy_cfg=policy_cfg,
             megatron_cfg=mock_megatron_cfg,
             load_optimizer=True,
+            additional_pre_wrap_hooks=[_replace_indexer],
         )
 
         # Verify get_model was called (the mixed_precision_wrapper should be CustomFloat16Module)
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
         hooks = call_kwargs.get("pre_wrap_hook", [])
-        assert len(hooks) == 2
+        assert len(hooks) == 4
 
-        # Verify both hooks unwrap Float16Module, freeze_moe_router handles direct
-        # and inner_layer-wrapped layers, and freeze_params_regex freezes only matches.
+        # Verify hooks unwrap Float16Module, freeze_moe_router handles direct and
+        # inner_layer-wrapped layers, and freeze_params_regex runs last so earlier
+        # hooks (freeze_config / additional_pre_wrap_hooks) cannot undo it.
         def _router_layer():
             layer = torch.nn.Module()
             layer.mlp = torch.nn.Module()
@@ -4842,6 +4853,11 @@ class TestSetupModelAndOptimizer:
         fake_model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
         fake_model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
         fake_model.proj = torch.nn.Linear(4, 4, bias=False)
+        fake_model.freeze = lambda unfreeze_indexer=False: (
+            fake_model.decoder.indexer.weight.requires_grad_(True)
+            if unfreeze_indexer
+            else None
+        )
         fp16_wrapped = Float16Module.__new__(Float16Module)
         torch.nn.Module.__init__(fp16_wrapped)
         fp16_wrapped.module = fake_model
