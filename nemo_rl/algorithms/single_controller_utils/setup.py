@@ -637,10 +637,8 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
     the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
     no native environments, so they reserve nothing.
     """
-    if should_use_nemo_gym(master_config):
-        return 0, 0
     env_names = extract_necessary_env_names(cast(dict[str, Any], master_config.data))
-    if "reward_model" not in env_names:
+    if "reward_model" not in env_names or should_use_nemo_gym(master_config):
         return 0, 0
     resources = master_config.env["reward_model"]["resources"]
     rm_nodes = resources["num_nodes"]
@@ -663,6 +661,47 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
             )
         return 0, rm_gpus_per_node
     return rm_nodes, 0
+
+
+def _dedicated_value_node_count(master_config: MasterConfig) -> int:
+    """Return the nodes a dedicated PPO critic takes, or 0 when it shares the trainer's."""
+    if not dedicated_value_enabled(master_config):
+        return 0
+    value_config = master_config.value
+    assert value_config is not None, "dedicated value resources need a value config"
+    return cast(int, value_config["resources"].num_nodes)
+
+
+def _student_room(master_config: MasterConfig) -> tuple[int, int]:
+    """Return (student nodes, GPUs per student node) left after teachers, value and reward model.
+
+    Raises if nothing is left. Pure config arithmetic, so setup runs it before it
+    loads data or starts environments, and ``_build_clusters`` sizes the student
+    clusters from it.
+    """
+    cluster_config = master_config.cluster
+    num_nodes = cluster_config.num_nodes
+    gpus_per_node = cluster_config.gpus_per_node
+    teacher_nodes = _non_colocated_teacher_node_count(master_config)
+    value_nodes = _dedicated_value_node_count(master_config)
+    rm_nodes, rm_gpus_per_node = _reward_model_reservation(master_config)
+    policy_nodes = num_nodes - teacher_nodes - value_nodes - rm_nodes
+    if policy_nodes <= 0:
+        raise ValueError(
+            "cluster.num_nodes must leave at least one node for the student after "
+            f"reserving {teacher_nodes} non-colocated teacher node(s), "
+            f"{value_nodes} value node(s) and {rm_nodes} reward-model node(s); "
+            f"got cluster.num_nodes={num_nodes}."
+        )
+    # GPUs of the shared node left to the student (only nonzero with one node).
+    student_gpus_per_node = gpus_per_node - rm_gpus_per_node
+    if student_gpus_per_node <= 0:
+        raise ValueError(
+            f"cluster.gpus_per_node={gpus_per_node} leaves no GPU for the student "
+            f"after reserving env.reward_model.resources.gpus_per_node="
+            f"{rm_gpus_per_node} on the same node."
+        )
+    return policy_nodes, student_gpus_per_node
 
 
 def _build_clusters(
@@ -689,28 +728,9 @@ def _build_clusters(
     segment_size = cluster_config.segment_size
     port_range_low = cluster_config.master_port_range_low
     port_range_high = cluster_config.master_port_range_high
-    teacher_nodes = _non_colocated_teacher_node_count(master_config)
     dedicated_value = dedicated_value_enabled(master_config)
-    value_nodes = (
-        cast(int, master_config.value["resources"].num_nodes) if dedicated_value else 0
-    )
-    rm_nodes, rm_gpus_per_node = _reward_model_reservation(master_config)
-    policy_nodes = num_nodes - teacher_nodes - value_nodes - rm_nodes
-    if policy_nodes <= 0:
-        raise ValueError(
-            "cluster.num_nodes must leave at least one node for the student after "
-            f"reserving {teacher_nodes} non-colocated teacher node(s), "
-            f"{value_nodes} value node(s) and {rm_nodes} reward-model node(s); "
-            f"got cluster.num_nodes={num_nodes}."
-        )
-    # GPUs of the shared node left to the student (only nonzero with one node).
-    student_gpus_per_node = gpus_per_node - rm_gpus_per_node
-    if student_gpus_per_node <= 0:
-        raise ValueError(
-            f"cluster.gpus_per_node={gpus_per_node} leaves no GPU for the student "
-            f"after reserving env.reward_model.resources.gpus_per_node="
-            f"{rm_gpus_per_node} on the same node."
-        )
+    value_nodes = _dedicated_value_node_count(master_config)
+    policy_nodes, student_gpus_per_node = _student_room(master_config)
 
     # Worker groups sharing the training GPUs: the policy, plus the critic on
     # the PPO path.
@@ -1530,6 +1550,10 @@ def setup_single_controller(
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
+    if not no_op_trainer:
+        # Fail on GPU budgets that cannot fit before loading data or starting
+        # environments (a reward-model env claims its GPUs as soon as it starts).
+        _student_room(master_config)
 
     generation_config = master_config.policy["generation"]
     # Normalize the optional request count once before partitions/workers start.

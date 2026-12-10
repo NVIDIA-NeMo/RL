@@ -2522,13 +2522,6 @@
       "severity": "error"
     },
     {
-      "column": 19,
-      "path": "nemo_rl/algorithms/single_controller_utils/setup.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
       "column": 46,
       "path": "nemo_rl/algorithms/single_controller_utils/setup.py",
       "name": "bad-typed-dict-key",

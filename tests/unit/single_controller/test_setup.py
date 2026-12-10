@@ -893,6 +893,29 @@ def test_build_clusters_rejects_invalid_reward_model_resources(
         sc_setup_mod._build_clusters(master_config)
 
 
+@pytest.mark.parametrize(
+    ("rm_resources", "match"),
+    [
+        ({"num_nodes": 1, "gpus_per_node": 16}, "exceeds cluster.gpus_per_node=8"),
+        ({"num_nodes": 1, "gpus_per_node": 8}, "leaves no GPU for the student"),
+    ],
+    ids=["more_gpus_than_the_node", "rm_takes_the_whole_node"],
+)
+def test_setup_rejects_reward_model_budget_before_starting_anything(
+    patched_factories, rm_resources, match
+):
+    """Bad reward-model GPU budgets fail before data loads or the env starts."""
+    master_config = _reward_model_master_config(
+        num_nodes=1, gpus_per_node=8, rm_resources=rm_resources
+    )
+
+    with pytest.raises(ValueError, match=match):
+        setup_single_controller(master_config, MagicMock(pad_token_id=0))
+
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 def test_build_clusters_ignores_reward_model_config_no_dataset_uses(monkeypatch):
     """An env.reward_model block that no dataset routes to reserves nothing."""
     master_config = _reward_model_master_config(

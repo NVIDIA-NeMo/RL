@@ -67,8 +67,16 @@ uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJE
     $@ \
     2>&1 | tee $RUN_LOG
 
+# The rewards must come from the reward model, not a fallback to the math verifier.
+if ! grep -q "REWARD MODEL ENVIRONMENT INITIALIZATION COMPLETE" $RUN_LOG; then
+    echo "[ERROR] The reward-model environment never initialized; see $RUN_LOG."
+    exit 1
+fi
+
 uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
 uv run tests/check_metrics.py $JSON_METRICS \
     'len(data["train/token_mult_prob_error"]) == 2' \
-    'max(data["train/token_mult_prob_error"]) < 1.05'
+    'max(data["train/token_mult_prob_error"]) < 1.05' \
+    'len(data["train/reward"]) == 2' \
+    'all_finite(data["train/reward"])'
