@@ -852,9 +852,12 @@ class TestFinish:
         arg = w.model.scale_gradients.call_args.args[0]
         assert arg.item() == pytest.approx(1.0 / 8.0, rel=1e-4)
 
-    @pytest.mark.parametrize("sample_weight", [0.25, 1.0])
-    def test_group_token_mean_preserves_fractional_indexer_denominator(
-        self, mock_module_symbols, sample_weight: float
+    @pytest.mark.parametrize(
+        "sample_weight, expected_grad",
+        [(0.25, 4.0), (1.0, 1.0), pytest.param(0.0, 1.0, id="fully-masked")],
+    )
+    def test_group_token_mean_indexer_gradient_scaling(
+        self, mock_module_symbols, sample_weight: float, expected_grad: float
     ) -> None:
         from nemo_rl.algorithms.loss.interfaces import LossType
         from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
@@ -873,17 +876,23 @@ class TestFinish:
         worker.begin_train_step(loss_fn=_normalization_loss_fn("group_token_mean"))
         batch = _fake_batch()
         batch["sample_mask"].zero_()
-        batch["sample_mask"][0] = sample_weight
         batch["token_mask"].zero_()
-        batch["token_mask"][0, 1] = 1.0
-        batch[GROUP_TOKEN_MEAN_WEIGHT] = torch.full((8,), 1.0 / sample_weight)
+        batch[GROUP_TOKEN_MEAN_WEIGHT] = torch.zeros_like(batch["sample_mask"])
+        if sample_weight > 0:
+            batch["sample_mask"][0] = sample_weight
+            batch["token_mask"][0, 1] = 1.0
+            batch[GROUP_TOKEN_MEAN_WEIGHT][0] = 1.0 / sample_weight
         worker.train_microbatch(batch)
         assert worker._train_step_state["local_valid_toks"].item() == sample_weight
-        assert worker._train_step_state["local_objective_denominator"].item() == 1.0
+        expected_groups = 1 if sample_weight > 0 else 0
+        assert (
+            worker._train_step_state["local_objective_denominator"].item()
+            == expected_groups
+        )
 
         worker.finish_train_step()
 
-        expected = torch.full_like(indexer_param.main_grad, 1.0 / sample_weight)
+        expected = torch.full_like(indexer_param.main_grad, expected_grad)
         torch.testing.assert_close(indexer_param.main_grad, expected)
 
     def test_group_token_mean_preserves_auxiliary_token_normalization_across_dp(
