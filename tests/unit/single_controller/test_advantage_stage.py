@@ -665,6 +665,7 @@ def _controller(
     reward_shaping: RewardShapingConfig | None = None,
     stage_config: AdvantageStageConfig | None = None,
     group_token_mean: bool = False,
+    loss_config: ClippedPGLossConfig | None = None,
 ):
     """Build the controller stub _advantage_stage needs, and nothing more.
 
@@ -685,7 +686,8 @@ def _controller(
     )
     is_opd = estimator_name == "opd"
     estimator = create_advantage_estimator(
-        algo.adv_estimator, ClippedPGLossConfig(reference_policy_kl_penalty=0.0)
+        algo.adv_estimator,
+        loss_config or ClippedPGLossConfig(reference_policy_kl_penalty=0.0),
     )
     config = AdvantageStageConfig(
         advantage=AdvantageConfig(),
@@ -836,6 +838,114 @@ def test_opd_global_baseline_pool_matches_full_batch() -> None:
             [store.rows[f"s{i}"]["advantages"][1] for i in range(len(rows))]
         )
         torch.testing.assert_close(advantages, expected)
+
+
+@pytest.mark.parametrize("estimator_name", ["grpo", "gdpo"])
+@pytest.mark.parametrize("num_actors", [0, 3])
+def test_reward_side_kl_reaches_the_stage_exactly_once(
+    estimator_name: str, num_actors: int
+) -> None:
+    """The stage must forward both logprobs to GRPO and GDPO and preserve sharding rules."""
+    kl_coef = 0.2
+    results: dict[tuple[bool, float], torch.Tensor] = {}
+    for use_kl_in_reward, coef in ((False, 0.0), (True, 0.0), (True, kl_coef)):
+        loss_config = ClippedPGLossConfig(
+            use_kl_in_reward=use_kl_in_reward, reference_policy_kl_penalty=coef
+        )
+        master_config = SimpleNamespace(
+            grpo=GRPOConfig(
+                num_prompts_per_step=NUM_GROUPS,
+                num_generations_per_prompt=GROUP_SIZE,
+                adv_estimator=AdvEstimatorConfig(name=estimator_name),
+            ),
+            ppo=None,
+            loss_fn=loss_config,
+            on_policy_distillation=None,
+            policy={"generation": {"top_k": None, "top_p": 1.0}},
+            logger=LoggerConfig(log_dir="/tmp/test-logs"),
+            async_rl=SimpleNamespace(
+                log_full_train_data=False, debug_writer=DebugWriterConfig()
+            ),
+            token_capture=TokenCaptureConfig(),
+        )
+        config = AdvantageStageConfig.from_master_config(master_config)
+        assert config.policy_logprobs_required
+        assert config.reference_logprobs_required == (coef > 0)
+        assert config.shardable == (estimator_name == "grpo")
+        if estimator_name == "gdpo":
+            config = replace(
+                config,
+                advantage=AdvantageConfig(
+                    repeated_batch_fields=["reward/correctness", "reward/format"]
+                ),
+            )
+        rows = _rows()
+        for idx, row in enumerate(rows.values()):
+            row["token_mask"] = torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0])
+            row["reference_policy_logprobs"] = row["prev_logprobs"] - 0.5
+            row["reward/correctness"] = row["total_reward"]
+            row["reward/format"] = torch.tensor(float(idx % 3))
+        store = _RowStore(rows)
+        ctrl = _controller(
+            estimator_name,
+            num_actors,
+            store,
+            stage_config=config,
+            loss_config=loss_config,
+        )
+        asyncio.run(ctrl._advantage_stage(_pool_meta()))
+        if num_actors:
+            expected_calls = [8, 8, 8] if estimator_name == "grpo" else [24]
+            assert [
+                call for actor in ctrl._advantage_actors for call in actor.calls
+            ] == expected_calls
+        results[(use_kl_in_reward, coef)] = torch.stack(
+            [store.rows[f"s{i}"]["advantages"] for i in range(len(rows))]
+        )
+
+    torch.testing.assert_close(results[(True, 0.0)], results[(False, 0.0)])
+    policy = torch.stack([row["prev_logprobs"] for row in _rows().values()])
+    kl = torch.exp(torch.tensor(-0.5)) - 1 + 0.5  # k3 for logr = ref - policy = -0.5
+    token_mask = torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0]).expand_as(policy)
+    penalty = (kl_coef * kl * token_mask).expand_as(policy)
+    assert penalty.abs().sum() > 0
+    torch.testing.assert_close(results[(True, 0.0)] - results[(True, kl_coef)], penalty)
+
+
+def test_reward_side_kl_zero_coef_skips_logprobs_under_force_on_policy() -> None:
+    """A zero KL coefficient must not force logprob fetches when force_on_policy_ratio is on."""
+    loss_config = ClippedPGLossConfig(
+        use_kl_in_reward=True,
+        reference_policy_kl_penalty=0.0,
+        force_on_policy_ratio=True,
+    )
+    master_config = SimpleNamespace(
+        grpo=GRPOConfig(
+            num_prompts_per_step=NUM_GROUPS,
+            num_generations_per_prompt=GROUP_SIZE,
+            adv_estimator=AdvEstimatorConfig(name="grpo"),
+            seq_logprob_error_threshold=None,
+        ),
+        ppo=None,
+        loss_fn=loss_config,
+        on_policy_distillation=None,
+        policy={"generation": {"top_k": None, "top_p": 1.0}},
+        logger=LoggerConfig(log_dir="/tmp/test-logs"),
+        async_rl=SimpleNamespace(
+            log_full_train_data=False, debug_writer=DebugWriterConfig()
+        ),
+        token_capture=TokenCaptureConfig(),
+    )
+    config = AdvantageStageConfig.from_master_config(master_config)
+    assert not config.policy_logprobs_required
+    assert not config.reference_logprobs_required
+    rows = _rows()
+    for row in rows.values():
+        row.pop("prev_logprobs")
+    store = _RowStore(rows)
+    ctrl = _controller("grpo", 0, store, stage_config=config, loss_config=loss_config)
+    asyncio.run(ctrl._advantage_stage(_pool_meta()))
+    assert all("advantages" in row for row in store.rows.values())
 
 
 @pytest.mark.parametrize("normalize_advantages", [False, True])
