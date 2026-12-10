@@ -238,7 +238,11 @@ class TestNoHealthyBackend:
                 status, body, _ = await harness.call("/v1/chat/completions")
                 assert status == 409
                 assert status not in gym_retry_codes
-                assert b"no healthy generation backend" in body
+                payload = json.loads(body)
+                assert payload["error"]["type"] == "server_error"
+                assert payload["error"]["code"] == "no_healthy_backend"
+                assert "no healthy generation backend" in payload["error"]["message"]
+                assert payload["backends"] == [backend.url]
                 assert backend.requests == [], "nothing should have been dispatched"
 
         asyncio.run(_main())
@@ -562,8 +566,9 @@ class TestBackendErrorHandling:
 
         async def _main():
             async with _Harness([wedged], backend_timeout_s=0.5) as harness:
-                status, _, _ = await harness.call("/v1/chat/completions")
+                status, body, _ = await harness.call("/v1/chat/completions")
                 assert status == 409
+                assert json.loads(body)["error"]["code"] == "backend_failed"
 
         asyncio.run(_main())
 
