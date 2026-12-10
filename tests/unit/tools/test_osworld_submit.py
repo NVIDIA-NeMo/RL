@@ -236,3 +236,111 @@ fi
     assert first.returncode == 0, first.stderr
     assert log.read_text().splitlines() == expected_events
     assert all(marker.is_file() for marker in markers.values())
+
+
+def _extract_ray_sub_setup_and_start_block(role: str) -> str:
+    """Extract the production setup-and-start snippet from ray.sub."""
+    source = (REPO_ROOT / "ray.sub").read_text()
+    section_marker = (
+        "head_cmd=$(cat <<EOF" if role == "head" else "worker_cmd=$(cat <<EOF"
+    )
+    section_start = source.index(section_marker)
+    setup_marker = (
+        '  if [[ -n "$SETUP_COMMAND_FILE" ]] && [[ -f "$SETUP_COMMAND_FILE" ]]; then'
+    )
+    block_start = source.index(setup_marker, section_start)
+    if role == "head":
+        end_marker = "\n    break\n  fi"
+    else:
+        end_marker = "\nEOFINNER"
+    block_end = source.index(end_marker, block_start) + len(end_marker)
+    block = source[block_start:block_end]
+    if role == "head":
+        # Replace loop-only `break` with `exit 0` so the snippet runs outside the retry loop
+        # while preserving `if cat <<EOFINNER | bash; then ... fi` and non-`set -e` semantics.
+        block = block.replace("\n    break\n  fi", "\n    exit 0\n  fi")
+    return block
+
+
+@pytest.mark.parametrize("role", ["head", "worker"])
+@pytest.mark.parametrize("setup_fails", [True, False], ids=["setup_fails", "setup_ok"])
+def test_ray_sub_setup_command_failure_exits_before_ray_start(
+    tmp_path: Path, role: str, setup_fails: bool
+) -> None:
+    events = tmp_path / "events.log"
+    setup_script = tmp_path / "setup.sh"
+    setup_script.write_text(
+        f'#!/bin/bash\necho "setup" >> {shlex.quote(str(events))}\n'
+        f"exit {7 if setup_fails else 0}\n"
+    )
+    setup_script.chmod(0o755)
+
+    fake_ray = tmp_path / "fake-ray"
+    fake_ray.write_text(
+        f'#!/bin/bash\necho "ray $*" >> {shlex.quote(str(events))}\nexit 0\n'
+    )
+    fake_ray.chmod(0o755)
+
+    snippet = _extract_ray_sub_setup_and_start_block(role)
+    # Render the extracted snippet through bash's heredoc expansion just as ray.sub builds
+    # head_cmd / worker_cmd, then execute the rendered script with ray.sub's error mode
+    # (set -o pipefail on head, no set -e on either role).
+    render_env = {
+        "PATH": os.defpath,
+        "SETUP_COMMAND_FILE": str(setup_script),
+        "RAY_CLI": str(fake_ray),
+        "head_node_ip": "127.0.0.1",
+        "ip_head": "127.0.0.1:6379",
+        "PORT": "6379",
+        "RAY_CLIENT_SERVER_PORT": "10001",
+        "DASHBOARD_PORT": "8265",
+        "MIN_WORKER_PORT": "20000",
+        "MAX_WORKER_PORT": "20100",
+        "NODE_MANAGER_PORT": "1301",
+        "OBJECT_MANAGER_PORT": "1401",
+        "RUNTIME_ENV_AGENT_PORT": "1501",
+        "DASHBOARD_AGENT_GRPC_PORT": "1601",
+        "DASHBOARD_AGENT_LISTEN_PORT": "1701",
+        "METRICS_EXPORT_PORT": "1801",
+        "RAY_DEBUGGER_ARGS": "",
+        "num_retries": "1",
+        "WORKER_NUM_RETRIES": "1",
+    }
+    rendered = subprocess.run(
+        ["bash", "-c", f"cat <<EOF\n{snippet}\nEOF"],
+        env=render_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout
+
+    error_mode = "set -o pipefail\n" if role == "head" else ""
+    runtime_script = f"{error_mode}count=0\nSLURM_PROCID=0\nRAY_RESOURCES='{{}}'\nHEAD_RAY_RESOURCE_ARGS=''\n{rendered}\n"
+    completed = subprocess.run(
+        ["bash", "-c", runtime_script],
+        env={"PATH": os.defpath},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    recorded = events.read_text().splitlines()
+    assert recorded[0] == "setup"
+    if setup_fails:
+        assert completed.returncode != 0
+        assert not any(line.startswith("ray ") for line in recorded), recorded
+    else:
+        assert completed.returncode == 0, completed.stderr
+        expected_flag = "--head" if role == "head" else "--address 127.0.0.1:6379"
+        assert any(
+            line.startswith("ray start ") and expected_flag in line for line in recorded
+        ), recorded
+
+
+def test_ray_sub_attach_helper_uses_container_workdir() -> None:
+    source = (REPO_ROOT / "ray.sub").read_text()
+    assert 'CONTAINER_CWD="$CONTAINER_WORKDIR"' in source
+    assert "scontrol show job" not in source
+    assert "--container-name=ray-head --container-workdir=$CONTAINER_CWD" in source
+    assert "--container-name=ray-worker --container-workdir=$CONTAINER_CWD" in source
