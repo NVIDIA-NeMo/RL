@@ -165,21 +165,13 @@ def _controller(
         )
     else:
         settings["num_generations_per_prompt"] = 3
-    config = (
-        grpo
-        if isinstance(grpo, GRPOConfig)
-        else GRPOConfig(**(settings | (grpo or {})))
-    )
+    config = GRPOConfig(**(settings | (grpo or {})))
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
     ctrl._dp_client = _DataPlane(meta, data)
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._advantage_cfg = AdvantageConfig()
-    loss_cfg = (
-        loss
-        if isinstance(loss, ClippedPGLossConfig)
-        else ClippedPGLossConfig(**(loss or {}))
-    )
+    loss_cfg = ClippedPGLossConfig(**(loss or {}))
     ctrl._advantage_estimator = create_advantage_estimator(
         config.adv_estimator, loss_cfg
     )
@@ -946,11 +938,12 @@ def test_unsupported_forest_estimator_or_objective_is_rejected(grpo, loss):
     assert not ctrl._dp_client.puts
 
 
-def _ppo_controller(meta, data, **gae):
+def _ppo_controller(meta, data, *, masked_reward_policy="exclude", **gae):
     """The GRPO harness above, switched to PPO with per-row GAE."""
     ctrl = _controller(meta, data)
     config = PPOConfig(
         num_generations_per_prompt=ctrl._algo_cfg.num_generations_per_prompt,
+        masked_reward_policy=masked_reward_policy,
         adv_estimator=GAEConfig(gae_lambda=1.0, gae_gamma=1.0, **gae),
     )
     ctrl._algo_cfg = config
@@ -1038,6 +1031,35 @@ def test_forest_ppo_whitening_excludes_masked_rows_and_execution_padding() -> No
     )
     torch.testing.assert_close(data["advantages"], expected)
     assert data["advantages"][2:].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("mask_field", ["mask_sample", "sample_mask"])
+def test_ppo_masked_reward_policy_changes_whitening_not_loss(mask_field: str) -> None:
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
+    data = _with_values(data, seed=1)
+    data[mask_field][2] = True if mask_field == "mask_sample" else 0.0
+    data["token_mask"][-1] = torch.tensor([0.0, 1.0, 1.0])
+    inputs = data.clone()
+    results = {}
+    for policy in ("exclude", "include"):
+        current = inputs.clone()
+        ctrl = _ppo_controller(meta, current, masked_reward_policy=policy)
+        asyncio.run(ctrl._advantage_stage(meta))
+        results[policy] = current["advantages"].clone()
+        assert current["sample_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
+        assert current["advantages"][2:].count_nonzero() == 0
+    keep = torch.tensor([1.0, 1.0, 0.0, 0.0])
+    real = torch.tensor([1.0, 1.0, 1.0, 0.0]).unsqueeze(-1)
+    expected, _ = ctrl._advantage_estimator.compute_advantage(
+        prompt_ids=None,
+        rewards=inputs["total_reward"].float(),
+        mask=inputs["token_mask"] * real,
+        values=inputs["values"],
+    )
+    torch.testing.assert_close(
+        results["include"], expected * inputs["token_mask"] * keep.unsqueeze(-1)
+    )
+    assert not torch.allclose(results["include"], results["exclude"])
 
 
 def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:
@@ -1269,22 +1291,19 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
     assert sorted(n for actor in actors for n in actor.calls) == [meta.size]
 
 
-def _forest_reinforce_pp_settings() -> tuple[GRPOConfig, ClippedPGLossConfig]:
+def _forest_reinforce_pp_settings() -> tuple[dict, dict]:
     return (
-        GRPOConfig(
-            num_generations_per_prompt=2,
-            adv_estimator=AdvEstimatorConfig(
-                name="reinforce_plus_plus", minus_baseline=True
-            ),
-            masked_reward_policy="include",
-        ),
-        ClippedPGLossConfig(
-            use_importance_sampling_correction=True,
-            truncated_importance_sampling_type="seq-mask-tis",
-            truncated_importance_sampling_ratio_min=0.999,
-            truncated_importance_sampling_ratio=1.002,
-            force_on_policy_ratio=True,
-        ),
+        {
+            "adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": True},
+            "masked_reward_policy": "include",
+        },
+        {
+            "use_importance_sampling_correction": True,
+            "truncated_importance_sampling_type": "seq-mask-tis",
+            "truncated_importance_sampling_ratio_min": 0.999,
+            "truncated_importance_sampling_ratio": 1.002,
+            "force_on_policy_ratio": True,
+        },
     )
 
 
@@ -1315,7 +1334,7 @@ def test_forest_reinforce_plus_plus_matches_token_weighted_baseline_whitening() 
     # for whitening, and receives advantage 0.
     data["mask_sample"][4] = True
 
-    validate_forest_objective(grpo_cfg, loss_cfg)
+    validate_forest_objective(GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg))
     ctrl = _controller(meta, data, grpo=grpo_cfg, loss=loss_cfg)
     assert not ctrl._advantage_stage_config.shardable
 
@@ -1366,11 +1385,7 @@ def test_forest_reinforce_plus_plus_never_shards_across_actors() -> None:
     "grpo_override,loss_override,expected_error",
     [
         (
-            {
-                "adv_estimator": AdvEstimatorConfig(
-                    name="reinforce_plus_plus", minus_baseline=False
-                )
-            },
+            {"adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": False}},
             {},
             "grpo.adv_estimator.minus_baseline",
         ),
@@ -1408,11 +1423,12 @@ def test_forest_reinforce_plus_plus_objective_guards(
     grpo_override, loss_override, expected_error
 ) -> None:
     grpo_cfg, loss_cfg = _forest_reinforce_pp_settings()
-    # Exercise only the Forest cross-field guard on an otherwise valid config.
-    grpo_cfg = grpo_cfg.model_copy(update=grpo_override)
-    loss_cfg = loss_cfg.model_copy(update=loss_override)
+    grpo_cfg = {**grpo_cfg, **grpo_override}
+    loss_cfg = {**loss_cfg, **loss_override}
     with pytest.raises(ValueError, match=expected_error):
-        validate_forest_objective(grpo_cfg, loss_cfg)
+        validate_forest_objective(
+            GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg)
+        )
 
 
 def _with_failure_scope(ctrl, scope: str, *, uncontinued_roots: bool = False):
@@ -1454,6 +1470,33 @@ def test_finalizer_masked_rows_stay_masked_without_failing_their_owner(scope):
     assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0]
     expected = torch.tensor([-0.5, 0.0, 0.5])
     torch.testing.assert_close(data["advantages"][:, 0], expected)
+
+
+@pytest.mark.parametrize("mask_source", ["overlong", "finalizer"])
+def test_forest_reinforce_plus_plus_whitens_only_surviving_segments(
+    mask_source: str,
+) -> None:
+    meta, data = _batch([("a", [(0.0, 3), (1.0, 1)])])
+    grpo_cfg, loss_cfg = _forest_reinforce_pp_settings()
+    if mask_source == "overlong":
+        data["truncated"][1] = True
+        grpo_cfg["overlong_filtering"] = True
+    else:
+        data["sample_mask"][1] = 0
+    ctrl = _with_failure_scope(
+        _controller(meta, data, grpo=grpo_cfg, loss=loss_cfg), "row"
+    )
+
+    _, valid = asyncio.run(ctrl._advantage_stage(meta))
+
+    assert valid
+    assert data["sample_mask"].tolist() == [1.0, 0.0, 1.0, 1.0]
+    # Four surviving response tokens carry the first owner's delta and two carry the sibling's.
+    low = -1 / math.sqrt(2)
+    expected = torch.tensor([low, 0.0, low, math.sqrt(2)])
+    torch.testing.assert_close(
+        data["advantages"], expected[:, None].expand_as(data["advantages"])
+    )
 
 
 @pytest.mark.parametrize("scope", ["owner", "row"])

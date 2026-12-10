@@ -830,7 +830,10 @@ def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
         raise ValueError(
             "ppo.adv_estimator.normalize_advantages=true is incompatible with "
             "loss_fn.seq_logprob_error_in_loss=true. Set normalize_advantages=false "
-            "or seq_logprob_error_in_loss=false to normalize over the filtered batch."
+            "and ppo.masked_reward_policy=exclude, or set "
+            "seq_logprob_error_in_loss=false to filter before advantage calculation. "
+            "Normalization then follows ppo.masked_reward_policy: exclude uses "
+            "the filtered batch; include retains real loss-masked response tokens."
         )
     policy = master_config.policy
     if "megatron_cfg" not in policy or not policy["megatron_cfg"]["enabled"]:
