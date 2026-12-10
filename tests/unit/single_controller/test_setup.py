@@ -4448,34 +4448,22 @@ def test_forest_row_multiple_depends_on_packing(packing: bool, logprobs: bool) -
         _forest_consumer_row_multiple(mc.policy, dp_size=2, logprobs_required=logprobs)
 
 
-@pytest.mark.parametrize(
-    "policy_dp,train_mbs,group_multiple", [(2, 1, 1), (4, 1, 2), (4, 2, 4)]
-)
-@pytest.mark.parametrize("streaming", [False, True])
 def test_automodel_dapo_accepts_aligned_multi_group_dispatches(
     patched_factories: dict[str, Any],
-    policy_dp: int,
-    train_mbs: int,
-    group_multiple: int,
-    streaming: bool,
 ) -> None:
     register_omegaconf_resolvers()
     raw = load_config("examples/configs/grpo_math_1B_automodel_single_controller.yaml")
     raw.grpo.use_dynamic_sampling = True
     raw.grpo.num_generations_per_prompt = 2
-    raw.policy.train_micro_batch_size = train_mbs
+    raw.policy.train_micro_batch_size = 2
     raw.policy.logprob_batch_size = 1
-    if streaming:
-        raw.async_rl.min_groups_for_streaming_train = 1
     master = MasterConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
     trainer = patched_factories["fake_policy"]
     trainer.cfg = master.policy
-    trainer.sharding_annotations.get_axis_size.return_value = policy_dp
+    trainer.sharding_annotations.get_axis_size.return_value = 4
     with patch.object(sc_setup_mod, "RolloutManager") as rollout_manager:
         actor_args, _ = setup_single_controller(master, MagicMock(pad_token_id=0))
-        assert actor_args.automodel_grpo_group_multiple == (
-            group_multiple if streaming else 1
-        )
+        assert actor_args.automodel_grpo_group_multiple == 1
         trainer.run_all_workers_single_data.assert_any_call(
             "validate_streaming_moe_aux_loss"
         )

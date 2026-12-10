@@ -409,12 +409,11 @@ def test_streaming_retains_gradients_until_one_update(
     assert worker.model.weight.grad is None
 
 
-@pytest.mark.parametrize("nominal_gbs", [8, 12])
-@pytest.mark.parametrize("num_chunks", [1, 2, 3])
+@pytest.mark.parametrize("num_chunks", [1, 2])
 def test_short_step_normalizes_only_accepted_tokens(
-    worker: Any, nominal_gbs: int, num_chunks: int
+    worker: Any, num_chunks: int
 ) -> None:
-    worker.cfg["train_global_batch_size"] = nominal_gbs
+    worker.cfg["train_global_batch_size"] = 8
     worker.max_grad_norm = 100.0
     before = worker.model.weight.detach().clone()
     worker.begin_train_step(

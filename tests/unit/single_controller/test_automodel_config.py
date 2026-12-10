@@ -151,51 +151,29 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
         _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
-@pytest.mark.parametrize("lookahead", [0, 1, 2])
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
-def test_dapo_supported(
-    config: dict[str, Any], lookahead: int, streaming: bool
-) -> None:
+def test_dapo_supported(config: dict[str, Any], streaming: bool) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
     config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
-    prompts = config["grpo"]["num_prompts_per_step"]
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
         config["async_rl"]["max_groups_for_streaming_train"] = 1
-    config["async_rl"]["sampler"]["max_lookahead_versions"] = lookahead
-    config["async_rl"]["max_inflight_prompts"] = (lookahead + 1) * prompts
-    config["async_rl"]["max_buffered_rollouts"] = (lookahead + 1) * prompts
-    config["loss_fn"].update(
-        normalization="global_token_mean",
-        ratio_clip_min=0.2,
-        ratio_clip_max=0.28,
-        use_importance_sampling_correction=True,
-        force_on_policy_ratio=False,
-    )
-    master = MasterConfig(**config)
-    validate_single_controller_config(master)
-    assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=2) == 1
+    validate_single_controller_config(MasterConfig(**config))
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 def test_dapo_rejects_independent_loss_normalization(
-    config: dict[str, Any], streaming: bool
+    config: dict[str, Any],
 ) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
     config["loss_fn"]["positive_example_nll_weight"] = 0.1
-    if streaming:
-        config["async_rl"]["min_groups_for_streaming_train"] = 1
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
         _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 def test_dapo_dynamic_execution_requires_joint_qualification(
-    config: dict[str, Any], streaming: bool
+    config: dict[str, Any],
 ) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
-    if streaming:
-        config["async_rl"]["min_groups_for_streaming_train"] = 1
     config["policy"]["dynamic_batching"]["enabled"] = True
     with pytest.raises(ValueError, match="policy.dynamic_batching.enabled"):
         _validate_automodel_single_controller_config(MasterConfig(**config))

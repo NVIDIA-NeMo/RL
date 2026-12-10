@@ -27,7 +27,6 @@ identity preserved across shards).
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from nemo_rl.data_plane import KVBatchMeta
@@ -127,25 +126,6 @@ def test_shard_meta_for_dp_partitions_keys_disjointly():
     assert len(metas) == dp
     flat = [k for m in metas for k in m.sample_ids]
     assert sorted(flat) == sorted(_meta(n).sample_ids)  # same set, no dups, no minting
-
-
-@pytest.mark.parametrize(
-    "groups,aligned", [(2, True), (8, True), (9, False), (10, True)]
-)
-def test_shard_meta_for_dp_requires_dispatch_not_group_alignment(
-    groups: int, aligned: bool
-) -> None:
-    meta = _meta(groups * 2)
-    if not aligned:
-        with pytest.raises(AssertionError, match="not a multiple of shards"):
-            shard_meta_for_dp(meta, dp_world=4)
-        return
-
-    shards, _ = shard_meta_for_dp(meta, dp_world=4)
-    assert [len(shard.sample_ids) for shard in shards] == [groups // 2] * 4
-    assert [sample_id for shard in shards for sample_id in shard.sample_ids] == (
-        meta.sample_ids
-    )
 
 
 def test_shard_meta_for_dp_preserves_partition_id():

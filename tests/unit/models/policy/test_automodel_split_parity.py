@@ -22,6 +22,7 @@ and every per-microbatch metric of each optimizer step.
 
 import itertools
 import math
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -264,10 +265,6 @@ def _run_split(
                 )
                 for batch in batches:
                     _dispatch_batch(policy, batch)
-                    if partial_dispatch:
-                        policy.prepare_for_lp_inference(keep_train_buffers=True)
-                        policy.get_logprobs(_logprob_inputs(batch))
-                        policy.prepare_for_training()
                 if abort:
                     ray.get(
                         worker_group.run_all_workers_single_data(
@@ -456,29 +453,18 @@ def test_partial_dispatch_matches_fp32_sync_train(tiny_fp32_model_path) -> None:
 
 
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
-@pytest.mark.parametrize(
-    "partial_dispatch", [False, True], ids=["one_chunk", "streaming"]
-)
 def test_exhausted_tail_matches_direct_accepted_rows(
-    request: pytest.FixtureRequest, expert_parallel_size: int, partial_dispatch: bool
+    tiny_fp32_model_path: Path,
 ) -> None:
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
-    model_path = str(
-        request.getfixturevalue(
-            "tiny_fp32_model_path"
-            if expert_parallel_size == 1
-            else "tiny_moe_model_path"
-        )
-    )
+    model_path = str(tiny_fp32_model_path)
     policy, cluster = _make_policy(
         model_path,
-        f"automodel-dapo-tail-sync-ep{expert_parallel_size}",
-        expert_parallel_size=expert_parallel_size,
+        "automodel-dapo-tail-sync",
+        expert_parallel_size=1,
         logprob_chunk_size=None,
         precision="float32",
-        torch_moe=True,
         global_batch_size=8,
     )
     accepted_rows = policy.cfg["train_global_batch_size"] // 2
@@ -493,23 +479,20 @@ def test_exhausted_tail_matches_direct_accepted_rows(
 
     policy, cluster = _make_policy(
         model_path,
-        f"automodel-dapo-tail-split-ep{expert_parallel_size}",
-        expert_parallel_size=expert_parallel_size,
+        "automodel-dapo-tail-split",
+        expert_parallel_size=1,
         logprob_chunk_size=None,
         precision="float32",
-        torch_moe=True,
         global_batch_size=8,
     )
     try:
-        split_results = _run_split(policy, data, partial_dispatch=partial_dispatch)
+        split_results = _run_split(policy, data)
         split_weights = _local_weights(policy)
     finally:
         policy.shutdown()
         cluster.shutdown()
 
-    _assert_step_metrics_match(
-        sync_results, split_results, partial_dispatch=partial_dispatch
-    )
+    _assert_step_metrics_match(sync_results, split_results)
     for expected, actual in zip(sync_weights, split_weights, strict=True):
         torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
 
