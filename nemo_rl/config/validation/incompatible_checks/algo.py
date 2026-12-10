@@ -97,6 +97,9 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         tis_type = loss_fn.truncated_importance_sampling_type
         tis_max = loss_fn.truncated_importance_sampling_ratio
         tis_min = loss_fn.truncated_importance_sampling_ratio_min
+        gating = loss_fn.is_correction_gating
+        actor_min = loss_fn.actor_importance_sampling_ratio_min
+        actor_max = loss_fn.actor_importance_sampling_ratio_max
 
         # group token mean
         if normalization == "group_token_mean":
@@ -144,6 +147,27 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "Dual clipping overwrites CISPO. Set loss_fn.ratio_clip_c=null when loss_fn.use_cispo=true."
                 )
 
+        # actor importance sampling bounds
+        if actor_max is not None and actor_min > actor_max:
+            raise ValueError(
+                "loss_fn.actor_importance_sampling_ratio_min cannot exceed "
+                f"loss_fn.actor_importance_sampling_ratio_max, got {actor_min} and {actor_max}."
+            )
+
+        # sequence divergence gates use only an upper bound
+        if gating != "ratio":
+            if tis_type != "seq-mask-tis":
+                raise ValueError(
+                    f"loss_fn.is_correction_gating={gating!r} requires "
+                    f"loss_fn.truncated_importance_sampling_type='seq-mask-tis', got {tis_type!r}."
+                )
+
+            if tis_min is not None and tis_min > 0:
+                raise ValueError(
+                    f"loss_fn.is_correction_gating={gating!r} requires "
+                    f"loss_fn.truncated_importance_sampling_ratio_min <= 0 or null, got {tis_min}."
+                )
+
         # truncated importance sampling
         if tis_type is not None:
             # importance sampling correction
@@ -161,7 +185,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 raise ValueError(
                     f"loss_fn.truncated_importance_sampling_ratio_min must be <= truncated_importance_sampling_ratio, got {tis_min} and {tis_max}."
                 )
-            if tis_type != "tis" and tis_min is None:
+            if tis_type != "tis" and gating == "ratio" and tis_min is None:
                 raise ValueError(
                     f"{tis_type} requires loss_fn.truncated_importance_sampling_ratio_min."
                 )
@@ -190,6 +214,18 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         if loss_fn.score_centering and (sequence_ratios or tis_type == "seq-mask-tis"):
             raise ValueError(
                 "loss_fn.score_centering requires token-level ratios without seq-mask-tis."
+            )
+
+        # the centering term models the IS mode, not an extra clamp on actor weights
+        if (
+            loss_fn.score_centering
+            and correction
+            and (actor_min != 0.0 or actor_max is not None)
+        ):
+            raise ValueError(
+                "loss_fn.score_centering does not support actor importance-sampling bounds. "
+                "Set loss_fn.actor_importance_sampling_ratio_min=0 and "
+                "loss_fn.actor_importance_sampling_ratio_max=null."
             )
 
         # reward scaling

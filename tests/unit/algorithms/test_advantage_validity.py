@@ -19,6 +19,7 @@ import torch
 
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
+    FlashREINFORCEAdvantageEstimator,
     GDPOAdvantageEstimator,
     GRPOAdvantageEstimator,
     ReinforcePlusPlusAdvantageEstimator,
@@ -446,3 +447,42 @@ def test_reinforce_pp_include_policy_needs_real_logprobs_through_worker_filterin
     dropped = advantages(loss_weights)
     trainable = (token_mask * loss_weights[:, None]).bool()
     assert not torch.allclose(dropped[trainable], expected[trainable])
+
+
+# ── FlashREINFORCE ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("masked_reward", [0.0, 1000.0, float("nan")])
+def test_flash_reinforce_masked_rows_do_not_bias_batch_mean(masked_reward):
+    estimator = FlashREINFORCEAdvantageEstimator(
+        AdvEstimatorConfig(name="flash_reinforce"),
+        ClippedPGLossConfig(reference_policy_kl_penalty=0.0),
+    )
+    prompt_ids = torch.arange(4, dtype=torch.long).unsqueeze(-1)
+    rewards = torch.tensor([1.0, 3.0, 5.0, masked_reward])
+    valid_mask = torch.tensor([1.0, 1.0, 1.0, 0.0])
+    mask = torch.ones(4, 5)
+
+    adv = estimator.compute_advantage(prompt_ids, rewards, mask, valid_mask=valid_mask)
+    # Batch mean over valid rows is mean(1, 3, 5) = 3; masked row gets 0.
+    torch.testing.assert_close(adv[0], torch.full((5,), -2.0))
+    torch.testing.assert_close(adv[1], torch.full((5,), 0.0))
+    torch.testing.assert_close(adv[2], torch.full((5,), 2.0))
+    torch.testing.assert_close(adv[3], torch.full((5,), 0.0))
+    assert torch.isfinite(adv).all()
+
+
+def test_flash_reinforce_none_valid_mask_matches_all_ones():
+    estimator = FlashREINFORCEAdvantageEstimator(
+        AdvEstimatorConfig(name="flash_reinforce"),
+        ClippedPGLossConfig(reference_policy_kl_penalty=0.0),
+    )
+    prompt_ids = torch.arange(3, dtype=torch.long).unsqueeze(-1)
+    rewards = torch.tensor([0.0, 1.0, 2.0])
+    mask = torch.ones(3, 4)
+
+    implicit = estimator.compute_advantage(prompt_ids, rewards, mask)
+    explicit = estimator.compute_advantage(
+        prompt_ids, rewards, mask, valid_mask=torch.ones(3)
+    )
+    assert torch.equal(implicit, explicit)
