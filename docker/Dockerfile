@@ -27,6 +27,8 @@
 #   --build-arg BUILD_DYNAMO=1
 # Optional: drop the uv cache from the image (smaller, but no offline `uv run --extra`):
 #   --build-arg STRIP_UV_CACHE=1
+# Optional: install packages over the locked ones in the worker venvs (see docs/docker.md), e.g. for Rubin:
+#   --build-arg VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
 
 ARG BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.05-cuda13.2-devel-ubuntu24.04
 # Global so every stage's uv cache mount id (BASE_IMAGE-UV_VERSION-HYBRID_EP_MULTINODE)
@@ -745,6 +747,19 @@ EOF
 # Potentially not necessary if the repo is passed in as a complete repository (w/ full git history),
 # so do a quick check before trying to unshallow.
 RUN git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallow || true
+# Opt-in, off by default: a directory of requirements files, one per extra (<extra>.txt).
+# Each file is installed over the locked packages in every worker venv that carries that
+# extra, e.g. to run vLLM on a torch built for a newer CUDA toolkit than the one uv.lock pins:
+#   --build-arg VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
+# VENV_PACKAGE_OVERRIDES_INDEX is a comma-separated list of extra indexes.
+# uv.lock cannot express this per extra: the base project also requires torch, so a second
+# torch index for the vllm extra conflicts with it in the same resolution fork. The venvs
+# then no longer match uv.lock: anything that re-syncs them from the lock
+# (NRL_FORCE_REBUILD_VENVS=true, nemo_rl/utils/prefetch_venvs.py) gets the locked packages
+# back. Every venv with the extra is changed, not only the vLLM engines (see
+# nemo_rl/distributed/actor_environments.py).
+ARG VENV_PACKAGE_OVERRIDES_DIR=
+ARG VENV_PACKAGE_OVERRIDES_INDEX=https://download.pytorch.org/whl/cu134,https://flashinfer.ai/whl/,https://flashinfer.ai/whl/cu130
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
 # Same materialize/sync-back/strip dance as the dependency-install and
@@ -779,6 +794,66 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.
 UV_LINK_MODE=hardlink uv run nemo_rl/utils/prefetch_venvs.py $(cut -f1 /opt/actor_venvs.tsv)
+# override_venv_packages <requirements file named <extra>.txt>
+# Installs the file over the locked packages in every worker venv with that extra.
+override_venv_packages() {
+    local requirements_file="$1" extra check_imports=""
+    extra="$(basename "${requirements_file}" .txt)"
+    if [[ "${extra}" == vllm ]]; then
+        check_imports=", vllm, transformers.audio_utils"
+    fi
+    # --no-config: pyproject.toml's override-dependencies would pin these back.
+    # unsafe-best-match: the override index mirrors only some NVIDIA wheels, so each
+    # package must be free to come from whichever index has the requested version.
+    local override_indexes index_url index_args=()
+    IFS=, read -ra override_indexes <<< "${VENV_PACKAGE_OVERRIDES_INDEX}"
+    for index_url in "${override_indexes[@]}"; do
+        index_args+=(--index "${index_url}")
+    done
+    local venv_name stage extras venv_python venv_site venv_ptxas overridden=0
+    while IFS=$'\t' read -r venv_name stage extras; do
+        if [[ " $extras " != *" ${extra} "* ]]; then
+            continue
+        fi
+        overridden=$((overridden + 1))
+        venv_python="${NEMO_RL_VENV_DIR}/${venv_name}/bin/python"
+        UV_LINK_MODE=hardlink uv pip install --no-config \
+            --python "${venv_python}" \
+            --default-index https://pypi.org/simple \
+            "${index_args[@]}" \
+            --index-strategy unsafe-best-match \
+            --overrides "${requirements_file}" \
+            --requirement "${requirements_file}"
+        # flashinfer points Triton at the ptxas on PATH (the base image's CUDA toolkit)
+        # unless TRITON_PTXAS_BLACKWELL_PATH is already set. That ptxas can be older than
+        # the overridden packages need, so keep Triton on the ptxas its own wheel ships.
+        venv_site="$("${venv_python}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+        venv_ptxas="${venv_site}/triton/backends/nvidia/bin/ptxas-blackwell"
+        if [[ -x "${venv_ptxas}" ]]; then
+            echo "import os; os.environ.setdefault('TRITON_PTXAS_BLACKWELL_PATH', '${venv_ptxas}')" \
+                > "${venv_site}/nemo_rl_venv_override.pth"
+        fi
+        "${venv_python}" -c \
+            "import os, torch, triton${check_imports}; print('venv override [${extra}]:', torch.__version__, torch.version.cuda, triton.__version__, os.environ.get('TRITON_PTXAS_BLACKWELL_PATH'))"
+    done < /opt/actor_venvs.tsv
+    if (( overridden == 0 )); then
+        echo "venv override [${extra}]: no venv has the ${extra} extra (${requirements_file})" >&2
+        return 1
+    fi
+}
+if [[ -n "${VENV_PACKAGE_OVERRIDES_DIR:-}" ]]; then
+    # A mistyped directory must fail the build, not produce an image without the overrides.
+    shopt -s nullglob
+    requirements_files=("${VENV_PACKAGE_OVERRIDES_DIR}"/*.txt)
+    shopt -u nullglob
+    if (( ${#requirements_files[@]} == 0 )); then
+        echo "VENV_PACKAGE_OVERRIDES_DIR=${VENV_PACKAGE_OVERRIDES_DIR} has no <extra>.txt file" >&2
+        exit 1
+    fi
+    for requirements_file in "${requirements_files[@]}"; do
+        override_venv_packages "${requirements_file}"
+    done
+fi
 # The editable installs, wrapper metadata, and build-backend wheels added above are new in
 # this layer; hand only those to the runtime UID so it can re-sync the venvs offline. Stays
 # unconditional even when STRIP_UV_CACHE is set -- see the dependency layer's chown above
