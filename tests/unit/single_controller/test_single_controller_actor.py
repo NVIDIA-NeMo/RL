@@ -77,6 +77,7 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     AsyncRLConfig,
+    KVCacheAfterWeightUpdates,
     ForestConfig,
     ForestConfigDisabled,
     MasterConfig,
@@ -1281,7 +1282,9 @@ async def test_sync_weights_honors_recompute_kv_cache_config(
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
     ctrl._async_cfg = AsyncRLConfig(
-        recompute_kv_cache_after_weight_updates=recompute_kv_cache
+        kv_cache_after_weight_updates=KVCacheAfterWeightUpdates.RECOMPUTE
+        if recompute_kv_cache
+        else KVCacheAfterWeightUpdates.KEEP
     )
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
@@ -1362,6 +1365,61 @@ async def test_sync_weights_honors_recompute_kv_cache_config(
     assert ctrl._rollout_permitted.is_set()
 
 
+@pytest.mark.asyncio
+async def test_sync_weights_publishes_the_served_version_before_resume() -> None:
+    events: list[str] = []
+    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
+    ctrl = object.__new__(controller_cls)
+    ctrl._async_cfg = AsyncRLConfig(
+        kv_cache_after_weight_updates=KVCacheAfterWeightUpdates.SALT_BY_WEIGHT_VERSION
+    )
+    ctrl._rollout_permitted = asyncio.Event()
+    ctrl._rollout_permitted.set()
+    ctrl._gen_fleet = None
+    ctrl._weight_synchronizer = SimpleNamespace(
+        sync_weights=MagicMock(side_effect=lambda **_: events.append("sync"))
+    )
+    ctrl._trainer = SimpleNamespace(
+        sync_params_before_refit=MagicMock(side_effect=lambda: events.append("params"))
+    )
+    ctrl._timer = Timer()
+    ctrl._rollout_manager = SimpleNamespace(resume_request_deadlines=MagicMock())
+    ctrl._gen = SimpleNamespace(
+        pause_generation_for_refit=MagicMock(
+            side_effect=lambda **_: events.append("pause") or True
+        ),
+        requires_kv_scale_sync=False,
+        set_served_weight_version=MagicMock(
+            side_effect=lambda version: events.append(f"served_v{version}")
+        ),
+        resume_generation_after_refit=MagicMock(
+            side_effect=lambda **_: events.append("resume") or True
+        ),
+    )
+    ctrl._rollout_recovery_enabled = False
+    ctrl._master_config = SimpleNamespace(
+        env={"should_use_nemo_gym": True},
+        policy={
+            "generation": {
+                "backend": "vllm",
+                "vllm_cfg": {"async_engine": True, "expose_http_server": True},
+            }
+        },
+        token_capture=SimpleNamespace(enabled=False),
+    )
+    ctrl._inflight_by_group_id = {}
+    ctrl._trainer_version = 7
+
+    await ctrl._sync_weights()
+
+    # A rollout admitted at the resume is salted with the version that landed,
+    # and the caches the rollouts in flight hold are kept.
+    assert events == ["params", "pause", "sync", "served_v7", "resume"]
+    ctrl._gen.pause_generation_for_refit.assert_called_once_with(
+        clear_cache=False, timeout_s=ctrl._refit_await_budget_s()
+    )
+
+
 @pytest.mark.parametrize(
     "synchronizer_cls",
     [SGLangColocatedWeightSynchronizer, SGLangDisaggregatedWeightSynchronizer],
@@ -1433,7 +1491,9 @@ def test_sync_weights_sglang_flushes_only_while_paused(
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
     ctrl._async_cfg = AsyncRLConfig(
-        recompute_kv_cache_after_weight_updates=recompute_kv_cache
+        kv_cache_after_weight_updates=KVCacheAfterWeightUpdates.RECOMPUTE
+        if recompute_kv_cache
+        else KVCacheAfterWeightUpdates.KEEP
     )
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
@@ -1461,7 +1521,9 @@ def test_sync_weights_sglang_flushes_only_while_paused(
 def test_sync_weights_rejects_unconfirmed_inflight_kv_recomputation() -> None:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
-    ctrl._async_cfg = AsyncRLConfig(recompute_kv_cache_after_weight_updates=True)
+    ctrl._async_cfg = AsyncRLConfig(
+        kv_cache_after_weight_updates=KVCacheAfterWeightUpdates.RECOMPUTE
+    )
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
     ctrl._gen_fleet = None
@@ -3954,6 +4016,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
     )
     ctrl._trainer_version = 0
+    ctrl._async_cfg = AsyncRLConfig()
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
     ctrl._trainer_warmup_kwargs = None
     events = []
@@ -4003,6 +4066,7 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
     )
     ctrl._trainer_version = 0
+    ctrl._async_cfg = AsyncRLConfig()
     ctrl._train_steps = 0
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
     ctrl._trainer_warmup_kwargs = None

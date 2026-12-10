@@ -81,6 +81,19 @@ Where the behavior differs from the native endpoint:
 - A call with media is rendered twice: in the frontend for the prompt's token layout, and on the engine, which processes the media. The engine fails a call whose two renders give different token IDs, with HTTP 500. Keep vLLM's processor cache off (`vllm_kwargs.mm_processor_cache_gb: 0`, as the shipped VLM recipes set it; vLLM's default is on): every render worker and every engine has its own cache, and for a processor that sizes an image by the other images of its call (the Nemotron VL and Omni family) a cached image can keep a size a fresh render does not give it.
 - A call NeMo-Gym marks as untrained, such as an LLM judge's on the policy model, keeps its own sampling on the native endpoint, which reads the mark from the `x-ng-sampling: null` header. Dynamo's frontend does not forward that header, so NeMo RL's chat engine reads the mark from the `nemo_rl:gym:` annotation (`ng_sampling`). The pinned NeMo-Gym does not send it there yet: until it does, such a call is refused with HTTP 400 unless it matches the training or validation sampling. Give a judge that samples differently a model server of its own.
 
+### Prefix caches across refits
+
+By default a refit clears every engine's KV cache (`async_rl.kv_cache_after_weight_updates: recompute`), so each rollout in flight prefills its whole history again. `salt_by_weight_version` keeps the caches and separates them by weight version instead:
+
+| Key | Value | Effect |
+|---|---|---|
+| `async_rl.kv_cache_after_weight_updates` | `salt_by_weight_version` | No cache clearing at a refit. Every call of a rollout carries the vLLM `cache_salt` `v<N>`, where `N` is the weight version the engines served when the rollout made its first call. |
+
+- A rollout in flight keeps its salt, and so its cached prefix, across refits. Rollouts that start on the same version share prefixes, and a rollout never reuses blocks cached under an earlier version than the one it started on.
+- The SingleController hands each frontend the version once a refit has landed and before generation resumes. The frontend's chat engine sets the salt, names it to the KV router (`routing.cache_salt`), and the engine tags it for vLLM, so the router scores a call only against blocks cached under its own salt.
+- A rollout is identified by its token-capture key, so the mode needs `token_capture.enabled: true`, NeMo-Gym, and `dynamo: true`; startup rejects it otherwise. A call outside a rollout, such as a judge's, takes the version served when it arrives.
+- A client's own `cache_salt` is kept: the version is appended to it (`<salt>|v<N>`).
+
 ### Rollout recovery
 
 `rollout_recovery.target_level: turn` and `prefix` work through Dynamo with no extra setting. With `prefix`, NeMo-Gym asks the generation backend to cut its running calls at each checkpoint, and re-sends each cut call after a restore.

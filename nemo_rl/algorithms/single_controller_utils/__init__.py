@@ -17,6 +17,7 @@
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     AsyncRLConfig,
+    KVCacheAfterWeightUpdates,
     MasterConfig,
     RolloutCheckpointConfig,
     RolloutFailureConfig,
@@ -39,6 +40,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 __all__ = [
     "AdvantageConfig",
     "AsyncRLConfig",
+    "KVCacheAfterWeightUpdates",
     "MasterConfig",
     "NoOpTrainer",
     "NoOpWeightSynchronizer",

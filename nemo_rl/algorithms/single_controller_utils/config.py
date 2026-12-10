@@ -19,15 +19,18 @@ import sys
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Annotated, Any, Literal, Optional, cast
 
 from hydra.utils import get_method
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -90,6 +93,7 @@ from nemo_rl.experience.rollout_recovery import (
     RecoveryGranularity,
     RecoveryTargetLevel,
 )
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -506,7 +510,15 @@ class TrainerWarmupConfig(BaseModel, extra="allow"):
     seqlens: Optional[list[int]] = None
 
 
-class AsyncRLConfig(BaseModel, extra="allow"):
+class KVCacheAfterWeightUpdates(StrEnum):
+    RECOMPUTE = "recompute"
+    KEEP = "keep"
+    SALT_BY_WEIGHT_VERSION = "salt_by_weight_version"
+
+
+class AsyncRLConfig(BaseModel):
+    model_config = ConfigDict(extra="allow", validate_assignment=True)
+
     # Stream every consumed sample's untruncated token tensors to JSONL. Files
     # are published only after the optimizer step completes; disabled by default.
     log_full_train_data: bool = False
@@ -546,8 +558,16 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     )
     # Where the weight synchronizer runs (see RefitActorConfig).
     refit_actor: RefitActorConfig = Field(default_factory=RefitActorConfig)
-    # Recompute generation KV caches after each weight update.
-    recompute_kv_cache_after_weight_updates: bool = True
+    # recompute clears KV after a refit. keep retains it across weight versions.
+    # salt_by_weight_version retains KV and pins each rollout to the weight
+    # version served when it started, so rollouts that start on the same version
+    # share prefixes and a new rollout never reuses an earlier version's blocks.
+    # An in-flight rollout keeps its start version's salt across refits: its KV
+    # is at most as old as its start version, and importance sampling stays exact
+    # against vLLM's own generation logprobs.
+    kv_cache_after_weight_updates: KVCacheAfterWeightUpdates = (
+        KVCacheAfterWeightUpdates.RECOMPUTE
+    )
     # Min ready groups the streaming trainer waits for before dispatching a batch.
     min_groups_for_streaming_train: int = 32
     # Max groups the streaming trainer dispatches in one chunk. ``None`` leaves
@@ -584,6 +604,43 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # Synthetic first training pass that overlaps the trainer's first compiles with
     # generation start-up.
     trainer_warmup: TrainerWarmupConfig = Field(default_factory=TrainerWarmupConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_recompute_kv_cache(cls, data: Any) -> Any:
+        legacy_key = "recompute_kv_cache_after_weight_updates"
+        if isinstance(data, Mapping) and legacy_key in data:
+            if "kv_cache_after_weight_updates" in data:
+                raise ValueError(
+                    f"Specify only one of async_rl.{legacy_key} and "
+                    "async_rl.kv_cache_after_weight_updates."
+                )
+            data = dict(data)
+            legacy = data.pop(legacy_key)
+            if not isinstance(legacy, bool):
+                raise ValueError(f"async_rl.{legacy_key} must be a boolean.")
+            data["kv_cache_after_weight_updates"] = (
+                KVCacheAfterWeightUpdates.RECOMPUTE
+                if legacy
+                else KVCacheAfterWeightUpdates.KEEP
+            )
+        return data
+
+    @field_serializer("kv_cache_after_weight_updates")
+    def _dump_kv_cache_mode(self, mode: KVCacheAfterWeightUpdates) -> str:
+        # OmegaConf writes an enum's member name to YAML. Recipes use its value.
+        return mode.value if isinstance(mode, KVCacheAfterWeightUpdates) else str(mode)
+
+    @property
+    def recompute_kv_cache_after_weight_updates(self) -> bool:
+        return self.kv_cache_after_weight_updates == KVCacheAfterWeightUpdates.RECOMPUTE
+
+    @property
+    def salt_prefix_cache_by_weight_version(self) -> bool:
+        return (
+            self.kv_cache_after_weight_updates
+            == KVCacheAfterWeightUpdates.SALT_BY_WEIGHT_VERSION
+        )
 
     @model_validator(mode="after")
     def _reject_renamed_blocks(self) -> "AsyncRLConfig":
@@ -2385,6 +2442,29 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         )
 
     generation_cfg = master_config.policy["generation"]
+    if async_config.salt_prefix_cache_by_weight_version:
+        salt_mode = "async_rl.kv_cache_after_weight_updates='salt_by_weight_version'"
+        if generation_cfg["backend"] != "vllm":
+            raise ValueError(
+                f"{salt_mode} requires policy.generation.backend='vllm', got "
+                f"{generation_cfg['backend']!r}."
+            )
+        if not dynamo_enabled(cast(VllmConfig, generation_cfg)):
+            raise ValueError(
+                f"{salt_mode} requires policy.generation.dynamo=true: only the "
+                "Dynamo frontend's chat engine sets the salt. Use 'keep' or "
+                "'recompute' without Dynamo."
+            )
+        if not master_config.env.get("should_use_nemo_gym"):
+            raise ValueError(
+                f"{salt_mode} requires env.should_use_nemo_gym=true: the salt is "
+                "set on NeMo-Gym's model calls."
+            )
+        if not master_config.token_capture.enabled:
+            raise ValueError(
+                f"{salt_mode} requires token_capture.enabled=true: a model call's "
+                "capture key is what ties it to its rollout."
+            )
     if (
         generation_cfg["backend"] == "vllm"
         and cast(VllmConfig, generation_cfg)["vllm_cfg"].get("http_api_server_count", 1)

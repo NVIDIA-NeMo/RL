@@ -97,6 +97,8 @@ class ManagedDynamoCfg(Protocol):
 CHAT_PROCESSOR = "nemo_rl.models.generation.dynamo.vllm.chat_engine:provider"
 # NeMo-Gym's generation-cut route, as the route extension the frontend loads.
 CUT_ROUTES = "nemo_rl.models.generation.dynamo.vllm.generation_cut:routes"
+# The served weight version's file in a frontend's chat directory.
+WEIGHT_VERSION_FILE = "weight_version"
 # The frontend's HTTP body limit. NeMo-Gym sends media inline, and a generation
 # cut lists every call in flight; Dynamo's default is 45 MB.
 HTTP_BODY_LIMIT_MB = 512
@@ -111,6 +113,10 @@ class ChatProcessorOptions(NamedTuple):
     ray_address: str
     # Where setup_token_capture writes the capture config, on the frontend's node.
     capture_file: str
+    # Where the served weight version is written when prefix caches are salted by
+    # it (async_rl.kv_cache_after_weight_updates='salt_by_weight_version'); the
+    # file does not exist in any other mode.
+    weight_version_file: str
     # Where the driver writes the chat settings an engine sends before it loads.
     # Set only for a run that serves chat: the frontend then starts its render
     # workers at launch.
@@ -513,6 +519,7 @@ class FrontendHost:
                     render_workers=dynamo_cfg.frontend_args.render_workers,
                     ray_address=ray_address,
                     capture_file=capture_file,
+                    weight_version_file=os.path.join(chat_dir, WEIGHT_VERSION_FILE),
                     chat_settings_file=(
                         os.path.join(chat_dir, "chat_settings.json")
                         if serves_chat
@@ -548,6 +555,10 @@ class FrontendHost:
     def publish_chat_settings(self, settings: dict[str, Any]) -> None:
         """Write the chat settings this frontend builds its render workers from."""
         self._write_chat_file("chat_settings.json", json.dumps(settings).encode())
+
+    def publish_weight_version(self, version: int) -> None:
+        """Write the served weight version this frontend's chat engine salts with."""
+        self._write_chat_file(WEIGHT_VERSION_FILE, str(version).encode())
 
     def _write_chat_file(self, name: str, content: bytes) -> None:
         if self._chat_dir is None:
@@ -648,6 +659,13 @@ class ManagedDynamoRuntime:
         if not self._started:
             raise RuntimeError("Managed Dynamo runtime has not been started")
         return list(self._frontend_urls)
+
+    @property
+    def frontend_hosts(self) -> list[ray.actor.ActorHandle]:
+        """Every frontend's host actor, in ``frontend_urls`` order."""
+        if not self._started:
+            raise RuntimeError("Managed Dynamo runtime has not been started")
+        return list(self._frontend_hosts)
 
     @property
     def engine_env(self) -> dict[str, str]:

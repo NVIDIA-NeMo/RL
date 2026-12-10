@@ -302,6 +302,23 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     )
 
 
+@pytest.mark.parametrize(("legacy", "mode"), [(True, "recompute"), (False, "keep")])
+def test_bootstrap_snapshot_recognizes_equivalent_kv_cache_mode(
+    legacy: bool, mode: str
+) -> None:
+    def fingerprint(cache_config: dict[str, Any]) -> str:
+        return bootstrap_fingerprint(
+            cast(Any, _DumpedConfig({"async_rl": cache_config}))
+        )
+
+    original = fingerprint({"recompute_kv_cache_after_weight_updates": legacy})
+    assert fingerprint({"kv_cache_after_weight_updates": mode}) == original
+    assert (
+        fingerprint({"kv_cache_after_weight_updates": "salt_by_weight_version"})
+        != original
+    )
+
+
 def test_bootstrap_fingerprint_includes_unknown_config_by_default() -> None:
     base = {"custom_algo": {"semantic_setting": "one"}}
     changed = {"custom_algo": {"semantic_setting": "two"}}

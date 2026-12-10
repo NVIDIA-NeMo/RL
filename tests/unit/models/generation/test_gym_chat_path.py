@@ -541,6 +541,7 @@ async def _dynamo(
             render_workers=1,
             ray_address="",
             capture_file="",
+            weight_version_file="",
             chat_settings_file=None,
         )
     )
@@ -556,6 +557,7 @@ async def _dynamo(
             chat_engine.RUNTIME_DATA_KEY
         ],
         capture=capture,
+        salts=chat_engine._WeightVersionSalts(""),
     )
     try:
         (chunk,) = [chunk async for chunk in engine.generate(request, context)]
@@ -987,6 +989,12 @@ CASES = [
         kit="router_replay",
     ),
     _Case("cache_salt", fields={"cache_salt": "tenant-a"}),
+    _Case(
+        "cache_salt_media",
+        messages=[IMAGE_TURN],
+        fields={"cache_salt": "tenant-a"},
+        kit="vlm",
+    ),
     # vLLM's token-level fields, which the frontend hands over as the client
     # sent them: the engine samples with them as it does natively.
     _Case(
@@ -1062,7 +1070,8 @@ def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) 
     ((native_prompt, native_params, native_media, native_salt),) = native.runs
     ((dynamo_prompt, dynamo_params, dynamo_media, dynamo_salt),) = dynamo.runs
     assert dynamo_prompt == native_prompt
-    assert dynamo_salt == native_salt
+    # Dynamo reads the salt in vLLM's KV events by its tag.
+    assert dynamo_salt == (native_salt and f"dynamo-cache-salt:{native_salt}")
     _assert_same_media(dynamo_media, native_media)
     assert (native_media is not None) == (case.kit == "vlm")
     assert dynamo_params == native_params

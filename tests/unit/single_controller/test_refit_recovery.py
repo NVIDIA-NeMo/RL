@@ -106,6 +106,7 @@ def _make_controller(
     ctrl = object.__new__(controller_cls)
     ctrl._async_cfg = SimpleNamespace(
         recompute_kv_cache_after_weight_updates=False,
+        salt_prefix_cache_by_weight_version=False,
         generation_fleet_health=SimpleNamespace(
             probe_timeout_s=1.0,
             probe_interval_s=0.01,

@@ -229,6 +229,9 @@ class VllmGeneration(GenerationInterface):
     # defaults, so shutdown() also works when __init__ failed before starting them.
     _dynamo_runtime: Optional["ManagedDynamoRuntime"] = None
     dynamo_frontend_urls: tuple[str, ...] = ()
+    # The frontends' host actors. Unlike the runtime, a copy shipped to an actor
+    # keeps them: the SingleController publishes the served weight version there.
+    _dynamo_frontend_hosts: tuple[ray.actor.ActorHandle, ...] = ()
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
@@ -822,6 +825,7 @@ class VllmGeneration(GenerationInterface):
         runtime.start(frontend_node_ids=cluster.get_node_ids())
         self._dynamo_runtime = runtime
         self.dynamo_frontend_urls = tuple(runtime.frontend_urls)
+        self._dynamo_frontend_hosts = tuple(runtime.frontend_hosts)
 
     def _publish_dynamo_chat_settings(
         self, chat_settings: RayQueue, loads: list[ray.ObjectRef]
@@ -978,6 +982,25 @@ class VllmGeneration(GenerationInterface):
             run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
         )
         return [snapshot for snapshots in ray.get(futures) for snapshot in snapshots]
+
+    def set_served_weight_version(self, version: int) -> None:
+        """Hand every Dynamo frontend the weight version the engines now serve.
+
+        Each frontend's chat engine salts a new rollout's prefix cache with it
+        (``async_rl.kv_cache_after_weight_updates='salt_by_weight_version'``).
+        Returns once every frontend has it.
+        """
+        if not self._dynamo_frontend_hosts:
+            raise NotImplementedError(
+                "async_rl.kv_cache_after_weight_updates='salt_by_weight_version' "
+                "requires policy.generation.dynamo=true"
+            )
+        ray.get(
+            [
+                host.publish_weight_version.remote(version)
+                for host in self._dynamo_frontend_hosts
+            ]
+        )
 
     def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the weight version refit members stamp on captured model calls.

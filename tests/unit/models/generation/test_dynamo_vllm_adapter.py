@@ -881,3 +881,18 @@ def test_main_attention_kinds_match_dynamos() -> None:
         )
     ]
     assert {kind.value for kind in vllm_adapter._MAIN_ATTENTION_KINDS} == dynamos
+
+
+def test_cache_salt_prefix_matches_dynamos() -> None:
+    # Read from source: importing dynamo.vllm would import Dynamo's vLLM integration.
+    spec = importlib.util.find_spec("dynamo.vllm.engine_generate")
+    tree = ast.parse(Path(spec.origin).read_text())
+    (dynamos,) = [
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            getattr(t, "id", None) == "DYNAMO_CACHE_SALT_PREFIX" for t in node.targets
+        )
+    ]
+    assert vllm_adapter._DYNAMO_CACHE_SALT_PREFIX == dynamos

@@ -414,6 +414,17 @@ def bootstrap_compatibility_identity(
     parsed_excluded_paths = tuple(
         tuple(excluded_path.split(".")) for excluded_path in excluded_paths
     )
+    # Existing bootstrap snapshots fingerprinted these two cache policies as a
+    # boolean. Keep their on-disk identity while giving salting its own identity.
+    async_rl = dumped.get("async_rl", {})
+    cache_key = "kv_cache_after_weight_updates"
+    if (
+        async_rl.get(cache_key) in ("recompute", "keep")
+        and f"async_rl.{cache_key}" not in excluded_paths
+    ):
+        async_rl["recompute_kv_cache_after_weight_updates"] = (
+            async_rl.pop(cache_key) == "recompute"
+        )
     return BootstrapCompatibilityIdentity(
         schema_version=BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION,
         excluded_paths=excluded_paths,
