@@ -58,6 +58,70 @@ CONTAINERS_IMAGE_VERSION=5.33.1
 DEB_ARCH="$(dpkg --print-architecture)"
 export DEBIAN_FRONTEND=noninteractive
 
+# Keep credentials out of shell traces and process arguments, including under bash -x.
+download_apptainer_file() (
+    set +x
+    local url="$1" destination="$2" accept=application/octet-stream
+    local release_json asset_id
+    if [[ -n "${APPTAINER_DOWNLOAD_DIR:-}" ]]; then
+        cp "${APPTAINER_DOWNLOAD_DIR}/${destination##*/}" "${destination}"
+        return
+    fi
+    if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+        curl --fail --location --silent --show-error --retry 4 --output "${destination}" "${url}"
+        return
+    fi
+    if [[ "${url}" == "https://github.com/apptainer/apptainer/releases/download/v${APPTAINER_VERSION}/apptainer-${APPTAINER_VERSION}.tar.gz" ]]; then
+        release_json="$(github_download "https://api.github.com/repos/apptainer/apptainer/releases/tags/v${APPTAINER_VERSION}" application/vnd.github+json)" || return $?
+        asset_id="$(jq -er --arg name "apptainer-${APPTAINER_VERSION}.tar.gz" \
+            '[.assets[] | select(.name == $name)] | if length == 1 then .[0].id else error("missing or ambiguous Apptainer asset") end | numbers' <<<"${release_json}")" || return $?
+        [[ "${asset_id}" =~ ^[0-9]+$ ]] || return 1
+        url="https://api.github.com/repos/apptainer/apptainer/releases/assets/${asset_id}"
+    elif [[ "${url}" =~ ^https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)\.patch$ ]]; then
+        url="https://api.github.com/repos/${BASH_REMATCH[1]}/pulls/${BASH_REMATCH[2]}"
+        accept=application/vnd.github.diff
+    elif [[ "${url}" == https://github.com/*/archive/* ]]; then
+        # Preserve release archive directory names expected by compile-dependencies.
+        curl --fail --location --silent --show-error --retry 4 --output "${destination}" "${url}"
+        return
+    else
+        echo "Unsupported authenticated Apptainer download URL" >&2
+        return 1
+    fi
+    github_download "${url}" "${accept}" > "${destination}"
+)
+
+github_download() (
+    set +x
+    local url="$1" accept="$2"
+    [[ "${url}" == https://api.github.com/repos/* ]] || return 1
+    if [[ "${GITHUB_TOKEN}" == *[!a-zA-Z0-9_]* ]]; then
+        echo "Invalid GitHub token format" >&2
+        return 1
+    fi
+    # curl strips Authorization on cross-host redirects. Never use --location-trusted.
+    printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}" |
+        curl --config - --fail --location --silent --show-error --retry 4 \
+            --header "Accept: ${accept}" "${url}"
+)
+
+download_apptainer_dependencies() {
+    local substitutions line from to url=""
+    substitutions="$(sed -n 's/.*%global //p' dist/rpm/apptainer.spec.in)"
+    while IFS= read -r line; do
+        while read -r from to; do
+            line="${line//%\{$from\}/$to}"
+        done <<<"${substitutions}"
+        if [[ "${line}" == *https://* ]]; then
+            url="https://${line#*https://}"
+            [[ "${line}" == 'URL:'* ]] && continue
+            line="${line##*/}"
+        fi
+        download_apptainer_file "${url}" "${line}" || return $?
+    done < <(sed -n -e '/^# URL:/{s/^# //;s/%%/%/g;p}' \
+        -e 's/^Source[1-9][0-9]*: //p' -e 's/^Patch[1-9][0-9]*: //p' dist/rpm/apptainer.spec.in)
+}
+
 install_go() {
     local arch="$1"
     local sha256="$2"
@@ -249,7 +313,7 @@ install_from_source() {
 
     rm -rf "${build_dir}"
     mkdir -p "${build_dir}"
-    wget --progress=dot:giga -O "${source_tarball}" "${source_url}"
+    download_apptainer_file "${source_url}" "${source_tarball}"
     echo "${APPTAINER_SOURCE_SHA256}  ${source_tarball}" | sha256sum -c -
     tar -C "${build_dir}" --strip-components=1 -xzf "${source_tarball}"
     rm -f "${source_tarball}"
@@ -285,10 +349,9 @@ and notice files in vendor/ accompany the updated dependency sources.
 EOF
     tar -C "${build_dir}" -czf "${source_archive_dir}/apptainer-${APPTAINER_VERSION}-source.tar.gz" .
 
-    # Anonymous GitHub patch downloads can return transient HTTP 429 responses.
-    # The downloader cleans partial dependency files before every attempt.
+    # GitHub downloads can return transient HTTP 429 or 503 responses.
     for ((attempt = 1; attempt <= dependency_download_max_attempts; attempt++)); do
-        if ./scripts/download-dependencies; then
+        if download_apptainer_dependencies; then
             break
         else
             dependency_download_status=$?

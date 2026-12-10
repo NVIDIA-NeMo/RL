@@ -674,12 +674,15 @@ ENV PATH="/opt/nemo_rl_venv/bin:$PATH"
 # Custom setup layer (override with: --build-context custom-setup=<dir> --build-arg CUSTOM_SETUP_FNAME=<script>)
 # To skip: --build-arg CUSTOM_SETUP_FNAME=
 ARG CUSTOM_SETUP_FNAME=install_apptainer.sh
+# Optional directory of prefetched Apptainer sources in the custom-setup context.
+ARG APPTAINER_DOWNLOAD_DIR
 RUN --mount=from=custom-setup,src=/,dst=/tmp/custom-setup --mount=type=secret,id=APPTAINER_GITHUB_TOKEN,env=GITHUB_TOKEN <<"EOF" bash -exu
 if [[ -z "${CUSTOM_SETUP_FNAME}" ]]; then
     echo "CUSTOM_SETUP_FNAME is empty, skipping custom setup"
     exit 0
 fi
 cp /tmp/custom-setup/${CUSTOM_SETUP_FNAME} /opt/${CUSTOM_SETUP_FNAME}
+export APPTAINER_DOWNLOAD_DIR
 bash -x /opt/${CUSTOM_SETUP_FNAME}
 EOF
 
