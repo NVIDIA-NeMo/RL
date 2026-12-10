@@ -16,7 +16,9 @@
 
 import ast
 import concurrent.futures
+import os
 import shutil
+import threading
 import time
 from importlib.metadata import distribution
 from pathlib import Path
@@ -267,6 +269,75 @@ def test_concurrent_fp8_patchers_preserve_both_edits(tmp_path: Path, monkeypatch
     assert "scale = scale.reshape(num_experts, m, k // 32)" in final
     assert "Restore canonical MXFP8 MoE scales before hot reload." in final
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_fp8_patcher_cannot_write_back_content_read_before_another_patch(
+    tmp_path: Path, monkeypatch
+):
+    """Force the lost-update interleaving the per-file lock exists to prevent."""
+    source = tmp_path / "fp8.py"
+    source.write_text(_minimal_fp8_source())
+    monkeypatch.setattr(patches, "_get_sglang_file", lambda _: str(source))
+    original_write = patches._write_and_verify
+    non_gated_read = threading.Event()
+    scale_written = threading.Event()
+
+    def ordered_write(file_path, content, sentinel):
+        if "scale = scale.reshape(num_experts, m, k // 32)" in sentinel:
+            original_write(file_path, content, sentinel)
+            scale_written.set()
+            return
+        non_gated_read.set()
+        # Unlocked, the scale-layout patch lands here and is then overwritten;
+        # locked, it cannot read fp8.py until this write is done.
+        scale_written.wait(timeout=0.5)
+        original_write(file_path, content, sentinel)
+
+    monkeypatch.setattr(patches, "_write_and_verify", ordered_write)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        non_gated = pool.submit(patches._patch_sglang_non_gated_fp8_moe)
+        assert non_gated_read.wait(timeout=5)
+        scale_layout = pool.submit(patches._patch_sglang_mxfp8_moe_scale_layout)
+        non_gated.result()
+        scale_layout.result()
+
+    final = source.read_text()
+    assert "w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1" in final
+    assert "scale = scale.reshape(num_experts, m, k // 32)" in final
+    assert "Restore canonical MXFP8 MoE scales before hot reload." in final
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+def test_already_patched_read_only_install_needs_no_write_access(
+    tmp_path: Path, monkeypatch
+):
+    """A patched install on a read-only filesystem must still start workers."""
+    package = tmp_path / "sglang"
+    package.mkdir()
+    source = package / "fp8.py"
+    source.write_text(_minimal_fp8_source())
+    monkeypatch.setattr(patches, "_get_sglang_file", lambda _: str(source))
+    patchers = (
+        patches._patch_sglang_non_gated_fp8_moe,
+        patches._patch_sglang_mxfp8_moe_scale_layout,
+    )
+    for patcher in patchers:
+        patcher()
+    for lock in package.glob("*.lock"):
+        lock.unlink()
+    patched = source.read_text()
+
+    source.chmod(0o444)
+    package.chmod(0o555)
+    try:
+        for patcher in patchers:
+            patcher()
+    finally:
+        package.chmod(0o755)
+        source.chmod(0o644)
+
+    assert source.read_text() == patched
+    assert not list(package.glob("*.lock"))
 
 
 @pytest.mark.sglang

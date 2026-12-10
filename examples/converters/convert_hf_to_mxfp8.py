@@ -76,16 +76,7 @@ def main() -> None:
     # Startup only sees the destination after all shards and metadata are complete.
     with tempfile.TemporaryDirectory(dir=output.parent) as staging:
         checkpoint = Path(staging) / "checkpoint"
-        convert_mxfp8(
-            str(source),
-            str(checkpoint),
-            extra_high_precision_layers_hf=policy.get(
-                "extra_high_precision_layers_hf", []
-            ),
-            modules_to_not_convert=policy.get("modules_to_not_convert", []),
-            num_layers_at_start_in_bf16=policy.get("num_layers_at_start_in_bf16", 0),
-            num_layers_at_end_in_bf16=policy.get("num_layers_at_end_in_bf16", 0),
-        )
+        convert_mxfp8(str(source), str(checkpoint), quantization_cfg=policy)
         checkpoint.rename(output)
     print(output)
 

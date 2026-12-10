@@ -54,10 +54,8 @@ from nemo_rl.models.generation.sglang.quantization_utils import (
 
 logger = logging.getLogger(__name__)
 
-# Bumped to 5 when ``block_sparse_moe.gate.`` / ``shared_expert_gate.`` joined
-# ``SKIP_WEIGHT_SUBSTRINGS``. The cache fingerprint covers the config knobs but
-# NOT that module-level constant, so a cached directory converted under the old
-# skip list would otherwise be reused with its router already quantized.
+# Bump whenever the tensor-selection rules in ``mxfp8_quantization_core`` change:
+# the cache key hashes the config knobs, not those module-level rules.
 CONVERTER_VERSION: str = "5"
 
 
@@ -129,11 +127,8 @@ def convert_mxfp8(
     model_dir: str,
     save_dir: str,
     *,
+    quantization_cfg: Mapping[str, Any],
     device: str = "cuda",
-    num_layers_at_start_in_bf16: int = 0,
-    num_layers_at_end_in_bf16: int = 0,
-    extra_high_precision_layers_hf: tuple[str, ...] | list[str] = (),
-    modules_to_not_convert: tuple[str, ...] | list[str] = (),
 ) -> None:
     """Convert an HF safetensors checkpoint to MXFP8 with UE8M0 scales.
 
@@ -149,18 +144,12 @@ def convert_mxfp8(
     with open(config_path) as f:
         cfg = json.load(f)
     num_hidden_layers = _get_num_hidden_layers(cfg, config_path=config_path)
-    selection_config = {
-        "extra_high_precision_layers_hf": extra_high_precision_layers_hf,
-        "modules_to_not_convert": modules_to_not_convert,
-        "num_layers_at_start_in_bf16": num_layers_at_start_in_bf16,
-        "num_layers_at_end_in_bf16": num_layers_at_end_in_bf16,
-    }
     configured_high_precision_substrings = get_dynamic_high_precision_substrings(
-        quantization_config=selection_config,
+        quantization_config=quantization_cfg,
         num_hidden_layers=num_hidden_layers,
     )
     skip_weight_substrings = build_dynamic_skip_substrings(
-        quantization_config=selection_config,
+        quantization_config=quantization_cfg,
         num_hidden_layers=num_hidden_layers,
         static_skip_substrings=SKIP_WEIGHT_SUBSTRINGS,
     )
@@ -187,10 +176,7 @@ def convert_mxfp8(
         weight_names: tuple[str, ...] = tuple(weight_map)
         safetensors_files = sorted(set(weight_map.values()))
     else:
-        # A checkpoint whose BF16 weights fit in one file ships
-        # ``model.safetensors`` with no index at all. ``_checkpoint_weight_names``
-        # below already handles both layouts; reading the index unconditionally
-        # here failed such a checkpoint with a bare FileNotFoundError.
+        # Single-file checkpoints ship model.safetensors with no index.
         weight_names = _checkpoint_weight_names(input_path)
         safetensors_files = sorted(
             filename

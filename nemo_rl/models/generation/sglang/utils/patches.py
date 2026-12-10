@@ -23,8 +23,18 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def _compat_patch_lock(file_path: str) -> Iterator[None]:
-    """Serialize read-modify-replace compat edits to *file_path* across workers."""
+def _compat_patch_lock(file_path: str, sentinels: tuple[str, ...]) -> Iterator[None]:
+    """Serialize read-modify-replace compat edits to *file_path* across workers.
+
+    A file that already contains every sentinel needs no edit, so no lock file is
+    created: an already-patched install may be read-only or owned by another user.
+    The caller still re-reads and re-checks its sentinels inside the block.
+    """
+    with open(file_path) as f:
+        content = f.read()
+    if all(sentinel in content for sentinel in sentinels):
+        yield
+        return
     lock_path = f"{file_path}.nemo_rl_compat.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     try:
@@ -79,11 +89,11 @@ def _write_and_verify(
 def _patch_sglang_safe_unpickler() -> None:
     file_to_patch = _get_sglang_file("srt/utils/common.py")
 
-    with _compat_patch_lock(file_to_patch):
+    sentinel = '"nemo_rl.models.generation.sglang.utils.train_utils."'
+    with _compat_patch_lock(file_to_patch, (sentinel,)):
         with open(file_to_patch, "r") as f:
             content = f.read()
 
-        sentinel = '"nemo_rl.models.generation.sglang.utils.train_utils."'
         if sentinel in content:
             return
 
@@ -106,11 +116,13 @@ def _patch_sglang_transformers_compat_bootstrap() -> None:
     """Load NeMo RL's temporary Transformers patch in every SGLang process."""
     file_to_patch = _get_sglang_file("srt/utils/hf_transformers_patches.py")
 
-    with _compat_patch_lock(file_to_patch):
+    sentinel = (
+        "    import nemo_rl  # noqa: F401  # Install temporary Transformers patch.\n"
+    )
+    with _compat_patch_lock(file_to_patch, (sentinel,)):
         with open(file_to_patch, "r") as f:
             content = f.read()
 
-        sentinel = "    import nemo_rl  # noqa: F401  # Install temporary Transformers patch.\n"
         if sentinel in content:
             return
 
@@ -141,20 +153,20 @@ def _patch_sglang_qwen_mxfp8_inputs() -> None:
         ("qwen2", "self.gate_up_proj", "x"),
     ):
         path = _get_sglang_file(f"srt/models/{model}.py")
-        with _compat_patch_lock(path):
+        guard = (
+            "        if (\n"
+            "            should_force_bfloat16_dense_tensor_math()\n"
+            f"            or {activation}.dtype != {projection}.weight.dtype\n"
+            "        ):\n"
+        )
+        replacement = (
+            f'        if getattr({projection}.quant_method, "use_mxfp8", False):\n'
+            f"            {activation} = {activation}.to({projection}.params_dtype)\n"
+            + guard.replace("if (", "elif (", 1)
+        )
+        with _compat_patch_lock(path, (replacement,)):
             with open(path) as f:
                 content = f.read()
-            guard = (
-                "        if (\n"
-                "            should_force_bfloat16_dense_tensor_math()\n"
-                f"            or {activation}.dtype != {projection}.weight.dtype\n"
-                "        ):\n"
-            )
-            replacement = (
-                f'        if getattr({projection}.quant_method, "use_mxfp8", False):\n'
-                f"            {activation} = {activation}.to({projection}.params_dtype)\n"
-                + guard.replace("if (", "elif (", 1)
-            )
             if replacement in content:
                 continue
             if content.count(guard) != 1:
@@ -175,11 +187,11 @@ def _patch_sglang_non_gated_fp8_moe() -> None:
     """
     file_to_patch = _get_sglang_file("srt/layers/quantization/fp8.py")
 
-    with _compat_patch_lock(file_to_patch):
+    sentinel = "w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1"
+    with _compat_patch_lock(file_to_patch, (sentinel,)):
         with open(file_to_patch, "r") as f:
             content = f.read()
 
-        sentinel = "w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1"
         if sentinel in content:
             return
 
@@ -340,12 +352,12 @@ def _patch_sglang_mxfp8_moe_scale_layout() -> None:
     """
     file_to_patch = _get_sglang_file("srt/layers/quantization/fp8.py")
 
-    with _compat_patch_lock(file_to_patch):
+    pad_sentinel = "scale = scale.reshape(num_experts, m, k // 32)"
+    restore_sentinel = "Restore canonical MXFP8 MoE scales before hot reload."
+    with _compat_patch_lock(file_to_patch, (pad_sentinel, restore_sentinel)):
         with open(file_to_patch, "r") as f:
             content = f.read()
 
-        pad_sentinel = "scale = scale.reshape(num_experts, m, k // 32)"
-        restore_sentinel = "Restore canonical MXFP8 MoE scales before hot reload."
         if pad_sentinel in content and restore_sentinel in content:
             return
 
@@ -416,11 +428,11 @@ def _patch_sglang_mxfp8_moe_hidden_size() -> None:
     runner_file = _get_sglang_file("srt/layers/moe/moe_runner/flashinfer_trtllm.py")
     loader_file = _get_sglang_file("srt/layers/moe/fused_moe_triton/layer.py")
 
-    with _compat_patch_lock(runner_file):
+    runner_sentinel = "MXFP8 MoE: padding hidden size from 2688 to 2816"
+    with _compat_patch_lock(runner_file, (runner_sentinel,)):
         with open(runner_file, "r") as f:
             runner_content = f.read()
 
-        runner_sentinel = "MXFP8 MoE: padding hidden size from 2688 to 2816"
         if runner_sentinel not in runner_content:
             helper_anchor = "def _align_mxfp8_moe_weights(\n"
             helper = (
@@ -557,11 +569,11 @@ def _patch_sglang_mxfp8_moe_hidden_size() -> None:
             _write_and_verify(runner_file, runner_content, runner_sentinel)
             logger.info("Patched MXFP8 MoE hidden-size handling in %s.", runner_file)
 
-    with _compat_patch_lock(loader_file):
+    loader_sentinel = "_narrow_mxfp8_hidden_padding_for_load"
+    with _compat_patch_lock(loader_file, (loader_sentinel,)):
         with open(loader_file, "r") as f:
             loader_content = f.read()
 
-        loader_sentinel = "_narrow_mxfp8_hidden_padding_for_load"
         if loader_sentinel not in loader_content:
             helper_anchor = "    def _load_w13(\n"
             helper = (
@@ -698,11 +710,11 @@ def _patch_megatron_hook_mode_in(file_path: str) -> None:
     leaves the singleton at its default ``"preload"`` mode that sglang
     expects.
     """
-    with _compat_patch_lock(file_path):
+    sentinel = '# torch_memory_saver.hook_mode = "torch"'
+    with _compat_patch_lock(file_path, (sentinel,)):
         with open(file_path, "r") as f:
             content = f.read()
 
-        sentinel = '# torch_memory_saver.hook_mode = "torch"'
         if sentinel in content:
             return
 
