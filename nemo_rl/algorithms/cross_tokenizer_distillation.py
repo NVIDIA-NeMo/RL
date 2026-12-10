@@ -43,9 +43,12 @@ from pydantic import BaseModel, Field
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
-    CrossTokenizerDistillationLossConfig,
+from nemo_rl.algorithms.loss.cross_tokenizer.base import (
     CrossTokenizerDistillationLossFn,
+)
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
+    XTokenLossConfig,
+    XTokenLossFn,
 )
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.algorithms.utils import maybe_pad_last_batch, set_seed
@@ -117,7 +120,7 @@ def xtoken_non_student_seq_keys(
 # value per step. With a draft model, the worker's loss wrapper also adds
 # ``total_loss`` and the draft model's ``draft_*`` loss shares and counts, which
 # are summed. Every other metric comes from the loss fn, which declares its
-# reduction in ``CrossTokenizerDistillationLossFn.METRIC_REDUCTIONS``.
+# reduction in its ``METRIC_REDUCTIONS``.
 _WORKER_METRIC_REDUCTIONS = {
     LEARNING_RATE_KEY: "mean",
     "draft_lr": "mean",
@@ -238,7 +241,7 @@ class TeacherConfig(BaseModel, extra="allow"):
 class MasterConfig(BaseModel, extra="allow"):
     policy: PolicyConfig  # student
     teachers: list[TeacherConfig] = Field(min_length=1)
-    loss_fn: CrossTokenizerDistillationLossConfig
+    loss_fn: XTokenLossConfig
     data: DataConfig
     collator: CrossTokenizerCollatorConfig = Field(
         default_factory=CrossTokenizerCollatorConfig
@@ -650,7 +653,7 @@ def setup(
         "teacher_gold_loss": [t.gold_loss for t in teachers],
         "teacher_xtoken_loss": [t.xtoken_loss for t in teachers],
     }
-    loss_fn = CrossTokenizerDistillationLossFn(loss_config)
+    loss_fn = XTokenLossFn(loss_config)
 
     print("\n" + "=" * 60)
     print(" " * 18 + "SETUP COMPLETE")
