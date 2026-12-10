@@ -100,7 +100,7 @@ def plot_step_time(data: dict, directory: Path, xmax: int) -> None:
     fig.patch.set_facecolor("#fcfcfb")
     for name, exp in data.items():
         style = STYLES[name]
-        rows = exp["training"]
+        rows = [r for r in exp["training"] if "timing/train/total_step_time" in r]
         steps = [r["nemo_rl/step"] for r in rows]
         times = [r["timing/train/total_step_time"] for r in rows]
         left.plot(
@@ -228,7 +228,7 @@ def main() -> None:
     fig.text(
         0.055,
         0.018,
-        "Raw logged values, no smoothing; each experiment is a chain of 2 h jobs resumed from checkpoints.\n"
+        "Raw logged values, no smoothing; each experiment is a chain of jobs resumed from checkpoints.\n"
         "AIME: 256 of the 960 rows, one response each, every 10 steps; step 0 from a separate evaluation-only job, shared by both curves.",
         color="#475569",
         fontsize=10,

@@ -29,8 +29,8 @@ Recipes for both setups are in this branch, and both appear in the
 | Stage | SGLang BF16, sync | vLLM BF16, sync + R3 |
 | --- | --- | --- |
 | Functionally ready | 4-layer view and full 64-layer training, chunked expert refit, timed checkpoint save, and optimizer resume across 2 h allocation windows | Same, plus routed-expert capture in vLLM and replay in the AutoModel policy |
-| Reference training | 100 GRPO steps and 11 AIME evaluations including a step-0 baseline (results below) | In progress: 53 GRPO steps and 5 AIME evaluations so far (results below) |
-| Broader convergence validation | Not established: one seed, 100 steps | Not established: one seed, run in progress |
+| Reference training | 100 GRPO steps and 11 AIME evaluations including a step-0 baseline (results below) | 92 GRPO steps and 10 AIME evaluations including the shared step-0 baseline (results below) |
+| Broader convergence validation | Not established: one seed, 100 steps | Not established: one seed, 92 steps |
 
 ## What's Supported
 
@@ -139,8 +139,9 @@ from the latest one, and logs every job of the chain to one W&B run.
 ## Reference Results
 
 Both experiments use the same 64-node training layout, data, loss, schedule and
-validation; only the generation engine differs. Each is a chain of 2 h jobs, and
-each job resumes from the previous job's checkpoint. They log to W&B project
+validation; only the generation engine differs. Each is a chain of jobs (2 h,
+and one 4 h job for vLLM), and each job resumes from the previous job's
+checkpoint. They log to W&B project
 `nvidia/GRPO-Ergo`:
 
 - **SGLang BF16, sync:** run
@@ -148,7 +149,7 @@ each job resumes from the previous job's checkpoint. They log to W&B project
   100 steps.
 - **vLLM BF16, sync, R3:** run
   [`ergo-full64-vllm-r3-20261207-202234`](https://wandb.ai/nvidia/GRPO-Ergo/runs/ergo-full64-vllm-r3-20261207-202234),
-  in progress; the plots below cover steps 1–53.
+  92 steps.
 
 Both experiments start from the same untrained checkpoint, so they share one
 step-0 AIME point from a separate evaluation-only job
@@ -160,19 +161,20 @@ step-0 AIME point from a separate evaluation-only job
 | --- | --- | --- |
 | AIME 2024 accuracy, step 0 (untrained) | 28.12% | 28.12% (shared baseline) |
 | AIME 2024 accuracy, steps 10 / 20 / 30 / 40 / 50 | 29.30% / 33.20% / 38.28% / 39.45% / 46.09% | 31.25% / 33.20% / 38.67% / 38.67% / 44.14% |
-| AIME 2024 accuracy, steps 60 / 70 / 80 / 90 / 100 | 52.73% / 56.64% / **60.16%** / 58.20% / 58.59% | Not reached yet |
-| AIME mean response length, step 10 → 50 | 2,675 → 2,330 tokens (2,034 at step 100) | 2,654 → 2,393 tokens |
-| Training reward, mean of steps 1–10 → last 10 steps | 0.459 → 0.723 (steps 91–100) | 0.463 → 0.602 (steps 44–53) |
-| Training truncation, step 1 → mean of last 10 steps | 48.0% → 20.4% | 46.5% → 36.2% |
-| Generation KL, steps 1–10 → last 10 steps | 0.0327 → 0.0063 | 0.0020 → 0.0015 |
-| Policy KL, median (steps above 10³) | 0.36 (8 of 100) | 0.12 (1 of 53) |
-| Step time, median without validation | 249 s on 256 GPUs | 293 s on 256 GPUs |
+| AIME 2024 accuracy, steps 60 / 70 / 80 / 90 / 100 | 52.73% / 56.64% / **60.16%** / 58.20% / 58.59% | 47.66% / 49.22% / 57.42% / **60.16%** / not reached |
+| AIME mean response length, step 0 → 90 | 2,701 → 2,059 tokens (2,034 at step 100) | 2,701 → 2,092 tokens |
+| Training reward, mean of steps 1–10 → last 10 steps | 0.459 → 0.723 (steps 91–100) | 0.463 → 0.720 (steps 83–92) |
+| Training truncation, step 1 → mean of last 10 steps | 48.0% → 20.4% | 46.5% → 20.4% |
+| Generation KL, steps 1–10 → last 10 steps | 0.0327 → 0.0063 | 0.0020 → 0.0014 |
+| Policy KL, median (steps above 10³) | 0.36 (8 of 100) | 0.024 (3 of 92) |
+| Step time, median without validation | 249 s on 256 GPUs | 290 s on 256 GPUs |
 
 In both experiments AIME accuracy rises from 28.1% before training, training
-reward trends up, and responses get shorter and fewer are truncated. Over the
-steps both have run, the two track each other closely: AIME within 2 points
-at each evaluation, and training reward, response length and truncation
-nearly overlap. The SGLang run reaches 60.2% at step 80 and holds about 58–59%
+reward trends up, and responses get shorter and fewer are truncated. The two
+track each other closely: training reward, training response length and
+truncation nearly overlap, and both reach 60.16% AIME, SGLang at step 80 and
+vLLM at step 90. The vLLM run's AIME lags by 5–7 points at steps 60 and 70,
+within the noise of a single 256-row evaluation, and SGLang holds about 58–59%
 through step 100. With a 0/1 math-verify reward, training reward equals training
 accuracy on the sampled prompts. These are early results: one seed each, and
 each AIME point is one response for each of 256 rows, so single evaluations are
@@ -186,7 +188,7 @@ How to read the panels:
   about 0.006 by step 100. Most of the starting gap is MoE routing: the trainer
   and the engine pick a different top-8 for some tokens, and the flips compound
   over 64 layers. With Router Replay the trainer uses vLLM's experts, and
-  generation KL stays at 0.0014–0.0023 from step 1.
+  generation KL stays at 0.0012–0.0023 for all 92 steps.
 - **Policy KL** is the same train/serve comparison computed in the other
   direction, with an exponential that is not clamped: a single token whose
   engine log-probability is 15 nats above the trainer's contributes about
@@ -194,8 +196,8 @@ How to read the panels:
   R3 removes most of the large spikes (the largest value is 4.4 × 10³, against
   1.1 × 10⁷ with SGLang). Truncated importance sampling (ratio 2) bounds the
   weight of such tokens in the loss.
-- **Approximate entropy** is lower with R3 (0.27 → 0.16 over 53 steps), while
-  the SGLang run rises to about 0.35 near step 40 before falling.
+- **Approximate entropy** falls steadily with R3 (0.27 → about 0.12 by step
+  92), while the SGLang run rises to about 0.35 near step 40 before falling.
 - **Training loss** is sequence-level and hovers around zero, as expected for
   GRPO's centered advantages.
 
@@ -205,11 +207,11 @@ How to read the panels:
 
 | Median step time | SGLang BF16, sync | vLLM BF16, sync + R3 |
 | --- | --- | --- |
-| Steps without validation | 249 s | 293 s |
-| Steps with AIME validation (every 10th) | 464 s (511–524 s for steps 60 and 80, the first steps after resuming; 611–625 s for steps 50 and 100, which also save the periodic checkpoint) | 549 s (601 s for step 20, the first step after resuming; 697 s for step 50, which also saves the periodic checkpoint) |
-| AIME validation alone | 122 s (117–131 s) | 111 s (109–114 s) |
+| Steps without validation | 249 s | 290 s |
+| Steps with AIME validation (every 10th) | 464 s (511–524 s for steps 60 and 80, the first steps after resuming; 611–625 s for steps 50 and 100, which also save the periodic checkpoint) | 536 s (601 s for step 20, the first step after resuming; 697 s for step 50, which also saves the periodic checkpoint) |
+| AIME validation alone | 122 s (117–131 s) | 110 s (108–114 s) |
 | Last step of each job, which saves before the time limit | 360–415 s | 410–460 s |
-| Steps per 2 h job | 17–21 | 17–19 |
+| Steps per job | 17–21 per 2 h job | 17–19 per 2 h job; 39 in the 4 h job |
 
 With vLLM, the step after each validation is shorter (160–200 s), and the
 validation step longer, by about the same amount, so part of that step's work
