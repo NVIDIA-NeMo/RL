@@ -4815,13 +4815,17 @@ class TestSetupModelAndOptimizer:
             }
         }
 
-        def _replace_indexer(model_module):
-            target = (
-                model_module.module
-                if isinstance(model_module, Float16Module)
-                else model_module
+        def _replace_indexer(megatron_model):
+            chunks = (
+                megatron_model if isinstance(megatron_model, list) else [megatron_model]
             )
-            target.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
+            for model_module in chunks:
+                target = (
+                    model_module.module
+                    if isinstance(model_module, Float16Module)
+                    else model_module
+                )
+                target.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
 
         result = setup_model_and_optimizer(
             policy_cfg=policy_cfg,
@@ -4836,37 +4840,50 @@ class TestSetupModelAndOptimizer:
         hooks = call_kwargs.get("pre_wrap_hook", [])
         assert len(hooks) == 4
 
-        # Verify hooks unwrap Float16Module, freeze_moe_router handles direct and
-        # inner_layer-wrapped layers, and freeze_params_regex runs last so earlier
-        # hooks (freeze_config / additional_pre_wrap_hooks) cannot undo it.
-        def _router_layer():
-            layer = torch.nn.Module()
-            layer.mlp = torch.nn.Module()
-            layer.mlp.router = torch.nn.Linear(4, 4, bias=False)
-            return layer
+        # Verify hooks handle both production list-of-unwrapped-chunks and Float16Module
+        # inputs, unwrap inner_layer, and run freeze_params_regex last.
+        def _make_fake_model():
+            def _router_layer():
+                layer = torch.nn.Module()
+                layer.mlp = torch.nn.Module()
+                layer.mlp.router = torch.nn.Linear(4, 4, bias=False)
+                return layer
 
-        direct_layer = _router_layer()
-        wrapped_layer = torch.nn.Module()
-        wrapped_layer.inner_layer = _router_layer()
-        fake_model = torch.nn.Module()
-        fake_model.decoder = torch.nn.Module()
-        fake_model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
-        fake_model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
-        fake_model.proj = torch.nn.Linear(4, 4, bias=False)
-        fake_model.freeze = lambda unfreeze_indexer=False: (
-            fake_model.decoder.indexer.weight.requires_grad_(True)
-            if unfreeze_indexer
-            else None
-        )
+            direct_layer = _router_layer()
+            wrapped_layer = torch.nn.Module()
+            wrapped_layer.inner_layer = _router_layer()
+            model = torch.nn.Module()
+            model.decoder = torch.nn.Module()
+            model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
+            model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
+            model.proj = torch.nn.Linear(4, 4, bias=False)
+            model.freeze = lambda unfreeze_indexer=False: (
+                model.decoder.indexer.weight.requires_grad_(True)
+                if unfreeze_indexer
+                else None
+            )
+            return model, direct_layer, wrapped_layer
+
+        chunk_specs = [_make_fake_model(), _make_fake_model()]
+        chunk_list = [m for m, _, _ in chunk_specs]
+        for hook in hooks:
+            hook(chunk_list)
+        for model, direct_layer, wrapped_layer in chunk_specs:
+            assert direct_layer.mlp.router.weight.requires_grad is False
+            assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+            assert model.decoder.indexer.weight.requires_grad is False
+            assert model.proj.weight.requires_grad is True
+
+        wrapped_model, direct_layer, wrapped_layer = _make_fake_model()
         fp16_wrapped = Float16Module.__new__(Float16Module)
         torch.nn.Module.__init__(fp16_wrapped)
-        fp16_wrapped.module = fake_model
+        fp16_wrapped.module = wrapped_model
         for hook in hooks:
             hook(fp16_wrapped)
         assert direct_layer.mlp.router.weight.requires_grad is False
         assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
-        assert fake_model.decoder.indexer.weight.requires_grad is False
-        assert fake_model.proj.weight.requires_grad is True
+        assert wrapped_model.decoder.indexer.weight.requires_grad is False
+        assert wrapped_model.proj.weight.requires_grad is True
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
