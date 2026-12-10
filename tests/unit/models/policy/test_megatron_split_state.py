@@ -895,20 +895,38 @@ class TestFinish:
         expected = torch.full_like(indexer_param.main_grad, expected_grad)
         torch.testing.assert_close(indexer_param.main_grad, expected)
 
+    @pytest.mark.parametrize(
+        "attention_variant, separate_indexer_clip",
+        [("dsa", False), ("ssa", False), ("ssa", True)],
+    )
     def test_group_token_mean_preserves_auxiliary_token_normalization_across_dp(
-        self, mock_module_symbols
+        self,
+        mock_module_symbols,
+        monkeypatch,
+        attention_variant: str,
+        separate_indexer_clip: bool,
     ) -> None:
         # Keep optional MCore test dependencies inside the marked test.
+        from megatron.core.optimizer import optimizer as mcore_optimizer
+
         from nemo_rl.algorithms.loss.interfaces import LossType
         from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
 
         worker = _make_worker(LossType.TOKEN_LEVEL)
         worker.model.config.mtp_num_layers = 2
-        worker.model.config.experimental_attention_variant = "dsa"
+        worker.model.config.experimental_attention_variant = attention_variant
         worker.mtp_enabled = True
         mtp_param, policy_param = self._mtp_params()
         indexer_param = torch.nn.Parameter(torch.ones_like(policy_param.main_grad))
         indexer_param.main_grad = torch.ones_like(indexer_param)
+        if separate_indexer_clip:
+            monkeypatch.setattr(
+                mcore_optimizer,
+                "DSA_INDEXER_GRAD_NORM_GROUP",
+                "dsa_indexer",
+                raising=False,
+            )
+            setattr(indexer_param, mcore_optimizer.GRAD_NORM_GROUP_ATTR, "dsa_indexer")
         params = (mtp_param, policy_param, indexer_param)
         worker.model.parameters.return_value = params
         worker.model.named_parameters.return_value = [
