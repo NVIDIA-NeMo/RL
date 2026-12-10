@@ -180,14 +180,17 @@ def test_registered_hooks_capture_first_and_last_stage_tensors_then_detach() -> 
     capture.is_last_stage = True
     capture._local_aux_indices = []
     capture._hooks = []
-    capture.model = SimpleNamespace(
-        embedding=torch.nn.Identity(),
-        output_layer=torch.nn.Identity(),
-    )
+    # A real nn.Module: the first stage also hooks the model's own forward to read
+    # ``decoder_input`` from VL wrappers that embed tokens themselves.
+    model = torch.nn.Module()
+    model.embedding = torch.nn.Identity()
+    model.output_layer = torch.nn.Identity()
+    capture.model = model
     embeds = torch.randn(2, 1, 3)
     output_hidden = torch.randn(2, 1, 3)
 
     with capture.capture_context():
+        assert len(model._forward_pre_hooks) == 1
         capture.model.embedding(embeds)
         capture.model.output_layer(output_hidden)
         assert torch.equal(capture._captured["embeds"], embeds)
@@ -197,6 +200,7 @@ def test_registered_hooks_capture_first_and_last_stage_tensors_then_detach() -> 
 
     assert capture._hooks == []
     assert capture._captured == {}
+    assert len(model._forward_pre_hooks) == 0
 
 
 def test_reconstruct_wrapper_forwards_to_sequence_parallel() -> None:
