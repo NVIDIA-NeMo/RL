@@ -583,8 +583,8 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
     ``AutoWeightsLoader`` with a name mapper that already routes legacy
     ``ls{1,2}`` names). Dummy loading still leaves ``lambda1`` as noise for
     folded checkpoints, so the same fill is anchored on that loader's tail
-    (``old_snippet_034``/``new_snippet_034``); the 0.33 anchors stay for the
-    NGC-based container, which runs its base image's vLLM.
+    (``old_snippet_034``/``new_snippet_034``); the 0.33 anchors stay because
+    0.33.0 is the vLLM that ``pyproject.toml`` and ``uv.lock`` pin.
     """
     try:
         file_to_patch = _get_vllm_file("model_executor/models/radio.py")
@@ -673,6 +673,13 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
             return
 
         if content.count(old_snippet_034) == 1:
+            if "_nemo_rl_loaded_layerscale" in content:
+                # The 0.34 anchor survives this edit, so a file patched by another
+                # wording of new_snippet_034 would get a second fill loop.
+                raise RuntimeError(
+                    "vLLM RADIO LayerScale loader was patched by a different "
+                    f"version of this patch: {file_to_patch}. Reinstall vLLM."
+                )
             write_back(content.replace(old_snippet_034, new_snippet_034, 1))
             logger.info(
                 "Successfully patched vLLM RADIO LayerScale loading (0.34 loader)."

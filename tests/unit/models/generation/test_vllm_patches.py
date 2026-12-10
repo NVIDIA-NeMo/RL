@@ -370,27 +370,30 @@ def _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034() -> None:
     )
     fill_block = textwrap.dedent(new_snippet.split("        return loaded\n", 1)[0])
 
+    def scale(device: str | None = None) -> torch.nn.Module:
+        module = torch.nn.Module()
+        module.lambda1 = torch.nn.Parameter(
+            torch.full((4,), float("nan"), device=device)
+        )
+        return module
+
     class _Layer(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, device: str | None = None):
             super().__init__()
-            self.layer_scale1 = torch.nn.Module()
-            self.layer_scale1.lambda1 = torch.nn.Parameter(
-                torch.full((4,), float("nan"))
-            )
-            self.layer_scale2 = torch.nn.Module()
-            self.layer_scale2.lambda1 = torch.nn.Parameter(
-                torch.full((4,), float("nan"))
-            )
+            self.layer_scale1 = scale(device)
+            self.layer_scale2 = scale(device)
 
     class _Encoder(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.layer = torch.nn.ModuleList([_Layer()])
+            # Layer 1 is still on meta, as under a layerwise reload.
+            self.layer = torch.nn.ModuleList([_Layer(), _Layer(device="meta")])
 
     class _Radio(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.config = SimpleNamespace(layerscale_value=1.0)
+            # Not 1.0: the fill must read layerscale_value, not a default.
+            self.config = SimpleNamespace(layerscale_value=0.5, initializer_factor=1.0)
             self.encoder = _Encoder()
 
     model = _Radio()
@@ -405,15 +408,24 @@ def _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034() -> None:
         # Batch 1 loaded ls1 explicitly (AutoWeightsLoader reports the vLLM name).
         layer.layer_scale1.lambda1.fill_(0.1)
         loaded = run_fill({"encoder.layer.0.layer_scale1.lambda1"})
-        assert "encoder.layer.0.layer_scale2.lambda1" in loaded
+        # Layer 1's scales are on meta, so the fill must leave them out.
+        assert loaded == {
+            "encoder.layer.0.layer_scale1.lambda1",
+            "encoder.layer.0.layer_scale2.lambda1",
+        }
         assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-        assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
+        assert torch.allclose(layer.layer_scale2.lambda1, torch.full((4,), 0.5))
 
         # A later batch carrying no vision weights (e.g. LLM-only) must not
         # reset the explicitly loaded ls1 back to layerscale_value.
         run_fill(set())
     assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-    assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
+    assert torch.allclose(layer.layer_scale2.lambda1, torch.full((4,), 0.5))
+
+
+def test_radio_layerscale_034_fill_keeps_loaded_values_and_skips_meta() -> None:
+    """Needs no vLLM: the fill is read from the patch and run on a stand-in module."""
+    _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034()
 
 
 @pytest.mark.vllm
