@@ -110,6 +110,9 @@ for SCRIPT in $@; do
     SCRIPTS+=" $SCRIPT"
 done
 
+# A script's CONFIG may set SETUP_COMMAND; scripts that omit it keep the caller's value.
+CALLER_SETUP_COMMAND=${SETUP_COMMAND:-}
+
 total_gpu_hours=0
 
 declare -a JOB_IDS=()
@@ -126,6 +129,7 @@ for SCRIPT in $SCRIPTS; do
     JOB_REAPER_COMMENT=""
     NUM_EXTERNAL_SERVICE_NODES=0
     EXTERNAL_VLLM_SEGMENT_SIZE=""
+    SETUP_COMMAND=$CALLER_SETUP_COMMAND
     eval "$config"
 
     # Default GPUS_PER_NODE to 8 if not specified in config (H100 default)
@@ -224,6 +228,12 @@ for SCRIPT in $SCRIPTS; do
             SANDBOX_MOUNTS_ARG="$SNAPSHOT_DIR:$SNAPSHOT_DIR${SANDBOX_EXTRA_MOUNTS:+,${SANDBOX_EXTRA_MOUNTS}}"
         fi
 
+        # ray.sub runs SETUP_COMMAND on every node before Ray starts.
+        SETUP_COMMAND_ARG=""
+        if [[ -n "$SETUP_COMMAND" ]]; then
+            SETUP_COMMAND_ARG="SETUP_COMMAND=$(printf '%q' "$SETUP_COMMAND") "
+        fi
+
         COMMAND_ARG="uv run $rel_script ${script_args[@]}"
         POOL_SETUP=""
         HET_ARGS=""
@@ -261,7 +271,7 @@ validate_external_vllm_submission \"\$COMMAND\" $NUM_EXTERNAL_SERVICE_NODES
 SCRIPT_DIR=\$( cd -- "\$( dirname -- "\${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 cd \$SCRIPT_DIR
 ${POOL_SETUP}
-${EXTRA_ENV:-} \\
+${SETUP_COMMAND_ARG}${EXTRA_ENV:-} \\
 HF_HOME=$HF_HOME \\
 HF_DATASETS_CACHE=$HF_DATASETS_CACHE \\
 COMMAND="${COMMAND_ARG}" \\
