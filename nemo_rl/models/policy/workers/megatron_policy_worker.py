@@ -1283,7 +1283,7 @@ class MegatronPolicyWorkerImpl(
         # (mbridge VLM wrappers like Qwen3VL). If so, NeMo-RL must hand it an
         # unpacked [B, S] batch rather than pre-packing + CP-sharding itself.
         self.delegate_pack_to_model = model_self_packs_for_cp(self.model)
-        self.allow_unmasked_chunkwise_cp = (
+        self.allow_unmasked_chunkwise_cp = bool(
             model_has_chunkwise_cp(self.model)
             and uses_hybridep_flex_dispatcher(self.cfg["megatron_cfg"])
             and self.cfg["sequence_packing"]["enabled"]
@@ -1560,7 +1560,6 @@ class MegatronPolicyWorkerImpl(
             return None
         return start_draft_update_probe(self.draft_model)
 
-    @wrap_with_nvtx_name("megatron_policy_worker/train")
     def _context_parallel_draft_normalization_counts(
         self,
         batch: BatchedDataDict,
@@ -1621,6 +1620,7 @@ class MegatronPolicyWorkerImpl(
         )
         return global_counts / cp_size
 
+    @wrap_with_nvtx_name("megatron_policy_worker/train")
     def train(
         self,
         data: BatchedDataDict,
@@ -1871,6 +1871,7 @@ class MegatronPolicyWorkerImpl(
                         self.optimizer.step()
                     )
                     if draft_update_probe is not None:
+                        assert self.draft_model is not None
                         draft_update_result = finalize_draft_update_probe(
                             self.draft_model, draft_update_probe
                         )
@@ -2751,6 +2752,7 @@ class MegatronPolicyWorkerImpl(
         draft_update_probe = self._maybe_start_draft_update_probe()
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
         if draft_update_probe is not None:
+            assert self.draft_model is not None
             draft_update_result = finalize_draft_update_probe(
                 self.draft_model, draft_update_probe
             )

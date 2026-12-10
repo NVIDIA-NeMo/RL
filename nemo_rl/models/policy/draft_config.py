@@ -480,6 +480,7 @@ AnyDraftConfig = (
     | DFlashDraftConfig
     | MegatronDFlashDraftConfig
     | MegatronDSparkDraftConfig
+    | LiLiCorrDraftConfig
 )
 
 _DRAFT_CONFIG_ADAPTER: TypeAdapter[Any] = TypeAdapter(DraftConfig)
@@ -501,6 +502,7 @@ def coerce_draft_config(
             DFlashDraftConfig,
             MegatronDFlashDraftConfig,
             MegatronDSparkDraftConfig,
+            LiLiCorrDraftConfig,
         ),
     ):
         return config

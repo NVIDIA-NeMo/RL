@@ -34,9 +34,13 @@ NVIDIA/Model-Optimizer#3061.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
+
+if TYPE_CHECKING:
+    from nemo_rl.models.megatron.draft.lilicorr_head import LiLiCorrHead
 
 
 @dataclass
@@ -132,7 +136,7 @@ def build_lilicorr_head(config: LiLiCorrHeadConfig) -> nn.Module:
 
 
 def lilicorr_lattice_nll(
-    head: nn.Module,
+    head: LiLiCorrHead,
     start_scores: Tensor,
     pair_scores: Tensor,
     gold_index: Tensor,
@@ -226,7 +230,7 @@ def gold_index_from_candidates(candidate_ids: Tensor, target_ids: Tensor) -> Ten
 
 
 def lilicorr_draft_loss(
-    head: nn.Module,
+    head: LiLiCorrHead,
     output: LiLiCorrDraftOutput,
     target_ids: Tensor,
     *,

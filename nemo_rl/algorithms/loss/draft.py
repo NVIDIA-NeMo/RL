@@ -536,7 +536,7 @@ class _StreamingProjectedVocabParallelSoftCE(torch.autograd.Function):
     def backward(
         ctx: Any,
         *grad_outputs: torch.Tensor,
-    ) -> tuple[torch.Tensor, None, None, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, None, None, None, None, None, None]:
         (grad_numerators,) = grad_outputs
         (
             student_hidden,

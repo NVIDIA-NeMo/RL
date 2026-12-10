@@ -598,7 +598,7 @@ def build_lilicorr_draft_model(
     return model
 
 
-def export_lilicorr_weights_to_hf(model: Any) -> list[tuple[Tensor, Tensor]]:
+def export_lilicorr_weights_to_hf(model: Any) -> list[tuple[str, Tensor]]:
     """Export a LiLiCorr drafter: DFlash body plus the reranker head.
 
     The body goes through DFlash's exporter, which gathers its tensor-parallel shards

@@ -13,7 +13,8 @@
 # limitations under the License.
 import os
 import warnings
-from typing import cast
+from collections.abc import Mapping
+from typing import Any, cast
 
 from transformers import PreTrainedTokenizerBase
 
@@ -118,7 +119,7 @@ def resolve_generation_class(
     raise ValueError(f"Unknown generation backend: {backend!r}")
 
 
-def draft_full_refit_enabled(policy_cfg: dict) -> bool:
+def draft_full_refit_enabled(policy_cfg: Mapping[str, Any]) -> bool:
     """Whether the trainer streams the drafter's FULL weight set on refit.
 
     True for Automodel draft co-training (dspark/dflash/eagle3), which
