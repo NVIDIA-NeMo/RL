@@ -877,8 +877,11 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
         model_config.finalize_model_grads_func = None
 
     @wrap_with_nvtx_name("megatron_value_worker/train_microbatch")
-    def train_microbatch(self, data: BatchedDataDict[Any]) -> None:
-        """Accumulate one DP shard without stepping or synchronizing gradients."""
+    def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
+        """Accumulate one DP shard without stepping or synchronizing gradients.
+
+        Returns no per-row outputs: the value loss emits none.
+        """
         state = self._assert_train_step_open()
         try:
             if data.size == 0:
@@ -956,6 +959,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             state.failed = True
             self._restore_train_hooks(state)
             raise
+        return {}
 
     @wrap_with_nvtx_name("megatron_value_worker/finish_train_step")
     def finish_train_step(self) -> dict[str, Any]:

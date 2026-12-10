@@ -97,6 +97,7 @@ from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
 from nemo_rl.data_plane.schema import (
     AGENT_NAME_TAG,
+    CURR_LOGPROBS,
     DP_TRAIN_FIELDS,
     INPUT_IDS,
     INPUT_LENGTHS,
@@ -465,11 +466,64 @@ class AdvantageComputer:
             if config.train_data_dump_dir is not None
             else None
         )
+        # Rows this process dumped for _dumped_step, in add order, so the
+        # training-forward logprobs can follow them once the step has trained.
+        self._dumped_step: Optional[int] = None
+        self._dumped_rows: list[tuple[KVBatchMeta, torch.Tensor]] = []
 
     def flush_train_data_dump(self) -> None:
         """Wait until this process's dump chunks are written (before the merge)."""
         if self._train_data_dump is not None:
             self._train_data_dump.flush()
+
+    async def dump_curr_logprobs(
+        self, step: int, untrained_sample_ids: set[str]
+    ) -> list[ChunkReceipt]:
+        """Add the policy workers' ``CURR_LOGPROBS`` to the rows dumped for ``step``.
+
+        Call after the step's optimizer update and before its rows are cleared.
+        Rows of a chunk consumed without a training forward get an empty column.
+
+        Args:
+            step: Optimizer step whose dumped rows trained.
+            untrained_sample_ids: Rows of the chunks consumed without training.
+
+        Returns:
+            Receipts for the late chunks, to be passed on to finish_step.
+        """
+        assert self._train_data_dump is not None
+        dumped = self._dumped_rows if self._dumped_step == step else []
+        self._dumped_rows = []
+        receipts = []
+        for meta, input_lengths in dumped:
+            if untrained_sample_ids.isdisjoint(meta.sample_ids):
+                data = await call_data_plane(
+                    self._dp_client,
+                    "get_samples",
+                    sample_ids=meta.sample_ids,
+                    partition_id=meta.partition_id,
+                    select_fields=[CURR_LOGPROBS],
+                )
+                curr_logprobs = tensor_field(data, CURR_LOGPROBS)
+            else:
+                # A chunk trains whole or not at all.
+                assert untrained_sample_ids.issuperset(meta.sample_ids)
+                curr_logprobs = torch.zeros(len(meta.sample_ids), 0)
+                input_lengths = torch.zeros_like(input_lengths)
+            receipts.append(
+                await asyncio.to_thread(
+                    self._train_data_dump.add_late_chunk,
+                    TrainChunk(
+                        step=step,
+                        sample_ids=list(meta.sample_ids),
+                        tags=None,
+                        input_lengths=input_lengths,
+                        sequences={CURR_LOGPROBS: curr_logprobs},
+                        scalars={},
+                    ),
+                )
+            )
+        return receipts
 
     async def run(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one call's advantage stage and return its reduced results."""
@@ -955,6 +1009,10 @@ class AdvantageComputer:
                     },
                 ),
             )
+            if self._dumped_step != request.train_step:
+                self._dumped_step = request.train_step
+                self._dumped_rows = []
+            self._dumped_rows.append((meta, tensor_field(data, INPUT_LENGTHS)))
             train_data_dump_s = time.perf_counter() - dump_started
 
         fields_to_put = {adv_cfg.output_field: advantages}

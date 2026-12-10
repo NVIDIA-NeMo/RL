@@ -100,6 +100,10 @@ DP_TRAIN_FIELDS = (
     "sample_mask",
 )
 
+# Per-token training-forward logprobs the policy workers write back after a
+# train step, read only by the training-data dump.
+CURR_LOGPROBS = "curr_logprobs"
+
 # Full-vocabulary MOPD teacher payload columns; exactly one is written per run,
 # selected by ``on_policy_distillation.full.teacher_payload``. Both are jagged-
 # packed per-token ``[N, S, D]``, with ``D`` the hidden size or vocabulary size.
