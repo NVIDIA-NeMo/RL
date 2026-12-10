@@ -99,6 +99,7 @@ from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     INPUT_IDS,
     INPUT_LENGTHS,
+    LOSS_REWARDS_FIELD,
     SAMPLER_TOPK_FIELDS,
     has_logical_owners,
 )
@@ -204,6 +205,8 @@ class AdvantageStageConfig:
     # computation moved here.
     train_data_dump_dir: Optional[str]
     filtering_on: bool = False
+    # The positive-example NLL term reads per-sample rewards in the loss.
+    positive_example_nll_enabled: bool = False
     # Which writer the dump uses; ignored while train_data_dump_dir is None.
     debug_writer: DebugWriterConfig = field(default_factory=DebugWriterConfig)
     # token_capture.forest.owner_failure_scope; only Forest batches read it.
@@ -262,6 +265,7 @@ class AdvantageStageConfig:
             objective_reduction=make_objective_reduction(
                 loss_cfg.resolved_normalization
             ),
+            positive_example_nll_enabled=loss_cfg.positive_example_nll_weight > 0,
             # Use the resolved logger config shared by controller and pool.
             train_data_dump_dir=(
                 master_config.logger.log_dir
@@ -319,13 +323,16 @@ class AdvantageStageConfig:
 
     def train_fields(self, master_config: Any) -> tuple[str, ...]:
         """Return the data-plane columns a train step reads."""
-        return _train_fields_for_step(
+        fields = _train_fields_for_step(
             policy_logprobs_required=self.policy_logprobs_required,
             reference_logprobs_required=self.reference_logprobs_required,
             # Score centering and sampler replay both read the captured head.
             sampler_head_required=master_config.loss_fn.score_centering
             or sampler_replay_enabled(master_config.policy["generation"]),
         )
+        if self.positive_example_nll_enabled:
+            fields += (LOSS_REWARDS_FIELD,)
+        return fields
 
 
 @dataclass(frozen=True)
@@ -515,7 +522,7 @@ class AdvantageComputer:
         rewards = squeeze_trailing_unit_dim(
             tensor_field(data, adv_cfg.reward_field)
         ).float()
-        # Scale before baselines/metrics; keep DataPlane rewards raw for replay.
+        # Scale before baselines/metrics; keep DataPlane total_reward raw for replay.
         rewards = scale_rewards(
             BatchedDataDict({"total_reward": rewards}), cfg.algo.reward_scaling
         )["total_reward"]
@@ -965,6 +972,10 @@ class AdvantageComputer:
         if returns is not None:
             fields_to_put[adv_cfg.returns_field] = returns
             new_fields.append(adv_cfg.returns_field)
+        if cfg.positive_example_nll_enabled:
+            # Scaled and shaped, as legacy PPO hands total_reward to the loss.
+            fields_to_put[LOSS_REWARDS_FIELD] = rewards
+            new_fields.append(LOSS_REWARDS_FIELD)
 
         await call_data_plane(
             self._dp_client,

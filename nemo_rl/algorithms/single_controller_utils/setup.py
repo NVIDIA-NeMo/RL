@@ -116,6 +116,7 @@ from nemo_rl.data_plane import (
 )
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    LOSS_REWARDS_FIELD,
     SAMPLER_TOPK_FIELDS,
     SC_ROLLOUT_SCHEMA_FIELDS,
     fields_with_optional_routed_experts,
@@ -469,6 +470,12 @@ def _register_single_controller_partitions(
             master_config.loss_fn.resolved_normalization
         ).extra_fields
     )
+    # Same for the per-sample rewards the positive-example NLL term reads.
+    if (
+        master_config.loss_fn.positive_example_nll_weight > 0
+        and LOSS_REWARDS_FIELD not in partition_fields
+    ):
+        partition_fields.append(LOSS_REWARDS_FIELD)
     if include_multimodal_fields:
         partition_fields.extend(
             field
