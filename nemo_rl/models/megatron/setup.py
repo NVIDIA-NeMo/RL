@@ -2407,36 +2407,18 @@ def _create_freeze_params_regex_hook(
     freeze_params_regex: str,
 ) -> Callable[[Any], None]:
     """Build a pre-wrap hook that freezes parameters matching ``freeze_params_regex``."""
-    try:
-        freeze_pattern = re.compile(freeze_params_regex)
-    except re.error as e:
-        raise ValueError(
-            f"Invalid megatron_cfg.freeze_params_regex={freeze_params_regex!r}: {e}"
-        ) from e
+    freeze_pattern = re.compile(freeze_params_regex)
 
     def freeze_by_regex(megatron_model: Any) -> None:
         model_chunks = (
             megatron_model if isinstance(megatron_model, list) else [megatron_model]
         )
-        frozen = 0
         for model_module in model_chunks:
             if isinstance(model_module, Float16Module):
                 model_module = model_module.module
             for name, param in model_module.named_parameters():
                 if freeze_pattern.search(name):
                     param.requires_grad = False
-                    frozen += 1
-        total_frozen = frozen
-        if torch.distributed.is_initialized():
-            device = "cuda" if "nccl" in torch.distributed.get_backend() else "cpu"
-            count = torch.tensor([frozen], dtype=torch.int64, device=device)
-            torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
-            total_frozen = int(count.item())
-        if total_frozen == 0:
-            raise ValueError(
-                f"megatron_cfg.freeze_params_regex={freeze_params_regex!r} "
-                "matched 0 parameters across all ranks."
-            )
 
     return freeze_by_regex
 

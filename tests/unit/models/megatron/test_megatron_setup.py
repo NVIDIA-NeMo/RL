@@ -4772,6 +4772,8 @@ class TestSetupModelAndOptimizer:
         mock_pg_collection,
     ):
         """Test setup_model_and_optimizer with MoE router freezing."""
+        from megatron.core.transformer.module import Float16Module
+
         from nemo_rl.models.megatron.setup import setup_model_and_optimizer
 
         # Setup mocks
@@ -4808,7 +4810,7 @@ class TestSetupModelAndOptimizer:
         policy_cfg = {
             "megatron_cfg": {
                 "freeze_moe_router": True,  # Enable MoE router freezing
-                "freeze_params_regex": r"\.indexer\.",
+                "freeze_params_regex": r"^decoder\.indexer\.",
             }
         }
 
@@ -4824,8 +4826,8 @@ class TestSetupModelAndOptimizer:
         hooks = call_kwargs.get("pre_wrap_hook", [])
         assert len(hooks) == 2
 
-        # Verify freeze_moe_router handles direct and inner_layer-wrapped layers,
-        # and freeze_params_regex freezes only matching parameters.
+        # Verify both hooks unwrap Float16Module, freeze_moe_router handles direct
+        # and inner_layer-wrapped layers, and freeze_params_regex freezes only matches.
         def _router_layer():
             layer = torch.nn.Module()
             layer.mlp = torch.nn.Module()
@@ -4840,8 +4842,11 @@ class TestSetupModelAndOptimizer:
         fake_model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
         fake_model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
         fake_model.proj = torch.nn.Linear(4, 4, bias=False)
+        fp16_wrapped = Float16Module.__new__(Float16Module)
+        torch.nn.Module.__init__(fp16_wrapped)
+        fp16_wrapped.module = fake_model
         for hook in hooks:
-            hook(fake_model)
+            hook(fp16_wrapped)
         assert direct_layer.mlp.router.weight.requires_grad is False
         assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
         assert fake_model.decoder.indexer.weight.requires_grad is False
@@ -4877,55 +4882,6 @@ class TestSetupModelAndOptimizer:
         moe_fp16.re_enable_float32_expert_bias()
         direct_maintain.assert_called_once()
         wrapped_maintain.assert_called_once()
-
-    def test_create_freeze_params_regex_hook(self):
-        """_create_freeze_params_regex_hook validates regex, unwraps Float16Module, and checks global matches."""
-        from megatron.core.transformer.module import Float16Module
-
-        from nemo_rl.models.megatron.setup import _create_freeze_params_regex_hook
-
-        with pytest.raises(
-            ValueError, match="Invalid megatron_cfg.freeze_params_regex"
-        ):
-            _create_freeze_params_regex_hook("[invalid")
-
-        hook = _create_freeze_params_regex_hook(r"^layer\.indexer\.")
-
-        mod = torch.nn.Module()
-        mod.layer = torch.nn.Module()
-        mod.layer.indexer = torch.nn.Linear(4, 4, bias=False)
-        mod.layer.proj = torch.nn.Linear(4, 4, bias=False)
-        fp16_wrapped = Float16Module.__new__(Float16Module)
-        torch.nn.Module.__init__(fp16_wrapped)
-        fp16_wrapped.module = mod
-        hook(fp16_wrapped)
-        assert mod.layer.indexer.weight.requires_grad is False
-        assert mod.layer.proj.weight.requires_grad is True
-
-        unmatched = torch.nn.Module()
-        unmatched.proj = torch.nn.Linear(4, 4, bias=False)
-        with pytest.raises(ValueError, match="matched 0 parameters across all ranks"):
-            hook(unmatched)
-
-        # Under PP > 1, a rank with 0 local matches succeeds if another rank matched,
-        # and fails if all ranks matched 0.
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_backend", return_value="gloo"),
-            patch(
-                "torch.distributed.all_reduce",
-                side_effect=lambda t, op=None: t.fill_(2),
-            ),
-        ):
-            hook(unmatched)
-
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_backend", return_value="gloo"),
-            patch("torch.distributed.all_reduce"),
-            pytest.raises(ValueError, match="matched 0 parameters across all ranks"),
-        ):
-            hook(unmatched)
 
 
 @pytest.mark.mcore

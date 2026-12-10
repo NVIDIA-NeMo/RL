@@ -12,25 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
-import types
-import warnings
-import weakref
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
-from functools import lru_cache, partial
-from typing import (
-    Any,
-    Callable,
-    Dict,
-    Iterator,
-    List,
-    Literal,
-    Optional,
-    Tuple,
-    Union,
-    cast,
-)
+from functools import partial
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union, cast
 
 import torch
 from megatron.core import tensor_parallel
@@ -100,51 +85,6 @@ PostProcessingFunction = Union[
     "TeacherFullPayloadPostProcessor",
     "TopkLogitsPostProcessor",
 ]
-
-
-_WARNED_UNSUPPORTED_FP32_OUTPUT: weakref.WeakSet[type] = weakref.WeakSet()
-
-
-def _classify_fp32_output_support(
-    forward_fn: Callable[..., Any],
-) -> Literal["accepts", "forwards", "rejects"]:
-    try:
-        params = inspect.signature(forward_fn).parameters
-    except (TypeError, ValueError):
-        return "accepts"
-    if "fp32_output" in params:
-        return "accepts"
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return "forwards"
-    return "rejects"
-
-
-_cached_fp32_output_support = lru_cache(maxsize=64)(_classify_fp32_output_support)
-
-
-def _find_fp32_output_rejecting_module(model: Any) -> Optional[Any]:
-    """Return the first module in ``model``'s wrapper chain that rejects ``fp32_output``."""
-    seen: set[int] = set()
-    current = model
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        forward = getattr(current, "forward", None)
-        if forward is None:
-            return None
-        if isinstance(forward, types.MethodType):
-            support = _cached_fp32_output_support(forward.__func__)
-        else:
-            support = _classify_fp32_output_support(forward)
-        if support == "accepts":
-            return None
-        if support == "rejects":
-            return current
-        inner = getattr(current, "module", None)
-        if isinstance(inner, torch.nn.Module):
-            current = inner
-        else:
-            return None
-    return None
 
 
 def _prepare_padding_mask_for_model(
@@ -311,18 +251,7 @@ def model_forward(
         additional_kwargs["media_token_validity_mask"] = media_token_validity_mask
 
     if defer_fp32_logits:
-        rejecting_module = _find_fp32_output_rejecting_module(model)
-        if rejecting_module is None:
-            additional_kwargs["fp32_output"] = False
-        else:
-            rejecting_cls = type(rejecting_module)
-            if rejecting_cls not in _WARNED_UNSUPPORTED_FP32_OUTPUT:
-                _WARNED_UNSUPPORTED_FP32_OUTPUT.add(rejecting_cls)
-                warnings.warn(
-                    f"{rejecting_cls.__name__}.forward() does not accept 'fp32_output'; "
-                    "omitting defer_fp32_logits hint.",
-                    stacklevel=2,
-                )
+        additional_kwargs["fp32_output"] = False
     if use_fused_linear_logprobs and labels_cp_sharded is None:
         additional_kwargs["labels"] = input_ids_cp_sharded
         # Only pass this kwarg when linear CE fusion is enabled. Older Megatron-LM
