@@ -1216,13 +1216,11 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
         ):
             torch.cuda.empty_cache()
 
-    def prepare_for_inference(
-        self, keep_resident: bool = False, preserve_train_step: bool = False
-    ):
+    def prepare_for_inference(self, *, preserve_train_step: bool = False):
         """Prepare model for value inference."""
         state = self._train_step_state
         if state is not None:
-            if not preserve_train_step or not keep_resident or state.failed:
+            if not preserve_train_step or not self._keep_resident or state.failed:
                 raise RuntimeError(
                     "an open value train step requires resident inference preservation"
                 )
@@ -1395,15 +1393,13 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             "Loading checkpoints outside of init is not yet implemented for MegatronValueWorker."
         )
 
-    def finish_inference(
-        self, keep_resident: bool = False, preserve_train_step: bool = False
-    ) -> None:
+    def finish_inference(self, *, preserve_train_step: bool = False) -> None:
         """Offload model params to CPU after inference."""
         state = self._train_step_state
         if state is not None:
             if (
                 not preserve_train_step
-                or not keep_resident
+                or not self._keep_resident
                 or not state.inference_paused
             ):
                 raise RuntimeError(

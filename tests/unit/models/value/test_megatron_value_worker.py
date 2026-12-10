@@ -596,22 +596,64 @@ def test_open_value_step_preserves_gradients_during_resident_inference():
     )
 
     with pytest.raises(RuntimeError, match="requires resident inference preservation"):
-        MegatronValueWorkerImpl.prepare_for_inference(worker, keep_resident=True)
-    MegatronValueWorkerImpl.prepare_for_inference(
-        worker, keep_resident=True, preserve_train_step=True
-    )
+        MegatronValueWorkerImpl.prepare_for_inference(worker)
+    with pytest.raises(
+        RuntimeError, match="requires a matching resident inference pause"
+    ):
+        MegatronValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
+    MegatronValueWorkerImpl.prepare_for_inference(worker, preserve_train_step=True)
     assert state.inference_paused
+    with pytest.raises(RuntimeError, match="already paused for inference"):
+        MegatronValueWorkerImpl.prepare_for_inference(worker, preserve_train_step=True)
     with pytest.raises(RuntimeError, match="paused for inference"):
         MegatronValueWorkerImpl._assert_train_step_open(worker)
     torch.testing.assert_close(model.gradients, gradients)
-    MegatronValueWorkerImpl.finish_inference(
-        worker, keep_resident=True, preserve_train_step=True
-    )
+    MegatronValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
     assert not state.inference_paused
     assert MegatronValueWorkerImpl._assert_train_step_open(worker) is state
     torch.testing.assert_close(model.gradients, gradients)
     worker.move_model.assert_not_called()
     worker.move_optimizer.assert_not_called()
+
+
+def test_value_inference_cannot_preserve_a_closed_step() -> None:
+    from nemo_rl.models.value.workers.megatron_value_worker import (
+        MegatronValueWorkerImpl,
+    )
+
+    worker = SimpleNamespace(_train_step_state=None, _keep_resident=True)
+    with pytest.raises(RuntimeError, match="no value train step is open to preserve"):
+        MegatronValueWorkerImpl.prepare_for_inference(worker, preserve_train_step=True)
+    with pytest.raises(RuntimeError, match="no value train step is open to resume"):
+        MegatronValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
+
+
+def test_shared_value_worker_cannot_preserve_an_open_step() -> None:
+    from nemo_rl.models.value.workers.megatron_value_worker import (
+        MegatronValueWorkerImpl,
+    )
+
+    state = SimpleNamespace(failed=False, inference_paused=False)
+    worker = SimpleNamespace(
+        _train_step_state=state,
+        _keep_resident=False,
+        model=MagicMock(),
+        move_model=MagicMock(),
+    )
+    with pytest.raises(RuntimeError, match="requires resident inference preservation"):
+        MegatronValueWorkerImpl.prepare_for_inference(worker, preserve_train_step=True)
+    assert not state.inference_paused
+
+    # A paused state must still agree with the worker's residency configuration.
+    state.inference_paused = True
+    with pytest.raises(
+        RuntimeError, match="requires a matching resident inference pause"
+    ):
+        MegatronValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
+    assert state.inference_paused
+    worker.model.eval.assert_not_called()
+    worker.model.train.assert_not_called()
+    worker.move_model.assert_not_called()
 
 
 def test_split_value_accepts_uneven_packed_dp_shard_and_sanitizes_media_mask():

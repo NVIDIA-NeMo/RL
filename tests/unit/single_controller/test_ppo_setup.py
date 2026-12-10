@@ -614,7 +614,7 @@ class TestPPOValidation:
 
         validate_single_controller_config(mc)
 
-    def test_accepts_streamed_value_training_on_dedicated_split_layout(self):
+    def test_accepts_streamed_value_training_on_dedicated_layout(self):
         mc = _ppo_master_config(min_groups_for_streaming_train=1, megatron_enabled=True)
         mc.cluster = ClusterConfig(num_nodes=5, gpus_per_node=8)
         mc.policy["generation"]["colocated"]["resources"] = {
@@ -623,8 +623,7 @@ class TestPPOValidation:
         }
         mc.value["dedicated"] = True
         mc.value["resources"] = ValueResourcesConfig(num_nodes=2)
-        mc.ppo.value_training_mode = "split"
-        mc.ppo.stream_value_training = True
+        mc.ppo.value_training_mode = "streamed"
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
 
@@ -641,8 +640,7 @@ class TestPPOValidation:
         mc.value["dedicated"] = True
         mc.value["resources"] = ValueResourcesConfig(num_nodes=2)
         mc.value["megatron_cfg"]["distributed_data_parallel_config"] = {fsdp_key: True}
-        mc.ppo.value_training_mode = "split"
-        mc.ppo.stream_value_training = True
+        mc.ppo.value_training_mode = "streamed"
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
 
@@ -650,15 +648,14 @@ class TestPPOValidation:
             validate_single_controller_config(mc)
 
     @pytest.mark.parametrize(
-        ("mode", "dedicated", "min_groups", "error"),
+        ("dedicated", "min_groups", "error"),
         [
-            ("whole_batch", True, 1, "value_training_mode=split"),
-            ("split", False, 1, "dedicated value GPUs"),
-            ("split", True, _NUM_PROMPTS_PER_STEP, "multi-chunk"),
+            (False, 1, "dedicated value GPUs"),
+            (True, _NUM_PROMPTS_PER_STEP, "multi-chunk"),
         ],
     )
     def test_rejects_unsupported_streamed_value_training(
-        self, mode, dedicated, min_groups, error
+        self, dedicated, min_groups, error
     ):
         mc = _ppo_master_config(
             min_groups_for_streaming_train=min_groups, megatron_enabled=True
@@ -670,8 +667,7 @@ class TestPPOValidation:
         }
         mc.value["dedicated"] = dedicated
         mc.value["resources"] = ValueResourcesConfig(num_nodes=2)
-        mc.ppo.value_training_mode = mode
-        mc.ppo.stream_value_training = True
+        mc.ppo.value_training_mode = "streamed"
         mc.ppo.adv_estimator.normalize_advantages = False
 
         with pytest.raises(ValueError, match=error):

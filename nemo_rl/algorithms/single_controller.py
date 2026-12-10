@@ -30,7 +30,7 @@ Data flow:
                  → trainer.begin/train_microbatches/finish_train_step (split API,
                      driver-side TQPolicy via asyncio.to_thread)
                      Trainer → dp_client.get_samples(...)   (via its own client)
-                     With ppo.stream_value_training, the critic also accumulates
+                     With ppo.value_training_mode=streamed, the critic also accumulates
                      via value.train_microbatches_from_meta(...) alongside policy
                      backward on dedicated value GPUs.
                  → policy commit and early refit (PPO, separate generation GPUs)
@@ -102,7 +102,7 @@ from nemo_rl.algorithms.metric_utils import (
     SETUP_TIMING_PREFIX,
     SetupTimingMetrics,
 )
-from nemo_rl.algorithms.ppo import _compute_critic_metrics
+from nemo_rl.algorithms.ppo import PPOConfig, _compute_critic_metrics
 from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     BootstrapCompatibilityIdentity,
 )
@@ -468,9 +468,9 @@ class SingleControllerActor:
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
         self._stream_value_training: bool = (
-            self._is_ppo and self._algo_cfg.stream_value_training
+            self._is_ppo
+            and cast(PPOConfig, self._algo_cfg).value_training_mode == "streamed"
         )
-        self._value_chunk_task: asyncio.Task[None] | None = None
         # GRPO has no epoch knob: it makes one optimizer step per RL step.
         self._ppo_epochs: int = self._algo_cfg.ppo_epochs if self._is_ppo else 1
         self._critic_ppo_epochs: int = (
@@ -3034,12 +3034,6 @@ class SingleControllerActor:
         except BaseException:
             if getattr(self, "_stream_value_training", False):
                 try:
-                    value_chunk_task = getattr(self, "_value_chunk_task", None)
-                    if value_chunk_task is not None:
-                        try:
-                            await value_chunk_task
-                        except Exception:
-                            log.exception("Streamed value chunk failed before cleanup")
                     await self._ppo_worker_call(self._value.abort_train_step)
                     await self._ppo_worker_call(self._value.finish_training)
                 except Exception:
@@ -3074,7 +3068,7 @@ class SingleControllerActor:
                 b. Full-batch PPO closes each actor epoch here (kept for ppo_epochs > 1);
                     streaming PPO and GRPO accumulate across chunks and close the policy
                     step in 5. Streaming PPO requires ppo.ppo_epochs=1.
-                c. With ppo.stream_value_training, the critic accumulates its first
+                c. With ppo.value_training_mode=streamed, the critic accumulates its first
                     epoch alongside policy backward on dedicated value GPUs.
             4. Close the chunk. Collect sample lags and refresh the dispatch tally. The
                 consumed rows stay in TQ: staged capture deltas are read by the policy
@@ -3085,7 +3079,7 @@ class SingleControllerActor:
                     rescales, and runs optimizer.step, unless full-batch PPO already
                     closed its actor epochs in 3.
                 b. PPO refits separate generation GPUs early. With
-                    ppo.stream_value_training, critic commit and remaining epochs
+                    ppo.value_training_mode=streamed, critic commit and remaining epochs
                     overlap policy commit/refit; otherwise all critic epochs follow
                     refit. whole_batch assembles the batch; split replays its chunks.
                     Both models finish before cleanup.
@@ -3587,84 +3581,75 @@ class SingleControllerActor:
                                 train_meta, first_chunk=not value_step_open
                             )
                         )
-                        self._value_chunk_task = value_chunk_task
-                    if is_policy_training_step and not no_op_trainer:
-                        if (
-                            self._is_ppo
-                            and groups_dispatched == 0
-                            and self._train_steps == policy_training_start_step
-                            and policy_training_start_step > 0
-                        ):
-                            print(
-                                f"  ✓ Critic warmup complete ({policy_training_start_step} "
-                                "steps). Starting policy training.",
-                                flush=True,
-                            )
-                        # Always restore training mode because log-prob inference may have
-                        # switched the model to inference mode. Keep it resident
-                        # across every PPO actor epoch.
-                        with (
-                            self._timer.time("training_prep"),
-                            managed_span(
-                                RLSpanGroup.DATA_PROCESSING,
-                                "rl.sc.training_prep",
-                                tracer=self._tracer,
-                            ),
-                        ):
-                            await self._ppo_worker_call(
-                                self._trainer.prepare_for_training
-                            )
-                        if has_valid_training_tokens:
-                            for epoch in range(self._ppo_epochs):
-                                with (
-                                    self._timer.time("policy_training"),
-                                    managed_span(
-                                        RLSpanGroup.POLICY_UPDATE,
-                                        "rl.sc.policy_training",
-                                        tracer=self._tracer,
-                                        **{"rl.ppo_epoch": epoch + 1},
-                                    ),
-                                ):
-                                    if not step_open:
+                    try:
+                        if is_policy_training_step and not no_op_trainer:
+                            if (
+                                self._is_ppo
+                                and groups_dispatched == 0
+                                and self._train_steps == policy_training_start_step
+                                and policy_training_start_step > 0
+                            ):
+                                print(
+                                    f"  ✓ Critic warmup complete ({policy_training_start_step} "
+                                    "steps). Starting policy training.",
+                                    flush=True,
+                                )
+                            # Always restore training mode because log-prob inference may have
+                            # switched the model to inference mode. Keep it resident
+                            # across every PPO actor epoch.
+                            with (
+                                self._timer.time("training_prep"),
+                                managed_span(
+                                    RLSpanGroup.DATA_PROCESSING,
+                                    "rl.sc.training_prep",
+                                    tracer=self._tracer,
+                                ),
+                            ):
+                                await self._ppo_worker_call(
+                                    self._trainer.prepare_for_training
+                                )
+                            if has_valid_training_tokens:
+                                for epoch in range(self._ppo_epochs):
+                                    with (
+                                        self._timer.time("policy_training"),
+                                        managed_span(
+                                            RLSpanGroup.POLICY_UPDATE,
+                                            "rl.sc.policy_training",
+                                            tracer=self._tracer,
+                                            **{"rl.ppo_epoch": epoch + 1},
+                                        ),
+                                    ):
+                                        if not step_open:
+                                            await self._ppo_worker_call(
+                                                self._trainer.begin_train_step,
+                                                self._loss_fn,
+                                            )
+                                            step_open = True
                                         await self._ppo_worker_call(
-                                            self._trainer.begin_train_step,
-                                            self._loss_fn,
+                                            self._trainer.train_microbatches_from_meta,
+                                            train_meta,
+                                            train_fields=self._train_fields,
                                         )
-                                        step_open = True
-                                    await self._ppo_worker_call(
-                                        self._trainer.train_microbatches_from_meta,
-                                        train_meta,
-                                        train_fields=self._train_fields,
-                                    )
-                                    policy_train_dispatches += 1
-                                    # Full-batch PPO closes each policy epoch;
-                                    # streaming keeps accumulating across chunks.
-                                    if self._is_ppo and not self._streaming_ppo:
-                                        # Drain a snapshot of the old trainer
-                                        # identity before the first irreversible
-                                        # optimizer update, as on the streaming path.
-                                        await self._rollout_snapshots.begin_optimizer_commit(
-                                            drain_snapshot=True
-                                        )
-                                        policy_result = await self._ppo_worker_call(
-                                            self._trainer.finish_train_step
-                                        )
-                                        step_open = False
-
+                                        policy_train_dispatches += 1
+                                        # Full-batch PPO closes each policy epoch;
+                                        # streaming keeps accumulating across chunks.
+                                        if self._is_ppo and not self._streaming_ppo:
+                                            # Drain a snapshot of the old trainer
+                                            # identity before the first irreversible
+                                            # optimizer update, as on the streaming path.
+                                            await self._rollout_snapshots.begin_optimizer_commit(
+                                                drain_snapshot=True
+                                            )
+                                            policy_result = await self._ppo_worker_call(
+                                                self._trainer.finish_train_step
+                                            )
+                                            step_open = False
+                    finally:
+                        if value_chunk_task is not None:
+                            await self._drain_ppo_task(value_chunk_task)
                     if value_chunk_task is not None:
-                        try:
-                            await asyncio.shield(value_chunk_task)
-                        except BaseException:
-                            if not value_chunk_task.done():
-                                try:
-                                    await value_chunk_task
-                                except Exception:
-                                    log.exception(
-                                        "Streamed value chunk failed during cleanup"
-                                    )
-                            raise
+                        value_chunk_task.result()
                         value_step_open = True
-                        self._value_chunk_task = None
 
                     if train_meta.sequence_lengths:
                         self._step_log_dict["sequence_lengths"].extend(
@@ -3746,13 +3731,9 @@ class SingleControllerActor:
                                     await asyncio.to_thread(
                                         self._trainer.offload_to_cpu
                                     )
-                            resident_kwargs = (
-                                {"keep_resident": True} if self._value_dedicated else {}
-                            )
-                            if value_step_open:
-                                resident_kwargs["preserve_train_step"] = True
                             await self._ppo_worker_call(
-                                self._value.prepare_for_inference, **resident_kwargs
+                                self._value.prepare_for_inference,
+                                preserve_train_step=value_step_open,
                             )
                         value_inference_prepared = True
 
@@ -3775,13 +3756,9 @@ class SingleControllerActor:
                     # Release its speculative residency and restore policy
                     # residency before the optimizer update and early refit.
                     with self._timer.time("value_inference_prep"):
-                        resident_kwargs = (
-                            {"keep_resident": True} if self._value_dedicated else {}
-                        )
-                        if value_step_open:
-                            resident_kwargs["preserve_train_step"] = True
                         await self._ppo_worker_call(
-                            self._value.finish_inference, **resident_kwargs
+                            self._value.finish_inference,
+                            preserve_train_step=value_step_open,
                         )
                     value_inference_prepared = False
                     if step_open:
@@ -3861,12 +3838,15 @@ class SingleControllerActor:
                         self._value_dedicated
                         and value_step_open
                         and self._stream_value_training
+                        and is_policy_training_step
                         and not self._gen.blocks_training()
                     )
                     value_finalize_task = (
                         asyncio.create_task(
                             self._finish_ppo_value_training(
-                                value_train_metas, value_step_open=True
+                                value_train_metas,
+                                value_step_open=True,
+                                overlaps_policy=True,
                             )
                         )
                         if overlap_value_finalize
@@ -3917,16 +3897,15 @@ class SingleControllerActor:
                             )
                     finally:
                         if value_finalize_task is not None:
-                            try:
-                                value_result = await asyncio.shield(value_finalize_task)
-                            except asyncio.CancelledError:
-                                await value_finalize_task
-                                raise
-                            value_step_open = False
+                            await self._drain_ppo_task(value_finalize_task)
 
-                    if value_finalize_task is None:
+                    if value_finalize_task is not None:
+                        value_result = value_finalize_task.result()
+                    else:
                         with self._timer.time("value_training_prep"):
                             if self._gen.blocks_training() and is_policy_training_step:
+                                # Gather updated parameters before offload's eval()
+                                # refreshes the inference caches.
                                 await asyncio.to_thread(
                                     self._trainer.sync_params_before_refit
                                 )
@@ -3937,7 +3916,7 @@ class SingleControllerActor:
                         value_result = await self._finish_ppo_value_training(
                             value_train_metas, value_step_open=value_step_open
                         )
-                        value_step_open = False
+                    value_step_open = False
                 else:
                     if not no_op_trainer and not step_open:
                         raise RuntimeError(
@@ -5773,15 +5752,19 @@ class SingleControllerActor:
         *,
         already_prepared: bool,
         preserve_train_step: bool,
+        overlaps_policy: bool = False,
     ) -> KVBatchMeta:
-        with (
-            self._timer.time("value_inference"),
-            managed_span(
-                RLSpanGroup.ADVANTAGE,
-                "rl.sc.value_inference",
-                tracer=self._tracer,
-            ),
-        ):
+        # Concurrent critic work stays in the trace without adding to goodput.
+        span = (
+            umbrella_span(
+                RLSpanGroup.U_STEP, "rl.sc.value_inference", tracer=self._tracer
+            )
+            if overlaps_policy
+            else managed_span(
+                RLSpanGroup.ADVANTAGE, "rl.sc.value_inference", tracer=self._tracer
+            )
+        )
+        with self._timer.time("value_inference"), span:
             return await self._value_stage(
                 meta,
                 already_prepared=already_prepared,
@@ -5808,6 +5791,8 @@ class SingleControllerActor:
                 tracer=self._tracer,
             ),
         ):
+            # Offload frees Megatron's grad buffers, and reloading zeroes
+            # them. Keep them resident to preserve accumulated chunk gradients.
             await asyncio.to_thread(
                 self._trainer.prepare_for_lp_inference,
                 keep_train_buffers=step_open or self._value_dedicated,
@@ -5841,6 +5826,7 @@ class SingleControllerActor:
                 meta,
                 already_prepared=already_prepared,
                 preserve_train_step=preserve_train_step,
+                overlaps_policy=True,
             )
         )
         logprob_task = asyncio.create_task(
@@ -5886,16 +5872,15 @@ class SingleControllerActor:
             meta: Selected chunk's metadata.
             already_prepared: Reuse the critic residency prepared before waiting
                 for this chunk instead of loading the model again.
+            preserve_train_step: Keep accumulated critic gradients through inference.
 
         Returns:
             The batch metadata with the ``values`` column recorded on it.
         """
-        resident_kwargs = {"keep_resident": True} if self._value_dedicated else {}
-        if preserve_train_step:
-            resident_kwargs["preserve_train_step"] = True
         if not already_prepared:
             await self._ppo_worker_call(
-                self._value.prepare_for_inference, **resident_kwargs
+                self._value.prepare_for_inference,
+                preserve_train_step=preserve_train_step,
             )
         await self._ppo_worker_call(
             self._value.get_values_from_meta,
@@ -5906,7 +5891,9 @@ class SingleControllerActor:
                 else None
             ),
         )
-        await self._ppo_worker_call(self._value.finish_inference, **resident_kwargs)
+        await self._ppo_worker_call(
+            self._value.finish_inference, preserve_train_step=preserve_train_step
+        )
         return meta.with_fields([self._advantage_cfg.values_field])
 
     async def _stream_value_chunk(
@@ -5938,28 +5925,44 @@ class SingleControllerActor:
             finally:
                 raise
 
+    @staticmethod
+    async def _drain_ppo_task(task: asyncio.Task[Any]) -> None:
+        """Join critic work before cleanup, leaving its result for the caller."""
+        pending = asyncio.gather(task, return_exceptions=True)
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await pending
+            raise
+
     async def _finish_ppo_value_training(
-        self, metas: list[KVBatchMeta], *, value_step_open: bool
+        self,
+        metas: list[KVBatchMeta],
+        *,
+        value_step_open: bool,
+        overlaps_policy: bool = False,
     ) -> dict[str, Any]:
-        with (
-            self._timer.time("value_training"),
-            managed_span(
+        span_attributes = {"rl.critic_epochs": self._critic_ppo_epochs}
+        span = (
+            umbrella_span(
+                RLSpanGroup.U_STEP,
+                "rl.sc.value_training",
+                tracer=self._tracer,
+                **span_attributes,
+            )
+            if overlaps_policy
+            else managed_span(
                 RLSpanGroup.POLICY_UPDATE,
                 "rl.sc.value_training",
                 tracer=self._tracer,
-                **{"rl.critic_epochs": self._critic_ppo_epochs},
-            ),
-        ):
+                **span_attributes,
+            )
+        )
+        with self._timer.time("value_training"), span:
             if value_step_open:
-                with umbrella_span(
-                    RLSpanGroup.U_STEP,
-                    "rl.sc.value_optimizer_commit",
-                    tracer=self._tracer,
-                    **{"rl.iteration": self._train_steps + 1},
-                ):
-                    value_result = await self._ppo_worker_call(
-                        self._value.finish_train_step
-                    )
+                value_result = await self._ppo_worker_call(
+                    self._value.finish_train_step
+                )
                 await self._ppo_worker_call(self._value.finish_training)
                 if self._critic_ppo_epochs > 1:
                     value_result = await self._value_train_epochs(
@@ -5969,13 +5972,6 @@ class SingleControllerActor:
                 value_result = await self._value_train_epochs(
                     metas, num_epochs=self._critic_ppo_epochs
                 )
-        with umbrella_span(
-            RLSpanGroup.U_STEP,
-            "rl.sc.critic_release",
-            tracer=self._tracer,
-            **{"rl.iteration": self._train_steps + 1},
-        ):
-            pass
         return value_result
 
     async def _value_train_epochs(
@@ -5985,13 +5981,13 @@ class SingleControllerActor:
         value_loss_fn = self._value_loss_fn
         if value_loss_fn is None:
             raise RuntimeError("PPO value training requires a value loss function")
-        await asyncio.to_thread(self._value.prepare_for_training)
+        await self._ppo_worker_call(self._value.prepare_for_training)
         # Forest steps carry a variable number of physical rows; the critic
         # takes all of them as one optimizer step, like the policy.
         gbs = sum(m.size for m in metas) if has_logical_owners(metas[0]) else None
         train_fields = (*DP_VALUE_TRAIN_FIELDS, *self._forest_train_fields)
         result: dict[str, Any] | None = None
-        if self._algo_cfg.value_training_mode == "whole_batch":
+        if cast(PPOConfig, self._algo_cfg).value_training_mode == "whole_batch":
             full_meta = metas[0].concat(*metas[1:])
             privilege_prefixes = (
                 self._privilege_store.prefixes_for(full_meta)
@@ -5999,7 +5995,7 @@ class SingleControllerActor:
                 else None
             )
             for _ in range(num_epochs):
-                result = await asyncio.to_thread(
+                result = await self._ppo_worker_call(
                     self._value.train_from_meta,
                     full_meta,
                     value_loss_fn,
@@ -6008,18 +6004,18 @@ class SingleControllerActor:
                     privilege_prefixes=privilege_prefixes,
                 )
         else:
-            # Split exposes the per-chunk API, but this controller still collects
-            # all step chunks before training the critic.
+            # Replay each chunk for the split epochs and any epochs after the
+            # first streamed one, using one optimizer update per epoch.
             for _ in range(num_epochs):
-                await asyncio.to_thread(
+                await self._ppo_worker_call(
                     self._value.begin_train_step, value_loss_fn, gbs=gbs
                 )
                 for meta in metas:
-                    await asyncio.to_thread(
+                    await self._ppo_worker_call(
                         self._value.train_microbatches_from_meta, meta
                     )
-                result = await asyncio.to_thread(self._value.finish_train_step)
-        await asyncio.to_thread(self._value.finish_training)
+                result = await self._ppo_worker_call(self._value.finish_train_step)
+        await self._ppo_worker_call(self._value.finish_training)
         assert result is not None
         return result
 

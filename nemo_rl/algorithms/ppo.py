@@ -228,9 +228,9 @@ class PPOConfig(BaseModel, extra="allow"):
     # Number of critic (value) passes over each rollout batch. Defaults to
     # ppo_epochs (see validate_epoch) unless explicitly set.
     critic_ppo_epochs: int = 4
-    # SingleController only: split accumulates chunks; whole_batch uses train_from_meta.
-    value_training_mode: Literal["split", "whole_batch"] = "whole_batch"
-    stream_value_training: bool = False
+    # SingleController critic execution: use the full batch, replay its chunks,
+    # or stream the first epoch alongside policy training.
+    value_training_mode: Literal["whole_batch", "split", "streamed"] = "whole_batch"
     reward_shaping: RewardShapingConfig = Field(default_factory=RewardShapingConfig)
     reward_scaling: RewardScalingConfig = Field(default_factory=RewardScalingConfig)
     adv_estimator: GAEConfig = Field(default_factory=GAEConfig)
@@ -390,11 +390,6 @@ def setup(
     # Extract individual configs for easier access
     policy_config = master_config.policy
     value_config = master_config.value
-    if master_config.ppo.stream_value_training:
-        raise ValueError(
-            "ppo.stream_value_training=true requires the SingleController PPO "
-            "entrypoint (examples/run_grpo_single_controller.py)"
-        )
     if value_config.get("dedicated"):
         raise ValueError(
             "value.dedicated=true requires the SingleController PPO entrypoint"
@@ -415,6 +410,11 @@ def setup(
         on_policy_distillation=False,
     )
     ppo_config = master_config.ppo
+    if ppo_config.value_training_mode == "streamed":
+        raise ValueError(
+            "ppo.value_training_mode=streamed requires the SingleController PPO "
+            "entrypoint (examples/run_grpo_single_controller.py)"
+        )
     data_config = master_config.data
     logger_config = master_config.logger
     cluster_config = master_config.cluster

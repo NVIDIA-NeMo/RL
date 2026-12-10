@@ -1891,11 +1891,13 @@ def test_ppo_rejects_streamed_value_training_before_cluster_creation(
     cluster_cls = MagicMock()
     monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
     config = _make_noncolocated_setup_config()
-    config.ppo.stream_value_training = True
+    config.ppo.value_training_mode = "streamed"
     assert config.ppo.async_ppo is not None
     config.ppo.async_ppo.enabled = async_ppo_enabled
 
-    with pytest.raises(ValueError, match="stream_value_training.*SingleController"):
+    with pytest.raises(
+        ValueError, match="value_training_mode=streamed.*SingleController"
+    ):
         ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
 
     cluster_cls.assert_not_called()
@@ -2704,6 +2706,7 @@ def test_ppo_include_masked_rewards_requires_whitening() -> None:
     "mode,policy,message",
     [
         ("split", "exclude", "value_training_mode=split.*SingleController"),
+        ("streamed", "exclude", "value_training_mode=streamed.*SingleController"),
         ("whole_batch", "include", "masked_reward_policy=include.*SingleController"),
     ],
 )

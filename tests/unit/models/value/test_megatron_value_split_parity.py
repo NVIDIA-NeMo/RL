@@ -192,11 +192,9 @@ def test_value_split_parity(
                     )
                 )
                 if interleave_inference and offset == 0:
-                    model.prepare_for_inference(
-                        keep_resident=True, preserve_train_step=True
-                    )
+                    model.prepare_for_inference(preserve_train_step=True)
                     assert torch.isfinite(model.get_values(data)["values"]).all()
-                    model.finish_inference(keep_resident=True, preserve_train_step=True)
+                    model.finish_inference(preserve_train_step=True)
             results = ray.get(
                 wg.run_all_workers_single_data("finish_train_step_presharded")
             )

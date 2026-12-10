@@ -4476,31 +4476,25 @@ class _NoOpValue:
     def __init__(self, calls: list[str] | None = None, prefix: str = "") -> None:
         self.calls: list[str] = [] if calls is None else calls
         self._prefix = prefix
-        self.resident_calls: list[tuple[str, bool]] = []
-        self._keep_resident = False
+        self.inference_calls: list[tuple[str, bool]] = []
         self.trained_sample_ids: list[list[str]] = []
 
     def _record(self, name: str) -> None:
         self.calls.append(f"{self._prefix}{name}")
 
-    def prepare_for_inference(
-        self, keep_resident: bool = False, preserve_train_step: bool = False
-    ) -> None:
-        self.resident_calls.append(("prepare_for_inference", self._keep_resident))
+    def prepare_for_inference(self, *, preserve_train_step: bool = False) -> None:
+        self.inference_calls.append(("prepare_for_inference", preserve_train_step))
         self._record("prepare_for_inference")
 
     def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
         del meta
         self._record("get_values_from_meta")
 
-    def finish_inference(
-        self, keep_resident: bool = False, preserve_train_step: bool = False
-    ) -> None:
-        self.resident_calls.append(("finish_inference", self._keep_resident))
+    def finish_inference(self, *, preserve_train_step: bool = False) -> None:
+        self.inference_calls.append(("finish_inference", preserve_train_step))
         self._record("finish_inference")
 
-    def prepare_for_training(self, keep_resident: bool = False) -> None:
-        self.resident_calls.append(("prepare_for_training", self._keep_resident))
+    def prepare_for_training(self) -> None:
         self._record("prepare_for_training")
 
     def begin_train_step(self, loss_fn, **kwargs) -> None:
@@ -4530,7 +4524,6 @@ class _NoOpValue:
         }
 
     def finish_training(self) -> None:
-        self.resident_calls.append(("finish_training", self._keep_resident))
         self._record("finish_training")
 
 
@@ -4561,6 +4554,7 @@ def _ppo_train_pump_controller(
         value_training_mode=value_training_mode,
     )
     ctrl._algo_cfg = ctrl._master_config.ppo
+    ctrl._stream_value_training = value_training_mode == "streamed"
     ctrl._message_level_advantage_penalties_enabled = False
     ctrl._sync_weights = AsyncMock(return_value=0)
     ctrl._logger = MagicMock()
@@ -4717,7 +4711,6 @@ def test_dedicated_value_keeps_both_models_resident_during_ppo_step(
         sampler=_OneThenEmptySampler(meta), value=value
     )
     ctrl._value_dedicated = True
-    value._keep_resident = True
     ctrl._policy_logprobs_required = policy_logprobs_required
     trainer = _OrderRecordingTrainer(calls)
     trainer.prepare_for_lp_inference = MagicMock(wraps=trainer.prepare_for_lp_inference)
@@ -4737,12 +4730,12 @@ def test_dedicated_value_keeps_both_models_resident_during_ppo_step(
         )
     else:
         trainer.prepare_for_lp_inference.assert_not_called()
-    assert value.resident_calls == [
-        ("prepare_for_inference", True),
-        ("finish_inference", True),
-        ("prepare_for_training", True),
-        ("finish_training", True),
+    assert value.inference_calls == [
+        ("prepare_for_inference", False),
+        ("finish_inference", False),
     ]
+    assert calls.count("critic.prepare_for_training") == 1
+    assert calls.count("critic.finish_training") == 1
 
 
 def test_parallel_ppo_inference_overlaps_and_joins_value_metadata() -> None:
@@ -4757,6 +4750,7 @@ def test_parallel_ppo_inference_overlaps_and_joins_value_metadata() -> None:
             assert kwargs == {
                 "already_prepared": True,
                 "preserve_train_step": True,
+                "overlaps_policy": True,
             }
             value_started.set()
             await asyncio.wait_for(logprobs_started.wait(), timeout=1.0)
@@ -4808,10 +4802,10 @@ def test_dedicated_train_pump_overlaps_value_and_policy_inference(
     value_forward = value.get_values_from_meta
     logprobs_forward = trainer.get_logprobs_from_meta
 
-    def concurrent_value_forward(batch_meta: KVBatchMeta) -> None:
+    def concurrent_value_forward(batch_meta: KVBatchMeta, **kwargs: Any) -> None:
         value_started.set()
         assert logprobs_started.wait(timeout=1.0)
-        value_forward(batch_meta)
+        value_forward(batch_meta, **kwargs)
 
     def concurrent_logprobs_forward(batch_meta: KVBatchMeta) -> None:
         logprobs_started.set()
@@ -5271,29 +5265,25 @@ class _StreamingPPOValue(_NoOpValue):
         self.optimizer_updates = 0
         self.sharding_annotations = SimpleNamespace(get_axis_size=lambda axis: 1)
 
-    def prepare_for_inference(
-        self, keep_resident: bool = False, preserve_train_step: bool = False
-    ) -> None:
+    def prepare_for_inference(self, *, preserve_train_step: bool = False) -> None:
         assert not self.inference_prepared, "critic was already prepared"
         assert preserve_train_step == self.step_open
         self.inference_prepared = True
-        super().prepare_for_inference(keep_resident=keep_resident)
+        super().prepare_for_inference(preserve_train_step=preserve_train_step)
 
     def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
         assert self.inference_prepared
         super().get_values_from_meta(meta)
 
-    def finish_inference(
-        self, keep_resident: bool = False, preserve_train_step: bool = False
-    ) -> None:
+    def finish_inference(self, *, preserve_train_step: bool = False) -> None:
         assert self.inference_prepared
         assert preserve_train_step == self.step_open
         self.inference_prepared = False
-        super().finish_inference(keep_resident=keep_resident)
+        super().finish_inference(preserve_train_step=preserve_train_step)
 
-    def prepare_for_training(self, keep_resident: bool = False) -> None:
+    def prepare_for_training(self) -> None:
         assert not self.inference_prepared
-        super().prepare_for_training(keep_resident=keep_resident)
+        super().prepare_for_training()
 
     def train_microbatches_from_meta(self, meta: KVBatchMeta) -> None:
         assert self.step_open
@@ -5338,6 +5328,7 @@ def _streaming_ppo_controller(
     valid_chunks: tuple[bool, ...] = (True, True, True),
     critic_epochs: int = 2,
     warmup: bool = False,
+    value_training_mode: str = "whole_batch",
 ) -> tuple[object, list[KVBatchMeta], list[str]]:
     calls: list[str] = []
     metas = [
@@ -5356,7 +5347,9 @@ def _streaming_ppo_controller(
         value=_StreamingPPOValue(calls),
         critic_ppo_epochs=critic_epochs,
         policy_training_start_step=int(warmup),
+        value_training_mode=value_training_mode,
     )
+    ctrl._value_dedicated = value_training_mode == "streamed"
     ctrl._streaming_ppo = True
     ctrl._ppo_group_multiple = 1
     ctrl._ppo_min_remaining_groups = 1
@@ -5394,7 +5387,6 @@ def test_dedicated_streaming_ppo_keeps_models_resident_and_replays_split_critic(
 ) -> None:
     ctrl, metas, calls = _streaming_ppo_controller(monkeypatch, critic_epochs=2)
     ctrl._value_dedicated = True
-    ctrl._value._keep_resident = True
     ctrl._algo_cfg.value_training_mode = "split"
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
@@ -5409,7 +5401,10 @@ def test_dedicated_streaming_ppo_keeps_models_resident_and_replays_split_critic(
     assert [meta.sample_ids for meta in ctrl._value.trained_metas] == [
         meta.sample_ids for meta in metas
     ] * 2
-    assert all(keep_resident for _, keep_resident in ctrl._value.resident_calls)
+    assert ctrl._value.inference_calls == [
+        ("prepare_for_inference", False),
+        ("finish_inference", False),
+    ] * len(metas)
     assert ctrl._dp_client.cleared_ids == [
         sample_id for meta in metas for sample_id in meta.sample_ids
     ]
@@ -5418,10 +5413,9 @@ def test_dedicated_streaming_ppo_keeps_models_resident_and_replays_split_critic(
 def test_streamed_critic_epochs_replay_the_same_step_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctrl, metas, calls = _streaming_ppo_controller(monkeypatch, critic_epochs=2)
-    ctrl._value_dedicated = True
-    ctrl._algo_cfg.value_training_mode = "split"
-    ctrl._stream_value_training = True
+    ctrl, metas, calls = _streaming_ppo_controller(
+        monkeypatch, critic_epochs=2, value_training_mode="streamed"
+    )
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
@@ -5441,10 +5435,13 @@ def test_streamed_critic_epochs_replay_the_same_step_data(
 def test_dedicated_second_critic_epoch_completes_while_policy_commit_waits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctrl, metas, calls = _streaming_ppo_controller(monkeypatch, critic_epochs=2)
-    ctrl._value_dedicated = True
-    ctrl._algo_cfg.value_training_mode = "split"
-    ctrl._stream_value_training = True
+    ctrl, metas, calls = _streaming_ppo_controller(
+        monkeypatch, critic_epochs=2, value_training_mode="streamed"
+    )
+    managed_span = MagicMock(wraps=single_controller.managed_span)
+    umbrella_span = MagicMock(wraps=single_controller.umbrella_span)
+    monkeypatch.setattr(single_controller, "managed_span", managed_span)
+    monkeypatch.setattr(single_controller, "umbrella_span", umbrella_span)
     policy_commit_started = threading.Event()
     release_policy_commit = threading.Event()
     second_critic_commit = threading.Event()
@@ -5477,6 +5474,9 @@ def test_dedicated_second_critic_epoch_completes_while_policy_commit_waits(
 
     asyncio.run(run())
 
+    critic_spans = {"rl.sc.value_inference", "rl.sc.value_training"}
+    assert critic_spans <= {call.args[1] for call in umbrella_span.call_args_list}
+    assert critic_spans.isdisjoint(call.args[1] for call in managed_span.call_args_list)
     assert ctrl._value.optimizer_updates == 2
     assert [meta.sample_ids for meta in ctrl._value.trained_metas] == [
         meta.sample_ids for meta in metas
@@ -5487,10 +5487,9 @@ def test_dedicated_second_critic_epoch_completes_while_policy_commit_waits(
 def test_streamed_critic_failure_aborts_both_open_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctrl, _, calls = _streaming_ppo_controller(monkeypatch, critic_epochs=2)
-    ctrl._value_dedicated = True
-    ctrl._algo_cfg.value_training_mode = "split"
-    ctrl._stream_value_training = True
+    ctrl, _, calls = _streaming_ppo_controller(
+        monkeypatch, critic_epochs=2, value_training_mode="streamed"
+    )
     ctrl._value.train_microbatches_from_meta = MagicMock(
         side_effect=RuntimeError("critic backward failed")
     )
@@ -5505,18 +5504,159 @@ def test_streamed_critic_failure_aborts_both_open_steps(
     assert not ctrl._value.step_open
 
 
+def test_policy_backward_failure_drains_the_streamed_critic_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctrl, _, calls = _streaming_ppo_controller(
+        monkeypatch, value_training_mode="streamed"
+    )
+    critic_started = threading.Event()
+    release_critic = threading.Event()
+    policy_failed = threading.Event()
+    train_critic = ctrl._value.train_microbatches_from_meta
+
+    def blocked_critic_backward(meta: KVBatchMeta) -> None:
+        critic_started.set()
+        assert release_critic.wait(timeout=3.0)
+        train_critic(meta)
+
+    def fail_policy_backward(meta: KVBatchMeta, **kwargs: Any) -> None:
+        assert critic_started.wait(timeout=3.0)
+        policy_failed.set()
+        raise RuntimeError("policy backward failed")
+
+    ctrl._value.train_microbatches_from_meta = blocked_critic_backward
+    ctrl._trainer.train_microbatches_from_meta = fail_policy_backward
+
+    async def run() -> None:
+        task = asyncio.create_task(ctrl._train_pump())
+        try:
+            assert await asyncio.to_thread(policy_failed.wait, 3.0)
+            assert "critic.abort_train_step" not in calls
+        finally:
+            release_critic.set()
+        with pytest.raises(RuntimeError, match="policy backward failed"):
+            await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(run())
+
+    assert calls.index("critic.train_microbatches_from_meta") < calls.index(
+        "critic.abort_train_step"
+    )
+    assert "policy.abort_train_step" in calls
+    assert "critic.finish_train_step" not in calls
+    assert not ctrl._value.step_open
+
+
+@pytest.mark.parametrize("cancel_refit", [False, True])
+def test_refit_exit_drains_streamed_critic_finalization(
+    monkeypatch: pytest.MonkeyPatch, cancel_refit: bool
+) -> None:
+    ctrl, _, calls = _streaming_ppo_controller(
+        monkeypatch, value_training_mode="streamed"
+    )
+    critic_commit_started = threading.Event()
+    release_critic = threading.Event()
+    finish_critic = ctrl._value.finish_train_step
+
+    def blocked_critic_commit() -> dict:
+        critic_commit_started.set()
+        assert release_critic.wait(timeout=3.0)
+        return finish_critic()
+
+    ctrl._value.finish_train_step = blocked_critic_commit
+
+    async def run() -> None:
+        refit_waiting = asyncio.Event()
+        exit_refit = asyncio.Event()
+        refit_exited = asyncio.Event()
+
+        async def sync_weights(**kwargs: Any) -> int:
+            assert await asyncio.to_thread(critic_commit_started.wait, 3.0)
+            refit_waiting.set()
+            try:
+                await exit_refit.wait()
+                raise RuntimeError("refit failed")
+            finally:
+                refit_exited.set()
+
+        ctrl._sync_weights = sync_weights
+        task = asyncio.create_task(ctrl._train_pump())
+        try:
+            await asyncio.wait_for(refit_waiting.wait(), timeout=3.0)
+            if cancel_refit:
+                task.cancel()
+            else:
+                exit_refit.set()
+            await asyncio.wait_for(refit_exited.wait(), timeout=3.0)
+            assert not task.done()
+            assert "critic.abort_train_step" not in calls
+        finally:
+            release_critic.set()
+
+        if cancel_refit:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=3.0)
+        else:
+            with pytest.raises(RuntimeError, match="refit failed"):
+                await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(run())
+
+    assert ctrl._value.optimizer_updates == 2
+    assert calls.count("critic.finish_train_step") == 2
+    assert calls.index("critic.finish_training") < calls.index(
+        "critic.abort_train_step"
+    )
+    assert "clear_samples" not in calls
+    assert not ctrl._value.step_open
+
+
+def test_streamed_critic_warmup_trains_each_chunk_without_policy_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctrl, metas, calls = _streaming_ppo_controller(
+        monkeypatch, warmup=True, value_training_mode="streamed"
+    )
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3.0))
+
+    assert "policy.train_microbatches_from_meta" not in calls
+    assert "policy.finish_train_step" not in calls
+    assert "refit" not in calls
+    assert ctrl._trainer.optimizer_gradient_sums == []
+    assert ctrl._train_steps == 1
+    assert [meta.sample_ids for meta in ctrl._value.trained_metas] == [
+        meta.sample_ids for meta in metas
+    ] * 2
+    assert ctrl._value.optimizer_updates == 2
+    assert ctrl._value.inference_calls == [
+        ("prepare_for_inference", False),
+        ("finish_inference", False),
+    ] + [
+        ("prepare_for_inference", True),
+        ("finish_inference", True),
+    ] * (len(metas) - 1)
+    forwards = [
+        index
+        for index, name in enumerate(calls)
+        if name == "critic.get_values_from_meta"
+    ]
+    assert (
+        forwards[0] < calls.index("critic.train_microbatches_from_meta") < forwards[1]
+    )
+
+
 def test_streamed_critic_aborts_when_short_step_is_skipped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ctrl, metas, calls = _streaming_ppo_controller(
-        monkeypatch, valid_chunks=(True, True)
+        monkeypatch, valid_chunks=(True, True), value_training_mode="streamed"
     )
-    ctrl._value_dedicated = True
-    ctrl._algo_cfg.value_training_mode = "split"
-    ctrl._stream_value_training = True
     sampler = _DroppingSampler(metas[0], credit_in_evict=False)
     sampler.ctrl = ctrl
     ctrl._sampler = sampler
+    ctrl._rollout_runtime.steps_allowed_short.add(0)
     ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.75
     ctrl._rollout_exhausted.clear()
 
@@ -5532,11 +5672,11 @@ def test_streamed_and_replayed_critic_cover_same_fixed_groups(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     results = []
-    for stream_value_training in (False, True):
-        ctrl, metas, calls = _streaming_ppo_controller(monkeypatch, critic_epochs=2)
+    for mode in ("split", "streamed"):
+        ctrl, metas, calls = _streaming_ppo_controller(
+            monkeypatch, critic_epochs=2, value_training_mode=mode
+        )
         ctrl._value_dedicated = True
-        ctrl._algo_cfg.value_training_mode = "split"
-        ctrl._stream_value_training = stream_value_training
 
         asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
@@ -5628,7 +5768,6 @@ def test_streaming_ppo_dedicated_value_keeps_policy_resident(
 ) -> None:
     controller, metas, calls = _streaming_ppo_controller(monkeypatch)
     controller._value_dedicated = True
-    controller._value._keep_resident = True
 
     asyncio.run(asyncio.wait_for(controller._train_pump(), timeout=1.0))
 
@@ -5636,10 +5775,12 @@ def test_streaming_ppo_dedicated_value_keeps_policy_resident(
     assert calls.count("policy.train_microbatches_from_meta") == len(metas)
     assert "policy.pause_train_step_with_offloading" not in calls
     assert "policy.offload_to_cpu" not in calls
-    assert controller._value.resident_calls == [
-        ("prepare_for_inference", True),
-        ("finish_inference", True),
-    ] * len(metas) + [("prepare_for_training", True), ("finish_training", True)]
+    assert controller._value.inference_calls == [
+        ("prepare_for_inference", False),
+        ("finish_inference", False),
+    ] * len(metas)
+    assert calls.count("critic.prepare_for_training") == 1
+    assert calls.count("critic.finish_training") == 1
 
 
 @pytest.mark.parametrize("warmup", [False, True])

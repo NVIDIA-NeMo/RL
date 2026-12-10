@@ -57,18 +57,31 @@ def test_finish_inference_respects_dedicated_residency():
         AutomodelValueWorkerImpl,
     )
 
-    worker = MagicMock()
+    worker = MagicMock(cfg={"dedicated": True})
     original_model = worker.model
 
-    AutomodelValueWorkerImpl.finish_inference(worker, keep_resident=True)
+    AutomodelValueWorkerImpl.finish_inference(worker)
     worker.move_to_cpu.assert_not_called()
     assert worker.model is original_model
 
+    worker.cfg = {"dedicated": False}
     AutomodelValueWorkerImpl.finish_inference(worker)
     worker.move_to_cpu.assert_called_once_with(original_model)
 
+
+@pytest.mark.parametrize("method_name", ["prepare_for_inference", "finish_inference"])
+def test_inference_rejects_preserving_an_open_value_step(method_name):
+    from nemo_rl.models.value.workers.automodel_value_worker import (
+        AutomodelValueWorkerImpl,
+    )
+
+    worker = MagicMock()
+    method = getattr(AutomodelValueWorkerImpl, method_name)
     with pytest.raises(NotImplementedError, match="split train step"):
-        AutomodelValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
+        method(worker, preserve_train_step=True)
+    worker.model.eval.assert_not_called()
+    worker.move_to_cuda.assert_not_called()
+    worker.move_to_cpu.assert_not_called()
 
 
 def test_right_shift_values_aligns_value_predictions_to_state_tokens():

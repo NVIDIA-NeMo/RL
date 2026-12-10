@@ -512,8 +512,12 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
 
         torch.cuda.empty_cache()
 
-    def prepare_for_inference(self, *args, **kwargs) -> None:
+    def prepare_for_inference(self, *, preserve_train_step: bool = False) -> None:
         """Prepare for inference by loading model to GPU and setting eval mode."""
+        if preserve_train_step:
+            raise NotImplementedError(
+                "Automodel value workers do not support preserving a split train step"
+            )
         if not self.cpu_offload:
             self.move_to_cuda(self.model)
         else:
@@ -533,15 +537,13 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
         gc.collect()
         torch.cuda.empty_cache()
 
-    def finish_inference(
-        self, keep_resident: bool = False, preserve_train_step: bool = False
-    ) -> None:
+    def finish_inference(self, *, preserve_train_step: bool = False) -> None:
         """Offload value model parameters after inference unless dedicated."""
         if preserve_train_step:
             raise NotImplementedError(
                 "Automodel value workers do not support preserving a split train step"
             )
-        if keep_resident:
+        if self.cfg.get("dedicated"):
             return
         self.model = self.move_to_cpu(self.model)
 
