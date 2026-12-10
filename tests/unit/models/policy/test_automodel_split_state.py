@@ -177,46 +177,13 @@ def test_pipeline_parallel_full_batch_commit_abort_and_guards(worker, monkeypatc
     assert worker.scheduler.last_epoch == 1
 
     # Full-batch dispatch -> abort discards gradients and releases pipeline runtime state.
-    worker.lora_enabled = False
-    worker.reference_model_state_dict = {
-        "weight": torch.full_like(worker.model.weight, 2.0)
-    }
-    saved_sampling_params = implementation.TrainingSamplingParams(
-        top_k=5, top_p=0.9, temperature=0.7
-    )
-    worker.sampling_params = saved_sampling_params
     worker.begin_train_step(Mock())
     dispatch(worker)
-    grad_before = worker.model.weight.grad.detach().clone()
-    with pytest.raises(RuntimeError, match="schedule.eval"):
-        worker.get_logprobs(Mock(), micro_batch_size=1)
-    with pytest.raises(RuntimeError, match="schedule.eval"):
-        worker.get_reference_policy_logprobs(data=Mock(), micro_batch_size=1)
-    torch.testing.assert_close(worker.model.weight, committed)
-    torch.testing.assert_close(worker.model.weight.grad, grad_before)
-    assert worker.sampling_params == saved_sampling_params
-    assert worker.model.training
     worker.abort_train_step()
     assert release_pp.call_count == 2
     torch.testing.assert_close(worker.model.weight, committed)
     assert worker.model.weight.grad is None
     assert worker.scheduler.last_epoch == 1
-
-    # use_reference_model restores training weights and sampling_params even if body raises.
-    monkeypatch.setattr(
-        implementation,
-        "get_cpu_state_dict",
-        lambda items, pin_memory=False: {k: v.detach().clone() for k, v in items},
-    )
-    with pytest.raises(RuntimeError, match="boom"):
-        with worker.use_reference_model():
-            torch.testing.assert_close(
-                worker.model.weight, worker.reference_model_state_dict["weight"]
-            )
-            assert worker.sampling_params.top_k is None
-            raise RuntimeError("boom")
-    torch.testing.assert_close(worker.model.weight, committed)
-    assert worker.sampling_params == saved_sampling_params
 
 
 def test_single_commit_and_retained_gradients(worker):

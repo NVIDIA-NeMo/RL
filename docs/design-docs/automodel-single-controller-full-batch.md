@@ -147,8 +147,7 @@ The dispatch uses `num_global_batches=1` and known global denominators.
 It may perform many forward/backward passes.
 Gradient clipping, optimizer and scheduler each happen once at finish.
 Learning-rate metrics record the pre-update rate, matching V1.
-Retained-gradient logprob phases are allowed for `PP=1`; finish restores training mode before the model's gate-bias update hook.
-With `PP > 1`, `get_logprobs` rejects calls while a step holds dispatched gradients because `schedule.eval()` clears FSDP gradients when re-initializing pipeline stages.
+Retained-gradient logprob phases are allowed for `PP=1` streaming; full-batch runs compute logprobs before `begin_train_step`, and finish restores training mode before the model's gate-bias update hook.
 
 AutoModel's `Gate` accumulates `_cumulative_expert_load` outside registered buffers.
 Snapshot and restore that counter explicitly, so aborted samples do not affect the next successful bias update.
