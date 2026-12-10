@@ -82,7 +82,7 @@ overrides = [
     { name = "numpy", specifier = ">=2.1,<2.5" },
     { name = "nvidia-cublas", marker = "sys_platform != 'darwin'", specifier = "==13.5.1.27" },
     { name = "nvidia-cudnn-cu13", marker = "sys_platform != 'darwin'", specifier = "==9.26.0.51" },
-    { name = "nvidia-modelopt", extras = ["torch"], git = "https://github.com/NVIDIA/Model-Optimizer?rev=3c815f8db9717cb7f4cf44821e8e395edbb24c2b" },
+    { name = "nvidia-modelopt", extras = ["torch"], git = "https://github.com/NVIDIA/Model-Optimizer?rev=a5a141483767de9a67129782fe325783bbca887d" },
     { name = "nvidia-nccl-cu13", specifier = "==2.30.7" },
     { name = "nvidia-nvshmem-cu13", marker = "sys_platform != 'darwin'", specifier = ">=3.6.5" },
     { name = "opencv-python-headless", marker = "sys_platform == 'never'" },
@@ -5242,8 +5242,8 @@ wheels = [
 
 [[package]]
 name = "nvidia-modelopt"
-version = "0.49.0rc1.dev40+g3c815f8db"
-source = { git = "https://github.com/NVIDIA/Model-Optimizer?rev=3c815f8db9717cb7f4cf44821e8e395edbb24c2b#3c815f8db9717cb7f4cf44821e8e395edbb24c2b" }
+version = "0.49.0rc1.dev192+ga5a141483"
+source = { git = "https://github.com/NVIDIA/Model-Optimizer?rev=a5a141483767de9a67129782fe325783bbca887d#a5a141483767de9a67129782fe325783bbca887d" }
 dependencies = [
     { name = "ninja", marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
     { name = "numpy", marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
@@ -5347,7 +5347,7 @@ requires-dist = [
     { name = "torchprofile", marker = "extra == 'dev-test'", specifier = "==0.0.4" },
     { name = "torchvision", marker = "extra == 'dev-test'" },
     { name = "tqdm" },
-    { name = "transformers", marker = "extra == 'hf'", specifier = ">=5.5,<5.19" },
+    { name = "transformers", marker = "extra == 'hf'", specifier = ">=5.5,<5.24" },
     { name = "typeguard", marker = "extra == 'puzzletron'" },
     { name = "uv", marker = "extra == 'dev-test'" },
     { name = "wonderwords", marker = "extra == 'hf'", specifier = ">=2.2" },
