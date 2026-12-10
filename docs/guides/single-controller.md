@@ -438,10 +438,10 @@ AutoModel supports dynamic sampling with full-batch or streaming dispatch; see t
 | Setting | AutoModel DAPO requirement |
 |---|---|
 | Sampler and parallelism | `in_order`, TP=CP=PP=1, fixed microbatches |
-| Group alignment | `num_generations_per_prompt % (actual_DP × lcm(train_micro_batch_size, logprob_batch_size)) == 0`, so every whole-group chunk or exhausted tail shards evenly |
+| Dispatch alignment | Each dispatched chunk must contain a multiple of `actual_DP × lcm(train_micro_batch_size, logprob_batch_size)` rows; individual prompt groups need not satisfy this multiple |
 | Independently normalized losses | `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on loaded native MoE gates |
 
-At data exhaustion, accepted groups at or above `async_rl.rollout_failure.min_step_batch_fraction` train with actual valid counts; below-floor steps discard any accumulated gradients. Streaming remains experimental and requires the model-specific numerical qualification described above.
+At data exhaustion, aligned accepted batches at or above `async_rl.rollout_failure.min_step_batch_fraction` train with actual valid counts; aligned below-floor steps discard any accumulated gradients. Unaligned tails remain unsupported and raise during selection or dispatch, rather than being padded or silently dropped. Streaming remains experimental and requires the model-specific numerical qualification described above.
 
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](dapo.md). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
 

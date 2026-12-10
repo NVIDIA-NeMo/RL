@@ -893,6 +893,36 @@ def aligned_sampler(request: pytest.FixtureRequest):
 
 
 class TestGroupAlignedSelection:
+    def test_rejects_unaligned_final_remainder(
+        self, aligned_sampler: tuple[PromptGroupSampler, FakeBuffer]
+    ) -> None:
+        sampler, buffer = aligned_sampler
+        for index in range(9):
+            buffer.add(str(index), weight=0, target_step=0)
+
+        meta, count = _run(
+            sampler.select(
+                current_train_weight=0,
+                min_prompt_groups=1,
+                max_prompt_groups=9,
+                group_multiple=2,
+            )
+        )
+        assert count == 8
+        assert meta.sample_ids == [f"{index}_g0" for index in range(8)]
+
+        with pytest.raises(ValueError, match="No multiple of 2 fits selection bounds"):
+            _run(
+                sampler.select(
+                    current_train_weight=0,
+                    min_prompt_groups=1,
+                    max_prompt_groups=1,
+                    group_multiple=2,
+                )
+            )
+        assert buffer.remove_calls == [(list(range(8)), False)]
+        assert [meta.sample_ids for meta in buffer.meta_list] == [["8_g0"]]
+
     def test_keeps_unaligned_remainder_until_more_groups_arrive(self, aligned_sampler):
         sampler, buffer = aligned_sampler
         for index in range(53):

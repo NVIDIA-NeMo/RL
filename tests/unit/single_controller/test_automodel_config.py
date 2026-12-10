@@ -25,7 +25,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     _validate_automodel_single_controller_config,
     resolve_automodel_grpo_chunk_alignment,
-    validate_automodel_dapo_layout,
     validate_single_controller_config,
 )
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
@@ -175,7 +174,6 @@ def test_dapo_supported(
     )
     master = MasterConfig(**config)
     validate_single_controller_config(master)
-    validate_automodel_dapo_layout(master, policy_dp=2)
     assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=2) == 1
 
 
@@ -208,53 +206,3 @@ def test_dapo_pipeline_parallelism_deferred(config: dict[str, Any]) -> None:
     config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
     with pytest.raises(ValueError, match="pipeline_parallel_size"):
         _validate_automodel_single_controller_config(MasterConfig(**config))
-
-
-@pytest.mark.parametrize(
-    "dynamic,dp,generations,train_mbs,logprob_mbs,aligned",
-    [
-        (False, 2, 4, 1, 1, True),
-        (False, 2, 4, 2, 1, True),
-        (False, 2, 4, 1, 3, False),
-        (False, 2, 12, 2, 3, True),
-        (False, 4, 2, 1, 1, False),
-        (False, 2, 2, 1, 1, True),
-        (True, 2, 2, 2, 3, True),
-        (True, 4, 2, 1, 1, False),
-    ],
-)
-def test_dapo_layout_aligns_every_group(
-    config: dict[str, Any],
-    dynamic: bool,
-    dp: int,
-    generations: int,
-    train_mbs: int,
-    logprob_mbs: int,
-    aligned: bool,
-) -> None:
-    config["grpo"].update(
-        use_dynamic_sampling=True,
-        num_generations_per_prompt=generations,
-        num_prompts_per_step=12,
-    )
-    config["policy"].update(
-        train_global_batch_size=12 * generations,
-        train_micro_batch_size=train_mbs,
-        logprob_batch_size=logprob_mbs,
-    )
-    config["policy"]["dynamic_batching"]["enabled"] = dynamic
-    master = MasterConfig(**config)
-    if aligned:
-        validate_automodel_dapo_layout(master, policy_dp=dp)
-    else:
-        with pytest.raises(ValueError, match="divisible by sample_multiple"):
-            validate_automodel_dapo_layout(master, policy_dp=dp)
-
-
-@pytest.mark.parametrize("automodel,dapo", [(False, True), (True, False)])
-def test_dapo_layout_does_not_restrict_other_runs(
-    config: dict[str, Any], automodel: bool, dapo: bool
-) -> None:
-    config["policy"]["automodel_cfg"]["enabled"] = automodel
-    config["grpo"]["use_dynamic_sampling"] = dapo
-    validate_automodel_dapo_layout(MasterConfig(**config), policy_dp=128)

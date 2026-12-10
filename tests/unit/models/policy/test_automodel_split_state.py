@@ -312,18 +312,31 @@ def test_dispatch_requires_begin(worker):
         dispatch(worker)
 
 
-@pytest.mark.parametrize("minimum,maximum", [(1, 2), (2, 3), (0, 0)])
-def test_rejects_incomplete_or_unequal_dp_batch(worker, monkeypatch, minimum, maximum):
+@pytest.mark.parametrize(
+    "minimum,maximum,mbs", [(1, 2, 1), (2, 3, 1), (0, 0, 1), (3, 3, 2)]
+)
+def test_rejects_unaligned_or_unequal_dp_batch(
+    worker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    minimum: int,
+    maximum: int,
+    mbs: int,
+) -> None:
     def reduce_sizes(sizes, **kwargs):
         sizes.copy_(torch.tensor([minimum, -maximum]))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_sizes)
-    worker.begin_train_step(Mock())
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(Mock(), gbs=8, mbs=mbs)
     with pytest.raises(ValueError, match="every DP rank"):
-        dispatch(worker)
+        worker.train_microbatch(Mock(size=minimum))
     with pytest.raises(RuntimeError, match="successfully completed"):
         worker.finish_train_step()
     worker.abort_train_step()
+    torch.testing.assert_close(before, worker.model.weight)
+    assert worker.model.weight.grad is None
+    assert not worker.optimizer.state
+    assert worker.scheduler.last_epoch == 0
 
 
 def test_failed_backward_can_abort_and_start_again(worker, monkeypatch):

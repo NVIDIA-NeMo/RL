@@ -91,7 +91,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     resolve_automodel_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
-    validate_automodel_dapo_layout,
     validate_grpo_chunk_cap_alignment,
     validate_single_controller_config,
 )
@@ -2246,7 +2245,6 @@ def setup_single_controller(
         )
         if not is_ppo_run(master_config):
             policy_dp = trainer.sharding_annotations.get_axis_size("data_parallel")
-            validate_automodel_dapo_layout(master_config, policy_dp)
             validate_grpo_chunk_cap_alignment(master_config, policy_dp)
             automodel_grpo_group_multiple = resolve_automodel_grpo_chunk_alignment(
                 master_config, policy_dp
