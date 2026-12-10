@@ -77,9 +77,9 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     AsyncRLConfig,
-    KVCacheAfterWeightUpdates,
     ForestConfig,
     ForestConfigDisabled,
+    KVCacheAfterWeightUpdates,
     MasterConfig,
     TokenCaptureConfig,
     logprob_passes_required,
