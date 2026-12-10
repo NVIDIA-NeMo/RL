@@ -33,8 +33,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.openai_server_utils import PrefixSplice
 from nemo_rl.models.generation.score_centering import (
     VLLM_LOGPROB_FLOOR,
-    extract_flat_score_centering_samples,
-    extract_score_centering_samples,
+    extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.metric_names import (
@@ -59,6 +58,7 @@ from nemo_rl.models.generation.vllm.metric_names import (
     PROMPT_TOKENS_KEY,
     REQUEST_SUCCESS_COUNTERS,
 )
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
 from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
 
@@ -105,6 +105,10 @@ def extract_generation_logprobs(
             "vLLM generation output with token IDs did not include logprobs"
         )
     end = start + len(token_ids)
+    if isinstance(logprobs, PackedSelectedLogprobs):
+        return logprobs.selected_values(
+            token_ids, start=start, stop=end, floor=VLLM_LOGPROB_FLOOR, where=where
+        )
     flat = _flat_logprob_arrays(logprobs)
     published = len(logprobs) if flat is None else min(len(flat[0]), len(flat[1]))
     if published < end:
@@ -1055,17 +1059,10 @@ def attach_sampler_topk_logprobs_to_chat_response_choices(
     }
     for choice in getattr(response, "choices", []):
         output = outputs_by_index[choice.index]
-        # vLLM stores sample logprobs as a list of per-position dicts, or as
-        # FlatLogprobs when the request set flat_logprobs.
-        extract = (
-            extract_score_centering_samples
-            if output.logprobs is None or isinstance(output.logprobs, list)
-            else extract_flat_score_centering_samples
-        )
         (
             choice.message.sampler_topk_token_ids,
             choice.message.sampler_topk_logprobs,
-        ) = extract(output, num_candidates=top_k)
+        ) = extract_output_score_centering_samples(output, num_candidates=top_k)
 
     return response
 

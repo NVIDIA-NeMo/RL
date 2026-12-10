@@ -123,6 +123,10 @@ class VllmSpecificArgs(TypedDict):
     # server that ask for logprobs but not prompt logprobs, so it requires
     # async_engine: true and expose_http_server: true. Default false.
     flat_logprobs: NotRequired[bool]
+    # Pack sample-logprob histories (sampled token plus top-k) for captured
+    # FINAL_ONLY HTTP requests; each HTTP frontend packs the requests it serves.
+    # Requires flat_logprobs; off when absent.
+    packed_capture_logprobs: NotRequired[bool]
     # Bound how long vLLM's front-end output loops may hold the generation actor's
     # event loop under a backlog: output_handler yields once per engine step and the
     # output-socket reader after this many ms of continuous work (20 is a good value).
@@ -457,6 +461,11 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
             "policy.generation.vllm_cfg.flat_logprobs only applies to requests "
             "through the async engine's HTTP server; it requires async_engine: true "
             "and expose_http_server: true."
+        )
+    if vllm_cfg.get("packed_capture_logprobs") and not vllm_cfg.get("flat_logprobs"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.packed_capture_logprobs requires "
+            f"flat_logprobs: true, got {vllm_cfg.get('flat_logprobs')!r}"
         )
     budget_ms = vllm_cfg.get("output_loop_yield_budget_ms")
     if budget_ms is None:
