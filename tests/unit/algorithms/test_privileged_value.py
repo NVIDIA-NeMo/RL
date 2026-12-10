@@ -15,6 +15,7 @@ import asyncio
 
 import pytest
 import torch
+from ray import cloudpickle
 
 from nemo_rl.algorithms.ppo_utils import privileged_value as pv
 from nemo_rl.algorithms.ppo_utils.privilege_prefix_utils import cap_tokens
@@ -103,11 +104,26 @@ def test_enrich_renders_the_block_as_a_system_turn():
     assert "".join(chr(int(i)) for i in prefix) == "<system>42</system>"
 
 
-def test_enrich_stamps_rows_and_shares_one_prefix_per_prompt():
+def test_enrich_stamps_rows_and_shares_one_prefix_per_prompt(monkeypatch):
     store = _store()
     env_info = {"answer": "42"}
-    meta_a = asyncio.run(store.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info))
-    meta_b = asyncio.run(store.enrich(_meta("gb", 1, [3], prompt_idx=3), env_info))
+    render = store._render
+    rendered = []
+
+    def count_render(key, info):
+        rendered.append(key)
+        return render(key, info)
+
+    monkeypatch.setattr(store, "_render", count_render)
+
+    async def enrich_both():
+        return await asyncio.gather(
+            store.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info),
+            store.enrich(_meta("gb", 1, [3], prompt_idx=3), env_info),
+        )
+
+    meta_a, meta_b = asyncio.run(enrich_both())
+    assert rendered == ["prompt3"]
 
     assert _cached(store) == 1
     for meta in (meta_a, meta_b):
@@ -265,3 +281,31 @@ def test_step_metrics_are_per_prompt_and_name_the_truncated_fields():
     assert metrics["privilege/wanted_tokens_mean"] == 20.0
     assert metrics["privilege/block_tokens_max"] == 20.0
     assert metrics["privilege/dropped_tokens_mean"] == 5.0
+
+
+def test_store_survives_ray_cloudpickle_roundtrip(monkeypatch):
+    # The SC driver cloudpickles PrivilegePrefixStore inside
+    # SingleControllerActorArgs when spawning SingleControllerActor.
+    restored = cloudpickle.loads(cloudpickle.dumps(_store()))
+    env_info = {"answer": "42"}
+    render = restored._render
+    rendered = []
+
+    def count_render(key, info):
+        rendered.append(key)
+        return render(key, info)
+
+    monkeypatch.setattr(restored, "_render", count_render)
+
+    async def enrich_both():
+        return await asyncio.gather(
+            restored.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info),
+            restored.enrich(_meta("gb", 2, [5, 7], prompt_idx=3), env_info),
+        )
+
+    meta_a, meta_b = asyncio.run(enrich_both())
+    assert rendered == ["prompt3"]
+    assert torch.equal(
+        restored.prefixes_for(meta_a)["prompt3"],
+        restored.prefixes_for(meta_b)["prompt3"],
+    )

@@ -26,11 +26,10 @@ from collections import Counter, deque
 from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from enum import Enum, auto
 from numbers import Integral, Real
 from typing import (
     Any,
-    Awaitable,
-    Callable,
     Iterable,
     Literal,
     NotRequired,
@@ -325,6 +324,7 @@ class DataPlaneCheckpointBarrier:
     def __init__(self) -> None:
         self._condition = asyncio.Condition()
         self._checkpoint_active = False
+        self._train_data_prep_handoffs: set[str] = set()
         self._active_mutations = 0
         self._section_holders: set[asyncio.Task[Any]] = set()
         self._mutation_version = 0
@@ -350,9 +350,16 @@ class DataPlaneCheckpointBarrier:
         """Return a monotonic marker for completed outer mutation sections."""
         return self._mutation_version
 
+    def defer_train_data_prep(self, cut: DataPlaneMutationCut, group_id: str) -> None:
+        """Keep a written group inside the checkpoint boundary across task handoff."""
+        cut.require_live()
+        if group_id in self._train_data_prep_handoffs:
+            raise RuntimeError(f"Duplicate train-data-prep handoff: {group_id!r}")
+        self._train_data_prep_handoffs.add(group_id)
+
     @asynccontextmanager
     async def mutation(
-        self, kind: CheckpointMutationKind = "other"
+        self, kind: CheckpointMutationKind = "other", *, resume_group: str | None = None
     ) -> AsyncIterator[DataPlaneMutationCut]:
         """Yield one task-local live cut after any active checkpoint exits."""
         if kind not in CHECKPOINT_MUTATION_KINDS:
@@ -363,14 +370,20 @@ class DataPlaneCheckpointBarrier:
         async with self._condition:
             task = self._current_task()
             wait_started: Optional[float] = None
-            if self._checkpoint_active:
+            if resume_group is not None:
+                if resume_group not in self._train_data_prep_handoffs:
+                    raise ValueError(
+                        f"No outstanding train-data-prep handoff: {resume_group!r}"
+                    )
+            elif self._checkpoint_active:
                 wait_started = time.monotonic()
                 self._waiting_mutations += 1
                 self._max_waiting_mutations = max(
                     self._max_waiting_mutations, self._waiting_mutations
                 )
             try:
-                await self._condition.wait_for(lambda: not self._checkpoint_active)
+                if resume_group is None:
+                    await self._condition.wait_for(lambda: not self._checkpoint_active)
             finally:
                 if wait_started is not None:
                     self._waiting_mutations -= 1
@@ -381,6 +394,8 @@ class DataPlaneCheckpointBarrier:
             cut = DataPlaneMutationCut(self)
         try:
             yield cut
+            if resume_group is not None:
+                self._train_data_prep_handoffs.remove(resume_group)
         finally:
             cut._invalidate()
             async with self._condition:
@@ -419,7 +434,10 @@ class DataPlaneCheckpointBarrier:
             await self._condition.wait_for(lambda: not self._checkpoint_active)
             self._checkpoint_active = True
             try:
-                await self._condition.wait_for(lambda: self._active_mutations == 0)
+                await self._condition.wait_for(
+                    lambda: self._active_mutations == 0
+                    and not self._train_data_prep_handoffs
+                )
             except BaseException:
                 self._checkpoint_active = False
                 self._condition.notify_all()
@@ -1171,11 +1189,24 @@ class ReplayBuffer(ReplayBufferImpl):
     pass
 
 
+class GroupState(Enum):
+    RESERVED = auto()
+    READY_FOR_TRAIN_DATA_PREP = auto()
+    READY_FOR_TRAIN = auto()
+
+
+@dataclass
+class ReplaySlot:
+    state: GroupState = GroupState.RESERVED
+    meta: KVBatchMeta | None = None
+    train_data_prep_work_available: bool = False
+    extra_env_info: dict[str, Any] | None = None
+
+
 class TQReplayBuffer:
     """Meta cache + TQ writer with reserve-then-commit slot semantics.
 
-    meta_list, weight_list, ready_list, _group_ids are parallel; a slot stays
-    ready=False until commit fills it.
+    Slots are aligned with group IDs and weight versions. Only ready slots are selectable.
     """
 
     def __init__(
@@ -1202,20 +1233,17 @@ class TQReplayBuffer:
         # legacy path.
         self._staging_partition_id = staging_partition_id
         self._require_routed_experts = require_routed_experts
-        self.meta_list: list[Optional[KVBatchMeta]] = []
+        self.slots: list[ReplaySlot] = []
+        self.train_data_prep_enabled = False
         self.start_weight_list: list[int] = []
         self.end_weight_list: list[int] = []
         # Per-slot target training step (set when force_in_order=True, else None).
         self.target_step_list: list[Optional[int]] = []
-        self.ready_list: list[bool] = []
         self._group_ids: list[str] = []
         # Parallel to the lists above; populated only in token-capture mode.
         self._rollout_ids_list: list[Optional[list[str]]] = []
         self._staging_keys_list: list[Optional[list[str]]] = []
         self._data_plane_checkpoint_barrier: Optional[DataPlaneCheckpointBarrier] = None
-        self._post_write_enrichers: list[
-            Callable[[KVBatchMeta, Optional[dict[str, Any]]], Awaitable[KVBatchMeta]]
-        ] = []
         # Sampler selection removes ready slots from the live replay index but
         # deliberately leaves their rows in TQ until optimizer completion.
         # Retain their metadata here so a periodic checkpoint can make an open
@@ -1242,14 +1270,83 @@ class TQReplayBuffer:
             raise RuntimeError("data-plane checkpoint barrier is not configured")
         return self._data_plane_checkpoint_barrier
 
-    def add_post_write_enricher(
+    @property
+    def meta_list(self) -> list[KVBatchMeta | None]:
+        """Metadata snapshot for replay inspection and custom samplers."""
+        return [slot.meta for slot in self.slots]
+
+    @property
+    def ready_list(self) -> list[bool]:
+        """Readiness snapshot for replay inspection and custom samplers."""
+        return [slot.state is GroupState.READY_FOR_TRAIN for slot in self.slots]
+
+    def _mark_ready(self, group_id: str, meta: KVBatchMeta) -> None:
+        slot = self.slots[self._group_ids.index(group_id)]
+        if (
+            slot.state is not GroupState.READY_FOR_TRAIN_DATA_PREP
+            or slot.train_data_prep_work_available
+        ):
+            raise RuntimeError(f"Group {group_id!r} cannot be published")
+        slot.meta = meta
+        slot.state = GroupState.READY_FOR_TRAIN
+
+    def _finish_write(
         self,
-        enricher: Callable[
-            [KVBatchMeta, Optional[dict[str, Any]]], Awaitable[KVBatchMeta]
-        ],
+        cut: DataPlaneMutationCut,
+        group_id: str,
+        idx: int,
+        meta: KVBatchMeta,
+        extra_env_info: dict[str, Any] | None,
     ) -> None:
-        """Append a required enrichment stage run, in order, before slots become ready."""
-        self._post_write_enrichers.append(enricher)
+        slot = self.slots[idx]
+        if slot.state is not GroupState.RESERVED:
+            raise RuntimeError(f"Group {group_id!r} already written")
+        if self.train_data_prep_enabled:
+            self.data_plane_checkpoint_barrier.defer_train_data_prep(cut, group_id)
+        slot.meta = meta
+        slot.state = GroupState.READY_FOR_TRAIN_DATA_PREP
+        if self.train_data_prep_enabled:
+            slot.extra_env_info = extra_env_info
+            slot.train_data_prep_work_available = True
+        else:
+            self._mark_ready(group_id, meta)
+
+    def claim_train_data_prep(
+        self,
+    ) -> tuple[str, KVBatchMeta, dict[str, Any] | None] | None:
+        for group_id, slot in zip(self._group_ids, self.slots, strict=True):
+            if (
+                slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP
+                and slot.train_data_prep_work_available
+            ):
+                assert slot.meta is not None
+                item = group_id, slot.meta, slot.extra_env_info
+                slot.train_data_prep_work_available = False
+                slot.extra_env_info = None
+                return item
+        return None
+
+    async def complete_train_data_prep(self, group_id: str, meta: KVBatchMeta) -> None:
+        async with self.data_plane_checkpoint_barrier.mutation(
+            "group_commits", resume_group=group_id
+        ):
+            self._mark_ready(group_id, meta)
+
+    async def discard_pending_train_data_prep(self) -> int:
+        """Clear outstanding rows after producers and processor tasks have stopped."""
+        pending = [
+            gid
+            for gid, slot in zip(self._group_ids, self.slots, strict=True)
+            if slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP
+        ]
+        for gid in pending:
+            async with self.data_plane_checkpoint_barrier.mutation(
+                "group_removals", resume_group=gid
+            ) as cut:
+                await self._remove_groups_unlocked(
+                    cut, [gid], clear_data_plane=True, discard_train_data_prep=True
+                )
+        return len(pending)
 
     @property
     def group_ids(self) -> tuple[str, ...]:
@@ -1283,11 +1380,10 @@ class TQReplayBuffer:
             group_id = str(uuid.uuid4())
         if group_id in self._group_ids:
             raise ValueError(f"duplicate live group_id={group_id!r}")
-        self.meta_list.append(None)
+        self.slots.append(ReplaySlot())
         self.start_weight_list.append(weight_version)
         self.end_weight_list.append(-1)
         self.target_step_list.append(target_step)
-        self.ready_list.append(False)
         self._group_ids.append(group_id)
         self._rollout_ids_list.append(
             list(rollout_ids) if rollout_ids is not None else None
@@ -1302,7 +1398,7 @@ class TQReplayBuffer:
         start_weight_version: int,
         end_weight_version: int,
     ) -> KVBatchMeta:
-        """Tensorize record, write N rows to TQ, and mark the slot ready.
+        """Tensorize the record, write its rows to TQ, and hand them to the slot.
 
         Args:
             group_id: group_id returned by the matching reserve call.
@@ -1390,14 +1486,6 @@ class TQReplayBuffer:
                 )
 
                 try:
-                    for enricher in self._post_write_enrichers:
-                        meta = await enricher(meta, record.extra_env_info)
-                except Exception as error:
-                    raise PostWriteEnrichmentError(
-                        f"post-write enrichment failed for group_id={group_id!r}"
-                    ) from error
-
-                try:
                     idx = self._group_ids.index(group_id)
                 except ValueError:
                     # Evicted during the awaited write: un-write the rows so the
@@ -1406,9 +1494,8 @@ class TQReplayBuffer:
                         f"TQReplayBuffer.commit: group {group_id} was evicted "
                         "during the write; rows cleared"
                     ) from None
-                self.meta_list[idx] = meta
                 self.end_weight_list[idx] = end_weight_version
-                self.ready_list[idx] = True
+                self._finish_write(cut, group_id, idx, meta, record.extra_env_info)
                 return meta
             except BaseException as commit_error:
                 # put_samples may have written rows before raising. Roll back by the
@@ -1491,11 +1578,11 @@ class TQReplayBuffer:
         staging_keys: Optional[list[str]] = None,
         extra_env_info: Optional[dict[str, Any]] = None,
     ) -> KVBatchMeta:
-        """Mark a slot ready from finalizer output (token-capture mode).
+        """Adopt finalizer output into its reserved slot (token-capture mode).
 
         Unlike :meth:`commit`, the canonical rows are already in TQ — the
-        finalizer tensorized and put them — so enrich them before filling the slot.
-        The caller owns canonical/staging cleanup if enrichment fails or is cancelled.
+        finalizer tensorized and put them. Once this handoff succeeds the buffer
+        owns both canonical rows and staging keys through publication and removal.
         The slot's effective version is the group's OLDEST call version
         (``group_min_wv``): staleness accounting stays conservative when a
         rollout straddles a refit.
@@ -1545,30 +1632,12 @@ class TQReplayBuffer:
                     f"provided={sorted(provided_staging_keys)!r}, "
                     f"planned={sorted(plan_cleanup_keys)!r}"
                 )
-        if self._post_write_enrichers:
-            try:
-                for enricher in self._post_write_enrichers:
-                    meta = await enricher(meta, extra_env_info)
-            except Exception as error:
-                raise PostWriteEnrichmentError(
-                    f"post-write enrichment failed for group_id={group_id!r}"
-                ) from error
-            # Enrichment awaits teacher inference. Other group removals can shift
-            # the slot index, or evict this group, while that work is in flight.
-            try:
-                idx = self._group_ids.index(group_id)
-            except ValueError:
-                raise ValueError(
-                    f"TQReplayBuffer.commit_finalized: group {group_id} was evicted "
-                    "during enrichment"
-                ) from None
-        self.meta_list[idx] = meta
         self.start_weight_list[idx] = group_min_wv
         self.end_weight_list[idx] = group_max_wv
-        self.ready_list[idx] = True
         self._staging_keys_list[idx] = (
             list(staging_keys) if staging_keys is not None else None
         )
+        self._finish_write(cut, group_id, idx, meta, extra_env_info)
         return meta
 
     def abort(self, group_id: str) -> bool:
@@ -1588,17 +1657,16 @@ class TQReplayBuffer:
             idx = self._group_ids.index(group_id)
         except ValueError:
             return False
-        if self.ready_list[idx]:
+        if self.slots[idx].state is not GroupState.RESERVED:
             return False
         self._delete_slot(idx)
         return True
 
     def _delete_slot(self, idx: int) -> None:
-        del self.meta_list[idx]
+        del self.slots[idx]
         del self.start_weight_list[idx]
         del self.end_weight_list[idx]
         del self.target_step_list[idx]
-        del self.ready_list[idx]
         del self._group_ids[idx]
         del self._rollout_ids_list[idx]
         del self._staging_keys_list[idx]
@@ -1629,10 +1697,10 @@ class TQReplayBuffer:
         if min(idxs) < 0:
             raise IndexError("replay removal indices must be non-negative")
         drop_idxs = sorted(idxs, reverse=True)
-        if drop_idxs[0] >= len(self.meta_list):
+        if drop_idxs[0] >= len(self.slots):
             raise IndexError(
                 f"TQReplayBuffer.remove: indices out of range: {drop_idxs[0]}; "
-                f"size={len(self.meta_list)}"
+                f"size={len(self.slots)}"
             )
         # Convert the caller's transient list coordinates into durable ownership
         # coordinates before the first await. Mutations are concurrent, so another
@@ -1664,10 +1732,10 @@ class TQReplayBuffer:
                 "TQReplayBuffer must be bound to the controller data-plane "
                 "checkpoint barrier before claiming groups for training"
             )
-        if max(idxs) >= len(self.meta_list):
+        if max(idxs) >= len(self.slots):
             raise IndexError(
                 "TQReplayBuffer.claim_for_training: indices out of range: "
-                f"{max(idxs)}; size={len(self.meta_list)}"
+                f"{max(idxs)}; size={len(self.slots)}"
             )
         # Preserve sampler order in the checkpoint-visible training claims.
         # _remove_groups_unlocked sorts list slots separately for safe deletion.
@@ -1713,6 +1781,7 @@ class TQReplayBuffer:
         *,
         clear_data_plane: bool,
         retain_training_claims: bool = False,
+        discard_train_data_prep: bool = False,
     ) -> int:
         """Remove stable groups while the caller owns a live mutation cut."""
         cut.require_live()
@@ -1728,11 +1797,17 @@ class TQReplayBuffer:
         ]
         if missing_group_ids:
             raise ValueError(f"unknown group_ids={missing_group_ids!r}")
+        if not discard_train_data_prep and any(
+            self.slots[index_by_group_id[gid]].state
+            is GroupState.READY_FOR_TRAIN_DATA_PREP
+            for gid in group_ids
+        ):
+            raise RuntimeError("Cannot remove rows owned by train data prep")
         dropped_sample_ids: list[str] = []
         dropped_staging_keys: list[str] = []
         for group_id in group_ids:
             i = index_by_group_id[group_id]
-            meta = self.meta_list[i]
+            meta = self.slots[i].meta
             if meta is not None:
                 dropped_sample_ids.extend(meta.sample_ids)
             staging_keys = self._staging_keys_list[i]
@@ -1772,8 +1847,11 @@ class TQReplayBuffer:
         if retain_training_claims:
             for group_id in group_ids:
                 i = index_by_group_id[group_id]
-                meta = self.meta_list[i]
-                if meta is None or not self.ready_list[i]:
+                meta = self.slots[i].meta
+                if (
+                    meta is None
+                    or self.slots[i].state is not GroupState.READY_FOR_TRAIN
+                ):
                     raise RuntimeError(
                         "only ready replay groups may be claimed for training"
                     )
@@ -1858,10 +1936,10 @@ class TQReplayBuffer:
         for group in already_claimed_groups or []:
             append_group(copy.deepcopy(group))
 
-        for i, ready in enumerate(self.ready_list):
-            if not ready:
+        for i, slot in enumerate(self.slots):
+            if slot.state is not GroupState.READY_FOR_TRAIN:
                 continue
-            meta = self.meta_list[i]
+            meta = self.slots[i].meta
             assert meta is not None  # commit sets meta before ready=True
             append_group(
                 {
@@ -1923,7 +2001,7 @@ class TQReplayBuffer:
                 sample_ids), disagrees with the native TQ snapshot, or exceeds
                 ``max_groups``.
         """
-        if self.meta_list or self._group_ids or self._training_claims:
+        if self.slots or self._group_ids or self._training_claims:
             raise RuntimeError(
                 "Replay-buffer checkpoint loading requires an empty local buffer"
             )
@@ -2065,11 +2143,10 @@ class TQReplayBuffer:
                     tags=meta.tags,
                 )
                 meta = meta.with_fields(["is_placeholder"])
-            self.meta_list.append(meta)
+            self.slots.append(ReplaySlot(GroupState.READY_FOR_TRAIN, meta))
             self.start_weight_list.append(group["start_weight"])
             self.end_weight_list.append(group["end_weight"])
             self.target_step_list.append(group["target_step"])
-            self.ready_list.append(True)
             self._group_ids.append(group["group_id"])
             # Live token-capture reservations retain physical rollout IDs. Once a
             # group is canonical, only stable sample IDs are durable and sufficient
@@ -2100,8 +2177,8 @@ class TQReplayBuffer:
         forward until it reaches the last step, which has nobody to borrow from.
 
         The furthest future step is preferred because it is due last and so has the most
-        slack to absorb the repayment. Only ready slots qualify: an unready one is a
-        reservation whose rollout is still running, so moving its stamp would hand this
+        slack to absorb the repayment. Only ready slots qualify: other slots still await
+        rollout or post-processing, so moving its stamp would hand this
         step the same wait it is trying to avoid.
 
         Promotion can only make a step fresher, never staler. Slots are appended in
@@ -2126,7 +2203,11 @@ class TQReplayBuffer:
         lender_idx: Optional[int] = None
         lender_target: Optional[int] = None
         for i, target in enumerate(self.target_step_list):
-            if target is None or target <= to_target_step or not self.ready_list[i]:
+            if (
+                target is None
+                or target <= to_target_step
+                or self.slots[i].state is not GroupState.READY_FOR_TRAIN
+            ):
                 continue
             if lender_target is None or target > lender_target:
                 lender_idx, lender_target = i, target
@@ -2137,10 +2218,10 @@ class TQReplayBuffer:
 
     def size(self) -> int:
         """Return the number of prompt-group entries currently held."""
-        return len(self.meta_list)
+        return len(self.slots)
 
     def __len__(self) -> int:
-        return len(self.meta_list)
+        return len(self.slots)
 
     async def _clear_samples_unlocked(
         self, cut: DataPlaneMutationCut, *, sample_ids: list[str]

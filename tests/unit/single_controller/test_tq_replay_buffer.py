@@ -41,6 +41,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     ReadyFirstSampler,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
+from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
     AdvantageRequest,
@@ -566,69 +567,237 @@ class TestTQReplayBufferReserveCommit:
 
         asyncio.run(exercise())
 
-    def test_commit_enriches_after_put_before_slot_becomes_ready(self):
-        dp = FakeDataPlaneClient()
-        buf = _make_buffer(dp)
-        observations = []
+    @pytest.mark.parametrize(
+        "env_info", [None, {}, {"agent_ref": {"name": "image_agent"}}]
+    )
+    def test_train_data_prep_handoff_and_checkpoint_drain(self, env_info):
+        async def exercise():
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            buf.train_data_prep_enabled = True
+            record = _make_record()
+            record.extra_env_info = env_info
+            gid = buf.reserve(weight_version=3)
+            raw = await buf.commit(gid, record, 3, 3)
+            assert dp.depth() == _N_GENS
+            assert buf.ready_list == [False]
 
-        async def enrich(meta, extra_env_info):
-            assert extra_env_info == {"agent_ref": {"name": "image_agent"}}
-            observations.append((dp.depth(), list(buf.ready_list)))
-            return meta.with_fields(["teacher_reference_logprobs"])
+            async def snapshot():
+                async with buf.data_plane_checkpoint_barrier.checkpoint():
+                    assert buf.ready_list == [True]
 
-        buf.add_post_write_enricher(enrich)
-        record = _make_record()
-        record.extra_env_info = {"agent_ref": {"name": "image_agent"}}
-        group_id = buf.reserve(weight_version=3)
-        meta = _run(buf.commit(group_id, record, 3, 3))
-
-        assert observations == [(_N_GENS, [False])]
-        assert "teacher_reference_logprobs" in meta.fields
-        assert buf.ready_list == [True]
-
-    def test_commit_chains_enrichers_in_registration_order(self):
-        buf = _make_buffer(FakeDataPlaneClient())
-        seen_by_second = []
-
-        async def first(meta, extra_env_info):
-            return meta.with_fields(["from_first"])
-
-        async def second(meta, extra_env_info):
-            seen_by_second.append(list(meta.fields))
-            return meta.with_fields(["from_second"])
-
-        buf.add_post_write_enricher(first)
-        buf.add_post_write_enricher(second)
-        group_id = buf.reserve(weight_version=3)
-        meta = _run(buf.commit(group_id, _make_record(), 3, 3))
-
-        assert "from_first" in seen_by_second[0]
-        assert {"from_first", "from_second"} <= set(meta.fields)
-
-    def test_commit_rolls_back_when_post_write_enrichment_fails(self):
-        dp = FakeDataPlaneClient()
-        buf = _make_buffer(dp)
-
-        async def fail_enrichment(meta, record):
-            del meta, record
-            raise RuntimeError("teacher unavailable")
-
-        buf.add_post_write_enricher(fail_enrichment)
-        group_id = buf.reserve(weight_version=3)
-
-        with pytest.raises(PostWriteEnrichmentError, match="post-write enrichment"):
-            _run(
-                buf.commit(
-                    group_id,
-                    _make_record(),
-                    start_weight_version=3,
-                    end_weight_version=3,
-                )
+            save = asyncio.create_task(snapshot())
+            await asyncio.sleep(0)
+            assert not save.done()
+            assert buf.claim_train_data_prep() == (gid, raw, env_info)
+            assert buf.claim_train_data_prep() is None
+            assert not buf.abort(gid)
+            assert not save.done()
+            await buf.complete_train_data_prep(
+                gid, raw.with_fields(["teacher_reference_logprobs"])
             )
+            await asyncio.wait_for(save, 1)
+            assert "teacher_reference_logprobs" in buf.meta_list[0].fields
 
-        assert dp.depth() == 0
-        assert buf.ready_list == [False]
-        assert buf.meta_list == [None]
+        _run(exercise())
+
+    @pytest.mark.parametrize("capacity", [1, 2])
+    @pytest.mark.parametrize("finalized", [False, True])
+    def test_slow_processor_preserves_capacity_and_delays_exhaustion(
+        self, capacity, finalized
+    ):
+        async def exercise():
+            buf = _make_buffer(FakeDataPlaneClient())
+            cls = SingleControllerActor.__ray_metadata__.modified_class
+            ctrl = cls.__new__(cls)
+            ctrl._buffer = buf
+            ctrl._buffer_capacity = asyncio.Semaphore(capacity)
+            ctrl._rollout_exhausted = asyncio.Event()
+            ctrl._train_data_prep_processors = []
+            ctrl._train_data_prep_token_counts = {}
+            ctrl._privilege_store = None
+            started = asyncio.Event()
+            release_a = asyncio.Event()
+            wrote_a = asyncio.Event()
+            published_b = asyncio.Event()
+
+            async def produce(*, defer_exhaustion):
+                assert defer_exhaustion
+                for gid in ("A", "B"):
+                    await ctrl._buffer_capacity.acquire()
+                    buf.reserve(weight_version=0, group_id=gid)
+                    info = {"id": gid}
+                    if finalized:
+                        async with buf.data_plane_checkpoint_barrier.mutation() as cut:
+                            await buf.commit_finalized(
+                                cut,
+                                gid,
+                                KVBatchMeta(
+                                    sample_ids=[gid],
+                                    partition_id="rollout_data",
+                                    task_name=None,
+                                ),
+                                0,
+                                0,
+                                extra_env_info=info,
+                            )
+                    else:
+                        record = _make_record()
+                        record.extra_env_info = info
+                        await buf.commit(gid, record, 0, 0)
+                    if gid == "A":
+                        wrote_a.set()
+
+            async def score(meta, info):
+                if info["id"] == "A":
+                    started.set()
+                    await release_a.wait()
+                return meta.with_fields(["teacher_reference_logprobs"])
+
+            async def inspect_fields(meta, info):
+                assert "teacher_reference_logprobs" in meta.fields
+                if info["id"] == "B":
+                    published_b.set()
+                return meta
+
+            ctrl._rollout_pump = produce
+            ctrl.register_train_data_prep_processor(score)
+            ctrl.register_train_data_prep_processor(inspect_fields)
+            task = asyncio.create_task(ctrl._produce_ready_groups())
+            await started.wait()
+            assert wrote_a.is_set()
+            if capacity == 2:
+                await published_b.wait()
+                assert buf.ready_list == [False, True]
+            else:
+                assert buf.group_ids == ("A",)
+                assert buf.ready_list == [False]
+            assert not ctrl._rollout_exhausted.is_set()
+            release_a.set()
+            if capacity == 1:
+                while not buf.ready_list[0]:
+                    await asyncio.sleep(0)
+                await buf.remove([0], remove_in_dp=False)
+                ctrl._buffer_capacity.release()
+            await task
+            assert ctrl._rollout_exhausted.is_set()
+            assert all(buf.ready_list)
+            assert buf.claim_train_data_prep() is None
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
+    @pytest.mark.parametrize("mode", ["fail", "cancel"])
+    def test_train_data_prep_failure_or_cancel_cleans_pending_groups(self, mode):
+        async def exercise():
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            cls = SingleControllerActor.__ray_metadata__.modified_class
+            ctrl = cls.__new__(cls)
+            ctrl._buffer = buf
+            ctrl._buffer_capacity = asyncio.Semaphore(3)
+            ctrl._rollout_exhausted = asyncio.Event()
+            ctrl._train_data_prep_processors = []
+            ctrl._train_data_prep_token_counts = {"A": {0: 4}, "B": {0: 4}}
+            retained_snapshots: list[set[str]] = []
+
+            class _FakePrivilegeStore:
+                def __init__(self) -> None:
+                    self.live: set[str] = set()
+
+                async def enrich(self, meta, _env_info):
+                    self.live.add(meta.sample_ids[0].split("_")[0])
+                    return meta
+
+                def retain(self, live_group_ids):
+                    retained_snapshots.append(set(live_group_ids))
+                    self.live.intersection_update(live_group_ids)
+
+            privilege_store = _FakePrivilegeStore()
+            ctrl._privilege_store = privilege_store
+
+            ready_published = asyncio.Event()
+            a_claimed = asyncio.Event()
+            b_written = asyncio.Event()
+            release_a = asyncio.Event()
+
+            async def produce(*, defer_exhaustion):
+                assert defer_exhaustion
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="R")
+                r_rec = _make_record()
+                r_rec.extra_env_info = {"id": "R"}
+                await buf.commit("R", r_rec, 0, 0)
+                await ready_published.wait()
+                while not (buf.ready_list and buf.ready_list[0]):
+                    await asyncio.sleep(0)
+
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="A")
+                a_rec = _make_record()
+                a_rec.extra_env_info = {"id": "A"}
+                await buf.commit("A", a_rec, 0, 0)
+                await a_claimed.wait()
+
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="B")
+                b_rec = _make_record()
+                b_rec.extra_env_info = {"id": "B"}
+                await buf.commit("B", b_rec, 0, 0)
+                b_written.set()
+                release_a.set()
+                await asyncio.Future()
+
+            async def score(meta, info):
+                if info["id"] == "R":
+                    return meta.with_fields(["teacher_reference_logprobs"])
+                if info["id"] == "A":
+                    a_claimed.set()
+                    await release_a.wait()
+                    if mode == "fail":
+                        raise RuntimeError("teacher down")
+                    await asyncio.Future()
+                await asyncio.Future()
+                return meta
+
+            async def track_ready(meta, info):
+                if info["id"] == "R":
+                    ready_published.set()
+                return meta
+
+            ctrl._rollout_pump = produce
+            ctrl.register_train_data_prep_processor(privilege_store.enrich)
+            ctrl.register_train_data_prep_processor(score)
+            ctrl.register_train_data_prep_processor(track_ready)
+
+            task = asyncio.create_task(ctrl._produce_ready_groups())
+            if mode == "fail":
+                with pytest.raises(ExceptionGroup) as exc_info:
+                    await task
+                assert (
+                    exc_info.value.subgroup(
+                        lambda err: isinstance(err, PostWriteEnrichmentError)
+                        and "group_id='A'" in str(err)
+                    )
+                    is not None
+                )
+            else:
+                await b_written.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            assert not ctrl._rollout_exhausted.is_set()
+            assert buf.group_ids == ("R",)
+            assert buf.ready_list == [True]
+            assert dp.depth() == _N_GENS
+            assert ctrl._buffer_capacity._value == 2
+            assert ctrl._train_data_prep_token_counts == {}
+            assert retained_snapshots == [{"R"}]
+            assert privilege_store.live == {"R"}
+            async with buf.data_plane_checkpoint_barrier.checkpoint():
+                assert buf.group_ids == ("R",)
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
 
     def test_commit_retains_group_rollout_metrics(self):
         dp = FakeDataPlaneClient()
@@ -2282,32 +2451,17 @@ class TestTQReplayBufferTokenCaptureMode:
                 sample_ids=[f"{target}_g0"],
                 fields=["input_ids"],
             )
-            started = asyncio.Event()
-            release = asyncio.Event()
-
-            async def enrich(meta, extra_env_info):
-                started.set()
-                await release.wait()
-                return meta.with_fields(["teacher_reference_logprobs"])
-
-            buf.add_post_write_enricher(enrich)
-            task = asyncio.create_task(_commit_finalized(buf, target, meta, 2, 3))
-            await asyncio.wait_for(started.wait(), timeout=1)
-            assert buf.ready_list == [False, False]
-            assert buf.abort(target if evict_target else previous)
-            release.set()
+            buf.train_data_prep_enabled = True
+            assert await _commit_finalized(buf, target, meta, 2, 3) is meta
+            assert buf.claim_train_data_prep() == (target, meta, None)
             if evict_target:
-                with pytest.raises(ValueError, match="evicted during enrichment"):
-                    await task
-                assert buf.group_ids == (previous,)
-                assert buf.ready_list == [False]
-                assert buf.meta_list == [None]
+                assert not buf.abort(target)
             else:
-                enriched = await task
-                assert buf.group_ids == (target,)
-                assert buf.meta_list == [enriched]
-                assert "teacher_reference_logprobs" in enriched.fields
-                assert buf.ready_list == [True]
+                assert buf.abort(previous)
+            enriched = meta.with_fields(["teacher_reference_logprobs"])
+            await buf.complete_train_data_prep(target, enriched)
+            assert buf.meta_list[-1] is enriched
+            assert buf.ready_list[-1]
 
         _run(exercise())
 

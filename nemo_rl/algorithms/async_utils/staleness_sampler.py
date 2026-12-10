@@ -312,8 +312,12 @@ class BaseSampler(abc.ABC):
         min_valid_version = max(0, current_train_weight - self._eviction_window())
         stale_idxs = [
             i
-            for i, weight in enumerate(self._buffer.start_weight_list)
-            if weight < min_valid_version and self._buffer.ready_list[i]
+            for i, (weight, ready) in enumerate(
+                zip(
+                    self._buffer.start_weight_list, self._buffer.ready_list, strict=True
+                )
+            )
+            if weight < min_valid_version and ready
         ]
         if not stale_idxs:
             return 0
@@ -403,7 +407,8 @@ class BaseSampler(abc.ABC):
         if 0 < remaining_groups < min_remaining_groups:
             return None, 0
         selected_idxs = valid_idxs[:requested_groups]
-        selected_metas = [self._buffer.meta_list[i] for i in selected_idxs]
+        metas = self._buffer.meta_list
+        selected_metas = [metas[i] for i in selected_idxs]
         selected_rollout_metrics = [
             metrics
             for meta in selected_metas
@@ -508,9 +513,12 @@ class WindowedSampler(BaseSampler):
         min_valid_version = max(0, current_train_weight - self.max_staleness_versions)
         valid_idxs = [
             i
-            for i, weight in enumerate(self._buffer.start_weight_list)
-            if min_valid_version <= weight <= current_train_weight
-            and self._buffer.ready_list[i]
+            for i, (weight, ready) in enumerate(
+                zip(
+                    self._buffer.start_weight_list, self._buffer.ready_list, strict=True
+                )
+            )
+            if min_valid_version <= weight <= current_train_weight and ready
         ]
         if self.sample_freshest_first:
             valid_idxs.sort(
@@ -633,8 +641,12 @@ class ReadyFirstSampler(_GatedSampler):
         )
         valid_idxs = [
             i
-            for i, weight in enumerate(self._buffer.start_weight_list)
-            if weight <= current_train_weight and self._buffer.ready_list[i]
+            for i, (weight, ready) in enumerate(
+                zip(
+                    self._buffer.start_weight_list, self._buffer.ready_list, strict=True
+                )
+            )
+            if weight <= current_train_weight and ready
         ]
         return await self._finalize_selection(
             valid_idxs,
@@ -695,8 +707,12 @@ class WeightFifoSampler(_GatedSampler):
         target_version = min(in_window)
         valid_idxs = [
             i
-            for i, weight in enumerate(self._buffer.start_weight_list)
-            if weight == target_version and self._buffer.ready_list[i]
+            for i, (weight, ready) in enumerate(
+                zip(
+                    self._buffer.start_weight_list, self._buffer.ready_list, strict=True
+                )
+            )
+            if weight == target_version and ready
         ]
         return await self._finalize_selection(
             valid_idxs,
@@ -779,8 +795,10 @@ class InOrderSampler(_GatedSampler):
         )
         valid_idxs = [
             i
-            for i, target in enumerate(self._buffer.target_step_list)
-            if target == current_train_weight and self._buffer.ready_list[i]
+            for i, (target, ready) in enumerate(
+                zip(self._buffer.target_step_list, self._buffer.ready_list, strict=True)
+            )
+            if target == current_train_weight and ready
         ]
         return await self._finalize_selection(
             valid_idxs,
@@ -796,10 +814,10 @@ class InOrderSampler(_GatedSampler):
         # slots are skipped to avoid racing a concurrent commit.
         stale_idxs = [
             i
-            for i, target in enumerate(self._buffer.target_step_list)
-            if target is not None
-            and target < current_train_weight
-            and self._buffer.ready_list[i]
+            for i, (target, ready) in enumerate(
+                zip(self._buffer.target_step_list, self._buffer.ready_list, strict=True)
+            )
+            if target is not None and target < current_train_weight and ready
         ]
         if not stale_idxs:
             return 0
