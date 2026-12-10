@@ -223,9 +223,6 @@ class MegatronGeneration(GenerationInterface):
     def validate_settings(cls, master_config: "MasterConfig") -> None:
         """Reject config the Megatron generation backend cannot honor."""
         policy_config: PolicyConfig = master_config.policy
-        recompute_kv_cache_after_weight_updates: bool = (
-            master_config.async_rl.recompute_kv_cache_after_weight_updates
-        )
         if not (
             "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]
         ):
@@ -252,15 +249,17 @@ class MegatronGeneration(GenerationInterface):
         # Recompute-after-refit is implemented engine-side (kv_cache_management_mode="recompute");
         # the loop-level flag must agree with that mode, and setup errors on a mismatch.
         kv_cache_mode = mcore_cfg["kv_cache_management_mode"]
-        if recompute_kv_cache_after_weight_updates != (kv_cache_mode == "recompute"):
+        if master_config.async_rl.recompute_kv_cache_after_weight_updates != (
+            kv_cache_mode == "recompute"
+        ):
             raise ValueError(
-                "async_rl.recompute_kv_cache_after_weight_updates="
-                f"{recompute_kv_cache_after_weight_updates} conflicts with "
+                "async_rl.kv_cache_after_weight_updates="
+                f"{str(master_config.async_rl.kv_cache_after_weight_updates)!r} conflicts with "
                 "policy.generation.mcore_generation_config."
                 f"kv_cache_management_mode={kv_cache_mode!r}: with "
-                "policy.generation.backend='megatron' the two must agree. Either "
-                "set the flag to true with kv_cache_management_mode='recompute', "
-                "or leave the flag false with 'persist'/'offload'."
+                "policy.generation.backend='megatron' the two must agree. "
+                "Use 'recompute' with kv_cache_management_mode='recompute', "
+                "or 'keep' with 'persist'/'offload'."
             )
 
         if master_config.async_rl.generation_fleet_health.enabled:

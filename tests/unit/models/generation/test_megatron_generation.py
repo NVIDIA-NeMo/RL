@@ -23,6 +23,10 @@ import torch
 
 import nemo_rl.models.policy.lm_policy as lm_policy
 from nemo_rl.algorithms.grpo import refit_policy_generation
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    KVCacheAfterWeightUpdates,
+)
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -58,9 +62,8 @@ def _master_config_for_megatron_validation(
     return SimpleNamespace(
         policy=policy_config,
         data=data,
-        async_rl=SimpleNamespace(
-            recompute_kv_cache_after_weight_updates=False,
-            generation_fleet_health=SimpleNamespace(enabled=False),
+        async_rl=AsyncRLConfig(
+            kv_cache_after_weight_updates=KVCacheAfterWeightUpdates.KEEP
         ),
     )
 

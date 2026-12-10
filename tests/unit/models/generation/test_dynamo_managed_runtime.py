@@ -536,6 +536,10 @@ def test_frontend_host_launches_nemo_rls_chat_engine_on_a_free_port(
     assert managed_runtime.read_chat_capture(chat_options.capture_file) == {
         "staging_partition": "staging"
     }
+    # The served weight version has a file only once the driver publishes one.
+    assert not os.path.exists(chat_options.weight_version_file)
+    host.publish_weight_version(7)
+    assert Path(chat_options.weight_version_file).read_text() == "7"
     # Only a run that serves chat names the file an engine's chat settings
     # arrive in before it loads; the frontend starts its render workers on it.
     assert (chat_options.chat_settings_file is not None) is serves_chat
@@ -645,6 +649,7 @@ _CHAT_OPTIONS = ChatProcessorOptions(
     render_workers=8,
     ray_address="10.0.0.1:6379",
     capture_file="/tmp/capture.pkl",
+    weight_version_file="/tmp/weight_version",
     chat_settings_file=None,
 )
 

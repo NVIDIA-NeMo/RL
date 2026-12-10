@@ -35,7 +35,9 @@ from dynamo.llm.exceptions import (  # noqa: E402
 )
 
 from nemo_rl.models.generation.dynamo.managed_runtime import (  # noqa: E402
+    WEIGHT_VERSION_FILE,
     ChatProcessorOptions,
+    FrontendHost,
 )
 from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.render_pool import (  # noqa: E402
@@ -213,16 +215,18 @@ def _options(chat_settings_file: str | None = None) -> dict:
         render_workers=3,
         ray_address="10.0.0.1:6379",
         capture_file="/chat/capture.pkl",
+        weight_version_file="/chat/weight_version",
         chat_settings_file=chat_settings_file,
     )._asdict()
 
 
-def _serve(pool, router, request, capture=None, context=None) -> list[dict]:
+def _serve(pool, router, request, capture=None, context=None, salts=None) -> list[dict]:
     engine = chat_engine.NemoRLChatEngine(
         pool=pool,
         routed_engine=router,
         spec={"generation": GENERATION},
         capture=capture or _Capture(),
+        salts=salts or chat_engine._WeightVersionSalts("/chat/weight_version"),
     )
 
     async def run():
@@ -376,6 +380,52 @@ def test_a_token_in_call_splices_the_prefix_staged_in_tq() -> None:
         TOKEN_IN,
         len(PREFIX),
     )
+
+
+def test_a_rollout_is_salted_with_the_weight_version_it_started_on(
+    tmp_path, monkeypatch
+) -> None:
+    host = FrontendHost()
+    host._chat_dir = str(tmp_path)
+    salts = chat_engine._WeightVersionSalts(str(tmp_path / WEIGHT_VERSION_FILE))
+    pool = _Pool(
+        _rendered(
+            template_token_ids=TEMPLATE,
+            history_token_ids=HISTORY,
+            admission=_admission(TOKEN_IN),
+            serving_admission=_admission(TOKEN_IN),
+        )
+    )
+    router = _Router()
+
+    def salt_of(rollout: str | None, **fields) -> str | None:
+        extras = {"ng_capture": {**TOKEN_IN, "capture_key": rollout}} if rollout else {}
+        _serve(pool, router, _call(extras, **fields), salts=salts)
+        salt = pool.bodies[-1].get("cache_salt")
+        # The router scores the call in the namespace the engine caches it in.
+        assert router.requests[-1].get("routing") == (salt and {"cache_salt": salt})
+        return salt
+
+    # No version is published unless prefix caches are salted by it.
+    assert salt_of("rollout-a") is None
+    assert salt_of("rollout-a", cache_salt="tenant") == "tenant"
+    host.publish_weight_version(3)
+    assert salt_of("rollout-a") == "v3"
+    host.publish_weight_version(4)
+    # A rollout in flight keeps its prefix across the refit; a new one, and a
+    # call outside any rollout, start on the version now served.
+    assert salt_of("rollout-a") == "v3"
+    assert salt_of("rollout-b") == "v4"
+    assert salt_of(None) == "v4"
+    # The client's own namespace is split by version, within vLLM's limit.
+    assert salt_of("rollout-a", cache_salt="tenant") == "tenant|v3"
+    long_salt = salt_of("rollout-a", cache_salt="t" * 200)
+    assert long_salt.startswith("sha256:") and long_salt.endswith("|v3")
+    assert len(long_salt) <= 128
+    # A rollout evicted from the pins starts over on the served version.
+    monkeypatch.setattr(chat_engine, "_MAX_PINNED_ROLLOUTS", 1)
+    assert salt_of("rollout-c") == "v4"
+    assert salt_of("rollout-a") == "v4"
 
 
 def test_a_measure_call_returns_the_prompt_length_without_generating() -> None:

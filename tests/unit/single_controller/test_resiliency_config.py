@@ -42,6 +42,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     FleetHealthConfig,
     ForestConfig,
     GenerationRouterConfig,
+    KVCacheAfterWeightUpdates,
     MasterConfig,
     RefitActorConfig,
     RolloutFailureConfig,
@@ -713,6 +714,92 @@ class TestRouterDeadlineFitsInsideTheRollout:
             generation_router={"enabled": False, "backend_timeout_s": 600.0},
             rollout_failure={"nemo_gym": {"rollout_timeout_s": 60.0}},
         )
+
+
+class TestKVCacheAfterWeightUpdates:
+    @pytest.mark.parametrize(
+        ("legacy", "mode"),
+        [
+            (True, KVCacheAfterWeightUpdates.RECOMPUTE),
+            (False, KVCacheAfterWeightUpdates.KEEP),
+        ],
+    )
+    def test_the_legacy_boolean_is_migrated(
+        self, legacy: bool, mode: KVCacheAfterWeightUpdates
+    ) -> None:
+        cfg = AsyncRLConfig.model_validate(
+            {"recompute_kv_cache_after_weight_updates": legacy}
+        )
+        assert cfg.kv_cache_after_weight_updates is mode
+        assert cfg.recompute_kv_cache_after_weight_updates is legacy
+        assert cfg.salt_prefix_cache_by_weight_version is False
+        dumped = cfg.model_dump()
+        assert "recompute_kv_cache_after_weight_updates" not in dumped
+        # A dumped config is YAML a recipe can be loaded from again.
+        assert dumped["kv_cache_after_weight_updates"] == mode.value
+
+    @pytest.mark.parametrize("legacy", ["true", 1, None])
+    def test_the_legacy_value_must_be_a_boolean(self, legacy: object) -> None:
+        with pytest.raises(
+            ValidationError,
+            match="recompute_kv_cache_after_weight_updates must be a boolean",
+        ):
+            AsyncRLConfig.model_validate(
+                {"recompute_kv_cache_after_weight_updates": legacy}
+            )
+
+    def test_both_keys_are_rejected_even_if_they_agree(self) -> None:
+        with pytest.raises(ValidationError, match="Specify only one"):
+            AsyncRLConfig.model_validate(
+                {
+                    "recompute_kv_cache_after_weight_updates": True,
+                    "kv_cache_after_weight_updates": "recompute",
+                }
+            )
+
+    @staticmethod
+    def _salted_dynamo_config() -> MasterConfig:
+        cfg = _master_config(
+            kv_cache_after_weight_updates=KVCacheAfterWeightUpdates.SALT_BY_WEIGHT_VERSION
+        )
+        cfg.policy["generation"]["dynamo"] = True
+        cfg.token_capture = TokenCaptureConfig(enabled=True)
+        return cfg
+
+    def test_salting_keeps_the_caches_a_refit_would_clear(self) -> None:
+        cfg = self._salted_dynamo_config()
+        validate_single_controller_config(cfg)
+        assert cfg.async_rl.salt_prefix_cache_by_weight_version is True
+        assert cfg.async_rl.recompute_kv_cache_after_weight_updates is False
+
+    @pytest.mark.parametrize(
+        ("change", "error"),
+        [
+            (
+                lambda cfg: cfg.policy["generation"].update(backend="sglang"),
+                "requires policy.generation.backend='vllm'",
+            ),
+            (
+                lambda cfg: cfg.policy["generation"].update(dynamo=False),
+                "requires policy.generation.dynamo=true",
+            ),
+            (
+                lambda cfg: cfg.env.update(should_use_nemo_gym=False),
+                "requires env.should_use_nemo_gym=true",
+            ),
+            (
+                lambda cfg: setattr(cfg.token_capture, "enabled", False),
+                "requires token_capture.enabled=true",
+            ),
+        ],
+    )
+    def test_salting_is_rejected_where_no_call_would_be_salted(
+        self, change, error: str
+    ) -> None:
+        cfg = self._salted_dynamo_config()
+        change(cfg)
+        with pytest.raises(ValueError, match=error):
+            validate_single_controller_config(cfg)
 
 
 class TestTheDropBudgetsReachTheRolloutLayer:

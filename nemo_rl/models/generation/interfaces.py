@@ -777,6 +777,18 @@ class GenerationInterface(ABC):
             f"token_capture.enabled is not supported for {type(self).__name__}"
         )
 
+    def set_served_weight_version(self, version: int) -> None:
+        """Publish the weight version the engines now serve, for prefix-cache salts.
+
+        Args:
+            version: Trainer weight version now being served. A rollout that
+                starts after this call salts its prefix cache with it.
+        """
+        raise NotImplementedError(
+            "async_rl.kv_cache_after_weight_updates='salt_by_weight_version' is "
+            f"not supported for {type(self).__name__}"
+        )
+
     def captured_call_progress(
         self, *, timeout_s: Optional[float] = None
     ) -> list[dict[str, Any]]:

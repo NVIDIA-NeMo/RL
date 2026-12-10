@@ -980,6 +980,7 @@ class SingleControllerActor:
         if await asyncio.to_thread(lambda: self._weight_synchronizer.is_stale):
             await self._sync_weights()
         self._rollout_manager.set_weight_version(self._trainer_version)
+        await self._publish_served_weight_version()
         self._rollout_manager.set_tally_step_provider(
             lambda: self._step_assembler.assembling_version
         )
@@ -4247,6 +4248,7 @@ class SingleControllerActor:
                                 await asyncio.to_thread(
                                     self._gen.prepare_for_generation
                                 )
+                                await self._publish_served_weight_version()
                                 self._rollout_permitted.set()
                                 self._rollout_manager.resume_request_deadlines()
 
@@ -4563,6 +4565,19 @@ class SingleControllerActor:
             self._generation_router.set_serving_backends.remote(
                 self._gen_fleet.serving_base_urls()
             )
+        )
+
+    async def _publish_served_weight_version(self) -> None:
+        """Tell the generation backend which weight version its engines now serve.
+
+        A rollout that starts from here on takes this version as its prefix-cache
+        salt, so callers publish once the weights are live and before generation
+        admits new rollouts.
+        """
+        if not self._async_cfg.salt_prefix_cache_by_weight_version:
+            return
+        await asyncio.to_thread(
+            self._gen.set_served_weight_version, self._trainer_version
         )
 
     async def _drain_router_failures(self) -> None:
@@ -5644,6 +5659,9 @@ class SingleControllerActor:
             # both paths.
             self._record_refit_landed(participants)
 
+        # The landed version, before generation resumes and admits new rollouts.
+        await self._publish_served_weight_version()
+
         paused_calls: list[dict[str, Any]] = []
         if generation_paused_for_refit and self._master_config.token_capture.enabled:
             # How far each running captured call got on the old weights. Read after
@@ -5679,7 +5697,7 @@ class SingleControllerActor:
             invalidated = await asyncio.to_thread(self._gen.invalidate_kv_cache)
             if not invalidated:
                 raise NotImplementedError(
-                    "recompute_kv_cache_after_weight_updates=True requires the "
+                    "async_rl.kv_cache_after_weight_updates='recompute' requires the "
                     "generation backend to clear active-request KV state during a "
                     "native refit pause or confirm equivalent engine-side handling"
                 )

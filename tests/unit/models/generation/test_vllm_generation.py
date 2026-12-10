@@ -4000,6 +4000,32 @@ def test_vllm_dynamo_chat_settings_reach_the_frontend_while_the_engines_load(
     assert queue.shut_down
 
 
+def test_the_served_weight_version_reaches_every_dynamo_frontend(monkeypatch):
+    published: list[tuple[int, int]] = []
+    generation = object.__new__(VllmGeneration)
+    generation._dynamo_runtime = types.SimpleNamespace(shutdown=lambda: None)
+    generation._dynamo_frontend_hosts = tuple(
+        types.SimpleNamespace(
+            publish_weight_version=types.SimpleNamespace(
+                remote=lambda version, index=index: published.append((index, version))
+            )
+        )
+        for index in range(2)
+    )
+    # The SingleController's copy has no runtime, but keeps the frontends' hosts.
+    shipped = object.__new__(VllmGeneration)
+    shipped.__dict__.update(generation.__getstate__())
+    monkeypatch.setattr(ray, "get", lambda refs: refs)
+
+    shipped.set_served_weight_version(5)
+
+    assert shipped._dynamo_runtime is None
+    assert published == [(0, 5), (1, 5)]
+    # Without Dynamo no frontend salts the calls.
+    with pytest.raises(NotImplementedError, match="dynamo=true"):
+        object.__new__(VllmGeneration).set_served_weight_version(5)
+
+
 def test_vllm_dynamo_rollouts_go_through_the_frontend(monkeypatch):
     from nemo_rl.experience.failures import GenerationUnavailable
     from nemo_rl.models.generation.dynamo import rollout_client

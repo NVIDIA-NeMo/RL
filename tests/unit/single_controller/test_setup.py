@@ -78,6 +78,7 @@ from nemo_rl.algorithms.rollout_checkpointing.manifest import (
 )
 from nemo_rl.algorithms.single_controller_utils import (
     AsyncRLConfig,
+    KVCacheAfterWeightUpdates,
     MasterConfig,
     NoOpTrainer,
     NoOpWeightSynchronizer,
@@ -2397,7 +2398,7 @@ class TestSetup:
             mc = _make_master_config(
                 colocated=False, backend="megatron", megatron_enabled=True
             )
-            mc.async_rl.recompute_kv_cache_after_weight_updates = False
+            mc.async_rl.kv_cache_after_weight_updates = KVCacheAfterWeightUpdates.KEEP
         elif invalid_case == "megatron_fleet_health":
             mc = _make_master_config(
                 colocated=False, backend="megatron", megatron_enabled=True

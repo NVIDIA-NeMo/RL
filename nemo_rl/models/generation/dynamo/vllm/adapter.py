@@ -113,6 +113,10 @@ _MAIN_ATTENTION_KINDS = (
     KVCacheSpecKind.MLA_ATTENTION,
     KVCacheSpecKind.SINK_FULL_ATTENTION,
 )
+# The tag Dynamo reads a cache salt by in vLLM's KV events, where the salt is
+# an untyped string (dynamo/vllm/engine_generate.py DYNAMO_CACHE_SALT_PREFIX);
+# test_cache_salt_prefix_matches_dynamos checks the copy.
+_DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
 
 
 def dynamo_kv_events_config(
@@ -451,9 +455,12 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 return None
         else:
             engine_prompt = TokensPrompt(prompt_token_ids=plan.prompt_token_ids)
-            if chat.cache_salt is not None:
-                # vLLM's render puts the request's salt on the engine prompt.
-                engine_prompt["cache_salt"] = chat.cache_salt
+        if chat.cache_salt is not None:
+            # Tagged, so the router indexes this call's blocks under the salt
+            # the frontend routed it by.
+            engine_prompt["cache_salt"] = (
+                f"{_DYNAMO_CACHE_SALT_PREFIX}{chat.cache_salt}"
+            )
         await start_capture(
             host, chat, engine_prompt, plan, max_model_len=self._max_model_len
         )

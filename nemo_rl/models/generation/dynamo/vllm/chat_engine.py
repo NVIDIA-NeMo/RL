@@ -38,11 +38,14 @@ workers are built from them meanwhile (:class:`ChatEngineFactory`).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import logging
+import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Coroutine
 from typing import Any, AsyncGenerator, Optional, TypedDict
 
@@ -240,6 +243,76 @@ class _CaptureSource:
         return cache
 
 
+# vLLM's limit on a request's cache_salt.
+_MAX_CACHE_SALT_LEN = 128
+# How many rollouts keep their weight version. One that calls again after it
+# was evicted takes the version served then, and misses its own prefix once.
+_MAX_PINNED_ROLLOUTS = 1 << 20
+
+
+def _compose_cache_salt(caller_salt: Optional[str], version_salt: str) -> str:
+    """The caller's cache namespace, split by weight version."""
+    if not caller_salt:
+        return version_salt
+    composed = f"{caller_salt}|{version_salt}"
+    if len(composed) > _MAX_CACHE_SALT_LEN:
+        digest = hashlib.sha256(
+            caller_salt.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()[:32]
+        composed = f"sha256:{digest}|{version_salt}"
+    return composed
+
+
+class _WeightVersionSalts:
+    """Each rollout's prefix-cache salt: the weight version served when it started.
+
+    The SingleController writes the served version to this frontend's file once
+    a refit has landed and before generation resumes
+    (``async_rl.kv_cache_after_weight_updates='salt_by_weight_version'``); no
+    file means prefix caches are not salted. A rollout keeps the version of its
+    first call, so it reuses its own prefix across refits, and a rollout that
+    starts later never reuses blocks an earlier version computed.
+    """
+
+    def __init__(self, weight_version_file: str) -> None:
+        self._file = weight_version_file
+        # The file's identity when it was last read: a publish replaces the file.
+        self._read_stat: Optional[tuple[int, int]] = None
+        self._version: Optional[int] = None
+        self._pinned: OrderedDict[str, int] = OrderedDict()
+
+    def _served_version(self) -> Optional[int]:
+        try:
+            stat = os.stat(self._file)
+        except FileNotFoundError:
+            return None
+        identity = (stat.st_ino, stat.st_mtime_ns)
+        if identity != self._read_stat:
+            with open(self._file) as version_file:
+                self._version = int(version_file.read())
+            self._read_stat = identity
+        return self._version
+
+    def salt(self, rollout_key: Optional[str]) -> Optional[str]:
+        """The salt of a call of ``rollout_key``; None when caches are not salted.
+
+        A call outside a rollout (``rollout_key`` None) takes the served version.
+        """
+        version = self._served_version()
+        if version is None:
+            return None
+        if rollout_key is not None:
+            pinned = self._pinned.get(rollout_key)
+            if pinned is None:
+                self._pinned[rollout_key] = version
+                while len(self._pinned) > _MAX_PINNED_ROLLOUTS:
+                    self._pinned.popitem(last=False)
+            else:
+                self._pinned.move_to_end(rollout_key)
+                version = pinned
+        return f"v{version}"
+
+
 def _log_failed_start(task: asyncio.Task[None]) -> None:
     """Log why the chat engine's start failed; the first call fails the same way."""
     if not task.cancelled() and task.exception() is not None:
@@ -291,11 +364,13 @@ class NemoRLChatEngine:
         routed_engine: Any,
         spec: dict[str, Any],
         capture: _CaptureSource,
+        salts: _WeightVersionSalts,
     ):
         self._pool = pool
         self._routed_engine = routed_engine
         self._generation = spec["generation"]
         self._capture = capture
+        self._salts = salts
         # The first call, and the first one served, each log once: what the
         # frontend's start-up cost NeMo-Gym's first step.
         self._first_call = True
@@ -378,6 +453,13 @@ class NemoRLChatEngine:
             )
         request_fields: set[str] = set(GymRequestFields.model_fields)
         body.update(extras.model_dump(include=request_fields))
+        version_salt = self._salts.salt(
+            extras.ng_capture["capture_key"] if extras.ng_capture is not None else None
+        )
+        if version_salt is not None:
+            body["cache_salt"] = _compose_cache_salt(
+                body.get("cache_salt"), version_salt
+            )
         first_call, self._first_call = self._first_call, False
         steps = _StepTimes()
         info = await self._pool.info()
@@ -429,6 +511,10 @@ class NemoRLChatEngine:
             "annotations": [GYM_CALL_ANNOTATION],
             "extra_args": {CALL_KEY: wire},
         }
+        if body.get("cache_salt"):
+            # The router scores a salted call only against blocks stored under
+            # its salt, as the engine reuses them.
+            preprocessed["routing"] = {"cache_salt": body["cache_salt"]}
         engine_data = await self._call_engine(preprocessed, context)
         steps.mark("engine")
         if (refusal := engine_data.get("refusal")) is not None:
@@ -545,6 +631,7 @@ class ChatEngineFactory:
     def __init__(self, options: ChatProcessorOptions) -> None:
         self._options = options
         self._capture = _CaptureSource(options)
+        self._salts = _WeightVersionSalts(options.weight_version_file)
         # The workers started at launch and the settings they were built from
         # (None until those arrive), until a registration takes them.
         self._early_pool: Optional[RenderPool] = None
@@ -657,7 +744,11 @@ class ChatEngineFactory:
             )
             pool.build(spec, mdc.local_dir())
         engine = NemoRLChatEngine(
-            pool=pool, routed_engine=routed_engine, spec=spec, capture=self._capture
+            pool=pool,
+            routed_engine=routed_engine,
+            spec=spec,
+            capture=self._capture,
+            salts=self._salts,
         )
         return PythonAsyncEngine(engine.generate, asyncio.get_running_loop())
 

@@ -18,6 +18,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    KVCacheAfterWeightUpdates,
+)
 from nemo_rl.models.generation import (
     configure_generation_config,
     resolve_generation_class,
@@ -410,9 +414,8 @@ def _master_config(generation: dict) -> SimpleNamespace:
     """The fields MegatronGeneration.validate_settings reads, at accepted values."""
     return SimpleNamespace(
         policy=_policy(generation),
-        async_rl=SimpleNamespace(
-            recompute_kv_cache_after_weight_updates=False,
-            generation_fleet_health=SimpleNamespace(enabled=False),
+        async_rl=AsyncRLConfig(
+            kv_cache_after_weight_updates=KVCacheAfterWeightUpdates.KEEP
         ),
     )
 
