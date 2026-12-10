@@ -42,10 +42,13 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     DataPlaneCheckpointBarrier,
+    TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    CustomSamplerConfig,
     InOrderSampler,
+    QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
     WindowedSampler,
@@ -287,6 +290,40 @@ def _init_controller(master_config, actor_args):
         actor_args=actor_args,
         setup_timing_metrics=SetupTimingMetrics(),
     )
+
+
+class _TwoVersionQueueSampler(QueueRecycleSampler):
+    def __init__(self, buffer: TQReplayBuffer) -> None:
+        super().__init__(buffer, max_staleness_versions=2)
+
+
+@pytest.mark.parametrize(
+    "sampler",
+    [
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=2,
+        ),
+        CustomSamplerConfig(target=f"{__name__}:_TwoVersionQueueSampler"),
+    ],
+    ids=["explicit-bound", "constructor-bound"],
+)
+def test_custom_queue_concurrency_uses_effective_bound(
+    sampler: CustomSamplerConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    config = _grpo_master_config(tmp_path)
+    config.grpo.max_num_epochs = None
+    config.async_rl.sampler = sampler
+    config.async_rl.min_groups_for_streaming_train = config.grpo.num_prompts_per_step
+    args = _actor_args_for_init(tq_buffer=MagicMock(spec=TQReplayBuffer))
+    config.async_rl.max_inflight_prompts = 6
+    with pytest.warns(UserWarning, match="max_inflight_prompts"):
+        _init_controller(config, args)
+
+    config.async_rl.max_inflight_prompts = 9
+    with pytest.raises(ValueError, match="max_inflight_prompts"):
+        _init_controller(config, args)
 
 
 def test_ready_version_provider_uses_live_restored_trainer_clock(

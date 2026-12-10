@@ -78,6 +78,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    CustomSamplerConfig,
     QueueRecycleSampler,
     ReadyFirstSamplerConfig,
     TransactionalAdmissionSampler,
@@ -136,6 +137,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     is_ppo_run,
     rollout_snapshots_enabled,
     validate_forest_objective,
+    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
@@ -736,6 +738,15 @@ class SingleControllerActor:
             self._async_cfg.sampler,
             min_groups_for_streaming_train=self._async_cfg.min_groups_for_streaming_train,
         )
+        if isinstance(self._async_cfg.sampler, CustomSamplerConfig) and isinstance(
+            self._sampler, QueueRecycleSampler
+        ):
+            # A custom constructor can choose its own staleness bound.
+            validate_queue_recycle_concurrency(
+                max_inflight_prompts=self._async_cfg.max_inflight_prompts,
+                num_prompts_per_step=self._algo_cfg.num_prompts_per_step,
+                max_staleness_versions=self._sampler.max_staleness_versions,
+            )
         restored_dispatch_index = actor_args.save_state.sampler_dispatch_index
         # The saved dispatch index counts groups dispatched ahead of training, which
         # only a data-plane snapshot can give back. Without one (e.g. msc://), those

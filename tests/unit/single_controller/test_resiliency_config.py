@@ -21,6 +21,7 @@ hour three of a run.
 """
 
 import warnings
+from contextlib import AbstractContextManager, nullcontext
 from typing import get_args
 from unittest.mock import MagicMock
 
@@ -172,6 +173,32 @@ def test_queue_recycle_requires_positive_step_budget(
     with pytest.raises(
         ValueError, match=r"queue_recycle requires a positive grpo\.max_num_steps"
     ):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("groups_per_step", "inflight_prompts", "expectation"),
+    [
+        (4, 8, nullcontext()),
+        (3, 8, nullcontext()),  # Exactly 25% excess is accepted silently.
+        (4, 12, pytest.warns(UserWarning, match="max_inflight_prompts")),
+        (4, 16, pytest.warns(UserWarning, match="max_inflight_prompts")),  # 50%
+        (4, 20, pytest.raises(ValueError, match="max_inflight_prompts")),
+    ],
+)
+@pytest.mark.filterwarnings("error:.*max_inflight_prompts:UserWarning")
+def test_queue_recycle_inflight_limits(
+    groups_per_step: int,
+    inflight_prompts: int,
+    expectation: AbstractContextManager,
+) -> None:
+    cfg = _master_config(
+        sampler=QueueRecycleSamplerConfig(max_staleness_versions=2),
+        num_prompts_per_step=groups_per_step,
+        max_inflight_prompts=inflight_prompts,
+    )
+    cfg.grpo.max_num_epochs = None
+    with expectation:
         validate_single_controller_config(cfg)
 
 

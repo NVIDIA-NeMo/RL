@@ -36,6 +36,7 @@ from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
+    QueueRecycleSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
     require_drop_accounting_members,
@@ -421,6 +422,8 @@ class FleetHealthConfig(BaseModel, extra="allow"):
 # rate-limit subset it raises its own retry ceiling on each attempt, so answering with
 # one of these is an unbounded loop rather than a bounded one.
 _GYM_RETRY_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 520})
+_QUEUE_RECYCLE_EXCESS_WARN_FRACTION = 0.25
+_QUEUE_RECYCLE_EXCESS_ERROR_FRACTION = 0.50
 
 
 class GenerationRouterConfig(BaseModel, extra="allow"):
@@ -1299,6 +1302,26 @@ def validate_sampler_buffer_capacity(
             f"({required_capacity}); the rollout pump would deadlock waiting for "
             f"buffer slots."
         )
+
+
+def validate_queue_recycle_concurrency(
+    *, max_inflight_prompts: int, num_prompts_per_step: int, max_staleness_versions: int
+) -> None:
+    """Check the in-flight prompt limit against one staleness window of training."""
+    window_groups = num_prompts_per_step * max_staleness_versions
+    excess_fraction = (max_inflight_prompts - window_groups) / max_inflight_prompts
+    if excess_fraction <= _QUEUE_RECYCLE_EXCESS_WARN_FRACTION:
+        return
+
+    message = (
+        f"queue_recycle: {excess_fraction:.1%} of max_inflight_prompts={max_inflight_prompts} "
+        f"falls outside the {window_groups}-group training window "
+        f"({num_prompts_per_step} prompts per step × {max_staleness_versions} versions). "
+        "Lower max_inflight_prompts or raise max_staleness_versions."
+    )
+    if excess_fraction > _QUEUE_RECYCLE_EXCESS_ERROR_FRACTION:
+        raise ValueError(message)
+    warnings.warn(message, stacklevel=2)
 
 
 def _validate_opd_full_config(
@@ -2310,6 +2333,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts:
             raise ValueError(
                 "queue_recycle requires fail-fast rollout failure budgets (both drop limits=0)"
+            )
+        # Custom samplers supply their effective bound when constructed.
+        if isinstance(async_config.sampler, QueueRecycleSamplerConfig):
+            validate_queue_recycle_concurrency(
+                max_inflight_prompts=async_config.max_inflight_prompts,
+                num_prompts_per_step=algo_cfg.num_prompts_per_step,
+                max_staleness_versions=async_config.sampler.max_staleness_versions,
             )
 
     _validate_algo_settings(master_config)

@@ -139,7 +139,7 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
     num_prompts_per_step * num_generations_per_prompt == value.train_global_batch_size  # PPO
     ```
 
-4. **Enable importance sampling correction** whenever the sampler admits off-policy data (any `max_staleness_versions > 0` on the `windowed`/`weight_fifo` samplers, or `max_lookahead_versions > 0` on `in_order`). The correction and its derivation are the same as for legacy async GRPO — see [Why Importance Sampling Correction Is Required for Async](./async-grpo.md#why-importance-sampling-correction-is-required-for-async):
+4. **Enable importance sampling correction** whenever the sampler admits off-policy data. This includes `queue_recycle` at every supported bound, `windowed` and `weight_fifo` with `max_staleness_versions > 0`, and `in_order` with `max_lookahead_versions > 0`. See [Why Importance Sampling Correction Is Required for Async](./async-grpo.md#why-importance-sampling-correction-is-required-for-async) for the derivation.
 
     ```yaml
     loss_fn:
@@ -473,11 +473,15 @@ async_rl:
 checkpointing:
   enabled: true
   save_data_plane: true
+loss_fn:
+  use_importance_sampling_correction: true
 ```
 
 The sampler examines completed groups in FIFO order. With the bound above, a gap of 7 at dequeue admits the group. A gap of 8 sends its original prompt back for generation. Prefetch can admit the next batch before the current update finishes, so a group admitted at a gap of 7 can train at a gap of 8. `train/queue_recycle/recycled_groups` counts recycling events since the last report and `train/queue_recycle/pending_prompts` measures prompts awaiting regeneration.
 
 The staleness bound applies to each completed group. A prompt that repeatedly takes several policy updates to finish can be recycled multiple times. There is no per-prompt retry limit or guarantee that the prompt will contribute to training before the run ends. Completion order can therefore change which prompts train within a fixed step budget. Compare reward and response length with `in_order` on your workload when choosing a bound.
+
+One staleness window can train `num_prompts_per_step × max_staleness_versions` groups. Setup warns when more than 25% of the slots requested by `max_inflight_prompts` exceed that count and rejects the configuration above 50%. Lower `max_inflight_prompts` or raise `max_staleness_versions` to fit the workload. The observed recycle rate depends on when rollouts finish.
 
 When sizing replay storage, allow for up to `max_buffered_rollouts + 2 × num_prompts_per_step` completed groups. A group frees its FIFO slot at dequeue, while its rows can remain in the data plane for the current training batch or the prefetched next batch.
 

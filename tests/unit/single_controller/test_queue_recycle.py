@@ -15,7 +15,6 @@
 """CPU queue-recycle contracts, including Miles' prefetch/version boundary."""
 
 import asyncio
-import copy
 import io
 from collections import deque
 from pathlib import Path
@@ -242,6 +241,42 @@ async def test_strict_dequeue_boundary_then_one_update_allows_training_lag_eight
     )
     assert metrics["staleness/total/max"] == 8
     assert sampler.drain_metrics()["queue_recycle/recycled_groups"] == 1
+    assert sampler.drain_metrics()["queue_recycle/recycled_groups"] == 0
+
+
+@pytest.mark.asyncio
+async def test_select_rejects_group_newer_than_dequeue_clock() -> None:
+    buffer, sampler, _ = buffer_and_sampler()
+    await publish(buffer, "future", 18, end_version=18)
+    with pytest.raises(RuntimeError, match="newer than the dequeue clock"):
+        await select(sampler, 17)
+
+
+@pytest.mark.asyncio
+async def test_select_rejects_oversized_prefetched_batch() -> None:
+    buffer, sampler, _ = buffer_and_sampler()
+    await publish(buffer, "first", 17)
+    await publish(buffer, "second", 17)
+    sampler.start_prefetch(dequeue_version=17, num_groups=2)
+    await asyncio.wait_for(sampler.finish_prefetch(), timeout=2)
+    with pytest.raises(RuntimeError, match="oversized prefetched batch"):
+        await select(sampler, 18, count=1)
+
+
+@pytest.mark.asyncio
+async def test_prefetch_can_restart_after_cancellation_but_cannot_overlap() -> None:
+    buffer, sampler, _ = buffer_and_sampler()
+    sampler.start_prefetch(dequeue_version=17, num_groups=1)
+    try:
+        with pytest.raises(RuntimeError, match="already active"):
+            sampler.start_prefetch(dequeue_version=17, num_groups=1)
+    finally:
+        await sampler.cancel_prefetch()
+
+    await publish(buffer, "next", 17)
+    sampler.start_prefetch(dequeue_version=17, num_groups=1)
+    await asyncio.wait_for(sampler.finish_prefetch(), timeout=2)
+    assert [group["group_id"] for group in buffer.queue_training_groups(18)] == ["next"]
 
 
 @pytest.mark.asyncio
@@ -334,6 +369,13 @@ async def restore(state, *, capacity=3):
     return buffer, sampler, dp
 
 
+def update_queue_manifest(state: replay.TQReplayMetadataState) -> None:
+    # A matching digest lets restore reach the structural checks for the edited state.
+    state["manifest_digest"] = replay.replay_manifest_digest(
+        state["groups"], queue_recycle=state["queue_recycle"]
+    )
+
+
 @pytest.mark.asyncio
 async def test_restored_queue_capacity_counts_waiting_completions():
     buffer, sampler, _ = buffer_and_sampler(capacity=2)
@@ -343,7 +385,10 @@ async def test_restored_queue_capacity_counts_waiting_completions():
     await sampler.finish_prefetch()
     await publish(buffer, "waiting2", 17)
 
-    loaded, _, _ = await restore(await snapshot(buffer, capacity=2), capacity=2)
+    state = await snapshot(buffer, capacity=2)
+    with pytest.raises(ValueError, match="exceeds its capacity"):
+        await restore(state, capacity=1)
+    loaded, _, _ = await restore(state, capacity=2)
     assert loaded.training_owned_group_ids() == {"claimed"}
     assert loaded.group_ids == ("waiting1", "waiting2")
     publication = asyncio.create_task(publish(loaded, "new", 17))
@@ -444,6 +489,8 @@ async def test_checkpoint_during_partial_prefetch_continues_without_duplicate_tr
     state = await snapshot(buffer)
     await sampler.cancel_prefetch()
     loaded, resumed, _ = await restore(state)
+    with pytest.raises(RuntimeError, match="different dequeue version"):
+        await select(resumed, 18, count=2)
     resumed.start_prefetch(dequeue_version=17, num_groups=2)
     await publish(loaded, "part2", 17)
     await asyncio.wait_for(resumed.finish_prefetch(), timeout=2)
@@ -517,17 +564,79 @@ async def test_restore_prefetch_with_tightened_dequeue_bound(
 
 
 @pytest.mark.asyncio
-async def test_invalid_checkpoint_order_is_rejected_before_loading_rows():
+@pytest.mark.parametrize(
+    ("next_sequence", "second_sequence", "error"),
+    [
+        (-1, 1, "Invalid completion queue sequence"),
+        (1, 1, "Invalid completed-group queue order"),
+        (2, 0, "Duplicate completion queue order"),
+    ],
+)
+async def test_invalid_checkpoint_order_is_rejected_before_loading_rows(
+    next_sequence: int, second_sequence: int, error: str
+) -> None:
     buffer, _, _ = buffer_and_sampler(capacity=3)
     await publish(buffer, "first", 17)
+    await publish(buffer, "second", 17)
     state = await snapshot(buffer)
-    changed = copy.deepcopy(state)
-    changed["queue_recycle"]["next_sequence"] = 0
-    changed["manifest_digest"] = replay.replay_manifest_digest(
-        changed["groups"], queue_recycle=changed["queue_recycle"]
-    )
-    with pytest.raises(ValueError, match="queue order"):
-        await restore(changed)
+    state["queue_recycle"]["next_sequence"] = next_sequence
+    state["groups"][1]["meta"].extra_info[replay.QUEUE_READY_SEQUENCE] = second_sequence
+    update_queue_manifest(state)
+    with pytest.raises(ValueError, match=error):
+        await restore(state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("group_id", "another", "belongs to another group"),
+        ("group_id", "", "nonempty group_id"),
+        ("sample_id", "01", "canonical"),
+        ("sample_id", "x", "positional"),
+        ("task_name", 3, "task_name"),
+        ("extra", 1, "reference fields"),
+    ],
+)
+async def test_restore_rejects_invalid_queue_prompt_reference(
+    field: str, value: object, error: str
+) -> None:
+    buffer, _, _ = buffer_and_sampler()
+    await publish(buffer, "ready", 17)
+    state = await snapshot(buffer)
+    state["groups"][0]["meta"].extra_info[replay.QUEUE_PROMPT_REF][field] = value
+    update_queue_manifest(state)
+    with pytest.raises(ValueError, match=error):
+        await restore(state)
+
+
+@pytest.mark.asyncio
+async def test_restore_rejects_prefetch_more_than_one_version_ahead() -> None:
+    buffer, sampler, _ = buffer_and_sampler()
+    await publish(buffer, "prefetched", 17)
+    sampler.start_prefetch(dequeue_version=17, num_groups=1)
+    await asyncio.wait_for(sampler.finish_prefetch(), timeout=2)
+    state = await snapshot(buffer)
+    state["groups"][0]["meta"].extra_info[QUEUE_TRAIN_VERSION] = 19
+    update_queue_manifest(state)
+    with pytest.raises(ValueError, match="Invalid prefetched batch version"):
+        await restore(state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", ["ready", "recycled"])
+async def test_restore_rejects_duplicate_retry_ownership(duplicate: str) -> None:
+    buffer, _, _ = buffer_and_sampler()
+    await publish(buffer, "old", 8, idx=0)
+    await buffer.recycle_queue_group("old")
+    await publish(buffer, "waiting", 17, idx=1)
+    state = await snapshot(buffer)
+    recycled = state["queue_recycle"]["recycled_prompts"]
+    ready = state["groups"][0]["meta"].extra_info[replay.QUEUE_PROMPT_REF]
+    recycled.append(ready if duplicate == "ready" else recycled[0])
+    update_queue_manifest(state)
+    with pytest.raises(ValueError, match="duplicates recycled-prompt ownership"):
+        await restore(state)
 
 
 def _queue_checkpoint_actor(tmp_path):
