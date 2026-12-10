@@ -422,7 +422,7 @@ flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd545
 # Shared export, checkpoint and pipeline-calibration support for pinned Bridge/Core.
 # Includes grouped checkpoint sharding fixes; the ModelOpt worker hides all
 # AnyQuantizer containers when toggling DDP hooks.
-nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "3c815f8db9717cb7f4cf44821e8e395edbb24c2b" }
+nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "a5a141483767de9a67129782fe325783bbca887d" }
 nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", tag = "v0.7.0" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
