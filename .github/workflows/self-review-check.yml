@@ -18,7 +18,7 @@
 # The script and the policy are always read from the default branch, never from the PR.
 # GitHub has no trigger for "review thread resolved", so the status refreshes on the next
 # push, edit, review or review comment. For PRs from forks, review events get a read-only
-# token and can't post a status; the next push or edit refreshes it (an Autobot hook on the
+# token and can't post a status, so the job skips them; the next push or edit refreshes it (an Autobot hook on the
 # review-thread webhook can fix both later).
 name: Check self-review
 
@@ -43,6 +43,8 @@ concurrency:
 
 jobs:
   self-review:
+    # Review events on fork PRs get a read-only token and would fail posting the status; skip them.
+    if: github.event_name == 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the check script and policy from the default branch
