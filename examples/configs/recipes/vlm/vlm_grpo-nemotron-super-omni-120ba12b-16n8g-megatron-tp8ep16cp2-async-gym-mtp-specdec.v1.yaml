@@ -12,7 +12,6 @@ policy:
       # Super is a hybrid Mamba model, so the recurrent SSM state must roll back
       # when draft tokens are rejected. MambaCacheMode defaults to "none";
       # "align" is what makes rejection correct for this model.
-      mamba_cache_mode: align
       enable_chunked_prefill: true
       max_num_batched_tokens: 8480
 checkpointing:
