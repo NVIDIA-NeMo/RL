@@ -483,7 +483,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     # Advantage value to assign to tokens with malformed <think>/</think> tags. When set (e.g. -5.0),
     # overwrites the computed advantage for those tokens; absent/None disables the penalty.
     malformed_thinking_advantage: float | None = None
-    # Advantage estimator configuration (grpo or reinforce_plus_plus)
+    # Advantage estimator configuration (grpo, gdpo, opd, reinforce_plus_plus, or flash_reinforce)
     adv_estimator: AdvEstimatorConfig = Field(default_factory=AdvEstimatorConfig)
     # Share and compact immutable image/video/audio payload segments across
     # logical GRPO rows. Prompt identity is never used as proof of equality.

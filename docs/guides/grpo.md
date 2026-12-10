@@ -635,6 +635,12 @@ By multiplying the first term of the loss function by the importance weights $\f
 
 To enable the importance sampling correction, set the config `use_importance_sampling_correction=True` in the `ClippedPGLossConfig`. By default, we set this config to False to align with standard GRPO.
 
+##### Sequence masking and actor importance weights
+
+With `truncated_importance_sampling_type: seq-mask-tis`, the gate keeps or masks an entire physical row (a segment for Forest training). `is_correction_gating: ratio` (the default) compares the geometric mean of the valid-token importance ratios against `[truncated_importance_sampling_ratio_min, truncated_importance_sampling_ratio]`. `binary_kl` instead compares the mean sampled-token Bernoulli KL from rollout to training probabilities, and `tv` compares the mean absolute difference $|p_{\text{rollout}} - p_{\text{train}}|$. For `binary_kl` and `tv`, set `truncated_importance_sampling_ratio` to the upper divergence threshold $\delta$ and omit `truncated_importance_sampling_ratio_min` (defaults to `0.0`) or set it $\le 0$.
+
+Passing the gate does not cap individual token importance weights. To bound the actor importance weights separately, set `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max`. The defaults (`0.0` and `null`) leave finite importance weights unchanged, while setting both to `1.0` applies pure sequence-level trust-region gating without per-token IS reweighting; non-finite weights are always mapped to `0.0`.
+
 ##### Adaptive PPO clip
 
 `truncated_importance_sampling_type: adaptive-ppo-clip` filters tokens by importance weight $w$ according to the sign of their advantage, with an upper bound that adapts to policy entropy. It is intended for async RL and requires `force_on_policy_ratio: true`. It also requires `metrics_level: full` (the default), because the trainer reads `approx_entropy` to update the bound:
@@ -997,6 +1003,41 @@ The headline metric is per-reward convergence, not just aggregate reward. NeMo-R
 
 - **Reward scaling applies per component.** `reward_scaling` rescales each `reward/<name>` component as well as `total_reward`, so keep components on comparable scales or rely on GDPO's per-component normalization.
 - **Final batch normalization always runs.** In `GDPOAdvantageEstimator`, the final per-batch normalization applies regardless of `normalize_rewards` (which only gates the per-component std division). Account for this when reasoning about advantage magnitudes.
+
+### FlashREINFORCE: One-Batch REINFORCE with Sequence Trust-Region Gating
+
+[FlashREINFORCE](https://arxiv.org/abs/2611.18627) pairs a critic-free, batch-centered advantage estimator (`adv_estimator.name: flash_reinforce`) with sequence-mean policy-gradient reduction and a per-sequence divergence trust-region gate:
+
+$$
+A_i = R_i - \frac{1}{|V|} \sum_{j \in V} R_j \quad (i \in V), \qquad
+\mathcal{L}(\theta) = -\frac{1}{B} \sum_{i=1}^{B} \mathbb{I}\!\left[\bar{D}_i \le \delta\right] A_i \cdot \frac{1}{|o_i|} \sum_{t=1}^{|o_i|} w_{i,t} \log \pi_\theta(o_{i,t} \mid \cdot)
+$$
+
+where $V$ is the set of participating rollouts selected by `grpo.masked_reward_policy`, $\bar{D}_i$ is the mean sampled-token divergence (`is_correction_gating: binary_kl` or `tv`), and $w_{i,t}$ is the token importance weight bounded by `actor_importance_sampling_ratio_{min,max}`.
+
+Because `flash_reinforce` centers rewards over the full optimizer step rather than within per-prompt sibling groups, it works directly with single-rollout training (`num_generations_per_prompt: 1`) without a critic or standard-deviation whitening. In SingleController async training, `requires_global_batch` is `True`, so set `async_rl.min_groups_for_streaming_train == grpo.num_prompts_per_step`.
+
+To reproduce the exact FlashREINFORCE objective (pure sequence trust-region gating without per-token IS reweighting, i.e., $w_{i,t} = 1$):
+
+```yaml
+grpo:
+  num_generations_per_prompt: 1
+  adv_estimator:
+    name: flash_reinforce
+
+loss_fn:
+  normalization: sequence_mean
+  force_on_policy_ratio: true
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: seq-mask-tis
+  is_correction_gating: binary_kl
+  truncated_importance_sampling_ratio: 0.01
+  actor_importance_sampling_ratio_min: 1.0
+  actor_importance_sampling_ratio_max: 1.0
+```
+
+Leave `actor_importance_sampling_ratio_min: 0.0` and `actor_importance_sampling_ratio_max: null` (or a finite cap such as `2.0`) to keep per-token generation-to-trainer IS reweighting inside the gated sequences.
 
 ## LoRA Configuration
 
