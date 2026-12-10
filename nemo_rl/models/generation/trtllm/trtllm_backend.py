@@ -26,6 +26,7 @@ Injected into TRT-LLM's RayGPUWorker via ``ray_worker_extension_cls``.
 import gc
 import inspect
 import os
+import sys
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -47,6 +48,18 @@ from nemo_rl.utils.packed_tensor import packed_broadcast_consumer
 # stream-level sync in packed_broadcast_consumer covers them without us
 # needing defensive cross-stream synchronize() calls. Also lower peak memory.
 os.environ.setdefault("TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL", "True")
+
+# TRT-LLM's TllmGenFmhaKernel calls `popen("pip show tensorrt_llm")` at runtime
+# to locate FMHA NVRTC headers. Ensure this worker venv's bin dir precedes the
+# base container venv on PATH before any engine kernels are initialized.
+_worker_bin_dir = os.path.dirname(sys.executable)
+_current_path = os.environ.get("PATH", "")
+if _worker_bin_dir and _current_path.split(os.pathsep)[0] != _worker_bin_dir:
+    os.environ["PATH"] = (
+        f"{_worker_bin_dir}{os.pathsep}{_current_path}"
+        if _current_path
+        else _worker_bin_dir
+    )
 
 
 def _require_fp8_refit_hooks(model_loader: Any) -> None:

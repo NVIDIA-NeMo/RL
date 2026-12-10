@@ -86,6 +86,24 @@ def test_configure_worker_reserves_gpus_for_internal_trtllm_actors(monkeypatch):
     assert actor_options == {}
 
 
+def test_configure_worker_prepends_trtllm_venv_bin_to_path(monkeypatch, tmp_path):
+    venv_bin = (
+        tmp_path
+        / "nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker"
+        / "bin"
+    )
+    venv_bin.mkdir(parents=True)
+    monkeypatch.setenv("NEMO_RL_VENV_DIR", str(tmp_path))
+    monkeypatch.setenv("PATH", "/opt/nemo_rl_venv/bin:/usr/bin")
+
+    _, env_vars, _, _ = TrtllmAsyncGenerationWorkerImpl.configure_worker(
+        num_gpus=1,
+        bundle_indices=(0, [0]),
+    )
+
+    assert env_vars["PATH"] == f"{venv_bin}:/opt/nemo_rl_venv/bin:/usr/bin"
+
+
 @pytest.mark.asyncio
 async def test_generate_async_converts_padded_batch_and_logprobs():
     worker = _worker()
