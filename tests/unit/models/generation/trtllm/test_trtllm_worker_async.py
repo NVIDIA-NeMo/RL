@@ -393,6 +393,28 @@ def test_an_explicit_cache_transceiver_config_is_not_overridden(recorded_async_l
     assert kwargs["cache_transceiver_config"] == {"backend": "NIXL"}
 
 
+def test_disagg_recompute_defaults_to_kvcm1_and_cpp_transceiver(recorded_async_llm):
+    import sys
+
+    llm_args = sys.modules["tensorrt_llm.llmapi.llm_args"]
+    llm_args.KvCacheConfig.model_fields = {"use_kv_cache_manager_v2": object()}
+    llm_args.CacheTransceiverConfig.model_fields = {"transceiver_runtime": object()}
+
+    cfg = _disagg_worker_config({"cache_transceiver_config": {"backend": "NIXL"}})
+    cfg["trtllm_cfg"]["recompute_kv_cache_after_weight_updates"] = True
+    cfg["trtllm_cfg"]["prefill_engine"]["recompute_kv_cache_after_weight_updates"] = (
+        True
+    )
+
+    kwargs = _engine_kwargs(recorded_async_llm, cfg)
+
+    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
+    assert kwargs["cache_transceiver_config"] == {
+        "backend": "NIXL",
+        "transceiver_runtime": "CPP",
+    }
+
+
 def test_a_role_kv_cache_config_adds_to_the_shared_one(recorded_async_llm):
     # A role naming only its pool size must keep the shared reuse settings:
     # replacing the whole block would bring back TRT-LLM's default
