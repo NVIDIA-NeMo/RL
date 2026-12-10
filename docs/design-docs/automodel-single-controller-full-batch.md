@@ -14,7 +14,7 @@ Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient sync
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Full-batch [AutoModel Single Controller Dynamic Batching](automodel-sc-dynamic-batching.md) uses synchronized token-budget microbatches. Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+Full-batch AutoModel SC dynamic batching uses synchronized token-budget microbatches. Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint
