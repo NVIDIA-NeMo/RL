@@ -255,9 +255,14 @@ async def _start_chat_workers(pool: RenderPool) -> None:
     The render workers start, and the steps a call runs are imported (they
     import vLLM) in a thread, so the frontend's event loop keeps serving.
     A call that arrives first waits for the workers, as without this.
+
+    Every worker process is launched before the import's thread starts. The
+    import sets environment variables, and a process launched while another
+    thread sets one can get a corrupt environment or fail to launch.
     """
+    workers = pool.start()
     await asyncio.gather(
-        pool.start(),
+        workers,
         asyncio.to_thread(
             importlib.import_module,
             "nemo_rl.models.generation.vllm.prompt_and_capture",
