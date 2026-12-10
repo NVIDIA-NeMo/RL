@@ -627,6 +627,9 @@ class ResumedCallReplyMixin:
                 prefix_token_ids=restored_token_ids,
                 engine_prompt_token_ids=request._restored_prompt_token_ids,
                 tokenizer=self.renderer.tokenizer,
+                default_skip_special_tokens=self.default_sampling_params.get(
+                    "skip_special_tokens", True
+                ),
             )
             yield final_res
 
