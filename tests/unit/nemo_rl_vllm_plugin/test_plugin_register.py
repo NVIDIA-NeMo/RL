@@ -58,7 +58,7 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         import nemo_rl_vllm_plugin, nemo_rl_vllm_plugin.envs, nemo_rl_vllm_plugin.patching
         import nemo_rl_vllm_plugin.nsight, nemo_rl_vllm_plugin.compile_cache
         import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
-        import nemo_rl_vllm_plugin.moe, nemo_rl_vllm_plugin.speculative
+        import nemo_rl_vllm_plugin.speculative
         import nemo_rl_vllm_plugin.actor, nemo_rl_vllm_plugin.refit
         bad = sorted(
             m for m in sys.modules
@@ -129,9 +129,6 @@ def test_vllm_loader_applies_every_change():
             ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature"),
             ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature_dynamic"),
             ("vllm.model_executor.models.deepseek_v2", "DeepseekV2DecoderLayer", "__init__"),
-            ("vllm.model_executor.layers.fused_moe.runner.moe_runner", "MoERunner", "_apply_quant_method"),
-            ("vllm.model_executor.layers.fused_moe.routed_experts_capturer", "", "bind_routed_experts_capturer"),
-            ("vllm.distributed.aux_output_connector.worker", "", "bind_routed_experts_capturer"),
             ("vllm.distributed.device_communicators.shm_broadcast", "MessageQueue", "__init__"),
             ("vllm.v1.worker.gpu.spec_decode.eagle.utils", "", "_should_share"),
             ("vllm.v1.worker.gpu.spec_decode.dflash.utils", "", "_should_share"),
