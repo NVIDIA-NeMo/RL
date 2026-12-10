@@ -17,6 +17,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA/skills/.github/workflows/team-request.yml@2455514388e984b7e5a78a30e928f39d1401f16b # main
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_nvskills_request.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
     secrets:
-      NVSKILLS_CI_DISPATCH_TOKEN: ${{ secrets.NVSKILLS_CI_DISPATCH_TOKEN }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}

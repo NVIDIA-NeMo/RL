@@ -14,8 +14,11 @@ name: Validate CODEOWNERS Membership
 # unrelated failure categories.
 #
 # Implementation lives in NVIDIA-NeMo/FW-CI-templates. See that repo's
-# .github/workflows/_validate_codeowners_membership.yml. It uses the
-# existing org-scoped NVIDIA_MANAGEMENT_ORG_PAT repository secret.
+# .github/workflows/_validate_codeowners_membership.yml. The organization's
+# OIDC exchange service answers both lookups: team expansion gets a
+# short-lived members:read App token from it, and the roster check asks it
+# about every CODEOWNERS login in one request. The calling job grants
+# id-token: write and passes no PAT.
 
 on:
   schedule:
@@ -27,9 +30,12 @@ permissions:
 
 jobs:
   validate-codeowners-membership:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@b0a3760374f50b3d6a7d5f8629e826dddca3b931 # v1.10.1
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@6c566beb85bf6597c6f8653f5136e9eae3eade3f
+    permissions:
+      contents: read
+      id-token: write
     with:
-      workflow_ref: b0a3760374f50b3d6a7d5f8629e826dddca3b931  # pragma: allowlist secret
+      workflow_ref: 6c566beb85bf6597c6f8653f5136e9eae3eade3f  # pragma: allowlist secret
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
