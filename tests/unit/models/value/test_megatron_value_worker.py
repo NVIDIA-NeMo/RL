@@ -77,7 +77,7 @@ def test_value_media_mask_only_for_explicit_model_forward() -> None:
 
 def test_value_head_hook_replaces_nested_vlm_language_head() -> None:
     """VLM critics must replace the head used by the nested language model."""
-    from megatron.bridge.training.utils.train_utils import LinearForLastLayer
+    from megatron.training.utils import LinearForLastLayer
 
     from nemo_rl.models.value.workers.megatron_value_worker import (
         make_value_head_hook,

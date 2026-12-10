@@ -1050,11 +1050,7 @@ class TestProcessMicrobatch:
         assert result.position_ids is not None
         assert torch.equal(result.position_ids, tokens_full)
 
-    def test_caller_packing_matches_mbridge_thd_contract(self):
-        from megatron.bridge.data.packing.in_batch import (
-            pack_right_padded_sequence_batch_to_mcore_thd,
-        )
-
+    def test_caller_packing_preserves_thd_token_and_padding_boundaries(self):
         from nemo_rl.models.megatron.data import _pack_sequences_for_megatron
 
         input_ids = torch.tensor([[1, 2, 3, 0, 0], [4, 5, 0, 0, 0]])
@@ -1071,23 +1067,11 @@ class TestProcessMicrobatch:
             pad_individual_seqs_to_multiple_of=4,
             cp_size=1,
         )
-        mbridge_batch = {
-            "input_ids": input_ids.clone(),
-            "position_ids": torch.arange(input_ids.shape[1])
-            .unsqueeze(0)
-            .expand_as(input_ids)
-            .clone(),
-            "attention_mask": torch.arange(input_ids.shape[1]).unsqueeze(0)
-            < seq_lengths.unsqueeze(1),
-        }
-        pack_right_padded_sequence_batch_to_mcore_thd(
-            mbridge_batch,
-            pad_to_multiple_of=4,
+        assert torch.equal(full_tokens, torch.tensor([[1, 2, 3, 0, 4, 5, 0, 0]]))
+        assert torch.equal(cu_seqlens, torch.tensor([0, 3, 5], dtype=torch.int32))
+        assert torch.equal(
+            cu_seqlens_padded, torch.tensor([0, 4, 8], dtype=torch.int32)
         )
-
-        assert torch.equal(full_tokens, mbridge_batch["input_ids"])
-        assert torch.equal(cu_seqlens, mbridge_batch["cu_seqlens_q"])
-        assert torch.equal(cu_seqlens_padded, mbridge_batch["cu_seqlens_q_padded"])
 
     @patch("nemo_rl.models.megatron.data.get_ltor_masks_and_position_ids")
     def test_process_microbatch_no_packing_mtp_loss_mask_absent(self, mock_get_masks):

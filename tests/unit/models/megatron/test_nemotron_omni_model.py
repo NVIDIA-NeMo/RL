@@ -18,7 +18,8 @@ import copy
 import functools
 import gc
 import os
-from dataclasses import dataclass
+from dataclasses import fields
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -29,10 +30,12 @@ import torch
 pytest.importorskip("megatron.core")
 pytest.importorskip("megatron.bridge")
 
-from megatron.bridge.models.nemotron_omni.nemotron_omni_provider import (  # noqa: E402
-    NEMOTRON_OMNI_EXPANDED_SEQUENCE_CONTRACT,
-    NemotronOmniModelProvider,
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
+    NemotronOmniModelConfig,
 )
+from megatron.bridge.conversion.model_builder import build_distributed_models
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core import dist_checkpointing, parallel_state  # noqa: E402
 from megatron.core.distributed import DistributedDataParallelConfig  # noqa: E402
 from megatron.core.tensor_parallel.random import (  # noqa: E402
@@ -60,62 +63,74 @@ pytestmark = pytest.mark.mcore
 _IMAGE_TOKEN_ID = 18
 
 
-@dataclass
-class _TinyOmniProvider(NemotronOmniModelProvider):
-    """Small real RADIO/NemotronH model for a two-rank functional test."""
+def _tiny_omni_config(**overrides):
+    transformer_values = dict(
+        num_layers=1,
+        hidden_size=128,
+        ffn_hidden_size=256,
+        num_attention_heads=4,
+        num_query_groups=2,
+        kv_channels=32,
+        mamba_num_heads=4,
+        mamba_head_dim=32,
+        mamba_num_groups=2,
+        mamba_state_dim=16,
+        use_cpu_initialization=False,
+        gradient_accumulation_fusion=False,
+        flash_attention_version=2,
+    )
+    transformer_fields = {item.name for item in fields(TransformerConfig)}
+    transformer_values.update(
+        {key: value for key, value in overrides.items() if key in transformer_fields}
+    )
+    model_values = dict(
+        vocab_size=128,
+        seq_length=32,
+        image_token_index=_IMAGE_TOKEN_ID,
+        dynamic_resolution=True,
+        use_vision_backbone_fp8_arch=False,
+        vision_proj_ffn_hidden_size=256,
+        hybrid_layer_pattern="M",
+        has_sound=False,
+    )
+    model_values.update(
+        {
+            key: value
+            for key, value in overrides.items()
+            if key not in transformer_fields
+        }
+    )
+    pattern = model_values["hybrid_layer_pattern"]
+    transformer_values["num_layers"] = len(pattern.replace("|", ""))
+    return NemotronOmniModelConfig(
+        transformer=TransformerConfig(**transformer_values), **model_values
+    )
 
-    has_sound: bool = False
-    language_model_type: str = "nemotron6-moe"
-    hidden_size: int = 128
-    ffn_hidden_size: int = 256
-    num_attention_heads: int = 4
-    num_query_groups: int = 2
-    kv_channels: int = 32
-    mamba_num_heads: int = 4
-    mamba_head_dim: int = 32
-    mamba_num_groups: int = 2
-    mamba_state_dim: int = 16
-    hybrid_layer_pattern: str = "M"
-    vocab_size: int = 128
-    seq_length: int = 32
-    image_token_index: int = _IMAGE_TOKEN_ID
-    img_start_token_id: int = 21
-    img_end_token_id: int = 22
-    tokenizer_type: str = "nemotron6-moe"
-    dynamic_resolution: bool = True
-    use_vision_backbone_fp8_arch: bool = False
-    vision_proj_ffn_hidden_size: int = 256
-    pipeline_model_parallel_size: int = 1
-    use_cpu_initialization: bool = False
-    gradient_accumulation_fusion: bool = False
-    # The direct provider bypasses NeMo-RL setup, which defaults to FA2.
-    flash_attention_version: int = 2
-    nemotron_omni_contract: str = NEMOTRON_OMNI_EXPANDED_SEQUENCE_CONTRACT
 
-    def _build_vision_config(self, language_cfg):
-        vision_cfg = copy.deepcopy(language_cfg)
-        vision_cfg.sequence_parallel = False
-        vision_cfg.context_parallel_size = 1
-        vision_cfg.tp_comm_overlap = False
-        vision_cfg.recompute_granularity = None
-        vision_cfg.recompute_method = None
-        vision_cfg.recompute_num_layers = None
-        vision_cfg.mtp_num_layers = None
-        vision_cfg.num_layers = 1
-        vision_cfg.pipeline_model_parallel_size = 1
-        vision_cfg.num_attention_heads = 4
-        vision_cfg.add_bias_linear = True
-        vision_cfg.add_qkv_bias = True
-        vision_cfg.hidden_size = 128
-        vision_cfg.ffn_hidden_size = 256
-        vision_cfg.gated_linear_unit = False
-        vision_cfg.kv_channels = 32
-        vision_cfg.num_query_groups = 4
-        vision_cfg.normalization = "LayerNorm"
-        vision_cfg.qk_layernorm = False
-        vision_cfg.layernorm_epsilon = 1e-6
-        vision_cfg.class_token_len = 10
-        return vision_cfg
+def _tiny_vision_config(settings, language_cfg):
+    vision_cfg = copy.deepcopy(language_cfg)
+    vision_cfg.sequence_parallel = False
+    vision_cfg.context_parallel_size = 1
+    vision_cfg.tp_comm_overlap = False
+    vision_cfg.recompute_granularity = None
+    vision_cfg.recompute_method = None
+    vision_cfg.recompute_num_layers = None
+    vision_cfg.mtp_num_layers = None
+    vision_cfg.num_layers = 1
+    vision_cfg.pipeline_model_parallel_size = 1
+    vision_cfg.num_attention_heads = 4
+    vision_cfg.add_bias_linear = True
+    vision_cfg.add_qkv_bias = True
+    vision_cfg.hidden_size = 128
+    vision_cfg.ffn_hidden_size = 256
+    vision_cfg.gated_linear_unit = False
+    vision_cfg.kv_channels = 32
+    vision_cfg.num_query_groups = 4
+    vision_cfg.normalization = "LayerNorm"
+    vision_cfg.qk_layernorm = False
+    vision_cfg.layernorm_epsilon = 1e-6
+    vision_cfg.class_token_len = 10
+    return vision_cfg
 
 
 def _build_distributed_model(
@@ -154,21 +169,26 @@ def _build_distributed_model(
     if mtp_num_layers is not None:
         provider_kwargs["mtp_num_layers"] = mtp_num_layers
         provider_kwargs["mtp_hybrid_override_pattern"] = mtp_hybrid_override_pattern
-    provider = _TinyOmniProvider(
+    provider = _tiny_omni_config(
         **provider_kwargs,
     )
     provider.finalize()
-    models = provider.provide_distributed_model(
-        ddp_config=DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True,
-            overlap_grad_reduce=False,
-            use_distributed_optimizer=False,
-            check_for_nan_in_grad=True,
-        ),
-        use_cpu_initialization=False,
-        wrap_with_ddp=True,
-        mixed_precision_wrapper=None,
-    )
+    with patch(
+        "megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_builder._make_omni_vision_config",
+        _tiny_vision_config,
+    ):
+        models = build_distributed_models(
+            provider,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            ddp_config=DistributedDataParallelConfig(
+                grad_reduce_in_fp32=True,
+                overlap_grad_reduce=False,
+                use_distributed_optimizer=False,
+                check_for_nan_in_grad=True,
+            ),
+            wrap_with_ddp=True,
+            mixed_precision_wrapper=None,
+        )
     assert len(models) == 1
     return models[0]
 
@@ -437,14 +457,25 @@ def _run_training_checkpoint_roundtrip(
     torch.distributed.barrier()
     dist_checkpointing.save({"model": sharded_state}, checkpoint_dir)
 
-    provider = _TinyOmniProvider(
+    provider = _tiny_omni_config(
         freeze_language_model=True,
         tensor_model_parallel_size=1,
         context_parallel_size=2,
         sequence_parallel=False,
     )
     provider.finalize()
-    restored_model = provider.provide().cuda().eval()
+    with patch(
+        "megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_builder._make_omni_vision_config",
+        _tiny_vision_config,
+    ):
+        restored_model = (
+            provider.get_builder_cls()(provider)
+            .build_model(
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
+            .cuda()
+            .eval()
+        )
     restore_template = restored_model.sharded_state_dict(metadata=metadata)
     loaded_state = dist_checkpointing.load({"model": restore_template}, checkpoint_dir)
     incompatible = restored_model.load_state_dict(loaded_state["model"])

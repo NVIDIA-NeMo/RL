@@ -13,17 +13,15 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 # Module-level megatron imports would break COLLECTION on non-mcore CI shards
 # (marks only deselect at run time); skip collection gracefully instead.
-pytest.importorskip("megatron.bridge.training.config")
+pytest.importorskip("megatron.training.config")
 pytest.importorskip("megatron.core.optimizer")
 
-from megatron.bridge.training.config import OptimizerConfigOverrideProviderContext
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.optimizer_param_scheduler import (
     OptimizerParamScheduler,
@@ -53,14 +51,10 @@ def _combined_overrides_for_parameter(
     policy_min_lr: float = 2.0e-4,
 ) -> dict[str, float]:
     overrides = provider.build_config_overrides(
-        OptimizerConfigOverrideProviderContext(
-            scheduler_config=MagicMock(),
-            optimizer_config=OptimizerConfig(
-                lr=policy_lr,
-                min_lr=policy_min_lr,
-                weight_decay=0.1,
-            ),
-            model=MagicMock(),
+        OptimizerConfig(
+            lr=policy_lr,
+            min_lr=policy_min_lr,
+            weight_decay=0.1,
         )
     )
     assert overrides is not None
@@ -153,14 +147,10 @@ def test_draft_weight_decay_override_keeps_norm_and_bias_at_zero_decay() -> None
     provider = DraftOptimizerConfigOverrideProvider(
         DraftOptimizerConfig(lr=1.0e-3, weight_decay=0.02)
     )
-    context = OptimizerConfigOverrideProviderContext(
-        scheduler_config=MagicMock(),
-        optimizer_config=OptimizerConfig(lr=2.0e-3, min_lr=2.0e-4, weight_decay=0.1),
-        model=MagicMock(),
-    )
+    context = OptimizerConfig(lr=2.0e-3, min_lr=2.0e-4, weight_decay=0.1)
     draft_overrides = provider.build_config_overrides(context)
     assert draft_overrides is not None
-    standard_overrides = get_standard_config_overrides(context.optimizer_config)
+    standard_overrides = get_standard_config_overrides(context)
 
     merged = {**standard_overrides, **draft_overrides}
     combined = combine_param_group_overrides(

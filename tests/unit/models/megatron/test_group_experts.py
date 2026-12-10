@@ -34,7 +34,7 @@ import torch
 pytest.importorskip("megatron.core")
 pytest.importorskip("megatron.bridge")
 
-from megatron.bridge.models.conversion.param_mapping import (  # noqa: E402
+from megatron.bridge.conversion.param_mapping import (  # noqa: E402
     LocalHFParamSpec,
 )
 

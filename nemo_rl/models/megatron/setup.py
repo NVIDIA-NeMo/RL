@@ -17,65 +17,62 @@ import datetime
 import hashlib
 import json
 import os
-import threading
 import time
 import warnings
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import fields, is_dataclass, replace
+from functools import partial
 from typing import Any, Callable, Optional, TypeVar, cast
 
 import torch
-import yaml
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.model_provider import ModelProviderMixin, get_model
-from megatron.bridge.peft.lora import LoRA
-from megatron.bridge.training import fault_tolerance
-from megatron.bridge.training.checkpointing import (
-    _load_checkpoint_from_path,
-    checkpoint_exists,
-    init_checkpointing_context,
-    load_checkpoint,
-)
-from megatron.bridge.training.config import (
+from megatron.training.models.base import ModelConfig
+from megatron.training.checkpointing import load_checkpoint
+from megatron.training.config import (
     CheckpointConfig,
-    ConfigContainer,
-    DistributedDataParallelConfig,
+    PretrainConfigContainer,
     DistributedInitConfig,
     LoggerConfig,
-    OptimizerConfig,
     SchedulerConfig,
     TokenizerConfig,
     TrainingConfig,
 )
-from megatron.bridge.training.initialize import (
-    initialize_megatron,
-    set_jit_fusion_options,
+from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.optimizer import OptimizerConfig
+from megatron.training.initialize import initialize_megatron, set_jit_fusion_options
+from megatron.training.global_vars import (
+    set_run_config,
+    destroy_global_vars,
+    is_run_config_initialized,
 )
-from megatron.bridge.training.model_load_save import load_model_config
-from megatron.bridge.training.optim import setup_optimizer
-from megatron.bridge.training.setup import (
-    _create_peft_pre_wrap_hook,
-    _update_model_config_funcs,
+from megatron.training.async_utils import maybe_finalize_async_save
+from megatron.bridge.conversion.checkpoint import load_model_config
+from megatron.training.state import TrainState
+from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
+from megatron.training.utils.cuda_graph import set_cuda_graph_modules
+from megatron.training.vocab_utils import calculate_padded_vocab_size
+from nemo_rl.models.megatron.runtime import (
+    MegatronWorkerState,
+    build_model,
+    configure_model_gradients,
+    get_pg_collection,
+    load_worker_checkpoint,
+    setup_optimizer,
+    checkpoint_exists,
+    checkpoint_directory,
+    checkpoint_load_selector,
 )
-from megatron.bridge.training.state import GlobalState, TrainState
-from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
-from megatron.bridge.training.utils.pg_utils import get_pg_collection
-from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
-from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
 from megatron.core import parallel_state
 from megatron.core.extensions.transformer_engine import TEQuantizationParams
 from megatron.core.inference.shards import build_inference_pg_collection
-from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.core.quantization.utils import load_quantization_recipe
-from megatron.core.rerun_state_machine import RerunMode, get_rerun_state_machine
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import get_model_config
+from megatron.core.utils import StragglerDetector
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.distributed.model_utils import patch_gpt_model_forward_for_linear_ce_fusion
@@ -88,6 +85,11 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     resolve_boundary_ignore_patterns,
 )
 from nemo_rl.models.megatron import ckpt_parallel_read
+from nemo_rl.models.megatron.peft import (
+    configure_lora,
+    prepare_lora_worker_model,
+    validate_adapter_checkpoint,
+)
 from nemo_rl.models.megatron.draft.optimizer import (
     build_draft_optimizer_override_provider,
 )
@@ -98,71 +100,6 @@ from nemo_rl.utils.path_utils import (
     path_exists,
     path_isdir,
 )
-
-_HF_CONFIG_PATCHED = False
-
-_NEMOTRON_OMNI_EXPANDED_SEQUENCE_CONTRACT = "expanded_sequence_v1"
-
-
-def _patch_hf_config_double_instantiation():
-    """Patch HF config classes whose __post_init__ fails with Megatron's recursive instantiation.
-
-    Megatron-LM's instantiate_utils recursively instantiates all nested configs
-    that have a _target_ key. Some HF config classes (e.g. Qwen3OmniMoeTalkerConfig)
-    then try to re-instantiate those nested configs in __post_init__ via ** unpacking,
-    which fails because the value is already an object, not a dict.
-
-    This adds isinstance guards so the __post_init__ is a no-op when the nested
-    config is already the correct type.
-    """
-    global _HF_CONFIG_PATCHED
-    if _HF_CONFIG_PATCHED:
-        return
-
-    import transformers
-
-    assert transformers.__version__ < "5.9.0", (
-        f"transformers {transformers.__version__} detected. "
-        "The Qwen3OmniMoeTalkerConfig monkey-patch was written for <5.9.0. "
-        "Check if the upstream __post_init__ double-instantiation bug is fixed "
-        "and remove this patch if so."
-    )
-
-    from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
-        Qwen3OmniMoeTalkerCodePredictorConfig,
-        Qwen3OmniMoeTalkerConfig,
-        Qwen3OmniMoeTalkerTextConfig,
-    )
-
-    def _safe_post_init(self, **kwargs):
-        if self.code_predictor_config is None:
-            self.code_predictor_config = Qwen3OmniMoeTalkerCodePredictorConfig()
-        elif not isinstance(
-            self.code_predictor_config, Qwen3OmniMoeTalkerCodePredictorConfig
-        ):
-            self.code_predictor_config = Qwen3OmniMoeTalkerCodePredictorConfig(
-                **self.code_predictor_config
-            )
-
-        if self.text_config is None:
-            self.text_config = Qwen3OmniMoeTalkerTextConfig()
-        elif not isinstance(self.text_config, Qwen3OmniMoeTalkerTextConfig):
-            self.text_config = Qwen3OmniMoeTalkerTextConfig(**self.text_config)
-
-        super(Qwen3OmniMoeTalkerConfig, self).__post_init__(**kwargs)
-
-    Qwen3OmniMoeTalkerConfig.__post_init__ = _safe_post_init
-    _HF_CONFIG_PATCHED = True
-
-
-try:
-    from megatron.core.distributed import (
-        TorchFullyShardedDataParallel as torch_FSDP,  # noqa: F401 unused-import
-    )
-
-    HAVE_FSDP2 = True
-except ImportError:
-    HAVE_FSDP2 = False
 
 
 def _force_sync_optimizer_fp32_from_model(optimizer, model):
@@ -349,7 +286,6 @@ from nemo_rl.models.megatron.zero_train_gen_mismatch import (
 from nemo_rl.models.policy import (
     Fp4Config,
     MegatronConfig,
-    MegatronPeftConfig,
     PolicyConfig,
     provider_override_allowed,
 )
@@ -369,60 +305,6 @@ _OPTIMIZER_DTYPE_KEYS = (
     "exp_avg_dtype",
     "exp_avg_sq_dtype",
 )
-
-
-@contextmanager
-def _sync_consumed_samples_on_scheduler_load(
-    state: GlobalState, scheduler: Any
-) -> Iterator[None]:
-    """Keep Megatron-Bridge from resetting the LR schedule on resume.
-
-    When override_opt_param_scheduler=True, Megatron-Bridge will override
-    the scheduler step with the checkpointed train_state.consumed_train_samples
-    after loading the scheduler from the checkpoint. Because NeMo-RL doesn't
-    use this counter, older checkpoints have this dummy state set to 0, which
-    then overrides the actual scheduler.num_steps checkpoint value.
-
-    To support forward compatibility matching Megatron, NeMo-RL should begin to
-    checkpoint train_state.consumed_train_samples = scheduler.num_steps to
-    identify / sync these two values when saving a checkpoint.
-
-    To support backward compatibility, this context manager will do the same
-    after checkpoint load to maintain the checkpointed scheduler.num_steps.
-
-    HACK(@cspades): When https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6321
-    is merged, we should use `checkpoint_state_migration_hook` to implement the
-    backward-compatibility logic given the state_dict and train_state.
-
-    ```
-    load_checkpoint(
-        state,
-        model,
-        optimizer,
-        ...
-        checkpoint_state_migration_hook=checkpoint_compat_hook,
-    )
-    ```
-    """
-    if scheduler is None:
-        # No-op.
-        yield
-        return
-
-    # Override the scheduler state dict load method on instance.
-    load_state_dict = scheduler.load_state_dict
-
-    def load_and_sync(state_dict: dict[str, Any]) -> None:
-        load_state_dict(state_dict)
-        # Synchronize consumed_train_samples and scheduler.num_steps.
-        state.train_state.consumed_train_samples = scheduler.num_steps
-
-    scheduler.load_state_dict = load_and_sync
-    try:
-        yield
-    finally:
-        # Delete the method on instance to fallback to class def.
-        del scheduler.load_state_dict
 
 
 def _resolve_optimizer_dtype_kwargs(optimizer_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -461,53 +343,22 @@ def enable_batch_invariant_mode(config: PolicyConfig) -> None:
 
 
 def destroy_parallel_state():
-    """Safely destroy parallel state and reset async call tracking.
-
-    This function is called during initialization to clean up temporary distributed
-    state from model import operations. Resetting async call tracking ensures that
-    when the main Megatron distributed context is created, all ranks start with
-    consistent call_idx values for async checkpointing.
-    """
+    """Release temporary conversion groups and native runtime services."""
+    if is_run_config_initialized():
+        maybe_finalize_async_save(blocking=True, terminate=True)
+    if parallel_state.model_parallel_is_initialized():
+        parallel_state.destroy_model_parallel()
     if torch.distributed.is_initialized():
-        try:
-            torch.distributed.barrier()
-            torch.distributed.destroy_process_group()
-        except:
-            pass  # Ignore errors if already destroyed
-    if hasattr(parallel_state, "destroy_model_parallel"):
-        try:
-            parallel_state.destroy_model_parallel()
-        except:
-            pass  # Ignore errors if already destroyed
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
+    from megatron.core.num_microbatches_calculator import (
+        destroy_num_microbatches_calculator,
+    )
+    from megatron.core.rerun_state_machine import destroy_rerun_state_machine
 
-    # Also reset the Megatron async calls queue if it exists
-    try:
-        import megatron.training.async_utils as megatron_async_utils
-
-        # Clean up any existing async callers first
-        old_call_idx = getattr(
-            megatron_async_utils._async_calls_queue, "call_idx", None
-        )
-        if megatron_async_utils._async_calls_queue is not None:
-            num_unfinalized = (
-                megatron_async_utils._async_calls_queue.get_num_unfinalized_calls()
-            )
-            if num_unfinalized > 0:
-                print(
-                    f"[WARNING] Resetting Megatron async calls queue with {num_unfinalized} unfinalized calls"
-                )
-        try:
-            megatron_async_utils._async_calls_queue.close()
-        except:
-            pass  # Ignore errors during cleanup
-        # Reset the Megatron global async calls queue as well. Mcore rebuilds it
-        # lazily in _get_async_calls_queue() using flags from the run's args.
-        megatron_async_utils._async_calls_queue = None
-        print(
-            f"[DEBUG] Reset Megatron async calls queue (old call_idx: {old_call_idx})"
-        )
-    except ImportError:
-        pass
+    destroy_num_microbatches_calculator()
+    destroy_rerun_state_machine()
+    destroy_global_vars()
 
 
 def configure_refit_environment(config) -> None:
@@ -711,179 +562,6 @@ def _resolve_iter_dir_from_root(
     return os.path.join(path, iter_subdirs[-1])
 
 
-def _resolve_peft_restore_dir(restore_from: str) -> str:
-    """Resolve a ``megatron_cfg.peft.restore_from`` path to an iteration directory.
-
-    Accepts either a specific iteration directory (containing run_config.yaml)
-    or a checkpoint root with a latest_checkpointed_iteration.txt tracker file /
-    iter_* subdirectories.
-    """
-    if not path_isdir(restore_from):
-        raise FileNotFoundError(
-            f"megatron_cfg.peft.restore_from={restore_from!r} does not exist or is "
-            "not a directory. It must point to a native Megatron-Bridge PEFT "
-            "checkpoint (an iter_XXXXXXX directory or a checkpoint root "
-            "containing one)."
-        )
-    if path_exists(os.path.join(restore_from, "run_config.yaml")):
-        return restore_from
-    resolved = _resolve_iter_dir_from_root(
-        restore_from,
-        f"megatron_cfg.peft.restore_from={restore_from!r} does not contain "
-        "run_config.yaml, latest_checkpointed_iteration.txt, or any iter_* "
-        "subdirectories. It must point to a native Megatron-Bridge PEFT "
-        "checkpoint (an iter_XXXXXXX directory or a checkpoint root containing "
-        "one).",
-        config_key="megatron_cfg.peft.restore_from",
-    )
-    if not path_exists(os.path.join(resolved, "run_config.yaml")):
-        raise FileNotFoundError(
-            f"megatron_cfg.peft.restore_from={restore_from!r}: resolved to "
-            f"iteration directory {resolved!r} but it does not contain "
-            "run_config.yaml."
-        )
-    return resolved
-
-
-def _validate_peft_restore_config(
-    restore_dir: str, peft_cfg: MegatronPeftConfig
-) -> None:
-    """Fail closed if the donor checkpoint's PEFT config is incompatible.
-
-    Adapter tensors are loadable only when the rank (dim) matches, and only
-    functionally equivalent when the scaling (alpha) matches, so both must
-    agree with this run's ``megatron_cfg.peft`` before any weights are loaded.
-    The targeted module sets must match as well: the adapter-only distributed
-    load only raises on donor keys missing from the checkpoint, while
-    unrequested donor keys are discarded silently (DCP's ASSUME_OK_UNEXPECTED
-    skips the mismatch check), so a superset donor would otherwise load with
-    no diagnostics and leave this run's extra adapters at fresh init.
-    """
-    run_config_path = os.path.join(restore_dir, "run_config.yaml")
-    with open_path(run_config_path) as f:
-        run_config = yaml.safe_load(f)
-    saved_peft = run_config.get("peft") if isinstance(run_config, dict) else None
-    if not isinstance(saved_peft, dict):
-        raise ValueError(
-            f"megatron_cfg.peft.restore_from={restore_dir!r}: {run_config_path} "
-            "has no 'peft' section. restore_from requires a checkpoint saved "
-            "with PEFT enabled."
-        )
-    for key in ("dim", "alpha"):
-        if key not in saved_peft:
-            raise ValueError(
-                f"megatron_cfg.peft.restore_from={restore_dir!r}: the donor "
-                f"checkpoint's run_config.yaml peft section has no {key!r} key; "
-                "cannot verify compatibility with this run's peft config."
-            )
-        if int(saved_peft[key]) != int(peft_cfg[key]):
-            raise ValueError(
-                f"megatron_cfg.peft.restore_from={restore_dir!r}: donor "
-                f"checkpoint peft.{key}={saved_peft[key]} does not match this "
-                f"run's peft.{key}={peft_cfg[key]}. Warm starting requires the "
-                "same LoRA rank and scaling; train a new adapter instead."
-            )
-    for key in ("target_modules", "exclude_modules"):
-        if key not in saved_peft:
-            raise ValueError(
-                f"megatron_cfg.peft.restore_from={restore_dir!r}: the donor "
-                f"checkpoint's run_config.yaml peft section has no {key!r} key; "
-                "cannot verify compatibility with this run's peft config."
-            )
-        if set(saved_peft[key] or []) != set(peft_cfg[key] or []):
-            raise ValueError(
-                f"megatron_cfg.peft.restore_from={restore_dir!r}: donor "
-                f"checkpoint peft.{key}={saved_peft[key]} does not match this "
-                f"run's peft.{key}={peft_cfg[key]}. Warm starting requires the "
-                "donor to target the same modules; train a new adapter instead."
-            )
-    # These megatron-bridge LoRA fields change the adapter shape/key layout
-    # for MoE expert layers. Compare configured values when NeMo RL exposes
-    # them and bridge defaults otherwise; a mismatch would restore onto a
-    # different adapter layout.
-    lora_field_defaults = {field.name: field.default for field in fields(LoRA)}
-    for key in (
-        "normalize_moe_lora",
-        "share_expert_adapters",
-        "experts_shared_outer_loras",
-    ):
-        default = lora_field_defaults[key]
-        if key in saved_peft and saved_peft[key] != peft_cfg.get(key, default):
-            raise ValueError(
-                f"megatron_cfg.peft.restore_from={restore_dir!r}: donor "
-                f"checkpoint peft.{key}={saved_peft[key]} does not match this "
-                f"run's peft.{key}={peft_cfg.get(key, default)}. Warm starting "
-                "requires the same MoE adapter layout; train a new adapter "
-                "instead."
-            )
-
-
-def _create_peft_warm_start_hook(
-    megatron_cfg: ConfigContainer,
-    state: GlobalState,
-    restore_dir: str,
-) -> Callable[[list[MegatronModule]], list[MegatronModule]]:
-    """Create a pre-wrap hook that warm-starts LoRA adapters from a donor checkpoint.
-
-    The hook must run immediately after the PEFT pre-wrap hook (which loads the
-    pretrained base weights and attaches fresh adapters). It routes the donor
-    load through Megatron-Bridge's PEFT-resume path: loading from
-    ``checkpoint.load`` with PEFT configured and ``finetune=False`` filters the
-    generated sharded state dict to adapter keys and drops to a non-strict
-    load, so an adapter-only donor checkpoint restores cleanly onto the fresh
-    base with distributed resharding handled by the torch_dist loader.
-    """
-
-    def peft_warm_start_hook(model: list[MegatronModule]) -> list[MegatronModule]:
-        ckpt_cfg = megatron_cfg.checkpoint
-        rerun_state_machine = get_rerun_state_machine()
-        original_rerun_mode = rerun_state_machine.get_mode()
-        original_load = ckpt_cfg.load
-        original_finetune = ckpt_cfg.finetune
-        original_load_optim = ckpt_cfg.load_optim
-        original_load_rng = ckpt_cfg.load_rng
-        ckpt_cfg.load = restore_dir
-        # finetune=False is required for the adapter-only filter, but
-        # optimizer/RNG state must not come from the donor run.
-        ckpt_cfg.finetune = False
-        ckpt_cfg.load_optim = False
-        ckpt_cfg.load_rng = False
-        # Bridge restores rerun metadata independently of load_rng/load_optim.
-        # A disabled machine ignores donor rerun state, and setup is serialized,
-        # so temporarily disabling it makes this adapter load weights-only.
-        rerun_state_machine.set_mode(RerunMode.DISABLED)
-        maybe_enable_msc(restore_dir)
-        try:
-            _load_checkpoint_from_path(
-                load_dir=restore_dir,
-                state=state,
-                model=model,
-                optimizer=None,
-                opt_param_scheduler=None,
-                checkpointing_context={},
-                skip_load_to_model_and_opt=False,
-                ignore_ckpt_step=True,
-            )
-        finally:
-            ckpt_cfg.load = original_load
-            ckpt_cfg.finetune = original_finetune
-            ckpt_cfg.load_optim = original_load_optim
-            ckpt_cfg.load_rng = original_load_rng
-            rerun_state_machine.set_mode(original_rerun_mode)
-        # finetune=False also pulled the donor run's train state (step, consumed
-        # samples) and fed it to the global microbatch calculator. This is a
-        # warm start, not a resume: reset both so the new run starts at step 0.
-        state.train_state = TrainState()
-        update_num_microbatches(consumed_samples=0, verbose=False)
-        print(
-            f"Warm-started PEFT adapters from {restore_dir} "
-            "(optimizer, RNG, and train state start fresh)."
-        )
-        return model
-
-    return peft_warm_start_hook
-
-
 def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
     """Validate and setup model paths.
 
@@ -987,14 +665,16 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
     if hf_config_overrides:
         overrides_hash = _get_hf_config_overrides_hash(hf_config_overrides)
         hf_model_subdir = f"{hf_model_subdir}__hfovr_{overrides_hash}"
-    pretrained_path = os.path.join(get_megatron_checkpoint_dir(), hf_model_subdir)
+    pretrained_path = os.path.join(
+        get_megatron_checkpoint_dir(), "mlm", hf_model_subdir
+    )
     pt_checkpoint_exists = megatron_conversion_is_complete(pretrained_path)
     return hf_model_name, pretrained_path, pt_checkpoint_exists
 
 
 def validate_megatron_config(megatron_cfg: Any, config: Mapping[str, Any]) -> None:
     """Validate Bridge config, then preserve explicit NeMo-RL prepadding."""
-    megatron_cfg.validate()
+    megatron_cfg.finalize()
 
     if config["megatron_cfg"].get("moe_hybridep_prepad_packed_inputs"):
         # Bridge 5ed9799 does not auto-enable per-layer padding because NeMo-RL
@@ -1013,7 +693,7 @@ def setup_model_config(
     optimizer_path: Optional[str] = None,
     *,
     skip_weight_load: bool = False,
-) -> tuple[ConfigContainer, Any]:
+) -> tuple[PretrainConfigContainer, Any]:
     """Handle all the model configuration logic.
 
     Args:
@@ -1042,7 +722,7 @@ def setup_model_config(
             hf_model_name, trust_remote_code=True, **hf_config_overrides
         )
         bridge_obj = AutoBridge.from_hf_config(hf_cfg)
-        model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
+        model_cfg = bridge_obj.get_model_config()
     else:
         # Locate the run_config.yaml.
         # - megatron_bridge: pretrained_path IS the iter dir, so run_config.yaml
@@ -1072,25 +752,21 @@ def setup_model_config(
                 "directory not mounted on this node. Please check."
             )
 
-        _patch_hf_config_double_instantiation()
+        # Native MLM metadata uses a builder identifier, not a legacy provider target.
+        import yaml
 
-        try:
-            # Enter through Bridge's checkpoint loader so its compatibility
-            # migrations run before the serialized model config is instantiated.
-            model_cfg, _ = load_model_config(os.path.dirname(pretrained_run_config))
-        except Exception as e:
-            # Add helpful context as a note to the exception
-            e.add_note(
-                f"\n{'=' * 80}\n"
-                f"NOTE: A common cause of this error is when the converted checkpoint was created\n"
-                f"with an older version of megatron-bridge.\n"
-                f"If this checkpoint is old or was generated by a different code version,\n"
-                f"try deleting it and rerunning the code.\n"
-                f"The checkpoint will be automatically regenerated with the current version.\n\n"
-                f"Checkpoint location: {pretrained_path}\n"
-                f"{'=' * 80}"
+        with open_path(pretrained_run_config, "r") as config_file:
+            saved_config = yaml.safe_load(config_file)
+        if not isinstance(saved_config, dict) or "_builder_" not in saved_config.get(
+            "model", {}
+        ):
+            raise NotImplementedError(
+                "This checkpoint has legacy standalone Bridge model metadata. "
+                "Native MLM requires builder-backed run_config.yaml; use a new HF "
+                "conversion or wait for an upstream legacy metadata migration. "
+                f"Checkpoint: {pretrained_path}"
             )
-            raise
+        model_cfg, _ = load_model_config(os.path.dirname(pretrained_run_config))
 
     # Construct the final provider with model-only overrides before applying
     # NeMo-RL's first-class Megatron settings. Conflicts are rejected so the
@@ -1152,8 +828,6 @@ def setup_model_config(
     # behavior: only HF-derived providers need finalization here.
     if derive_provider_from_hf or model_overrides:
         model_cfg.finalize()
-
-    model_cfg.__post_init__()
 
     # Derive fp8_param_enabled once from the config dict so that load_main_params_from_ckpt
     # and _create_megatron_config both use the same canonical check (fp8 enabled AND fp8_param).
@@ -1231,7 +905,7 @@ def _merge_model_overrides(
 
     Dataclass-backed config objects are reconstructed with ``dataclasses.replace``
     so the returned provider is the canonical object later stored and serialized
-    by Megatron Bridge's ``ConfigContainer``. Nested mappings and config objects
+    by Megatron Bridge's ``PretrainConfigContainer``. Nested mappings and config objects
     are copied before updates; the input provider is never mutated.
 
     Args:
@@ -1254,6 +928,30 @@ def _merge_model_overrides(
                 current_value, value, override_path
             )
         return merged_mapping
+
+    if isinstance(target, ModelConfig):
+        model_fields = {item.name for item in fields(target) if item.init}
+        transformer_fields = {
+            item.name for item in fields(target.transformer) if item.init
+        }
+        flat_transformer = {
+            key: value
+            for key, value in overrides.items()
+            if key not in model_fields and key in transformer_fields
+        }
+        if flat_transformer:
+            overrides = {
+                key: value
+                for key, value in overrides.items()
+                if key not in flat_transformer
+            }
+            nested = overrides.get("transformer", {})
+            duplicate = flat_transformer.keys() & nested.keys()
+            if duplicate:
+                raise ValueError(
+                    f"Duplicate flat/nested transformer overrides: {sorted(duplicate)}"
+                )
+            overrides["transformer"] = {**flat_transformer, **nested}
 
     # Explicitly collect the allowed fields so we can trace a potential
     # error back to the config / override path that triggered it.
@@ -1969,10 +1667,11 @@ def _apply_performance_config(model_cfg: Any, config: PolicyConfig) -> None:
         "use_fused_weighted_squared_relu"
     ]
     attention_backend = config["megatron_cfg"].get("attention_backend")
-    if (
-        getattr(model_cfg, "nemotron_omni_contract", None)
-        == _NEMOTRON_OMNI_EXPANDED_SEQUENCE_CONTRACT
-    ):
+    from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_config import (
+        Nemotron35SuperVLModelConfig,
+    )
+
+    if isinstance(model_cfg, Nemotron35SuperVLModelConfig):
         if attention_backend is None:
             attention_backend = "auto"
 
@@ -2189,6 +1888,9 @@ def _create_checkpoint_config(
     if kwargs.get("async_save") and kwargs["save"] is None:
         kwargs["save"] = pretrained_path
 
+    if kwargs.get("async_save"):
+        kwargs["use_persistent_ckpt_worker"] = True
+        kwargs["async_write_results_mp_mode"] = "spawn"
     return CheckpointConfig(**kwargs)
 
 
@@ -2252,7 +1954,7 @@ def _create_megatron_config(
     hf_model_name: str,
     dtype: torch.dtype,
     fp8_param_enabled: bool = False,
-) -> ConfigContainer:
+) -> PretrainConfigContainer:
     """Create the final Megatron configuration container."""
     # fp8_param_gather and reuse_grad_buf_for_mxfp8_param_ag are derived: both are
     # only valid when fp8 is enabled, fp8_param=True, and recipe is mxfp8. Mcore's
@@ -2291,7 +1993,7 @@ def _create_megatron_config(
         )
 
     dist_cfg = DistributedInitConfig()
-    # Bridge creates the model-parallel groups (TP/PP/DP/CP/EP) with an explicit
+    # MLM creates the model-parallel groups (TP/PP/DP/CP/EP) with an explicit
     # timeout from this field, so it must match the default group's timeout.
     timeout_minutes = _distributed_timeout_minutes(config)
     if timeout_minutes is not None:
@@ -2301,15 +2003,17 @@ def _create_megatron_config(
             "use_gloo_process_groups"
         ]
 
-    return ConfigContainer(
+    return PretrainConfigContainer(
         model=model_cfg,
         checkpoint=checkpoint_config,
         logger=LoggerConfig(logging_level=0),
         dist=dist_cfg,
         train=TrainingConfig(
             micro_batch_size=1,  # ignored
-            global_batch_size=config["train_global_batch_size"],  # ignored
+            global_batch_size=config["train_global_batch_size"],
             train_iters=config["megatron_cfg"]["train_iters"],
+            exit_signal_handler=False,
+            exit_signal_handler_for_training=False,
         ),
         optimizer=OptimizerConfig(**optimizer_kwargs),
         ddp=DistributedDataParallelConfig(
@@ -2334,7 +2038,6 @@ def _create_megatron_config(
             fp8_param_gather=fp8_param_enabled,
         ),
         scheduler=SchedulerConfig(**config["megatron_cfg"]["scheduler"]),
-        dataset=None,
         tokenizer=TokenizerConfig(
             tokenizer_type="HuggingFaceTokenizer",
             tokenizer_model=hf_model_name,
@@ -2344,8 +2047,8 @@ def _create_megatron_config(
 
 def _create_draft_pre_wrap_hook(
     policy_cfg: PolicyConfig,
-    megatron_cfg: ConfigContainer,
-    state: GlobalState,
+    megatron_cfg: PretrainConfigContainer,
+    state: MegatronWorkerState,
     *,
     preload_policy_from_pretrained: bool,
 ) -> Callable[[list[MegatronModule]], list[MegatronModule]]:
@@ -2367,27 +2070,27 @@ def _create_draft_pre_wrap_hook(
                 raise ValueError(
                     f"Invalid pretrained checkpoint directory found: {pretrained_checkpoint}"
                 )
-            megatron_cfg.checkpoint.finetune = True
-            _load_checkpoint_from_path(
-                load_dir=pretrained_checkpoint,
-                state=state,
-                model=model,
-                optimizer=None,
-                opt_param_scheduler=None,
-                checkpointing_context={},
-                skip_load_to_model_and_opt=False,
-                ignore_ckpt_step=True,
+            root, step = checkpoint_load_selector(pretrained_checkpoint, None)
+            load_checkpoint(
+                model,
+                None,
+                None,
+                load_dir=root,
+                ckpt_step=step,
+                pretrained_checkpoint=None,
+                finetune=True,
+                load_optim=False,
+                load_rng=False,
+                restore_training_state=False,
             )
 
         draft_owner = find_draft_owner_chunk(model)
         if draft_owner is None:
             return model
-
         if getattr(draft_owner, "draft_model", None) is not None:
             raise RuntimeError(
-                "Policy model chunk already has an attached `draft_model`."
+                "Policy model chunk already has an attached draft_model."
             )
-
         pg_collection = get_pg_collection(model)
         draft_model = draft_speculator.build_model(
             model_provider=megatron_cfg.model,
@@ -2402,40 +2105,10 @@ def _create_draft_pre_wrap_hook(
     return draft_pre_wrap_hook
 
 
-_BRIDGE_SIGNAL_HANDLER_PATCHED = False
-
-
-def _patch_bridge_signal_handler_for_worker_threads() -> None:
-    """Make Megatron-Bridge's signal-handler install safe off the main thread.
-
-    See https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/4375
-
-    TODO: Remove this hotfix once Megatron-Bridge is bumped.
-    """
-    global _BRIDGE_SIGNAL_HANDLER_PATCHED
-    if _BRIDGE_SIGNAL_HANDLER_PATCHED:
-        return
-
-    from megatron.bridge.training.utils import sig_utils
-
-    original_enter = sig_utils.DistributedSignalHandler.__enter__
-
-    def main_thread_only_enter(self):
-        if threading.current_thread() is not threading.main_thread():
-            self._signal_received = False
-            # Nothing was installed, so release()/__exit__ become no-ops.
-            self.released = True
-            return self
-        return original_enter(self)
-
-    sig_utils.DistributedSignalHandler.__enter__ = main_thread_only_enter
-    _BRIDGE_SIGNAL_HANDLER_PATCHED = True
-
-
 def build_inference_model(
     policy_cfg: PolicyConfig,
-    megatron_cfg: ConfigContainer,
-    initial_model_provider: ModelProviderMixin,
+    megatron_cfg: PretrainConfigContainer,
+    initial_model_provider: ModelConfig,
 ) -> MegatronModule:
     """Build a second, inference-layout model for colocated Megatron refit.
 
@@ -2505,7 +2178,6 @@ def build_inference_model(
         use_tp_pp_dp_mapping=megatron_cfg.dist.use_tp_pp_dp_mapping,
         rank_offset=0,  # colocated: the same ranks hold both the training and inference models
     )
-    setattr(inference_provider, "_pg_collection", inference_pg_collection)
 
     # Match the training mixed-precision wrapper.
     mixed_precision_wrapper = (
@@ -2516,7 +2188,7 @@ def build_inference_model(
 
     # Only one model's weights stay resident at a time; swap weights in and out at the same address.
     with inference_model_alloc_region():
-        inference_model = get_model(
+        inference_model = build_model(
             inference_provider,
             megatron_cfg.ddp,
             use_torch_fsdp2=False,  # the inference model is never trained
@@ -2532,7 +2204,7 @@ def build_inference_model(
 
 def setup_model_and_optimizer(
     policy_cfg: PolicyConfig,
-    megatron_cfg: ConfigContainer,
+    megatron_cfg: PretrainConfigContainer,
     load_optimizer: bool = True,
     get_embedding_ranks=None,  # TODO @sahilj: What is this?
     get_position_embedding_ranks=None,
@@ -2540,34 +2212,28 @@ def setup_model_and_optimizer(
     additional_pre_wrap_hooks: Optional[list[Callable]] = None,
     load_weights: bool = True,
 ):
-    state = GlobalState()
-    _patch_bridge_signal_handler_for_worker_threads()
-    state.cfg = megatron_cfg
+    configure_lora(megatron_cfg, policy_cfg)
+    if megatron_cfg.model.peft is not None and not load_weights:
+        raise ValueError("Native MLM PEFT requires loading the frozen base checkpoint")
+    validate_megatron_config(megatron_cfg, policy_cfg)
     ckpt_cfg = policy_cfg["megatron_cfg"].get("checkpoint") or {}
     if "parallel_read_threads" in ckpt_cfg:
         ckpt_parallel_read.install(ckpt_cfg["parallel_read_threads"])
-    # TODO: Freeze state.cfg
-
-    # Must be called before initialize_megatron (before CUDA init) so the
-    # persistent async-checkpoint worker subprocess is spawned in a clean process.
-    # Bridge hardcodes mp_mode='spawn', the only safe option inside Ray actors
-    # (fork with Ray is an anti-pattern). This is a no-op unless async_save is
-    # enabled (see GlobalState.initialize_async_checkpoint_worker).
-    state.initialize_async_checkpoint_worker()
-
     megatron_cfg.dist.external_gpu_device_mapping = True
+    set_run_config(megatron_cfg)
     initialize_megatron(
-        cfg=megatron_cfg,
+        training=True,
+        build_tokenizer=False,
+        skip_dependency_compilation=True,
         get_embedding_ranks=get_embedding_ranks,
         get_position_embedding_ranks=get_position_embedding_ranks,
     )
-
-    if megatron_cfg.ft and megatron_cfg.ft.enable_ft_package:
-        fault_tolerance.setup(megatron_cfg, state)
-        fault_tolerance.maybe_setup_simulated_fault(megatron_cfg.ft)
-
-    # Set pytorch JIT layer fusion options and warmup JIT functions.
-    set_jit_fusion_options(megatron_cfg.model, megatron_cfg.train.micro_batch_size)
+    state = MegatronWorkerState.from_initialized_runtime(megatron_cfg)
+    set_jit_fusion_options(
+        megatron_cfg.model.transformer,
+        sequence_length=policy_cfg["max_total_sequence_length"],
+        micro_batch_size=megatron_cfg.train.micro_batch_size,
+    )
 
     # Adjust the startup time so it reflects the largest value.
     # This will be closer to what scheduler will see (outside of
@@ -2586,30 +2252,17 @@ def setup_model_and_optimizer(
     torch.distributed.barrier()
 
     # Context used for persisting some state between checkpoint saves.
-    checkpointing_context = init_checkpointing_context(megatron_cfg.checkpoint)
+    checkpointing_context = {}
 
-    # Set the attribute directly instead of updating hf_tokenizer_kwargs, because
-    # Megatron-Bridge's TokenizerConfig snapshots hf_tokenizer_kwargs into plain
-    # attributes at __post_init__ and never re-reads the dict afterwards.
     megatron_cfg.tokenizer.trust_remote_code = True
-    build_tokenizer(
-        megatron_cfg.tokenizer,
-        make_vocab_size_divisible_by=megatron_cfg.model.make_vocab_size_divisible_by
-        // megatron_cfg.model.tensor_model_parallel_size,
-        tensor_model_parallel_size=megatron_cfg.model.tensor_model_parallel_size,
-    )
+    build_tokenizer(megatron_cfg.tokenizer)
     assert megatron_cfg.model.vocab_size, "vocab size must be specified in model config"
 
     torch.distributed.barrier()
 
     pre_wrap_hook = []
 
-    use_peft = policy_cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
-    if not use_peft and policy_cfg["megatron_cfg"].get("peft", {}).get("restore_from"):
-        raise ValueError(
-            "megatron_cfg.peft.restore_from is set but megatron_cfg.peft.enabled "
-            "is False. Enable PEFT to warm start from an adapter checkpoint."
-        )
+    use_peft = megatron_cfg.model.peft is not None
     draft_enabled = "draft" in policy_cfg and policy_cfg["draft"].enabled
     resume_checkpoint_exists = (
         megatron_cfg.checkpoint.load is not None
@@ -2684,45 +2337,6 @@ def setup_model_and_optimizer(
 
         pre_wrap_hook.extend([apply_freeze])
 
-    if use_peft:
-        peft_cfg = policy_cfg["megatron_cfg"].get("peft", {})
-        if "dim" not in peft_cfg or peft_cfg["dim"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, dim must be set in peft_cfg"
-            )
-        if "alpha" not in peft_cfg or peft_cfg["alpha"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, alpha must be set in peft_cfg"
-            )
-        peft = LoRA(
-            target_modules=peft_cfg["target_modules"],
-            exclude_modules=peft_cfg["exclude_modules"],
-            dim=peft_cfg["dim"],
-            alpha=peft_cfg["alpha"],
-            dropout=peft_cfg["dropout"],
-            dropout_position=peft_cfg["dropout_position"],
-            lora_A_init_method=peft_cfg["lora_A_init_method"],
-            lora_B_init_method=peft_cfg["lora_B_init_method"],
-            a2a_experimental=peft_cfg["a2a_experimental"],
-            lora_dtype=peft_cfg["lora_dtype"],
-        )
-        if "share_expert_adapters" in peft_cfg:
-            peft = replace(
-                peft,
-                share_expert_adapters=peft_cfg["share_expert_adapters"],
-            )
-        # Resolve and validate the warm-start donor checkpoint up front so a
-        # bad path or mismatched donor fails before any model construction.
-        peft_restore_dir = None
-        if peft_cfg.get("restore_from") is not None:
-            peft_restore_dir = _resolve_peft_restore_dir(peft_cfg["restore_from"])
-            _validate_peft_restore_config(peft_restore_dir, peft_cfg)
-    else:
-        peft = None
-        peft_restore_dir = None
-
-    megatron_cfg.peft = peft
-
     # Snapshot the provider before any runtime state is added onto it.
     colocated_reshard_plan: Optional[ColocatedReshardPlan] = None
     generation_cfg = policy_cfg.get("generation")
@@ -2736,21 +2350,11 @@ def setup_model_and_optimizer(
     else:
         inference_megatron_cfg = None
     if inference_megatron_cfg is not None:
-        if megatron_cfg.dist.use_torch_fsdp2:
-            raise ValueError(
-                "MCore colocated reshard is not supported with use_torch_fsdp2 training: "
-                "DP inference disables the training model's forward pre-hooks, "
-                "which requires Megatron-core DistributedDataParallel."
-            )
         vpp_size = megatron_cfg.model.virtual_pipeline_model_parallel_size
         if vpp_size not in (None, 1):
             raise NotImplementedError(
                 "MCore colocated reshard is not supported with virtual pipeline parallelism > 1. "
                 f"(virtual_pipeline_model_parallel_size={vpp_size})"
-            )
-        if peft is not None:
-            raise NotImplementedError(
-                "MCore colocated reshard is not supported with PEFT."
             )
         if draft_enabled:
             raise NotImplementedError(
@@ -2761,23 +2365,21 @@ def setup_model_and_optimizer(
             inference_megatron_cfg=copy.deepcopy(inference_megatron_cfg),
         )
 
-    if megatron_cfg.peft is not None:
-        pre_peft_hook = _create_peft_pre_wrap_hook(megatron_cfg, state)
-        megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
-
-        def composed_peft_hook(model: list[MegatronModule]) -> list[MegatronModule]:
-            model = pre_peft_hook(model)
-            return model
-
-        pre_wrap_hook.extend([composed_peft_hook])
-
-        # Warm start the adapters from the donor checkpoint after the base
-        # weights are loaded and fresh adapters are attached. Skipped when
-        # resuming: the resume checkpoint already carries this run's adapters.
-        if peft_restore_dir is not None and not resume_checkpoint_exists:
-            pre_wrap_hook.append(
-                _create_peft_warm_start_hook(megatron_cfg, state, peft_restore_dir)
+    if use_peft:
+        restore_from = policy_cfg["megatron_cfg"]["peft"].get("restore_from")
+        if restore_from is not None:
+            validate_adapter_checkpoint(restore_from, megatron_cfg.model.peft)
+        if resume_checkpoint_exists:
+            validate_adapter_checkpoint(
+                megatron_cfg.checkpoint.load, megatron_cfg.model.peft
             )
+        pre_wrap_hook.append(
+            partial(
+                prepare_lora_worker_model,
+                state=state,
+                restore_from=None if resume_checkpoint_exists else restore_from,
+            )
+        )
 
     if draft_enabled:
         draft_pre_wrap_hook = _create_draft_pre_wrap_hook(
@@ -2793,15 +2395,14 @@ def setup_model_and_optimizer(
 
     # Model, optimizer, and learning rate.
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    setattr(megatron_cfg.model, "_pg_collection", pg_collection)
     if policy_cfg["megatron_cfg"].get("use_fused_linear_logprobs", False):
         patch_gpt_model_forward_for_linear_ce_fusion(
             chunk_size=policy_cfg["megatron_cfg"]["fused_linear_logprobs_chunk_size"]
         )
-    model = get_model(
+    model = build_model(
         megatron_cfg.model,
         megatron_cfg.ddp,
-        use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
+        use_torch_fsdp2=False,
         overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,
         data_parallel_random_init=megatron_cfg.rng.data_parallel_random_init,
         pre_wrap_hook=pre_wrap_hook,
@@ -2812,13 +2413,9 @@ def setup_model_and_optimizer(
 
     if load_optimizer:
         optimizer, scheduler = setup_optimizer(
-            optimizer_config=megatron_cfg.optimizer,
-            scheduler_config=megatron_cfg.scheduler,
-            model=model,
-            use_gloo_process_groups=megatron_cfg.dist.use_gloo_process_groups,
-            optimizer_config_override_provider=build_draft_optimizer_override_provider(
-                policy_cfg.get("draft")
-            ),
+            megatron_cfg,
+            model,
+            build_draft_optimizer_override_provider(policy_cfg.get("draft")),
         )
     else:
         optimizer = None
@@ -2829,32 +2426,28 @@ def setup_model_and_optimizer(
 
     if not load_weights:
         should_load_checkpoint = False
-    elif megatron_cfg.peft is not None:
-        should_load_checkpoint = resume_checkpoint_exists
-        if should_load_checkpoint:
-            # The finetune toggle is explicitly set to True in order to avoid loading optimizer and RNG states
-            # This is switched off here in order to load these states from the checkpoint
-            megatron_cfg.checkpoint.finetune = False
     else:
         should_load_checkpoint = resume_checkpoint_exists or (
             pretrained_checkpoint_exists
             and not preload_policy_from_pretrained_for_draft
+            and not use_peft
         )
+
+    if use_peft and not resume_checkpoint_exists:
+        state.train_state.effective_finetune = True
 
     # Load checkpoint if applicable
     if should_load_checkpoint:
         if pre_load_checkpoint_hook is not None:
             pre_load_checkpoint_hook(state, model)
-        with _sync_consumed_samples_on_scheduler_load(state, scheduler):
-            load_checkpoint(
-                state,
-                model,
-                optimizer,
-                scheduler,
-                checkpointing_context=checkpointing_context,
-                skip_load_to_model_and_opt=HAVE_FSDP2
-                and megatron_cfg.dist.use_torch_fsdp2,
-            )
+        load_worker_checkpoint(
+            state,
+            model,
+            optimizer,
+            scheduler,
+            checkpointing_context=checkpointing_context,
+            restore_training_state=load_optimizer,
+        )
         print("Checkpoint loaded")
 
         # See _force_sync_optimizer_fp32_from_model: required when
@@ -2873,7 +2466,7 @@ def setup_model_and_optimizer(
         # state.cfg is megatron_cfg (set above), so this reads the value the
         # bridge may have just mutated during load_checkpoint.
         if optimizer is not None:
-            if megatron_cfg.checkpoint.finetune:
+            if state.train_state.effective_finetune:
                 _force_sync_optimizer_fp32_from_model(optimizer, model)
             elif resume_checkpoint_exists and megatron_cfg.checkpoint.load_optim:
                 _force_sync_model_from_optimizer_fp32(optimizer)
@@ -2982,7 +2575,7 @@ def handle_model_import(
 
 def setup_reference_model_state(
     config: PolicyConfig,
-    megatron_cfg: ConfigContainer,
+    megatron_cfg: PretrainConfigContainer,
     pretrained_path: str,
     pre_load_checkpoint_hook: Optional[Callable] = None,
 ) -> dict:
@@ -2996,95 +2589,59 @@ def setup_reference_model_state(
         load_rng=False,
     )
 
-    ref_ckpt_context = init_checkpointing_context(ref_checkpoint_config)
+    ref_ckpt_context = {}
 
     # Create a separate megatron config for the reference model
-    ref_megatron_cfg = ConfigContainer(
-        model=megatron_cfg.model,
+    reference_peft = megatron_cfg.model.peft
+    if reference_peft is not None:
+        reference_peft = replace(
+            reference_peft, lora_A_init_method="zero", lora_B_init_method="zero"
+        )
+    reference_model_config = replace(
+        megatron_cfg.model,
+        peft=reference_peft,
+        transformer=replace(
+            megatron_cfg.model.transformer, finalize_model_grads_func=None
+        ),
+    )
+    ref_megatron_cfg = PretrainConfigContainer(
+        model=reference_model_config,
         checkpoint=ref_checkpoint_config,
         logger=megatron_cfg.logger,
         train=megatron_cfg.train,
         optimizer=megatron_cfg.optimizer,
         ddp=megatron_cfg.ddp,
         scheduler=megatron_cfg.scheduler,
-        dataset=megatron_cfg.dataset,
+        data=megatron_cfg.data,
         tokenizer=megatron_cfg.tokenizer,
     )
 
     # Create a separate state object for the reference model
-    ref_state = GlobalState()
-    ref_state.cfg = ref_megatron_cfg
-
-    # Configure mixed precision wrapper for reference model
-    ref_mixed_precision_wrapper = Float16Module
-    if config["megatron_cfg"].get("freeze_moe_router", False):
-        ref_mixed_precision_wrapper = MoEFloat16Module
-
+    ref_state = MegatronWorkerState(
+        ref_megatron_cfg, TrainState(), time.time(), StragglerDetector()
+    )
+    ref_mixed_precision_wrapper = (
+        MoEFloat16Module
+        if config["megatron_cfg"]["freeze_moe_router"]
+        else Float16Module
+    )
     ref_pre_wrap_hooks = []
-    use_peft = config["megatron_cfg"].get("peft", {}).get("enabled", False)
-
+    use_peft = reference_peft is not None
     if use_peft:
-        peft_cfg = config["megatron_cfg"].get("peft", {})
-        if "dim" not in peft_cfg or peft_cfg["dim"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, dim must be set in peft_cfg"
+        restore_from = config["megatron_cfg"]["peft"].get("restore_from")
+        if restore_from is not None:
+            validate_adapter_checkpoint(restore_from, reference_peft)
+        ref_pre_wrap_hooks.append(
+            partial(
+                prepare_lora_worker_model, state=ref_state, restore_from=restore_from
             )
-        if "alpha" not in peft_cfg or peft_cfg["alpha"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, alpha must be set in peft_cfg"
-            )
-        peft = LoRA(
-            target_modules=peft_cfg["target_modules"],
-            exclude_modules=peft_cfg["exclude_modules"],
-            dim=peft_cfg["dim"],
-            alpha=peft_cfg["alpha"],
-            dropout=peft_cfg["dropout"],
-            dropout_position=peft_cfg["dropout_position"],
-            lora_A_init_method="zero",
-            lora_B_init_method="zero",
-            a2a_experimental=peft_cfg["a2a_experimental"],
-            lora_dtype=peft_cfg["lora_dtype"],
         )
-        if "share_expert_adapters" in peft_cfg:
-            peft = replace(
-                peft,
-                share_expert_adapters=peft_cfg["share_expert_adapters"],
-            )
-    else:
-        peft = None
-
-    ref_megatron_cfg.peft = peft
-
-    if ref_megatron_cfg.peft is not None:
-        pre_peft_hook = _create_peft_pre_wrap_hook(ref_megatron_cfg, ref_state)
-        ref_megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
-
-        def composed_peft_hook(model: list[MegatronModule]) -> list[MegatronModule]:
-            model = pre_peft_hook(model)
-            return model
-
-        ref_pre_wrap_hooks.extend([composed_peft_hook])
-
-        # Anchor the reference policy to the warm-started initial policy: with
-        # restore_from set, the policy starts from the donor adapters, so the
-        # reference must include them too (zero-init adapters would anchor KL
-        # to the bare base model). Unlike the policy model this runs on resumes
-        # as well — the reference must stay anchored to the initial policy.
-        peft_restore_from = config["megatron_cfg"].get("peft", {}).get("restore_from")
-        if peft_restore_from is not None:
-            ref_pre_wrap_hooks.append(
-                _create_peft_warm_start_hook(
-                    ref_megatron_cfg,
-                    ref_state,
-                    _resolve_peft_restore_dir(peft_restore_from),
-                )
-            )
 
     try:
-        reference_model = get_model(
-            megatron_cfg.model,
+        reference_model = build_model(
+            reference_model_config,
             megatron_cfg.ddp,
-            use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
+            use_torch_fsdp2=False,
             overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,
             data_parallel_random_init=megatron_cfg.rng.data_parallel_random_init,
             pre_wrap_hook=ref_pre_wrap_hooks,
@@ -3105,14 +2662,13 @@ def setup_reference_model_state(
         if should_load_checkpoint:
             if pre_load_checkpoint_hook is not None:
                 pre_load_checkpoint_hook(ref_state, reference_model)
-            load_checkpoint(
+            load_worker_checkpoint(
                 ref_state,
                 reference_model,
                 None,  # no optimizer
                 None,  # no scheduler
                 checkpointing_context=ref_ckpt_context,
-                skip_load_to_model_and_opt=HAVE_FSDP2
-                and megatron_cfg.dist.use_torch_fsdp2,
+                restore_training_state=False,
             )
 
         reference_state_dict = {}
@@ -3200,38 +2756,12 @@ def load_teacher_output_layer_weight(
             f"nothing. Got local_vocab_size={local_vocab_size!r}, "
             f"dtype={dtype!r}."
         )
-    from megatron.bridge.training.utils.checkpoint_utils import (
-        TRACKER_PREFIX,
-        get_checkpoint_name,
-        get_checkpoint_train_state_filename,
-        is_checkpoint_iteration_directory,
-        read_train_state,
-    )
     from megatron.core import dist_checkpointing
     from megatron.core.utils import make_tp_sharded_tensor_for_checkpoint
 
     if not checkpoint_exists(teacher_pretrained_path):
-        raise FileNotFoundError(
-            "opd_full needs the teacher LM head, but no Megatron checkpoint is "
-            f"readable at {teacher_pretrained_path!r}."
-        )
-    # validate_model_paths returns a checkpoint root on the HF-cache path but an
-    # already-resolved iteration directory for an explicit pretrained_checkpoint.
-    # Detect which, instead of assuming a root and failing on a missing tracker.
-    # Bridge owns this decision (four markers, MSC-aware) and checkpoint_exists
-    # above already delegates to it.
-    if is_checkpoint_iteration_directory(teacher_pretrained_path):
-        checkpoint_dir = teacher_pretrained_path
-    else:
-        # prefix is required: the default returns train_state.pt, not
-        # latest_train_state.pt.
-        train_state_filename = get_checkpoint_train_state_filename(
-            teacher_pretrained_path, prefix=TRACKER_PREFIX
-        )
-        train_state = read_train_state(train_state_filename)
-        checkpoint_dir = get_checkpoint_name(
-            teacher_pretrained_path, train_state.step, release=False
-        )
+        raise FileNotFoundError(f"No teacher checkpoint at {teacher_pretrained_path!r}")
+    checkpoint_dir = checkpoint_directory(teacher_pretrained_path)
 
     tensor_metadata = dist_checkpointing.load_tensors_metadata(checkpoint_dir)
     if "output_layer.weight" in tensor_metadata:
@@ -3290,7 +2820,7 @@ def load_teacher_output_layer_weight(
 
 def finalize_megatron_setup(
     config: PolicyConfig,
-    megatron_cfg: ConfigContainer,
+    megatron_cfg: PretrainConfigContainer,
     hf_model_name: str,
     worker_sharding_annotations: NamedSharding,
     model,
@@ -3301,30 +2831,15 @@ def finalize_megatron_setup(
     Returns:
         Tuple of (megatron_tokenizer, megatron_bridge, should_disable_forward_pre_hook, dp_size)
     """
-    _update_model_config_funcs(
-        [model],
-        get_model_config(model),
-        megatron_cfg.ddp,
-        optimizer,
-        align_grad_reduce=megatron_cfg.dist.align_grad_reduce,
-        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-    )
+    configure_model_gradients([model], megatron_cfg, optimizer)
 
     tokenizer_config = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer",
         tokenizer_model=hf_model_name,
-        hf_tokenizer_kwargs={
-            "trust_remote_code": True,
-            "use_fast": True,
-        },
+        trust_remote_code=True,
     )
 
-    megatron_tokenizer = build_tokenizer(
-        tokenizer_config,
-        make_vocab_size_divisible_by=megatron_cfg.model.make_vocab_size_divisible_by
-        // config["megatron_cfg"]["tensor_model_parallel_size"],
-        tensor_model_parallel_size=config["megatron_cfg"]["tensor_model_parallel_size"],
-    )
+    megatron_tokenizer = build_tokenizer(tokenizer_config)
 
     dp_size = worker_sharding_annotations.get_axis_size("data_parallel")
     megatron_bridge = AutoBridge.from_hf_pretrained(

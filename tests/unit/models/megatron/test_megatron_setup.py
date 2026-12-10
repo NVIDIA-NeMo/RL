@@ -125,63 +125,6 @@ def test_resolve_optimizer_fp8_moment_dtypes():
 
 
 @pytest.mark.mcore
-def test_sync_consumed_samples_on_scheduler_load_survives_bridge_override():
-    """Bridge overwrites num_steps with consumed_train_samples after loading the scheduler."""
-    from nemo_rl.models.megatron.setup import _sync_consumed_samples_on_scheduler_load
-
-    class _Scheduler:
-        num_steps = 0
-
-        def load_state_dict(self, state_dict):
-            self.num_steps = state_dict["num_steps"]
-
-    scheduler = _Scheduler()
-    state = SimpleNamespace(train_state=None)
-
-    with _sync_consumed_samples_on_scheduler_load(state, scheduler):
-        # Bridge's load order: train_state from the checkpoint (0 in checkpoints
-        # saved before the save-side fix), then the scheduler, then the
-        # override_opt_param_scheduler copy.
-        state.train_state = SimpleNamespace(consumed_train_samples=0)
-        scheduler.load_state_dict({"num_steps": 96})
-        scheduler.num_steps = state.train_state.consumed_train_samples
-
-    assert scheduler.num_steps == 96
-    assert state.train_state.consumed_train_samples == 96
-    assert "load_state_dict" not in vars(scheduler)
-
-
-@pytest.mark.mcore
-def test_load_checkpoint_checkpoint_state_migration_hook_dne():
-    """
-    When this test fails, add a checkpoint hook to load_checkpoint()
-    to set state.train_state.consumed_train_samples = scheduler.num_steps
-    from the scheduler checkpoint and remove this context manager:
-    _sync_consumed_samples_on_scheduler_load
-
-    Draft PR: https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6321
-
-    False positives can happen, in which case just add the new arg to
-    the list if it's not the hook this test is referring to.
-    """
-    import inspect
-
-    from megatron.bridge.training.checkpointing import load_checkpoint
-
-    assert list(inspect.signature(load_checkpoint).parameters) == [
-        "state",
-        "model",
-        "optimizer",
-        "opt_param_scheduler",
-        "strict",
-        "checkpointing_context",
-        "skip_load_to_model_and_opt",
-        "pg_collection",
-        "module_name",
-    ]
-
-
-@pytest.mark.mcore
 class TestValidateModelPaths:
     """Tests for validate_model_paths function."""
 
@@ -200,7 +143,7 @@ class TestValidateModelPaths:
             )
 
         assert hf_model_name == "meta-llama/Llama-3.2-1B"
-        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B"
+        assert pretrained_path == f"{tmp_path}/mlm/meta-llama/Llama-3.2-1B"
         assert pt_checkpoint_exists is False
 
     def test_model_name_is_local_path(self, tmp_path):
@@ -3265,7 +3208,7 @@ class TestCreateCheckpointConfig:
 
     def test_absent_ckpt_assume_constant_structure_uses_bridge_default(self, tmp_path):
         """ckpt_assume_constant_structure is omitted unless set in YAML."""
-        from megatron.bridge.training.config import (
+        from megatron.training.config import (
             CheckpointConfig as BridgeCheckpointConfig,
         )
 
@@ -3591,7 +3534,7 @@ def _megatron_config(**megatron_overrides: Any) -> dict[str, Any]:
 
 
 def _dist_config_passed_to_container(config: dict[str, Any]) -> Any:
-    """Return the dist config _create_megatron_config hands to ConfigContainer.
+    """Return the dist config _create_megatron_config hands to PretrainConfigContainer.
 
     The container and sibling sub-config builders are patched so only the
     DistributedInitConfig branch is exercised; DistributedInitConfig itself
@@ -3601,7 +3544,9 @@ def _dist_config_passed_to_container(config: dict[str, Any]) -> Any:
     from nemo_rl.models.megatron.setup import _create_megatron_config
 
     with (
-        patch("nemo_rl.models.megatron.setup.ConfigContainer") as mock_container,
+        patch(
+            "nemo_rl.models.megatron.setup.PretrainConfigContainer"
+        ) as mock_container,
         patch("nemo_rl.models.megatron.setup.TrainingConfig"),
         patch("nemo_rl.models.megatron.setup.OptimizerConfig"),
         patch("nemo_rl.models.megatron.setup.DistributedDataParallelConfig"),
@@ -3635,7 +3580,7 @@ class TestCreateMegatronConfigGlooProcessGroups:
 
     def test_absent_key_defers_to_bridge_default(self):
         """Omitting the key leaves the Megatron Bridge default untouched."""
-        from megatron.bridge.training.config import DistributedInitConfig
+        from megatron.training.config import DistributedInitConfig
 
         dist_config = _dist_config_passed_to_container(_megatron_config())
 
@@ -3706,7 +3651,7 @@ class TestDistributedTimeoutMinutes:
     @pytest.mark.parametrize("overrides", [{}, {"distributed_timeout_minutes": None}])
     def test_unset_defers_to_bridge_default(self, overrides):
         # Megatron is optional outside the mcore test lane.
-        from megatron.bridge.training.config import DistributedInitConfig
+        from megatron.training.config import DistributedInitConfig
 
         cfg = _megatron_config(**overrides)
         dist_config = _dist_config_passed_to_container(cfg)
@@ -3805,7 +3750,9 @@ class TestCreateMegatronConfigOptimizerFp8Recipe:
         from nemo_rl.models.megatron.setup import _create_megatron_config
 
         with (
-            patch("nemo_rl.models.megatron.setup.ConfigContainer") as mock_container,
+            patch(
+                "nemo_rl.models.megatron.setup.PretrainConfigContainer"
+            ) as mock_container,
             patch("nemo_rl.models.megatron.setup.TrainingConfig"),
             patch("nemo_rl.models.megatron.setup.DistributedDataParallelConfig"),
             patch("nemo_rl.models.megatron.setup.SchedulerConfig"),
@@ -3891,7 +3838,7 @@ class TestCreateMegatronConfigFP8Buffers:
             "train_global_batch_size": 8,
         }
         with (
-            patch("nemo_rl.models.megatron.setup.ConfigContainer"),
+            patch("nemo_rl.models.megatron.setup.PretrainConfigContainer"),
             patch("nemo_rl.models.megatron.setup.TrainingConfig"),
             patch("nemo_rl.models.megatron.setup.OptimizerConfig") as mock_optimizer,
             patch(
@@ -3954,7 +3901,7 @@ class TestCreateMegatronConfigOptimizerOffload:
         }
 
         with (
-            patch("nemo_rl.models.megatron.setup.ConfigContainer"),
+            patch("nemo_rl.models.megatron.setup.PretrainConfigContainer"),
             patch("nemo_rl.models.megatron.setup.TrainingConfig"),
             patch(
                 "nemo_rl.models.megatron.setup.OptimizerConfig"
@@ -4264,7 +4211,7 @@ class TestSetupModelConfig:
 
         mock_model_cfg = self._make_model_cfg_mock()
         mock_provider = MagicMock()
-        mock_provider.to_megatron_provider.return_value = mock_model_cfg
+        mock_provider.get_model_config.return_value = mock_model_cfg
 
         overrides = {"rope_scaling": {"rope_type": "yarn", "factor": 4.0}}
         config = {
@@ -4315,7 +4262,7 @@ class TestSetupModelConfig:
         model_cfg.experimental_attention_variant = None
         setattr(model_cfg, field_name, field_value)
         bridge = MagicMock()
-        bridge.to_megatron_provider.return_value = model_cfg
+        bridge.get_model_config.return_value = model_cfg
         config = {
             "pretrained_checkpoint": {"format": "megatron_lm", "path": "/ckpt"},
             "megatron_cfg": {"zero_train_gen_mismatch": True},
@@ -4346,7 +4293,7 @@ class TestSetupModelConfig:
         model_cfg.hybrid_layer_pattern = None
         model_cfg.experimental_attention_variant = None
         bridge = MagicMock()
-        bridge.to_megatron_provider.return_value = model_cfg
+        bridge.get_model_config.return_value = model_cfg
         config = {
             "pretrained_checkpoint": {"format": "megatron_lm", "path": "/ckpt"},
             "megatron_cfg": {"zero_train_gen_mismatch": True},
@@ -4381,10 +4328,12 @@ class TestSetupModelConfig:
 
         mock_model_cfg = self._make_model_cfg_mock()
         mock_provider = MagicMock()
-        mock_provider.to_megatron_provider.return_value = mock_model_cfg
+        mock_provider.get_model_config.return_value = mock_model_cfg
 
         if fmt == "megatron_bridge":
-            (tmp_path / "run_config.yaml").touch()
+            (tmp_path / "run_config.yaml").write_text(
+                "model: {_builder_: test.Builder}\n"
+            )
             pretrained_ckpt = {"format": "megatron_bridge", "path": str(tmp_path)}
             pretrained_path = str(tmp_path)
         else:
@@ -4427,7 +4376,7 @@ class TestSetupModelConfig:
 
     def test_model_overrides_are_finalized_and_serialized(self, tmp_path, request):
         """The reconstructed provider is the finalized, serializable config."""
-        from megatron.bridge.training.config import ConfigContainer
+        from megatron.training.config import PretrainConfigContainer
 
         from nemo_rl.models.megatron.setup import setup_model_config
 
@@ -4435,7 +4384,9 @@ class TestSetupModelConfig:
 
         iteration_dir = tmp_path / "iter_0000000"
         iteration_dir.mkdir()
-        (iteration_dir / "run_config.yaml").touch()
+        (iteration_dir / "run_config.yaml").write_text(
+            "model: {_builder_: test.Builder}\n"
+        )
         model_cfg = _SerializableModelConfig()
         config = {
             "pretrained_checkpoint": None,
@@ -4461,7 +4412,7 @@ class TestSetupModelConfig:
             )
 
         container_model_cfg = mocks["_create_megatron_config"].call_args.args[0]
-        serialized_model_cfg = ConfigContainer._convert_value_to_dict(
+        serialized_model_cfg = PretrainConfigContainer._convert_value_to_dict(
             container_model_cfg
         )
 
@@ -4485,7 +4436,7 @@ class TestSetupModelConfig:
         self._apply_patches(request)
 
         mock_provider = MagicMock()
-        mock_provider.to_megatron_provider.return_value = self._make_model_cfg_mock()
+        mock_provider.get_model_config.return_value = self._make_model_cfg_mock()
 
         config = {
             "pretrained_checkpoint": {"format": "megatron_lm", "path": "/ckpt"},
@@ -4514,7 +4465,7 @@ class TestSetupModelConfig:
         self._apply_patches(request)
 
         # Create a minimal run_config.yaml so the filesystem check passes.
-        (tmp_path / "run_config.yaml").touch()
+        (tmp_path / "run_config.yaml").write_text("model: {_builder_: test.Builder}\n")
 
         config = {
             "pretrained_checkpoint": {
@@ -4556,7 +4507,7 @@ class TestSetupModelConfig:
 
         self._apply_patches(request)
 
-        (tmp_path / "run_config.yaml").touch()
+        (tmp_path / "run_config.yaml").write_text("model: {_builder_: test.Builder}\n")
 
         config = {
             "pretrained_checkpoint": {
@@ -4595,7 +4546,9 @@ class TestSetupModelConfig:
 
         iteration_dir = tmp_path / "iter_0000000"
         iteration_dir.mkdir()
-        (iteration_dir / "run_config.yaml").touch()
+        (iteration_dir / "run_config.yaml").write_text(
+            "model: {_builder_: test.Builder}\n"
+        )
         mock_model_cfg = self._make_model_cfg_mock()
 
         config = {
@@ -4743,12 +4696,12 @@ class TestSetupModelAndOptimizer:
     """Tests for setup_model_and_optimizer function."""
 
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
-    @patch("nemo_rl.models.megatron.setup.GlobalState")
+    @patch("nemo_rl.models.megatron.setup.MegatronWorkerState")
     @patch("nemo_rl.models.megatron.setup.initialize_megatron")
+    @patch("nemo_rl.models.megatron.setup.set_run_config")
     @patch("nemo_rl.models.megatron.setup.set_jit_fusion_options")
-    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
     @patch("nemo_rl.models.megatron.setup.build_tokenizer")
-    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.build_model")
     @patch("nemo_rl.models.megatron.setup.setup_optimizer")
     @patch("nemo_rl.models.megatron.setup.checkpoint_exists")
     @patch("nemo_rl.models.megatron.setup.MoEFloat16Module")
@@ -4765,8 +4718,8 @@ class TestSetupModelAndOptimizer:
         mock_setup_optimizer,
         mock_get_model,
         mock_build_tokenizer,
-        mock_init_ckpt_context,
         mock_set_jit,
+        mock_set_run_config,
         mock_init_megatron,
         mock_global_state,
         mock_pg_collection,
@@ -4777,7 +4730,7 @@ class TestSetupModelAndOptimizer:
         # Setup mocks
         mock_state = MagicMock()
         mock_state.start_time = 0.0
-        mock_global_state.return_value = mock_state
+        mock_global_state.from_initialized_runtime.return_value = mock_state
 
         mock_megatron_cfg = MagicMock()
         mock_megatron_cfg.ft = None
@@ -4806,9 +4759,10 @@ class TestSetupModelAndOptimizer:
         mock_checkpoint_exists.return_value = False
 
         policy_cfg = {
+            "max_total_sequence_length": 128,
             "megatron_cfg": {
                 "freeze_moe_router": True,  # Enable MoE router freezing
-            }
+            },
         }
 
         result = setup_model_and_optimizer(
@@ -4830,16 +4784,13 @@ class TestSetupModelAndOptimizer:
 class TestSetupReferenceModelState:
     """Tests for setup_reference_model_state function."""
 
-    @pytest.mark.parametrize("peft_enabled", [False, True])
-    @patch("nemo_rl.models.megatron.setup._create_peft_pre_wrap_hook")
+    @pytest.mark.parametrize("peft_enabled", [False])
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
-    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
-    @patch("nemo_rl.models.megatron.setup.GlobalState")
-    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.MegatronWorkerState")
+    @patch("nemo_rl.models.megatron.setup.build_model")
     @patch("nemo_rl.models.megatron.setup.checkpoint_exists")
     @patch("nemo_rl.models.megatron.setup.clear_global_router_replay_instances")
-    @patch("nemo_rl.models.megatron.setup.load_checkpoint")
-    @patch("nemo_rl.models.megatron.setup.HAVE_FSDP2", False)
+    @patch("nemo_rl.models.megatron.setup.load_worker_checkpoint")
     def test_setup_reference_model(
         self,
         mock_load_checkpoint,
@@ -4847,13 +4798,14 @@ class TestSetupReferenceModelState:
         mock_checkpoint_exists,
         mock_get_model,
         mock_global_state,
-        mock_init_ckpt_context,
         mock_pg_collection,
-        mock_create_peft_pre_wrap_hook: MagicMock,
         peft_enabled: bool,
         capsys,
     ):
         """Test setup_reference_model_state when checkpoint exists."""
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        from megatron.training.models.gpt import GPTModelConfig
+
         from nemo_rl.models.megatron.setup import setup_reference_model_state
 
         # Setup mocks
@@ -4862,6 +4814,16 @@ class TestSetupReferenceModelState:
 
         mock_megatron_cfg = MagicMock()
         mock_megatron_cfg.dist.use_torch_fsdp2 = False
+        mock_megatron_cfg.model = GPTModelConfig(
+            transformer=TransformerConfig(
+                num_layers=1,
+                hidden_size=8,
+                num_attention_heads=2,
+                use_cpu_initialization=True,
+            ),
+            vocab_size=16,
+            seq_length=8,
+        )
 
         # Create mock model with state dict
         mock_model = MagicMock()
@@ -4929,16 +4891,14 @@ class TestSetupReferenceModelState:
         mock_clear_global_router_replay_instances.assert_called_once()
 
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
-    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
-    @patch("nemo_rl.models.megatron.setup.GlobalState")
-    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.MegatronWorkerState")
+    @patch("nemo_rl.models.megatron.setup.build_model")
     @patch("nemo_rl.models.megatron.setup.clear_global_router_replay_instances")
     def test_setup_reference_model_clears_router_replay_on_get_model_error(
         self,
         mock_clear_global_router_replay_instances,
         mock_get_model,
         mock_global_state,
-        mock_init_ckpt_context,
         mock_pg_collection,
     ):
         """Test setup_reference_model_state cleans the temporary RouterReplay registry on setup errors."""
@@ -4969,13 +4929,11 @@ class TestFinalizeMegatronSetup:
     """Tests for finalize_megatron_setup function."""
 
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
-    @patch("nemo_rl.models.megatron.setup._update_model_config_funcs")
+    @patch("nemo_rl.models.megatron.setup.configure_model_gradients")
     @patch("nemo_rl.models.megatron.setup.build_tokenizer")
     @patch("nemo_rl.models.megatron.setup.AutoBridge")
-    @patch("nemo_rl.models.megatron.setup.get_model_config")
     def test_basic_finalize_setup(
         self,
-        mock_get_model_config,
         mock_auto_bridge,
         mock_build_tokenizer,
         mock_update_model_config,
@@ -4990,7 +4948,6 @@ class TestFinalizeMegatronSetup:
 
         mock_model = MagicMock()
         runtime_model_config = MagicMock()
-        mock_get_model_config.return_value = runtime_model_config
         mock_optimizer = MagicMock()
 
         mock_worker_sharding = MagicMock()
@@ -5032,8 +4989,7 @@ class TestFinalizeMegatronSetup:
 
         # Verify function calls
         mock_update_model_config.assert_called_once()
-        mock_get_model_config.assert_called_once_with(mock_model)
-        assert mock_update_model_config.call_args.args[1] is runtime_model_config
+        assert mock_update_model_config.call_args.args[1] is mock_megatron_cfg
         mock_build_tokenizer.assert_called_once()
         mock_auto_bridge.from_hf_pretrained.assert_called_once_with(
             "test-model", trust_remote_code=True
@@ -5691,727 +5647,6 @@ class TestForceSyncModelFromOptimizerFp32:
         setup_mod._force_sync_model_from_optimizer_fp32(plain_opt)
 
         model_chunk.start_param_sync.assert_not_called()
-
-
-@pytest.mark.mcore
-class TestPeftWarmStart:
-    """Tests for the megatron_cfg.peft.restore_from warm-start path."""
-
-    @staticmethod
-    def _peft_cfg(**overrides):
-        """A complete megatron_cfg.peft config for an enabled LoRA run."""
-        cfg = {
-            "enabled": True,
-            "target_modules": ["linear_qkv"],
-            "exclude_modules": [],
-            "dim": 8,
-            "alpha": 32,
-            "dropout": 0.0,
-            "dropout_position": "pre",
-            "lora_A_init_method": "xavier",
-            "lora_B_init_method": "zero",
-            "a2a_experimental": False,
-            "lora_dtype": None,
-        }
-        cfg.update(overrides)
-        return cfg
-
-    def _make_donor_iter_dir(self, tmp_path, peft_section=None):
-        """Create a donor iteration directory with a run_config.yaml."""
-        iter_dir = tmp_path / "donor" / "iter_0000005"
-        iter_dir.mkdir(parents=True)
-        run_config = {"peft": peft_section} if peft_section is not None else {}
-        with open(iter_dir / "run_config.yaml", "w") as f:
-            yaml.dump(run_config, f)
-        return iter_dir
-
-    @pytest.mark.parametrize("key", ["target_modules", "exclude_modules"])
-    def test_null_module_list_matches_empty(self, tmp_path, key):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        donor = self._peft_cfg(**{key: None})
-        iter_dir = self._make_donor_iter_dir(tmp_path, donor)
-        _validate_peft_restore_config(str(iter_dir), self._peft_cfg(**{key: []}))
-
-    def test_moe_layout_uses_bridge_defaults(self, tmp_path):
-        import nemo_rl.models.megatron.setup as setup_mod
-
-        @dataclass
-        class UpdatedLoRA(setup_mod.LoRA):
-            normalize_moe_lora: bool = True
-
-        iter_dir = self._make_donor_iter_dir(
-            tmp_path, self._peft_cfg(normalize_moe_lora=True)
-        )
-        with patch.object(setup_mod, "LoRA", UpdatedLoRA):
-            setup_mod._validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_resolve_iter_dir_directly(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _resolve_peft_restore_dir
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, {"dim": 8, "alpha": 32})
-        assert _resolve_peft_restore_dir(str(iter_dir)) == str(iter_dir)
-
-    def test_resolve_root_with_tracker_file(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _resolve_peft_restore_dir
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, {"dim": 8, "alpha": 32})
-        with open(tmp_path / "donor" / "latest_checkpointed_iteration.txt", "w") as f:
-            f.write("5")
-        assert _resolve_peft_restore_dir(str(tmp_path / "donor")) == str(iter_dir)
-
-    def test_resolve_root_with_iter_subdirs_fallback(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _resolve_peft_restore_dir
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, {"dim": 8, "alpha": 32})
-        # No tracker file: falls back to scanning iter_* subdirectories.
-        assert _resolve_peft_restore_dir(str(tmp_path / "donor")) == str(iter_dir)
-
-    def test_resolve_missing_path_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _resolve_peft_restore_dir
-
-        with pytest.raises(FileNotFoundError, match="does not exist"):
-            _resolve_peft_restore_dir(str(tmp_path / "nonexistent"))
-
-    def test_resolve_root_without_iterations_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _resolve_peft_restore_dir
-
-        empty_root = tmp_path / "donor"
-        empty_root.mkdir()
-        with pytest.raises(FileNotFoundError, match="iter_"):
-            _resolve_peft_restore_dir(str(empty_root))
-
-    def test_resolve_iter_dir_missing_run_config_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _resolve_peft_restore_dir
-
-        iter_dir = tmp_path / "donor" / "iter_0000005"
-        iter_dir.mkdir(parents=True)
-        with pytest.raises(FileNotFoundError, match="run_config.yaml"):
-            _resolve_peft_restore_dir(str(tmp_path / "donor"))
-
-    def test_validate_config_match_passes(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, self._peft_cfg())
-        _validate_peft_restore_config(
-            str(iter_dir), self._peft_cfg()
-        )  # should not raise
-
-    def test_validate_config_dim_mismatch_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, self._peft_cfg(dim=16))
-        with pytest.raises(ValueError, match="dim"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_alpha_mismatch_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, self._peft_cfg(alpha=64))
-        with pytest.raises(ValueError, match="alpha"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_missing_peft_section_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, peft_section=None)
-        with pytest.raises(ValueError, match="no 'peft' section"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_missing_dim_key_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        donor_section = self._peft_cfg()
-        del donor_section["dim"]
-        iter_dir = self._make_donor_iter_dir(tmp_path, donor_section)
-        with pytest.raises(ValueError, match="'dim'"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_target_modules_mismatch_raises(self, tmp_path):
-        """A superset donor must fail closed, not load silently.
-
-        The adapter-only distributed load discards unrequested donor keys
-        without any diagnostics (DCP ASSUME_OK_UNEXPECTED skips the mismatch
-        check), so this comparison is the only thing standing between a
-        superset donor and a partial warm start.
-        """
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(
-            tmp_path,
-            self._peft_cfg(
-                target_modules=[
-                    "linear_qkv",
-                    "linear_proj",
-                    "linear_fc1",
-                    "linear_fc2",
-                ]
-            ),
-        )
-        with pytest.raises(ValueError, match="target_modules"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_exclude_modules_mismatch_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(
-            tmp_path, self._peft_cfg(exclude_modules=["lm_head"])
-        )
-        with pytest.raises(ValueError, match="exclude_modules"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_missing_target_modules_key_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        donor_section = self._peft_cfg()
-        del donor_section["target_modules"]
-        iter_dir = self._make_donor_iter_dir(tmp_path, donor_section)
-        with pytest.raises(ValueError, match="'target_modules'"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_module_order_does_not_matter(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(
-            tmp_path, self._peft_cfg(target_modules=["linear_qkv", "linear_proj"])
-        )
-        _validate_peft_restore_config(
-            str(iter_dir),
-            self._peft_cfg(target_modules=["linear_proj", "linear_qkv"]),
-        )  # should not raise
-
-    def test_validate_config_moe_shaping_mismatch_raises(self, tmp_path):
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        donor_section = self._peft_cfg()
-        donor_section["normalize_moe_lora"] = True  # run uses the default False
-        iter_dir = self._make_donor_iter_dir(tmp_path, donor_section)
-        with pytest.raises(ValueError, match="normalize_moe_lora"):
-            _validate_peft_restore_config(str(iter_dir), self._peft_cfg())
-
-    def test_validate_config_absent_moe_shaping_keys_pass(self, tmp_path):
-        """Donors saved before these bridge fields existed are not blocked."""
-        from nemo_rl.models.megatron.setup import _validate_peft_restore_config
-
-        iter_dir = self._make_donor_iter_dir(tmp_path, self._peft_cfg())
-        _validate_peft_restore_config(
-            str(iter_dir), self._peft_cfg()
-        )  # should not raise
-
-    def test_warm_start_hook_loads_adapter_only_and_restores_cfg(self, tmp_path):
-        from megatron.core.rerun_state_machine import RerunMode
-
-        from nemo_rl.models.megatron.setup import _create_peft_warm_start_hook
-
-        ckpt_cfg = SimpleNamespace(
-            load="/runs/current/policy/weights",
-            finetune=True,  # left over from the PEFT base-weights hook
-            load_optim=True,
-            load_rng=True,
-        )
-        # GlobalState.cfg's setter installs a signal handler based on
-        # cfg.train, so the namespace needs a train section too.
-        megatron_cfg = SimpleNamespace(
-            checkpoint=ckpt_cfg,
-            train=SimpleNamespace(exit_signal_handler=False),
-        )
-
-        from megatron.bridge.training.state import GlobalState
-
-        state = GlobalState()
-        # In production state.cfg IS megatron_cfg (setup.py assigns it), and
-        # _load_checkpoint_from_path reads its config off state.cfg.
-        state.cfg = megatron_cfg
-        state.train_state.step = 123
-        state.train_state.consumed_train_samples = 456
-
-        class FakeRerunStateMachine:
-            def __init__(self):
-                self.mode = RerunMode.VALIDATE_RESULTS
-
-            def get_mode(self):
-                return self.mode
-
-            def set_mode(self, mode):
-                self.mode = mode
-
-        rerun_state_machine = FakeRerunStateMachine()
-
-        captured = {}
-
-        def fake_load(**kwargs):
-            # Capture the checkpoint config as seen mid-load.
-            captured["load"] = ckpt_cfg.load
-            captured["finetune"] = ckpt_cfg.finetune
-            captured["load_optim"] = ckpt_cfg.load_optim
-            captured["load_rng"] = ckpt_cfg.load_rng
-            # The loader reads its config off state.cfg: assert the mutation
-            # is visible there, not just on the local SimpleNamespace.
-            captured["state_cfg_finetune"] = kwargs["state"].cfg.checkpoint.finetune
-            captured["load_dir"] = kwargs["load_dir"]
-            captured["optimizer"] = kwargs["optimizer"]
-            captured["opt_param_scheduler"] = kwargs["opt_param_scheduler"]
-            captured["skip_load_to_model_and_opt"] = kwargs[
-                "skip_load_to_model_and_opt"
-            ]
-            captured["ignore_ckpt_step"] = kwargs["ignore_ckpt_step"]
-            captured["checkpointing_context"] = kwargs["checkpointing_context"]
-            captured["rerun_mode"] = rerun_state_machine.get_mode()
-            return 0, 0
-
-        model = [MagicMock()]
-        with (
-            patch(
-                "nemo_rl.models.megatron.setup._load_checkpoint_from_path",
-                autospec=True,
-                side_effect=fake_load,
-            ),
-            patch(
-                "nemo_rl.models.megatron.setup.update_num_microbatches"
-            ) as mock_update_microbatches,
-            patch(
-                "nemo_rl.models.megatron.setup.get_rerun_state_machine",
-                return_value=rerun_state_machine,
-            ),
-        ):
-            hook = _create_peft_warm_start_hook(
-                megatron_cfg, state, "/donor/iter_0000005"
-            )
-            result = hook(model)
-
-        assert result is model
-        # The load was routed through the PEFT-resume path: checkpoint.load
-        # pointed at the donor with finetune=False (adapter-only, non-strict
-        # load) but optimizer/RNG state disabled.
-        assert captured["load_dir"] == "/donor/iter_0000005"
-        assert captured["load"] == "/donor/iter_0000005"
-        assert captured["finetune"] is False
-        assert captured["state_cfg_finetune"] is False
-        assert captured["load_optim"] is False
-        assert captured["load_rng"] is False
-        assert captured["optimizer"] is None
-        assert captured["opt_param_scheduler"] is None
-        assert captured["skip_load_to_model_and_opt"] is False
-        assert captured["ignore_ckpt_step"] is True
-        # An empty context isolates the donor load from the run's own
-        # dataloader-state directory.
-        assert captured["checkpointing_context"] == {}
-        assert captured["rerun_mode"] is RerunMode.DISABLED
-        # Config restored after the load.
-        assert ckpt_cfg.load == "/runs/current/policy/weights"
-        assert ckpt_cfg.finetune is True
-        assert ckpt_cfg.load_optim is True
-        assert ckpt_cfg.load_rng is True
-        assert rerun_state_machine.get_mode() is RerunMode.VALIDATE_RESULTS
-        # Train state reset so the run starts at step 0.
-        assert state.train_state.step == 0
-        assert state.train_state.consumed_train_samples == 0
-        mock_update_microbatches.assert_called_once_with(
-            consumed_samples=0, verbose=False
-        )
-
-    def test_warm_start_hook_restores_cfg_on_load_failure(self):
-        from megatron.core.rerun_state_machine import RerunMode
-
-        from nemo_rl.models.megatron.setup import _create_peft_warm_start_hook
-
-        ckpt_cfg = SimpleNamespace(
-            load="/runs/current/policy/weights",
-            finetune=True,
-            load_optim=True,
-            load_rng=True,
-        )
-        megatron_cfg = SimpleNamespace(checkpoint=ckpt_cfg)
-
-        from megatron.bridge.training.state import GlobalState
-
-        state = GlobalState()
-        rerun_state_machine = MagicMock()
-        rerun_state_machine.get_mode.return_value = RerunMode.VALIDATE_RESULTS
-
-        with (
-            patch(
-                "nemo_rl.models.megatron.setup._load_checkpoint_from_path",
-                side_effect=RuntimeError("boom"),
-            ),
-            patch("nemo_rl.models.megatron.setup.update_num_microbatches"),
-            patch(
-                "nemo_rl.models.megatron.setup.get_rerun_state_machine",
-                return_value=rerun_state_machine,
-            ),
-        ):
-            hook = _create_peft_warm_start_hook(
-                megatron_cfg, state, "/donor/iter_0000005"
-            )
-            with pytest.raises(RuntimeError, match="boom"):
-                hook([MagicMock()])
-
-        # Even on failure the run's own checkpoint config is restored.
-        assert ckpt_cfg.load == "/runs/current/policy/weights"
-        assert ckpt_cfg.finetune is True
-        assert ckpt_cfg.load_optim is True
-        assert ckpt_cfg.load_rng is True
-        assert rerun_state_machine.set_mode.call_args_list == [
-            call(RerunMode.DISABLED),
-            call(RerunMode.VALIDATE_RESULTS),
-        ]
-
-    def test_restore_from_without_peft_enabled_raises(self):
-        """restore_from with PEFT disabled must fail loudly, not silently no-op."""
-        import nemo_rl.models.megatron.setup as setup_mod
-
-        mock_state = MagicMock()
-        mock_state.start_time = 0.0
-
-        megatron_cfg = MagicMock()
-        megatron_cfg.ft = None
-        megatron_cfg.model.vocab_size = 32000
-        megatron_cfg.model.make_vocab_size_divisible_by = 128
-        megatron_cfg.model.tensor_model_parallel_size = 1
-
-        policy_cfg = {
-            "megatron_cfg": {
-                "peft": {"enabled": False, "restore_from": "/donor"},
-            }
-        }
-
-        with (
-            patch.object(setup_mod, "GlobalState", return_value=mock_state),
-            patch.object(setup_mod, "_patch_bridge_signal_handler_for_worker_threads"),
-            patch.object(setup_mod, "initialize_megatron"),
-            patch.object(setup_mod, "set_jit_fusion_options"),
-            patch.object(setup_mod, "init_checkpointing_context"),
-            patch.object(setup_mod, "build_tokenizer"),
-            patch("torch.distributed.barrier"),
-            patch("torch.distributed.all_reduce"),
-            patch("torch.tensor") as mock_tensor,
-        ):
-            mock_tensor_instance = MagicMock()
-            mock_tensor_instance.item.return_value = 0.0
-            mock_tensor.return_value = mock_tensor_instance
-
-            with pytest.raises(ValueError, match="peft.restore_from is set"):
-                setup_mod.setup_model_and_optimizer(
-                    policy_cfg=policy_cfg,
-                    megatron_cfg=megatron_cfg,
-                )
-
-    def test_bridge_peft_resume_filters_adapters_and_loads_non_strict(self):
-        """Exercise both Bridge behaviors required by the warm-start hook."""
-        checkpointing = pytest.importorskip(
-            "megatron.bridge.training.checkpointing",
-            reason="requires the mcore extra (Megatron-Bridge)",
-        )
-        from megatron.bridge.training.config import OptimizerConfig
-        from megatron.bridge.training.state import TrainState
-
-        load_dir = "/donor/iter_0000005"
-        peft = MagicMock()
-        cfg = SimpleNamespace(
-            peft=peft,
-            checkpoint=SimpleNamespace(
-                load=load_dir,
-                pretrained_checkpoint="/base-model",
-                finetune=False,
-                load_rng=False,
-                load_optim=False,
-                ckpt_format="torch_dist",
-                fully_parallel_save=True,
-                stage_precision_aware_optimizer_state_on_cpu=False,
-                load_main_params_from_ckpt=False,
-            ),
-            model=SimpleNamespace(
-                tensor_model_parallel_size=1,
-                pipeline_model_parallel_size=1,
-                fp16=False,
-                bf16=False,
-            ),
-            optimizer=OptimizerConfig(use_distributed_optimizer=False),
-            rng=SimpleNamespace(data_parallel_random_init=False),
-            ddp=SimpleNamespace(
-                use_megatron_fsdp=False,
-                fp8_param_gather=False,
-                fp4_param_gather=False,
-            ),
-        )
-        state = SimpleNamespace(
-            cfg=cfg,
-            train_state=TrainState(),
-            wandb_logger=None,
-            mlflow_logger=None,
-            comet_logger=None,
-        )
-        model = [MagicMock()]
-        pg_collection = MagicMock()
-        pg_collection.tp.rank.return_value = 0
-        pg_collection.tp.size.return_value = 1
-        pg_collection.pp.rank.return_value = 0
-        pg_collection.pp.size.return_value = 1
-        pg_collection.dp_cp = MagicMock()
-
-        full_state_dict = {
-            "model": {
-                "decoder.layers.0.linear.weight": torch.ones(2, 2),
-                "decoder.layers.0.linear.adapter.lora_A": torch.ones(1, 2),
-            },
-            "checkpoint_version": 3.0,
-        }
-        filtered_state_dict = {
-            "model": {
-                "decoder.layers.0.linear.adapter.lora_A": torch.ones(1, 2),
-            },
-            "checkpoint_version": 3.0,
-        }
-
-        def fake_load_base(*args, rank0, **kwargs):
-            loaded = (
-                {"checkpoint_version": 3.0} if rank0 else kwargs["sharded_state_dict"]
-            )
-            return loaded, load_dir, False, None
-
-        run_config = {
-            "model": {
-                "tensor_model_parallel_size": 1,
-                "pipeline_model_parallel_size": 1,
-            },
-            "checkpoint": {
-                "save_rng": False,
-                "save_optim": False,
-                "fully_parallel_save": True,
-            },
-        }
-
-        with (
-            patch.object(
-                checkpointing,
-                "_load_base_checkpoint",
-                side_effect=fake_load_base,
-            ),
-            patch.object(
-                checkpointing,
-                "generate_state_dict",
-                return_value=full_state_dict,
-            ),
-            patch.object(
-                checkpointing,
-                "apply_peft_adapter_filter_to_state_dict",
-                return_value=filtered_state_dict,
-            ) as mock_filter,
-            patch.object(
-                checkpointing.dist_checkpointing,
-                "load_content_metadata",
-                return_value={},
-            ),
-            patch.object(checkpointing, "read_run_config", return_value=run_config),
-            patch.object(checkpointing, "file_exists", return_value=True),
-            patch.object(checkpointing, "read_train_state", return_value=TrainState()),
-            patch.object(checkpointing, "update_num_microbatches"),
-            patch.object(checkpointing, "set_checkpoint_version"),
-            patch.object(checkpointing, "get_checkpoint_version", return_value=3.0),
-            patch.object(
-                checkpointing,
-                "_get_model_glu_interleave_sizes",
-                return_value=(None, None),
-            ),
-            patch.object(checkpointing, "_load_model_state_dict") as mock_model_load,
-            patch.object(checkpointing, "is_hf_checkpoint_dir", return_value=False),
-            patch.object(checkpointing, "unwrap_model", return_value=model),
-            patch.object(checkpointing.wandb_utils, "on_load_checkpoint_success"),
-            patch.object(checkpointing.mlflow_utils, "on_load_checkpoint_success"),
-            patch.object(checkpointing.comet_utils, "on_load_checkpoint_success"),
-            patch("torch.distributed.is_initialized", return_value=False),
-            patch("torch.cuda.empty_cache"),
-        ):
-            checkpointing._load_checkpoint_from_path(
-                load_dir=load_dir,
-                state=state,
-                model=model,
-                optimizer=None,
-                opt_param_scheduler=None,
-                strict=True,
-                checkpointing_context={},
-                skip_load_to_model_and_opt=False,
-                ignore_ckpt_step=True,
-                pg_collection=pg_collection,
-            )
-
-        mock_filter.assert_called_once_with(full_state_dict, peft)
-        mock_model_load.assert_called_once_with(
-            model[0], filtered_state_dict["model"], False
-        )
-
-    def _run_policy_setup(
-        self, tmp_path, *, resume_exists, share_expert_adapters: bool | None = None
-    ):
-        """Run setup_model_and_optimizer with PEFT warm start configured.
-
-        Returns the warm-start hook factory mock and the actual pre-wrap hooks
-        passed to get_model, so callers can check presence and ordering.
-        """
-        import nemo_rl.models.megatron.setup as setup_mod
-
-        peft_cfg = self._peft_cfg()
-        if share_expert_adapters is not None:
-            peft_cfg["share_expert_adapters"] = share_expert_adapters
-        donor_iter_dir = self._make_donor_iter_dir(tmp_path, peft_cfg)
-
-        mock_state = MagicMock()
-        mock_state.start_time = 0.0
-
-        megatron_cfg = MagicMock()
-        megatron_cfg.ft = None
-        megatron_cfg.model.vocab_size = 32000
-        megatron_cfg.model.make_vocab_size_divisible_by = 128
-        megatron_cfg.model.tensor_model_parallel_size = 1
-        megatron_cfg.ddp.overlap_param_gather = False
-        megatron_cfg.checkpoint.load = (
-            "/runs/current/policy/weights" if resume_exists else None
-        )
-        megatron_cfg.checkpoint.pretrained_checkpoint = None
-
-        policy_cfg = {
-            "megatron_cfg": {
-                "freeze_moe_router": False,
-                "peft": {
-                    **peft_cfg,
-                    "restore_from": str(donor_iter_dir),
-                },
-            }
-        }
-
-        mock_model_chunk = MagicMock()
-        mock_optimizer = MagicMock()
-        mock_scheduler = MagicMock()
-        mock_tensor_instance = MagicMock()
-        mock_tensor_instance.item.return_value = 0.0
-
-        with (
-            patch.object(setup_mod, "GlobalState", return_value=mock_state),
-            patch.object(setup_mod, "_patch_bridge_signal_handler_for_worker_threads"),
-            patch.object(setup_mod, "ProcessGroupCollection"),
-            patch.object(setup_mod, "initialize_megatron"),
-            patch.object(setup_mod, "set_jit_fusion_options"),
-            patch.object(setup_mod, "init_checkpointing_context"),
-            patch.object(setup_mod, "build_tokenizer"),
-            patch.object(
-                setup_mod, "get_model", return_value=[mock_model_chunk]
-            ) as mock_get_model,
-            patch.object(
-                setup_mod,
-                "setup_optimizer",
-                return_value=(mock_optimizer, mock_scheduler),
-            ),
-            patch.object(
-                setup_mod,
-                "_create_peft_pre_wrap_hook",
-                return_value=lambda model: model,
-            ),
-            patch.object(setup_mod, "_create_peft_warm_start_hook") as mock_hook,
-            patch.object(setup_mod, "checkpoint_exists", return_value=resume_exists),
-            patch.object(setup_mod, "load_checkpoint"),
-            patch.object(setup_mod, "get_attached_draft_model", return_value=None),
-            patch("torch.distributed.barrier"),
-            patch("torch.distributed.all_reduce"),
-            patch("torch.tensor", return_value=mock_tensor_instance),
-        ):
-            setup_mod.setup_model_and_optimizer(
-                policy_cfg=policy_cfg,
-                megatron_cfg=megatron_cfg,
-            )
-        return (
-            mock_hook,
-            mock_get_model.call_args.kwargs["pre_wrap_hook"],
-            megatron_cfg.peft,
-        )
-
-    def test_policy_warm_start_hook_appended_on_fresh_run(self, tmp_path):
-        """No resume checkpoint -> the policy warm-start hook is composed."""
-        mock_hook, hooks, _ = self._run_policy_setup(tmp_path, resume_exists=False)
-        mock_hook.assert_called_once()
-        peft_index = next(
-            i
-            for i, hook in enumerate(hooks)
-            if hook is not mock_hook.return_value
-            and hook.__name__ == "composed_peft_hook"
-        )
-        assert hooks[peft_index + 1] is mock_hook.return_value
-
-    def test_policy_warm_start_hook_skipped_on_resume(self, tmp_path):
-        """Resume checkpoint already carries this run's adapters -> no hook."""
-        mock_hook, hooks, _ = self._run_policy_setup(tmp_path, resume_exists=True)
-        mock_hook.assert_not_called()
-        assert mock_hook.return_value not in hooks
-
-    def test_policy_forwards_share_expert_adapters(self, tmp_path):
-        _, _, peft = self._run_policy_setup(
-            tmp_path,
-            resume_exists=False,
-            share_expert_adapters=False,
-        )
-        assert peft.share_expert_adapters is False
-
-    def test_policy_preserves_bridge_default_when_option_is_omitted(self, tmp_path):
-        _, _, peft = self._run_policy_setup(tmp_path, resume_exists=False)
-        assert peft.share_expert_adapters is True
-
-    def test_reference_warm_start_hook_appended_unconditionally(self, tmp_path):
-        """The reference model warm-starts even when the policy resumes.
-
-        This asymmetry is the KL-anchoring story: on a resume the policy's
-        adapters come from the resume checkpoint, but the reference must stay
-        anchored to the initial (donor warm-started) policy. A regression that
-        drops the reference hook produces a silently wrong KL anchor rather
-        than a crash.
-        """
-        import nemo_rl.models.megatron.setup as setup_mod
-
-        peft_cfg = self._peft_cfg(share_expert_adapters=False)
-        donor_iter_dir = self._make_donor_iter_dir(tmp_path, peft_cfg)
-
-        megatron_cfg = MagicMock()
-        megatron_cfg.dist.use_torch_fsdp2 = False
-
-        mock_model = MagicMock()
-        mock_model.state_dict.return_value = {
-            "layer1.weight": torch.tensor([1.0, 2.0]),
-        }
-
-        config = {
-            "megatron_cfg": {
-                "freeze_moe_router": False,
-                "peft": {
-                    **peft_cfg,
-                    "restore_from": str(donor_iter_dir),
-                },
-            }
-        }
-
-        with (
-            patch.object(setup_mod, "ProcessGroupCollection"),
-            patch.object(setup_mod, "init_checkpointing_context"),
-            patch.object(setup_mod, "GlobalState", return_value=MagicMock()),
-            patch.object(setup_mod, "get_model", return_value=[mock_model]),
-            patch.object(setup_mod, "checkpoint_exists", return_value=False),
-            patch.object(setup_mod, "clear_global_router_replay_instances"),
-            patch.object(setup_mod, "load_checkpoint"),
-            patch.object(
-                setup_mod,
-                "_create_peft_pre_wrap_hook",
-                return_value=lambda model: model,
-            ),
-            patch.object(setup_mod, "_create_peft_warm_start_hook") as mock_hook,
-            patch.object(setup_mod, "HAVE_FSDP2", False),
-        ):
-            setup_mod.setup_reference_model_state(
-                config=config,
-                megatron_cfg=megatron_cfg,
-                pretrained_path="/path/to/pretrained",
-            )
-
-        mock_hook.assert_called_once()
-        # The hook receives the resolved donor iteration directory.
-        assert mock_hook.call_args.args[2] == str(donor_iter_dir)
-        assert mock_hook.call_args.args[0].peft.share_expert_adapters is False
 
 
 @pytest.mark.mcore

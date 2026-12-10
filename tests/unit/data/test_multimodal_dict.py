@@ -425,8 +425,8 @@ def test_packedtensor_pads_mixed_dynamic_resolution_images():
 @pytest.mark.mcore
 def test_dynamic_resolution_padding_is_cropped_before_radio_patchification():
     """Batch-shape padding must not become RADIO image content."""
-    from megatron.bridge.models.nemotron_omni.modeling_nemotron_omni import (
-        NemotronOmniModel,
+    from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.modeling.modeling_super_vl import (
+        Nemotron35SuperVLModel,
     )
 
     generator = torch.Generator().manual_seed(2026)
@@ -447,19 +447,19 @@ def test_dynamic_resolution_padding_is_cropped_before_radio_patchification():
         patch_dim = 16
 
     patchifier = _Patchifier()
-    packed_patches = NemotronOmniModel._patchify_dynamic_images(
+    packed_patches = Nemotron35SuperVLModel._patchify_dynamic_images(
         patchifier,
         padded,
         imgs_sizes,
     )
     expected_patches = torch.cat(
         [
-            NemotronOmniModel._patchify_dynamic_images(
+            Nemotron35SuperVLModel._patchify_dynamic_images(
                 patchifier,
                 small,
                 imgs_sizes[:1],
             ),
-            NemotronOmniModel._patchify_dynamic_images(
+            Nemotron35SuperVLModel._patchify_dynamic_images(
                 patchifier,
                 large,
                 imgs_sizes[1:],
@@ -474,8 +474,8 @@ def test_dynamic_resolution_padding_is_cropped_before_radio_patchification():
 @pytest.mark.mcore
 def test_captured_media_pack_images_matches_bridge_patchify():
     """The vLLM-side copy of Bridge's patchify must stay bit-exact with Bridge."""
-    from megatron.bridge.models.nemotron_omni.modeling_nemotron_omni import (
-        NemotronOmniModel,
+    from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.modeling.modeling_super_vl import (
+        Nemotron35SuperVLModel,
     )
 
     from nemo_rl.data.captured_media import pack_images
@@ -488,7 +488,7 @@ def test_captured_media_pack_images_matches_bridge_patchify():
     sizes = torch.tensor([[32, 48], [64, 16]], dtype=torch.int32)
     torch.testing.assert_close(
         pack_images(pixels, sizes, patch_size=16),
-        NemotronOmniModel._patchify_dynamic_images(_Patchifier(), pixels, sizes),
+        Nemotron35SuperVLModel._patchify_dynamic_images(_Patchifier(), pixels, sizes),
         rtol=0,
         atol=0,
     )

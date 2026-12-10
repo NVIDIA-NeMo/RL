@@ -192,7 +192,7 @@ export CONTAINER
 
 # ---- Container mounts ----
 BASE_MOUNTS="${SNAPSHOT_DIR}:${SNAPSHOT_DIR}"
-BASE_MOUNTS+=",${CODE_DIR}/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM:${SNAPSHOT_DIR}/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
+BASE_MOUNTS+=",${CODE_DIR}/3rdparty/Megatron-LM:${SNAPSHOT_DIR}/3rdparty/Megatron-LM"
 # Mount gym to handle swe venvs
 BASE_MOUNTS+=",${CODE_DIR}/3rdparty/Gym-workspace/Gym:/opt/nemo-rl/3rdparty/Gym-workspace/Gym"
 

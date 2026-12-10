@@ -1,5 +1,7 @@
 # Training Backends
 
+> Migration draft: see [native Megatron-LM migration](../guides/megatron-lm-migration.md) for compatibility limits and validation status.
+
 NeMo RL supports multiple training backends to accommodate different model sizes and hardware configurations.
 
 ## Available Backends
@@ -155,7 +157,7 @@ export HF_HOME="/shared/nfs/huggingface"
 
 ### Force Reconvert
 
-By default, NeMo RL skips the HF → Megatron conversion if a converted checkpoint already exists at the target path. If you need to force a fresh conversion (e.g., after updating megatron-bridge or changing `hf_config_overrides`), set the following option in your config:
+By default, NeMo RL skips the HF → Megatron conversion if a converted checkpoint already exists at the target path. If you need to force a fresh conversion (e.g., after updating Megatron-LM or changing `hf_config_overrides`), set the following option in your config:
 
 ```yaml
 policy:

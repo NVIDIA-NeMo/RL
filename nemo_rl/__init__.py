@@ -44,23 +44,16 @@ logging.getLogger("nemo_rl").setLevel(os.environ.get("NRL_LOG_LEVEL", "INFO").up
 This is a work around to ensure whenever NeMo RL is imported, that we
 add Megatron-LM to the python path. The editable install of megatron-core
 only exposes the packages declared in Megatron-LM's pyproject.toml
-(megatron.core and megatron.training), but megatron.training lazily imports
+(megatron.core, megatron.training, and megatron.bridge), but megatron.training lazily imports
 megatron.{legacy,post_training} in some code paths (e.g., loading old fp16
 checkpoints, detecting modelopt state for quantization-aware flows). Adding
 the whole repo to the path makes megatron.{legacy,inference,post_training,...}
 importable too.
 
 Since users may pip install NeMo RL, this is a convenience so they do not
-have to manually run with PYTHONPATH=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM.
+have to manually run with PYTHONPATH=3rdparty/Megatron-LM.
 """
-megatron_path = (
-    Path(__file__).parent.parent
-    / "3rdparty"
-    / "Megatron-Bridge-workspace"
-    / "Megatron-Bridge"
-    / "3rdparty"
-    / "Megatron-LM"
-)
+megatron_path = Path(__file__).parent.parent / "3rdparty" / "Megatron-LM"
 if megatron_path.exists() and str(megatron_path) not in sys.path:
     sys.path.append(str(megatron_path))
 

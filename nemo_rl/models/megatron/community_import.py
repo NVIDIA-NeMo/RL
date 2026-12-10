@@ -174,7 +174,7 @@ def import_model_from_hf_name(
         megatron_config: Optional megatron config with parallelism settings for distributed megatron model import.
         model_post_wrap_hook: Optional callable invoked on each Megatron model
             chunk after it is built (and before DDP wrapping). Forwarded to
-            ``provide_distributed_model(post_wrap_hook=...)``.
+            the native config’s ``post_wrap_hooks`` list.
         transformer_layer_spec: Optional Megatron ``ModuleSpec`` (or callable
             returning one) overriding the default layer spec selected by the
             model provider.
@@ -189,7 +189,7 @@ def import_model_from_hf_name(
         hf_model_name, trust_remote_code=True, **config_overrides
     )
 
-    model_provider = bridge.to_megatron_provider(load_weights=True)
+    model_provider = bridge.get_model_config()
 
     if megatron_config is not None:
         for key, value in iter_vlm_config_overrides(megatron_config):
@@ -205,20 +205,6 @@ def import_model_from_hf_name(
                     "provider does not support that tower control."
                 )
             setattr(model_provider, key, value)
-
-    # Keep track of defaults so can restore them to the config after loading the model
-    orig_tensor_model_parallel_size = model_provider.tensor_model_parallel_size
-    orig_pipeline_model_parallel_size = model_provider.pipeline_model_parallel_size
-    orig_context_parallel_size = model_provider.context_parallel_size
-    orig_expert_model_parallel_size = model_provider.expert_model_parallel_size
-    orig_expert_tensor_parallel_size = model_provider.expert_tensor_parallel_size
-    orig_num_layers_in_first_pipeline_stage = (
-        model_provider.num_layers_in_first_pipeline_stage
-    )
-    orig_num_layers_in_last_pipeline_stage = (
-        model_provider.num_layers_in_last_pipeline_stage
-    )
-    orig_pipeline_dtype = model_provider.pipeline_dtype
 
     if megatron_config is not None:
         model_provider.tensor_model_parallel_size = megatron_config[
@@ -259,32 +245,11 @@ def import_model_from_hf_name(
             model_provider.mamba_stack_spec = mamba_stack_spec
     model_provider.finalize()
 
-    from megatron.core import parallel_state
-
-    if not parallel_state.model_parallel_is_initialized():
-        model_provider.initialize_model_parallel(seed=0)
-    else:
-        from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
-
-        model_parallel_cuda_manual_seed(0)
-
-    megatron_model = model_provider.provide_distributed_model(
-        wrap_with_ddp=False,
-        post_wrap_hook=model_post_wrap_hook,
+    if model_post_wrap_hook is not None:
+        model_provider.post_wrap_hooks.append(model_post_wrap_hook)
+    megatron_model = bridge.get_model(
+        model_provider, load_weights=True, wrap_with_ddp=False
     )
-
-    # The above parallelism settings are used to load the model in a distributed manner.
-    # However, we do not want to save the parallelism settings to the checkpoint config
-    # because they may result in validation errors when loading the checkpoint.
-    config = megatron_model[0].config
-    config.tensor_model_parallel_size = orig_tensor_model_parallel_size
-    config.pipeline_model_parallel_size = orig_pipeline_model_parallel_size
-    config.context_parallel_size = orig_context_parallel_size
-    config.expert_model_parallel_size = orig_expert_model_parallel_size
-    config.expert_tensor_parallel_size = orig_expert_tensor_parallel_size
-    config.num_layers_in_first_pipeline_stage = orig_num_layers_in_first_pipeline_stage
-    config.num_layers_in_last_pipeline_stage = orig_num_layers_in_last_pipeline_stage
-    config.pipeline_dtype = orig_pipeline_dtype
 
     # Stage the save next to the final path, then atomically rename into place
     # so concurrent readers of the shared cache never see a partial checkpoint.
@@ -328,6 +293,19 @@ def import_model_from_hf_name(
     mcore_random._CUDA_RNG_STATE_TRACKER_INITIALIZED = False
 
 
+def require_full_model_export_checkpoint(input_path: str) -> None:
+    """Reject adapter checkpoints until the native bridge can reconstruct them."""
+    # Load native checkpoint metadata only on an export path.
+    from megatron.bridge.conversion.checkpoint import load_model_config
+
+    config, _ = load_model_config(input_path)
+    if config.peft is not None:
+        raise NotImplementedError(
+            "Native MLM bridge export does not yet reconstruct adapter checkpoints "
+            "or merge LoRA weights into the base model."
+        )
+
+
 def export_model_from_megatron(
     hf_model_name: str,
     input_path: str,
@@ -343,12 +321,13 @@ def export_model_from_megatron(
         )
 
     try:
-        from megatron.bridge.training.model_load_save import (
+        from megatron.bridge.conversion.checkpoint import (
             temporary_distributed_context,
         )
     except ImportError:
-        raise ImportError("megatron.bridge.training is not available.")
+        raise ImportError("Megatron-LM bridge conversion is not available.")
 
+    require_full_model_export_checkpoint(input_path)
     bridge = AutoBridge.from_hf_pretrained(
         hf_model_name, trust_remote_code=True, **hf_overrides
     )
@@ -362,7 +341,19 @@ def export_model_from_megatron(
 
         # Load the Megatron model
         megatron_model = bridge.load_megatron_model(
-            input_path, skip_temp_dist_context=True
+            input_path,
+            mp_overrides={
+                "tensor_model_parallel_size": 1,
+                "pipeline_model_parallel_size": 1,
+                "context_parallel_size": 1,
+                "expert_model_parallel_size": 1,
+                "expert_tensor_parallel_size": 1,
+                "sequence_parallel": False,
+                "virtual_pipeline_model_parallel_size": None,
+                "num_layers_in_first_pipeline_stage": None,
+                "num_layers_in_last_pipeline_stage": None,
+                "hierarchical_context_parallel_sizes": None,
+            },
         )
 
         # Save in HuggingFace format

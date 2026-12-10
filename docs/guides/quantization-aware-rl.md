@@ -1,5 +1,7 @@
 # Quantization-Aware RL (QARL)
 
+> The Megatron-LM migration draft blocks Megatron QARL until native conversion preserves ModelOpt state. See [migration status](megatron-lm-migration.md).
+
 Quantization-Aware RL (QARL) integrates [NVIDIA Model Optimizer (ModelOpt)](https://github.com/NVIDIA/Model-Optimizer) into the NeMo RL training loop, enabling quantization-aware training and generation for both GRPO and on-policy distillation workflows. QARL automatically quantizes a standard model at initialization, maintains quantizer state (amax values) throughout training, and transfers quantized state to vLLM during weight refit. By default, vLLM generation uses fake-quantized modules. Real-quant rollout instead exports the policy through ModelOpt's canonical Hugging Face schema and uses vLLM's native ModelOpt loader.
 
 ## Overview
@@ -380,7 +382,7 @@ From within the NeMo RL container:
 ```bash
 cd /opt/nemo-rl
 
-PYTHONPATH=$PWD/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM:${PYTHONPATH:-} \
+PYTHONPATH=$PWD/3rdparty/Megatron-LM:${PYTHONPATH:-} \
 uv run --extra mcore --extra modelopt \
   torchrun --nproc_per_node <pipeline-parallel-size> \
   examples/modelopt/export_quantized_to_hf.py \

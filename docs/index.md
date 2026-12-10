@@ -344,6 +344,7 @@ guides/single-controller.md
 guides/single-controller-simulator.md
 guides/context-compaction.md
 guides/quantization-aware-rl.md
+guides/megatron-lm-migration.md
 guides/eagle3-speculative-decoding.md
 guides/automodel-speculative-decoding.md
 guides/yarn-long-context.md

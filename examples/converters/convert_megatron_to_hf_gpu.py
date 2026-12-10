@@ -20,6 +20,9 @@ import torch
 import yaml
 from megatron.bridge import AutoBridge
 from megatron.core import parallel_state
+from nemo_rl.models.megatron.community_import import (
+    require_full_model_export_checkpoint,
+)
 
 """GPU converter for exporting Megatron checkpoints to Hugging Face format.
 
@@ -91,30 +94,22 @@ def export_model_from_megatron_gpu(
             f"HF checkpoint already exists at {output_path}. Delete it to run or set overwrite=True."
         )
 
+    require_full_model_export_checkpoint(input_path)
     bridge = AutoBridge.from_hf_pretrained(
         hf_model_name, trust_remote_code=True, **hf_overrides
     )
 
-    model_provider = bridge.to_megatron_provider(load_weights=False)
-    model_provider.tensor_model_parallel_size = tp
-    model_provider.pipeline_model_parallel_size = pp
-    model_provider.expert_model_parallel_size = ep
-    model_provider.expert_tensor_parallel_size = etp
-    model_provider.pipeline_dtype = torch.bfloat16
-    model_provider.sequence_parallel = sequence_parallel
-
-    # FIXME: This is a hack to enable cuda graph for the model.
-    model_provider.enable_cuda_graph = True
-    model_provider.use_te_rng_tracker = True
-
-    # Once all overrides are set, finalize the model provider to ensure the post initialization logic is run
-    model_provider.finalize()
-    model_provider.initialize_model_parallel(
-        seed=0, seed_kwargs={"te_rng_tracker": model_provider.use_te_rng_tracker}
+    megatron_model = bridge.load_megatron_model(
+        input_path,
+        mp_overrides={
+            "tensor_model_parallel_size": tp,
+            "pipeline_model_parallel_size": pp,
+            "expert_model_parallel_size": ep,
+            "expert_tensor_parallel_size": etp,
+            "sequence_parallel": sequence_parallel,
+        },
+        wrap_with_ddp=False,
     )
-
-    # Load the Megatron model directly
-    megatron_model = bridge.load_megatron_model(input_path, wrap_with_ddp=False)
 
     bridge.save_hf_pretrained(megatron_model, output_path, show_progress=True)
 

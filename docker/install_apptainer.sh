@@ -26,7 +26,7 @@ GO_ARM64_SHA256=d0507e9e9d7fe012aae570108cbd76c15de879e17130ab8cb90d4d7445cb1f2e
 # vendored dependency versions via `go get` + `go mod tidy` + `go mod vendor`
 # before compiling -- same technique Megatron-Bridge uses to patch
 # wandb-core's vendored deps
-# (see 3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/docker/Dockerfile.fw_final).
+# (the installation prefix must match the runtime container).
 GO_CRYPTO_VERSION=0.55.0
 # x/crypto 0.55.0 requires x/text >= 0.41.0; pinning x/text lower makes the
 # later `go get` silently downgrade x/crypto (and x/net) to match.

@@ -273,7 +273,7 @@ def model_self_packs_for_cp(model: Any) -> bool:
     through ``model_owns_packing``. The Qwen3VL type check remains as a
     compatibility fallback until that upstream model exposes the capability.
     """
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+    from megatron.bridge.models.qwen.qwen3.modeling.model import Qwen3VLModel
 
     chunks = _unwrapped_chunks(model)
     return any(
