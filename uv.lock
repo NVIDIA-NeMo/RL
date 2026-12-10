@@ -83,7 +83,7 @@ overrides = [
     { name = "numpy", specifier = ">=2.1,<2.5" },
     { name = "nvidia-cublas", marker = "sys_platform != 'darwin'", specifier = "==13.8.2.12" },
     { name = "nvidia-cudnn-cu13", marker = "sys_platform != 'darwin'", specifier = "==9.26.0.51" },
-    { name = "nvidia-modelopt", extras = ["torch"], git = "https://github.com/NVIDIA/Model-Optimizer?rev=4bfb2a595cfea5d62f132b56b540912505098e5f" },
+    { name = "nvidia-modelopt", extras = ["torch"], git = "https://github.com/NVIDIA/Model-Optimizer?rev=a5a141483767de9a67129782fe325783bbca887d" },
     { name = "nvidia-nccl-cu13", specifier = "==2.30.7" },
     { name = "nvidia-nvshmem-cu13", marker = "sys_platform != 'darwin'", specifier = ">=3.6.5" },
     { name = "opencv-python-headless", marker = "sys_platform == 'never'" },
@@ -5450,8 +5450,8 @@ wheels = [
 
 [[package]]
 name = "nvidia-modelopt"
-version = "0.49.0rc1.dev109+g4bfb2a595"
-source = { git = "https://github.com/NVIDIA/Model-Optimizer?rev=4bfb2a595cfea5d62f132b56b540912505098e5f#4bfb2a595cfea5d62f132b56b540912505098e5f" }
+version = "0.49.0rc1.dev192+ga5a141483"
+source = { git = "https://github.com/NVIDIA/Model-Optimizer?rev=a5a141483767de9a67129782fe325783bbca887d#a5a141483767de9a67129782fe325783bbca887d" }
 dependencies = [
     { name = "ninja", marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
     { name = "numpy", marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
