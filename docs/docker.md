@@ -112,7 +112,7 @@ When an overridden venv has a Triton wheel with its own `ptxas-blackwell`, the b
 
 The Rubin set has no file for the `automodel` extra: the pinned Automodel does not import on Triton 3.9, so Automodel training does not run on Rubin yet.
 
-The overridden venvs no longer match `uv.lock`. Anything that rebuilds them from the lock restores the locked packages: `uv sync`, `uv run --extra vllm`, `NRL_FORCE_REBUILD_VENVS=true`, or a `NEMO_RL_VENV_DIR` that points away from the prebuilt venvs.
+The overridden venvs no longer match `uv.lock`. Anything that re-syncs a worker venv from the lock restores the locked packages: `NRL_FORCE_REBUILD_VENVS=true`, `nemo_rl/utils/prefetch_venvs.py`, or a `uv sync` / `uv run` with `UV_PROJECT_ENVIRONMENT` set to that venv. A `NEMO_RL_VENV_DIR` that points away from the prebuilt venvs builds new venvs from the lock. A plain `uv sync` or `uv run --extra vllm` in the container changes only `/opt/nemo_rl_venv`, which the overrides do not touch.
 
 ## Stripping the uv Cache
 

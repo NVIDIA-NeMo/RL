@@ -754,10 +754,10 @@ RUN git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallo
 # VENV_PACKAGE_OVERRIDES_INDEX is a comma-separated list of extra indexes.
 # uv.lock cannot express this per extra: the base project also requires torch, so a second
 # torch index for the vllm extra conflicts with it in the same resolution fork. The venvs
-# then no longer match uv.lock: anything that rebuilds them from the lock (a `uv sync`,
-# `uv run --extra vllm`, NRL_FORCE_REBUILD_VENVS=true, or a different NEMO_RL_VENV_DIR)
-# gets the locked packages back. Every venv with the extra is changed, not only the
-# vLLM engines (see nemo_rl/distributed/actor_environments.py).
+# then no longer match uv.lock: anything that re-syncs them from the lock
+# (NRL_FORCE_REBUILD_VENVS=true, nemo_rl/utils/prefetch_venvs.py) gets the locked packages
+# back. Every venv with the extra is changed, not only the vLLM engines (see
+# nemo_rl/distributed/actor_environments.py).
 ARG VENV_PACKAGE_OVERRIDES_DIR=
 ARG VENV_PACKAGE_OVERRIDES_INDEX=https://download.pytorch.org/whl/cu134,https://flashinfer.ai/whl/,https://flashinfer.ai/whl/cu130
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
