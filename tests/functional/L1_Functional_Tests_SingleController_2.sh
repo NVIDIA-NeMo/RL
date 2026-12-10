@@ -43,8 +43,9 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_megatron_generation_
 # anywhere else.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_chaos.sh
 # Token-capture (gate-authoritative) path: same SC+Gym smoke with the gate
-# custodying token lineage and the finalizer publishing training rows.
-run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++token_capture.enabled=true
+# custodying token lineage and the finalizer publishing training rows. Captured
+# logprobs are packed (packed_capture_logprobs), which must change only speed.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++token_capture.enabled=true ++policy.generation.vllm_cfg.flat_logprobs=true ++policy.generation.vllm_cfg.packed_capture_logprobs=true
 # Same SC+Gym smoke with the refit run in a separate RefitActor.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++async_rl.refit_actor.enabled=true
 # Full mode only: the same Gym run, but with NeMo-Gym pointed at the NeMo-RL-owned router.
