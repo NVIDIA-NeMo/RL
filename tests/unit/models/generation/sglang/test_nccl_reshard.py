@@ -241,6 +241,47 @@ def test_refit_receives_into_live_weights_before_loading_misc(monkeypatch) -> No
     device_sync.assert_called_once_with()
 
 
+def test_refit_deadline_aborts_bulk_and_misc_groups(monkeypatch) -> None:
+    import threading
+
+    from nemo_rl.distributed.refit_watchdog import RefitAborted
+
+    model = _model(tp_size=2)
+    model.config = SimpleNamespace(model_type="qwen2")
+    receiver = SGLangNcclReshardReceiver(model, tp_rank=0, tp_size=2)
+    aborted = threading.Event()
+    receiver.model_update_group = MagicMock()
+    receiver.pp_comm_groups = {0: MagicMock()}
+    for group in (receiver.model_update_group, receiver.pp_comm_groups[0]):
+        group.abort.side_effect = aborted.set
+    plan = _metadata()
+    plan["source_uses_real_reshard_op"] = False
+    plan["misc_meta"] = {}
+    for info in plan["per_layer_params"]["model.layers.0"]:
+        shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
+        info.update(
+            src_mesh_info={"mesh": [0]},
+            src_placements=[{}],
+            dst_mesh_info={"mesh": [1, 2]},
+            dst_placements=[{"dim": shard_dim}],
+        )
+    monkeypatch.setattr("nemo_rl.weight_sync.xferdtensor._reshard", None)
+    receiver.prepare(refit_info=plan)
+    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock)
+    monkeypatch.setattr(torch.cuda, "synchronize", MagicMock())
+    # A dead trainer peer: the transfer blocks until the watchdog aborts a group.
+    monkeypatch.setattr(
+        "nemo_rl.weight_sync.xferdtensor.xferdtensor",
+        lambda *args: aborted.wait(timeout=10),
+    )
+
+    with pytest.raises(RefitAborted, match="refit deadline"):
+        receiver.refit(refit_timeout_s=0.05)
+
+    receiver.model_update_group.abort.assert_called_once_with()
+    receiver.pp_comm_groups[0].abort.assert_called_once_with()
+
+
 def _config() -> dict:
     return {
         "precision": "bfloat16",
@@ -256,6 +297,7 @@ def _config() -> dict:
                 "pp_size": 1,
                 "ep_size": 1,
                 "dp_size": 1,
+                "dtype": "bfloat16",
                 "quantization": {"scheme": "bf16"},
                 "sglang_fault_tolerance_config": {"use_fault_tolerance": False},
                 "sglang_server_config": {
@@ -305,6 +347,17 @@ def test_setup_rejects_cpu_weight_offload() -> None:
     config = _config()
     config["generation"]["sglang_cfg"]["cpu_offload_gb"] = 2
     with pytest.raises(ValueError, match="cpu_offload_gb"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+
+@pytest.mark.parametrize("dtype", [None, "auto", "float16"])
+def test_setup_requires_explicit_bf16_generation_dtype(dtype: str | None) -> None:
+    config = _config()
+    if dtype is None:
+        del config["generation"]["sglang_cfg"]["dtype"]
+    else:
+        config["generation"]["sglang_cfg"]["dtype"] = dtype
+    with pytest.raises(ValueError, match="dtype must be bfloat16"):
         check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
 
 

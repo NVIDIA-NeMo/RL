@@ -1016,7 +1016,7 @@ def sglang_nccl_reshard_violations(
         violations.append("SGLang NCCL reshard requires unquantized BF16 training.")
     if config["quantization"]["scheme"] != "bf16":
         violations.append("SGLang NCCL reshard requires BF16 generation weights.")
-    if config.get("dtype") not in (None, "auto", "bfloat16"):
+    if config.get("dtype") != "bfloat16":
         violations.append("SGLang NCCL reshard generation dtype must be bfloat16.")
     if config.get("kv_cache_dtype") not in (None, "auto", "bf16", "bfloat16"):
         violations.append("SGLang NCCL reshard requires an unquantized KV cache.")

@@ -90,7 +90,8 @@ class SGLangGeneration(GenerationInterface):
         The SingleController pickles this handle into its actor, and the
         RolloutHealthMonitor thread cannot follow it (see ``__getstate__``).
         Fleet health tracks a worker group's shards, which SGLang does not have.
-        SGLang workers cannot abort a refit, so a refit deadline is refused too.
+        The default SGLang transport cannot abort a refit, so a refit deadline is
+        refused unless ``refit_transport`` is ``nccl_reshard``.
         """
         generation_config = cast(SGLangConfig, master_config.policy["generation"])
         fault_tolerance = SGLangFaultToleranceConfig.model_validate(
@@ -109,9 +110,8 @@ class SGLangGeneration(GenerationInterface):
                 "policy.generation.backend='sglang'. Set "
                 "async_rl.generation_fleet_health.enabled=false."
             )
-        # The default SGLang synchronizer never reaches the check in
-        # ``update_weights_from_collective``; ``nccl_reshard`` enforces the
-        # deadline in its shared mover and receiver watchdog.
+        # The default SGLang synchronizer cannot abort a refit; ``nccl_reshard``
+        # enforces the deadline in its shared mover and receiver watchdog.
         if generation_config.get("refit_transport") != "nccl_reshard":
             reject_unenforceable_refit_deadline(
                 "SGLang", master_config.async_rl.generation_fleet_health.refit_timeout_s
