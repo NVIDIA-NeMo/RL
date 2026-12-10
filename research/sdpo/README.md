@@ -28,6 +28,7 @@ Each training step:
 | Training loop, teacher prompt construction, top-K alignment | `research/sdpo/sdpo/algorithms/sdpo.py` |
 | `SDPOLossFn` | `research/sdpo/sdpo/algorithms/loss.py` |
 | Policy-worker environment selection | `research/sdpo/sdpo/actor_environments.py` |
+| LiveCodeBench v6 dataset (same problems in both splits; training reward on half of each problem's tests) | `research/sdpo/sdpo/data/livecodebench.py` |
 | Entry point | `research/sdpo/run_sdpo.py` |
 | Configs | `research/sdpo/configs/` |
 
@@ -37,7 +38,7 @@ The project relies on a few generic hooks in core `nemo_rl`:
 - `Policy.get_reference_policy_logits_at_indices`: the same forward under the frozen reference weights.
 - `prepare_loss_input`: full-vocabulary top-k log-probs for losses that set `full_vocab_topk_logprobs` (the K+1 tail buckets), and current log-probs for distillation losses that need them.
 - Native vLLM rollouts take a per-call sampling profile (`sampling_params`), which `validate()` uses for the validation sampling settings.
-- The LiveCodeBench v6 dataset, processor and environment (`livecodebench_v6`, `livecodebench_processor`, `livecodebench`).
+- The LiveCodeBench processor and environment (`livecodebench_processor`, `livecodebench`).
 
 ## Quickstart
 
@@ -67,7 +68,7 @@ Any config value can be overridden on the command line, for example `sdpo.max_nu
 | Config | Task | Model | Notes |
 |---|---|---|---|
 | `sdpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | Follows the paper's hyperparameter table for the rich-feedback setting. |
-| `grpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | GRPO baseline with the paper's GRPO settings. Run from the repository root with `examples/run_grpo.py`. |
+| `grpo_livecodebench_8B.yaml` | LiveCodeBench v6 | Qwen3-8B | GRPO baseline with the paper's GRPO settings. Run from this project directory with `../../examples/run_grpo.py`, so that the project's dataset is importable. |
 | `sdpo_gsm8k_1B.yaml` | GSM8K | Qwen2.5-1.5B-Instruct | Small example on one GPU. Not a paper setting: unregularized teacher, solutions as the only feedback, one update per step. |
 
 Main `sdpo.*` keys:
@@ -134,10 +135,10 @@ SDPO, one run per seed, from `research/sdpo` (about 13 hours on 8 GPUs):
 uv run --locked --no-sync python run_sdpo.py --config configs/sdpo_livecodebench_8B.yaml sdpo.seed=42
 ```
 
-GRPO baseline, one run per seed, from the repository root (about 4 hours on 8 GPUs):
+GRPO baseline, one run per seed, also from `research/sdpo` (about 4 hours on 8 GPUs):
 
 ```bash
-uv run python examples/run_grpo.py --config research/sdpo/configs/grpo_livecodebench_8B.yaml grpo.seed=42
+uv run --locked --no-sync python ../../examples/run_grpo.py --config configs/grpo_livecodebench_8B.yaml grpo.seed=42
 ```
 
 Both configs validate at step 0 and then every 5 steps. The reported number is the `Accuracy` line of each validation: the share of the 131 × 4 validation samples that pass all tests of their problem. "Best up to step 90" is the highest validation of a run from step 5 to step 90.

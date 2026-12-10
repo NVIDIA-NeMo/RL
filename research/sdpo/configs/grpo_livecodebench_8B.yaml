@@ -8,8 +8,10 @@
 # warmup steps, unnormalized group-mean advantages, clip-higher eps_high 0.28,
 # truncated rollout importance sampling at 2, no KL penalty.
 #
-# Run from the repository root (GRPO is a core algorithm):
-#   uv run examples/run_grpo.py --config research/sdpo/configs/grpo_livecodebench_8B.yaml
+# Run with core's GRPO entry point from this project directory, so that the
+# project's dataset (sdpo.data.livecodebench) is importable:
+#   cd research/sdpo
+#   uv run --locked --no-sync python ../../examples/run_grpo.py --config configs/grpo_livecodebench_8B.yaml
 defaults: ../../../examples/configs/grpo_math_1B.yaml
 
 grpo:
@@ -84,12 +86,12 @@ policy:
 data:
   max_input_seq_length: ${policy.max_total_sequence_length}
   train:
-    dataset_name: livecodebench_v6
+    dataset_name: sdpo.data.livecodebench.LiveCodeBenchDataset
     starter_code_prompt: "signature"   # plain function signature ("starter_code": the full starter code block)
     split: "train"
     split_validation_size: 0         # validation is its own split below
   validation:
-    dataset_name: livecodebench_v6
+    dataset_name: sdpo.data.livecodebench.LiveCodeBenchDataset
     starter_code_prompt: "signature"   # plain function signature ("starter_code": the full starter code block)
     split: "validation"
   default:

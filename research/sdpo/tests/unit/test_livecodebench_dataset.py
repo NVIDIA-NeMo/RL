@@ -21,7 +21,7 @@ import zlib
 import pytest
 import torch
 
-from nemo_rl.data.datasets.response_datasets import livecodebench as lcb
+from sdpo.data import livecodebench as lcb
 from nemo_rl.data.interfaces import TaskDataSpec
 from nemo_rl.data.processors import livecodebench_processor
 
