@@ -59,11 +59,10 @@ def register() -> None:
     it (``patching.when_imported``), so this does not import vLLM's model code.
     """
     check_vllm_version()
-    from nemo_rl_vllm_plugin import distributed, models, moe
+    from nemo_rl_vllm_plugin import distributed, models
 
     distributed.apply()
     models.apply()
-    moe.apply()
     if os.environ.get(envs.COMPILE_CACHE_PER_DEVICE) == "1":
         from nemo_rl_vllm_plugin import compile_cache
 
