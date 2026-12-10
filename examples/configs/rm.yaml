@@ -110,7 +110,6 @@ policy:
     gradient_accumulation_fusion: false
     use_fused_weighted_squared_relu: false
     reuse_logits_storage: false
-    freeze_params_regex: null
 
     optimizer:
       optimizer: "adam"
