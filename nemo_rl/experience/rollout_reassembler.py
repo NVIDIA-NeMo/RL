@@ -250,6 +250,21 @@ class FinalizedGroup:
     zero_variance: bool = False
 
 
+def _generated_tokens_by_slot(
+    rows: Sequence[FinalizedRollout], slots: Sequence[int], num_slots: int
+) -> list[int]:
+    """Count each logical owner's verified generated tokens across its rows.
+
+    Shared ancestors have zero loss on later paths, so each token counts once.
+    Invalid rows contribute zero.
+    """
+    generated = [0] * num_slots
+    for row, slot in zip(rows, slots, strict=True):
+        if row.valid:
+            generated[slot] += sum(int(mask) for mask in row.token_mask)
+    return generated
+
+
 def _capture_token_metrics(
     rows: list[FinalizedRollout],
     slots: list[int],
@@ -262,12 +277,11 @@ def _capture_token_metrics(
     generation_lengths excludes those same owned calls.
     """
     n = len(contexts)
-    generated = [0] * n
+    generated = _generated_tokens_by_slot(rows, slots, n)
     longest = [0] * n
     total = [0] * n
     for row, slot in zip(rows, slots, strict=True):
         if row.valid:
-            generated[slot] += sum(int(mask) for mask in row.token_mask)
             longest[slot] = max(longest[slot], max(row.generation_lengths, default=0))
             total[slot] = max(total[slot], len(row.token_ids))
     metrics = {
@@ -1063,7 +1077,15 @@ class RolloutReassembler:
             else infra_failure
         )
         _rollouts_ms = (time.perf_counter() - _group_t0) * 1000.0
-        length_metrics = self._apply_length_penalty(rows, checks_by_rollout)
+        # The rollout (logical slot) each published row belongs to.
+        row_slots = (
+            [tag["logical_slot"] for tag in logical.tags]
+            if logical is not None
+            else list(range(len(rows)))
+        )
+        length_metrics = self._apply_length_penalty(
+            rows, checks_by_rollout, row_slots=row_slots
+        )
         valid_rows = [row for row in rows if row.valid]
         staging_keys = (
             logical.staging_keys
@@ -1261,13 +1283,7 @@ class RolloutReassembler:
                     key = f"finalize/truncated_count/{context.agent_name}"
                     metrics[key] = metrics.get(key, 0.0) + truncated
 
-        token_metrics = _capture_token_metrics(
-            rows,
-            [tag["logical_slot"] for tag in logical.tags]
-            if logical is not None
-            else list(range(len(rows))),
-            log_contexts,
-        )
+        token_metrics = _capture_token_metrics(rows, row_slots, log_contexts)
         slot_agent_names = (
             [c.agent_name if c is not None else None for c in log_contexts]
             if self._stamp_agent_names
@@ -1302,38 +1318,56 @@ class RolloutReassembler:
         self,
         rows: list[FinalizedRollout],
         checks: tuple[RewardChecks | None, ...],
+        *,
+        row_slots: list[int],
     ) -> dict[str, float]:
         """Adjust each verified rollout once before publishing any rows.
 
-        Ordinary and non-Forest token capture only: Forest training together with
-        grpo.length_penalty is rejected at config validation.
+        ``row_slots`` maps each row to its rollout. A Forest rollout with several
+        rows is measured once, over the generated tokens of its verified rows that
+        train, and every row of the rollout takes the same adjusted reward. Rows
+        with no loss do not count: a retried root that
+        ``token_capture.forest.mask_uncontinued_roots`` masks adds no length.
         """
         config = self._length_penalty_config
         if config is None:
             return {}
-        valid_indices = [index for index, row in enumerate(rows) if row.valid]
-        if not valid_indices:
+        # A rollout is valid when any of its rows is; all its rows share one reward.
+        rollout_rewards: dict[int, float] = {}
+        for row, slot in zip(rows, row_slots, strict=True):
+            if row.valid:
+                rollout_rewards.setdefault(slot, row.reward)
+        if not rollout_rewards:
             return {}
-        inputs, rewards, generated, bypass = [], [], [], []
-        for index in valid_indices:
-            evidence = checks[index]
+        slots = sorted(rollout_rewards)
+        trained = [
+            (row, slot)
+            for row, slot in zip(rows, row_slots, strict=True)
+            if not row.loss_masked
+        ]
+        generated = _generated_tokens_by_slot(
+            [row for row, _ in trained], [slot for _, slot in trained], len(checks)
+        )
+        inputs, bypass = [], []
+        for slot in slots:
+            evidence = checks[slot]
             if evidence is None or evidence.length_penalty is None:
                 raise ValueError(
                     "length penalty requires saved rollout length metadata; restart rollouts"
                 )
             inputs.append(evidence.length_penalty)
-            rewards.append(rows[index].reward)
-            generated.append(sum(rows[index].token_mask))
             bypass.append(evidence.low_effort)
         adjusted, metrics = apply_group_length_penalties_from_inputs(
             inputs,
-            rewards,
-            generated_lengths=[int(value) for value in generated],
+            [rollout_rewards[slot] for slot in slots],
+            generated_lengths=[generated[slot] for slot in slots],
             low_effort=bypass,
             config=config,
         )
-        for index, reward in zip(valid_indices, adjusted, strict=True):
-            rows[index] = replace(rows[index], reward=reward)
+        adjusted_by_slot = dict(zip(slots, adjusted, strict=True))
+        for index, slot in enumerate(row_slots):
+            if slot in adjusted_by_slot:
+                rows[index] = replace(rows[index], reward=adjusted_by_slot[slot])
         return metrics
 
     def _truncated_flags(

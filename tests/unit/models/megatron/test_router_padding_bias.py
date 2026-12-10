@@ -40,7 +40,36 @@ pytestmark = pytest.mark.mcore
         ),
         ({"moe_router_load_balancing_type": "seq_aux_loss"}, False),
         ({"routing_type": "sinkhorn"}, True),
+        ({"routing_type": "sinkhorn", "frozen_expert_bias": True}, True),
         ({"routing_type": "quantile_balancing"}, True),
+        (
+            {
+                "routing_type": "quantile_balancing",
+                "qb_estimation_scope": "global_batch",
+            },
+            True,
+        ),
+        (
+            {"routing_type": "quantile_balancing", "frozen_expert_bias": True},
+            True,
+        ),
+        (
+            {
+                "routing_type": "quantile_balancing",
+                "qb_estimation_scope": "global_batch",
+                "frozen_expert_bias": True,
+            },
+            False,
+        ),
+        (
+            {
+                "routing_type": "quantile_balancing",
+                "qb_estimation_scope": "global_batch",
+                "frozen_expert_bias": True,
+                "moe_token_dropping": True,
+            },
+            True,
+        ),
     ],
 )
 def test_forest_allows_bias_updates_but_keeps_other_router_guards(
@@ -64,13 +93,15 @@ def test_forest_allows_bias_updates_but_keeps_other_router_guards(
         moe_aux_loss_coeff=0.0,
         moe_router_bias_update_rate=0.0,
     )
+    router_keys = ("routing_type", "qb_estimation_scope", "frozen_expert_bias")
     router = TopKRouter()
     router.config = config
     router.routing_type = overrides.get("routing_type", "none")
+    router.qb_estimation_scope = overrides.get("qb_estimation_scope", "micro_batch")
     router.enable_expert_bias = True
-    router.frozen_expert_bias = False
+    router.frozen_expert_bias = overrides.get("frozen_expert_bias", False)
     for key, value in overrides.items():
-        if key != "routing_type":
+        if key not in router_keys:
             setattr(config, key, value)
     monkeypatch.setattr(common, "Router", Router)
     monkeypatch.setattr(common, "TopKRouter", TopKRouter)

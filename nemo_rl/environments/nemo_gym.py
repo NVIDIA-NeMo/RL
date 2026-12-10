@@ -170,6 +170,7 @@ from nemo_rl.telemetry.setup import (
 )
 from nemo_rl.telemetry.span_groups import RLSpanGroup
 from nemo_rl.utils.config import warn_if_config_path_overridden
+from nemo_rl.utils.length_penalty import scored_length_text
 from nemo_rl.utils.routed_experts_codec import (
     decode_routed_experts,
     slice_routed_experts,
@@ -2515,7 +2516,8 @@ Depending on your data shape, you may want to change these values."""
             key: value
             for key, value in result.items()
             if isinstance(value, (str, int, float, bool))
-            or key in ("_ng_episode_id", "_ng_task_id")
+            # grpo.length_penalty skips groups with multi-component rewards.
+            or key in ("_ng_episode_id", "_ng_task_id", "reward_components")
         }
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]
@@ -2532,8 +2534,10 @@ Depending on your data shape, you may want to change these values."""
             "receipt": receipt,
             "logical_selection": selection,
             "truncated": truncated,
-            # full_result drops the response; its text checks are taken here.
+            # full_result drops the response; take what the reward checks and
+            # grpo.length_penalty read from it here.
             "scored_text_checks": scored_text_checks(result),
+            "scored_length_text": scored_length_text(result),
         }
 
     @staticmethod

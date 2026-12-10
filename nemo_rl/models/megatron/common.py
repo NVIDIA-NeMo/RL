@@ -227,6 +227,19 @@ def get_aux_loss_track_names(model_config: Any) -> list[str]:
     return track_names
 
 
+def _is_frozen_global_batch_quantile_balancing(router: Any) -> bool:
+    """Whether a quantile-balancing router's routing and bias ignore other tokens.
+
+    In the ``global_batch`` scope, each token takes the top-k of its own scores
+    plus the stored ``expert_bias``. A frozen router (``frozen_expert_bias``)
+    collects no histogram and never updates that bias. The ``micro_batch`` scope
+    updates ``qb_beta`` from every token of each step even when frozen.
+    """
+    return getattr(router, "qb_estimation_scope", None) == "global_batch" and bool(
+        getattr(router, "frozen_expert_bias", False)
+    )
+
+
 def validate_forest_routers(model: Any, *, pack_sequences: bool) -> bool:
     """Reject routers that Forest execution padding could perturb.
 
@@ -242,8 +255,20 @@ def validate_forest_routers(model: Any, *, pack_sequences: bool) -> bool:
                 continue
             config = module.config
             if (
+                isinstance(module, TopKRouter)
+                and module.routing_type == "quantile_balancing"
+                and not _is_frozen_global_batch_quantile_balancing(module)
+            ):
+                raise ValueError(
+                    "Forest execution padding requires dropless per-token MoE "
+                    "routing; quantile_balancing routing qualifies only with "
+                    "moe_router_quantile_balancing_estimation_scope=global_batch "
+                    "and a frozen router expert bias (frozen_expert_bias, set by "
+                    "policy.megatron_cfg.freeze_moe_router=true)"
+                )
+            if (
                 not isinstance(module, TopKRouter)
-                or module.routing_type in ("sinkhorn", "quantile_balancing")
+                or module.routing_type == "sinkhorn"
                 or config.moe_expert_capacity_factor is not None
                 or config.moe_expert_rank_capacity_factor is not None
                 or config.moe_pad_experts_for_cuda_graph_inference
