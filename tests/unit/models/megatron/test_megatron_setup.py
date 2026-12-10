@@ -4803,6 +4803,9 @@ class TestSetupReferenceModelState:
         capsys,
     ):
         """Test setup_reference_model_state when checkpoint exists."""
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        from megatron.training.models.gpt import GPTModelConfig
+
         from nemo_rl.models.megatron.setup import setup_reference_model_state
 
         # Setup mocks
@@ -4811,6 +4814,16 @@ class TestSetupReferenceModelState:
 
         mock_megatron_cfg = MagicMock()
         mock_megatron_cfg.dist.use_torch_fsdp2 = False
+        mock_megatron_cfg.model = GPTModelConfig(
+            transformer=TransformerConfig(
+                num_layers=1,
+                hidden_size=8,
+                num_attention_heads=2,
+                use_cpu_initialization=True,
+            ),
+            vocab_size=16,
+            seq_length=8,
+        )
 
         # Create mock model with state dict
         mock_model = MagicMock()
@@ -5634,16 +5647,6 @@ class TestForceSyncModelFromOptimizerFp32:
         setup_mod._force_sync_model_from_optimizer_fp32(plain_opt)
 
         model_chunk.start_param_sync.assert_not_called()
-
-
-@pytest.mark.mcore
-def test_native_peft_is_explicitly_unavailable():
-    from nemo_rl.models.megatron.setup import setup_model_and_optimizer
-
-    with pytest.raises(NotImplementedError, match="9765"):
-        setup_model_and_optimizer(
-            {"megatron_cfg": {"peft": {"enabled": True}}}, MagicMock()
-        )
 
 
 @pytest.mark.mcore

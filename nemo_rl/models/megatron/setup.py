@@ -21,6 +21,7 @@ import time
 import warnings
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass, replace
+from functools import partial
 from typing import Any, Callable, Optional, TypeVar, cast
 
 import torch
@@ -84,6 +85,11 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     resolve_boundary_ignore_patterns,
 )
 from nemo_rl.models.megatron import ckpt_parallel_read
+from nemo_rl.models.megatron.peft import (
+    configure_lora,
+    prepare_lora_worker_model,
+    validate_adapter_checkpoint,
+)
 from nemo_rl.models.megatron.draft.optimizer import (
     build_draft_optimizer_override_provider,
 )
@@ -2206,10 +2212,9 @@ def setup_model_and_optimizer(
     additional_pre_wrap_hooks: Optional[list[Callable]] = None,
     load_weights: bool = True,
 ):
-    if policy_cfg["megatron_cfg"].get("peft", {}).get("enabled", False):
-        raise NotImplementedError(
-            "Native MLM PEFT is pending NVIDIA/Megatron-LM#9765; this draft cannot load or train adapters."
-        )
+    configure_lora(megatron_cfg, policy_cfg)
+    if megatron_cfg.model.peft is not None and not load_weights:
+        raise ValueError("Native MLM PEFT requires loading the frozen base checkpoint")
     validate_megatron_config(megatron_cfg, policy_cfg)
     ckpt_cfg = policy_cfg["megatron_cfg"].get("checkpoint") or {}
     if "parallel_read_threads" in ckpt_cfg:
@@ -2257,12 +2262,7 @@ def setup_model_and_optimizer(
 
     pre_wrap_hook = []
 
-    use_peft = policy_cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
-    if not use_peft and policy_cfg["megatron_cfg"].get("peft", {}).get("restore_from"):
-        raise ValueError(
-            "megatron_cfg.peft.restore_from is set but megatron_cfg.peft.enabled "
-            "is False. Enable PEFT to warm start from an adapter checkpoint."
-        )
+    use_peft = megatron_cfg.model.peft is not None
     draft_enabled = "draft" in policy_cfg and policy_cfg["draft"].enabled
     resume_checkpoint_exists = (
         megatron_cfg.checkpoint.load is not None
@@ -2365,6 +2365,22 @@ def setup_model_and_optimizer(
             inference_megatron_cfg=copy.deepcopy(inference_megatron_cfg),
         )
 
+    if use_peft:
+        restore_from = policy_cfg["megatron_cfg"]["peft"].get("restore_from")
+        if restore_from is not None:
+            validate_adapter_checkpoint(restore_from, megatron_cfg.model.peft)
+        if resume_checkpoint_exists:
+            validate_adapter_checkpoint(
+                megatron_cfg.checkpoint.load, megatron_cfg.model.peft
+            )
+        pre_wrap_hook.append(
+            partial(
+                prepare_lora_worker_model,
+                state=state,
+                restore_from=None if resume_checkpoint_exists else restore_from,
+            )
+        )
+
     if draft_enabled:
         draft_pre_wrap_hook = _create_draft_pre_wrap_hook(
             policy_cfg,
@@ -2414,7 +2430,11 @@ def setup_model_and_optimizer(
         should_load_checkpoint = resume_checkpoint_exists or (
             pretrained_checkpoint_exists
             and not preload_policy_from_pretrained_for_draft
+            and not use_peft
         )
+
+    if use_peft and not resume_checkpoint_exists:
+        state.train_state.effective_finetune = True
 
     # Load checkpoint if applicable
     if should_load_checkpoint:
@@ -2572,8 +2592,20 @@ def setup_reference_model_state(
     ref_ckpt_context = {}
 
     # Create a separate megatron config for the reference model
+    reference_peft = megatron_cfg.model.peft
+    if reference_peft is not None:
+        reference_peft = replace(
+            reference_peft, lora_A_init_method="zero", lora_B_init_method="zero"
+        )
+    reference_model_config = replace(
+        megatron_cfg.model,
+        peft=reference_peft,
+        transformer=replace(
+            megatron_cfg.model.transformer, finalize_model_grads_func=None
+        ),
+    )
     ref_megatron_cfg = PretrainConfigContainer(
-        model=megatron_cfg.model,
+        model=reference_model_config,
         checkpoint=ref_checkpoint_config,
         logger=megatron_cfg.logger,
         train=megatron_cfg.train,
@@ -2594,13 +2626,20 @@ def setup_reference_model_state(
         else Float16Module
     )
     ref_pre_wrap_hooks = []
-    use_peft = config["megatron_cfg"].get("peft", {}).get("enabled", False)
+    use_peft = reference_peft is not None
     if use_peft:
-        raise NotImplementedError("Native MLM PEFT requires NVIDIA/Megatron-LM#9765.")
+        restore_from = config["megatron_cfg"]["peft"].get("restore_from")
+        if restore_from is not None:
+            validate_adapter_checkpoint(restore_from, reference_peft)
+        ref_pre_wrap_hooks.append(
+            partial(
+                prepare_lora_worker_model, state=ref_state, restore_from=restore_from
+            )
+        )
 
     try:
         reference_model = build_model(
-            megatron_cfg.model,
+            reference_model_config,
             megatron_cfg.ddp,
             use_torch_fsdp2=False,
             overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,

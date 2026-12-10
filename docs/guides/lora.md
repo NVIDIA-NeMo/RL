@@ -103,51 +103,48 @@ The example explicitly selects merged refitting; synchronous vLLM otherwise defa
 
 ## Megatron Configuration
 
-LoRA settings live under `policy.megatron_cfg.peft`:
+LoRA settings live under `policy.megatron_cfg.peft` and map to native MLM `model.peft`. This migration draft targets [MLM #9765](https://github.com/NVIDIA/Megatron-LM/pull/9765) for SFT/DPO training, adapter warm starts and resumes. These paths have not been execution-tested in this draft. Native adapter/merged-model export and rollout refits remain unavailable, so Megatron LoRA policies must omit `policy.generation`. See the [migration guide](megatron-lm-migration.md) for the remaining restrictions.
 
 ```yaml
 policy:
   megatron_cfg:
     peft:
       enabled: false                # Set to True to enable LoRA fine-tuning
-      target_modules: []            # List of module names to apply LoRA, defaults to all linear layers
+      target_modules: [linear_qkv, linear_proj, linear_fc1, linear_fc2]  # Explicit targets required
       exclude_modules: []           # List of module names not to apply LoRA
       dim: 32                       # LoRA rank (r): controls adaptation capacity
       alpha: 32                     # LoRA scaling factor (effective lr = alpha/dim)
       dropout: 0.0                  # Dropout probability for LoRA layers
       dropout_position: "pre"       # Dropout position: "pre" or "post"
-      lora_A_init_method: "xavier"  # Initialization method for lora A: "xavier" or "uniform"
+      lora_A_init_method: "xavier"  # xavier, normal, kaiming or zero
       lora_B_init_method: "zero"    # Initialization method for lora B: "zero"
       a2a_experimental: false       # Enables the experimental All-to-All (A2A) communication strategy
-      lora_dtype: None              # Adapter weights dtype
+      lora_dtype: null              # Follow base precision; float32 is also supported
       share_expert_adapters: true   # Share one adapter across grouped MoE experts on each EP rank
       restore_from: null            # Warm start from a donor PEFT checkpoint (see below)
-  generation:
-    # Megatron LoRA does not yet export native vLLM adapter tensors.
-    lora_refit_mode: merged
 ```
 
 ### Megatron Parameter Details
 
 - **`enabled`** (bool): Whether to enable LoRA training.
-- **`target_modules`** (list): Specific module names to apply LoRA. Defaults to all linear layers if the list is left empty. Example: `['linear_qkv', 'linear_proj', 'linear_fc1', 'linear_fc2']`.
+- **`target_modules`** (list): Specific module names to apply LoRA. Native MLM requires a nonempty list; empty all-linear targeting is not supported. Example: `['linear_qkv', 'linear_proj', 'linear_fc1', 'linear_fc2']`.
   - `linear_qkv`: Apply LoRA to the fused linear layer used for query, key, and value projections in self-attention.
   - `linear_proj`: Apply LoRA to the linear layer used for projecting the output of self-attention.
   - `linear_fc1`: Apply LoRA to the first fully-connected layer in MLP.
   - `linear_fc2`: Apply LoRA to the second fully-connected layer in MLP.
 
   Target modules can also contain wildcards. For example, you can specify `target_modules=['*.layers.0.*.linear_qkv', '*.layers.1.*.linear_qkv']` to add LoRA to only `linear_qkv` on the first two layers.
-- **`exclude_modules`** (list, optional): A list of module names not to apply LoRA. It will match all `nn.Linear` & `nn.Linear`-adjacent modules whose name does not match any string in `exclude_modules`. If used, it requires `target_modules` to be an empty list or `None`.
+- **`exclude_modules`** (list, optional): Module names or wildcard paths to exclude from the explicit target list. Exclusions take precedence over targets.
 - **`dim`** (int): LoRA rank (r). Lower values = fewer parameters but less capacity. Typical: 4, 8, 16, 32, 64.
 - **`alpha`** (int): LoRA scaling factor. Effective learning rate multiplier = `alpha/dim`. Typical: 16, 32, 64.
 - **`dropout`** (float): Dropout probability for regularization, defaults to 0.0.
 - **`dropout_position`** (str): Apply dropout before (`"pre"`) or after (`"post"`) LoRA.
-- **`lora_A_init_method`** (str): Initialization method for `lora_A` (choices: `['xavier', 'uniform']`), defaults to `xavier`.
+- **`lora_A_init_method`** (str): Initialization method for `lora_A`: `xavier`, `normal`, `kaiming` or `zero`.
 - **`lora_B_init_method`** (str): Initialization method for the low-rank matrix B. Defaults to `"zero"`.
 - **`a2a_experimental`** (bool): Enables the experimental All-to-All (A2A) communication strategy. Defaults to `False`.
-- **`lora_dtype`** (torch.dtype): Adapter weights dtype. By default it follows `orig_linear`'s dtype, but for quantized weights (e.g. 4-bit) it must be specified explicitly.
+- **`lora_dtype`** (str or null): `float32`, `float16` or `bfloat16` (also accepted with a `torch.` prefix). `null` and the existing `None` string follow base precision. Native validation requires matching base precision or `float32`; FP4 PEFT is not supported.
 - **`share_expert_adapters`** (bool): Share one adapter across all grouped MoE experts on each expert-parallel rank. Set to `false` to create one adapter per local expert. Defaults to `true` for backward compatibility.
-- **`restore_from`** (str, optional): Path to a donor Megatron-Bridge PEFT checkpoint (an `iter_XXXXXXX` directory, or a checkpoint root resolving to one) whose adapter weights initialize this run's LoRA modules. See [Warm-Starting from a LoRA Checkpoint](#warm-starting-from-a-lora-checkpoint).
+- **`restore_from`** (str, optional): Path to a donor native Megatron-LM PEFT checkpoint with `model.peft` metadata (an `iter_XXXXXXX` directory, or a checkpoint root resolving to one) whose adapter weights initialize this run's LoRA modules. See [Warm-Starting from a LoRA Checkpoint](#warm-starting-from-a-lora-checkpoint).
 
 ## Warm-Starting from a LoRA Checkpoint
 
@@ -175,14 +172,15 @@ uv run examples/run_sft.py \
   --config examples/configs/sft.yaml \
   policy.automodel_cfg.enabled=false \
   policy.megatron_cfg.enabled=true \
-  policy.megatron_cfg.peft.enabled=true
+  policy.megatron_cfg.peft.enabled=true \
+  'policy.megatron_cfg.peft.target_modules=[linear_qkv,linear_proj,linear_fc1,linear_fc2]'
 ```
 
 See the [SFT guide](sft.md) for the full SFT workflow.
 
 ### GRPO
 
-GRPO supports LoRA on both backends. Enable the Automodel adapter with:
+In this migration draft, GRPO LoRA uses Automodel; native MLM merged rollout refits remain unavailable. Enable the Automodel adapter with:
 
 ```bash
 uv run examples/run_grpo.py policy.automodel_cfg.lora_cfg.enabled=true
@@ -211,7 +209,7 @@ See the [GRPO guide](grpo.md) for the full GRPO workflow.
 
 ### DPO
 
-DPO fully supports LoRA on **both** the Automodel and Megatron backends, using the same `lora_cfg` / `peft` config blocks as SFT and GRPO. There is no dedicated DPO LoRA recipe; enable it on an existing DPO config via an override. For the Automodel backend:
+DPO uses the Automodel `lora_cfg` or Megatron `peft` config block. Native MLM DPO integration in this draft has not been execution-tested. There is no dedicated DPO LoRA recipe; enable it on an existing DPO config via an override. For the Automodel backend:
 
 ```bash
 uv run examples/run_dpo.py policy.automodel_cfg.lora_cfg.enabled=true
@@ -224,7 +222,8 @@ uv run examples/run_dpo.py \
   --config examples/configs/dpo.yaml \
   policy.automodel_cfg.enabled=false \
   policy.megatron_cfg.enabled=true \
-  policy.megatron_cfg.peft.enabled=true
+  policy.megatron_cfg.peft.enabled=true \
+  'policy.megatron_cfg.peft.target_modules=[linear_qkv,linear_proj,linear_fc1,linear_fc2]'
 ```
 
 See the [DPO guide](dpo.md) for the full DPO workflow.

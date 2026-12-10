@@ -293,6 +293,19 @@ def import_model_from_hf_name(
     mcore_random._CUDA_RNG_STATE_TRACKER_INITIALIZED = False
 
 
+def require_full_model_export_checkpoint(input_path: str) -> None:
+    """Reject adapter checkpoints until the native bridge can reconstruct them."""
+    # Load native checkpoint metadata only on an export path.
+    from megatron.bridge.conversion.checkpoint import load_model_config
+
+    config, _ = load_model_config(input_path)
+    if config.peft is not None:
+        raise NotImplementedError(
+            "Native MLM bridge export does not yet reconstruct adapter checkpoints "
+            "or merge LoRA weights into the base model."
+        )
+
+
 def export_model_from_megatron(
     hf_model_name: str,
     input_path: str,
@@ -314,6 +327,7 @@ def export_model_from_megatron(
     except ImportError:
         raise ImportError("Megatron-LM bridge conversion is not available.")
 
+    require_full_model_export_checkpoint(input_path)
     bridge = AutoBridge.from_hf_pretrained(
         hf_model_name, trust_remote_code=True, **hf_overrides
     )

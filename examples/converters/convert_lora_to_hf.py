@@ -15,7 +15,7 @@
 
 """Export a Megatron LoRA adapter checkpoint to HuggingFace format.
 
-This script supports two workflows:
+The following workflows require MLM bridge adapter export, which is not yet implemented:
 
 1. Merge the base model and LoRA adapter, then export a standard HuggingFace model.
 2. Export only the LoRA adapter to a HuggingFace PEFT-compatible directory without merging.
@@ -90,10 +90,10 @@ def parse_args():
 def _build_megatron_model_with_lora(
     base_ckpt: str, adapter_ckpt: str, hf_model_name: str
 ):
-    """Require the pending native MLM adapter conversion implementation."""
+    """Require native MLM bridge adapter reconstruction and export."""
     raise NotImplementedError(
-        "LoRA conversion requires native MLM PEFT (NVIDIA/Megatron-LM#9765) "
-        "and HF adapter export integration. The MLM migration remains a draft."
+        "MLM provides native LoRA training, but its bridge does not yet implement "
+        "HF adapter or merged-model export. The MLM migration remains a draft."
     )
 
 

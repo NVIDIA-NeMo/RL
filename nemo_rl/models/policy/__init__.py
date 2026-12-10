@@ -286,10 +286,10 @@ class MegatronPeftConfig(TypedDict):
     # Share one adapter across grouped MoE experts on each EP rank. Set to
     # False to create one adapter per local expert.
     share_expert_adapters: NotRequired[bool]
-    # Warm start: path to a native Megatron-Bridge PEFT checkpoint (an
+    # Warm start: path to a native Megatron-LM PEFT checkpoint (an
     # iter_XXXXXXX directory, or a checkpoint root resolving to one) whose
     # adapter weights initialize this run's LoRA modules. The donor checkpoint
-    # must have been saved with a matching peft configuration (dim and alpha
+    # must have been saved with a matching model.peft configuration (dim and alpha
     # are validated against its run_config.yaml). Ignored when resuming from a
     # NeMo RL training checkpoint (resumed weights take precedence for the
     # policy; the reference policy still anchors to the restored adapters).

@@ -20,6 +20,9 @@ import torch
 import yaml
 from megatron.bridge import AutoBridge
 from megatron.core import parallel_state
+from nemo_rl.models.megatron.community_import import (
+    require_full_model_export_checkpoint,
+)
 
 """GPU converter for exporting Megatron checkpoints to Hugging Face format.
 
@@ -91,6 +94,7 @@ def export_model_from_megatron_gpu(
             f"HF checkpoint already exists at {output_path}. Delete it to run or set overwrite=True."
         )
 
+    require_full_model_export_checkpoint(input_path)
     bridge = AutoBridge.from_hf_pretrained(
         hf_model_name, trust_remote_code=True, **hf_overrides
     )

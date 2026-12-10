@@ -23,6 +23,7 @@ from typing import Any, Iterator, Optional, TypeVar
 import ray
 import torch
 from megatron.training.checkpointing import save_checkpoint
+from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.async_utils import maybe_finalize_async_save
 from nemo_rl.models.megatron.runtime import get_pg_collection
 from nemo_rl.models.megatron.critic_head import LinearForLastLayer
@@ -1347,6 +1348,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                 opt_param_scheduler=scheduler_to_save,
                 num_floating_point_operations_so_far=self.mcore_state.train_state.num_floating_point_operations_so_far,
                 checkpointing_context=self.checkpointing_context,
+                **peft_checkpoint_kwargs([self.model], self.mcore_state.cfg),
             )
 
             maybe_finalize_async_save(

@@ -58,6 +58,7 @@ from megatron.training.checkpointing import (
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.global_vars import get_train_state
 from megatron.training.models.base import ModelConfig
+from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.state import TrainState
 from megatron.training.training import get_optimizer_param_scheduler
 
@@ -203,6 +204,7 @@ def load_worker_checkpoint(
         load_rng=checkpoint.load_rng and restore_training_state,
         restore_training_state=restore_training_state,
         record_finetune=restore_training_state,
+        **peft_checkpoint_kwargs(model, state.cfg),
     )
 
 

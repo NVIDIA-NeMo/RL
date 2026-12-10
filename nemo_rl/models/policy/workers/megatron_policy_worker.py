@@ -30,6 +30,7 @@ import ray
 import torch
 from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
 from megatron.training.checkpointing import save_checkpoint
+from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.async_utils import (
     is_empty_async_queue,
     maybe_finalize_async_save,
@@ -5369,6 +5370,7 @@ class MegatronPolicyWorkerImpl(
                 opt_param_scheduler=scheduler_to_save,
                 num_floating_point_operations_so_far=self.mcore_state.train_state.num_floating_point_operations_so_far,
                 checkpointing_context=self.checkpointing_context,
+                **peft_checkpoint_kwargs([self.model], self.mcore_state.cfg),
             )
 
             if not is_async:

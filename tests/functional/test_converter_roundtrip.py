@@ -343,7 +343,7 @@ def create_megatron_lora_checkpoint(
     Returns the path to the LoRA adapter checkpoint directory (iter_XXXXXXX format).
     """
     raise NotImplementedError(
-        "Native MLM adapter round-trip requires NVIDIA/Megatron-LM#9765 "
+        "Native MLM adapter round-trip requires bridge adapter reconstruction "
         "and HF adapter conversion support."
     )
 
