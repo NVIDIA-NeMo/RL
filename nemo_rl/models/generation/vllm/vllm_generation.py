@@ -1863,9 +1863,11 @@ class VllmGeneration(GenerationInterface):
         if method in ("deepseek_mtp", "mtp"):
             return self.cfg.get("_mtp_weights_from_refit") is not True
 
-        # Other methods are unsupported unless the refit explicitly carries
-        # the draft weights.
-        return self.cfg.get("_draft_weights_from_refit") is not True
+        # Partial streams can omit draft-private parameters such as embeddings.
+        return (
+            self.cfg.get("_draft_weights_from_refit") is not True
+            or self.cfg.get("_draft_full_refit") is not True
+        )
 
     def shutdown(self) -> bool:
         """Shut down all vLLM workers and clean up resources."""
