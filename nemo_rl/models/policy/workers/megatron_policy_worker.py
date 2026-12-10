@@ -64,7 +64,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss.interfaces import (
     CURR_LOGPROBS_KEY,
-    ROW_OUTPUT_KEYS,
     SEQ_LOGPROB_KEEP_MASK_KEY,
     LossFunction,
     get_objective_reduction,
@@ -1471,7 +1470,6 @@ class MegatronPolicyWorkerImpl(
         with ctx:
             all_mb_metrics = []
             losses = []
-            curr_logprob_rows: list[torch.Tensor] = []
             total_num_microbatches = 0
             for gb_idx in range(num_global_batches):
                 gb_result = process_global_batch(
@@ -1680,7 +1678,7 @@ class MegatronPolicyWorkerImpl(
                     for x in losses_reduced:
                         loss_metrics = {}
                         for k in x.keys():
-                            if "_min" in k or "_max" in k or k in ROW_OUTPUT_KEYS:
+                            if "_min" in k or "_max" in k:
                                 loss_metrics[k] = x[k]
                             else:
                                 loss_metrics[k] = x[k] / num_global_batches
@@ -1700,7 +1698,6 @@ class MegatronPolicyWorkerImpl(
                 gb_loss_metrics = broadcast_loss_metrics_from_last_stage(
                     gb_loss_metrics
                 )
-                curr_logprob_rows.extend(pop_curr_logprobs(gb_loss_metrics))
                 if not parallel_state.is_pipeline_last_stage(ignore_virtual=True):
                     mb_losses = [x["loss"] for x in gb_loss_metrics]
 
@@ -1755,8 +1752,6 @@ class MegatronPolicyWorkerImpl(
             "grad_norm": torch.tensor([grad_norm]),
             "train_elapsed_seconds": metrics_train_elapsed,  # pragma: no cover
         }
-        if curr_logprob_rows:
-            metrics[CURR_LOGPROBS_KEY] = curr_logprob_rows
         # Read "config" via getattr-by-string so the token stays out of
         # train.__code__.co_names; with torch 2.11 cloudpickle otherwise
         # matches torch.distributed.config (a non-pickleable ConfigModuleInstance).
@@ -2110,7 +2105,7 @@ class MegatronPolicyWorkerImpl(
     def train_microbatch(
         self,
         data: BatchedDataDict[Any],
-    ) -> Optional[list[float]]:
+    ) -> dict[str, Any]:
         """One DP slice of data → one ``forward_backward_func`` invocation.
 
         Wrapped in ``self.model.no_sync()`` so the mcore DDP hooks
@@ -2119,8 +2114,9 @@ class MegatronPolicyWorkerImpl(
         explicitly in ``finish_train_step``. Gradients land in
         ``param.main_grad`` and per-microbatch metrics accumulate in the
         open-step state until ``finish_train_step`` surfaces them. Returns the
-        in-loss filter's per-row keep mask in ``data`` row order, or None when
-        the loss does not filter rows.
+        loss's per-row outputs in ``data`` row order, keyed by ``ROW_OUTPUT_KEYS``
+        members: the in-loss filter's keep mask and the training-forward logprobs,
+        each present only when the loss emits it.
 
         Multimodal validity-mask and model-owned packing/CP behavior match the
         regular ``train`` path.
@@ -2155,7 +2151,7 @@ class MegatronPolicyWorkerImpl(
         self,
         state: dict[str, Any],
         data: BatchedDataDict[Any],
-    ) -> Optional[list[float]]:
+    ) -> dict[str, Any]:
         if should_reduce_loss_across_context_parallel(data):
             raise NotImplementedError(
                 "Direct packed SFT rows are not supported by the split training API"
@@ -2309,7 +2305,13 @@ class MegatronPolicyWorkerImpl(
         mb_metrics_collected = broadcast_loss_metrics_from_last_stage(
             mb_metrics_collected
         )
+        row_outputs: dict[str, Any] = {}
         keep_mask = _pop_keep_masks(mb_metrics_collected)
+        if keep_mask is not None:
+            row_outputs[SEQ_LOGPROB_KEEP_MASK_KEY] = keep_mask
+        curr_logprob_rows = pop_curr_logprobs(mb_metrics_collected)
+        if curr_logprob_rows:
+            row_outputs[CURR_LOGPROBS_KEY] = curr_logprob_rows
 
         for m in mb_metrics_collected:
             draft_payload = m.get(DRAFT_STEP_PAYLOAD_KEY)
@@ -2325,7 +2327,7 @@ class MegatronPolicyWorkerImpl(
             # the global_loss aggregation at finish.
             if "loss" in m:
                 state["mb_losses"].append(m["loss"])
-        return keep_mask
+        return row_outputs
 
     @wrap_with_nvtx_name("megatron_policy_worker/finish_train_step")
     def finish_train_step(self) -> dict[str, Any]:

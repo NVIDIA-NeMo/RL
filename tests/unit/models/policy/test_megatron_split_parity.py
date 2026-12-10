@@ -157,7 +157,7 @@ def _run_split(
             )
         )
         for half in data.shard_by_batch_size(2):
-            sharded, _ = policy._shard_for_train(half, gbs // 2)
+            sharded = policy._shard_for_train(half, gbs // 2)
             wg.get_all_worker_results(
                 wg.run_all_workers_sharded_data(
                     "train_microbatch",

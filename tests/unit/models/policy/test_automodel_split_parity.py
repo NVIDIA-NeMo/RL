@@ -211,7 +211,7 @@ def _dispatch_batch(policy: Policy, data: BatchedDataDict) -> None:
     worker_group.get_all_worker_results(
         worker_group.run_all_workers_sharded_data(
             "train_microbatch",
-            data=policy._shard_for_train(data, data.size)[0],
+            data=policy._shard_for_train(data, data.size),
             in_sharded_axes=["data_parallel"],
             replicate_on_axes=[
                 "context_parallel",

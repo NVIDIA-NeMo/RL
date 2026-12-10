@@ -54,7 +54,6 @@ from nemo_rl.algorithms.grpo import (
     _initial_grpo_save_state,
     _initial_policy_generation_stale,
     _log_mixed_rewards_and_advantages_information,
-    _log_train_data,
     _logprob_sample_mask,
     _maybe_restore_async_replay_buffer_checkpoint,
     _needs_hf_refit_handshake,
@@ -1006,7 +1005,6 @@ def mock_grpo_components():
     policy.train.return_value = {
         "loss": torch.tensor(0.5),
         "grad_norm": torch.tensor(1.0),
-        "curr_logprobs": torch.zeros(2, 20),
         "all_mb_metrics": {
             "loss": [0.5],
             "policy_gradient_loss": [0.3],
@@ -9164,35 +9162,3 @@ def test_grpo_train_forwards_policy_failure_kinds_to_gym_rollout(
     assert gym_rollout.call_args.kwargs["policy_failure_kinds"] == (
         frozenset(cfg.grpo.policy_failure_kinds) if policy == "exclude_infra" else None
     )
-
-
-def test_log_train_data_writes_curr_logprobs_beside_prev_logprobs():
-    logger = MagicMock()
-    train_data = BatchedDataDict(
-        {
-            "input_ids": torch.tensor([[1, 2, 3]]),
-            "token_mask": torch.tensor([[0, 1, 1]]),
-            "sample_mask": torch.tensor([1.0]),
-            "advantages": torch.tensor([[0.0, 0.5, 0.5]]),
-            "generation_logprobs": torch.tensor([[0.0, -0.25, -0.75]]),
-            "prev_logprobs": torch.zeros(1, 3),
-        }
-    )
-    curr_logprobs = torch.tensor([[0.0, -0.5, -1.0]])
-
-    _log_train_data(
-        logger,
-        BatchedDataDict({}),
-        content=["hi"],
-        rewards=torch.tensor([1.0]),
-        input_lengths=torch.tensor([3]),
-        train_data=train_data,
-        train_results={"curr_logprobs": curr_logprobs},
-        step=7,
-    )
-
-    log_data, filename = logger.log_batched_dict_as_jsonl.call_args.args
-    assert filename == "train_data_step7.jsonl"
-    assert log_data["curr_logprobs"] == [[0.0, -0.5, -1.0]]
-    assert log_data["prev_logprobs"] == [[0.0, 0.0, 0.0]]
-    assert log_data["generation_logprobs"] == [[0.0, -0.25, -0.75]]

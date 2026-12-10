@@ -1,0 +1,57 @@
+#!/bin/bash
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Single-controller e2e for the training-data dump's curr_logprobs: the policy
+# workers write each row's training-forward logprobs back after the optimizer
+# step, and the dump adds them to the rows the advantage stage wrote before it.
+# One update per batch keeps the training forward at the weights the
+# prev_logprobs pass used, so a row joined to the wrong sample shows up as a
+# large prev/curr difference.
+
+SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
+
+set -eou pipefail
+
+export EXP_NAME=${EXP_NAME:-$(basename $0 .sh)}
+LOG_DIR=$SCRIPT_DIR/$EXP_NAME/logs
+
+bash $SCRIPT_DIR/grpo_dp_single_controller.sh \
+    ++async_rl.log_full_train_data=true \
+    ++async_rl.debug_writer.target=json \
+    "$@"
+
+uv run python - "$LOG_DIR" <<'EOF'
+import glob
+import json
+import sys
+
+dumps = sorted(glob.glob(f"{sys.argv[1]}/**/train_data_step*.jsonl", recursive=True))
+assert dumps, f"no training dump under {sys.argv[1]}"
+for path in dumps:
+    rows = [json.loads(line) for line in open(path)]
+    max_abs, total, tokens = 0.0, 0.0, 0
+    for row in rows:
+        prev = row["prev_logprobs"][0]
+        curr = row["curr_logprobs"][0]
+        mask = row["token_loss_mask"][0]
+        assert len(curr) == len(prev), (path, row["sample_id"])
+        for p, c, m in zip(prev, curr, mask):
+            if m:
+                diff = abs(p - c)
+                max_abs, total, tokens = max(max_abs, diff), total + diff, tokens + 1
+    assert tokens, f"{path} has no loss tokens"
+    print(f"{path}: rows={len(rows)} tokens={tokens} prev_vs_curr max_abs={max_abs:.3g} mean_abs={total / tokens:.3g}")
+    assert max_abs < 0.05 and total / tokens < 1e-3, path
+EOF

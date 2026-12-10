@@ -23,7 +23,7 @@ import torch
 from ray.util.queue import Queue as RayQueue
 from transformers import AutoProcessor, PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, LossFunction
+from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.data.megatron_sft_packed import (
     MEGATRON_SFT_PACKED_BATCH_FIELDS,
@@ -80,32 +80,6 @@ from nemo_rl.utils.timer import Timer
 PathLike = Union[str, "os.PathLike[Any]"]
 
 _DIRECT_PACKED_SFT_REQUIRED_KEYS = MEGATRON_SFT_PACKED_BATCH_FIELDS
-_ROW_INDEX_KEY = "_curr_logprobs_row_index"
-
-
-def _scatter_curr_logprobs(
-    shard_rows: list[list[torch.Tensor]],
-    row_index: torch.Tensor,
-    *,
-    seq_shape: tuple[int, int],
-) -> torch.Tensor:
-    """Place per-row training logprobs back in batch order.
-
-    Each row holds next-token logprobs ``[L - 1]`` for a row the worker saw with
-    width ``L``. The result uses the ``get_logprobs`` layout: ``[B, S]`` with a
-    zero at position 0 and zeros past each row's width.
-    """
-    rows = [row for shard in shard_rows for row in shard]
-    indices = row_index.tolist()
-    if len(rows) != len(indices) or len(indices) != seq_shape[0]:
-        raise RuntimeError(
-            f"train returned {len(rows)} curr_logprobs rows for "
-            f"{len(indices)} sharded rows of a {seq_shape[0]}-row batch"
-        )
-    curr_logprobs = torch.zeros(seq_shape, dtype=torch.float32)
-    for index, row in zip(indices, rows):
-        curr_logprobs[index, 1 : 1 + row.numel()] = row
-    return curr_logprobs
 
 
 def _aggregate_megatron_flops_metrics(
@@ -711,18 +685,15 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         batch_size: int,
         *,
         micro_batch_size: Optional[int] = None,
-    ) -> tuple[list["SlicedDataDict"], torch.Tensor]:
+    ) -> list["SlicedDataDict"]:
         """Shard inputs for ``train``.
 
         Mirrors the legacy shard block (lines 706-729). Note vs.
         ``_shard_for_logprob``: uses ``train_mb_tokens`` (not
-        ``logprob_mb_tokens``) and passes ``batch_size`` (not None).
-
-        Returns:
-            The DP shards, and for each shard row in shard order its row index
-            in ``data``, so per-row train outputs can be put back in batch order.
+        ``logprob_mb_tokens``), passes ``batch_size`` (not None), and
+        does not return ``unsorted_data_indices`` because train returns
+        scalar metrics (no per-row outputs to reorder).
         """
-        data = BatchedDataDict({**data, _ROW_INDEX_KEY: torch.arange(data.size)})
         dp_size = self.data_parallel_size
         if is_direct_packed_row(data):
             missing = _DIRECT_PACKED_SFT_REQUIRED_KEYS.difference(data)
@@ -790,8 +761,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 dp_size,
                 batch_size=batch_size,
             )
-        row_index = torch.cat([shard.pop(_ROW_INDEX_KEY) for shard in sharded_data])
-        return sharded_data, row_index
+        return sharded_data
 
     def _report_sharded_payload(
         self,
@@ -1027,11 +997,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
     ) -> dict[str, Any]:
         """Train the policy on a batch of data with a given loss function.
 
-        When the loss emits per-row ``curr_logprobs``, the result also holds ``curr_logprobs`` ``[B, S]`` in batch order, laid
-        out like ``get_logprobs``. Each row comes from the forward that trained
-        it, so with more than one optimizer step per batch, rows after the first
-        step use updated weights.
-
         Args:
             check_dim_skip_keys: Keys whose tensors are not student-sequence-aligned at
                 dim 1 and must be excluded from the worker's sequence-dim
@@ -1044,13 +1009,13 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         # Shard and replicate the batch
         with timer.time("policy_training/sharding_data") if timer else nullcontext():
             if is_direct_packed_row(data):
-                sharded_data, row_index = self._shard_for_train(
+                sharded_data = self._shard_for_train(
                     data,
                     batch_size,
                     micro_batch_size=micro_batch_size,
                 )
             else:
-                sharded_data, row_index = self._shard_for_train(data, batch_size)
+                sharded_data = self._shard_for_train(data, batch_size)
         self._report_sharded_payload(sharded_data, "policy_train")
 
         if self.flops_tracker is not None:
@@ -1126,13 +1091,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             for k, v in r["all_mb_metrics"].items():
                 all_mb_metrics[k].extend(v)
         aggregated_results["all_mb_metrics"] = dict(all_mb_metrics)
-
-        if CURR_LOGPROBS_KEY in results[0]:
-            aggregated_results[CURR_LOGPROBS_KEY] = _scatter_curr_logprobs(
-                [r[CURR_LOGPROBS_KEY] for r in results],
-                row_index,
-                seq_shape=tuple(data["input_ids"].shape),
-            )
 
         return aggregated_results
 

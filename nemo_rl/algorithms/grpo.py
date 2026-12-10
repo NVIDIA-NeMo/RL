@@ -1170,7 +1170,6 @@ def setup(
         loss_config,
         use_fused_linear_logprobs=use_fused_linear_logprobs,
         seq_logprob_error_threshold=grpo_config.seq_logprob_error_threshold,
-        emit_curr_logprobs=not _should_log_nemo_gym_responses(master_config),
     )
     _restore_adaptive_loss_state(loss_fn, grpo_save_state)
 
@@ -3251,36 +3250,6 @@ def _should_log_nemo_gym_responses(master_config: MasterConfig) -> bool:
     return should_log_nemo_gym_responses
 
 
-def _log_train_data(
-    logger: Logger,
-    repeated_batch: BatchedDataDict[Any],
-    *,
-    content: list[Any],
-    rewards: torch.Tensor,
-    input_lengths: torch.Tensor,
-    train_data: BatchedDataDict[Any],
-    train_results: dict[str, Any],
-    step: int,
-) -> None:
-    """Write the per-step ``train_data_step{step}.jsonl`` dump."""
-    log_data = {}
-    if "agent_ref" in repeated_batch:
-        log_data["agent_ref"] = repeated_batch["agent_ref"]
-    if "attribution_key" in repeated_batch:
-        log_data["attribution_key"] = repeated_batch["attribution_key"]
-    log_data["content"] = content
-    log_data["rewards"] = rewards.tolist()
-    log_data["input_lengths"] = input_lengths.tolist()
-    log_data["token_ids"] = train_data["input_ids"].tolist()
-    log_data["token_loss_mask"] = train_data["token_mask"].tolist()
-    log_data["sample_loss_mask"] = train_data["sample_mask"].tolist()
-    log_data["advantages"] = train_data["advantages"].tolist()
-    log_data["generation_logprobs"] = train_data["generation_logprobs"].tolist()
-    log_data["prev_logprobs"] = train_data["prev_logprobs"].tolist()
-    log_data["curr_logprobs"] = train_results["curr_logprobs"].tolist()
-    logger.log_batched_dict_as_jsonl(log_data, f"train_data_step{step}.jsonl")
-
-
 def _write_latest_checkpoint_status(
     checkpointer: CheckpointManager, last_checkpoint_step: int
 ) -> None:
@@ -4912,16 +4881,27 @@ def _grpo_train_impl(
             # Log training data
             memory_tracker.snapshot_start_of_stage("Logging", dir())
             if not _should_log_nemo_gym_responses(master_config):
-                _log_train_data(
-                    logger,
-                    repeated_batch,
-                    content=flat_messages["content"],
-                    rewards=rewards,
-                    input_lengths=input_lengths,
-                    train_data=train_data,
-                    train_results=train_results,
-                    step=total_steps + 1,
+                log_data = {}
+                if "agent_ref" in repeated_batch:
+                    log_data["agent_ref"] = repeated_batch["agent_ref"]
+                if "attribution_key" in repeated_batch:
+                    log_data["attribution_key"] = repeated_batch["attribution_key"]
+                log_data["content"] = flat_messages["content"]
+                log_data["rewards"] = rewards.tolist()
+                log_data["input_lengths"] = input_lengths.tolist()
+                log_data["token_ids"] = train_data["input_ids"].tolist()
+                log_data["token_loss_mask"] = train_data["token_mask"].tolist()
+                log_data["sample_loss_mask"] = train_data["sample_mask"].tolist()
+                log_data["advantages"] = train_data["advantages"].tolist()
+                log_data["generation_logprobs"] = train_data[
+                    "generation_logprobs"
+                ].tolist()
+                log_data["prev_logprobs"] = train_data["prev_logprobs"].tolist()
+
+                logger.log_batched_dict_as_jsonl(
+                    log_data, f"train_data_step{total_steps + 1}.jsonl"
                 )
+                del log_data
             del flat_messages
 
             timing_metrics: dict[str, float] = timer.get_timing_metrics(
@@ -6870,16 +6850,26 @@ def async_grpo_train(
             # env.should_log_nemo_gym_responses is true, skip this jsonl (see
             # _should_log_nemo_gym_responses).
             if not _should_log_nemo_gym_responses(master_config):
-                _log_train_data(
-                    logger,
-                    repeated_batch,
-                    content=flat_messages_content,
-                    rewards=rewards,
-                    input_lengths=input_lengths,
-                    train_data=train_data,
-                    train_results=train_results,
-                    step=step + 1,
+                log_data = {}
+                if "agent_ref" in repeated_batch:
+                    log_data["agent_ref"] = repeated_batch["agent_ref"]
+                if "attribution_key" in repeated_batch:
+                    log_data["attribution_key"] = repeated_batch["attribution_key"]
+                log_data["content"] = flat_messages_content
+                log_data["rewards"] = rewards.tolist()
+                log_data["input_lengths"] = input_lengths.tolist()
+                log_data["token_ids"] = train_data["input_ids"].tolist()
+                log_data["token_loss_mask"] = train_data["token_mask"].tolist()
+                log_data["sample_loss_mask"] = train_data["sample_mask"].tolist()
+                log_data["advantages"] = train_data["advantages"].tolist()
+                log_data["generation_logprobs"] = train_data[
+                    "generation_logprobs"
+                ].tolist()
+                log_data["prev_logprobs"] = train_data["prev_logprobs"].tolist()
+                logger.log_batched_dict_as_jsonl(
+                    log_data, f"train_data_step{step + 1}.jsonl"
                 )
+                del log_data
             del train_data
             del flat_messages_content
 

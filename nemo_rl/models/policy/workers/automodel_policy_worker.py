@@ -895,7 +895,6 @@ class AutomodelPolicyWorkerImpl(
 
             losses = []
             all_mb_metrics = []
-            curr_logprob_rows: list[torch.Tensor] = []
             for gb_idx in range(num_global_batches):
                 # Process global batch and compute normalization factors
                 gb_result = process_global_batch(
@@ -957,7 +956,6 @@ class AutomodelPolicyWorkerImpl(
                 for mb_idx, (loss, loss_metrics) in enumerate(mb_results):
                     # Only process valid (non-dummy) batches for metrics
                     if mb_idx < iterator_len:
-                        curr_logprob_rows.extend(pop_curr_logprobs([loss_metrics]))
                         num_valid_samples = loss_metrics["num_valid_samples"]
                         loss_metrics[LEARNING_RATE_KEY] = self.optimizer.param_groups[
                             0
@@ -1014,10 +1012,8 @@ class AutomodelPolicyWorkerImpl(
                 losses.append(torch.tensor(mb_losses).sum().item())
 
             if self.pipeline is not None:
-                losses, all_mb_metrics, curr_logprob_rows = (
-                    broadcast_object_from_last_stage(
-                        self.pipeline, (losses, all_mb_metrics, curr_logprob_rows)
-                    )
+                losses, all_mb_metrics = broadcast_object_from_last_stage(
+                    self.pipeline, (losses, all_mb_metrics)
                 )
 
             # release gradient memory before rollouts
@@ -1044,9 +1040,6 @@ class AutomodelPolicyWorkerImpl(
                 metrics["draft_grad_norm"] = torch.tensor(
                     draft_grad_norm, device="cpu", dtype=torch.float32
                 )
-
-            if curr_logprob_rows:
-                metrics[CURR_LOGPROBS_KEY] = curr_logprob_rows
 
             self.timer.stop("train")
             return metrics
@@ -1097,8 +1090,12 @@ class AutomodelPolicyWorkerImpl(
         self.model.train()
         self._train_step_state = state
 
-    def train_microbatch(self, data: BatchedDataDict[Any]) -> None:
-        """Accumulate one aligned dispatch without committing the optimizer."""
+    def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
+        """Accumulate one aligned dispatch without committing the optimizer.
+
+        Returns the loss's per-row training-forward logprobs in ``data`` row
+        order under ``CURR_LOGPROBS_KEY`` when the loss emits them.
+        """
         state = self._train_step_state
         if state is None:
             raise RuntimeError("begin_train_step must precede train_microbatch")
@@ -1111,14 +1108,14 @@ class AutomodelPolicyWorkerImpl(
                 "AutoModel SC accepts exactly one full-batch dispatch per step"
             )
         try:
-            self._train_microbatch_body(state, data)
+            return self._train_microbatch_body(state, data)
         except Exception:
             state.failed = True
             raise
 
     def _train_microbatch_body(
         self, state: _TrainStepState, data: BatchedDataDict[Any]
-    ) -> None:
+    ) -> dict[str, Any]:
         """Run a dispatch, retaining numerator gradients for partial batches."""
         sizes = torch.tensor([data.size, -data.size], device="cuda")
         torch.distributed.all_reduce(
@@ -1200,8 +1197,10 @@ class AutomodelPolicyWorkerImpl(
             )
             mb_losses = []
             all_mb_metrics = []
+            curr_logprob_rows = []
             for mb_idx, (_, loss_metrics) in enumerate(mb_results):
                 if mb_idx < iterator_len:
+                    curr_logprob_rows.extend(pop_curr_logprobs([loss_metrics]))
                     if not state.deferred_normalization:
                         loss_metrics[LEARNING_RATE_KEY] = self.optimizer.param_groups[
                             0
@@ -1224,6 +1223,7 @@ class AutomodelPolicyWorkerImpl(
                 )
             state.local_rows += minimum
             state.num_chunks += 1
+        return {CURR_LOGPROBS_KEY: curr_logprob_rows} if curr_logprob_rows else {}
 
     def _finalize_streaming_metrics(self, state: _TrainStepState) -> None:
         """Normalize accumulated gradients and metrics once for the entire step."""

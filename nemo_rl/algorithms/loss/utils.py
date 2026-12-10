@@ -43,8 +43,36 @@ def skips_policy_logprob_pass(
 def pop_curr_logprobs(metrics: list[dict[str, Any]]) -> list[torch.Tensor]:
     """Remove any per-row ``CURR_LOGPROBS_KEY`` entries and join them in row order."""
     return [
-        row for m in metrics if CURR_LOGPROBS_KEY in m for row in m.pop(CURR_LOGPROBS_KEY)
+        row
+        for m in metrics
+        if CURR_LOGPROBS_KEY in m
+        for row in m.pop(CURR_LOGPROBS_KEY)
     ]
+
+
+def scatter_curr_logprobs(
+    rows: list[torch.Tensor],
+    row_index: torch.Tensor,
+    *,
+    seq_shape: tuple[int, int],
+) -> torch.Tensor:
+    """Place per-row training logprobs back in batch order.
+
+    Each row holds next-token logprobs ``[L - 1]`` for a row the worker saw with
+    width ``L``, and ``rows[i]`` belongs to batch row ``row_index[i]``. The result
+    uses the ``get_logprobs`` layout: ``[B, S]`` with a zero at position 0 and
+    zeros past each row's width.
+    """
+    indices = row_index.tolist()
+    if len(rows) != len(indices) or len(indices) != seq_shape[0]:
+        raise RuntimeError(
+            f"train returned {len(rows)} curr_logprobs rows for "
+            f"{len(indices)} sharded rows of a {seq_shape[0]}-row batch"
+        )
+    curr_logprobs = torch.zeros(seq_shape, dtype=torch.float32)
+    for index, row in zip(indices, rows):
+        curr_logprobs[index, 1 : 1 + row.numel()] = row
+    return curr_logprobs
 
 
 def rescale_loss_metrics(
