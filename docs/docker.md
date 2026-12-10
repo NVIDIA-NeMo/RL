@@ -95,7 +95,7 @@ TensorRT-LLM does not build on that base image yet, hence `SKIP_TRTLLM_BUILD=1`.
 
 | File | Venvs it changes | What it installs |
 |---|---|---|
-| `vllm.txt` | venvs with the `vllm` extra | vLLM 0.34.0 on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio, Triton and cuBLAS, and the flashinfer kernel packages that match the flashinfer release vLLM 0.34.0 requires |
+| `vllm.txt` | venvs with the `vllm` extra | vLLM 0.34.0 on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio, Triton and cuBLAS, transformers 5.22.0, and the flashinfer kernel packages that match the flashinfer release vLLM 0.34.0 requires |
 | `mcore.txt` | venvs with the `mcore` extra | Triton 3.9.0, the flash-linear-attention release that supports it, and the CUDA 13.4 run-time compiler (NVRTC) |
 
 Rules for a requirements file:
@@ -103,6 +103,8 @@ Rules for a requirements file:
 - **Exact pins.** The listed requirements also override what the installed packages ask for, so a vLLM wheel that pins an older torch still installs next to the torch you list.
 - **Torch with its companions.** Override torch together with torchvision and torchaudio: torchaudio refuses to import next to a torch built for a different CUDA version.
 - **Training venvs keep the locked torch.** The compiled training extensions are built against it, so `mcore.txt` holds only packages that do not link to torch.
+
+The build fails when the directory has no `<extra>.txt` file, or when a file names an extra that no venv has.
 
 Packages come from PyPI and from `VENV_PACKAGE_OVERRIDES_INDEX`, a comma-separated list of extra indexes (default: the PyTorch cu134 index and the flashinfer indexes).
 

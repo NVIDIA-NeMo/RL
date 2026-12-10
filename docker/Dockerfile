@@ -810,11 +810,12 @@ override_venv_packages() {
     for index_url in "${override_indexes[@]}"; do
         index_args+=(--index "${index_url}")
     done
-    local venv_name stage extras venv_python venv_site venv_ptxas
+    local venv_name stage extras venv_python venv_site venv_ptxas overridden=0
     while IFS=$'\t' read -r venv_name stage extras; do
         if [[ " $extras " != *" ${extra} "* ]]; then
             continue
         fi
+        overridden=$((overridden + 1))
         venv_python="${NEMO_RL_VENV_DIR}/${venv_name}/bin/python"
         UV_LINK_MODE=hardlink uv pip install --no-config \
             --python "${venv_python}" \
@@ -835,9 +836,21 @@ override_venv_packages() {
         "${venv_python}" -c \
             "import os, torch, triton${check_imports}; print('venv override [${extra}]:', torch.__version__, torch.version.cuda, triton.__version__, os.environ.get('TRITON_PTXAS_BLACKWELL_PATH'))"
     done < /opt/actor_venvs.tsv
+    if (( overridden == 0 )); then
+        echo "venv override [${extra}]: no venv has the ${extra} extra (${requirements_file})" >&2
+        return 1
+    fi
 }
 if [[ -n "${VENV_PACKAGE_OVERRIDES_DIR:-}" ]]; then
-    for requirements_file in "${VENV_PACKAGE_OVERRIDES_DIR}"/*.txt; do
+    # A mistyped directory must fail the build, not produce an image without the overrides.
+    shopt -s nullglob
+    requirements_files=("${VENV_PACKAGE_OVERRIDES_DIR}"/*.txt)
+    shopt -u nullglob
+    if (( ${#requirements_files[@]} == 0 )); then
+        echo "VENV_PACKAGE_OVERRIDES_DIR=${VENV_PACKAGE_OVERRIDES_DIR} has no <extra>.txt file" >&2
+        exit 1
+    fi
+    for requirements_file in "${requirements_files[@]}"; do
         override_venv_packages "${requirements_file}"
     done
 fi
