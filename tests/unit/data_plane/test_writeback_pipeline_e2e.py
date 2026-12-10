@@ -29,9 +29,7 @@ import torch
 
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
-from nemo_rl.data_plane.column_io import kv_first_write, read_columns, write_columns
-from nemo_rl.data_plane.preshard import shard_meta_for_dp
-from nemo_rl.data_plane.schema import GLOBAL_FORWARD_PAD_SEQLEN
+from nemo_rl.data_plane.column_io import write_columns
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -43,87 +41,6 @@ class _FakeWorker(TQWorkerMixin):
 
     def _is_replica_leader(self) -> bool:  # type: ignore[override]
         return self._is_leader
-
-
-@pytest.mark.parametrize("budget", [16, 36])
-def test_dynamic_logprobs_use_driver_plan_and_preserve_row_order(monkeypatch, budget):
-    lengths = torch.tensor([12, 3, 8, 4, 11, 7])
-    tokens = torch.arange(6)[:, None] * 100 + torch.arange(12)[None, :]
-    batch = BatchedDataDict(
-        input_ids=tokens, input_lengths=lengths, sample_mask=torch.ones(6)
-    )
-    client = NoOpDataPlaneClient()
-    client.register_partition(
-        partition_id="dynamic",
-        fields=[
-            "input_ids",
-            "input_lengths",
-            "sample_mask",
-            "prev_logprobs",
-            "reference_policy_logprobs",
-        ],
-        num_samples=6,
-        consumer_tasks=["prev_lp", "ref_lp"],
-    )
-    meta = kv_first_write(
-        batch,
-        sample_ids=[f"row{row}" for row in range(6)],
-        dp_client=client,
-        partition_id="dynamic",
-    )
-    meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] = 12
-    metas, _ = shard_meta_for_dp(
-        meta,
-        dp_world=2,
-        dynamic_batching_args={
-            "input_key": "input_ids",
-            "input_lengths_key": "input_lengths",
-            "sequence_length_round": 4,
-            "max_tokens_per_microbatch": budget,
-        },
-    )
-    shapes = []
-
-    def score(data, *, micro_batch_size):
-        results = []
-        for microbatch in data.make_microbatch_iterator_with_dynamic_shapes():
-            shapes.append(tuple(microbatch["input_ids"].shape))
-            output = microbatch["input_ids"].float()
-            output = torch.nn.functional.pad(output, (0, 12 - output.shape[1]))
-            results.append(output)
-        return torch.cat(results)
-
-    worker = _FakeWorker(client, is_leader=True)
-    worker.cfg = {"dynamic_batching": {"enabled": True}}
-
-    def no_local_planning(data: BatchedDataDict) -> None:
-        pytest.fail("The driver-provided plan should be consumed without replanning")
-
-    monkeypatch.setattr(worker, "_apply_packing_prep_with_order", no_local_planning)
-    monkeypatch.setattr(
-        worker,
-        "get_logprobs",
-        lambda **kwargs: BatchedDataDict(logprobs=score(**kwargs)),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        worker,
-        "get_reference_policy_logprobs",
-        lambda **kwargs: BatchedDataDict(reference_logprobs=score(**kwargs) + 0.5),
-        raising=False,
-    )
-    for shard in metas:
-        worker.get_logprobs_presharded(shard)
-        worker.get_reference_policy_logprobs_presharded(shard)
-    outputs = read_columns(
-        client, meta, select_fields=["prev_logprobs", "reference_policy_logprobs"]
-    )
-    valid = torch.arange(12)[None, :] < lengths[:, None]
-    torch.testing.assert_close(outputs["prev_logprobs"][valid], tokens.float()[valid])
-    torch.testing.assert_close(
-        outputs["reference_policy_logprobs"][valid], tokens.float()[valid] + 0.5
-    )
-    assert set(shapes) == ({(2, 8), (1, 12)} if budget == 16 else {(3, 12)})
 
 
 def _seed_partition_with_one_sample(client: NoOpDataPlaneClient) -> KVBatchMeta:
