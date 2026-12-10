@@ -16,11 +16,12 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import torch
-from megatron.bridge.training.config import (
-    OptimizerConfigOverrideProvider,
-    OptimizerConfigOverrideProviderContext,
+from megatron.core.optimizer import (
+    OptimizerConfig,
+    ParamKey,
+    ParamPredicate,
+    get_standard_config_overrides,
 )
-from megatron.core.optimizer import ParamKey, ParamPredicate
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 
 from nemo_rl.models.megatron.draft.utils import DRAFT_GRAD_NORM_GROUP
@@ -39,19 +40,19 @@ def _is_draft_parameter(parameter: torch.nn.Parameter) -> bool:
 
 
 @dataclass
-class DraftOptimizerConfigOverrideProvider(OptimizerConfigOverrideProvider):
+class DraftOptimizerConfigOverrideProvider:
     """Add scheduler overrides only for parameters owned by a draft model."""
 
     draft_optimizer: DraftOptimizerConfig
 
     def build_config_overrides(
-        self, context: OptimizerConfigOverrideProviderContext
+        self, optimizer_config: OptimizerConfig
     ) -> dict[ParamKey, ParamGroupOverride] | None:
         """Combine standard Megatron groups with the opt-in draft schedule."""
-        overrides = super().build_config_overrides(context) or {}
+        overrides = get_standard_config_overrides(optimizer_config) or {}
         minimum_lr = self.draft_optimizer.min_lr
         if minimum_lr is None:
-            minimum_lr = context.optimizer_config.min_lr
+            minimum_lr = optimizer_config.min_lr
         if minimum_lr is not None and minimum_lr > self.draft_optimizer.lr:
             inherited = self.draft_optimizer.min_lr is None
             raise ValueError(

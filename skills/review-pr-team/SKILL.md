@@ -113,7 +113,7 @@ gh pr diff $PRNUM --repo NVIDIA-NeMo/RL --name-only | grep -E '^3rdparty/'
 
 Map paths to submodule names:
 - `Automodel-workspace/` → spawn `expert-automodel`
-- `Megatron-Bridge-workspace/` → spawn `expert-megatron-bridge`
+- `3rdparty/Megatron-LM/megatron/bridge/` → spawn `expert-megatron-bridge`
 - `Megatron-LM-workspace/` → spawn `expert-megatron-lm`
 - `Gym-workspace/` → spawn `expert-gym`
 
@@ -121,8 +121,8 @@ Map paths to submodule names:
 
 When the PR adds or modifies config that wraps Megatron-LM `TransformerConfig` fields, agents MUST check how **Megatron-Bridge** sets those same fields. Megatron-Bridge is the canonical integration layer and often shows the correct, non-deprecated API:
 
-1. Get submodule SHAs for permalinks: `git ls-tree HEAD 3rdparty/Megatron-LM-workspace/Megatron-LM` and `git ls-tree HEAD 3rdparty/Megatron-Bridge-workspace/Megatron-Bridge`
-2. Search Megatron-Bridge for the config field name: `grep -rn <field_name> 3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/`
+1. Get submodule SHAs for permalinks: `git ls-tree HEAD 3rdparty/Megatron-LM` and `git ls-tree HEAD 3rdparty/Megatron-LM`
+2. Search Megatron-Bridge for the config field name: `grep -rn <field_name> 3rdparty/Megatron-LM/`
 3. Read the Megatron-Bridge code to understand the pattern (what field it sets on `recipe.model`, how it handles RNG, scope validation, etc.)
 4. Read the Megatron-LM `TransformerConfig` field definition and docstring for the canonical documentation of valid values, defaults, and deprecation status
 5. Pass the submodule SHAs and relevant Bridge/LM permalinks to all agents in their prompts
@@ -611,8 +611,8 @@ You are also available to answer questions from other agents via SendMessage.
 
 One agent per touched submodule. Adjust the submodule path accordingly:
 - `expert-automodel`: `3rdparty/Automodel-workspace/Automodel/`
-- `expert-megatron-bridge`: `3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/`
-- `expert-megatron-lm`: `3rdparty/Megatron-LM-workspace/Megatron-LM/`
+- `expert-megatron-bridge`: `3rdparty/Megatron-LM/`
+- `expert-megatron-lm`: `3rdparty/Megatron-LM/`
 - `expert-gym`: `3rdparty/Gym-workspace/Gym/`
 
 ```

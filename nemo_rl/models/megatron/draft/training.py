@@ -28,7 +28,7 @@ from nemo_rl.models.policy.draft_config import (
 )
 
 if TYPE_CHECKING:
-    from megatron.bridge.models.model_provider import ModelProviderMixin
+    from megatron.training.models.base import ModelConfig
 
 
 class DraftSpeculator(Protocol):
@@ -39,7 +39,7 @@ class DraftSpeculator(Protocol):
     def build_model(
         self,
         *,
-        model_provider: ModelProviderMixin,
+        model_provider: ModelConfig,
         pg_collection: ProcessGroupCollection,
         policy_model_chunk: MegatronModule,
     ) -> MegatronModule | None:
@@ -55,7 +55,7 @@ class Eagle3Speculator:
     def build_model(
         self,
         *,
-        model_provider: ModelProviderMixin,
+        model_provider: ModelConfig,
         pg_collection: ProcessGroupCollection,
         policy_model_chunk: MegatronModule,
     ) -> MegatronModule | None:

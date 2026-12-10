@@ -73,7 +73,7 @@ def _make_refit_task(
 
     specs = ()
     if local_specs:
-        from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+        from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
 
         specs = tuple(
             LocalHFParamSpec(
@@ -289,7 +289,7 @@ def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_local_hf_shards_follow_bridge_specs(dtype: torch.dtype) -> None:
-    from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+    from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
 
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
@@ -366,7 +366,7 @@ def test_local_refit_names_require_safe_views_from_every_grouped_task() -> None:
 def test_local_refit_names_keep_transposed_grouped_experts_on_bridge_path(
     projection: str, transpose_on_export: bool
 ) -> None:
-    from megatron.bridge.models.conversion.param_mapping import (
+    from megatron.bridge.conversion.param_mapping import (
         FusedExpertMapping,
         FusedGatedExpertMapping,
     )
@@ -1678,7 +1678,7 @@ def test_logical_refit_tasks_dequantize_group_once(
 def test_refit_dequantizes_with_metadata_before_selecting_hf_view(
     monkeypatch: pytest.MonkeyPatch, grouped_storage: bool
 ) -> None:
-    from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+    from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
     from megatron.core import fp8_utils
 
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
@@ -1737,7 +1737,7 @@ def test_refit_dequantizes_with_metadata_before_selecting_hf_view(
 def test_megatron_refit_quantized_hooks_read_current_fused_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+    from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
 
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
@@ -1817,7 +1817,7 @@ def test_megatron_refit_hooks_refresh_after_updates_and_failures(
     source_dtype: torch.dtype,
 ) -> None:
     # Keep the optional Megatron/NCCL imports local to this mcore test.
-    from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+    from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
 
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
     import nemo_rl.weight_sync.xferdtensor as transfer_module
@@ -2064,7 +2064,7 @@ def test_megatron_refit_pre_hooks_use_current_cuda_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Keep the optional Megatron imports local to this mcore test.
-    from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+    from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
 
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
@@ -2126,7 +2126,7 @@ def test_megatron_refit_pre_hooks_use_current_cuda_stream(
 
 
 def test_qwen3vl_type_fallback_still_delegates_packing():
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+    from megatron.bridge.models.qwen.qwen3.modeling.model import Qwen3VLModel
 
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         model_self_packs_for_cp,

@@ -16,9 +16,9 @@ from dataclasses import dataclass
 from typing import Any, Callable, NamedTuple, Optional
 
 import torch
-from megatron.bridge.models.model_provider import ModelProviderMixin
-from megatron.bridge.training.config import ConfigContainer
-from megatron.bridge.training.state import GlobalState
+from megatron.training.models.base import ModelConfig
+from megatron.training.config import PretrainConfigContainer
+from nemo_rl.models.megatron.runtime import MegatronWorkerState
 from megatron.core.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer import MegatronModule
@@ -34,7 +34,7 @@ class RuntimeConfig(NamedTuple):
     parallelization, and training.
     """
 
-    megatron_cfg: ConfigContainer
+    megatron_cfg: PretrainConfigContainer
     model_cfg: Any
     dtype: torch.dtype
     optimizer_cpu_offload: bool
@@ -54,7 +54,7 @@ class ColocatedReshardPlan:
     """
 
     # Pre-wrap provider snapshot; build_inference_model mutates it to the inference layout.
-    initial_model_provider: ModelProviderMixin
+    initial_model_provider: ModelConfig
     # The resolved megatron_cfg the inference model runs with.
     inference_megatron_cfg: dict[str, Any]
 
@@ -67,7 +67,7 @@ class ModelAndOptimizerState(NamedTuple):
     optimizer, scheduler, and metadata about the model type and configuration.
     """
 
-    state: GlobalState
+    state: MegatronWorkerState
     model: MegatronModule
     optimizer: MegatronOptimizer
     scheduler: OptimizerParamScheduler

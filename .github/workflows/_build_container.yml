@@ -24,7 +24,7 @@ on:
       megatron-lm-commit:
         required: false
         default: ""
-        description: Full Megatron-LM commit SHA to check out in the Megatron-Bridge submodule.
+        description: Full Megatron-LM commit SHA to check out in the Megatron-LM submodule.
         type: string
       megatron-lock-artifact:
         required: false
@@ -118,7 +118,7 @@ jobs:
           MEGATRON_LM_COMMIT: ${{ inputs.megatron-lm-commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          megatron_lm_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
+          megatron_lm_dir="3rdparty/Megatron-LM"
           bash .github/scripts/checkout-megatron-lm-commit.sh "$megatron_lm_dir" "$MEGATRON_LM_COMMIT"
 
       - name: Download Megatron lockfile

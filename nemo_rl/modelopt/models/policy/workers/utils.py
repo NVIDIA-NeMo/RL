@@ -20,10 +20,10 @@ from pathlib import Path
 import modelopt.torch.quantization as mtq
 import torch
 import torch.nn as nn
-from megatron.bridge.models.gpt_provider import transformer_engine_layer_spec
-from megatron.bridge.models.mamba.mamba_provider import (
-    modelopt_mamba_stack_spec,
-    transformer_engine_mamba_stack_spec,
+from megatron.training.models.gpt import default_layer_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.post_training.modelopt.hybrid.model_specs import (
+    get_hybrid_stack_modelopt_spec,
 )
 from megatron.core import parallel_state
 from megatron.core.post_training.modelopt.gpt.model_specs import get_gpt_modelopt_spec
@@ -260,7 +260,7 @@ def get_quantization_layer_spec(
     sequence-packing requirement of disabling arbitrary attention masks.
     """
     if disable_modelopt_layer_spec:
-        return transformer_engine_layer_spec
+        return default_layer_spec
     return partial(
         get_gpt_modelopt_spec,
         local_core_attention=False,
@@ -275,5 +275,7 @@ def get_quantization_mamba_stack_spec(
 ):
     """Return a checkpoint-serializable Mamba stack-spec callback."""
     if disable_modelopt_layer_spec:
-        return transformer_engine_mamba_stack_spec
-    return modelopt_mamba_stack_spec
+        return hybrid_stack_spec
+    return get_hybrid_stack_modelopt_spec(
+        local_core_attention=False, remap_te_layernorm=False
+    )

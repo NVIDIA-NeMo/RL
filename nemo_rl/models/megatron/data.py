@@ -18,7 +18,7 @@ from math import lcm
 from typing import Any, Iterator, Optional, Sequence, Tuple
 
 import torch
-from megatron.bridge.training.utils.packed_seq_utils import (
+from megatron.bridge.utils.packed_seq import (
     get_packed_seq_cp_partition_indices,
 )
 from megatron.core.packed_seq_params import PackedSeqParams

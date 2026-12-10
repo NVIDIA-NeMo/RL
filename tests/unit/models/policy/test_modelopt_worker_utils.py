@@ -71,12 +71,15 @@ def _install_optional_dependency_stubs():
     )
     plugins.megatron_prefill = lambda model, input_ids, skip_return_logits: None
 
-    gpt_provider = _ensure_module("megatron.bridge.models.gpt_provider")
-    gpt_provider.transformer_engine_layer_spec = object()
+    gpt_provider = _ensure_module("megatron.training.models.gpt")
+    gpt_provider.default_layer_spec = object()
 
-    mamba_provider = _ensure_module("megatron.bridge.models.mamba.mamba_provider")
-    mamba_provider.modelopt_mamba_stack_spec = object()
-    mamba_provider.transformer_engine_mamba_stack_spec = object()
+    mamba_provider = _ensure_module("megatron.core.models.hybrid.hybrid_layer_specs")
+    hybrid_modelopt = _ensure_module(
+        "megatron.core.post_training.modelopt.hybrid.model_specs"
+    )
+    hybrid_modelopt.get_hybrid_stack_modelopt_spec = lambda **kwargs: kwargs
+    mamba_provider.hybrid_stack_spec = object()
 
     model_specs = _ensure_module("megatron.core.post_training.modelopt.gpt.model_specs")
 
@@ -474,7 +477,7 @@ def test_get_modelopt_checkpoint_dir_falls_back_to_home(monkeypatch):
 
 def test_get_quantization_layer_spec_can_be_disabled():
     assert worker_utils.get_quantization_layer_spec(True) is (
-        worker_utils.transformer_engine_layer_spec
+        worker_utils.default_layer_spec
     )
 
 

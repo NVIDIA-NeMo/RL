@@ -27,11 +27,12 @@ from typing import TYPE_CHECKING
 import ray
 import torch
 import zmq
-from megatron.bridge.training.post_training.checkpointing import (
+from megatron.post_training.checkpointing import (
     has_modelopt_state,
     load_modelopt_state,
 )
 from megatron.core.utils import unwrap_model
+from megatron.training.config import CheckpointConfig
 from modelopt.torch.quantization.nn import AnyQuantizer
 from modelopt.torch.quantization.nn.modules.quant_module import QuantModule
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
@@ -52,7 +53,7 @@ from nemo_rl.models.policy.workers.megatron_policy_worker import (
 )
 
 if TYPE_CHECKING:
-    from megatron.bridge.models.conversion.modelopt_utils import ModelOptExportPlan
+    from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
 
 
 def _quant_checkpoint_cache_suffix(config: Mapping[str, object]) -> str:
@@ -99,7 +100,9 @@ def _find_other_quant_checkpoint_caches(
         ):
             continue
         iter0_path = candidate / "iter_0000000"
-        if iter0_path.exists() and has_modelopt_state(iter0_path.as_posix()):
+        if iter0_path.exists() and has_modelopt_state(
+            iter0_path.as_posix(), checkpoint=CheckpointConfig()
+        ):
             caches.append(candidate)
     return sorted(caches)
 
@@ -163,8 +166,17 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 zmq.RCVTIMEO, MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
             )
 
+    @staticmethod
+    def _require_native_modelopt_checkpoint_support():
+        raise NotImplementedError(
+            "Native MLM bridge conversion cannot persist ModelOpt reconstruction state. "
+            "Megatron QARL is unavailable in this migration draft; calibration must not "
+            "publish a checkpoint without that state."
+        )
+
     def __init__(self, config, *args, **kwargs):
         """Initialize the MegatronQuantPolicyWorker."""
+        self._require_native_modelopt_checkpoint_support()
         megatron_cfg = config.get("megatron_cfg", {}) or {}
         # Default to True to match the underlying Megatron-Bridge
         assert not megatron_cfg.get("gradient_accumulation_fusion", True), (
@@ -253,7 +265,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             pretrained_path += _quant_checkpoint_cache_suffix(config)
             iter0_path = os.path.join(pretrained_path, "iter_0000000")
             pt_checkpoint_exists = os.path.exists(iter0_path) and has_modelopt_state(
-                iter0_path
+                iter0_path, checkpoint=CheckpointConfig()
             )
 
             pre_quantized_model_path = os.environ.get(
@@ -291,7 +303,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             )
             if os.path.exists(os.path.join(model_path, "iter_0000000")):
                 model_path = os.path.join(model_path, "iter_0000000")
-            if has_modelopt_state(model_path):
+            if has_modelopt_state(model_path, checkpoint=CheckpointConfig()):
                 disable_modelopt_layer_spec = policy_cfg.get(
                     "disable_modelopt_layer_spec", False
                 )
@@ -320,7 +332,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
         model_path = cfg.checkpoint.pretrained_checkpoint or cfg.checkpoint.load
         if os.path.exists(os.path.join(model_path, "iter_0000000")):
             model_path = os.path.join(model_path, "iter_0000000")
-        if has_modelopt_state(model_path):
+        if has_modelopt_state(model_path, checkpoint=CheckpointConfig()):
             unwrapped_model = unwrap_model(model)
             load_modelopt_state(unwrapped_model, model_path)
 
@@ -496,7 +508,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
         if plan is not None:
             return plan
 
-        from megatron.bridge.models.conversion.modelopt_utils import (
+        from megatron.bridge.conversion.modelopt_utils import (
             check_exportable_quantizers,
         )
 

@@ -15,9 +15,9 @@
 """Guards on dependency pins and exclusions declared in the root project.
 
 `megatron-energon` reaches us transitively as
-nemo-rl[mcore] -> megatron-bridge[te,ssm] -> megatron-core[dev,mlm] -> megatron-energon,
+nemo-rl[mcore] -> megatron-core[bridge,training,dev] -> megatron-energon,
 and the `mcore` extra floors it higher than Megatron-LM does. Bumping the
-Megatron-Bridge submodule moves the Megatron-LM pointer underneath us, so these tests
+Megatron-LM submodule supplies the training and bridge packages, so these tests
 fail the moment upstream's own pin changes and the floor needs a second look.
 """
 
@@ -31,12 +31,9 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 REPO_ROOT = Path(__file__).parents[2]
-MEGATRON_LM_PYPROJECT = (
-    REPO_ROOT
-    / "3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/pyproject.toml"
-)
+MEGATRON_LM_PYPROJECT = REPO_ROOT / "3rdparty/Megatron-LM/pyproject.toml"
 
-# What Megatron-LM's `dev` extra pins today. If a Megatron-Bridge bump moves this,
+# What Megatron-LM's `dev` extra pins today. If a Megatron-LM bump moves this,
 # re-check the megatron-energon floor in our `mcore` extra and update this constant in
 # the same commit.
 MEGATRON_LM_ENERGON_SPEC = "~=7.0"

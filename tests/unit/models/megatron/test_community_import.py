@@ -167,22 +167,20 @@ def test_import_model_from_hf_name_calls_bridge_save(monkeypatch, tmp_path):
         def finalize(self):
             pass
 
-        def initialize_model_parallel(self, seed):
-            self.seed = seed
-
-        def provide_distributed_model(self, wrap_with_ddp, post_wrap_hook):
-            config = SimpleNamespace()
-            return [SimpleNamespace(config=config)]
-
     class FakeBridge:
         def __init__(self):
             self.provider = FakeProvider()
             self.saved_model = None
             self.saved_path = None
 
-        def to_megatron_provider(self, load_weights):
-            assert load_weights is True
+        def get_model_config(self):
             return self.provider
+
+        def get_model(self, model_config, *, load_weights, wrap_with_ddp):
+            assert model_config is self.provider
+            assert load_weights is True
+            assert wrap_with_ddp is False
+            return [SimpleNamespace(config=model_config)]
 
         def save_megatron_model(self, megatron_model, output_path):
             self.saved_model = megatron_model

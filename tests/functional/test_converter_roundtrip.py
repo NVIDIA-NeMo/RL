@@ -32,7 +32,6 @@ import time
 from typing import Any, Dict
 
 import torch
-import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from nemo_rl.algorithms.utils import get_tokenizer
@@ -260,11 +259,11 @@ def create_megatron_checkpoint(model_name: str, temp_dir: str) -> str:
     print("Creating Megatron checkpoint...")
 
     try:
-        from megatron.bridge.training.model_load_save import (
+        from megatron.bridge.conversion.checkpoint import (
             temporary_distributed_context,
         )
     except ImportError:
-        raise ImportError("megatron.bridge.training is not available.")
+        raise ImportError("Megatron-LM bridge conversion is not available.")
 
     with temporary_distributed_context(backend="gloo"):
         megatron_checkpoint_path = os.path.join(temp_dir, "megatron_checkpoint")
@@ -343,113 +342,10 @@ def create_megatron_lora_checkpoint(
 
     Returns the path to the LoRA adapter checkpoint directory (iter_XXXXXXX format).
     """
-    print("Creating Megatron LoRA adapter checkpoint...")
-
-    from megatron.bridge import AutoBridge
-    from megatron.bridge.peft.lora import LoRA
-    from megatron.bridge.training.model_load_save import (
-        load_model_config,
-        megatron_cpu_init_context,
-        save_megatron_model,
-        temporary_distributed_context,
+    raise NotImplementedError(
+        "Native MLM adapter round-trip requires NVIDIA/Megatron-LM#9765 "
+        "and HF adapter conversion support."
     )
-    from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
-
-    lora_dim = 8
-    lora_alpha = 16
-    peft_cfg = {
-        "target_modules": [],
-        "exclude_modules": [],
-        "dim": lora_dim,
-        "alpha": lora_alpha,
-        "dropout": 0.0,
-        "dropout_position": "pre",
-        "lora_A_init_method": "xavier",
-        "lora_B_init_method": "zero",
-        "a2a_experimental": False,
-    }
-
-    bridge = AutoBridge.from_hf_pretrained(model_name, trust_remote_code=True)
-
-    with temporary_distributed_context(backend="gloo"):
-        model_parallel_cuda_manual_seed(0)
-
-        model_cfg, _ = load_model_config(base_ckpt_path)
-        model_cfg.tensor_model_parallel_size = 1
-        model_cfg.pipeline_model_parallel_size = 1
-        model_cfg.num_layers_in_first_pipeline_stage = None
-        model_cfg.num_layers_in_last_pipeline_stage = None
-        model_cfg.context_parallel_size = 1
-        model_cfg.expert_model_parallel_size = 1
-        model_cfg.expert_tensor_parallel_size = 1
-        model_cfg.moe_extended_tp = False
-        model_cfg.sequence_parallel = False
-        model_cfg.perform_initialization = False
-        model_cfg.virtual_pipeline_model_parallel_size = None
-        model_cfg.hierarchical_context_parallel_sizes = None
-        model_cfg.fp8 = None
-        model_cfg.fp8_param = False
-
-        peft = LoRA(**peft_cfg)
-        if hasattr(model_cfg, "finalize"):
-            model_cfg.finalize()
-        with megatron_cpu_init_context(model_cfg):
-            megatron_model = model_cfg.provide_distributed_model(
-                wrap_with_ddp=False,
-                use_cpu_initialization=True,
-            )
-        gc.collect()
-
-        for m in megatron_model:
-            m.requires_grad_(False)
-
-        # Save the base model first to create the checkpoint directory structure
-        # and write run_config.yaml (which contains the "model" key needed by
-        # load_model_config). Adapter weights are saved separately below.
-        adapter_dir = os.path.join(temp_dir, "lora_adapter_checkpoint")
-        save_megatron_model(megatron_model, adapter_dir)
-        iter_dir = os.path.join(adapter_dir, "iter_0000000")
-
-        # Apply LoRA wrappers (same pattern as merge_lora_to_hf) and perturb
-        # adapter weights so that the merge produces something different from base.
-        megatron_model = peft(megatron_model, training=False)
-        gc.collect()
-
-        torch.manual_seed(42)
-        for m in megatron_model:
-            for name, param in m.named_parameters():
-                if "lora_" in name or "adapter" in name:
-                    param.data.normal_(0, 0.01)
-
-        # Save only the adapter weights using dist_checkpointing, which is the
-        # format that merge_lora_to_hf expects to load from adapter_ckpt.
-        from megatron.bridge.training.checkpointing import (
-            _generate_model_state_dict,
-            apply_peft_adapter_filter_to_state_dict,
-        )
-        from megatron.core import dist_checkpointing
-
-        adapter_sharded_sd = _generate_model_state_dict(megatron_model, {})
-        adapter_sharded_sd = apply_peft_adapter_filter_to_state_dict(
-            adapter_sharded_sd, peft
-        )
-        dist_checkpointing.save(adapter_sharded_sd, iter_dir)
-
-        # Merge the peft section into run_config.yaml so that both
-        # load_model_config (needs "model") and the LoRA converter
-        # (needs "peft") can find what they expect.
-        run_config_path = os.path.join(iter_dir, "run_config.yaml")
-        with open(run_config_path) as f:
-            run_config = yaml.safe_load(f)
-        run_config["peft"] = peft_cfg
-        with open(run_config_path, "w") as f:
-            yaml.dump(run_config, f)
-
-        del megatron_model
-        gc.collect()
-
-    print(f"✓ LoRA adapter checkpoint saved to: {iter_dir}")
-    return iter_dir
 
 
 def main():

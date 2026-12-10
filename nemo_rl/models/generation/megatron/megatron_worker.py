@@ -148,11 +148,11 @@ def _configure_inference_optimized_layer_spec(model_provider: Any) -> None:
     """
     # Bridge imports ModelOpt plugins that can re-enter MCore while this module
     # is still initializing, so keep this cycle-sensitive provider import local.
-    from megatron.bridge.models.gpt_provider import GPTModelProvider, default_layer_spec
+    from megatron.training.models.gpt import GPTModelConfig, default_layer_spec
 
-    if not isinstance(model_provider, GPTModelProvider):
+    if not isinstance(model_provider, GPTModelConfig):
         return
-    if model_provider.transformer_layer_spec is not default_layer_spec:
+    if model_provider.transformer_layer_spec not in (None, default_layer_spec):
         return
     model_provider.transformer_layer_spec = _inference_optimized_transformer_layer_spec
 

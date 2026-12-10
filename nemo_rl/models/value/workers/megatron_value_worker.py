@@ -22,17 +22,15 @@ from typing import Any, Iterator, Optional, TypeVar
 
 import ray
 import torch
-from megatron.bridge.training.checkpointing import (
-    maybe_finalize_async_save,
-    save_checkpoint,
-)
-from megatron.bridge.training.utils.pg_utils import get_pg_collection
-from megatron.bridge.training.utils.train_utils import (
-    LinearForLastLayer,
+from megatron.training.checkpointing import save_checkpoint
+from megatron.training.async_utils import maybe_finalize_async_save
+from nemo_rl.models.megatron.runtime import get_pg_collection
+from nemo_rl.models.megatron.critic_head import LinearForLastLayer
+from megatron.training.utils import (
     logical_and_across_model_parallel_group,
     reduce_max_stat_across_model_parallel_group,
 )
-from megatron.bridge.utils.common_utils import get_rank_safe
+from megatron.core._rank_utils import safe_get_rank as get_rank_safe
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
@@ -1316,15 +1314,10 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
 
         maybe_enable_msc(weights_path)
 
-        original_save_path = self.mcore_state.cfg.checkpoint.save
-
         try:
             maybe_finalize_async_save(
-                self.mcore_state,
-                ckpt_cfg=self.mcore_state.cfg.checkpoint,
                 blocking=False,
             )
-            self.mcore_state.cfg.checkpoint.save = weights_path
 
             optimizer_to_save = None
             scheduler_to_save = None
@@ -1347,17 +1340,16 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
 
             # Save Megatron backbone checkpoint
             save_checkpoint(
-                state=self.mcore_state,
+                iteration=self.mcore_state.train_state.iteration,
+                save=weights_path,
                 model=[self.model],
                 optimizer=optimizer_to_save,
                 opt_param_scheduler=scheduler_to_save,
-                num_floating_point_operations_so_far=self.mcore_state.train_state.floating_point_operations_so_far,
+                num_floating_point_operations_so_far=self.mcore_state.train_state.num_floating_point_operations_so_far,
                 checkpointing_context=self.checkpointing_context,
             )
 
             maybe_finalize_async_save(
-                self.mcore_state,
-                ckpt_cfg=self.mcore_state.cfg.checkpoint,
                 blocking=True,
                 terminate=True,
             )
@@ -1371,8 +1363,6 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
         except Exception as e:
             print(f"Failed to save value checkpoint to {weights_path}: {e}")
             raise
-        finally:
-            self.mcore_state.cfg.checkpoint.save = original_save_path
 
     def load_checkpoint(self, weights_path: str, optimizer_path: Optional[str] = None):
         """Load a checkpoint for the value model."""

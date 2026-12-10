@@ -145,7 +145,7 @@ fi
 export COMMAND="\
 mkdir -p '${HF_HOME}' '${HF_DATASETS_CACHE}' '${HF_MODULES_CACHE}' '${NRL_MEGATRON_CHECKPOINT_DIR}' '${TRITON_CACHE_DIR}' '${RESULTS_DIR}' && \
 cd '${NEMORL}' && \
-export PYTHONPATH='${NEMORL}:${NEMORL}/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src:${NEMORL}/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM':\${PYTHONPATH:-} && \
+export PYTHONPATH='${NEMORL}:${NEMORL}/3rdparty/Megatron-LM':\${PYTHONPATH:-} && \
 ${WANDB_PIN_SNIPPET}${RUNNER} python examples/run_vlm_mpo.py --config '${CONFIG_PATH}' \
 cluster.num_nodes=${NUM_NODES} \
 policy.model_name='${MODEL_NAME}' \

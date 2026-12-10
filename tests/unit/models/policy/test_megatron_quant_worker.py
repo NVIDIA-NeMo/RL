@@ -181,10 +181,9 @@ def create_quant_megatron_test_config(model_name, tp=1, pp=1, precision="float32
 def test_modelopt_layer_spec_config_selects_layer_specs():
     from functools import partial
 
-    from megatron.bridge.models.gpt_provider import transformer_engine_layer_spec
-    from megatron.bridge.models.mamba.mamba_provider import (
-        modelopt_mamba_stack_spec,
-        transformer_engine_mamba_stack_spec,
+    from megatron.training.models.gpt import default_layer_spec
+    from megatron.core.models.hybrid.hybrid_layer_specs import (
+        hybrid_stack_spec,
     )
     from megatron.core.post_training.modelopt.gpt.model_specs import (
         get_gpt_modelopt_spec,
@@ -195,15 +194,19 @@ def test_modelopt_layer_spec_config_selects_layer_specs():
         get_quantization_mamba_stack_spec,
     )
 
-    assert get_quantization_layer_spec(True) is transformer_engine_layer_spec
-    assert (
-        get_quantization_mamba_stack_spec(True) is transformer_engine_mamba_stack_spec
-    )
+    assert get_quantization_layer_spec(True) is default_layer_spec
+    assert get_quantization_mamba_stack_spec(True) is hybrid_stack_spec
 
     layer_spec = get_quantization_layer_spec(False)
     assert isinstance(layer_spec, partial)
     assert layer_spec.func is get_gpt_modelopt_spec
-    assert get_quantization_mamba_stack_spec(False) is modelopt_mamba_stack_spec
+    from megatron.core.post_training.modelopt.hybrid.model_specs import (
+        get_hybrid_stack_modelopt_spec,
+    )
+
+    assert get_quantization_mamba_stack_spec(False) == get_hybrid_stack_modelopt_spec(
+        local_core_attention=False, remap_te_layernorm=False
+    )
 
 
 @requires_weight_folding
@@ -426,7 +429,7 @@ def test_modelopt_real_quant_cpu_and_gpu_exports_are_byte_identical(
     quant_mode: str,
 ) -> None:
     # Megatron Bridge is an optional dependency needed only by this CUDA test.
-    from megatron.bridge.models.conversion.model_bridge import HFWeightTuple
+    from megatron.bridge.conversion.model_bridge import HFWeightTuple
     from modelopt.torch.export import (
         capture_quantized_weight_export_state,
         export_quantized_weight_tensors,

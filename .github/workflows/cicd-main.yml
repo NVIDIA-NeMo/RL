@@ -49,7 +49,7 @@ on:
           - h100
           - gb200
       megatron_lm_commit:
-        description: "Full Megatron-LM commit SHA to check out in the Megatron-Bridge submodule."
+        description: "Full Megatron-LM commit SHA to check out in the Megatron-LM submodule."
         required: false
         default: ""
         type: string
@@ -495,7 +495,7 @@ jobs:
           MEGATRON_LM_COMMIT: ${{ needs.pre-flight.outputs.megatron_lm_commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          megatron_lm_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
+          megatron_lm_dir="3rdparty/Megatron-LM"
           bash .github/scripts/checkout-megatron-lm-commit.sh "$megatron_lm_dir" "$MEGATRON_LM_COMMIT"
 
       - name: Read uv version from Dockerfile
@@ -524,7 +524,7 @@ jobs:
           NEMO_RL_COMMIT: ${{ needs.pre-flight.outputs.test_sha }}
         run: |
           artifact_dir="$RUNNER_TEMP/megatron-lock"
-          megatron_lm_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
+          megatron_lm_dir="3rdparty/Megatron-LM"
           actual_nemo_rl_commit="$(git rev-parse HEAD)"
           actual_megatron_lm_commit="$(git -C "$megatron_lm_dir" rev-parse HEAD)"
           test "$actual_nemo_rl_commit" = "${NEMO_RL_COMMIT,,}"

@@ -40,13 +40,9 @@ Usage (requires mcore extra):
 """
 
 import argparse
-import gc
 import logging
 import os
-import sys
-from contextlib import contextmanager
 
-import yaml
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s: %(message)s"
@@ -91,123 +87,14 @@ def parse_args():
     return args
 
 
-@contextmanager
 def _build_megatron_model_with_lora(
-    base_ckpt: str,
-    adapter_ckpt: str,
-    hf_model_name: str,
+    base_ckpt: str, adapter_ckpt: str, hf_model_name: str
 ):
-    """Build a single-rank Megatron model with LoRA weights loaded for export flows."""
-    from megatron.bridge import AutoBridge
-    from megatron.bridge.peft.lora import LoRA
-    from megatron.bridge.training.checkpointing import (
-        _generate_model_state_dict,
-        _load_model_weights_from_checkpoint,
-        apply_peft_adapter_filter_to_state_dict,
+    """Require the pending native MLM adapter conversion implementation."""
+    raise NotImplementedError(
+        "LoRA conversion requires native MLM PEFT (NVIDIA/Megatron-LM#9765) "
+        "and HF adapter export integration. The MLM migration remains a draft."
     )
-    from megatron.bridge.training.model_load_save import (
-        load_model_config,
-        megatron_cpu_init_context,
-        temporary_distributed_context,
-    )
-    from megatron.core import dist_checkpointing
-
-    bridge = AutoBridge.from_hf_pretrained(hf_model_name, trust_remote_code=True)
-
-    adapter_run_config_path = os.path.join(adapter_ckpt, "run_config.yaml")
-    with open(adapter_run_config_path) as f:
-        adapter_run_config = yaml.safe_load(f)
-
-    peft_section = adapter_run_config.get("peft")
-    if peft_section is None:
-        raise ValueError(f"No 'peft' section found in {adapter_run_config_path}")
-
-    logger.info(
-        f"LoRA config: dim={peft_section.get('dim')}, alpha={peft_section.get('alpha')}"
-    )
-
-    with temporary_distributed_context(backend="gloo"):
-        from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
-
-        model_parallel_cuda_manual_seed(0)
-
-        model_cfg, _ = load_model_config(adapter_ckpt)
-        model_cfg.tensor_model_parallel_size = 1
-        model_cfg.pipeline_model_parallel_size = 1
-        model_cfg.num_layers_in_first_pipeline_stage = None
-        model_cfg.num_layers_in_last_pipeline_stage = None
-        model_cfg.context_parallel_size = 1
-        model_cfg.expert_model_parallel_size = 1
-        model_cfg.expert_tensor_parallel_size = 1
-        model_cfg.moe_extended_tp = False
-        model_cfg.sequence_parallel = False
-        model_cfg.perform_initialization = False
-        model_cfg.virtual_pipeline_model_parallel_size = None
-        model_cfg.hierarchical_context_parallel_sizes = None
-        model_cfg.fp8 = None
-        model_cfg.fp8_param = False
-        model_cfg.gradient_accumulation_fusion = False
-
-        peft = LoRA(
-            target_modules=peft_section.get("target_modules", []),
-            exclude_modules=peft_section.get("exclude_modules", []),
-            dim=peft_section["dim"],
-            alpha=peft_section["alpha"],
-            dropout=peft_section.get("dropout", 0.0),
-            dropout_position=peft_section.get("dropout_position", "pre"),
-            lora_A_init_method=peft_section.get("lora_A_init_method", "xavier"),
-            lora_B_init_method=peft_section.get("lora_B_init_method", "zero"),
-            a2a_experimental=peft_section.get("a2a_experimental", False),
-        )
-
-        logger.info(
-            "Building base model on CPU (LoRA wrappers applied after base weights are loaded)..."
-        )
-        if hasattr(model_cfg, "finalize"):
-            model_cfg.finalize()
-        with megatron_cpu_init_context(model_cfg):
-            megatron_model = model_cfg.provide_distributed_model(
-                wrap_with_ddp=False,
-                use_cpu_initialization=True,
-            )
-        gc.collect()
-
-        for m in megatron_model:
-            m.requires_grad_(False)
-
-        logger.info(f"Loading base model from {base_ckpt}...")
-        _load_model_weights_from_checkpoint(base_ckpt, megatron_model, strict=False)
-        gc.collect()
-
-        logger.info("Applying LoRA wrappers to model...")
-        megatron_model = peft(megatron_model, training=False)
-        gc.collect()
-
-        logger.info(f"Loading LoRA adapter from {adapter_ckpt}...")
-        adapter_sharded_state_dict = _generate_model_state_dict(megatron_model, {})
-        adapter_sharded_state_dict = apply_peft_adapter_filter_to_state_dict(
-            adapter_sharded_state_dict, peft
-        )
-        loaded_adapter_state_dict = dist_checkpointing.load(
-            adapter_sharded_state_dict, adapter_ckpt
-        )
-        model_key = (
-            "model"
-            if "model" in loaded_adapter_state_dict
-            else next(k for k in loaded_adapter_state_dict if k.startswith("model"))
-        )
-        for m in megatron_model:
-            m.load_state_dict(loaded_adapter_state_dict[model_key], strict=False)
-        gc.collect()
-
-        try:
-            yield bridge, megatron_model, peft
-        finally:
-            del megatron_model
-            gc.collect()
-            logger.info("Freed model memory.")
-            sys.stderr.flush()
-            sys.stdout.flush()
 
 
 def merge_lora_to_hf(

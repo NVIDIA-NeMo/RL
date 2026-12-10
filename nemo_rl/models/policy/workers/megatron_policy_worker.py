@@ -28,19 +28,19 @@ log = logging.getLogger(__name__)
 
 import ray
 import torch
-from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
-from megatron.bridge.training.checkpointing import (
+from megatron.bridge.conversion.param_mapping import LocalHFParamSpec
+from megatron.training.checkpointing import save_checkpoint
+from megatron.training.async_utils import (
     is_empty_async_queue,
     maybe_finalize_async_save,
-    save_checkpoint,
 )
-from megatron.bridge.training.setup import _preserve_rng_state
-from megatron.bridge.training.utils.pg_utils import get_pg_collection
-from megatron.bridge.training.utils.train_utils import (
+from nemo_rl.models.megatron.runtime import preserve_rng_state as _preserve_rng_state
+from nemo_rl.models.megatron.runtime import get_pg_collection
+from megatron.training.utils import (
     logical_and_across_model_parallel_group,
     reduce_max_stat_across_model_parallel_group,
 )
-from megatron.bridge.utils.common_utils import get_rank_safe
+from megatron.core._rank_utils import safe_get_rank as get_rank_safe
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel
 from megatron.core.distributed.finalize_model_grads import reset_model_temporary_tensors
@@ -1781,21 +1781,13 @@ class MegatronPolicyWorkerImpl(
         # so flops_per_sample * gbs would overcount by the packing factor.
         if not self.cfg.get("sequence_packing", {}).get("enabled", False):
             try:  # pragma: no cover
-                from megatron.bridge.training.utils import flop_utils as _mb_flop_utils
+                from megatron.training.training import num_floating_point_operations
 
-                # cfg.model.seq_length is set from max_position_embeddings (model max context)
-                # via CONFIG_MAPPING, not from max_total_sequence_length. Override it with the
-                # actual training sequence length so FLOPs are not inflated.
-                _orig_seq = self.mcore_state.cfg.model.seq_length
-                self.mcore_state.cfg.model.seq_length = self.cfg[
-                    "max_total_sequence_length"
-                ]
-                try:
-                    flops_per_sample = _mb_flop_utils.num_floating_point_operations(
-                        self.mcore_state.cfg, batch_size=1
-                    )
-                finally:
-                    self.mcore_state.cfg.model.seq_length = _orig_seq
+                flops_per_sample = num_floating_point_operations(
+                    self.mcore_state.cfg.model,
+                    batch_size=1,
+                    sequence_length=self.cfg["max_total_sequence_length"],
+                )
 
                 metrics[TOTAL_FLOPS_KEY] = flops_per_sample * gbs * num_global_batches
                 metrics["num_ranks"] = torch.distributed.get_world_size()
@@ -5309,7 +5301,6 @@ class MegatronPolicyWorkerImpl(
 
         maybe_enable_msc(weights_path)
 
-        original_save_path = self.mcore_state.cfg.checkpoint.save
         is_async = self.mcore_state.cfg.checkpoint.async_save
         if is_async and self._requires_nvrx_cuda_cache_release():
             # Set this before saving so an exception path can still tear down a
@@ -5320,8 +5311,6 @@ class MegatronPolicyWorkerImpl(
             # Block until any previous async save is fully written to disk.
             # With sync save this is a no-op.
             maybe_finalize_async_save(
-                self.mcore_state,
-                ckpt_cfg=self.mcore_state.cfg.checkpoint,
                 blocking=True,
             )
 
@@ -5336,8 +5325,6 @@ class MegatronPolicyWorkerImpl(
             ):
                 self.move_optimizer("cuda")
             torch.cuda.synchronize()
-
-            self.mcore_state.cfg.checkpoint.save = weights_path
 
             optimizer_to_save = None
             scheduler_to_save = None
@@ -5375,19 +5362,18 @@ class MegatronPolicyWorkerImpl(
             torch.cuda.empty_cache()
 
             save_checkpoint(
-                state=self.mcore_state,
+                iteration=self.mcore_state.train_state.iteration,
+                save=weights_path,
                 model=[self.model],
                 optimizer=optimizer_to_save,
                 opt_param_scheduler=scheduler_to_save,
-                num_floating_point_operations_so_far=self.mcore_state.train_state.floating_point_operations_so_far,
+                num_floating_point_operations_so_far=self.mcore_state.train_state.num_floating_point_operations_so_far,
                 checkpointing_context=self.checkpointing_context,
             )
 
             if not is_async:
                 # Sync path: finalize immediately (runs finalize_fns + barrier).
                 maybe_finalize_async_save(
-                    self.mcore_state,
-                    ckpt_cfg=self.mcore_state.cfg.checkpoint,
                     blocking=True,
                 )
             if reenable_forward_pre_hook:
@@ -5399,8 +5385,6 @@ class MegatronPolicyWorkerImpl(
         except Exception as e:
             print(f"Failed to save checkpoint to {weights_path}: {e}")
             raise
-        finally:
-            self.mcore_state.cfg.checkpoint.save = original_save_path
 
     def _requires_nvrx_cuda_cache_release(self) -> bool:
         """Whether checkpoint finalization must also drop cached CUDA IPC handles."""
@@ -5429,8 +5413,6 @@ class MegatronPolicyWorkerImpl(
             and self._requires_nvrx_cuda_cache_release()
         )
         maybe_finalize_async_save(
-            self.mcore_state,
-            ckpt_cfg=self.mcore_state.cfg.checkpoint,
             blocking=True,
             terminate=release_cuda_cache,
         )
@@ -5454,7 +5436,7 @@ class MegatronPolicyWorkerImpl(
                 "finalize all-reduces on the default process group."
             )
         ckpt_cfg = self.mcore_state.cfg.checkpoint
-        if not ckpt_cfg.async_save or is_empty_async_queue(self.mcore_state):
+        if not ckpt_cfg.async_save or is_empty_async_queue():
             return True
         if (
             self._async_checkpoint_cuda_cache_active
@@ -5464,8 +5446,8 @@ class MegatronPolicyWorkerImpl(
             # the blocking path for that case.
             self.finalize_async_save()
             return True
-        maybe_finalize_async_save(self.mcore_state, ckpt_cfg=ckpt_cfg, blocking=False)
-        return is_empty_async_queue(self.mcore_state)
+        maybe_finalize_async_save(blocking=False)
+        return is_empty_async_queue()
 
     def load_checkpoint(self, weights_path: str, optimizer_path: Optional[str] = None):
         """Load a training checkpoint.

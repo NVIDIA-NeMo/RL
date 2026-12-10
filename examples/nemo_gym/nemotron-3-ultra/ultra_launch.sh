@@ -738,7 +738,7 @@ fi
 #   /opt/nemo-rl/nemo_rl                                              — Python package
 #   /opt/nemo-rl/examples/configs                                     — YAML configs
 #   /opt/nemo-rl/3rdparty/Megatron-LM-workspace/Megatron-LM           — Megatron-LM
-#   /opt/nemo-rl/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge   — Megatron-Bridge
+#   /opt/nemo-rl/3rdparty/Megatron-LM   — Megatron-LM
 #   /opt/nemo-rl/3rdparty/Gym-workspace/Gym                           — NeMo-Gym
 # =============================================================================
 _append_mount() {
