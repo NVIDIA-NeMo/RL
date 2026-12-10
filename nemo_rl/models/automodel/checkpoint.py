@@ -150,6 +150,13 @@ def _patch_qwen_vl_vision_key_mapping() -> None:
     if os.environ.get("NRL_DISABLE_QWENVL_VISION_PATCH") == "1":
         return
 
+    # transformers #45358 (v5.6) fixed the mapping; newer stacks need no workaround.
+    import transformers
+    from packaging.version import Version
+
+    if Version(transformers.__version__) >= Version("5.6.0"):
+        return
+
     import nemo_automodel.components.checkpoint.checkpointing as _am_ckpt
 
     _vision_nested = {"qwen2_5_vl", "qwen2_vl"}
@@ -158,8 +165,9 @@ def _patch_qwen_vl_vision_key_mapping() -> None:
     if getattr(_orig, "_nrl_vision_patch", False):
         return
 
-    def _patched_get_combined_key_mapping(model_type, model_key_mapping=None):
-        result = _orig(model_type, model_key_mapping)
+    def _patched_get_combined_key_mapping(model_type, *args, **kwargs):
+        # Pass through any extra arguments (newer Automodel adds ``model=``).
+        result = _orig(model_type, *args, **kwargs)
         if model_type in _vision_nested:
             result = dict(result or {})
             if not any(str(t).startswith("model.visual") for t in result.values()):

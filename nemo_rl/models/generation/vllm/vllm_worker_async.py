@@ -785,6 +785,17 @@ class VllmAsyncGenerationWorkerImpl(
         if self._sparse_refit_receiver is not None:
             self._sparse_refit_receiver.set_async_loop(self._engine_loop)
         if self.llm is not None:
+            text_config = self.llm.vllm_config.model_config.hf_text_config
+            if bool(getattr(text_config, "ple_layer_ids", ())):
+                installed = await resolve_collective_rpc_result(
+                    self.llm.collective_rpc(
+                        "install_ple_ngram_context_fix", args=tuple()
+                    )
+                )
+                print(
+                    f"  • PLE n-gram rolling-context fix installed: {installed}",
+                    flush=True,
+                )
             await self.llm.collective_rpc("bind_numa", args=tuple())
             if parse_nvfp4_pertoken_rollout(self.cfg) is not None:
                 target_counts = await resolve_collective_rpc_result(

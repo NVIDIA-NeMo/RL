@@ -55,6 +55,15 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
+from nemo_rl.models.automodel.model_owned import (
+    gather_model_owned_manifest,
+    get_model_owned_grad_divisor,
+    get_model_owned_process_group,
+    mark_owner_sharded_tables,
+    replicate_model_owned_hf_tensors,
+    restore_model_owned_markers,
+    snapshot_model_owned_markers,
+)
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -154,7 +163,10 @@ class _TrainStepState:
 
 
 def _refit_tensor_dtype(
-    fqn: str, tensor: torch.Tensor, default_dtype: torch.dtype
+    fqn: str,
+    tensor: torch.Tensor,
+    default_dtype: torch.dtype,
+    preserve_param_dtype: bool = False,
 ) -> torch.dtype:
     """Preserve the dtype of non-floating-point buffers and FP32 MoE router state.
 
@@ -162,8 +174,14 @@ def _refit_tensor_dtype(
     keep their dtype — token ids are not representable in bf16. FP32
     ``e_score_correction_bias`` tensors are inference-critical MoE router
     state and must also stay FP32.
+
+    With ``preserve_param_dtype`` every tensor keeps the dtype chosen by the
+    model's state-dict adapter. Models that intentionally mix parameter dtypes
+    (for example FP32 GatedDeltaNet ``A_log``/``dt_bias`` next to BF16 weights)
+    would otherwise be irreversibly quantized before refit; the rollout loader
+    casts on receipt where its live parameter uses another dtype.
     """
-    if not tensor.is_floating_point():
+    if not tensor.is_floating_point() or preserve_param_dtype:
         return tensor.dtype
     is_router_correction_bias = fqn.rsplit(".", maxsplit=1)[-1] == (
         "e_score_correction_bias"
@@ -270,7 +288,10 @@ def automodel_lora_params_generator(
 
 
 def _module_params_generator(
-    model: nn.Module, target_dtype: torch.dtype
+    model: nn.Module,
+    target_dtype: torch.dtype,
+    *,
+    preserve_param_dtype: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Generator that yields (name, tensor) pairs, converting DTensors to local tensors and adapting to HF format.
 
@@ -294,17 +315,47 @@ def _module_params_generator(
     module_map = {
         canonical_parameter_fqn(name): module for name, module in model.named_modules()
     }
+    mark_owner_sharded_tables(model)
     state_dict = model.state_dict()
+    parameter_map = dict(model.named_parameters())
     _assert_lora_modules_reachable(module_map, state_dict)
     for name, tensor in state_dict.items():
         if _is_lora_adapter_tensor(name):
+            continue
+        parameter = parameter_map.get(name)
+        if get_model_owned_grad_divisor(parameter) is not None:
+            # Model-owned DTensors (e.g. Qwen4's PLE n-gram table) export
+            # rank-local HF views; full_tensor() would materialize the global
+            # parameter on one GPU. Broadcast the disjoint views one at a time
+            # so every rank streams the complete checkpoint-key set.
+            assert parameter is not None
+            if not isinstance(tensor, DTensor):
+                raise TypeError(
+                    f"Model-owned parameter {name!r} must remain a DTensor in "
+                    "state_dict()"
+                )
+            local_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
+            if any(isinstance(view, DTensor) for _, view in local_views):
+                raise TypeError(
+                    "State-dict adapter must export model-owned parameter "
+                    f"{name!r} as rank-local tensors"
+                )
+            yield from replicate_model_owned_hf_tensors(
+                local_views,
+                process_group=get_model_owned_process_group(parameter),
+                target_dtype=target_dtype,
+                device=tensor.to_local().device,
+            )
+            del local_views
             continue
         full_tensor = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
         merged_tensor = _maybe_merge_lora_weight(module_map, name, full_tensor)
 
         adapted_fqn_tensors = _maybe_adapt_tensor_to_hf(model, name, merged_tensor)
         for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
-            refit_dtype = _refit_tensor_dtype(adapted_fqn, adapted_tensor, target_dtype)
+            refit_dtype = _refit_tensor_dtype(
+                adapted_fqn, adapted_tensor, target_dtype, preserve_param_dtype
+            )
             yield (
                 adapted_fqn,
                 adapted_tensor.to(refit_dtype, non_blocking=True).contiguous(),
@@ -319,13 +370,17 @@ def automodel_params_generator(
     model: nn.Module,
     target_dtype: torch.dtype,
     draft_model: Optional[nn.Module] = None,
+    *,
+    preserve_param_dtype: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Policy weights, followed by ``draft.<name>`` weights when co-training.
 
     The draft is a plain HF module (no LoRA, no state-dict adapter), so
     ``_module_params_generator``'s merge/adapt steps are no-ops for it.
     """
-    yield from _module_params_generator(model, target_dtype)
+    yield from _module_params_generator(
+        model, target_dtype, preserve_param_dtype=preserve_param_dtype
+    )
     if draft_model is not None:
         from nemo_rl.models.automodel.draft.runtime import draft_refit_export_name
 
@@ -693,10 +748,17 @@ class AutomodelPolicyWorkerImpl(
                 self.model, lora_enabled=self.lora_enabled
             )
 
+        self._refit_preserve_param_dtype = bool(
+            config["automodel_cfg"].get("refit_preserve_param_dtype", False)
+        )
         self._weight_exporter = (
             PipelineWeightExporter(
                 self.pipeline,
-                local_params=lambda: _module_params_generator(self.model, self.dtype),
+                local_params=lambda: _module_params_generator(
+                    self.model,
+                    self.dtype,
+                    preserve_param_dtype=self._refit_preserve_param_dtype,
+                ),
             )
             if self.pipeline is not None
             else None
@@ -1850,8 +1912,30 @@ class AutomodelPolicyWorkerImpl(
                 )
             }
         state_dict_info = {}
+        mark_owner_sharded_tables(self.model)
+        parameter_map = dict(self.model.named_parameters())
         for name, tensor in self.model.state_dict().items():
             if _is_lora_adapter_tensor(name):
+                continue
+            parameter = parameter_map.get(name)
+            if get_model_owned_grad_divisor(parameter) is not None:
+                # Same disjoint-view contract as _module_params_generator: merge
+                # the owner ranks' manifests so every rank reports the full set.
+                assert parameter is not None
+                local_manifest = {
+                    adapted_fqn: (adapted_tensor.shape, self.dtype)
+                    for adapted_fqn, adapted_tensor in _maybe_adapt_tensor_to_hf(
+                        self.model, name, tensor
+                    )
+                }
+                for adapted_fqn, metadata in gather_model_owned_manifest(
+                    local_manifest, get_model_owned_process_group(parameter)
+                ).items():
+                    if adapted_fqn in state_dict_info:
+                        raise ValueError(
+                            f"Duplicate HF refit key exported by the policy: {adapted_fqn!r}"
+                        )
+                    state_dict_info[adapted_fqn] = metadata
                 continue
             full_tensor = (
                 tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
@@ -1861,7 +1945,10 @@ class AutomodelPolicyWorkerImpl(
             )
             for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
                 refit_dtype = _refit_tensor_dtype(
-                    adapted_fqn, adapted_tensor, self.dtype
+                    adapted_fqn,
+                    adapted_tensor,
+                    self.dtype,
+                    self._refit_preserve_param_dtype,
                 )
                 state_dict_info[adapted_fqn] = (adapted_tensor.shape, refit_dtype)
 
@@ -1889,6 +1976,7 @@ class AutomodelPolicyWorkerImpl(
             self.model,
             self.dtype,
             draft_model=self.draft_model if include_draft else None,
+            preserve_param_dtype=self._refit_preserve_param_dtype,
         )
 
     def _refit_params_generator(
@@ -2163,8 +2251,14 @@ class AutomodelPolicyWorkerImpl(
                     state[k] = v.to(device)
 
     def move_to_device(self, model: nn.Module, device: str | torch.device) -> nn.Module:
+        # ``Module.to`` can swap tensor-subclass Parameters and drop arbitrary
+        # Python attributes; model-owned DTensors rely on their marker to stay
+        # outside ordinary FSDP gathering, so snapshot and restore it by FQN.
+        model_owned_markers = snapshot_model_owned_markers(model)
         model = self.move_buffer_to_device(model, device)
-        return model.to(device)
+        model = model.to(device)
+        restore_model_owned_markers(model, model_owned_markers)
+        return model
 
     def move_buffer_to_device(
         self, model: nn.Module, device: str | torch.device

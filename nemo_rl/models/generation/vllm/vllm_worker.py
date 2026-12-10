@@ -22,7 +22,7 @@ from typing import Any, Optional, cast
 
 import ray
 import torch
-from transformers import AutoConfig
+from transformers import AutoConfig, PretrainedConfig
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted, is_refit_abort
@@ -158,6 +158,31 @@ def _maybe_enable_vllm_native_tracing(llm_kwargs: dict[str, Any]) -> None:
         "per generation request; expect high span volume at rollout scale.",
         endpoint,
     )
+
+
+def _load_effective_hf_config(
+    model_name: str, vllm_kwargs: dict[str, Any]
+) -> PretrainedConfig:
+    """Load the checkpoint's HF config, falling back to vLLM's resolver.
+
+    A checkpoint whose ``model_type`` is registered only by vLLM (for example
+    ``qwen4_moe`` on a Transformers build that predates it) fails in
+    ``AutoConfig``; vLLM's own config loader resolves it. The fallback is
+    capability-based, not model-name based.
+    """
+    hf_config_path = vllm_kwargs.get("hf_config_path")
+    source = hf_config_path if isinstance(hf_config_path, str) else model_name
+    try:
+        return AutoConfig.from_pretrained(source, trust_remote_code=True)
+    except (ValueError, KeyError) as err:
+        from vllm.transformers_utils.config import get_config
+
+        print(
+            f"AutoConfig could not load {source!r} ({type(err).__name__}); "
+            "resolving the config through vLLM.",
+            flush=True,
+        )
+        return get_config(source, trust_remote_code=True)
 
 
 def _resolve_enable_prefix_caching(vllm_cfg: dict[str, Any]) -> bool:
@@ -656,12 +681,13 @@ class BaseVllmGenerationWorker:
             os.environ.update(env_updates)
             vllm_kwargs.update(kwarg_updates)
 
+        hf_config = _load_effective_hf_config(self.model_name, vllm_kwargs)
         load_format = self.cfg["vllm_cfg"]["load_format"]
         # Real-quant refit fills the packed runtime from dummy weights; a BF16
         # checkpoint cannot populate packed parameters.
-        if not self.cfg.get("real_quant") and ModelFlag.VLLM_LOAD_FORMAT_AUTO.matches(
-            self.model_name
-        ):
+        if not self.cfg.get(
+            "real_quant"
+        ) and ModelFlag.VLLM_LOAD_FORMAT_AUTO.matches_config(hf_config):
             load_format = "auto"
 
         # MTP speculative decoding with load_format="dummy" gets its policy
@@ -714,7 +740,6 @@ class BaseVllmGenerationWorker:
 
         # Override HF config for gpt-oss models to ensure compatibility with megatron
         # The megatron --> hf export is done in bf16, so we disable quantization
-        hf_config = AutoConfig.from_pretrained(self.model_name, trust_remote_code=True)
         self.routed_experts_dtype = resolve_routed_experts_dtype(
             get_num_routed_experts(hf_config)
         )
@@ -1104,6 +1129,15 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
 
     def post_init(self):
         if self.llm is not None:
+            model_config = self.llm.llm_engine.model_config
+            if bool(getattr(model_config.hf_text_config, "ple_layer_ids", ())):
+                installed = self.llm.collective_rpc(
+                    "install_ple_ngram_context_fix", args=tuple()
+                )
+                print(
+                    f"  • PLE n-gram rolling-context fix installed: {installed}",
+                    flush=True,
+                )
             self.llm.collective_rpc("bind_numa", args=tuple())
             if parse_nvfp4_pertoken_rollout(self.cfg) is not None:
                 target_counts = self.llm.collective_rpc(

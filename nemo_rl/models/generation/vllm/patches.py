@@ -103,6 +103,26 @@ def _forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
     os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(sorted(merged))
 
 
+def _raise_on_pinned_vllm_else_warn(logger, message: str) -> None:
+    """Fail on the pinned vLLM 0.33 source; warn and skip on any other version.
+
+    Model-specific source patches (RADIO / Nemotron VL) are anchored on vLLM
+    0.33 text. A different vLLM (for example a model-bring-up PR build) need
+    not serve those models, so a missing anchor there must not block the
+    unrelated model being served. Siblings such as the RADIO native-name and
+    GLM SP-MoE patches already warn and skip the same way.
+    """
+    try:
+        from importlib.metadata import version
+
+        vllm_version = version("vllm")
+    except Exception:
+        vllm_version = "unknown"
+    if vllm_version.startswith("0.33."):
+        raise RuntimeError(message)
+    logger.warning("%s (vLLM %s is not the pinned 0.33; skipping.)", message, vllm_version)
+
+
 def _patch_vllm_compile_cache_per_device(logger) -> None:
     """Add the GPU's device index to vLLM's per-rank compile cache folders.
 
@@ -557,11 +577,13 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
             updated = updated.replace(old_snippet, new_snippet, 1)
         else:
             # Without the fill loop the parameters stay at dummy init.
-            raise RuntimeError(
+            _raise_on_pinned_vllm_else_warn(
+                logger,
                 "Could not apply vLLM RADIO LayerScale loader patch: the "
                 f"load_weights tail anchor was not found in {file_to_patch}. "
-                "LayerScale parameters would keep their dummy initialization."
+                "LayerScale parameters would keep their dummy initialization.",
             )
+            return
         write_back(updated)
 
     logger.info(
@@ -898,10 +920,12 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
                 write_back(content)
             return
         if any(content.count(old) != 1 for old, _ in replacements):
-            raise RuntimeError(
+            _raise_on_pinned_vllm_else_warn(
+                logger,
                 "Final vision LayerNorm patch requires the vLLM 0.33 model source "
-                f"or its fully patched equivalent: {file_to_patch}"
+                f"or its fully patched equivalent: {file_to_patch}",
             )
+            return
         for old, new in replacements:
             content = content.replace(old, new, 1)
         write_back(content)

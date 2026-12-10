@@ -6,7 +6,10 @@
 [submodule "3rdparty/Automodel-workspace/Automodel"]
 	path = 3rdparty/Automodel-workspace/Automodel
 	url = https://github.com/NVIDIA-NeMo/Automodel.git
-	branch = r0.6.0
+	# Qwen4-35B-A3B support: head of NVIDIA-NeMo/Automodel#5064 (branch
+	# HuiyingLi/feat/qwen4-35b-a3b), commit 2d86c21. Move back to a release
+	# branch once an Automodel release contains the Qwen4 MoE model.
+	branch = HuiyingLi/feat/qwen4-35b-a3b
 	shallow = true
 [submodule "3rdparty/Gym-workspace/Gym"]
 	path = 3rdparty/Gym-workspace/Gym
