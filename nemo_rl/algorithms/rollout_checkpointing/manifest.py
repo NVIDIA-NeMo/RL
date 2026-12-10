@@ -397,6 +397,9 @@ def bootstrap_compatibility_identity(
         forest = capture.get("forest")
         if forest is not None and forest.get("invalidate_rewritten_history") is False:
             forest.pop("invalidate_rewritten_history")
+    packing = dumped.get("policy", {}).get("sequence_packing")
+    if packing is not None and packing.get("share_prefixes") is False:
+        packing.pop("share_prefixes")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
