@@ -160,6 +160,9 @@ def configure_vllm_lora_refit(policy_config: Mapping[str, Any]) -> None:
     max_loras = int(vllm_kwargs.setdefault("max_loras", 1))
     vllm_kwargs.setdefault("max_cpu_loras", max_loras)
     vllm_kwargs.setdefault("lora_dtype", lora_dtype)
+    # vLLM 0.35 skips embedding and lm_head LoRA unless asked; the trainer's
+    # adapter can carry those factors (match_all_linear covers lm_head).
+    vllm_kwargs.setdefault("enable_lora_embedding_modules", True)
     additional_config = dict(vllm_kwargs.get("additional_config") or {})
     additional_config[NATIVE_LORA_CONFIG_KEY] = {"rank": rank, "alpha": alpha}
     vllm_kwargs["additional_config"] = additional_config
