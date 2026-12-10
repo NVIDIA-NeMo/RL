@@ -16,9 +16,11 @@
 # Functional test for SDPO: a 1-GPU, 2-step run of `sdpo_train` on GSM8K.
 #
 # Layers CLI overrides on configs/sdpo_gsm8k_1B.yaml to shrink the rollout
-# batch. Uses env_feedback so every failed rollout gets a teacher and the
-# distillation loss is exercised even if no rollout succeeds, then checks
-# the logged metrics.
+# batch and to run the LiveCodeBench setting: combined feedback, the
+# trust-region teacher and the rollout importance-sampling clip. With combined
+# feedback a rollout gets a teacher whether the step's rollouts all fail (the
+# environment feedback) or all succeed (a peer's solution). Then checks the
+# logged metrics.
 #
 # Discovered by the shared research functional-test runner.
 # Usage from the repository root:
@@ -44,7 +46,9 @@ $PY run_sdpo.py \
   sdpo.val_at_start=false \
   sdpo.val_at_end=false \
   sdpo.val_period=0 \
-  sdpo.feedback_source=env_feedback \
+  sdpo.feedback_source=combined \
+  sdpo.teacher_regularization=trust_region \
+  +loss_fn.rollout_importance_sampling_clip=2.0 \
   policy.train_global_batch_size=8 \
   policy.train_micro_batch_size=1 \
   cluster.gpus_per_node=1 \
