@@ -95,7 +95,9 @@ github_download() (
     set +x
     local url="$1" accept="$2"
     [[ "${url}" == https://api.github.com/repos/* ]] || return 1
-    if [[ "${GITHUB_TOKEN}" == *[!a-zA-Z0-9_]* ]]; then
+    # RFC 6750 bearer characters also cover JWTs. This excludes curl-config
+    # quoting, escapes and header/control injection without inspecting token type.
+    if [[ ! "${GITHUB_TOKEN}" =~ ^[-a-zA-Z0-9._~+/]+=*$ ]]; then
         echo "Invalid GitHub token format" >&2
         return 1
     fi

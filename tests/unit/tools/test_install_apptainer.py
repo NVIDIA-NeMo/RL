@@ -49,6 +49,7 @@ def fake_curl(tmp_path: Path) -> Path:
     curl.write_text("""#!/bin/bash
 set -eu
 printf '%s\\n' "$*" >> requests
+printf '%s\\n' "$@" >> curl-argv
 if [[ "$*" == *'--config -'* ]]; then cat >> requests; fi
 if [[ "$*" == *'/releases/tags/'* ]]; then
     printf '{"assets":[{"id":123,"name":"apptainer-1.4.5.tar.gz"}]}'
@@ -60,6 +61,9 @@ fi
     return record
 
 
+@pytest.mark.parametrize(
+    "token", ["test_token", "header.payload.signature-_", "azAZ09-._~+/=="]
+)
 @pytest.mark.parametrize(
     "url, endpoint",
     [
@@ -74,18 +78,19 @@ fi
     ],
 )
 def test_authenticated_download_hides_token(
-    tmp_path: Path, url: str, endpoint: str
+    tmp_path: Path, url: str, endpoint: str, token: str
 ) -> None:
     record = fake_curl(tmp_path)
     result = run_download(
-        tmp_path, f'download_apptainer_file "{url}" output', token="test_token"
+        tmp_path, f'download_apptainer_file "{url}" output', token=token
     )
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "output").read_text() == "downloaded"
     requests = record.read_text()
     assert endpoint in requests
-    assert "Authorization: Bearer test_token" in requests
-    assert "test_token" not in result.stdout + result.stderr
+    assert f'header = "Authorization: Bearer {token}"\n' in requests
+    assert token not in (tmp_path / "curl-argv").read_text()
+    assert token not in result.stdout + result.stderr
     assert "--location-trusted" not in requests
     if url.endswith(".patch"):
         assert "application/vnd.github.diff" in requests
@@ -149,7 +154,14 @@ def test_dependency_substitutions_and_local_names(tmp_path: Path) -> None:
     "token,url",
     [
         ("test_token", "https://example.com/source.tar.gz"),
-        ('bad"token', "https://github.com/tytso/e2fsprogs/pull/246.patch"),
+        *[
+            (
+                f"bad{character}token",
+                "https://github.com/tytso/e2fsprogs/pull/246.patch",
+            )
+            for character in ['"', "'", "\\", " ", *map(chr, range(1, 32)), chr(127)]
+        ],
+        ("bad=token", "https://github.com/tytso/e2fsprogs/pull/246.patch"),
     ],
 )
 def test_rejects_unsafe_authenticated_request(
