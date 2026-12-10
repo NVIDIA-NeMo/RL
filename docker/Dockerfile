@@ -284,6 +284,10 @@ COPY --from=nemo-rl pyproject.toml uv.lock ./
 # transformers_compat.py comes along because __init__.py imports it, and setuptools imports the
 # package to resolve the dynamic version whenever `uv lock --check` below has to build root metadata.
 COPY --from=nemo-rl nemo_rl/__init__.py nemo_rl/package_info.py nemo_rl/transformers_compat.py ./nemo_rl/
+# __init__.py also installs the DCP metadata allowlist patch; that module and its (empty)
+# parent packages use only the standard library.
+COPY --from=nemo-rl nemo_rl/models/__init__.py ./nemo_rl/models/
+COPY --from=nemo-rl nemo_rl/models/megatron/__init__.py nemo_rl/models/megatron/dcp_metadata.py ./nemo_rl/models/megatron/
 # The single source of truth for which extras each Ray actor's venv needs. Run as a
 # script by the prefetch below; imported by nemo_rl.distributed.ray_actor_environment_registry
 # at runtime. Kept dependency-free so it can be copied in without the rest of the source.
