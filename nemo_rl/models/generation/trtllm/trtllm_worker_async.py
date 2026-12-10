@@ -286,13 +286,17 @@ class TrtllmAsyncGenerationWorkerImpl:
             kv_cache_kwargs.setdefault("free_gpu_memory_fraction", gpu_mem_util)
         # TRT-LLM v1.4.0rc6 defaults use_kv_cache_manager_v2=True, whose
         # clear_reusable_blocks() asserts zero open KV caches. During in-flight
-        # weight updates under PD disaggregation, recompute_active_requests()
-        # intentionally leaves transfer-bound KV caches open before calling
-        # reset_prefix_cache(), tripping that assertion. Select V1 unless the
-        # caller explicitly opted into V2.
+        # weight updates under PD disaggregation, both finish_weight_update()
+        # and recompute_active_requests() call reset_prefix_cache() while
+        # in-flight / transfer-bound KV caches remain open, tripping that
+        # assertion. Select V1 (+ CPP transceiver below) unless the caller
+        # explicitly opted into V2.
         if (
             self._disagg_role is not None
-            and engine_cfg.get("recompute_kv_cache_after_weight_updates", False)
+            and (
+                engine_cfg.get("in_flight_weight_updates", False)
+                or engine_cfg.get("recompute_kv_cache_after_weight_updates", False)
+            )
             and "use_kv_cache_manager_v2" in getattr(KvCacheConfig, "model_fields", {})
         ):
             kv_cache_kwargs.setdefault("use_kv_cache_manager_v2", False)
