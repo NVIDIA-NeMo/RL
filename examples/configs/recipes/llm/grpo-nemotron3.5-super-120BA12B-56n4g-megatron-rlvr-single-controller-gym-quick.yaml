@@ -42,10 +42,10 @@ env:
             prompt_config: null
             type: train
 grpo:
-  # The SingleController is always async and has no validation loop.
   async_grpo: null
   max_num_steps: 3
   num_prompts_per_step: 64
+  # Periodic validation is disabled for this recipe.
   val_period: 0
 logger:
   # The test script turns TensorBoard on; its metrics feed tests/check_metrics.py.
