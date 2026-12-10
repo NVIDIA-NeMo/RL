@@ -379,7 +379,7 @@ def forward_with_post_processing_fn(
     # to read and the only symptom is an acceptance length that never becomes useful.
     capture_context, capture = get_capture_context(
         model,
-        enable_hidden_capture,
+        bool(enable_hidden_capture),
         aux_layer_indices=(
             draft_provider.capture_layer_ids() if draft_provider is not None else None
         ),

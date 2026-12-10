@@ -1157,7 +1157,7 @@ class LiLiCorrSpeculator(DFlashSpeculator):
             policy_model_chunk=policy_model_chunk,
         )
 
-    def capture_layer_ids(self) -> tuple[int, ...] | None:
+    def capture_layer_ids(self) -> tuple[int, ...]:
         """Target layers this drafter reads, taken from its own checkpoint.
 
         The config validator fills target_hidden_state_layer_ids from the checkpoint's

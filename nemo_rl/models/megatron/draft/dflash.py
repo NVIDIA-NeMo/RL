@@ -835,6 +835,7 @@ class DFlashBody(_ShardedModule):
                 attention_output.flatten(start_dim=2)
             )
             if layer.attention_conv is not None:
+                assert attention_kernel is not None
                 attention_update = layer.attention_conv.finish(
                     attention_update, attention_kernel
                 )

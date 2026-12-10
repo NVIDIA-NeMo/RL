@@ -370,6 +370,7 @@ class DraftLossWrapper:
             DraftStepState,
         )
 
+        loss_input: dict[str, Any] = {}
         if self.draft_provider is None:
             loss_input, data = self.prepare_fn(
                 logits=next_token_logits,

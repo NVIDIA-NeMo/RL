@@ -235,7 +235,8 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                         "select a capable Megatron draft provider."
                     )
                 if (
-                    config["megatron_cfg"]["context_parallel_size"] > 1
+                    cast(int, config["megatron_cfg"].get("context_parallel_size", 1))
+                    > 1
                     and not draft_config.supports_context_parallel
                 ):
                     # For a provider without CP support the hidden-state capture
