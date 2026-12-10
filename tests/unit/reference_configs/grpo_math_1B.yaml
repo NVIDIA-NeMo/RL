@@ -169,7 +169,6 @@ checkpointing:
   exit_drain_max_s: null
   ready_batch_projection: false
   ready_batch_projection_margin: 1.25
-  fresh_batch_projection: false
   fresh_batch_wave_s: null
   save_optimizer: true
   ft_keep_latest_k: null

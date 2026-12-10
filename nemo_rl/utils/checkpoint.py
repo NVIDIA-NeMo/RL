@@ -245,15 +245,15 @@ class CheckpointingConfig(BaseModel, extra="allow"):
             time less its rollout wait, instead of the mean step time. Requires
             ``checkpoint_must_save_by`` and the in_order sampler.
         ready_batch_projection_margin (float): Margin (> 1) on that projection.
-        fresh_batch_projection (bool): SingleController only. When the next step's
-            batch is incomplete, the guard projects that step as what is left of the
-            batch's rollout wave (``fresh_batch_wave_s`` less the age of its newest
-            in-flight group) plus the ready-batch estimate, never less than the mean
-            step time. With ``exit_drain_max_s``, the drain also skips a hold that
-            would end before that wave can. Requires ``fresh_batch_wave_s``,
-            ``checkpoint_must_save_by`` and the in_order sampler.
-        fresh_batch_wave_s (Optional[float]): The longest a dispatched rollout group
-            takes to become ready, in seconds (the agent timeout plus grading slack).
+        fresh_batch_wave_s (Optional[float]): SingleController only. The longest a
+            dispatched rollout group takes to become ready, in seconds (the agent
+            timeout plus grading slack). When set, and the next step's batch is
+            incomplete, the guard projects that step as what is left of the batch's
+            rollout wave (this less the age of its newest in-flight group) plus the
+            ready-batch estimate, never less than the mean step time. With
+            ``exit_drain_max_s``, the drain also skips a hold that would end before
+            that wave can. None disables it. Requires ``checkpoint_must_save_by`` and
+            the in_order sampler.
     """
 
     enabled: bool
@@ -277,7 +277,6 @@ class CheckpointingConfig(BaseModel, extra="allow"):
     ready_batch_projection_margin: Annotated[
         float, Field(gt=1.0, allow_inf_nan=False)
     ] = 1.25
-    fresh_batch_projection: bool = False
     fresh_batch_wave_s: Optional[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = (
         None
     )
@@ -301,19 +300,16 @@ class CheckpointingConfig(BaseModel, extra="allow"):
                     "checkpointing.checkpoint_must_save_by: the drain only runs when "
                     "that time guard fires, and the deadline also bounds the hold"
                 )
-        for option in ("ready_batch_projection", "fresh_batch_projection"):
-            if getattr(self, option) and self.checkpoint_must_save_by is None:
+        for option, enabled in (
+            ("ready_batch_projection", self.ready_batch_projection),
+            ("fresh_batch_wave_s", self.fresh_batch_wave_s is not None),
+        ):
+            if enabled and self.checkpoint_must_save_by is None:
                 raise ValueError(
                     f"checkpointing.{option} requires "
                     "checkpointing.checkpoint_must_save_by: it only changes how that "
                     "time guard projects the next step"
                 )
-        if self.fresh_batch_projection and self.fresh_batch_wave_s is None:
-            raise ValueError(
-                "checkpointing.fresh_batch_projection requires "
-                "checkpointing.fresh_batch_wave_s: the longest a dispatched rollout "
-                "group takes to become ready (agent timeout plus grading slack)"
-            )
         return self
 
 

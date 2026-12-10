@@ -2880,44 +2880,31 @@ class SingleControllerActor:
         return margin * statistics.fmean(times)
 
     def _fresh_batch_remaining_wave_s(
-        self,
-        next_batch: Optional[tuple[int, int]],
-        *,
-        unreadable_raises: bool = False,
+        self, next_batch: Optional[tuple[int, int]], wave_s: float
     ) -> float:
         """Seconds the next step's incomplete batch may still wait for its rollouts.
 
-        ``checkpointing.fresh_batch_wave_s`` -- the longest a dispatched group takes
-        to become ready -- less the age of the newest unready group stamped for that
-        step: the batch is complete only once that group is ready too. A whole wave
-        when a group the batch needs has not been dispatched yet, the batch's
-        readiness or a dispatch time is unknown, or generation is colocated: that
-        engine stands down while the trainer trains, so a group's age overstates
-        its progress.
+        ``wave_s`` -- the longest a dispatched group takes to become ready -- less the
+        age of the newest unready group stamped for that step: the batch is complete
+        only once that group is ready too. A whole wave when a group the batch needs
+        has not been dispatched yet, the batch's readiness or a dispatch time is
+        unknown, or generation is colocated: that engine stands down while the
+        trainer trains, so a group's age overstates its progress.
 
         Args:
             next_batch: The next step's (ready groups, groups it needs), or None if
                 it could not be read.
-            unreadable_raises: Raise when the dispatch times cannot be read, instead
-                of counting a whole wave.
+            wave_s: ``checkpointing.fresh_batch_wave_s``.
         """
-        wave_s = self._master_config.checkpointing.fresh_batch_wave_s
-        assert wave_s is not None
         if next_batch is None:
             return wave_s
         ready, target = next_batch
-        try:
-            if self._gen.blocks_training():
-                return wave_s
-            # The in_order sampler stamps the next batch target_step=trainer_version.
-            reserved_at = self._buffer.unready_reserved_at_for_target_step(
-                self._trainer_version
-            )
-        # A projection may not fail a step: an unread dispatch is a whole wave.
-        except Exception:
-            if unreadable_raises:
-                raise
+        if self._gen.blocks_training():
             return wave_s
+        # The in_order sampler stamps the next batch target_step=trainer_version.
+        reserved_at = self._buffer.unready_reserved_at_for_target_step(
+            self._trainer_version
+        )
         dispatched_at = [t for t in reserved_at if t is not None]
         if (
             not dispatched_at
@@ -2962,9 +2949,7 @@ class SingleControllerActor:
             # The nearer bound ends the hold, and names the reason when it does.
             deadline_binds = remaining_s < cap_s
             end = start + max(0.0, min(cap_s, remaining_s))
-            fresh_batch_projection = (
-                self._master_config.checkpointing.fresh_batch_projection
-            )
+            fresh_batch_wave_s = self._master_config.checkpointing.fresh_batch_wave_s
             announced = False
             while True:
                 ready, target = self._next_batch_readiness()
@@ -2979,20 +2964,13 @@ class SingleControllerActor:
                 if now >= end:
                     reason = "must_save_by" if deadline_binds else "max_drain"
                     break
-                if fresh_batch_projection:
+                if fresh_batch_wave_s is not None:
                     # Read on every poll: a group re-dispatched mid-hold moves the
                     # batch's end out again.
-                    try:
-                        remaining_wave_s: Optional[float] = (
-                            self._fresh_batch_remaining_wave_s(
-                                (ready, target), unreadable_raises=True
-                            )
-                        )
-                    # Unlike the guard, the hold acts only on a wave it measured: an
-                    # unread dispatch keeps holding, and the next poll reads again.
-                    except Exception:
-                        remaining_wave_s = None
-                    if remaining_wave_s is not None and remaining_wave_s > end - now:
+                    remaining_wave_s = self._fresh_batch_remaining_wave_s(
+                        (ready, target), fresh_batch_wave_s
+                    )
+                    if remaining_wave_s > end - now:
                         reason = "wave_exceeds_drain"
                         print(
                             f"time_guard: the batch for step {step + 1} may need "
@@ -4116,9 +4094,10 @@ class SingleControllerActor:
                 ready_batch_projection = (
                     self._master_config.checkpointing.ready_batch_projection
                 )
-                fresh_batch_projection = (
-                    self._master_config.checkpointing.fresh_batch_projection
+                fresh_batch_wave_s = (
+                    self._master_config.checkpointing.fresh_batch_wave_s
                 )
+                fresh_batch_projection = fresh_batch_wave_s is not None
                 guard_enabled = self._timeout.last_save_time != math.inf
                 # The next step's batch as (ready groups, groups it needs), read once,
                 # before the guard decides: both projections key on it, and the guard
@@ -4164,11 +4143,13 @@ class SingleControllerActor:
                 fresh_batch_projection_s: Optional[float] = None
                 remaining_wave_s: Optional[float] = None
                 if (
-                    fresh_batch_projection
+                    fresh_batch_wave_s is not None
                     and read_next_batch
                     and not next_batch_complete
                 ):
-                    remaining_wave_s = self._fresh_batch_remaining_wave_s(next_batch)
+                    remaining_wave_s = self._fresh_batch_remaining_wave_s(
+                        next_batch, fresh_batch_wave_s
+                    )
                     mean_iter_s = statistics.fmean(self._timeout.iteration_times)
                     non_generation_s = self._ready_batch_estimate_s()
                     if non_generation_s is None:

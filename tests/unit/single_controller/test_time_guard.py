@@ -753,7 +753,7 @@ def _next_batches(
 
 
 class TestFreshBatchProjection:
-    """checkpointing.fresh_batch_projection: project the rest of the next wave.
+    """checkpointing.fresh_batch_wave_s: project the rest of the next wave.
 
     Most cases stage the two steps above in a three-step run, so step 2's guard
     ends 8161s into a 12600s budget with mean_iter 4080s (12241s, which continues)
@@ -769,7 +769,6 @@ class TestFreshBatchProjection:
             "save_period": 100,
             "num_prompts_per_step": _NUM_GROUPS,
             "checkpoint_must_save_by": _GUARD_BUDGET,
-            "fresh_batch_projection": True,
             "fresh_batch_wave_s": _WAVE_S,
         }
         kwargs.update(overrides)
@@ -858,6 +857,29 @@ class TestFreshBatchProjection:
         assert "time_guard_fresh_estimate_s" not in last_train
         assert "time_guard_fresh_remaining_wave_s" not in last_train
 
+    def test_group_older_than_its_wave_leaves_no_wave(self, tmp_path, capsys):
+        # Step 3's groups were dispatched 7000s before, past the 6000s wave (stuck
+        # past their timeout): no wave is left, not a negative 1000s that would cut
+        # the non-generation part. 2.8 x 1600 = 4480s is above mean_iter (4080s), so
+        # 8161 + 4480 = 12641 >= 12600 fires.
+        mc = self._config(tmp_path, ready_batch_projection_margin=2.8)
+        buffer = _next_batches(step_2_ages_s=[7000.0] * _NUM_GROUPS)
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(tq_buffer=buffer),
+            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
+        )
+
+        assert actor._train_steps == 2
+        assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
+        fields = _guard_fields(capsys.readouterr().out, step=2)
+        assert fields["fire"] == "True"
+        assert _seconds(fields["remaining_wave"]) == pytest.approx(0.0, abs=1)
+        assert _seconds(fields["est"]) == pytest.approx(2.8 * 1600.0, abs=2)
+        train = _logged_at(actor, "train", step=2)
+        assert train["time_guard_fresh_remaining_wave_s"] == pytest.approx(0.0, abs=1)
+
     def test_newest_dispatch_bounds_the_wave(self, tmp_path, capsys):
         # Seven groups are nearly done, but one (a retry, say) was dispatched 60s
         # before: the batch is complete only once that one is, up to 5940s on.
@@ -936,29 +958,6 @@ class TestFreshBatchProjection:
         assert fields["projection"] == "fresh_wave"
         assert _seconds(fields["remaining_wave"]) == pytest.approx(_WAVE_S, abs=1)
 
-    def test_unreadable_dispatch_projects_a_full_wave(self, tmp_path, capsys):
-        mc = self._config(tmp_path)
-        buffer = _next_batches(step_2_ages_s=[5900.0] * _NUM_GROUPS)
-
-        def unreadable(target_step: int) -> list[Optional[float]]:
-            raise RuntimeError(f"injected: step {target_step} unreadable")
-
-        buffer.unready_reserved_at_for_target_step = unreadable
-
-        actor = _run_train_pump(
-            mc,
-            _make_actor_args(tq_buffer=buffer),
-            seed=_stage_steps(_CARRIED_STEP, _FRESH_STEP),
-        )
-
-        # Step 1: 4643 + 6000 + 2000 = 12643 >= 12600 already fires.
-        assert actor._train_steps == 1
-        assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
-        fields = _guard_fields(capsys.readouterr().out, step=1)
-        assert fields["fire"] == "True"
-        assert fields["next_batch_ready"] == "3/8"
-        assert _seconds(fields["remaining_wave"]) == pytest.approx(_WAVE_S, abs=1)
-
     def test_unreadable_batch_projects_a_full_wave(self, tmp_path, capsys):
         mc = self._config(tmp_path)
         buffer = _next_batches(step_2_ages_s=[5900.0] * _NUM_GROUPS)
@@ -1029,9 +1028,7 @@ class TestFreshBatchProjection:
         assert _seconds(fields["est"]) == pytest.approx(4500.0 + 2.0 * 1600.0, abs=2)
 
     def test_off_keeps_mean_iter_decision(self, tmp_path, capsys):
-        mc = self._config(
-            tmp_path, fresh_batch_projection=False, fresh_batch_wave_s=None
-        )
+        mc = self._config(tmp_path, fresh_batch_wave_s=None)
         buffer = _next_batches(step_2_ready=0)
 
         actor = _run_train_pump(
@@ -1082,12 +1079,12 @@ class TestFreshBatchProjection:
         # With step 3's batch complete, turning the fresh-batch projection on next to
         # the ready-batch one changes neither its decision nor its guard line.
         lines: dict[str, dict[str, str]] = {}
-        for name, fresh_batch_projection in [("ready_only", False), ("both", True)]:
+        for name, fresh_batch_wave_s in [("ready_only", None), ("both", _WAVE_S)]:
             (tmp_path / name).mkdir()
             mc = self._config(
                 tmp_path / name,
                 ready_batch_projection=True,
-                fresh_batch_projection=fresh_batch_projection,
+                fresh_batch_wave_s=fresh_batch_wave_s,
             )
             actor = _run_train_pump(
                 mc,
@@ -1098,7 +1095,7 @@ class TestFreshBatchProjection:
             lines[name] = _guard_fields(capsys.readouterr().out, step=2)
             train = _logged_at(actor, "train", step=2)
             assert train["time_guard_ready_batch_projection_used"] == 1.0
-            if fresh_batch_projection:
+            if fresh_batch_wave_s is not None:
                 assert train["time_guard_fresh_projection_used"] == 0.0
 
         both = lines["both"]
@@ -1280,9 +1277,9 @@ class TestExitDrainWithFreshBatchProjection:
         assert train["exit_drain_wave_exceeded"] == 0.0
         assert train["exit_drain_complete"] == 1.0
 
-    def test_unreadable_dispatch_keeps_holding(self, tmp_path, monkeypatch, capsys):
-        # The guard counts an unread dispatch as a whole wave, but the hold does not
-        # end on it: it keeps polling, and here the batch completes on the next poll.
+    def test_unreadable_dispatch_ends_the_hold(self, tmp_path, monkeypatch, capsys):
+        # A failed dispatch-time read in the hold ends it as an error, and the step
+        # is still saved.
         monkeypatch.setattr(single_controller_module, "_EXIT_DRAIN_POLL_S", 0.001)
         mc = self._config(tmp_path, exit_drain_max_s=3600.0)
         buffer = _FakeTQBuffer(
@@ -1310,12 +1307,11 @@ class TestExitDrainWithFreshBatchProjection:
         assert _step_dir_names(tmp_path / "checkpoints") == {"step_2"}
         assert buffer.unready_reserved_at_calls == [1, 2, 2]
         out = capsys.readouterr().out
-        assert out.count("time_guard: holding step 2") == 1
-        assert "reason=batch_complete" in out
-        assert "the hold" not in out
+        assert "exit drain failed, saving step 2 now: RuntimeError" in out
+        assert "reason=error" in out
         train = _logged_at(actor, "train", step=2)
         assert train["exit_drain_wave_exceeded"] == 0.0
-        assert train["exit_drain_complete"] == 1.0
+        assert train["exit_drain_complete"] == 0.0
 
     def test_redispatch_mid_hold_ends_the_hold(self, tmp_path, monkeypatch, capsys):
         # The hold starts with 3000s of wave left; a group re-dispatched 10s before
@@ -1433,11 +1429,6 @@ class TestExitDrainConfig:
 
 
 class TestReadyBatchProjectionConfig:
-    def test_off_by_default(self, tmp_path):
-        config = _checkpointing(tmp_path)
-        assert config.ready_batch_projection is False
-        assert config.ready_batch_projection_margin == 1.25
-
     def test_requires_checkpoint_must_save_by(self, tmp_path):
         with pytest.raises(
             ValidationError,
@@ -1451,15 +1442,6 @@ class TestReadyBatchProjectionConfig:
     def test_off_needs_no_time_guard(self, tmp_path):
         # The default needs nothing the option needs.
         _checkpointing(tmp_path, checkpoint_must_save_by=None, save_data_plane=False)
-
-    @pytest.mark.parametrize("margin", [1.0, 0.5, -2, float("inf"), float("nan")])
-    def test_rejects_margin_not_above_one(self, tmp_path, margin: float):
-        with pytest.raises(ValidationError, match="ready_batch_projection_margin"):
-            _checkpointing(
-                tmp_path,
-                ready_batch_projection=True,
-                ready_batch_projection_margin=margin,
-            )
 
     def test_requires_in_order_sampler(self, tmp_path):
         mc = _make_master_config(
@@ -1488,59 +1470,24 @@ class TestReadyBatchProjectionConfig:
 
 
 class TestFreshBatchProjectionConfig:
-    def test_off_by_default(self, tmp_path):
-        config = _checkpointing(tmp_path)
-        assert config.fresh_batch_projection is False
-        assert config.fresh_batch_wave_s is None
-
-    @pytest.mark.parametrize(
-        ("overrides", "match"),
-        [
-            (
-                {"checkpoint_must_save_by": None},
-                "fresh_batch_projection requires checkpointing.checkpoint_must_save_by",
-            ),
-            (
-                {"fresh_batch_wave_s": None},
-                "fresh_batch_projection requires checkpointing.fresh_batch_wave_s",
-            ),
-        ],
-    )
-    def test_requires_its_prerequisites(
-        self, tmp_path, overrides: dict[str, Any], match: str
-    ):
-        kwargs: dict[str, Any] = {
-            "fresh_batch_projection": True,
-            "fresh_batch_wave_s": 6000.0,
-            **overrides,
-        }
-        with pytest.raises(ValidationError, match=match):
-            _checkpointing(tmp_path, **kwargs)
-
-    @pytest.mark.parametrize("fresh_batch_projection", [True, False])
-    @pytest.mark.parametrize("wave_s", [0, -6000.0, float("inf"), float("nan")])
-    def test_wave_s_must_be_positive(
-        self, tmp_path, fresh_batch_projection: bool, wave_s: float
-    ):
-        # Checked whenever set, so a typo surfaces before the option is turned on.
-        with pytest.raises(ValidationError, match="fresh_batch_wave_s"):
+    def test_requires_checkpoint_must_save_by(self, tmp_path):
+        with pytest.raises(
+            ValidationError,
+            match="fresh_batch_wave_s requires checkpointing.checkpoint_must_save_by",
+        ):
             _checkpointing(
-                tmp_path,
-                fresh_batch_projection=fresh_batch_projection,
-                fresh_batch_wave_s=wave_s,
+                tmp_path, fresh_batch_wave_s=6000.0, checkpoint_must_save_by=None
             )
 
     def test_requires_in_order_sampler(self, tmp_path):
         mc = _make_master_config(
             sampler_cfg=WindowedSamplerConfig(max_staleness_versions=1)
         )
-        mc.checkpointing = _checkpointing(
-            tmp_path, fresh_batch_projection=True, fresh_batch_wave_s=6000.0
-        )
+        mc.checkpointing = _checkpointing(tmp_path, fresh_batch_wave_s=6000.0)
 
         with pytest.raises(
             ValueError,
-            match="fresh_batch_projection requires async_rl.sampler.name="
+            match="fresh_batch_wave_s requires async_rl.sampler.name="
             "'in_order', got 'windowed'",
         ):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
@@ -1551,7 +1498,6 @@ class TestFreshBatchProjectionConfig:
         mc = _make_master_config()
         mc.checkpointing = _checkpointing(
             tmp_path,
-            fresh_batch_projection=True,
             fresh_batch_wave_s=6000,
             ready_batch_projection=ready_batch_projection,
         )
