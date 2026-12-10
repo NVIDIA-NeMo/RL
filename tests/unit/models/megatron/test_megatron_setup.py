@@ -4808,6 +4808,7 @@ class TestSetupModelAndOptimizer:
         policy_cfg = {
             "megatron_cfg": {
                 "freeze_moe_router": True,  # Enable MoE router freezing
+                "freeze_params_regex": r"\.indexer\.",
             }
         }
 
@@ -4820,122 +4821,111 @@ class TestSetupModelAndOptimizer:
         # Verify get_model was called (the mixed_precision_wrapper should be CustomFloat16Module)
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
-        # Check that pre_wrap_hook is not empty when freeze_moe_router is True
-        assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
+        hooks = call_kwargs.get("pre_wrap_hook", [])
+        assert len(hooks) == 2
 
-        # Verify freeze_moe_router unwraps inner_layer (e.g. HyperConnectionHybridLayer)
-        router = SimpleNamespace(weight=torch.nn.Parameter(torch.zeros(4, 4)))
-        wrapped_layer = SimpleNamespace(
-            inner_layer=SimpleNamespace(mlp=SimpleNamespace(router=router))
-        )
-        fake_model = SimpleNamespace(decoder=SimpleNamespace(layers=[wrapped_layer]))
-        for hook in call_kwargs["pre_wrap_hook"]:
+        # Verify freeze_moe_router handles direct and inner_layer-wrapped layers,
+        # and freeze_params_regex freezes only matching parameters.
+        def _router_layer():
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.router = torch.nn.Linear(4, 4, bias=False)
+            return layer
+
+        direct_layer = _router_layer()
+        wrapped_layer = torch.nn.Module()
+        wrapped_layer.inner_layer = _router_layer()
+        fake_model = torch.nn.Module()
+        fake_model.decoder = torch.nn.Module()
+        fake_model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
+        fake_model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
+        fake_model.proj = torch.nn.Linear(4, 4, bias=False)
+        for hook in hooks:
             hook(fake_model)
-        assert router.weight.requires_grad is False
+        assert direct_layer.mlp.router.weight.requires_grad is False
+        assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+        assert fake_model.decoder.indexer.weight.requires_grad is False
+        assert fake_model.proj.weight.requires_grad is True
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
     def test_moe_float16_module_re_enables_float32_bias_through_inner_layer(self):
-        """MoEFloat16Module.re_enable_float32_expert_bias unwraps inner_layer wrappers."""
+        """MoEFloat16Module.re_enable_float32_expert_bias handles direct and inner_layer-wrapped layers."""
         from nemo_rl.models.megatron.setup import MoEFloat16Module
 
-        maintain_bias = MagicMock()
-        router = SimpleNamespace(_maintain_float32_expert_bias=maintain_bias)
-        wrapped_layer = SimpleNamespace(
-            inner_layer=SimpleNamespace(mlp=SimpleNamespace(router=router))
+        direct_maintain = MagicMock()
+        wrapped_maintain = MagicMock()
+        direct_layer = SimpleNamespace(
+            mlp=SimpleNamespace(
+                router=SimpleNamespace(_maintain_float32_expert_bias=direct_maintain)
+            )
         )
-        fake_model = SimpleNamespace(decoder=SimpleNamespace(layers=[wrapped_layer]))
+        wrapped_layer = SimpleNamespace(
+            inner_layer=SimpleNamespace(
+                mlp=SimpleNamespace(
+                    router=SimpleNamespace(
+                        _maintain_float32_expert_bias=wrapped_maintain
+                    )
+                )
+            )
+        )
+        fake_model = SimpleNamespace(
+            decoder=SimpleNamespace(layers=[direct_layer, wrapped_layer])
+        )
         moe_fp16 = MoEFloat16Module.__new__(MoEFloat16Module)
         moe_fp16.module = fake_model
         moe_fp16.re_enable_float32_expert_bias()
-        maintain_bias.assert_called_once()
+        direct_maintain.assert_called_once()
+        wrapped_maintain.assert_called_once()
 
-    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
-    @patch("nemo_rl.models.megatron.setup.GlobalState")
-    @patch("nemo_rl.models.megatron.setup.initialize_megatron")
-    @patch("nemo_rl.models.megatron.setup.set_jit_fusion_options")
-    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
-    @patch("nemo_rl.models.megatron.setup.build_tokenizer")
-    @patch("nemo_rl.models.megatron.setup.get_model")
-    @patch("nemo_rl.models.megatron.setup.setup_optimizer")
-    @patch("nemo_rl.models.megatron.setup.checkpoint_exists", return_value=False)
-    @patch("torch.distributed.all_reduce")
-    @patch("torch.distributed.barrier")
-    def test_freeze_params_regex_hook_and_validation(
-        self,
-        mock_barrier,
-        mock_all_reduce,
-        mock_checkpoint_exists,
-        mock_setup_optimizer,
-        mock_get_model,
-        mock_build_tokenizer,
-        mock_init_ckpt_context,
-        mock_set_jit,
-        mock_init_megatron,
-        mock_global_state,
-        mock_pg_collection,
-    ):
-        """freeze_params_regex registers a pre-wrap hook that freezes matching parameters and rejects invalid regexes."""
-        from nemo_rl.models.megatron.setup import setup_model_and_optimizer
+    def test_create_freeze_params_regex_hook(self):
+        """_create_freeze_params_regex_hook validates regex, unwraps Float16Module, and checks global matches."""
+        from megatron.core.transformer.module import Float16Module
 
-        mock_state = MagicMock()
-        mock_state.start_time = 0.0
-        mock_global_state.return_value = mock_state
-
-        mock_megatron_cfg = MagicMock()
-        mock_megatron_cfg.ft = None
-        mock_megatron_cfg.model.vocab_size = 32000
-        mock_megatron_cfg.model.make_vocab_size_divisible_by = 128
-        mock_megatron_cfg.model.tensor_model_parallel_size = 1
-        mock_megatron_cfg.ddp.overlap_param_gather = False
-        mock_megatron_cfg.ddp.align_param_gather = False
-        mock_megatron_cfg.checkpoint.load = None
-        mock_megatron_cfg.checkpoint.pretrained_checkpoint = None
-
-        mock_model_chunk = MagicMock()
-        mock_get_model.return_value = [mock_model_chunk]
-        mock_setup_optimizer.return_value = (MagicMock(), MagicMock())
+        from nemo_rl.models.megatron.setup import _create_freeze_params_regex_hook
 
         with pytest.raises(
-            ValueError, match="Invalid policy.megatron_cfg.freeze_params_regex"
+            ValueError, match="Invalid megatron_cfg.freeze_params_regex"
         ):
-            setup_model_and_optimizer(
-                policy_cfg={
-                    "megatron_cfg": {
-                        "freeze_moe_router": False,
-                        "freeze_params_regex": "[invalid",
-                    }
-                },
-                megatron_cfg=mock_megatron_cfg,
-                load_optimizer=True,
-            )
+            _create_freeze_params_regex_hook("[invalid")
 
-        with patch("torch.tensor", return_value=MagicMock(item=lambda: 0.0)):
-            setup_model_and_optimizer(
-                policy_cfg={
-                    "megatron_cfg": {
-                        "freeze_moe_router": False,
-                        "freeze_params_regex": r"\.indexer\.",
-                    }
-                },
-                megatron_cfg=mock_megatron_cfg,
-                load_optimizer=True,
-            )
-        hooks = mock_get_model.call_args[1]["pre_wrap_hook"]
-        assert len(hooks) == 1
+        hook = _create_freeze_params_regex_hook(r"^layer\.indexer\.")
 
         mod = torch.nn.Module()
         mod.layer = torch.nn.Module()
         mod.layer.indexer = torch.nn.Linear(4, 4, bias=False)
         mod.layer.proj = torch.nn.Linear(4, 4, bias=False)
-        hooks[0](mod)
+        fp16_wrapped = Float16Module.__new__(Float16Module)
+        torch.nn.Module.__init__(fp16_wrapped)
+        fp16_wrapped.module = mod
+        hook(fp16_wrapped)
         assert mod.layer.indexer.weight.requires_grad is False
         assert mod.layer.proj.weight.requires_grad is True
 
         unmatched = torch.nn.Module()
         unmatched.proj = torch.nn.Linear(4, 4, bias=False)
         with pytest.raises(ValueError, match="matched 0 parameters across all ranks"):
-            hooks[0](unmatched)
+            hook(unmatched)
+
+        # Under PP > 1, a rank with 0 local matches succeeds if another rank matched,
+        # and fails if all ranks matched 0.
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_backend", return_value="gloo"),
+            patch(
+                "torch.distributed.all_reduce",
+                side_effect=lambda t, op=None: t.fill_(2),
+            ),
+        ):
+            hook(unmatched)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_backend", return_value="gloo"),
+            patch("torch.distributed.all_reduce"),
+            pytest.raises(ValueError, match="matched 0 parameters across all ranks"),
+        ):
+            hook(unmatched)
 
 
 @pytest.mark.mcore

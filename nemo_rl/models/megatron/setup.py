@@ -2403,6 +2403,44 @@ def _create_draft_pre_wrap_hook(
     return draft_pre_wrap_hook
 
 
+def _create_freeze_params_regex_hook(
+    freeze_params_regex: str,
+) -> Callable[[Any], None]:
+    """Build a pre-wrap hook that freezes parameters matching ``freeze_params_regex``."""
+    try:
+        freeze_pattern = re.compile(freeze_params_regex)
+    except re.error as e:
+        raise ValueError(
+            f"Invalid megatron_cfg.freeze_params_regex={freeze_params_regex!r}: {e}"
+        ) from e
+
+    def freeze_by_regex(megatron_model: Any) -> None:
+        model_chunks = (
+            megatron_model if isinstance(megatron_model, list) else [megatron_model]
+        )
+        frozen = 0
+        for model_module in model_chunks:
+            if isinstance(model_module, Float16Module):
+                model_module = model_module.module
+            for name, param in model_module.named_parameters():
+                if freeze_pattern.search(name):
+                    param.requires_grad = False
+                    frozen += 1
+        total_frozen = frozen
+        if torch.distributed.is_initialized():
+            device = "cuda" if "nccl" in torch.distributed.get_backend() else "cpu"
+            count = torch.tensor([frozen], dtype=torch.int64, device=device)
+            torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
+            total_frozen = int(count.item())
+        if total_frozen == 0:
+            raise ValueError(
+                f"megatron_cfg.freeze_params_regex={freeze_params_regex!r} "
+                "matched 0 parameters across all ranks."
+            )
+
+    return freeze_by_regex
+
+
 _BRIDGE_SIGNAL_HANDLER_PATCHED = False
 
 
@@ -2653,46 +2691,20 @@ def setup_model_and_optimizer(
                 for layer in model_module.decoder.layers:
                     # Hybrid/hyper-connection wrappers (e.g. HyperConnectionHybridLayer)
                     # store the underlying transformer block under `.inner_layer`.
-                    inner = getattr(layer, "inner_layer", layer)
+                    inner = getattr(layer, "inner_layer", None)
+                    if inner is None:
+                        inner = layer
                     if hasattr(inner, "mlp") and hasattr(inner.mlp, "router"):
                         inner.mlp.router.weight.requires_grad = False
 
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router])
 
-    freeze_params_regex = policy_cfg["megatron_cfg"].get("freeze_params_regex")
+    freeze_params_regex = cast(MegatronConfig, policy_cfg["megatron_cfg"]).get(
+        "freeze_params_regex"
+    )
     if freeze_params_regex:
-        try:
-            freeze_pattern = re.compile(freeze_params_regex)
-        except re.error as e:
-            raise ValueError(
-                f"Invalid policy.megatron_cfg.freeze_params_regex={freeze_params_regex!r}: {e}"
-            ) from e
-
-        def freeze_by_regex(megatron_model):
-            if not isinstance(megatron_model, list):
-                megatron_model = [megatron_model]
-            frozen = 0
-            for model_module in megatron_model:
-                if isinstance(model_module, Float16Module):
-                    model_module = model_module.module
-                for name, param in model_module.named_parameters():
-                    if freeze_pattern.search(name):
-                        param.requires_grad = False
-                        frozen += 1
-            total_frozen = frozen
-            if torch.distributed.is_initialized():
-                device = "cuda" if torch.distributed.get_backend() == "nccl" else "cpu"
-                count = torch.tensor([frozen], dtype=torch.int64, device=device)
-                torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
-                total_frozen = int(count.item())
-            if total_frozen == 0:
-                raise ValueError(
-                    f"policy.megatron_cfg.freeze_params_regex={freeze_params_regex!r} "
-                    "matched 0 parameters across all ranks."
-                )
-
-        pre_wrap_hook.extend([freeze_by_regex])
+        pre_wrap_hook.append(_create_freeze_params_regex_hook(freeze_params_regex))
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:
@@ -3408,7 +3420,9 @@ class MoEFloat16Module(Float16Module):
             module = module.language_model
         if hasattr(module, "decoder") and hasattr(module.decoder, "layers"):
             for layer in module.decoder.layers:
-                inner = getattr(layer, "inner_layer", layer)
+                inner = getattr(layer, "inner_layer", None)
+                if inner is None:
+                    inner = layer
                 mlp = getattr(inner, "mlp", None)
                 router = getattr(mlp, "router", None) if mlp is not None else None
                 if router is not None and hasattr(
