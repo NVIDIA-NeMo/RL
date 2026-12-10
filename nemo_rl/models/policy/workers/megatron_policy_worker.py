@@ -2419,8 +2419,8 @@ class MegatronPolicyWorkerImpl(
             self._scale_mtp_param_grads(
                 float((n_safe / global_valid_toks.clamp(min=1)).item())
             )
-        # Match Megatron's _get_experimental_attention_variant_loss_scale_func
-        # in megatron/core/pipeline_parallel/schedules.py.
+        # The shared rescale divides the summed DSA indexer gradient by prompt-group count.
+        # Use weighted response-token mass for the indexer, as in streaming global_token_mean.
         if isinstance(objective_reduction, GroupTokenMeanReduction) and getattr(
             self._get_model_config(), "experimental_attention_variant", None
         ) in ("dsa", "dsv4_hybrid"):
@@ -3694,7 +3694,7 @@ class MegatronPolicyWorkerImpl(
         for name, param in self.model.named_parameters():
             if "indexer" not in name.split(".") or not param.requires_grad:
                 continue
-            if getattr(param, GRAD_NORM_GROUP_ATTR, None) not in (None, "dsa_indexer"):
+            if getattr(param, GRAD_NORM_GROUP_ATTR, None) is not None:
                 continue
             main_grad = getattr(param, "main_grad", None)
             if main_grad is not None:
