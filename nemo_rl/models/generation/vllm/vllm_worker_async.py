@@ -32,6 +32,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from nemo_rl_vllm_plugin.actor import PackedCaptureLogprobs
 from ray.util.queue import Queue as RayQueue
 
 from nemo_rl.data.captured_media import (
@@ -99,7 +100,6 @@ from nemo_rl.models.generation.vllm.config import (
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
 from nemo_rl.models.generation.vllm.output_limits import per_request_output_limits
 from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
-from nemo_rl.models.generation.vllm.patches import PackedCaptureLogprobs
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
 from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
