@@ -42,6 +42,7 @@ from nemo_rl.models.generation.interfaces import (
     verify_right_padding,
 )
 from nemo_rl.models.generation.trtllm.config import TrtllmConfig, role_engine_config
+from nemo_rl.utils.venvs import DEFAULT_VENV_DIR
 
 
 def _tag_nsys_output(output_spec: str, tag: str) -> str:
@@ -84,11 +85,21 @@ class TrtllmAsyncGenerationWorkerImpl:
         # Ray actors that each need a GPU.  The outer actor therefore
         # gives up its GPU reservation.
         resources: dict[str, Any] = {"num_gpus": 0, "num_cpus": 0}
-        # TRT-LLM's CudaRunner derives NVRTC -I include paths via
-        # `popen("pip show tensorrt_llm")`. Pin the worker's actor python's
-        # bin dir to the front of PATH so `pip` resolves to the interpreter
-        # whose site-packages contain tensorrt_llm.
-        worker_py_bin_dir = os.path.dirname(PY_EXECUTABLES.TRTLLM)
+        # TRT-LLM's TllmGenFmhaKernel locates FMHA NVRTC headers via
+        # `popen("pip show tensorrt_llm")`. Pin the worker venv's bin dir to
+        # the front of PATH so `pip` resolves to the venv containing
+        # tensorrt_llm rather than the base container venv.
+        venv_root = os.environ.get("NEMO_RL_VENV_DIR") or DEFAULT_VENV_DIR
+        worker_venv_bin = os.path.join(
+            venv_root,
+            "nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker",
+            "bin",
+        )
+        worker_py_bin_dir = (
+            worker_venv_bin
+            if os.path.isdir(worker_venv_bin)
+            else os.path.dirname(PY_EXECUTABLES.TRTLLM)
+        )
         worker_path = f"{worker_py_bin_dir}:" + os.environ.get("PATH", "")
         env_vars: dict[str, str] = {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
