@@ -881,7 +881,7 @@ def _engine_request(
 
 
 class _OutputProcessor:
-    """vLLM 0.34's OutputProcessor surface: live requests and the two hooks."""
+    """vLLM 0.33/0.34's OutputProcessor surface: live requests and the two hooks."""
 
     def __init__(self, *requests: SimpleNamespace) -> None:
         self.request_states = {r.request_id: r for r in requests}
@@ -917,9 +917,12 @@ def _progress_reader(
     return VllmProgressReader(client)
 
 
-def test_vllm_processes_outputs_under_the_progress_lock(monkeypatch):
+@pytest.mark.parametrize("vllm_version", ["0.33.0", "0.34.0"])
+def test_vllm_processes_outputs_under_the_progress_lock(monkeypatch, vllm_version):
     processor = _OutputProcessor()
-    reader = _progress_reader(monkeypatch, _progress_client(processor))
+    reader = _progress_reader(
+        monkeypatch, _progress_client(processor), vllm_version=vllm_version
+    )
 
     processor.process_outputs(reader)
 

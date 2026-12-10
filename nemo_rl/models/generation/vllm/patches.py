@@ -800,13 +800,13 @@ def _patch_vllm_radio_native_loader(logger) -> None:
 def _patch_vllm_radio_final_layernorm(logger) -> None:
     """Make vLLM's Super Omni final vision LayerNorm match the Megatron scoring path.
 
-    vLLM 0.34 builds the layer itself, but runs it in the LLM dtype after the
+    vLLM 0.33/0.34 builds the layer itself, but runs it in the LLM dtype after the
     BF16 cast, applies it even when no checkpoint weights were loaded, and only
     reads the ``vision_projector.`` weight names. This patch runs it in FP32
     before the cast, turns it on only once both affine parameters have loaded
     (so dummy startup + refit stays a no-op until then), and also reads the bare
     ``vision_final_layernorm.`` names.
-    Supports stock vLLM 0.34 source or this patch's complete output; unexpected
+    Supports stock vLLM 0.33/0.34 source or this patch's complete output; unexpected
     source layouts fail before writing rather than being skipped.
     References: RL #4036.
     """
@@ -955,7 +955,7 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
             return
         if any(content.count(old) != 1 for old, _ in replacements):
             raise RuntimeError(
-                "Final vision LayerNorm patch requires the vLLM 0.34 model source "
+                "Final vision LayerNorm patch requires the vLLM 0.33/0.34 model source "
                 f"or its fully patched equivalent: {file_to_patch}"
             )
         for old, new in replacements:
@@ -1065,11 +1065,14 @@ def _immutable_revision(model_config: "ModelConfig") -> str | None:
 
 
 def _is_identity_radio(radio_config: Any) -> bool:
-    # vLLM builds its own RadioConfig and sets ls1/ls2 to initializer_factor.
-    return (
-        getattr(radio_config, "model_type", None) == "radio"
-        and getattr(radio_config, "initializer_factor", None) == 1.0
+    # vLLM builds its own RadioConfig and sets its LayerScales to
+    # layerscale_value (0.34+) or initializer_factor (0.33).
+    factor = getattr(
+        radio_config,
+        "layerscale_value",
+        getattr(radio_config, "initializer_factor", None),
     )
+    return getattr(radio_config, "model_type", None) == "radio" and factor == 1.0
 
 
 def uses_identity_radio(model: "torch.nn.Module") -> bool:
@@ -1165,7 +1168,10 @@ def finalize_radio_layerscale_loading(
 
     updates = []
     for prefix, layer in radio.named_modules():
-        names = {name for name in ("ls1", "ls2") if name in layer._parameters}
+        # ls1/ls2 on the 0.33 encoder layer; lambda1 on a 0.34 RadioLayerScale.
+        names = {
+            name for name in ("ls1", "ls2", "lambda1") if name in layer._parameters
+        }
         if not names:
             continue
         info = get_layerwise_info(layer)

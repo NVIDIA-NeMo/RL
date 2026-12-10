@@ -1340,25 +1340,20 @@ def test_resolve_enable_prefix_caching_uses_cuda_capability_for_auto(monkeypatch
     ("vllm_version", "expected"),
     [
         ("0.33.0", {"numa_bind": False}),
+        ("0.34.0rc1", {"numa_bind": False, "enable_extensible_kv_cache": False}),
         ("0.34.0", {"numa_bind": False, "enable_extensible_kv_cache": False}),
     ],
 )
 def test_engine_defaults_pinned_to_vllm_033_follow_installed_vllm(
     monkeypatch, vllm_version, expected
 ):
-    monkeypatch.setattr(
-        "nemo_rl.models.generation.vllm.vllm_worker.importlib.metadata.version",
-        lambda name: vllm_version,
-    )
+    monkeypatch.setattr("importlib.metadata.version", lambda name: vllm_version)
 
     assert _engine_defaults_pinned_to_vllm_033({}) == expected
 
 
 def test_engine_defaults_pinned_to_vllm_033_yield_to_user_vllm_kwargs(monkeypatch):
-    monkeypatch.setattr(
-        "nemo_rl.models.generation.vllm.vllm_worker.importlib.metadata.version",
-        lambda name: "0.34.0",
-    )
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.34.0")
 
     pinned = _engine_defaults_pinned_to_vllm_033(
         {"numa_bind": True, "enable_extensible_kv_cache": True}

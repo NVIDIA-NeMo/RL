@@ -4256,10 +4256,12 @@ def test_mtp_drafter_refit_enabled_warns_once_without_drafter(caplog):
 
 @pytest.mark.vllm
 def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
-    """Trip-wire: the installed vLLM model runner assigns the proposer under a name
+    """Trip-wire: every installed vLLM model runner assigns the proposer under a name
     ``_get_drafter_model`` looks at, so a future rename fails here, not as 0% MTP
     acceptance in a nightly. vLLM 0.34 removed the legacy ``gpu_model_runner``."""
     import inspect
+    from importlib import import_module
+    from importlib.util import find_spec
 
     from nemo_rl.models.generation.vllm.speculator_runtime import (
         DRAFTER_OWNER_ATTRS,
@@ -4268,8 +4270,13 @@ def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
     pytest.importorskip("vllm")
     from vllm.v1.worker.gpu import model_runner as v2_runner_module
 
+    runner_modules = [v2_runner_module]
+    legacy_runner = "vllm.v1.worker.gpu_model_runner"
+    if find_spec(legacy_runner) is not None:
+        runner_modules.append(import_module(legacy_runner))
+
     known = tuple(attr for attr, _ in DRAFTER_OWNER_ATTRS)
-    for module in (v2_runner_module,):
+    for module in runner_modules:
         source = inspect.getsource(module.GPUModelRunner)
         assigned = {
             attr for attr in ("drafter", "speculator") if f"self.{attr} = " in source

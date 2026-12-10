@@ -494,6 +494,55 @@ def test_radio_identity_uses_the_constructed_radio_config(
     )
 
 
+@pytest.mark.parametrize(
+    "layerscale_value, checkpoint_has_scales, fills",
+    [(1.0, False, True), (1.0, True, False), (0.5, False, False)],
+)
+def test_radio_layerscale_finalize_fills_034_lambda1_under_layerwise_reload(
+    tmp_path, monkeypatch, layerscale_value, checkpoint_has_scales, fills
+):
+    """A layerwise refit that omits vLLM 0.34's ``layer_scale1.lambda1`` leaves it on
+    meta, where the loader fill skips it; finalize loads the identity or refuses."""
+    scale = torch.nn.Module()
+    scale.lambda1 = torch.nn.Parameter(torch.empty(4, device="meta"))
+    loaded = []
+    scale.lambda1.weight_loader = lambda param, weight: loaded.append(weight)
+    radio = torch.nn.Module()
+    radio.layer_scale1 = scale
+    radio.config = SimpleNamespace(
+        model_type="radio", initializer_factor=1.0, layerscale_value=layerscale_value
+    )
+    radio._nemo_rl_loaded_layerscale = set()
+    info = SimpleNamespace(
+        kernel_tensors=({"lambda1": torch.full((4,), 0.5)}, {}), loaded_weights=[]
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.model_loader.reload.layerwise",
+        SimpleNamespace(get_layerwise_info=lambda layer: info),
+    )
+    keys = ["vision_model.encoder.layer.0.attention.qkv.weight"]
+    if checkpoint_has_scales:
+        keys.append("vision_model.encoder.layer.0.layer_scale1.lambda1")
+    _write_index(tmp_path / "model.safetensors.index.json", *keys)
+    model_config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        hf_config=SimpleNamespace(vision_config=SimpleNamespace(model_type="")),
+    )
+    model = SimpleNamespace(vision_model=radio)
+
+    if not fills:
+        with pytest.raises(ValueError, match="identity-only checkpoint"):
+            patches.finalize_radio_layerscale_loading(model, model_config)
+        assert loaded == []
+        return
+
+    patches.finalize_radio_layerscale_loading(model, model_config)
+    assert len(loaded) == 1 and torch.equal(loaded[0], torch.ones(4))
+    assert radio._nemo_rl_loaded_layerscale == {"layer_scale1.lambda1"}
+
+
 def test_radio_index_prefetch_fills_an_empty_generation_cache(tmp_path, monkeypatch):
     import huggingface_hub
 
