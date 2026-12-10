@@ -1,17 +1,20 @@
 # FP8 simulated KV-cache quantization recipe for QARL.
 #
 # Constant amax allows this recipe to be used for rollout only because no
-# policy-side amax transfer is required.
+# policy-side amax transfer is required. The query is also cast to FP8 with
+# scale 1, as FP8-attention kernels do for a quantized KV cache (for example
+# vLLM's FlashInfer TRT-LLM-gen kernels on Blackwell).
+# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
+imports:
+  base_disable_all: configs/ptq/units/base_disable_all
+  kv_fp8_cast: configs/ptq/units/kv_fp8_cast
+  q_fp8_cast: configs/ptq/units/q_fp8_cast
 metadata:
   recipe_type: ptq
-  description: FP8 E4M3 simulated KV-cache quantization with constant amax.
+  description: FP8 E4M3 simulated KV-cache quantization with constant amax and an FP8 query cast.
 quantize:
   algorithm: max
   quant_cfg:
-    - quantizer_name: '*'
-      enable: false
-    - quantizer_name: '*[kv]_bmm_quantizer'
-      enable: true
-      cfg:
-        num_bits: e4m3
-        use_constant_amax: true
+    - $import: base_disable_all
+    - $import: kv_fp8_cast
+    - $import: q_fp8_cast

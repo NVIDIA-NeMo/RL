@@ -72,7 +72,9 @@ policy:
 The KV-only examples are:
 
 - `kv_cache_fp8.yaml`: FP8 E4M3 K/V fake quantization with constant amax.
-- `kv_cache_nvfp4.yaml`: calibrated NVFP4 K/V fake quantization with dynamic per-block scales and a calibrated global amax.
+- `kv_cache_nvfp4.yaml`: calibrated NVFP4 K/V fake quantization with dynamic per-block scales and a calibrated global amax, read as FP8 (`nvfp4_fp8_upcast`) as vLLM reads the NVFP4 cache.
+
+Both recipes, and `kv_cache_nvfp4_constant.yaml`, also import ModelOpt's `q_fp8_cast` unit, which casts the query to FP8 with scale 1. vLLM does the same when it runs FP8 attention over a quantized KV cache, for example with FlashInfer's TRT-LLM-gen kernels on Blackwell. If your rollout kernel keeps the query in BF16 (for example FlashInfer XQA decode on Hopper), remove that import.
 
 NVFP4 K/V quantization has shown training-quality degradation in current experiments. It is intended for studying QARL-based recovery of PTQ accuracy and alternative recipes, including mixed formats and quantizing K/V in only selected layers.
 
