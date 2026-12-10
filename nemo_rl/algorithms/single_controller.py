@@ -781,7 +781,11 @@ class SingleControllerActor:
         # Gate: cleared during _sync_weights, set when generation may proceed
         self._rollout_permitted: asyncio.Event = asyncio.Event()
         self._rollout_permitted.set()
-        if self._algo_cfg.val_period > 0 or self._algo_cfg.val_at_end:
+        if (
+            self._algo_cfg.val_at_start
+            or self._algo_cfg.val_period > 0
+            or self._algo_cfg.val_at_end
+        ):
             self._validation_complete = asyncio.Event()
             self._validation_complete.set()
 

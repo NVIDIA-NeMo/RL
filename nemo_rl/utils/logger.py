@@ -1931,10 +1931,8 @@ def print_message_log_samples(
         return f"[{role_color}]{content}[/]"
 
     # Extract messages from a message log
-    def extract_messages(
-        message_log: LLMMessageLogType | VLMMessageLogType,
-    ) -> list[str]:
-        def format_message(role: str, content: str) -> str:
+    def extract_messages(message_log):
+        def format_message(role, content):
             role = role.upper()
             if role == "SYSTEM":
                 return f"[bold #8A2BE2]{role}:[/] {safe_render(content, '#8A2BE2')}"
@@ -1947,9 +1945,8 @@ def print_message_log_samples(
 
         messages = []
         for msg in message_log:
-            role, content = msg.get("role"), msg.get("content")
-            if isinstance(role, str) and isinstance(content, str):
-                messages.append(format_message(role, content))
+            if isinstance(msg, dict) and "role" in msg and "content" in msg:
+                messages.append(format_message(msg["role"], msg["content"]))
         return messages
 
     for i, idx in enumerate(indices):
