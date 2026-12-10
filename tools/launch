@@ -229,10 +229,7 @@ for SCRIPT in $SCRIPTS; do
         fi
 
         # ray.sub runs SETUP_COMMAND on every node before Ray starts.
-        SETUP_COMMAND_ARG=""
-        if [[ -n "$SETUP_COMMAND" ]]; then
-            SETUP_COMMAND_ARG="SETUP_COMMAND=$(printf '%q' "$SETUP_COMMAND") "
-        fi
+        SETUP_COMMAND_ARG="SETUP_COMMAND=$(printf '%q' "$SETUP_COMMAND") "
 
         COMMAND_ARG="uv run $rel_script ${script_args[@]}"
         POOL_SETUP=""
