@@ -815,11 +815,6 @@ override_venv_packages() {
         if [[ " $extras " != *" ${extra} "* ]]; then
             continue
         fi
-        # modelopt's NVFP4 kernels call a Triton API that Triton 3.9 removed.
-        if [[ " $extras " == *" modelopt "* ]]; then
-            echo "venv override [${extra}]: skipping ${venv_name} (modelopt extra)"
-            continue
-        fi
         venv_python="${NEMO_RL_VENV_DIR}/${venv_name}/bin/python"
         UV_LINK_MODE=hardlink uv pip install --no-config \
             --python "${venv_python}" \

@@ -96,7 +96,7 @@ TensorRT-LLM does not build on that base image yet, hence `SKIP_TRTLLM_BUILD=1`.
 | File | Venvs it changes | What it installs |
 |---|---|---|
 | `vllm.txt` | venvs with the `vllm` extra | vLLM 0.34.0 on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio, Triton and cuBLAS, and the flashinfer kernel packages that match the flashinfer release vLLM 0.34.0 requires |
-| `mcore.txt` | venvs with the `mcore` extra | Triton 3.9.0 and the flash-linear-attention release that supports it |
+| `mcore.txt` | venvs with the `mcore` extra | Triton 3.9.0, the flash-linear-attention release that supports it, and the CUDA 13.4 run-time compiler (NVRTC) |
 
 Rules for a requirements file:
 
@@ -109,8 +109,6 @@ Packages come from PyPI and from `VENV_PACKAGE_OVERRIDES_INDEX`, a comma-separat
 When an overridden venv has a Triton wheel with its own `ptxas-blackwell`, the build also sets `TRITON_PTXAS_BLACKWELL_PATH` to it for that venv (through a `.pth` file, unless the variable is already set). Otherwise flashinfer points Triton at the base image's `ptxas`, which can be too old for the GPU the overridden torch targets.
 
 The Rubin set has no file for the `automodel` extra: the pinned Automodel does not import on Triton 3.9, so Automodel training does not run on Rubin yet.
-
-A venv that carries the `modelopt` extra is never changed. The NVFP4 quantization kernels in ModelOpt call a Triton API that Triton 3.9 removed, so those venvs keep the locked packages and do not run on Rubin.
 
 The overridden venvs no longer match `uv.lock`. Anything that rebuilds them from the lock restores the locked packages: `uv sync`, `uv run --extra vllm`, `NRL_FORCE_REBUILD_VENVS=true`, or a `NEMO_RL_VENV_DIR` that points away from the prebuilt venvs.
 

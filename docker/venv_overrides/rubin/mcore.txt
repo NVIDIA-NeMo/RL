@@ -4,3 +4,6 @@
 triton==3.9.0
 flash-linear-attention==0.6.0
 fla-core==0.6.0
+# torch compiles some CUDA operations at run time with NVRTC (for example an integer prod
+# on a CUDA tensor). The NVRTC of the locked torch (CUDA 13.0) rejects sm_107.
+nvidia-cuda-nvrtc==13.4.92
