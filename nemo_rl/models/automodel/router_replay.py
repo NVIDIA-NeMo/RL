@@ -24,6 +24,7 @@ computed from the live router, so gradients keep flowing into it.
 """
 
 import types
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional, cast
@@ -48,6 +49,11 @@ class ReplayGate:
     layer: Optional[int]  # index i of the ``layers.<i>`` decoder block owning the gate
     num_experts: Optional[int]
     handle: RouterReplay
+    # Execution-order route slots for looped models (one entry per visit of this layer).
+    # None for non-looped models.
+    decoder_visit_slots: Optional[tuple[int, ...]] = None
+    moe_visit_slots: Optional[tuple[int, ...]] = None
+    num_decoder_visits: Optional[int] = None
 
 
 def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
@@ -128,18 +134,72 @@ def _decoder_layer_index(module_name: str) -> Optional[int]:
     return None
 
 
+def _loop_config(
+    model: nn.Module, model_config: Any = None
+) -> tuple[int, int, int, int]:
+    """Return ``(core_start, core_end, num_passes, num_hidden_layers)`` for a looped model.
+
+    Models without a ``loop_config`` (or with an empty core / single pass) return
+    ``(0, 0, 1, 0)``.
+    """
+    cfg = model_config if model_config is not None else getattr(model, "config", None)
+    if cfg is None:
+        return 0, 0, 1, 0
+    get_text = getattr(cfg, "get_text_config", None)
+    text_cfg = get_text() if callable(get_text) else cfg
+    loop = getattr(text_cfg, "loop_config", None)
+    if loop is None:
+        return 0, 0, 1, 0
+    if isinstance(loop, Mapping):
+        core_start = int(loop["core_start"])
+        core_end = int(loop["core_end"])
+        num_passes = int(loop["num_passes"])
+    else:
+        core_start = int(loop.core_start)
+        core_end = int(loop.core_end)
+        num_passes = int(loop.num_passes)
+    num_hidden_layers = int(getattr(text_cfg, "num_hidden_layers", 0) or 0)
+    if (
+        core_start < 0
+        or core_end < core_start
+        or num_passes < 1
+        or (num_hidden_layers > 0 and core_end > num_hidden_layers)
+    ):
+        raise ValueError(
+            f"Invalid loop_config (core_start={core_start}, core_end={core_end}, "
+            f"num_passes={num_passes}, num_hidden_layers={num_hidden_layers}): "
+            "expected 0 <= core_start <= core_end (<= num_hidden_layers when set) "
+            "and num_passes >= 1."
+        )
+    if core_start == core_end or num_passes == 1:
+        return 0, 0, 1, 0
+    return core_start, core_end, num_passes, num_hidden_layers
+
+
 def _replaying_apply(handle: RouterReplay, indices: torch.Tensor) -> torch.Tensor:
     """Swap in the replay target; tokens marked keep-live retain the gate's own selection."""
     replay = handle._nrl_replay
     if replay is None:
         return RouterReplay.apply(handle, indices)
-    handle._nrl_consulted = True
     target, keep_live = replay
+    if target.dim() == indices.dim() + 1:
+        visit = int(getattr(handle, "visit", 0))
+        if not (0 <= visit < target.shape[0]):
+            raise ValueError(
+                f"RouterReplay visit index {visit} is out of range for "
+                f"{target.shape[0]} replay visits."
+            )
+        target = target[visit]
+        keep_live = keep_live[visit]
+    else:
+        visit = 0
     if target.shape != indices.shape:
         raise ValueError(
             f"Replay indices shape {tuple(target.shape)} does not match the gate selection "
             f"shape {tuple(indices.shape)}; routed_experts must cover the same tokens and topk."
         )
+    handle._nrl_consulted = True
+    handle._nrl_consulted_visits.add(visit)
     return torch.where(
         keep_live.to(indices.device),
         indices,
@@ -147,11 +207,15 @@ def _replaying_apply(handle: RouterReplay, indices: torch.Tensor) -> torch.Tenso
     )
 
 
-def router_replay_gates(model: nn.Module) -> list[ReplayGate]:
+def router_replay_gates(model: nn.Module, model_config: Any = None) -> list[ReplayGate]:
     """The policy's MoE gates in layer order, each set up for nemo-rl replay.
 
     Replay is installed on these instances only (Automodel's own ``RouterReplay`` API is
     untouched). MTP gates are excluded: vLLM never routes them.
+
+    For looped models (those carrying ``loop_config`` on ``model_config`` or
+    ``model.config``), each gate also records its execution-order visit slots so core
+    layers replay the rollout routing of every loop pass.
     """
     gates = []
     for name, module in model.named_modules():
@@ -160,6 +224,7 @@ def router_replay_gates(model: nn.Module) -> list[ReplayGate]:
             continue
         handle._nrl_replay = None
         handle._nrl_consulted = False
+        handle._nrl_consulted_visits = set()
         handle.apply = types.MethodType(_replaying_apply, handle)
         gates.append(
             ReplayGate(
@@ -171,17 +236,78 @@ def router_replay_gates(model: nn.Module) -> list[ReplayGate]:
                 handle=handle,
             )
         )
+
+    core_start, core_end, num_passes, num_hidden_layers = _loop_config(
+        model, model_config
+    )
+    if gates and num_passes > 1:
+        missing_layer = [g.name for g in gates if g.layer is None]
+        if missing_layer:
+            raise ValueError(
+                f"Looped router replay requires layers.<i> decoder indices on every MoE "
+                f"gate, but {missing_layer} have none."
+            )
+        layer_ids = [cast(int, g.layer) for g in gates]
+        if len(set(layer_ids)) != len(layer_ids):
+            raise ValueError(
+                f"Looped router replay expects at most one MoE gate per decoder layer, "
+                f"got layer indices {layer_ids}."
+            )
+        num_layers = max(num_hidden_layers, max(layer_ids) + 1, core_end)
+        core = list(range(core_start, core_end))
+        decoder_visits = [
+            *range(core_start),
+            *(core * num_passes),
+            *range(core_end, num_layers),
+        ]
+        gate_layer_set = set(layer_ids)
+        moe_visits = [layer for layer in decoder_visits if layer in gate_layer_set]
+        for gate in gates:
+            gid = cast(int, gate.layer)
+            gate.decoder_visit_slots = tuple(
+                row for row, layer in enumerate(decoder_visits) if layer == gid
+            )
+            gate.moe_visit_slots = tuple(
+                row for row, layer in enumerate(moe_visits) if layer == gid
+            )
+            gate.num_decoder_visits = len(decoder_visits)
     return gates
 
 
-def _payload_layers(gates: list[ReplayGate], num_payload_layers: int) -> list[int]:
-    """Which ``routed_experts`` layer slot each gate replays.
+def _payload_slots(
+    gates: list[ReplayGate], num_payload_layers: int
+) -> list[tuple[int, ...]]:
+    """Which ``routed_experts`` layer slot(s) each gate replays, one per visit.
 
-    vLLM may emit one slot per MoE layer, or one per decoder layer (hybrid models such as
-    NemotronH also count Mamba/attention layers); the latter is indexed by decoder layer.
+    vLLM may emit one slot per MoE layer visit, or one per decoder layer visit (hybrid
+    models such as NemotronH also count Mamba/attention layers, and looped models such
+    as Inkling 2 emit one row per visit of each core layer in execution order).
     """
+    if any(g.decoder_visit_slots is not None for g in gates):
+        if not all(
+            g.decoder_visit_slots is not None
+            and g.moe_visit_slots is not None
+            and g.num_decoder_visits is not None
+            for g in gates
+        ):
+            raise ValueError(
+                "Inconsistent looped ReplayGate metadata: all gates must carry visit slots."
+            )
+        moe_slots = [cast(tuple[int, ...], g.moe_visit_slots) for g in gates]
+        decoder_slots = [cast(tuple[int, ...], g.decoder_visit_slots) for g in gates]
+        num_moe_visits = sum(len(slots) for slots in moe_slots)
+        if num_payload_layers == num_moe_visits:
+            return moe_slots
+        min_decoder_visits = max(cast(int, g.num_decoder_visits) for g in gates)
+        if num_payload_layers >= min_decoder_visits:
+            return decoder_slots
+        raise ValueError(
+            f"routed_experts has {num_payload_layers} layer slots, which matches neither "
+            f"the {num_moe_visits} MoE layer visits nor the {min_decoder_visits} "
+            f"decoder-layer visits (slots {decoder_slots})."
+        )
     if num_payload_layers == len(gates):
-        return list(range(len(gates)))
+        return [(i,) for i in range(len(gates))]
     layers = [gate.layer for gate in gates if gate.layer is not None]
     if len(layers) != len(gates) or max(layers) >= num_payload_layers:
         raise ValueError(
@@ -189,7 +315,7 @@ def _payload_layers(gates: list[ReplayGate], num_payload_layers: int) -> list[in
             f"{len(gates)} MoE gates nor their decoder-layer indices "
             f"{[gate.layer for gate in gates]}."
         )
-    return layers
+    return [(layer,) for layer in layers]
 
 
 def microbatch_routed_experts(
@@ -231,24 +357,39 @@ def microbatch_routed_experts(
 
 def _validated_targets(
     gates: list[ReplayGate], routed_experts: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-gate replay targets ``[tokens, gates, topk]`` and keep-live mask ``[tokens, gates, 1]``.
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Per-gate replay targets and keep-live masks.
 
-    Only all-sentinel rows mean "no route captured" and keep the live selection. Any other
-    invalid row (partially negative, out of range, or repeating an expert) is corruption.
+    Single-visit gates get ``([tokens, topk], [tokens, 1])``; looped gates get
+    ``([visits, tokens, topk], [visits, tokens, 1])``. Only all-sentinel rows mean
+    "no route captured" and keep the live selection. Any other invalid row (partially
+    negative, out of range, or repeating an expert) is corruption.
     """
     batch, seq, num_payload_layers, topk = routed_experts.shape
-    slots = _payload_layers(gates, num_payload_layers)
+    slots_per_gate = _payload_slots(gates, num_payload_layers)
+    flat_slots = [slot for gate_slots in slots_per_gate for slot in gate_slots]
+    slot_owner = [
+        (gate_idx, visit_idx)
+        for gate_idx, gate_slots in enumerate(slots_per_gate)
+        for visit_idx in range(len(gate_slots))
+    ]
     device = "cuda" if torch.cuda.is_available() else routed_experts.device
     targets = (
-        routed_experts[:, :, slots].reshape(batch * seq, len(gates), topk).to(device)
+        routed_experts[:, :, flat_slots]
+        .reshape(batch * seq, len(flat_slots), topk)
+        .to(device)
     )
     keep_live = (targets == ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL).all(
         dim=-1, keepdim=True
     )
     unbounded = torch.iinfo(torch.int64).max
     num_experts = torch.tensor(
-        [unbounded if g.num_experts is None else g.num_experts for g in gates],
+        [
+            unbounded
+            if gates[gate_idx].num_experts is None
+            else gates[gate_idx].num_experts
+            for gate_idx, _ in slot_owner
+        ],
         device=device,
     ).view(1, -1, 1)
     sorted_targets = torch.sort(targets, dim=-1)[0]
@@ -257,16 +398,37 @@ def _validated_targets(
         ((targets < 0) | (targets >= num_experts)).any(dim=-1) | repeats.any(dim=-1)
     )
     if invalid.any():
-        row, gate_idx = (int(i) for i in invalid.nonzero()[0])
+        row, slot_pos = (int(i) for i in invalid.nonzero()[0])
+        gate_idx, visit_idx = slot_owner[slot_pos]
         gate = gates[gate_idx]
+        visit_note = (
+            f" (visit {visit_idx})" if len(slots_per_gate[gate_idx]) > 1 else ""
+        )
         raise ValueError(
-            f"Corrupt routed_experts for MoE gate {gate.name}: token "
+            f"Corrupt routed_experts for MoE gate {gate.name}{visit_note}: token "
             f"{row % seq} of microbatch sample {row // seq} has route "
-            f"{targets[row, gate_idx].tolist()}. Experts must be distinct ids in "
+            f"{targets[row, slot_pos].tolist()}. Experts must be distinct ids in "
             f"[0, {gate.num_experts}); only an all-{ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL} row "
             "marks a missing route."
         )
-    return targets, keep_live
+
+    per_gate: list[tuple[torch.Tensor, torch.Tensor]] = []
+    offset = 0
+    for gate_slots in slots_per_gate:
+        n_visits = len(gate_slots)
+        if n_visits == 1:
+            g_target = targets[:, offset]
+            g_keep = keep_live[:, offset]
+        else:
+            g_target = (
+                targets[:, offset : offset + n_visits].transpose(0, 1).contiguous()
+            )
+            g_keep = (
+                keep_live[:, offset : offset + n_visits].transpose(0, 1).contiguous()
+            )
+        per_gate.append((g_target, g_keep))
+        offset += n_visits
+    return per_gate
 
 
 @contextmanager
@@ -282,13 +444,14 @@ def replay_routes(
         ValueError: If the routes do not match the gates' layer slots or contain a
             corrupt row.
         RuntimeError: If a gate never consulted its replay handle during the block,
-            i.e. its routing was not replayed.
+            or a looped gate did not replay every pass.
     """
-    targets, keep_live = _validated_targets(gates, routed_experts)
+    per_gate = _validated_targets(gates, routed_experts)
     try:
-        for i, gate in enumerate(gates):
-            gate.handle._nrl_replay = (targets[:, i], keep_live[:, i])
+        for gate, (target, keep_live) in zip(gates, per_gate):
+            gate.handle._nrl_replay = (target, keep_live)
             gate.handle._nrl_consulted = False
+            gate.handle._nrl_consulted_visits = set()
         yield
         # A gate class that builds a RouterReplay handle but never calls
         # replay_selection would otherwise route live without any error.
@@ -299,9 +462,25 @@ def replay_routes(
                 "it, so their rollout routes were not replayed; this gate class does not "
                 "support routing replay."
             )
+        incomplete = []
+        for gate, (target, _) in zip(gates, per_gate):
+            if target.dim() == 3:
+                missing = sorted(
+                    set(range(target.shape[0])) - gate.handle._nrl_consulted_visits
+                )
+                if missing:
+                    incomplete.append(f"{gate.name} (missing visits {missing})")
+        if incomplete:
+            raise RuntimeError(
+                f"R3: Looped MoE gates {incomplete} did not replay every pass; "
+                "ensure the model sets gate.router_replay.visit for each pass."
+            )
     finally:
         for gate in gates:
             gate.handle._nrl_replay = None
+            gate.handle._nrl_consulted_visits = set()
+            if hasattr(gate.handle, "visit"):
+                gate.handle.visit = 0
 
 
 def microbatch_replay_context(
