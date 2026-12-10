@@ -70,7 +70,8 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     # by. None (default) divides by std and leaves rows whose comparison rewards
     # are all equal unscaled. A positive value divides every normalized row by
     # max(std, reward_std_floor), with a NaN std or an all-equal comparison set
-    # counted as below the floor, so |advantage| <= reward range / floor.
+    # counted as below the floor, so a GRPO |advantage| (or a GDPO per-reward one,
+    # before batch normalization) is at most reward range / floor.
     reward_std_floor: Optional[float] = None
     use_leave_one_out_baseline: bool = True
     # GDPO specific: optional per-component weights w_n for the aggregation.

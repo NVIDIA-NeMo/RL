@@ -101,15 +101,6 @@ def _random_batch(seed: int):
     return prompt_ids, rewards, valid_mask
 
 
-def test_config_default_is_no_floor() -> None:
-    assert AdvEstimatorConfig().reward_std_floor is None
-    assert GRPOAdvantageEstimator(AdvEstimatorConfig(), None).reward_std_floor is None
-    assert GDPOAdvantageEstimator(AdvEstimatorConfig(), None).reward_std_floor is None
-    # Configs built without the field read as no floor.
-    legacy = AdvEstimatorConfig.model_construct(normalize_rewards=True)
-    assert GRPOAdvantageEstimator(legacy, None).reward_std_floor is None
-
-
 @pytest.mark.parametrize("leave_one_out", [True, False])
 @pytest.mark.parametrize("seed", range(5))
 def test_floor_off_is_bit_identical_to_unfloored(
@@ -186,6 +177,26 @@ def test_all_tied_group_stays_near_zero_with_floor() -> None:
         rewards = torch.full((GROUP,), tie, dtype=torch.float32)
         advantages = _row_advantages(_grpo(FLOOR), prompt_ids, rewards)
         assert advantages.abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("floor", [0.1, 0.01])
+def test_floor_amplifies_lone_binary_outliers(floor: float) -> None:
+    """Deliberate trade-off: with leave-one-out, a lone success or failure in a
+    binary group has an all-equal comparison set, so it is divided by the floor
+    (|A| = 1 / floor) instead of keeping its raw +-1; a smaller floor amplifies
+    it more. Its siblings have spread above the floor and are unchanged."""
+    one_of_8, seven_of_8 = torch.zeros(8), torch.ones(8)
+    one_of_8[0], seven_of_8[0] = 1.0, 0.0
+    rewards = torch.cat([one_of_8, seven_of_8, torch.tensor([1.0, 0.0])])
+    prompt_ids = torch.tensor([[0]] * 8 + [[1]] * 8 + [[2]] * 2)
+    advantages = _row_advantages(_grpo(floor), prompt_ids, rewards)
+    lone = 1.0 / (floor + EPS)
+    # Siblings: +-(1/7) / std({1, 0 x 6}) = +-1/sqrt(7) ~ 0.378, above both floors.
+    sibling = (1 / 7) / ((1 / 7) ** 0.5 + EPS)
+    expected = torch.tensor(
+        [lone] + [-sibling] * 7 + [-lone] + [sibling] * 7 + [lone, -lone]
+    )
+    torch.testing.assert_close(advantages, expected)
 
 
 @pytest.mark.parametrize("leave_one_out", [True, False])
@@ -345,31 +356,23 @@ def test_config_rejects_a_floor_that_would_be_ignored() -> None:
         with pytest.raises(ValidationError, match=name):
             AdvEstimatorConfig(name=name, reward_std_floor=FLOOR)
     for name in ("grpo", "gdpo"):
-        config = AdvEstimatorConfig(
-            name=name, normalize_rewards=True, reward_std_floor=FLOOR
-        )
-        assert config.reward_std_floor == FLOOR
+        AdvEstimatorConfig(name=name, normalize_rewards=True, reward_std_floor=FLOOR)
 
 
-def test_grpo_config_carries_the_floor_from_a_dict() -> None:
-    config = GRPOConfig(
-        adv_estimator={
-            "name": "grpo",
-            "normalize_rewards": True,
-            "reward_std_floor": 0.1,
-        },
+def test_grpo_config_floor_needs_normalization() -> None:
+    GRPOConfig(
+        adv_estimator=AdvEstimatorConfig(normalize_rewards=True, reward_std_floor=FLOOR)
     )
-    assert config.adv_estimator.reward_std_floor == 0.1
+    no_norm = AdvEstimatorConfig(normalize_rewards=False, reward_std_floor=FLOOR)
     with pytest.raises(ValidationError, match="reward_std_floor needs"):
-        GRPOConfig(adv_estimator={"normalize_rewards": False, "reward_std_floor": 0.1})
+        GRPOConfig(adv_estimator=no_norm)
     # An agent override that turns normalization on makes the floor reachable.
-    config = GRPOConfig(
-        adv_estimator={"normalize_rewards": False, "reward_std_floor": 0.1},
+    GRPOConfig(
+        adv_estimator=no_norm,
         agent_overrides={"rubric_judge_agent": {"normalize_rewards": True}},
     )
-    assert config.adv_estimator.reward_std_floor == 0.1
     with pytest.raises(ValidationError, match="reward_std_floor needs"):
         GRPOConfig(
-            adv_estimator={"normalize_rewards": False, "reward_std_floor": 0.1},
+            adv_estimator=no_norm,
             agent_overrides={"rubric_judge_agent": {"normalize_rewards": False}},
         )

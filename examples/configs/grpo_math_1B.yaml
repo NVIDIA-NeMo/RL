@@ -53,7 +53,7 @@ grpo:
   adv_estimator:
     name: "grpo"  # Use "reinforce_plus_plus" for Reinforce++ estimator
     full_group_std: null  # true: normalize by the full valid-group sample SD; requires use_leave_one_out_baseline: true
-    reward_std_floor: null  # grpo/gdpo: divide normalized advantages by max(std, floor), bounding |A| by reward range / floor
+    reward_std_floor: null  # grpo/gdpo: divide normalized advantages by max(std, floor); bounds GRPO |A| (GDPO: per reward) by reward range / floor
     normalize_rewards: ${grpo.normalize_rewards}
     use_leave_one_out_baseline: ${grpo.use_leave_one_out_baseline}
     minus_baseline: true  # Reinforce++-baseline specific: subtract per-prompt mean baseline

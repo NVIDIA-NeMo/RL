@@ -356,14 +356,15 @@ def test_clips_owner_advantages_once_without_activating_padding(bounds, reorder)
     assert ctrl._step_log_dict["reward_partials"][0].weight == 2
 
 
+@pytest.mark.parametrize("clip", [5.0, 20.0])
 @pytest.mark.parametrize("mask_slot1", [False, True])
 @pytest.mark.parametrize("reorder", [False, True])
 def test_reward_std_floor_applies_once_per_owner_before_clip_and_fanout(
-    mask_slot1: bool, reorder: bool
+    mask_slot1: bool, reorder: bool, clip: float
 ) -> None:
     """The floor divides each owner's advantage before the clip, a filtered owner
     stays out of the std, and every segment copies its owner's clipped value."""
-    floor, clip = 0.1, 5.0
+    floor = 0.1
     # Slot 0 has two segments; slot 1 scores 1.0 but is filtered when masked.
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1), (0.0, 1), (1.0, 1)])], padding=True)
     if mask_slot1:
@@ -395,7 +396,8 @@ def test_reward_std_floor_applies_once_per_owner_before_clip_and_fanout(
     if mask_slot1:
         # Slot 3's comparison owners {0, 0} are all equal: floor, then clip.
         expected = {0: -0.5 / (0.5**0.5 + 1e-6), 2: -0.5 / (0.5**0.5 + 1e-6)}
-        expected |= {1: 0.0, 3: clip}
+        # clip=20 leaves the floored 1 / 0.1 unclipped, so a missing floor shows.
+        expected |= {1: 0.0, 3: min(1.0 / (floor + 1e-6), clip)}
         # Unfloored, slot 3 keeps its raw reward-scale advantage.
         unfloored_slot3 = 1.0
     else:
