@@ -36,8 +36,8 @@ if TYPE_CHECKING:
     from nemo_rl.models.generation.vllm.vllm_worker_async import _AsyncLLMHTTPClient
 
 # The vLLM releases whose private OutputProcessor layout these reads were
-# checked against; see VllmProgressReader. 0.34 only wrapped the same
-# methods in a gc_untrack helper.
+# checked against; see VllmProgressReader. 0.34 only hides the request's
+# token lists from the cyclic GC (gc_untrack); the layout is unchanged.
 _PROGRESS_READ_VLLM_RELEASES = ((0, 33), (0, 34))
 
 

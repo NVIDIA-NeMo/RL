@@ -34,6 +34,7 @@ source-sensitive compatibility patches:
 
 import ast
 import asyncio
+import gc
 import importlib.metadata
 import inspect
 import json
@@ -43,14 +44,23 @@ import shutil
 import sys
 import textwrap
 import types
+import weakref
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from packaging.version import Version
 
+from nemo_rl.models.generation.score_centering import (
+    extract_output_score_centering_samples,
+    extract_score_centering_slice,
+)
 from nemo_rl.models.generation.vllm import patches
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+from nemo_rl.models.generation.vllm.utils import extract_generation_logprobs
 from tests.unit.models.generation.vllm_patch_source_utils import (
     patch_snippets,
     write_unpatched_copy,
@@ -360,27 +370,30 @@ def _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034() -> None:
     )
     fill_block = textwrap.dedent(new_snippet.split("        return loaded\n", 1)[0])
 
+    def scale(device: str | None = None) -> torch.nn.Module:
+        module = torch.nn.Module()
+        module.lambda1 = torch.nn.Parameter(
+            torch.full((4,), float("nan"), device=device)
+        )
+        return module
+
     class _Layer(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, device: str | None = None):
             super().__init__()
-            self.layer_scale1 = torch.nn.Module()
-            self.layer_scale1.lambda1 = torch.nn.Parameter(
-                torch.full((4,), float("nan"))
-            )
-            self.layer_scale2 = torch.nn.Module()
-            self.layer_scale2.lambda1 = torch.nn.Parameter(
-                torch.full((4,), float("nan"))
-            )
+            self.layer_scale1 = scale(device)
+            self.layer_scale2 = scale(device)
 
     class _Encoder(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.layer = torch.nn.ModuleList([_Layer()])
+            # Layer 1 is still on meta, as under a layerwise reload.
+            self.layer = torch.nn.ModuleList([_Layer(), _Layer(device="meta")])
 
     class _Radio(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.config = SimpleNamespace(layerscale_value=1.0)
+            # Not 1.0: the fill must read layerscale_value, not a default.
+            self.config = SimpleNamespace(layerscale_value=0.5, initializer_factor=1.0)
             self.encoder = _Encoder()
 
     model = _Radio()
@@ -395,15 +408,24 @@ def _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034() -> None:
         # Batch 1 loaded ls1 explicitly (AutoWeightsLoader reports the vLLM name).
         layer.layer_scale1.lambda1.fill_(0.1)
         loaded = run_fill({"encoder.layer.0.layer_scale1.lambda1"})
-        assert "encoder.layer.0.layer_scale2.lambda1" in loaded
+        # Layer 1's scales are on meta, so the fill must leave them out.
+        assert loaded == {
+            "encoder.layer.0.layer_scale1.lambda1",
+            "encoder.layer.0.layer_scale2.lambda1",
+        }
         assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-        assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
+        assert torch.allclose(layer.layer_scale2.lambda1, torch.full((4,), 0.5))
 
         # A later batch carrying no vision weights (e.g. LLM-only) must not
         # reset the explicitly loaded ls1 back to layerscale_value.
         run_fill(set())
     assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-    assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
+    assert torch.allclose(layer.layer_scale2.lambda1, torch.full((4,), 0.5))
+
+
+def test_radio_layerscale_034_fill_keeps_loaded_values_and_skips_meta() -> None:
+    """Needs no vLLM: the fill is read from the patch and run on a stand-in module."""
+    _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034()
 
 
 @pytest.mark.vllm
@@ -416,6 +438,36 @@ def test_radio_layerscale_patch_is_idempotent(patched_radio_source, monkeypatch)
     patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
 
     assert patched_radio_source.read_text() == before
+
+
+def test_radio_layerscale_patch_applies_the_034_loader_edit(tmp_path, monkeypatch):
+    """The 0.34 branch is taken whenever the 0.34 loader tail is present, on any vLLM."""
+    old_snippet, new_snippet = patch_snippets(
+        _RADIO_PATCH_FN, "old_snippet_034", "new_snippet_034"
+    )
+    source = tmp_path / "radio.py"
+    source.write_text("class RadioModel:\n" + old_snippet + "        pass\n")
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+
+    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
+    patched = source.read_text()
+    assert new_snippet in patched
+
+    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
+    assert source.read_text() == patched
+
+
+def test_radio_native_loader_patch_is_skipped_on_vllm_034(monkeypatch, caplog):
+    def _must_not_read(_relative):
+        raise AssertionError("the native loader patch read vLLM sources on 0.34")
+
+    monkeypatch.setattr(patches, "_installed_vllm_release", lambda: (0, 34))
+    monkeypatch.setattr(patches, "_get_vllm_file", _must_not_read)
+
+    with caplog.at_level(logging.INFO):
+        patches._patch_vllm_radio_native_loader(logging.getLogger(__name__))
+
+    assert "native loader patch skipped" in caplog.text
 
 
 def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
@@ -462,6 +514,55 @@ def test_radio_identity_uses_the_constructed_radio_config(
     assert (
         patches._radio_has_identity_checkpoint(radio_config, model_config) is expected
     )
+
+
+@pytest.mark.parametrize(
+    "layerscale_value, checkpoint_has_scales, fills",
+    [(1.0, False, True), (1.0, True, False), (0.5, False, False)],
+)
+def test_radio_layerscale_finalize_fills_034_lambda1_under_layerwise_reload(
+    tmp_path, monkeypatch, layerscale_value, checkpoint_has_scales, fills
+):
+    """A layerwise refit that omits vLLM 0.34's ``layer_scale1.lambda1`` leaves it on
+    meta, where the loader fill skips it; finalize loads the identity or refuses."""
+    scale = torch.nn.Module()
+    scale.lambda1 = torch.nn.Parameter(torch.empty(4, device="meta"))
+    loaded = []
+    scale.lambda1.weight_loader = lambda param, weight: loaded.append(weight)
+    radio = torch.nn.Module()
+    radio.layer_scale1 = scale
+    radio.config = SimpleNamespace(
+        model_type="radio", initializer_factor=1.0, layerscale_value=layerscale_value
+    )
+    radio._nemo_rl_loaded_layerscale = set()
+    info = SimpleNamespace(
+        kernel_tensors=({"lambda1": torch.full((4,), 0.5)}, {}), loaded_weights=[]
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.model_loader.reload.layerwise",
+        SimpleNamespace(get_layerwise_info=lambda layer: info),
+    )
+    keys = ["vision_model.encoder.layer.0.attention.qkv.weight"]
+    if checkpoint_has_scales:
+        keys.append("vision_model.encoder.layer.0.layer_scale1.lambda1")
+    _write_index(tmp_path / "model.safetensors.index.json", *keys)
+    model_config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        hf_config=SimpleNamespace(vision_config=SimpleNamespace(model_type="")),
+    )
+    model = SimpleNamespace(vision_model=radio)
+
+    if not fills:
+        with pytest.raises(ValueError, match="identity-only checkpoint"):
+            patches.finalize_radio_layerscale_loading(model, model_config)
+        assert loaded == []
+        return
+
+    patches.finalize_radio_layerscale_loading(model, model_config)
+    assert len(loaded) == 1 and torch.equal(loaded[0], torch.ones(4))
+    assert radio._nemo_rl_loaded_layerscale == {"layer_scale1.lambda1"}
 
 
 def test_radio_index_prefetch_fills_an_empty_generation_cache(tmp_path, monkeypatch):
@@ -997,3 +1098,272 @@ async def test_pinned_vllm_output_loops_match_the_patch() -> None:
     finally:
         socket.close(linger=0)
         context.term()
+
+
+@dataclass
+class _PackedLogprob:
+    logprob: float
+    rank: int
+    decoded_token: str | None
+
+
+def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.33.0") -> None:
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.patches.importlib.metadata.version",
+        lambda name: version,
+    )
+
+
+@pytest.mark.parametrize(
+    "eligible",
+    ["yes", "topk", "uncaptured", "not_flat", "all_vocab", "prompt", "stream"],
+)
+def test_hook_only_changes_eligible_requests(
+    monkeypatch: pytest.MonkeyPatch, eligible: str
+) -> None:
+    class FlatLogprobs(list):
+        pass
+
+    logprob_module = types.ModuleType("vllm.logprobs")
+    logprob_module.FlatLogprobs = FlatLogprobs
+    logprob_module.Logprob = _PackedLogprob
+    params = types.ModuleType("vllm.sampling_params")
+    params.RequestOutputKind = SimpleNamespace(FINAL_ONLY="final")
+    monkeypatch.setitem(sys.modules, "vllm.logprobs", logprob_module)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", params)
+    _installed_vllm(monkeypatch)
+
+    class Processor:
+        def __init__(self) -> None:
+            self.logprobs = [] if eligible == "not_flat" else FlatLogprobs()
+            self.num_logprobs = {"topk": 1, "all_vocab": -1}.get(eligible, 0)
+            self.num_prompt_logprobs = 1 if eligible == "prompt" else None
+            self.cumulative_logprob = 0.0
+
+        def _update_sample_logprobs(self, lists: object) -> None:
+            raise AssertionError("Original updater must remain unused in this test")
+
+    lp = Processor()
+    original_update = lp._update_sample_logprobs
+    state = SimpleNamespace(
+        logprobs_processor=lp, output_kind="stream" if eligible == "stream" else "final"
+    )
+    marker = object()
+    processor = SimpleNamespace(
+        request_states={"call": state}, add_request=lambda request: marker
+    )
+    original_add = processor.add_request
+    hook = patches.PackedCaptureLogprobs(
+        processor,
+        lambda: eligible != "uncaptured",
+        history_factory=PackedSelectedLogprobs,
+    )
+    assert processor.add_request(SimpleNamespace(request_id="call")) is marker
+    enabled = eligible in ("yes", "topk")
+    assert isinstance(lp.logprobs, PackedSelectedLogprobs) is enabled
+    assert (lp._update_sample_logprobs != original_update) is enabled
+    if enabled:
+        # Padded to the step's widest top-k; the sampled token is also the top-1.
+        lp._update_sample_logprobs(
+            (
+                np.array([[7, 7, 4]]),
+                np.array([[-0.125, -0.125, -2.0]]),
+                np.array([2]),
+                None,
+            )
+        )
+        assert lp.logprobs.width == lp.num_logprobs + 1
+        assert lp.logprobs.selected_values([7], start=0, stop=1, floor=-1000.0) == [
+            -0.125
+        ]
+        assert lp.cumulative_logprob == -0.125
+        # Native vLLM keeps the sampled token's key and the top-k entry's rank.
+        rank = 1 if eligible == "topk" else 2
+        assert list(lp.logprobs) == [{7: _PackedLogprob(-0.125, rank, None)}]
+    hook.close()
+    assert processor.add_request is original_add
+    reference = weakref.ref(lp)
+    del state, lp, original_update
+    processor.request_states.clear()
+    gc.collect()
+    assert reference() is None
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+# A width of 3 is a step shared with a top-2 request: vLLM pads every row to it.
+@pytest.mark.parametrize("width", [1, 3])
+def test_packed_capture_matches_installed_vllm_selected_logprobs(
+    dtype: object, width: int
+) -> None:
+    from vllm.logprobs import FlatLogprobs
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+
+    def new_processor() -> LogprobsProcessor:
+        return LogprobsProcessor(
+            tokenizer=None,
+            logprobs=FlatLogprobs(),
+            prompt_logprobs=None,
+            cumulative_logprob=0.0,
+            num_logprobs=0,
+            num_prompt_logprobs=None,
+        )
+
+    native = new_processor()
+    packed = new_processor()
+    processor = SimpleNamespace(
+        request_states={
+            "call": SimpleNamespace(
+                logprobs_processor=packed, output_kind=RequestOutputKind.FINAL_ONLY
+            )
+        },
+        add_request=lambda request: None,
+    )
+    hook = patches.PackedCaptureLogprobs(
+        processor, lambda: True, history_factory=PackedSelectedLogprobs
+    )
+    try:
+        processor.add_request(SimpleNamespace(request_id="call"))
+        assert isinstance(packed.logprobs, PackedSelectedLogprobs)
+        for count in (1, 16, 0, 257):
+            arrays = (
+                np.arange(count * width, dtype=np.int64).reshape(count, width),
+                np.linspace(-100.0, -0.001, count * width, dtype=dtype).reshape(
+                    count, width
+                ),
+                np.arange(count, dtype=np.int64) + 1,
+                None,
+            )
+            native._update_sample_logprobs(arrays)
+            packed._update_sample_logprobs(arrays)
+            assert packed.cumulative_logprob == native.cumulative_logprob
+            assert list(packed.logprobs) == list(native.logprobs)
+    finally:
+        hook.close()
+
+
+@pytest.mark.vllm
+# A padding of 2 is a step shared with a request asking for 2 more candidates.
+@pytest.mark.parametrize("padding", [0, 2])
+def test_packed_topk_capture_matches_installed_vllm(padding: int) -> None:
+    from vllm.logprobs import FlatLogprobs
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+
+    top_k = 3
+
+    def new_processor() -> LogprobsProcessor:
+        return LogprobsProcessor(
+            tokenizer=None,
+            logprobs=FlatLogprobs(),
+            prompt_logprobs=None,
+            cumulative_logprob=0.0,
+            num_logprobs=top_k,
+            num_prompt_logprobs=None,
+        )
+
+    native = new_processor()
+    packed = new_processor()
+    processor = SimpleNamespace(
+        request_states={
+            "call": SimpleNamespace(
+                logprobs_processor=packed, output_kind=RequestOutputKind.FINAL_ONLY
+            )
+        },
+        add_request=lambda request: None,
+    )
+    hook = patches.PackedCaptureLogprobs(
+        processor, lambda: True, history_factory=PackedSelectedLogprobs
+    )
+    rng = np.random.default_rng(0)
+    width = top_k + 1 + padding
+    tokens: list[int] = []
+    try:
+        processor.add_request(SimpleNamespace(request_id="call"))
+        for count in (1, 5, 0, 9):
+            # Distinct candidates by falling logprob. Every other sampled token
+            # is the top-1 candidate, which vLLM then reports twice.
+            head_ids = np.array(
+                [rng.choice(1000, size=width - 1, replace=False) for _ in range(count)],
+                dtype=np.int64,
+            ).reshape(count, width - 1)
+            head_values = -np.sort(rng.uniform(1.5, 6.0, (count, width - 1)), axis=1)
+            in_head = np.arange(count) % 2 == 0
+            sampled_ids = np.where(in_head, head_ids[:, 0], 5000 + np.arange(count))
+            sampled_values = np.where(in_head, head_values[:, 0], -7.0)
+            arrays = (
+                np.column_stack([sampled_ids, head_ids]),
+                np.column_stack([sampled_values, head_values]).astype(np.float32),
+                np.where(in_head, 1, top_k + 4),
+                None,
+            )
+            native._update_sample_logprobs(arrays)
+            packed._update_sample_logprobs(arrays)
+            tokens.extend(int(token_id) for token_id in sampled_ids)
+            assert packed.cumulative_logprob == native.cumulative_logprob
+            assert list(packed.logprobs) == list(native.logprobs)
+        assert extract_generation_logprobs(
+            tokens, packed.logprobs, start=0
+        ) == extract_generation_logprobs(tokens, native.logprobs, start=0)
+        samples = {
+            name: extract_output_score_centering_samples(
+                SimpleNamespace(index=0, token_ids=tokens, logprobs=logprobs),
+                num_candidates=top_k,
+            )
+            for name, logprobs in (
+                ("native", native.logprobs),
+                ("packed", packed.logprobs),
+            )
+        }
+        assert torch.equal(samples["packed"][0], samples["native"][0])
+        assert torch.equal(samples["packed"][1], samples["native"][1])
+        # A prefix cut stages the candidates of the tokens after the last cut.
+        cut = 6
+        native_tail = extract_score_centering_slice(
+            tokens[cut:], native.logprobs, start=cut, num_candidates=top_k
+        )
+        packed_tail = extract_score_centering_slice(
+            tokens[cut:], packed.logprobs, start=cut, num_candidates=top_k
+        )
+        assert torch.equal(packed_tail[0], native_tail[0])
+        assert torch.equal(packed_tail[1], native_tail[1])
+        assert torch.equal(packed_tail[0], samples["packed"][0][cut:])
+    finally:
+        hook.close()
+
+
+def test_packed_capture_close_preserves_later_installer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("vllm.logprobs")
+    module.FlatLogprobs = list
+    module.Logprob = _PackedLogprob
+    params = types.ModuleType("vllm.sampling_params")
+    params.RequestOutputKind = SimpleNamespace(FINAL_ONLY="final")
+    monkeypatch.setitem(sys.modules, "vllm.logprobs", module)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", params)
+    _installed_vllm(monkeypatch)
+    processor = SimpleNamespace(add_request=lambda request: None)
+    hook = patches.PackedCaptureLogprobs(
+        processor, lambda: False, history_factory=PackedSelectedLogprobs
+    )
+    later = lambda request: None
+    processor.add_request = later
+    hook.close()
+    hook.close()
+    assert processor.add_request is later
+
+
+@pytest.mark.parametrize("version", ["0.32.1", "0.34.0"])
+def test_packed_capture_refuses_an_unchecked_vllm(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    _installed_vllm(monkeypatch, version)
+    original_add = lambda request: None
+    processor = SimpleNamespace(add_request=original_add)
+    with pytest.raises(RuntimeError, match=f"vLLM {version} is installed"):
+        patches.PackedCaptureLogprobs(
+            processor, lambda: True, history_factory=PackedSelectedLogprobs
+        )
+    assert processor.add_request is original_add

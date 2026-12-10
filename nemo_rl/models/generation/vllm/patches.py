@@ -13,14 +13,19 @@
 # limitations under the License.
 
 import asyncio
+import functools
+import importlib.metadata
 import json
 import os
 import time
+import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
+
+from packaging.version import Version
 
 if TYPE_CHECKING:
     import torch
@@ -29,6 +34,84 @@ if TYPE_CHECKING:
 # Keep this module free of NeMo RL imports, including lazy ones inside
 # functions: tools/external_gym_vllm/serve_vllm_on_ray.py loads it by path and
 # calls _apply_vllm_patches in serving containers that do not install NeMo RL.
+
+# PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
+# that was checked on this vLLM release.
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+
+
+class PackedCaptureLogprobs:
+    """Install packed histories for captured FINAL_ONLY requests, with or without top-k."""
+
+    def __init__(
+        self,
+        processor: Any,
+        is_captured: Callable[[], bool],
+        *,
+        history_factory: Callable[..., Any],
+    ) -> None:
+        installed = importlib.metadata.version("vllm")
+        if Version(installed).release[:2] != _PACKED_CAPTURE_VLLM_RELEASE:
+            expected = ".".join(map(str, _PACKED_CAPTURE_VLLM_RELEASE))
+            raise RuntimeError(
+                "packed_capture_logprobs replaces vLLM's private request state, "
+                f"checked on vLLM {expected}.x; vLLM {installed} is installed. "
+                "Re-check nemo_rl.models.generation.vllm.patches.PackedCaptureLogprobs."
+            )
+        # vLLM is optional outside the generation worker's environment.
+        from vllm.logprobs import FlatLogprobs, Logprob
+        from vllm.sampling_params import RequestOutputKind
+
+        self._processor = processor
+        self._original = processor.add_request
+        self._closed = False
+
+        @functools.wraps(self._original)
+        def add_request(request: Any, *args: Any, **kwargs: Any) -> Any:
+            result = self._original(request, *args, **kwargs)
+            if not is_captured():
+                return result
+            state = processor.request_states[request.request_id]
+            lp = state.logprobs_processor
+            if (
+                lp is None
+                or not isinstance(lp.logprobs, FlatLogprobs)
+                # -1 asks for every vocabulary entry; packing keeps fixed-width rows.
+                or lp.num_logprobs < 0
+                or lp.num_prompt_logprobs is not None
+                or state.output_kind != RequestOutputKind.FINAL_ONLY
+            ):
+                return result
+            if len(lp.logprobs):
+                raise RuntimeError("Install packed capture before the first token")
+            width = lp.num_logprobs + 1
+            history = history_factory(Logprob, width=width)
+            lp.logprobs = history
+            reference = weakref.ref(lp)
+
+            def update(lists: Any) -> None:
+                current = reference()
+                if current is None:
+                    raise RuntimeError("Captured logprob processor was released")
+                token_ids, values, ranks, _ = lists
+                before = len(history)
+                # vLLM pads every row to the step's widest top-k; native vLLM keeps
+                # the sampled token and this request's own top-k, the first columns.
+                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+                current.cumulative_logprob = history.cumulative_after(
+                    current.cumulative_logprob, start=before
+                )
+
+            lp._update_sample_logprobs = update
+            return result
+
+        self._wrapper = add_request
+        processor.add_request = add_request
+
+    def close(self) -> None:
+        if not self._closed and self._processor.add_request is self._wrapper:
+            self._processor.add_request = self._original
+        self._closed = True
 
 
 def _get_vllm_file(relative_path: str) -> str:
@@ -500,8 +583,8 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
     ``AutoWeightsLoader`` with a name mapper that already routes legacy
     ``ls{1,2}`` names). Dummy loading still leaves ``lambda1`` as noise for
     folded checkpoints, so the same fill is anchored on that loader's tail
-    (``old_snippet_034``/``new_snippet_034``); the 0.33 anchors stay for the
-    NGC-based container, which runs its base image's vLLM.
+    (``old_snippet_034``/``new_snippet_034``); the 0.33 anchors stay because
+    0.33.0 is the vLLM that ``pyproject.toml`` and ``uv.lock`` pin.
     """
     try:
         file_to_patch = _get_vllm_file("model_executor/models/radio.py")
@@ -590,6 +673,13 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
             return
 
         if content.count(old_snippet_034) == 1:
+            if "_nemo_rl_loaded_layerscale" in content:
+                # The 0.34 anchor survives this edit, so a file patched by another
+                # wording of new_snippet_034 would get a second fill loop.
+                raise RuntimeError(
+                    "vLLM RADIO LayerScale loader was patched by a different "
+                    f"version of this patch: {file_to_patch}. Reinstall vLLM."
+                )
             write_back(content.replace(old_snippet_034, new_snippet_034, 1))
             logger.info(
                 "Successfully patched vLLM RADIO LayerScale loading (0.34 loader)."
@@ -800,13 +890,13 @@ def _patch_vllm_radio_native_loader(logger) -> None:
 def _patch_vllm_radio_final_layernorm(logger) -> None:
     """Make vLLM's Super Omni final vision LayerNorm match the Megatron scoring path.
 
-    vLLM 0.34 builds the layer itself, but runs it in the LLM dtype after the
+    vLLM 0.33/0.34 builds the layer itself, but runs it in the LLM dtype after the
     BF16 cast, applies it even when no checkpoint weights were loaded, and only
     reads the ``vision_projector.`` weight names. This patch runs it in FP32
     before the cast, turns it on only once both affine parameters have loaded
     (so dummy startup + refit stays a no-op until then), and also reads the bare
     ``vision_final_layernorm.`` names.
-    Supports stock vLLM 0.34 source or this patch's complete output; unexpected
+    Supports stock vLLM 0.33/0.34 source or this patch's complete output; unexpected
     source layouts fail before writing rather than being skipped.
     References: RL #4036.
     """
@@ -955,7 +1045,7 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
             return
         if any(content.count(old) != 1 for old, _ in replacements):
             raise RuntimeError(
-                "Final vision LayerNorm patch requires the vLLM 0.34 model source "
+                "Final vision LayerNorm patch requires the vLLM 0.33/0.34 model source "
                 f"or its fully patched equivalent: {file_to_patch}"
             )
         for old, new in replacements:
@@ -1065,11 +1155,14 @@ def _immutable_revision(model_config: "ModelConfig") -> str | None:
 
 
 def _is_identity_radio(radio_config: Any) -> bool:
-    # vLLM builds its own RadioConfig and sets ls1/ls2 to initializer_factor.
-    return (
-        getattr(radio_config, "model_type", None) == "radio"
-        and getattr(radio_config, "initializer_factor", None) == 1.0
+    # vLLM builds its own RadioConfig and sets its LayerScales to
+    # layerscale_value (0.34+) or initializer_factor (0.33).
+    factor = getattr(
+        radio_config,
+        "layerscale_value",
+        getattr(radio_config, "initializer_factor", None),
     )
+    return getattr(radio_config, "model_type", None) == "radio" and factor == 1.0
 
 
 def uses_identity_radio(model: "torch.nn.Module") -> bool:
@@ -1165,7 +1258,10 @@ def finalize_radio_layerscale_loading(
 
     updates = []
     for prefix, layer in radio.named_modules():
-        names = {name for name in ("ls1", "ls2") if name in layer._parameters}
+        # ls1/ls2 on the 0.33 encoder layer; lambda1 on a 0.34 RadioLayerScale.
+        names = {
+            name for name in ("ls1", "ls2", "lambda1") if name in layer._parameters
+        }
         if not names:
             continue
         info = get_layerwise_info(layer)

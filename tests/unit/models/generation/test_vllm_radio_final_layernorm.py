@@ -69,6 +69,8 @@ def patched_model(tmp_path, monkeypatch):
         "get_mm_mapping",
         "extract_feature",
         "extract_feature_dynamic",
+        # vLLM 0.34 moved input normalisation into this method; 0.33 has none.
+        "_normalize_pixel_values",
     }
     methods = [
         node
@@ -97,7 +99,8 @@ def patched_model(tmp_path, monkeypatch):
         MultiModelKeys=SimpleNamespace(from_string_field=lambda **kwargs: kwargs),
     )
     exec(compile(ast.fix_missing_locations(tree), str(target), "exec"), namespace)
-    cls = type("PatchedModel", (), {name: namespace[name] for name in names})
+    present = {name: namespace[name] for name in names if name in namespace}
+    cls = type("PatchedModel", (), present)
     model = cls()
     constructor = next(
         node
@@ -155,6 +158,7 @@ def patched_model(tmp_path, monkeypatch):
     model.mlp1 = nn.Identity()
     model.vision_model = SimpleNamespace(load_weights=lambda weights: None)
     model.sound_encoder = None
+    model.input_norm = None
     return model, target
 
 
@@ -258,7 +262,7 @@ def test_final_norm_patch_rejects_unknown_source_atomically(tmp_path, monkeypatc
     target = tmp_path / "nano_nemotron_vl.py"
     target.write_text("class NemotronH_Nano_VL_V2: pass\n")
     monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: str(target))
-    with pytest.raises(RuntimeError, match="requires the vLLM 0.34"):
+    with pytest.raises(RuntimeError, match="requires the vLLM 0.33/0.34"):
         patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
     assert target.read_text() == "class NemotronH_Nano_VL_V2: pass\n"
 
@@ -277,6 +281,11 @@ def test_final_norm_constructor_keeps_startup_disabled(patched_model, mtp_layers
 @pytest.fixture
 def composed_radio_modules(tmp_path, monkeypatch):
     """Import complete model sources after the normal NeMo compatibility setup."""
+    if patches._installed_vllm_release() >= (0, 34):
+        pytest.skip(
+            "test_composed_native_vision_refit builds vLLM 0.33's runner and RADIO "
+            "layout; the 0.34 refit of layer_scale{1,2}.lambda1 has no real-loader test"
+        )
     sources = {}
     for relative in (
         "model_executor/models/radio.py",

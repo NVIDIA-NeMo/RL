@@ -14,7 +14,6 @@
 
 import copy
 import gc
-import importlib.metadata
 import inspect
 import logging
 import os
@@ -23,7 +22,6 @@ from typing import Any, Optional, cast
 
 import ray
 import torch
-from packaging.version import Version
 from transformers import AutoConfig
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -56,7 +54,10 @@ from nemo_rl.models.generation.vllm.output_limits import (
     _context_capped_max_new_tokens,
     per_request_output_limits,
 )
-from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
+from nemo_rl.models.generation.vllm.patches import (
+    _apply_vllm_patches,
+    _installed_vllm_release,
+)
 from nemo_rl.models.generation.vllm.utils import (
     FINISHED_REASON_LABEL,
     HISTOGRAM_COUNT_PART,
@@ -168,14 +169,15 @@ def _engine_defaults_pinned_to_vllm_033(vllm_kwargs: dict[str, Any]) -> dict[str
     vLLM 0.34 turns the extensible KV cache on (driver-mapped memory outside
     the CuMem pool, sized after warmup) and sets ``numa_bind`` to auto, which
     wraps the mp/uni executors' workers in numactl. Keep the 0.33 behavior;
-    NeMo-RL binds NUMA itself. ``block_size`` is deliberately NOT pinned: an
-    explicit value counts as user-specified and stops vLLM from picking the
-    attention backend's preferred size (MLA backends need 64 or 128). Keys the
-    user sets in ``vllm_kwargs`` win, and ``enable_extensible_kv_cache`` is
-    only passed to a vLLM that has it (0.34+).
+    NeMo-RL binds NUMA itself. ``block_size`` is deliberately NOT pinned, so it
+    follows vLLM's default (16 on 0.33, 64 on 0.34): an explicit value counts
+    as user-specified and stops vLLM from picking the attention backend's
+    preferred size (MLA backends need 64 or 128). Keys the user sets in
+    ``vllm_kwargs`` win, and ``enable_extensible_kv_cache`` is only passed to a
+    vLLM that has it (0.34+).
     """
     defaults: dict[str, Any] = {"numa_bind": False}
-    if Version(importlib.metadata.version("vllm")) >= Version("0.34"):
+    if _installed_vllm_release() >= (0, 34):
         defaults["enable_extensible_kv_cache"] = False
     return {key: value for key, value in defaults.items() if key not in vllm_kwargs}
 

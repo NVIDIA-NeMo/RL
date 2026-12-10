@@ -170,10 +170,10 @@ def test_smolvlm_embeddings_differ_from_reference():
 
     are_equal = torch.allclose(out_buggy.float(), out_ref.float(), atol=0, rtol=0)
     if Version(transformers.__version__) >= Version("5.22.0"):
-        # Fixed upstream by 5.22.0 (the vllm and base environments).
+        # Fixed upstream by 5.22.0 (the opt-in vLLM 0.34 package set).
         assert are_equal, "SmolVLM vision embeddings regressed from the reference"
         return
-    # The mcore and automodel environments pin an older transformers with the bug.
+    # The locked environments pin an older transformers with the bug.
     assert not are_equal, (
         "If this fails, that means the upstream bug has been fixed. You can close this issue: https://github.com/huggingface/transformers/issues/41190"
     )

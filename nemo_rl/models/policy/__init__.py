@@ -48,8 +48,8 @@ def _patch_transformers_tokenizer_class_set():
     consumers that don't touch tokenizers.
 
     The mcore (5.16.1) and automodel (5.12.1) environments still ship both
-    registry entries, so the patch is load-bearing there. The vllm environment
-    runs 5.22.0, which no longer registers deepseek_v3 in either table.
+    registry entries, so the patch is load-bearing there. The opt-in vLLM 0.34
+    package set runs 5.22.0, which no longer registers deepseek_v3 in either table.
 
     TODO: remove this patch and its version assert once every environment is on
     a transformers without the entries.
@@ -58,7 +58,7 @@ def _patch_transformers_tokenizer_class_set():
     import transformers
     from packaging.version import Version as PkgVersion
 
-    # Keep the fallback for mcore/automodel; the vLLM environment no longer needs it.
+    # Keep the fallback for mcore/automodel; the opt-in vLLM 0.34 package set no longer needs it.
     assert PkgVersion(transformers.__version__) < PkgVersion("5.23.0"), (
         f"transformers {transformers.__version__} detected. "
         "The deepseek_v3 tokenizer-blocklist patch was verified against <5.23. "

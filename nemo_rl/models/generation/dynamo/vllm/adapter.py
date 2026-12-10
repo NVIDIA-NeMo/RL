@@ -78,7 +78,7 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
 )
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
-    extract_score_centering_samples,
+    extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     held_acks,
@@ -628,7 +628,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             (
                 message["sampler_topk_token_ids"],
                 message["sampler_topk_logprobs"],
-            ) = extract_score_centering_samples(
+            ) = extract_output_score_centering_samples(
                 completion, num_candidates=self._host._capture_top_logprobs
             )
         return {

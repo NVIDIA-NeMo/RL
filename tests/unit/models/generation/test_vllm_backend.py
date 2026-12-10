@@ -1938,6 +1938,191 @@ def test_native_collective_refit_uses_one_transport_buffer(monkeypatch):
     assert observed_num_buffers == 1
 
 
+class _RecordingPreparer:
+    def __init__(self, fail_on: str | None = None) -> None:
+        self.fail_on = fail_on
+        self.events: list[str] = []
+
+    def reset(self) -> None:
+        self.events.append("reset")
+
+    def process(self, weights):
+        for name, _ in weights:
+            if name == self.fail_on:
+                raise RuntimeError("preparer failed")
+            self.events.append(name)
+        return [(f"prepared.{name}", weight.clone()) for name, weight in weights]
+
+    def finish(self) -> None:
+        self.events.append("finish")
+
+
+def _make_collective_reload_extension(monkeypatch, vllm_backend, preparer):
+    ext, _ = _make_collective_update_extension(vllm_backend)
+    ext.state_dict_info = {name: object() for name in ("model.a", "model.b", "model.c")}
+    ext._get_reload_weight_preparer = lambda: preparer
+    ext._weight_update_errors_are_fatal = lambda: True
+    received: list[str] = []
+    consumer_kwargs: dict = {}
+
+    def consume(*, iterator, group, src, post_unpack_func, **kwargs):
+        consumer_kwargs.update(kwargs)
+
+        def weights():
+            for name, _ in iterator:
+                received.append(name)
+                yield name, torch.ones(2)
+
+        return weights()
+
+    monkeypatch.setattr(vllm_backend, "packed_broadcast_consumer", consume)
+    monkeypatch.setattr(vllm_backend.gc, "collect", lambda: None)
+    monkeypatch.setattr(vllm_backend.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(vllm_backend.torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+    return ext, received, consumer_kwargs
+
+
+@pytest.mark.vllm
+def test_collective_refit_with_preparer_uses_native_reload(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    preparer = _RecordingPreparer()
+    ext, received, consumer_kwargs = _make_collective_reload_extension(
+        monkeypatch, vllm_backend, preparer
+    )
+    loaded: list[str] = []
+
+    def reload_weights(*, weights_iterator, is_checkpoint_format):
+        assert is_checkpoint_format is True
+        loaded.extend(name for name, _ in weights_iterator)
+
+    ext.model_runner.reload_weights = reload_weights
+
+    assert ext.update_weights_from_collective() is True
+    assert consumer_kwargs == {"return_iterator": True, "num_buffers": 1}
+    assert preparer.events == ["reset", "model.a", "model.b", "model.c", "finish"]
+    assert loaded == ["prepared.model.a", "prepared.model.b", "prepared.model.c"]
+
+
+@pytest.mark.vllm
+def test_collective_refit_with_preparer_drains_sender_on_failure(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    preparer = _RecordingPreparer(fail_on="model.b")
+    ext, received, _ = _make_collective_reload_extension(
+        monkeypatch, vllm_backend, preparer
+    )
+    ext.model_runner.reload_weights = lambda *, weights_iterator, **_: list(
+        weights_iterator
+    )
+
+    with pytest.raises(RuntimeError, match="preparer failed"):
+        ext.update_weights_from_collective()
+
+    # Every broadcast is still received, so the sender is not left blocked.
+    assert received == ["model.a", "model.b", "model.c"]
+    assert "finish" not in preparer.events
+
+
+@pytest.mark.vllm
+def test_collective_refit_with_preparer_rejects_partial_reload(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    preparer = _RecordingPreparer()
+    ext, received, _ = _make_collective_reload_extension(
+        monkeypatch, vllm_backend, preparer
+    )
+    ext.model_runner.reload_weights = lambda *, weights_iterator, **_: next(
+        iter(weights_iterator)
+    )
+
+    with pytest.raises(RuntimeError, match="before exhausting"):
+        ext.update_weights_from_collective()
+    assert received == ["model.a", "model.b", "model.c"]
+
+
+@pytest.mark.vllm
+def test_collective_refit_with_preparer_retry_after_failed_reload(monkeypatch):
+    """A refit retried on the same worker must not reuse half-loaded layers."""
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    class _TimesTen(QuantizeMethodBase):
+        """Kernel format differs from checkpoint format, like a real quant method."""
+
+        def create_weights(self, layer, *args, **kwargs):
+            raise NotImplementedError
+
+        def apply(self, layer, *args, **kwargs):
+            raise NotImplementedError
+
+        def process_weights_after_loading(self, layer):
+            for param in layer.parameters():
+                param.data.mul_(10)
+
+    model = torch.nn.Module()
+    for layer_name in ("a", "b"):
+        layer = torch.nn.Module()
+        for index in range(2):
+            layer.register_parameter(
+                f"p{index}", torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+            )
+        layer.quant_method = _TimesTen()
+        model.add_module(layer_name, layer)
+    record_metadata_for_reloading(model)
+    names = [name for name, _ in model.named_parameters()]
+
+    def reload_weights(*, weights_iterator, is_checkpoint_format):
+        # The checkpoint-format body of vLLM's reload_weights.
+        assert is_checkpoint_format is True
+        initialize_layerwise_reload(model)
+        for name, tensor in weights_iterator:
+            param = model.get_parameter(name.removeprefix("prepared."))
+            getattr(param, "weight_loader", default_weight_loader)(param, tensor)
+        finalize_layerwise_reload(model, None)
+
+    failing = _RecordingPreparer(fail_on=names[1])
+    ext, _, _ = _make_collective_reload_extension(monkeypatch, vllm_backend, failing)
+    ext.state_dict_info = {name: object() for name in names}
+    ext.model_runner.model = model
+    ext.model_runner.reload_weights = reload_weights
+
+    with pytest.raises(RuntimeError, match="preparer failed"):
+        ext.update_weights_from_collective()
+
+    ext._get_reload_weight_preparer = lambda: _RecordingPreparer()
+    assert ext.update_weights_from_collective() is True
+
+    # Every tensor in the stream is ones(2); the quant method scales it once.
+    for name, param in model.named_parameters():
+        assert torch.equal(param, torch.full((2,), 10.0)), name
+
+
+@pytest.mark.vllm
+def test_collective_refit_preparer_wins_over_reload_api_flag(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    preparer = _RecordingPreparer()
+    ext, _, _ = _make_collective_reload_extension(monkeypatch, vllm_backend, preparer)
+    loaded: list[str] = []
+    ext.model_runner.reload_weights = lambda *, weights_iterator, **_: loaded.extend(
+        name for name, _ in weights_iterator
+    )
+
+    assert ext.update_weights_from_collective(refit_with_reload_api=True) is True
+    assert loaded == ["prepared.model.a", "prepared.model.b", "prepared.model.c"]
+
+
 @pytest.mark.vllm
 def test_sparse_delta_refit_rejected_for_native_trtllm_backend():
     from nemo_rl.models.generation.vllm import vllm_backend
@@ -4256,10 +4441,12 @@ def test_mtp_drafter_refit_enabled_warns_once_without_drafter(caplog):
 
 @pytest.mark.vllm
 def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
-    """Trip-wire: the installed vLLM model runner assigns the proposer under a name
+    """Trip-wire: every installed vLLM model runner assigns the proposer under a name
     ``_get_drafter_model`` looks at, so a future rename fails here, not as 0% MTP
     acceptance in a nightly. vLLM 0.34 removed the legacy ``gpu_model_runner``."""
     import inspect
+    from importlib import import_module
+    from importlib.util import find_spec
 
     from nemo_rl.models.generation.vllm.speculator_runtime import (
         DRAFTER_OWNER_ATTRS,
@@ -4268,8 +4455,13 @@ def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
     pytest.importorskip("vllm")
     from vllm.v1.worker.gpu import model_runner as v2_runner_module
 
+    runner_modules = [v2_runner_module]
+    legacy_runner = "vllm.v1.worker.gpu_model_runner"
+    if find_spec(legacy_runner) is not None:
+        runner_modules.append(import_module(legacy_runner))
+
     known = tuple(attr for attr, _ in DRAFTER_OWNER_ATTRS)
-    for module in (v2_runner_module,):
+    for module in runner_modules:
         source = inspect.getsource(module.GPUModelRunner)
         assigned = {
             attr for attr in ("drafter", "speculator") if f"self.{attr} = " in source
@@ -4894,6 +5086,32 @@ def test_disable_draft_module_sharing_forces_ownership():
                 del module._should_share
             else:
                 module._should_share = original
+
+
+@pytest.mark.vllm
+def test_disable_draft_module_sharing_without_the_legacy_proposer(monkeypatch):
+    """vLLM >= 0.34 has no llm_base_proposer; the _should_share overrides still apply."""
+    import sys
+
+    from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
+    from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    from nemo_rl.models.generation.vllm.vllm_backend import (
+        disable_draft_module_sharing,
+    )
+
+    modules = (eagle_utils, dspark_utils, dflash_utils)
+    for module in modules:
+        # raising=False: dspark defines no _should_share on some vLLM releases.
+        monkeypatch.setattr(module, "_should_share", None, raising=False)
+    # A None entry makes the import raise ImportError, as on vLLM >= 0.34.
+    monkeypatch.setitem(sys.modules, "vllm.v1.spec_decode.llm_base_proposer", None)
+
+    disable_draft_module_sharing()
+
+    for module in modules:
+        assert module._should_share(None, "has_own_embed_tokens", None, None) is False
 
 
 class _FakeHfToVllmMapper:
