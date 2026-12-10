@@ -108,9 +108,45 @@ def test_disabled_opd_block_supported(config):
     _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
+def test_training_dispatch_limit_cannot_split_automodel_batch(config):
+    config["policy"]["train_global_batch_size"] = 8
+    config["policy"]["train_micro_batch_size"] = 2
+    # The cap can satisfy DP=2 times the microbatch size yet split the batch.
+    config["policy"]["train_max_physical_rows_per_dispatch"] = 4
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"train_max_physical_rows_per_dispatch \(4\) "
+            r"must be at least policy.train_global_batch_size \(8\)"
+        ),
+    ):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+def test_streaming_automodel_accepts_a_smaller_aligned_dispatch_limit(config):
+    config["grpo"]["num_prompts_per_step"] = 8
+    config["grpo"]["num_generations_per_prompt"] = 4
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    config["policy"]["train_global_batch_size"] = 32
+    config["policy"]["train_micro_batch_size"] = 2
+    config["policy"]["train_max_physical_rows_per_dispatch"] = 8
+
+    _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize("train_cap", [None, 8, 12])
+def test_full_training_dispatch_and_smaller_logprob_limit_supported(config, train_cap):
+    config["policy"]["train_global_batch_size"] = 8
+    config["policy"]["train_micro_batch_size"] = 2
+    config["policy"]["train_max_physical_rows_per_dispatch"] = train_cap
+    config["policy"]["logprob_max_physical_rows_per_dispatch"] = 4
+    _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
 def test_megatron_unchanged(config):
     config["policy"]["automodel_cfg"]["enabled"] = False
     config["policy"]["sequence_packing"]["enabled"] = True
+    config["policy"]["train_max_physical_rows_per_dispatch"] = 4
     _validate_automodel_single_controller_config(MasterConfig(**config))
 
 

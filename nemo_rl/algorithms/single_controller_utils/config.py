@@ -2185,6 +2185,18 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
+    train_dispatch_limit = policy.get("train_max_physical_rows_per_dispatch")
+    train_batch_size = policy["train_global_batch_size"]
+    if (
+        not streaming
+        and train_dispatch_limit is not None
+        and train_dispatch_limit < train_batch_size
+    ):
+        raise ValueError(
+            "Non-streaming AutoModel SC requires one full training batch per dispatch: "
+            f"policy.train_max_physical_rows_per_dispatch ({train_dispatch_limit}) "
+            f"must be at least policy.train_global_batch_size ({train_batch_size})"
+        )
     # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),

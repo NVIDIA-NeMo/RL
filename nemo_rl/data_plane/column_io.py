@@ -152,10 +152,11 @@ def read_columns(
 ) -> BatchedDataDict[Any]:
     """``fetch_columns → materialize``, with fetches grouped by row set.
 
-    Pads to ``meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN]`` (minted on
-    the driver by ``TQPolicy._stamp_pad_seqlen`` and inherited by every
-    per-rank shard via :func:`shard_meta_for_dp`) — so driver-fetched
-    and worker-returned columns land at one identical seq dim.
+    In padded layout, use the sequence padding target in
+    ``meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN]``, if present. This is
+    the same target workers use when their metadata carries that value
+    (for example, shards of the same dispatch). Separate dispatch
+    partitions and a whole-batch driver read may carry different targets.
 
     Args:
         dp_client: Data-plane client used for the underlying fetch.

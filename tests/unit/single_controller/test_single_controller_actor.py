@@ -116,6 +116,7 @@ from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
 )
+from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.timer import TimeoutChecker, Timer
@@ -3988,10 +3989,70 @@ def test_train_pump_collects_generation_metrics_at_step_boundaries(
         "get_step_metrics",
     ]
     train_metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert train_metrics["policy_train_dispatches"] == 2
     if dies_in == "get_step_metrics":
         assert "vllm/spec_acceptance_rate" not in train_metrics
     else:
         assert train_metrics["vllm/spec_acceptance_rate"] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("row_cap,expected_rows", [(None, [12]), (4, [4, 4, 4])])
+def test_train_pump_logs_actual_policy_fanouts(
+    monkeypatch: pytest.MonkeyPatch, row_cap: int | None, expected_rows: list[int]
+) -> None:
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=[f"sample-{i}" for i in range(12)],
+        sequence_lengths=[1] * 12,
+        tags=[
+            {"weight_version": 0, GROUP_ID_TAG: f"group-{i // 6}"} for i in range(12)
+        ],
+    )
+    sampler = _ChunkedSampler(meta, chunks=1, groups_per_chunk=2)
+    ctrl = _train_pump_controller(sampler=sampler)
+    ctrl._advantage_stage = AsyncMock(return_value=(meta, True))
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    # Real policy dispatch and DP sharding, with no Ray workers or model.
+    policy = object.__new__(TQPolicy)
+    policy.cfg = {
+        "train_global_batch_size": 12,
+        "train_micro_batch_size": 2,
+        "make_sequence_length_divisible_by": 1,
+        "train_max_physical_rows_per_dispatch": row_cap,
+    }
+    policy._router_replay_enabled = False
+    policy._opd_full_field = None
+    policy._opd_full_teacher_index_field = None
+    policy.flops_tracker = None
+    policy.sharding_annotations = SimpleNamespace(get_axis_size=lambda axis: 2)
+    policy.worker_group = MagicMock()
+    monkeypatch.setattr(
+        single_controller.ray,
+        "get",
+        MagicMock(
+            return_value=[{"global_loss": 1.0, "grad_norm": 0.5, "all_mb_metrics": {}}]
+        ),
+    )
+    ctrl._trainer.begin_train_step = policy.begin_train_step
+    ctrl._trainer.train_microbatches_from_meta = MagicMock(
+        wraps=policy.train_microbatches_from_meta
+    )
+    ctrl._trainer.finish_train_step = policy.finish_train_step
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    ctrl._trainer.train_microbatches_from_meta.assert_called_once()
+    fanouts = policy.worker_group.run_all_workers_sharded_data.call_args_list
+    assert [
+        sum(m.size for m in call.kwargs["meta"]) for call in fanouts
+    ] == expected_rows
+    train_log = ctrl._logger.log_metrics.call_args_list[0]
+    assert train_log.kwargs["prefix"] == "train"
+    assert train_log.args[0]["policy_train_dispatches"] == len(fanouts)
 
 
 def test_train_pump_logs_generation_prefix_restores_with_prefix_cuts(
@@ -4974,6 +5035,31 @@ def _full_batch_ppo_controller(
     full_meta = metas[0].concat(*metas[1:])
     ctrl._sampler.select = AsyncMock(return_value=(full_meta, len(metas)))
     return ctrl, metas, calls
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_ppo_logs_dispatch_counts_from_all_policy_finishes(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    if streaming:
+        ctrl, _, _ = _streaming_ppo_controller(monkeypatch)
+        dispatches = [5]
+    else:
+        ctrl, _, _ = _full_batch_ppo_controller(monkeypatch, policy_epochs=3)
+        dispatches = [2, 3, 4]
+    counts = iter(dispatches)
+    finish_train_step = ctrl._trainer.finish_train_step
+
+    def finish_with_dispatch_count() -> dict[str, Any]:
+        return {**finish_train_step(), "policy_train_dispatches": next(counts)}
+
+    ctrl._trainer.finish_train_step = MagicMock(side_effect=finish_with_dispatch_count)
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    assert ctrl._trainer.finish_train_step.call_count == len(dispatches)
+    assert ctrl._logger.log_metrics.call_args_list[0].args[0][
+        "policy_train_dispatches"
+    ] == sum(dispatches)
 
 
 def test_streaming_ppo_split_value_replays_each_chunk_per_epoch(

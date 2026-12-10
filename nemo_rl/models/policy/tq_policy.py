@@ -36,9 +36,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 from math import lcm
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import ray
+from pydantic import TypeAdapter
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
@@ -65,9 +66,15 @@ from nemo_rl.data_plane.schema import (
     fields_with_optional_routed_experts,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.policy import PolicyConfig, PolicyDispatchLimits
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.timer import Timer
+
+if TYPE_CHECKING:
+    from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+
+_DISPATCH_LIMITS_ADAPTER = TypeAdapter(PolicyDispatchLimits)
 
 # ──────────────────────────────────────────────────────────────────────────
 # Per-stage aggregators that assemble per-rank worker results into the
@@ -136,7 +143,7 @@ def _dispatch_row_alignment(
 
 def _bounded_meta_partitions(
     meta: KVBatchMeta,
-    row_limit: Any,
+    row_limit: int | None,
     *,
     config_name: str,
     alignment: int = 1,
@@ -147,10 +154,6 @@ def _bounded_meta_partitions(
     so that splitting an aligned ``meta`` keeps every partition — including a
     smaller final partition — aligned for DP sharding and static microbatching.
     """
-    if row_limit is not None and (
-        isinstance(row_limit, bool) or not isinstance(row_limit, int) or row_limit <= 0
-    ):
-        raise ValueError(f"{config_name} must be a positive integer or null")
     if isinstance(alignment, bool) or not isinstance(alignment, int) or alignment <= 0:
         raise ValueError(f"alignment must be a positive integer, got {alignment!r}")
     if row_limit is not None and row_limit % alignment != 0:
@@ -191,13 +194,19 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def __init__(
         self,
+        cluster: RayVirtualCluster,
+        config: PolicyConfig,
         *args: Any,
         dp_cfg: DataPlaneRuntimeConfig,
         checkpointing: bool = False,
         storage_unit_node_ids: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        # A direct Python caller can pass a raw dict instead of a validated
+        # YAML config. Check just these caps with the same schema before
+        # starting workers, without writing defaults back into the config.
+        _DISPATCH_LIMITS_ADAPTER.validate_python(config)
+        super().__init__(cluster, config, *args, **kwargs)
         # Validate the topology the data plane fan-out (`shard_meta_for_dp`)
         # depends on. Failing here surfaces a clear error at policy
         # construction; the same condition is re-checked inside
@@ -229,6 +238,7 @@ class TQPolicy(TQDriverMixin, Policy):
         self._opd_full_teacher_index_field: Optional[str] = (
             _opd_full_cfg["teacher_index_field"] if _opd_full_cfg else None
         )
+        self._train_step_dispatches = 0
         # The baseline the cluster step metrics are differenced against. Kept
         # per policy rather than in module state so two trainers in one
         # process cannot interleave one baseline; the driver's own baseline
@@ -257,10 +267,11 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def shutdown(self) -> bool:  # type: ignore[override]
         """Close the TQ client before shutting down the worker group."""
-        try:
-            self.dp_client.close()
-        except Exception as e:
-            warnings.warn(f"Error closing data-plane client: {e}")
+        if hasattr(self, "dp_client"):
+            try:
+                self.dp_client.close()
+            except Exception as e:
+                warnings.warn(f"Error closing data-plane client: {e}")
         return super().shutdown()
 
     def collect_data_plane_snapshots(
@@ -538,6 +549,7 @@ class TQPolicy(TQDriverMixin, Policy):
         mbs: Optional[int] = None,
     ) -> None:
         """Open a logical train step on every worker."""
+        self._train_step_dispatches = 0
         batch_size = gbs or self.cfg["train_global_batch_size"]
         micro_batch_size = mbs or self.cfg["train_micro_batch_size"]
         if self.flops_tracker is not None:
@@ -574,10 +586,9 @@ class TQPolicy(TQDriverMixin, Policy):
     ) -> None:
         """Dispatch one meta slice (DP-sharded) into an open train step.
 
-        Named plural because one call fans out to every DP rank and the
-        backend then iterates its own internal (pipeline/packed)
-        microbatches — with a 2x packing ratio a group of G generations is
-        G/2 backend microbatches inside this single call, not G/2 calls.
+        Each partition defined by the row cap fans out to every DP rank.
+        The backend iterates its internal (pipeline/packed) microbatches
+        within each fanout.
 
         Routes ``meta`` to DP ranks without a logical-batch sizing
         constraint and runs forward+backward; gradients accumulate in
@@ -646,7 +657,8 @@ class TQPolicy(TQDriverMixin, Policy):
 
         The input order is the logical DP-rank order. Producer field lists
         remain unchanged because an SFT loader can provide a narrower schema
-        than the rollout training path.
+        than the rollout training path. Placed batches are not split, because
+        their sharding and packing plan belongs to the producer.
         """
         dp_world = self.sharding_annotations.get_axis_size("data_parallel")
         if len(dp_metas) != dp_world:
@@ -654,6 +666,16 @@ class TQPolicy(TQDriverMixin, Policy):
                 "Placed metadata must contain exactly one batch per DP rank: "
                 f"got {len(dp_metas)} batches for dp_world={dp_world}."
             )
+        config_name = "train_max_physical_rows_per_dispatch"
+        row_limit = self.cfg.get(config_name)
+        if row_limit is not None:
+            rows = sum(meta.size for meta in dp_metas)
+            if rows > row_limit:
+                raise ValueError(
+                    f"Placed metadata contains {rows} physical rows, exceeding "
+                    f"{config_name}={row_limit}. Reduce the producer batch size "
+                    "or raise the dispatch limit."
+                )
         spa, dba = self._packing_args("train_mb_tokens")
         if dba is not None:
             raise ValueError("Placed metadata does not support dynamic batching.")
@@ -741,20 +763,24 @@ class TQPolicy(TQDriverMixin, Policy):
         # Wait for completion only — workers return None (metrics
         # accumulate in their open-step state until finish_train_step).
         self.worker_group.get_all_worker_results(futures)
+        self._train_step_dispatches += 1
 
     def finish_train_step(self) -> dict[str, Any]:
         """Close an open train step: all_reduce, rescale, optimizer.step.
 
-        Aggregates per-rank step results into one training-step output dict.
+        Returns aggregated per-rank results and the completed policy dispatch count.
         """
-        futures = self.worker_group.run_all_workers_single_data(
-            "finish_train_step_presharded",
-            **trace_context_kwargs(),
-        )
+        dispatches = self._train_step_dispatches
         try:
-            results = ray.get(futures)
+            results = ray.get(
+                self.worker_group.run_all_workers_single_data(
+                    "finish_train_step_presharded",
+                    **trace_context_kwargs(),
+                )
+            )
         finally:
             self._open_train_mbs = None
+            self._train_step_dispatches = 0
         # Filter to DP-replica leaders only. ``run_all_workers_single_data``
         # returns one result per GPU (TP×CP×PP×DP), but TP/CP/non-last-PP
         # twins hold identical copies of their DP shard's metric list.
@@ -764,6 +790,7 @@ class TQPolicy(TQDriverMixin, Policy):
         # data to shard, so we dedupe here.
         leader_results = [r for r in results if r.get("is_replica_leader", True)]
         aggregated_results = _aggregate_train_results(leader_results)
+        aggregated_results["policy_train_dispatches"] = dispatches
 
         if self.flops_tracker is not None:
             aggregated_results[TOTAL_FLOPS_KEY] = self.flops_tracker.total_flops
@@ -773,14 +800,16 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def abort_train_step(self) -> None:
         """Drop partial step state on every worker. No optimizer.step."""
-        futures = self.worker_group.run_all_workers_single_data(
-            "abort_train_step_presharded",
-            **trace_context_kwargs(),
-        )
         try:
-            ray.get(futures)
+            ray.get(
+                self.worker_group.run_all_workers_single_data(
+                    "abort_train_step_presharded",
+                    **trace_context_kwargs(),
+                )
+            )
         finally:
             self._open_train_mbs = None
+            self._train_step_dispatches = 0
 
         if self.flops_tracker is not None:
             self.flops_tracker.reset()
