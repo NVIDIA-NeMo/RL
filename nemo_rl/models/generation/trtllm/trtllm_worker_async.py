@@ -284,6 +284,18 @@ class TrtllmAsyncGenerationWorkerImpl:
         gpu_mem_util = engine_cfg.get("gpu_memory_utilization")
         if gpu_mem_util is not None:
             kv_cache_kwargs.setdefault("free_gpu_memory_fraction", gpu_mem_util)
+        # TRT-LLM v1.4.0rc6 defaults use_kv_cache_manager_v2=True, whose
+        # clear_reusable_blocks() asserts zero open KV caches. During in-flight
+        # weight updates under PD disaggregation, recompute_active_requests()
+        # intentionally leaves transfer-bound KV caches open before calling
+        # reset_prefix_cache(), tripping that assertion. Select V1 unless the
+        # caller explicitly opted into V2.
+        if (
+            self._disagg_role is not None
+            and engine_cfg.get("recompute_kv_cache_after_weight_updates", False)
+            and "use_kv_cache_manager_v2" in getattr(KvCacheConfig, "model_fields", {})
+        ):
+            kv_cache_kwargs.setdefault("use_kv_cache_manager_v2", False)
         if kv_cache_kwargs:
             llm_kwargs["kv_cache_config"] = KvCacheConfig(**kv_cache_kwargs)
 
@@ -307,9 +319,24 @@ class TrtllmAsyncGenerationWorkerImpl:
             # the engine would come up and every context leg would come back
             # without disaggregated_params.
             if "cache_transceiver_config" not in extra_trtllm_kwargs:
+                transceiver_kwargs: dict[str, Any] = {"backend": "DEFAULT"}
+                if kv_cache_kwargs.get("use_kv_cache_manager_v2") is False and (
+                    "transceiver_runtime"
+                    in getattr(CacheTransceiverConfig, "model_fields", {})
+                ):
+                    transceiver_kwargs["transceiver_runtime"] = "CPP"
                 llm_kwargs["cache_transceiver_config"] = CacheTransceiverConfig(
-                    backend="DEFAULT"
+                    **transceiver_kwargs
                 )
+            elif (
+                kv_cache_kwargs.get("use_kv_cache_manager_v2") is False
+                and isinstance(extra_trtllm_kwargs["cache_transceiver_config"], dict)
+                and "transceiver_runtime"
+                in getattr(CacheTransceiverConfig, "model_fields", {})
+            ):
+                transceiver_cfg = dict(extra_trtllm_kwargs["cache_transceiver_config"])
+                transceiver_cfg.setdefault("transceiver_runtime", "CPP")
+                extra_trtllm_kwargs["cache_transceiver_config"] = transceiver_cfg
 
         moe_tp = engine_cfg.get("moe_tensor_parallel_size")
         moe_ep = engine_cfg.get("moe_expert_parallel_size")
