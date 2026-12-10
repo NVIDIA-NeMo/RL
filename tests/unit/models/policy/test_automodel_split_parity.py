@@ -38,6 +38,7 @@ from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.policy import PytorchOptimizerConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.tq_policy import TQPolicy, _aggregate_train_results
 from tests.unit.models.policy.test_automodel_worker import create_test_config
@@ -91,6 +92,7 @@ def _make_policy(
     torch_moe: bool = False,
     dynamic_batching: bool = False,
     batch_size: int = 4,
+    optimizer: PytorchOptimizerConfig | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -102,6 +104,8 @@ def _make_policy(
     config = create_test_config(
         model_name, precision=precision, expert_parallel_size=expert_parallel_size
     )
+    if optimizer is not None:
+        config["optimizer"] = optimizer
     automodel_cfg = config["automodel_cfg"]
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
@@ -505,7 +509,10 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
 def test_dynamic_tq_matches_fixed_updates(
     request, expert_parallel_size, masked_rank, streaming
 ):
-    """The same selected rows retain logprobs and updates through real TQ workers."""
+    """Compare logprobs and SGD updates for the same rows through real TQ workers.
+
+    SGD exposes gradient differences without Adam's amplification near zero.
+    """
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
     model_path = str(
@@ -515,6 +522,7 @@ def test_dynamic_tq_matches_fixed_updates(
             else "tiny_moe_model_path"
         )
     )
+    optimizer = PytorchOptimizerConfig(name="torch.optim.SGD", kwargs={"lr": 0.05})
     policy, cluster = _make_policy(
         model_path,
         "automodel-dynamic-oracle",
@@ -523,6 +531,7 @@ def test_dynamic_tq_matches_fixed_updates(
         precision="float32",
         torch_moe=True,
         batch_size=6,
+        optimizer=optimizer,
     )
     data = _make_grpo_batch(6)
     data["input_lengths"] = torch.tensor([64, 8, 48, 12, 24, 16], dtype=torch.int32)
@@ -551,6 +560,7 @@ def test_dynamic_tq_matches_fixed_updates(
         torch_moe=True,
         dynamic_batching=True,
         batch_size=6,
+        optimizer=optimizer,
     )
     try:
         policy.dp_client.register_partition(
