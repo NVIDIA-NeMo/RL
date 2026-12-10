@@ -1217,6 +1217,30 @@ def test_video_requires_every_committed_column(dp, column, reason):
     )
 
 
+def test_prepacked_image_matches_packing_the_chw_pixels():
+    """vLLM 0.35 hands over dynamic-resolution images already patch-packed."""
+    from nemo_rl.data import captured_media
+
+    chw = torch.arange(3 * 16 * 24, dtype=torch.float32).reshape(3, 16, 24)
+    sizes = torch.tensor([[16, 24]])
+    expected = pack_images(chw.unsqueeze(0), sizes, patch_size=8)
+
+    def tensors(pixels):
+        return captured_media._processed_omni_tensors(
+            {"pixel_values_flat": pixels, "imgs_sizes": [16, 24]},
+            "image",
+            patch_size=8,
+        )
+
+    from_chw, chw_sizes = tensors(chw)
+    from_packed, packed_sizes = tensors(expected[0])
+    torch.testing.assert_close(from_chw, expected, rtol=0, atol=0)
+    torch.testing.assert_close(from_packed, expected, rtol=0, atol=0)
+    assert packed_sizes.tolist() == chw_sizes.tolist() == [[16, 24]]
+    with pytest.raises(MediaCaptureRejected, match="patch layout"):
+        tensors(expected[0][:-1])
+
+
 def test_native_video_rejects_inconsistent_frame_count():
     prompt = video_prompt([18, 18], [(Span(0, 2), torch.ones(4, 3, 2, 2))])
     prompt["mm_kwargs"]["video"][0].get_data()["video_num_patches"] = torch.tensor(2)
