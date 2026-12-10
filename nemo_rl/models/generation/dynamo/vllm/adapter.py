@@ -330,6 +330,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
     ) -> AsyncGenerator[GenerateChunk, None]:
         # Deferred: chat_server imports vLLM's OpenAI server stack.
         from nemo_rl.models.generation.vllm.chat_server import (
+            apply_scheduling_priority,
             chat_request_from_render,
         )
 
@@ -347,6 +348,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             parse_admission=host._parse_capture_admission,
         )
         chat = chat_request_from_render(wire["request"])
+        apply_scheduling_priority(chat, vllm_cfg=host.cfg["vllm_cfg"])
         try:
             chunk = await self._serve_gym_call(chat, plan, wire, context)
         except BaseException as error:

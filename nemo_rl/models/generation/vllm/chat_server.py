@@ -161,6 +161,22 @@ class NeMoRLMeasureChatRequest(NeMoRLChatCompletionRequest):
         return replace(super().build_tok_params(model_config), max_total_tokens=None)
 
 
+def apply_scheduling_priority(request: Any, *, vllm_cfg: dict[str, Any]) -> None:
+    """Set the priority vLLM schedules a Gym call at, from the turn priority it brought.
+
+    With ``vllm_cfg.turn_priority_aging_s`` the priority is aged at the call's
+    arrival. The native route and the Dynamo engine adapter both call this, so a
+    call is scheduled the same way on either path.
+    """
+    aging_s = vllm_cfg.get("turn_priority_aging_s")
+    if aging_s is not None:
+        request.priority = aged_turn_priority(
+            request.priority,
+            aging_s=aging_s,
+            arrival_ms=time.time_ns() // 1_000_000,
+        )
+
+
 def chat_request_from_render(request: dict[str, Any]) -> NeMoRLChatCompletionRequest:
     """The chat request a render produced, rebuilt from its JSON without messages.
 
@@ -952,7 +968,6 @@ def register_routes(
     """Add /v1/chat/completions and /tokenize to ``app``."""
     openai_serving_chat = server.serving_chat
     openai_serving_tokenization = server.serving_tokenization
-    turn_priority_aging_s = generation_config["vllm_cfg"].get("turn_priority_aging_s")
 
     @app.exception_handler(VLLMClientError)
     async def refuse_unparsed_request(raw_request: Request, error: VLLMClientError):
@@ -1023,12 +1038,7 @@ def register_routes(
                 )
                 for field, value in sampling.items():
                     setattr(request, field, value)
-            if turn_priority_aging_s is not None:
-                request.priority = aged_turn_priority(
-                    request.priority,
-                    aging_s=turn_priority_aging_s,
-                    arrival_ms=time.time_ns() // 1_000_000,
-                )
+            apply_scheduling_priority(request, vllm_cfg=generation_config["vllm_cfg"])
             generator = await openai_serving_chat.create_chat_completion(
                 request, raw_request
             )
