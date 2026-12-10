@@ -3635,7 +3635,7 @@ def compute_and_apply_seq_logprob_error_masking(
         token_mask = token_mask * (
             ~torch.isneginf(prev_logprobs) & ~torch.isneginf(generation_logprobs)
         ).to(token_mask.dtype)
-    seq_mult_prob_error, valid_seq_mask = compute_seq_logprob_errors(
+    seq_mult_prob_error, valid_seq_mask, seq_token_counts = compute_seq_logprob_errors(
         policy_logprobs=prev_logprobs,
         generation_logprobs=generation_logprobs,
         token_mask=token_mask,
@@ -3672,16 +3672,9 @@ def compute_and_apply_seq_logprob_error_masking(
         if row_owner is not None:
             if row_owner.shape != sample_mask.shape or row_owner.dtype != torch.long:
                 raise ValueError("row_owner must be an int64 index per sample")
-            # Only generated tokens owned by this rollout contribute. Use the
-            # narrowed diagnostic mask above so unsupported tokens cannot dilute
-            # the pooled error when top-k/top-p filtering is enabled. Tokens
-            # count once, as in compute_seq_logprob_errors, whatever a row's
-            # sample weight.
-            counts = (
-                ((token_mask > 0) & (sample_mask.unsqueeze(-1) > 0))
-                .sum(dim=-1)
-                .to(seq_mult_prob_error.dtype)
-            )
+            # Counts come from the narrowed diagnostic mask above, so unsupported
+            # top-k/top-p tokens cannot dilute the pooled error.
+            counts = seq_token_counts.to(seq_mult_prob_error.dtype)
             counts = torch.where(row_owner >= 0, counts, 0.0)
             owners, inverse = torch.unique(row_owner, return_inverse=True)
             error_sums = counts.new_zeros(owners.numel()).scatter_add_(

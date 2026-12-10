@@ -381,7 +381,7 @@ def test_sequence_error_uses_only_loss_tokens_and_preserves_threshold_boundary()
             [0.0, 0.0, 0.0],
         ]
     )
-    errors, valid = compute_seq_logprob_errors(
+    errors, valid, _ = compute_seq_logprob_errors(
         policy_logprobs=policy,
         generation_logprobs=generation,
         token_mask=torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]]),
@@ -567,7 +567,7 @@ def _weighted_error_rows(weights: list[float]) -> BatchedDataDict:
 def test_sequence_error_ignores_the_sample_weight(weight: float) -> None:
     """A dataset loss_multiplier must not turn exp(|delta|) into exp(w * |delta|)."""
     data = _weighted_error_rows([weight, weight])
-    errors, valid = compute_seq_logprob_errors(
+    errors, valid, _ = compute_seq_logprob_errors(
         policy_logprobs=data["prev_logprobs"][:, 1:],
         generation_logprobs=data["generation_logprobs"][:, 1:],
         token_mask=data["token_mask"][:, 1:],
@@ -658,12 +658,45 @@ def test_in_loss_guard_and_token_mult_prob_error_ignore_the_sample_weight(
     assert metrics["token_mult_prob_error"] == pytest.approx((3 + 8 + 1.3) / 6)
 
 
+@pytest.mark.parametrize("weight", [0.5, 1.0, 2.0])
+def test_sequence_importance_ratio_ignores_the_sample_weight(weight: float) -> None:
+    """One row, 3 tokens, prev - gen = log 2 each: the ratio is 2 ** 3 = 8 for any
+    weight. Weighted, w=0.5 would give 2 ** 1.5 and w=2.0 would give 2 ** 6."""
+    current = torch.full((1, 3), -1.0, dtype=torch.float64)
+    prev = torch.cat([torch.zeros(1, 1, dtype=torch.float64), current], dim=1)
+    token_mask = torch.tensor([[0.0, 1.0, 1.0, 1.0]], dtype=torch.float64)
+    data = BatchedDataDict(
+        {
+            "token_mask": token_mask,
+            "sample_mask": torch.tensor([weight], dtype=torch.float64),
+            "prev_logprobs": prev,
+            "generation_logprobs": prev - math.log(2) * token_mask,
+            "advantages": torch.ones(1, 4, dtype=torch.float64),
+        }
+    )
+    _, metrics = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            sequence_level_importance_ratios=True,
+            use_importance_sampling_correction=True,
+            normalization="sequence_mean",
+            reference_policy_kl_penalty=0,
+        )
+    )(
+        next_token_logprobs=current,
+        data=data,
+        global_valid_seqs=torch.tensor(weight),
+        global_valid_toks=torch.tensor(3.0 * weight),
+    )
+    assert metrics["sampling_importance_ratio"] == pytest.approx(8.0)
+
+
 @pytest.mark.parametrize("seq_logprob_error_in_loss", [False, True])
 def test_token_mult_prob_error_ignores_overflowing_masked_out_tokens(
     seq_logprob_error_in_loss: bool,
 ) -> None:
-    """exp(|delta|) on a padding, previously masked or rejected token overflows to
-    inf; it must not reach masked_mean, where inf * 0 would make the metric NaN."""
+    """Guards the zeroing of prev/generation logprobs outside the mask in ClippedPGLossFn:
+    without it, exp(|delta|) on a padding, previously masked or rejected token overflows
+    to inf and masked_mean's inf * 0 makes token_mult_prob_error NaN."""
 
     def run(poison: bool) -> dict:
         data, current = _batch()

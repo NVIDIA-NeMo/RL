@@ -294,8 +294,11 @@ def compute_seq_logprob_errors(
     generation_logprobs: torch.Tensor,
     token_mask: torch.Tensor,
     sample_mask: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return mean multiplicative absolute error and validity per sequence.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return mean multiplicative absolute error, validity and token count per sequence.
+
+    The token count is the number of participating tokens in each row, the
+    divisor of its error; ``valid`` is ``counts > 0``.
 
     Inputs must already be aligned to predicted tokens (without the first
     input token). Padding and previously masked samples do not participate.
@@ -310,7 +313,7 @@ def compute_seq_logprob_errors(
     valid = counts > 0
     error = torch.where(mask, (generation_logprobs - policy_logprobs).abs(), 0.0)
     errors = torch.where(mask, torch.exp(error), 0.0).sum(dim=-1) / counts.clamp(min=1)
-    return errors, valid
+    return errors, valid, counts
 
 
 def mask_filtered_logprobs_outside_tokens(

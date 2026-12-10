@@ -830,7 +830,7 @@ class ClippedPGLossFn(LossFunction):
             seq_error_token_mask = token_mask * policy_support_mask.to(token_mask.dtype)
         seq_error_metrics = {}
         if self.seq_logprob_error_in_loss:
-            errors, _ = compute_seq_logprob_errors(
+            errors, _, _ = compute_seq_logprob_errors(
                 policy_logprobs=curr_logprobs.detach(),
                 generation_logprobs=generation_logprobs,
                 token_mask=seq_error_token_mask,
@@ -952,7 +952,8 @@ class ClippedPGLossFn(LossFunction):
             actor_importance_weights_expanded = None
         elif self.sequence_level_importance_ratios:
             # importance weight w_i = exp(Σ_t (log π_actor − log π_behaviour))
-            seq_lp_diff = ((prev_logprobs - generation_logprobs) * mask).sum(dim=-1)
+            # prev/gen are already 0 outside mask; a sample weight must not scale the exponent.
+            seq_lp_diff = (prev_logprobs - generation_logprobs).sum(dim=-1)
             actor_importance_weights = torch.exp(seq_lp_diff).detach()
             actor_importance_weights = torch.nan_to_num(
                 actor_importance_weights, nan=0.0, posinf=0.0, neginf=0.0
@@ -1196,11 +1197,10 @@ class ClippedPGLossFn(LossFunction):
             metric_tensors["token_abs_logprob_error"] = masked_mean(
                 lp_error, mask, global_normalization_factor=global_valid_toks
             )
-            # The mask weights the mean; it must not scale the exponent, or a
-            # sample weight w would report exp(w * |delta|). Zero masked-out
-            # errors first: an overflowing exp there would make inf * 0 = NaN.
+            # The mask weights the mean but must not scale the exponent: a sample
+            # weight w would report exp(w * |delta|). lp_error is 0 outside mask.
             metric_tensors["token_mult_prob_error"] = masked_mean(
-                torch.exp(torch.where(mask.bool(), lp_error, 0.0)),
+                torch.exp(lp_error),
                 mask,
                 global_normalization_factor=global_valid_toks,
             )
