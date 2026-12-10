@@ -22,11 +22,13 @@ policy:
 | `policy.dynamic_batching.sequence_length_round` | Positive width alignment, divisible by `policy.make_sequence_length_divisible_by`. |
 | `policy.train_global_batch_size` | Selected samples per optimizer step; must divide evenly across the actual policy DP size. |
 | `policy.train_micro_batch_size`, `policy.logprob_batch_size` | Positive legacy settings; dynamic boundaries come from the token plan. |
-| `async_rl.min_groups_for_streaming_train` | Must equal `grpo.num_prompts_per_step`; streaming with dynamic batching remains gated. |
+| `async_rl.min_groups_for_streaming_train` | Equal to `grpo.num_prompts_per_step` for full-batch execution; smaller values enable experimental streaming. |
 
 Both budgets must fit `policy.max_total_sequence_length` rounded up to `sequence_length_round`. Dispatch also checks the actual lengths, so an oversized sample fails before workers run. Budgets count padded positions, including masked tokens. They are not loss-normalization denominators.
 
-The initial scope is text GRPO, FSDP2, TP=CP=PP=1, disaggregated async vLLM, and in-order sampling. Native MoE/EP uses the existing model mesh and dispatcher, with zero auxiliary loss on loaded AutoModel gates. Model and dispatcher alignment requirements still apply. Packing, dynamic sampling (DAPO), streaming with dynamic batching, and CP combinations retain their gates. All other AutoModel SC restrictions remain in effect.
+The initial scope is text GRPO, FSDP2, TP=CP=PP=1, disaggregated async vLLM, and in-order sampling. Native MoE/EP uses the existing model mesh and dispatcher, with zero auxiliary loss on loaded AutoModel gates. Model and dispatcher alignment requirements still apply. Packing, dynamic sampling (DAPO), and CP combinations retain their gates. All other AutoModel SC restrictions remain in effect.
+
+Streaming with dynamic batching is experimental and requires [model-specific qualification](../guides/single-controller.md#automodel-streaming).
 
 ## Shared execution contract
 

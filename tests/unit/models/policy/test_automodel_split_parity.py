@@ -652,7 +652,10 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense_dp2", "moe_ep2"])
 @pytest.mark.parametrize("masked_rank", [False, True])
-def test_dynamic_tq_matches_fixed_updates(request, expert_parallel_size, masked_rank):
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_dynamic_tq_matches_fixed_updates(
+    request, expert_parallel_size, masked_rank, streaming
+):
     """The same selected rows retain logprobs and updates through real TQ workers."""
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
@@ -721,9 +724,11 @@ def test_dynamic_tq_matches_fixed_updates(request, expert_parallel_size, masked_
         )
         assert metas[0].extra_info["micro_batch_indices"] == [[[0, 2], [2, 3]]]
         assert metas[0].extra_info["micro_batch_lengths"] == [[24, 64]]
+        dispatches = (meta.slice(0, 4), meta.slice(4, 6)) if streaming else (meta,)
         policy.prepare_for_lp_inference()
-        policy.get_logprobs_from_meta(meta)
-        policy.get_reference_policy_logprobs_from_meta(meta)
+        for dispatch in dispatches:
+            policy.get_logprobs_from_meta(dispatch)
+            policy.get_reference_policy_logprobs_from_meta(dispatch)
         scored = policy.read_from_dataplane(
             meta, select_fields=["prev_logprobs", "reference_policy_logprobs"]
         )
@@ -744,13 +749,14 @@ def test_dynamic_tq_matches_fixed_updates(request, expert_parallel_size, masked_
                 if step == 0:
                     before_abort = _local_weights(policy)
                     policy.begin_train_step(loss_fn)
-                    policy.train_microbatches_from_meta(meta)
+                    policy.train_microbatches_from_meta(dispatches[0])
                     policy.abort_train_step()
                     torch.testing.assert_close(
                         _local_weights(policy), before_abort, rtol=0, atol=0
                     )
                 policy.begin_train_step(loss_fn)
-                policy.train_microbatches_from_meta(meta)
+                for dispatch in dispatches:
+                    policy.train_microbatches_from_meta(dispatch)
                 dynamic_results.append(policy.finish_train_step())
         for expected, actual in zip(sync_results, dynamic_results, strict=True):
             for key in ("loss", "grad_norm"):

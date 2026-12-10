@@ -2184,7 +2184,7 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
 def validate_automodel_grpo_chunk_alignment(
     master_config: MasterConfig, policy_dp: int
 ) -> None:
-    """Reject a static AutoModel streaming floor that aligns to the whole step."""
+    """Reject an AutoModel streaming floor that aligns to the whole step."""
     policy = master_config.policy
     automodel = policy.get("automodel_cfg")
     grpo = master_config.grpo
