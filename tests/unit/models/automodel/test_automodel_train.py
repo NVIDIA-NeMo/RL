@@ -2625,7 +2625,7 @@ class TestLogitsAtIndicesPostProcessor:
                 am_train, "gather_logits_at_global_indices", return_value=gathered
             ) as mock_gather,
             patch.object(
-                am_train, "_vocab_parallel_logsumexp", return_value=logsumexp
+                am_train, "distributed_vocab_logsumexp", return_value=logsumexp
             ) as mock_lse,
         ):
             result = am_train.LogitsAtIndicesPostProcessor(
@@ -2651,7 +2651,7 @@ class TestLogitsAtIndicesPostProcessor:
         assert result.logsumexp is logsumexp
 
     @pytest.mark.parametrize("chunk_size", [2, 1024])
-    def test_vocab_parallel_logsumexp_combines_the_shards(self, chunk_size):
+    def test_distributed_vocab_logsumexp_combines_the_shards(self, chunk_size):
         """Two all-reduces (max, then sum) give the full-vocabulary logsumexp."""
         from nemo_rl.models.automodel import train as am_train
 
@@ -2674,7 +2674,7 @@ class TestLogitsAtIndicesPostProcessor:
         with patch.object(
             am_train.torch.distributed, "all_reduce", side_effect=fake_all_reduce
         ):
-            result = am_train._vocab_parallel_logsumexp(
+            result = am_train.distributed_vocab_logsumexp(
                 mine, object(), chunk_size=chunk_size
             )
 

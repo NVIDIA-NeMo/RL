@@ -2157,6 +2157,38 @@ def distributed_vocab_topk(
     return topk_vals, topk_global_indices
 
 
+def distributed_vocab_logsumexp(
+    local_logits: torch.Tensor,
+    tp_group: torch.distributed.ProcessGroup,
+    chunk_size: int = 1024,
+) -> torch.Tensor:
+    """Logsumexp over a vocabulary that is sharded across a tensor-parallel group.
+
+    Args:
+        local_logits: This rank's vocabulary shard, [B, S, V_local]
+        tp_group: The tensor-parallel process group
+        chunk_size: Sequence positions per chunk, to bound float32 memory
+
+    Returns:
+        [B, S] float32 logsumexp over the full vocabulary, equal on all ranks.
+    """
+    chunks = []
+    for start in range(0, local_logits.shape[1], chunk_size):
+        chunk = local_logits[:, start : start + chunk_size, :].to(torch.float32)
+        # Two reductions keep it stable: the global max, then the sum of
+        # exp(logit - max) over all shards.
+        global_max = chunk.max(dim=-1).values
+        torch.distributed.all_reduce(
+            global_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
+        )
+        total = (chunk - global_max.unsqueeze(-1)).exp().sum(dim=-1)
+        torch.distributed.all_reduce(
+            total, op=torch.distributed.ReduceOp.SUM, group=tp_group
+        )
+        chunks.append(global_max + total.log())
+    return torch.cat(chunks, dim=1)
+
+
 def gather_logits_at_global_indices(
     vocab_parallel_logits: torch.Tensor,
     global_indices: torch.Tensor,

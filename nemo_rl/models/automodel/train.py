@@ -58,6 +58,7 @@ from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
+    distributed_vocab_logsumexp,
     distributed_vocab_topk,
     gather_logits_at_global_indices,
     get_cp_sharded_next_token_logprobs,
@@ -1321,7 +1322,7 @@ class LogitsAtIndicesPostProcessor:
                 vocab_end_index=(tp_rank + 1) * vocab_local,
             )
             logsumexp = (
-                _vocab_parallel_logsumexp(local_logits, tp_group)
+                distributed_vocab_logsumexp(local_logits, tp_group)
                 if self.return_logsumexp
                 else None
             )
@@ -1372,38 +1373,6 @@ def _unpack_sequences(
     for i, (start, length) in enumerate(zip(cu_seqlens, lengths)):
         padded[i, :length] = packed[0, start : start + length]
     return padded
-
-
-def _vocab_parallel_logsumexp(
-    local_logits: torch.Tensor,
-    tp_group: torch.distributed.ProcessGroup,
-    chunk_size: int = 1024,
-) -> torch.Tensor:
-    """Logsumexp over a vocabulary that is sharded across a tensor-parallel group.
-
-    Args:
-        local_logits: This rank's vocabulary shard, [B, S, V_local]
-        tp_group: The tensor-parallel process group
-        chunk_size: Sequence positions per chunk, to bound float32 memory
-
-    Returns:
-        [B, S] float32 logsumexp over the full vocabulary, equal on all ranks.
-    """
-    chunks = []
-    for start in range(0, local_logits.shape[1], chunk_size):
-        chunk = local_logits[:, start : start + chunk_size, :].to(torch.float32)
-        # Two reductions keep it stable: the global max, then the sum of
-        # exp(logit - max) over all shards.
-        global_max = chunk.max(dim=-1).values
-        torch.distributed.all_reduce(
-            global_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
-        )
-        total = (chunk - global_max.unsqueeze(-1)).exp().sum(dim=-1)
-        torch.distributed.all_reduce(
-            total, op=torch.distributed.ReduceOp.SUM, group=tp_group
-        )
-        chunks.append(global_max + total.log())
-    return torch.cat(chunks, dim=1)
 
 
 class FullLogitsPostProcessor:
