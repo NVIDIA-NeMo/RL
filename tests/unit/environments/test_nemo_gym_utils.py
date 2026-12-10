@@ -3407,7 +3407,9 @@ def test_gym_secrets_env_file_loads_into_the_actor_environment(tmp_path, monkeyp
     monkeypatch.delenv("NRL_TEST_JUDGE_KEY")
 
     # Names NeMo RL generates per job are refused, and nothing is loaded.
-    path.write_text("NRL_TEST_JUDGE_KEY=sk-test\nNEMO_RL_POLICY_API_KEY=stale\n")
+    path.write_text(
+        "NRL_TEST_JUDGE_KEY=sk-test\nNEMO_RL_POLICY_API_KEY=stale\n"  # pragma: allowlist secret
+    )
     with pytest.raises(ValueError, match="NEMO_RL_POLICY_API_KEY"):
         _load_gym_secrets_env_file()
     assert "NRL_TEST_JUDGE_KEY" not in os.environ
