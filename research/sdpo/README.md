@@ -127,6 +127,22 @@ Per-seed validation accuracy:
 | GRPO | 1 | 29.4 | 29.4 | 30.7 | 34.7 | 34.5 | 38.6 | 39.7 | 40.1 | 43.1 | 42.4 |
 | GRPO | 2 | 29.4 | 30.3 | 33.4 | 35.1 | 37.2 | 39.5 | 38.7 | 39.1 | 41.0 | 41.0 |
 
+### Step 0
+
+At step 0 both methods evaluate the untrained model on identical prompts, so the difference between 31.5 and 29.4 is not an effect of the method. The run seed does not reach vLLM's sampling seed. Step 0 is therefore the same in all three seeds of a method, shown without a band in the graph, and differs between the two scripts only through the samples they draw.
+
+Step-0 validation repeated with four vLLM sampling seeds per script:
+
+| vLLM seed offset | SDPO script | GRPO script |
+|---|---|---|
+| 0 (the runs above) | 31.5 | 29.4 |
+| 100 | 30.0 | 30.9 |
+| 200 | 28.4 | 30.2 |
+| 300 | 28.4 | 29.4 |
+| Mean ± standard deviation | 29.6 ± 1.5 | 30.0 ± 0.7 |
+
+Both scripts start from about 30%, and one validation carries about 1 point of sampling noise. The seed offset was set with a patch that is not part of this project.
+
 ### Reproducing
 
 SDPO, one run per seed, from `research/sdpo` (about 13 hours on 8 GPUs):
