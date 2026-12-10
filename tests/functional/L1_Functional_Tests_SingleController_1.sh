@@ -34,8 +34,11 @@ run_test() {
     fi
 }
 
-run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller.sh
-run_test uv run --no-sync bash ./tests/functional/grpo_validation_single_controller.sh
+run_test fast env SC_VALIDATION_SMOKE=1 uv run --no-sync bash ./tests/functional/grpo_dp_single_controller.sh \
+    grpo.max_num_steps=3 grpo.val_at_start=true grpo.val_period=2 grpo.val_at_end=true \
+    grpo.max_val_samples=2 grpo.val_batch_size=2 grpo.val_num_generations_per_prompt=2 \
+    policy.generation.val_temperature=0.5 checkpointing.enabled=true \
+    checkpointing.keep_top_k=null checkpointing.metric_name=val:pass_k checkpointing.save_optimizer=false
 # Same non-colocated vLLM SingleController smoke, but install refitted weights
 # through vLLM's native reload_weights API.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_reload_refit.sh

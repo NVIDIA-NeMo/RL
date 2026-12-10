@@ -3845,9 +3845,12 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     assert events == ["snapshot", "dispatch"]
 
 
-@pytest.mark.parametrize("train_fails", [False, True])
+@pytest.mark.parametrize(
+    ("train_fails", "resume_step", "stop_at_start"),
+    [(False, 0, False), (True, 0, False), (False, 0, True), (False, 1, False)],
+)
 def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
-    monkeypatch, train_fails: bool
+    monkeypatch, train_fails: bool, resume_step: int, stop_at_start: bool
 ) -> None:
     """The last release must keep only the checkpoints left once pruning has finished."""
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
@@ -3870,7 +3873,10 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
     )
     ctrl._trainer_version = 0
-    ctrl._train_steps = 0
+    ctrl._train_steps = resume_step
+    ctrl._algo_cfg = SimpleNamespace(val_at_start=stop_at_start or bool(resume_step))
+    ctrl._run_validation = AsyncMock(return_value={"accuracy": 1.0})
+    ctrl._should_early_stop = MagicMock(return_value=stop_at_start)
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
     ctrl._trainer_warmup_kwargs = None
     ctrl._trainer_warmup_task = None
@@ -3904,6 +3910,9 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
     else:
         asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
 
+    assert ctrl._run_validation.await_count == int(stop_at_start)
+    if stop_at_start:
+        ctrl._should_early_stop.assert_called_once_with({"accuracy": 1.0}, initial=True)
     assert events == ["checkpointer shutdown", "release"]
 
 

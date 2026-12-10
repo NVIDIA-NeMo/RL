@@ -137,6 +137,7 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     GymCheckpointNotReady,
     GymCheckpointOperationError,
 )
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_manager import RolloutManager
 from nemo_rl.experience.rollout_recovery import (
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
@@ -5343,6 +5344,79 @@ class TestMetricName:
         with pytest.raises(ValueError, match="require validation to be enabled"):
             validate_single_controller_config(mc)
 
+    def test_validation_truncates_prompt_batch_and_omits_unknown_length(self, tmp_path):
+        mc = _actor_master_config(tmp_path)
+        mc.grpo.max_val_samples = 2
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+        samples = BatchedDataDict({"idx": [0, 1, 2]})
+        record = SimpleNamespace(
+            completions=[
+                SimpleNamespace(
+                    reward=1.0, message_log=[{"role": "assistant", "content": "reply"}]
+                )
+            ],
+            rollout_metrics={},
+        )
+
+        async def check():
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = [samples]
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = AsyncMock(return_value=record)
+            try:
+                metrics = await actor._run_validation()
+                assert metrics == {"accuracy": 1.0, "num_samples": 2}
+                calls = actor._rollout_manager.run_rollout.await_args_list
+                assert [call.args[0]["idx"] for call in calls] == [0, 1]
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
+
+    def test_startup_only_does_not_rank_checkpoints(self, tmp_path):
+        mc = _actor_master_config(tmp_path, metric_name="val:accuracy")
+        mc.grpo.val_at_start = True
+        with pytest.raises(ValueError, match="requires periodic or final validation"):
+            validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize(
+        ("save_period", "periodic"), [(1, False), (4, False), (1, True), (4, True)]
+    )
+    def test_late_rollout_exhaustion_validates_last_step_once(
+        self, tmp_path, save_period, periodic
+    ):
+        mc = _actor_master_config(
+            tmp_path,
+            max_num_steps=4,
+            save_period=save_period,
+            metric_name="val:accuracy",
+        )
+        mc.grpo.val_at_end = True
+        mc.grpo.val_period = 1 if periodic else 0
+        trainer = _FakeTrainer()
+        validation = AsyncMock(return_value={"accuracy": 0.75})
+
+        def seed(actor):
+            class LateExhaustionSampler(_ExhaustingSampler):
+                async def select(self, **kwargs):
+                    batch, count = await super().select(**kwargs)
+                    if batch is None:
+                        actor._rollout_exhausted.set()
+                    return batch, count
+
+            actor._sampler = LateExhaustionSampler(steps=1)
+            actor._run_validation = validation
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=seed)
+
+        assert actor._train_steps == 1
+        validation.assert_awaited_once()
+        assert _training_info(tmp_path / "checkpoints", 1)["val:accuracy"] == 0.75
+        assert len(trainer.save_calls) == 1
+
     def test_val_ranking_uses_same_step_and_top_k(self, tmp_path):
         mc = _actor_master_config(
             tmp_path, max_num_steps=4, save_period=1, metric_name="val:accuracy"
@@ -5355,7 +5429,7 @@ class TestMetricName:
 
         def seed(actor):
             async def validate():
-                assert actor._validation_drain_complete is not None
+                assert not actor._validation_complete.is_set()
                 validation_steps.append(actor._train_steps)
                 return {"accuracy": {2: 0.75, 4: 0.25}[actor._train_steps]}
 

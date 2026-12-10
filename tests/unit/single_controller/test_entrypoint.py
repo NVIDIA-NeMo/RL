@@ -77,6 +77,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     actor = SimpleNamespace(run=SimpleNamespace(remote=MagicMock(return_value="run")))
     actor_args = SimpleNamespace(
         env_handles={},
+        val_env_handles={},
         gen_handle=SimpleNamespace(shutdown=MagicMock()),
         trainer_handle=SimpleNamespace(shutdown=MagicMock()),
         value_handle=None,
@@ -210,7 +211,7 @@ def test_cleanup_is_best_effort_and_preserves_run_error(
     # Env teardown semantics (bounded wait, kill fallback) belong to the shared
     # helper and are covered by its own tests; here the driver only has to reach
     # it before the generation and trainer handles.
-    main_context.shutdown_environments.assert_called_once_with(env_handles)
+    main_context.shutdown_environments.assert_called_once_with(env_handles, {})
     generation.shutdown.assert_called_once_with()
     trainer.shutdown.assert_called_once_with()
     output = capsys.readouterr().out

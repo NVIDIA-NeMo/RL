@@ -2,6 +2,8 @@
 defaults: grpo_math_1B.yaml
 
 grpo:
+  # Periodic validation is disabled for this recipe.
+  val_period: 0
   # Null out the legacy async_grpo block inherited from grpo_math_1B.yaml:
   # SC reads async_rl instead, and the entrypoint raises if this block is set.
   async_grpo: null

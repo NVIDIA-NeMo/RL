@@ -1336,7 +1336,7 @@ class AsyncNemoGymRolloutImpl:
         """Score one Gym prompt group from environment results."""
         inputs = self._build_inputs(
             input_sample,
-            task_index=self._take_nemo_gym_task_index(),
+            task_index=self.take_nemo_gym_task_index(),
             validation=validation,
         )
         count = len(inputs)
@@ -1351,6 +1351,7 @@ class AsyncNemoGymRolloutImpl:
                 count,
                 "timing/validation/rollout",
                 recovery_granularity=RecoveryGranularity.PROMPT_GROUP,
+                skip_postprocess=True,
             )
         completions = []
         lengths: list[int] = []
@@ -1517,6 +1518,8 @@ class AsyncNemoGymRolloutImpl:
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
         admission_closed_rows: Optional[set[int]] = None,
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
+        *,
+        skip_postprocess: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Dispatch ``pending`` rows and fill their slots in ``results`` as they land.
 
@@ -1536,6 +1539,7 @@ class AsyncNemoGymRolloutImpl:
             admission_closed_rows: Rows Gym refused because a checkpoint had
                 admission closed and that wait for their re-send; required with
                 ``dispatch_recorder``.
+            skip_postprocess: Return raw scoring results for validation.
             recovery_granularity: Whether a failed row is re-sent on its own or
                 its whole prompt group is replaced.
 
@@ -1578,6 +1582,7 @@ class AsyncNemoGymRolloutImpl:
             # actor: it is a ContextVar in this process, and NemoGym is a separate
             # Ray actor.
             remote_method = nemo_gym_env.run_rollouts.options(**options)
+            validation_options = {"skip_postprocess": True} if skip_postprocess else {}
             gate = self._dispatch_admission_gate
             # ``dispatch_with_trace_context`` calls ``.remote`` synchronously.
             # Release admission immediately after Ray accepts the streaming RPC;
@@ -1591,6 +1596,7 @@ class AsyncNemoGymRolloutImpl:
                         pending_rows,
                         timer_prefix,
                         per_prompt=in_per_prompt_scope(),
+                        **validation_options,
                     )
                 else:
                     # The ledger turns DISPATCHED only once Ray has accepted the

@@ -2215,6 +2215,7 @@ def test_nemo_gym_validation_reads_reward_without_capture(monkeypatch):
 
     async def stream(_handle, rows, results, _shaping, count, _timer, **_kwargs):
         assert count == 2
+        assert _kwargs["skip_postprocess"] is True
         for i, row in enumerate(rows):
             assert row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
             assert row[NEMO_GYM_MODEL_SAMPLING_KEY]["temperature"] == 0.7
@@ -2223,7 +2224,10 @@ def test_nemo_gym_validation_reads_reward_without_capture(monkeypatch):
                 "message_log": [],
                 "full_result": {
                     "reward": i,
-                    "response": {"usage": {"output_tokens": i + 2}},
+                    "response": {
+                        "usage": {"output_tokens": i + 2},
+                        "output": [{"text": "scored"}],
+                    },
                 },
             }
 
@@ -2241,6 +2245,8 @@ def test_nemo_gym_validation_reads_reward_without_capture(monkeypatch):
         )
     )
     assert [completion.reward for completion in record.completions] == [0.0, 1.0]
+    assert impl.get_next_nemo_gym_task_index() == 1
+    assert all("scored" in c.message_log[0]["content"] for c in record.completions)
     assert record.rollout_metrics["mean_gen_tokens_per_sample"] == 2.5
 
 

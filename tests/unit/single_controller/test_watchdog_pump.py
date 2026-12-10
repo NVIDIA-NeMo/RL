@@ -148,6 +148,52 @@ async def _run_probe_ticks(ctrl, ticks: int):
 
 
 class TestStallDetection:
+    @pytest.mark.parametrize("step", [0, 1])
+    def test_stalled_startup_or_final_validation_can_abort(self, step):
+        async def run():
+            ctrl = _make_controller(
+                stats=RolloutStats(),
+                inflight=0,
+                stall_timeout_s=0.0,
+                stall_action="abort",
+                train_steps=step,
+                max_num_steps=1,
+            )
+            pending = asyncio.Event()
+            ctrl._run_validation = pending.wait
+            validation = asyncio.create_task(ctrl._validate_current_step())
+            try:
+                with pytest.raises(RolloutStall):
+                    await asyncio.wait_for(ctrl._stall_watchdog_pump(), timeout=1)
+            finally:
+                validation.cancel()
+                await asyncio.gather(validation, return_exceptions=True)
+            assert not ctrl._validation_in_progress
+
+        asyncio.run(run())
+
+    def test_completed_validation_prompts_reset_idle_time(self):
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=0.0,
+            stall_action="abort",
+            train_steps=1,
+            max_num_steps=1,
+        )
+        ctrl._validation_in_progress = True
+        log_metrics = ctrl._logger.log_metrics
+
+        def log_and_complete_prompt(*args, **kwargs):
+            log_metrics(*args, **kwargs)
+            ctrl._validation_completed_prompts += 1
+
+        ctrl._logger.log_metrics = log_and_complete_prompt
+        asyncio.run(_run_full_ticks(ctrl, 4))
+
+        assert len(ctrl._logger.metrics) >= 5
+        assert all(m["rollout/idle_s"] == 0 for m in ctrl._logger.metrics)
+
     def test_no_stall_is_reported_while_groups_keep_landing(self):
         stats = RolloutStats()
 

@@ -22,6 +22,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 from nemo_rl.data.interfaces import (
     FlatMessagesType,
     LLMMessageLogType,
+    VLMMessageLogType,
     TaskDataSpec,
 )
 from nemo_rl.data.multimodal_utils import (
@@ -147,9 +148,9 @@ def message_log_to_flat_messages(
     return output
 
 
-def get_keys_from_message_log[MessageValue](
-    message_log: Sequence[Mapping[str, MessageValue]], keys: list[str]
-) -> list[dict[str, MessageValue]]:
+def get_keys_from_message_log(
+    message_log: LLMMessageLogType | VLMMessageLogType, keys: list[str]
+) -> LLMMessageLogType | VLMMessageLogType:
     """Return a new message log containing only the specified keys from each message.
 
     Args:

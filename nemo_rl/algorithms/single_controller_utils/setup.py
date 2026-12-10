@@ -2035,12 +2035,13 @@ def setup_single_controller(
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
     )
 
-    def _load_training_data() -> tuple[
+    def _load_data() -> tuple[
         Any,
         Any,
         dict[str, EnvironmentInterface],
         StatefulDataLoader,
         dict[str, EnvironmentInterface],
+        StatefulDataLoader | None,
     ]:
         """Load the datasets, build the dataloader, and clamp max_num_steps to it.
 
@@ -2049,8 +2050,9 @@ def setup_single_controller(
 
         Returns:
             A tuple of (training dataset, validation dataset, env handles,
-            training dataloader, validation environment handles).
+            training dataloader, validation environment handles, validation dataloader).
         """
+        train_env_handles: dict[str, EnvironmentInterface] = {}
         val_env_handles: dict[str, EnvironmentInterface] = {}
         if use_nemo_gym:
             # NeMo-Gym creates the env actor outside setup_response_data; we wire
@@ -2060,7 +2062,6 @@ def setup_single_controller(
             )
             assert len(response_data) == 2
             train_dataset, val_dataset = response_data
-            train_env_handles: dict[str, EnvironmentInterface] = {}
         else:
             response_data = setup_response_data(
                 data_tokenizer,
@@ -2098,12 +2099,22 @@ def setup_single_controller(
             raise ValueError(
                 "SingleController validation requires a nonempty validation dataset"
             )
+        val_dataloader = None
+        if validation_enabled:
+            val_dataloader = StatefulDataLoader(
+                val_dataset,
+                batch_size=algo_cfg.val_batch_size,
+                shuffle=False,
+                collate_fn=rl_collate_fn,
+                num_workers=data_config["num_workers"],
+            )
         return (
             train_dataset,
             val_dataset,
             train_env_handles,
             train_dataloader,
             val_env_handles,
+            val_dataloader,
         )
 
     # Loading a large dataset is minutes of single-threaded parsing on the driver,
@@ -2130,6 +2141,7 @@ def setup_single_controller(
             dict[str, EnvironmentInterface],
             StatefulDataLoader,
             dict[str, EnvironmentInterface],
+            StatefulDataLoader | None,
         ]
     ] = None
     speculative_train_iters: Optional[tuple[Optional[int], Optional[int]]] = None
@@ -2137,7 +2149,7 @@ def setup_single_controller(
         _maybe_inject_megatron_train_iters(master_config)
         speculative_train_iters = _megatron_train_iters(master_config)
     else:
-        preloaded_training_data = _load_training_data()
+        preloaded_training_data = _load_data()
         _maybe_inject_megatron_train_iters(master_config)
 
     # ==========================
@@ -2597,9 +2609,14 @@ def setup_single_controller(
             if early_trainer_future is not None:
                 submitted["trainer"] = early_trainer_future
             if preloaded_training_data is not None:
-                dataset, _val_dataset, env_handles, dataloader, val_env_handles = (
-                    preloaded_training_data
-                )
+                (
+                    dataset,
+                    _val_dataset,
+                    env_handles,
+                    dataloader,
+                    val_env_handles,
+                    val_dataloader,
+                ) = preloaded_training_data
             else:
                 # Generation and Gym build meanwhile; the load does not write train_iters,
                 # which a trainer already building would be reading.
@@ -2607,7 +2624,7 @@ def setup_single_controller(
                 with ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="training-data-load"
                 ) as load_executor:
-                    load_future = load_executor.submit(_load_training_data)
+                    load_future = load_executor.submit(_load_data)
                     if defer_trainer:
                         try:
                             load_future.result(timeout=_TRAINER_BUILD_DATASET_WAIT_S)
@@ -2628,9 +2645,14 @@ def setup_single_controller(
                                 flush=True,
                             )
                         submitted["trainer"] = executor.submit(build_tasks["trainer"])
-                    dataset, _val_dataset, env_handles, dataloader, val_env_handles = (
-                        load_future.result()
-                    )
+                    (
+                        dataset,
+                        _val_dataset,
+                        env_handles,
+                        dataloader,
+                        val_env_handles,
+                        val_dataloader,
+                    ) = load_future.result()
                 print(
                     f"  ✓ Dataset and dataloader ready in {time.perf_counter() - t0:.1f}s "
                     "(overlapped with generation and NeMo-Gym spin-up)",
@@ -3117,16 +3139,6 @@ def setup_single_controller(
     if master_config.async_rl.refit_actor.enabled:
         weight_synchronizer = _move_synchronizer_to_refit_actor(
             weight_synchronizer, generation
-        )
-
-    val_dataloader = None
-    if validation_enabled:
-        val_dataloader = StatefulDataLoader(
-            _val_dataset,
-            batch_size=algo_cfg.val_batch_size,
-            shuffle=False,
-            collate_fn=rl_collate_fn,
-            num_workers=data_config["num_workers"],
         )
 
     # Build actor args and return

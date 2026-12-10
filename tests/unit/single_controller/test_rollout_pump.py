@@ -630,6 +630,8 @@ def test_validation_drain_allows_admitted_replacement() -> None:
                 return RolloutOutcome.COMMITTED
 
         ctrl = _pump_controller(Manager(), [_batch("ahead"), _batch("spare")])
+        ctrl._validation_complete = asyncio.Event()
+        ctrl._validation_complete.set()
         ctrl._sampler.restore_dispatch_index(0)
         pump = asyncio.create_task(ctrl._rollout_pump())
         try:

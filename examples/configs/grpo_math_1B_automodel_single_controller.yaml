@@ -10,7 +10,7 @@ defaults: grpo_math_1B.yaml
 grpo:
   # SC uses async_rl instead of the legacy async_grpo configuration.
   async_grpo: null
-  # Enable periodic validation with a positive period and a validation dataset.
+  # Periodic validation is disabled for this recipe.
   val_period: 0
 
 policy:

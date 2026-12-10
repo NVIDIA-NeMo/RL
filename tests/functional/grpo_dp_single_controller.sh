@@ -38,6 +38,7 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     logger.wandb_enabled=false \
     logger.monitor_gpus=false \
     checkpointing.enabled=false \
+    "checkpointing.checkpoint_dir=$EXP_DIR/checkpoints" \
     data_plane.enabled=true \
     data_plane.impl=transfer_queue \
     data_plane.backend=simple \
@@ -46,12 +47,19 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     async_rl.min_groups_for_streaming_train=2 \
     async_rl.max_inflight_prompts=2 \
     async_rl.max_buffered_rollouts=2 \
-    $@ \
+    "$@" \
     2>&1 | tee $RUN_LOG
 
-if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
-    uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
+if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" || "${SC_VALIDATION_SMOKE:-0}" == "1" ]]; then
+    uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
+fi
 
+if [[ "${SC_VALIDATION_SMOKE:-0}" == "1" ]]; then
+    uv run tests/check_sc_validation.py "$LOG_DIR" "$JSON_METRICS" 2 2 0 2 3 \
+        --checkpoints "$EXP_DIR/checkpoints"
+fi
+
+if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
     uv run tests/check_metrics.py $JSON_METRICS \
         'max(data["train/num_masked_seqs_by_logprob_error"]) == 0' \
         'max(data["train/max_seq_mult_prob_error"]) < 1000' \

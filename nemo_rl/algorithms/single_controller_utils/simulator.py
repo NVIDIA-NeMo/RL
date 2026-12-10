@@ -42,6 +42,7 @@ from transformers import AutoConfig
 from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
+    algo_config,
     is_ppo_run,
 )
 from nemo_rl.data_plane import is_metrics_client
@@ -159,6 +160,12 @@ def apply_simulator_overrides(
             if recipe_epochs is None
             else max(int(recipe_epochs), settings.num_steps)
         )
+    if algo is not None:
+        algo.update(val_period=0, val_at_start=False, val_at_end=False)
+        if algo_key == "grpo":
+            algo.update(
+                stop_at_validation_metric=None, stop_at_validation_threshold=None
+            )
     raw_config["data"]["validation"] = None
     generation = raw_config["policy"]["generation"]
     if generation["backend"] == "vllm" and "vllm_cfg" in generation:
@@ -227,7 +234,7 @@ def validate_simulator_config(
     """Refuse the recipes a rollout-only run cannot serve faithfully.
 
     Runs after ``validate_single_controller_config``, so the SC-wide rules
-    (non-colocated vLLM, one optimizer step per RL step, no validation) are
+    (such as one optimizer step per RL step) are
     already enforced and only the trainer-less gaps are named here.
     """
     if is_ppo_run(master_config):
@@ -235,6 +242,9 @@ def validate_simulator_config(
             "rollout_only does not support PPO: the critic is a second trainer, "
             "and the no_op train backend stands in for neither."
         )
+    algo = algo_config(master_config)
+    if algo.val_at_start or algo.val_period > 0 or algo.val_at_end:
+        raise ValueError("rollout_only does not support training-time validation")
     generation_config = cast(dict[str, Any], master_config.policy["generation"])
     backend = generation_config["backend"]
     if backend != "vllm":

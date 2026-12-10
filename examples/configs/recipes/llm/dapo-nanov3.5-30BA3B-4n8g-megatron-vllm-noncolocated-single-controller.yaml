@@ -10,6 +10,9 @@
 #     --config examples/configs/recipes/llm/dapo-nanov3.5-30BA3B-4n8g-megatron-vllm-noncolocated-single-controller.yaml
 defaults: ./dapo-nanov3.5-30BA3B-4n8g-automodel-ep8.yaml
 grpo:
+  # Periodic validation is disabled for this recipe.
+  val_period: 0
+  val_at_start: false
   # One optimizer step per RL step: 8 prompts x 8 generations = batch 64.
   num_prompts_per_step: 8
   max_num_steps: 10

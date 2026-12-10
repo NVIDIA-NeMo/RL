@@ -1935,6 +1935,8 @@ Depending on your data shape, you may want to change these values."""
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
         per_prompt: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -1956,6 +1958,7 @@ Depending on your data shape, you may want to change these values."""
         wall clock they happened in.
 
         Args:
+            skip_postprocess: Return scored Gym responses without training postprocessing.
             per_prompt: Whether the caller dispatches this once per prompt.
                 Decided by the caller because ``in_per_prompt_scope`` reads a
                 ``ContextVar`` in the calling process, and this is a separate
@@ -1994,6 +1997,7 @@ Depending on your data shape, you may want to change these values."""
                 nemo_gym_examples,
                 timer_prefix,
                 deduplicate_multimodal_data,
+                skip_postprocess=skip_postprocess,
             )
             try:
                 while True:
@@ -2011,6 +2015,8 @@ Depending on your data shape, you may want to change these values."""
         nemo_gym_examples: list[dict],
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -2138,7 +2144,9 @@ Depending on your data shape, you may want to change these values."""
             # they keep streaming, and the caller unwinds this one row.
             return nemo_gym_row, failure
 
-        capture_mode = self._forest_training or self._token_capture_enabled
+        capture_mode = (
+            self._forest_training or self._token_capture_enabled
+        ) and not skip_postprocess
         active_postprocessors = 0
 
         async def finish_capture(
@@ -2193,7 +2201,11 @@ Depending on your data shape, you may want to change these values."""
                         finish_row(attribution_key),
                     )
                     continue
-                if not capture_mode:
+                if skip_postprocess:
+                    nemo_rl_result = self._skipped_capture_result(
+                        nemo_gym_row, nemo_rl_result
+                    )
+                elif not capture_mode:
                     with timer.time(label=f"{timer_prefix}/postprocess_results"):
                         nemo_rl_result = self._postprocess_nemo_gym_to_nemo_rl_result(
                             nemo_gym_row,
@@ -2222,6 +2234,7 @@ Depending on your data shape, you may want to change these values."""
                 task.cancel()
             if capture_tasks:
                 await asyncio.gather(*capture_tasks, return_exceptions=True)
+            if capture_tasks or skip_postprocess:
                 # Older Gym returns a plain iterator; newer versions expose
                 # client-task cleanup. Neither acknowledges server-side writes.
                 close = getattr(nemo_gym_result_iterator, "aclose", None)

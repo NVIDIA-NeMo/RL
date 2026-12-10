@@ -262,7 +262,7 @@ class GenerationConfig(TypedDict):
         int
     ]  # Sampler candidates per token; 0 disables collection.
     # Validation sampling defaults to training via YAML interpolation. Native SC
-    # vLLM passes overrides per request. Legacy Gym vLLM/TRT-LLM servers use
+    # vLLM passes overrides per request. Gym vLLM/TRT-LLM servers use
     # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
     val_temperature: float
     val_top_p: float

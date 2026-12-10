@@ -21,6 +21,7 @@ import json
 import os
 import re
 import threading
+from tempfile import NamedTemporaryFile
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -716,6 +717,34 @@ class CheckpointManager:
             return None
         with open_path(str(checkpoint_path) + "/training_info.json") as f:
             return json.load(f)
+
+    def update_published_training_info(
+        self, step: int, updates: Mapping[str, Any]
+    ) -> bool:
+        """Update a published step's metrics without replacing its checkpoint data."""
+        published = dict(self._storage.published_steps()).get(step)
+        if published is None:
+            return False
+        info = self.load_training_info(published)
+        assert info is not None
+        info.update(updates)
+        metadata_path = as_path(published) / "training_info.json"
+        if is_msc_path(metadata_path):
+            with open_path(metadata_path, "w") as f:
+                json.dump(info, f)
+        else:
+            with NamedTemporaryFile(
+                mode="w", dir=metadata_path.parent, delete=False
+            ) as f:
+                temp_path = Path(f.name)
+                try:
+                    json.dump(info, f)
+                    f.close()
+                    temp_path.chmod(metadata_path.stat().st_mode & 0o777)
+                    temp_path.replace(metadata_path)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+        return True
 
 
 def _load_checkpoint_history(

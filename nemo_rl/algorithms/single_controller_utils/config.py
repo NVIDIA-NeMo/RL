@@ -2502,6 +2502,12 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "SingleController validation requires GRPO with direct, "
                 "non-colocated vLLM generation"
             )
+        if val_rank_metric is not None and not (
+            algo_cfg.val_period > 0 or algo_cfg.val_at_end
+        ):
+            raise ValueError(
+                "Validation checkpoint ranking requires periodic or final validation"
+            )
         if (
             algo_cfg.val_batch_size is None
             or algo_cfg.val_batch_size < 1
