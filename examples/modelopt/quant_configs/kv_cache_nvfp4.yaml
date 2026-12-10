@@ -2,9 +2,12 @@
 #
 # Use this same absolute path for policy.quant_cfg and
 # policy.generation.quant_cfg so Megatron and vLLM apply identical fake quant.
+# K/V simulate the engine's FP8 read of the NVFP4 cache (`fp8_upcast`, as in
+# ModelOpt's `kv_nvfp4` unit), and the query is cast to FP8 with scale 1, as
+# FP8-attention kernels do (ModelOpt's `q_fp8_cast` unit).
 metadata:
   recipe_type: ptq
-  description: NVFP4 simulated KV-cache quantization.
+  description: NVFP4 simulated KV-cache quantization, read as FP8, with an FP8 query cast.
 quantize:
   algorithm: max
   quant_cfg:
@@ -17,4 +20,10 @@ quantize:
           -1: 16
           type: dynamic
           scale_bits: e4m3
+          fp8_upcast: true
         num_bits: e2m1
+    - quantizer_name: '*q_bmm_quantizer'
+      enable: true
+      cfg:
+        num_bits: e4m3
+        use_constant_amax: true
