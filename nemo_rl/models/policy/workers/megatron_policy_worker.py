@@ -90,6 +90,19 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
     MegatronGenerationRefitMixin,
     _configure_inference_optimized_layer_spec,
 )
+from nemo_rl.models.generation.sglang.config import get_sglang_quantization_scheme
+from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+    SKIP_WEIGHT_SUBSTRINGS as MXFP8_SKIP_WEIGHT_SUBSTRINGS,
+)
+from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+    iter_mxfp8_quantized_tensor_groups,
+)
+from nemo_rl.models.generation.sglang.nvfp4_quantization_core import (
+    iter_nvfp4_quantized_tensor_groups,
+)
+from nemo_rl.models.generation.sglang.quantization_utils import (
+    build_dynamic_skip_substrings,
+)
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
@@ -172,6 +185,8 @@ from nemo_rl.models.policy.utils import (
     disconnect_rollout_engines_from_distributed,
     get_runtime_env_for_policy_worker,
     is_shared_frozen_lora_param,
+    iter_named_tensor_buckets,
+    iter_named_tensor_group_buckets,
     make_empty_cache_best_effort_under_expandable_segments,
     send_hf_buckets_via_ipc_actor_impl,
 )
@@ -3996,26 +4011,6 @@ class MegatronPolicyWorkerImpl(
         Quantized formats expand eligible weights into companion-tensor groups
         that must stay in the same transport bucket.
         """
-        from nemo_rl.models.generation.sglang.config import (
-            get_sglang_quantization_scheme,
-        )
-        from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
-            SKIP_WEIGHT_SUBSTRINGS as MXFP8_SKIP_WEIGHT_SUBSTRINGS,
-        )
-        from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
-            iter_mxfp8_quantized_tensor_groups,
-        )
-        from nemo_rl.models.generation.sglang.nvfp4_quantization_core import (
-            iter_nvfp4_quantized_tensor_groups,
-        )
-        from nemo_rl.models.generation.sglang.quantization_utils import (
-            build_dynamic_skip_substrings,
-        )
-        from nemo_rl.models.policy.utils import (
-            iter_named_tensor_buckets,
-            iter_named_tensor_group_buckets,
-        )
-
         if sglang_quantization_cfg is None:
             raise ValueError("SGLang refit requires an explicit quantization config.")
         configured_precision = get_sglang_quantization_scheme(sglang_quantization_cfg)

@@ -170,7 +170,10 @@ def test_offline_conversion_serializes_backend_outputs(
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
     mxfp8_setup.convert_mxfp8(
-        str(source), str(output), device="cpu", num_layers_at_start_in_bf16=1
+        str(source),
+        str(output),
+        quantization_cfg={"num_layers_at_start_in_bf16": 1},
+        device="cpu",
     )
 
     quantizer.assert_called_once()

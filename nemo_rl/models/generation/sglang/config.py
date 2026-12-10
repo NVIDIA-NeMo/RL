@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Mapping
-from typing import Any, Literal, NotRequired, Required, TypedDict, cast
+from typing import Any, Literal, NotRequired, Required, TypedDict, cast, get_args
 
 from pydantic import (
     BaseModel,
@@ -26,7 +26,7 @@ from pydantic import (
 from nemo_rl.models.generation.interfaces import GenerationConfig
 
 SglangQuantizationScheme = Literal["bf16", "mxfp8", "nvfp4"]
-SUPPORTED_SGLANG_QUANTIZATION_SCHEMES = frozenset({"bf16", "mxfp8", "nvfp4"})
+SUPPORTED_SGLANG_QUANTIZATION_SCHEMES = frozenset(get_args(SglangQuantizationScheme))
 
 
 def get_sglang_quantization_scheme(
