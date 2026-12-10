@@ -59,7 +59,7 @@ factor: ${div:${policy.max_total_sequence_length},${policy.hf_config_overrides.r
 When `hf_config_overrides` are present, NeMo RL's Megatron setup:
 
 1. Validates that every required YaRN field is specified.
-2. Computes a stable hash over `hf_config_overrides` and appends it to the converted-checkpoint directory name (`<model>__hfovr_<hash>`). Different override sets therefore produce separate cached checkpoints and will not collide.
+2. Computes a stable hash over `hf_config_overrides` and appends it to the converted-checkpoint directory name (`<model>__hfovr_<hash>__mbridge_<version>`). Different override sets therefore produce separate cached checkpoints and will not collide.
 3. Re-imports the HF model into Megatron format if no cached checkpoint at that path exists.
 
 The same `hf_config_overrides` are also propagated to vLLM during generation, so the rollout engine applies the identical YaRN settings as the trainer.

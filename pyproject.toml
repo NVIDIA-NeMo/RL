@@ -58,8 +58,8 @@ dependencies = [
   # torchaudio and torchcodec are NOT installed in the container image.
   # Run tools/install_audio_deps.sh before using audio features or audio tests.
   # Keep the base range compatible with every backend-specific pin (5.5.4 through
-  # 5.16.1). Environments without a backend extra resolve to the upper bound.
-  "transformers>=5.5.0,<=5.16.1",
+  # 5.21.1). Environments without a backend extra resolve to the upper bound.
+  "transformers>=5.5.0,<=5.21.1",
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
@@ -74,7 +74,7 @@ dependencies = [
   "nccl-extensions==0.1.0; sys_platform != 'darwin'",
   "cuda-bindings; sys_platform != 'darwin'",          # for non-colocated refit
   # Worker venvs run a base sync before backend extras, so NIXL must be available here.
-  "nixl==1.3.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "nixl==1.5.2; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "pybase64",                                                                                                 # for sglang refit
   "awscrt>=0.35.0",                                                                                           # for parallel S3 refit transport
   "multi-storage-client[boto3]>=0.50",                                                                        # for msc:// (S3) checkpoint storage; the driver's CheckpointManager runs in the base venv
@@ -139,6 +139,12 @@ dependencies = [
   "mooncake-transfer-engine-cuda13==0.3.13.post1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
+# NeMo RL's vLLM plugin. vLLM calls register() in every process it starts, including the
+# EngineCore process the async engine spawns, which NeMo RL cannot patch from outside.
+# Keep the name: users who set VLLM_PLUGINS list plugins by it.
+[project.entry-points."vllm.general_plugins"]
+nemo_rl = "nemo_rl.utils.vllm_plugin:register"
+
 
 [project.optional-dependencies]
 # Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; other backends retain 1.25.
@@ -166,7 +172,7 @@ automodel = [
   "mamba-ssm",
   "causal-conv1d",
   "nv-grouped-gemm",
-  "transformer-engine[pytorch,core_cu13] @ git+https://github.com/NVIDIA/TransformerEngine.git@v2.14.1",
+  "transformer-engine[pytorch,core_cu13]==2.18.0",
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
 ]
 vllm = [
@@ -193,7 +199,7 @@ vllm = [
   # flashinfer-jit-cache 0.7.2 is a meta package over one wheel per GPU arch. They only
   # exist on the flashinfer cu130 index, and [tool.uv.sources] index pins only apply to
   # direct requirements, so each one is named here.
-  # sm110a and sm121a ship aarch64 wheels only (see the matching override-dependencies).
+  # sm110a and sm121a ship aarch64 wheels only (see the flashinfer-jit-cache dependency-metadata).
   "flashinfer-jit-cache-sm80==0.7.2.post1",
   "flashinfer-jit-cache-sm89==0.7.2.post1",
   "flashinfer-jit-cache-sm90a==0.7.2.post1",
@@ -245,21 +251,28 @@ mcore = [
   # megatron-bridge is installed straight from the submodule's own pyproject.toml, so its
   # dependencies (transformers, transformer-engine, megatron-core[dev,mlm] -> nvidia-modelopt,
   # onnxscript, flash-linear-attention, ...) flow transitively and pick up upstream changes on
-  # every submodule bump + `uv lock`. Do not mirror them here. transformer-engine's exact
-  # version is still pinned globally via [tool.uv] override-dependencies.
+  # every submodule bump + `uv lock`. Do not mirror them here. transformer-engine comes
+  # from Megatron-LM's own pin (only its metadata is mirrored, see dependency-metadata).
   # [te]/[ssm] activate megatron-bridge's transformer-engine and mamba-ssm/causal-conv1d extras.
   # megatron-core is intentionally NOT listed: it flows from megatron-bridge's own
   # dependency megatron-core[dev,mlm] and its [tool.uv.sources] path mapping, so Megatron-LM
   # pyproject changes propagate on bump without any mirror here.
   "megatron-bridge[te,ssm]",
+  # Megatron prefill/decode engines behind Dynamo (policy.generation.backend=megatron
+  # with dynamo: true): rank zero of each engine hosts Megatron-LM's Dynamo
+  # adapter through Dynamo's engine-agnostic backend SDK. Base package only: its
+  # [vllm] extra pins Dynamo's own vLLM, which these engines never run. The same
+  # nightly as the vllm extra: the frontend and every engine run one release.
+  "ai-dynamo==1.8.0.dev20261117",
+  "ai-dynamo-runtime==1.8.0.dev20261117",
   # Colocated with vLLM engines (CUDA-IPC refit), so vLLM must be able to open the
   # CUDA IPC handles this torch writes. torch 2.13 and 2.14 (vLLM) write the same
   # handle version. Not moved to 2.14: its headers need C++20, which DeepEP,
   # flash-attn, mamba-ssm and causal-conv1d (built from source here) do not use.
   "torch==2.13.0",
   "torchvision==0.28.0",
-  # Matches main and the vllm extra. Megatron-Bridge accepts >=5.15,<5.21; ModelOpt (3c815f8d) warns from 5.19.
-  "transformers==5.16.1",
+  # Megatron-Bridge c945132 requires >=5.21.1,<5.24.
+  "transformers==5.21.1",
   "tilelang==0.1.13; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # Flash-attn version should be selected to satisfy both TE + vLLM requirements (xformers in particular)
   # https://github.com/NVIDIA/TransformerEngine/blob/v2.3/transformer_engine/pytorch/attention/dot_product_attention/utils.py#L108
@@ -267,8 +280,8 @@ mcore = [
   "flash-attn==2.8.1",
   # FlashAttention-4 (CuTe DSL). Required by megatron_cfg.flash_attention_version=4, which
   # zero_train_gen_mismatch / batch_invariant_mode pins on both train and generation.
-  # b27 supports QuACK's current packed-subtraction API and CUTLASS >=4.6.2.
-  "flash-attn-4==4.0.0b27 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  # Matches Megatron-LM's megatron-core[dev] pin.
+  "flash-attn-4==4.0.0b33 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # FA4 requires apache-tvm-ffi >=0.1.12; TileLang 0.1.13 requires apache-tvm-ffi <0.1.13.
   "apache-tvm-ffi==0.1.12",
   # Core's tool.uv constraint is not inherited by downstream projects. Older
@@ -281,18 +294,18 @@ mcore = [
   "mamba-ssm",
   "causal-conv1d",
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
-  "flashinfer-python==0.7.2.post1",
-  "flashinfer-cubin==0.7.2.post1",
-  "flashinfer-jit-cache==0.7.2.post1",
+  "flashinfer-python==0.7.6",
+  "flashinfer-cubin==0.7.6",
+  "flashinfer-jit-cache==0.7.6",
   # Same per-arch JIT-cache wheels as the vllm extra; index sources apply only to direct requirements.
-  "flashinfer-jit-cache-sm80==0.7.2.post1",
-  "flashinfer-jit-cache-sm89==0.7.2.post1",
-  "flashinfer-jit-cache-sm90a==0.7.2.post1",
-  "flashinfer-jit-cache-sm100a==0.7.2.post1",
-  "flashinfer-jit-cache-sm103a==0.7.2.post1",
-  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-  "flashinfer-jit-cache-sm120f==0.7.2.post1",
-  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm80==0.7.6",
+  "flashinfer-jit-cache-sm89==0.7.6",
+  "flashinfer-jit-cache-sm90a==0.7.6",
+  "flashinfer-jit-cache-sm100a==0.7.6",
+  "flashinfer-jit-cache-sm103a==0.7.6",
+  "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6",
+  "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
   "flash_mla ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "nvidia-cutlass-dsl[cu13]==4.8.0 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "torch-memory-saver>=0.0.9.post1",
@@ -478,6 +491,7 @@ environments = [
 preview = true # Enable preview features like extra-build-dependencies
 no-build-isolation-package = [
   "transformer-engine-torch",
+  "transformer-engine",
   "flash-attn",
   "mamba-ssm",
   "causal-conv1d",
@@ -504,16 +518,16 @@ link-mode = "copy"
 # vllm defaults to opencv for video IO but falls back to torchcodec.
 # The timm override is needed because sglang requires timm==1.0.16.
 override-dependencies = [
-  # uv reads flashinfer-jit-cache's requirements from its aarch64 wheel, which also lists
-  # these two aarch64-only GPU-arch wheels; without the marker an x86_64 sync fails on them.
-  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+  # Gym requires hydra-core>=1.4.0rc3 (its security floor, only on the 1.4 pre-release line)
+  # but Megatron-Bridge caps hydra-core <1.4. Remove once Bridge allows 1.4.
+  { package = { name = "megatron-bridge" }, dependencies = [
+    "hydra-core>=1.3.4,<1.5",
+  ] },
   # Preserve TRT-LLM's existing frontend and TVM-FFI overrides without constraining Megatron.
   { package = { name = "tensorrt-llm" }, dependencies = [
     "nvidia-cudnn-frontend==1.25.0",
     "apache-tvm-ffi==0.1.11",
   ] },
-  "transformer-engine[pytorch,core_cu13]==2.18.0",
   "nvidia-cublas==13.5.1.27; sys_platform != 'darwin'",
   "nvidia-cudnn-cu13==9.26.0.51; sys_platform != 'darwin'",
   # NCCL 2.30.4 fixes a context-parallel hang on GB200 when GPUs are non-contiguous;
@@ -595,7 +609,7 @@ constraint-dependencies = [
   # whose [tool.uv.sources] pins them to git. uv requires such URL deps to also appear as a
   # direct requirement or constraint of the root project. Keep these URLs/revs in sync with
   # Megatron-LM's [tool.uv.sources] (uv errors loudly on mismatch after a submodule bump).
-  "emerging-optimizers @ git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.3.0",
+  "emerging-optimizers @ git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.5.0",
   "fast-hadamard-transform @ git+https://github.com/Dao-AILab/fast-hadamard-transform.git@f134af63deb2df17e1171a9ec1ea4a7d8604d5ca",
   # Same story for megatron-fsdp, which nemo-automodel (r0.6.0) resolves from a
   # Megatron-LM fork via its own [tool.uv.sources] instead of PyPI. Keep this URL/rev
@@ -662,6 +676,7 @@ conflicts = [
 flash-attn = [{ requirement = "torch", match-runtime = true }]
 # Git-sourced packages CAN use match-runtime = true if we provide dependency-metadata
 deep_ep = [{ requirement = "torch", match-runtime = true }]
+transformer-engine = [{ requirement = "torch", match-runtime = true }]
 transformer-engine-torch = [{ requirement = "torch", match-runtime = true }]
 mamba-ssm = [{ requirement = "torch", match-runtime = true }]
 causal-conv1d = [{ requirement = "torch", match-runtime = true }]
@@ -680,6 +695,55 @@ torch-memory-saver = { TMS_CUDA_MAJOR = "13" }
 # `Killed "$CICC_PATH/cicc"`) on both x86 and aarch64. 4 jobs x 4 threads built cleanly on
 # both architectures (2h47m aarch64, ~2h x86 alongside TE/flash-mla).
 flash-attn = { MAX_JOBS = "4" }
+
+# Megatron-core picks transformer-engine (a git rev in Megatron-LM's [tool.uv.sources]).
+# Building it to read metadata needs CUDA, so mirror Megatron-LM's metadata here; keep in
+# sync with 3rdparty/Megatron-LM/pyproject.toml on every bump.
+[[tool.uv.dependency-metadata]]
+name = "transformer-engine"
+version = "2.22.0+d05e4b83"
+requires-dist = [
+  "pydantic<2.14",
+  "importlib-metadata>=1.0",
+  "packaging",
+  "torch>=2.8",
+  "einops",
+  "onnxscript",
+  "onnx",
+  "nvdlfw-inspect",
+  "nvidia-cudnn-frontend>=1.31.0",
+]
+
+# uv locks flashinfer-jit-cache's requirements from its aarch64 wheel, which also lists the
+# aarch64-only sm110a/sm121a wheels; restate them with platform markers so x86_64 installs work.
+# One entry per version: the vllm extra pins 0.7.2.post1, the mcore extra follows Megatron-Bridge.
+[[tool.uv.dependency-metadata]]
+name = "flashinfer-jit-cache"
+version = "0.7.2.post1+cu130"
+requires-dist = [
+  "flashinfer-jit-cache-sm80==0.7.2.post1",
+  "flashinfer-jit-cache-sm89==0.7.2.post1",
+  "flashinfer-jit-cache-sm90a==0.7.2.post1",
+  "flashinfer-jit-cache-sm100a==0.7.2.post1",
+  "flashinfer-jit-cache-sm103a==0.7.2.post1",
+  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.2.post1",
+  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+]
+
+[[tool.uv.dependency-metadata]]
+name = "flashinfer-jit-cache"
+version = "0.7.6+cu130"
+requires-dist = [
+  "flashinfer-jit-cache-sm80==0.7.6",
+  "flashinfer-jit-cache-sm89==0.7.6",
+  "flashinfer-jit-cache-sm90a==0.7.6",
+  "flashinfer-jit-cache-sm100a==0.7.6",
+  "flashinfer-jit-cache-sm103a==0.7.6",
+  "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6",
+  "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
+]
 
 # Needed when building from source
 [[tool.uv.dependency-metadata]]
@@ -720,33 +784,34 @@ name = "nv-grouped-gemm"
 version = "v1.1.4.post7"
 requires-dist = ["setuptools", "wheel", "torch", "numpy"]
 
-# Override logsage metadata to:
-# 1. Remove numpy<=2.0.2 and pandas<=2.3.3 upper bounds
-#    (numpy cap conflicts with onnx>=1.21.0rc4 CVE fix via nvidia-resiliency-ext)
-# 2. Bump langchain ecosystem to 1.x to address CVE GHSA-qh6h-p6c9-ff54
-#    (langchain-core path traversal in legacy load_prompt, fix requires >=1.2.22)
-# Tracking: https://github.com/NVIDIA/nvidia-resiliency-ext/issues/301
 [[tool.uv.dependency-metadata]]
-name = "logsage"
-version = "0.1.7"
+# Its build backend (poetry-dynamic-versioning) is not installed for --no-build-isolation runs, so uv must not need
+# to call it for metadata. Keep the version and requires-dist equal to the tag in [tool.uv.sources].
+name = "nvidia-resiliency-ext"
+version = "0.7.0"
 requires-dist = [
-  "drain3>=0.9.11,<0.10.0",
-  "langchain>=1.2.0,<2.0.0",
-  "langchain-core>=1.2.22,<2.0.0",
-  "langchain-nvidia-ai-endpoints>=1.0.0,<2.0.0",
-  "nh3>=0.3.1,<0.4.0",
-  "numpy",
-  "pandas",
-  "pydantic-settings>=2.11.0,<3.0.0",
-  "requests>=2.32.5,<3.0.0",
+  "defusedxml",
+  "fastapi>=0.100",
+  "grpcio>=1.76,<2",
+  "grpcio-tools>=1.76,<2",
+  "httpx>=0.24",
+  "mcp>=1.28.1,<2; extra == 'attribution'",
+  "numpy>=1.26",
+  "nvidia-ml-py>=12.570.86",
+  "packaging",
+  "protobuf>=4.22",
+  "psutil>=6",
+  "pydantic>=2",
+  "pydantic-settings>=2",
+  "pyyaml",
+  "setproctitle>=1.3; extra == 'attribution'",
+  "slack-bolt>=1.23; extra == 'attribution'",
+  "slack-sdk>=3.35; extra == 'attribution'",
+  "slowapi>=0.1.9",
+  "torch>=2.3",
+  "uvicorn[standard]>=0.20",
 ]
-
-# Override drain3 to relax cachetools==4.2.1 pin (conflicts with mlflow's cachetools>=5.0.0)
-# Tracking: https://github.com/logpai/Drain3/issues/119
-[[tool.uv.dependency-metadata]]
-name = "drain3"
-version = "0.9.11"
-requires-dist = ["jsonpickle", "cachetools>=4.2.1"]
+provides-extras = ["attribution"]
 
 [tool.black]
 line-length = 120

@@ -50,14 +50,14 @@ def _patch_transformers_tokenizer_class_set():
     import transformers
     from packaging.version import Version as PkgVersion
 
-    # Transformers 5.16.1 still ships both registry entries, so the patch remains
+    # Transformers 5.21.1 still ships both registry entries, so the patch remains
     # load-bearing across the currently supported backend environments.
     # TODO: remove this patch (and the assert below) once the deepseek_v3
     # entries actually disappear upstream.
     # https://github.com/NVIDIA-NeMo/RL/issues/2764
-    assert PkgVersion(transformers.__version__) < PkgVersion("5.20.0"), (
+    assert PkgVersion(transformers.__version__) < PkgVersion("5.24.0"), (
         f"transformers {transformers.__version__} detected. "
-        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20. "
+        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.24. "
         "Check if the upstream fix now applies and remove this patch if so."
     )
 
@@ -814,8 +814,8 @@ class PolicyConfig(TypedDict):
 
     is_vlm: NotRequired[bool]
 
-    # FQN of a worker extension class to use instead of the resolved default
-    # policy worker. Must be a subclass of the resolved worker and cannot be
-    # combined with quant_cfg. Its runtime environment must already be in
-    # ACTOR_ENVIRONMENT_REGISTRY.
+    # FQN of a worker extension class to use instead of the backend default.
+    # Must subclass the backend worker and be in ACTOR_ENVIRONMENT_REGISTRY.
+    # With quant_cfg, this must name the backend's ModelOpt worker; when unset,
+    # it is filled automatically with a warning.
     worker_extension_cls_fqn: NotRequired[str | None]

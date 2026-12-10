@@ -107,6 +107,12 @@ research/template_project/tests/test_suites/llm/single_update_1n8g.sh
 # Full Flow-GRPO recipe requires an externally served GenRM OCR judge.
 research/flow_grpo/tests/test_suites/flow_grpo_qwen_image_ocr.sh
 
+# Manual two-step full-size Lightning check; long runs require separate review.
+tests/test_suites/llm/grpo-nemotron35-lightning-30ba3b-8n4g-megatron-te-nvfp4-pertoken.sh
+
 # Mixed MXFP8-attention / NVFP4-MLP real-quant comparison against the W4A16
 # control. A manual qualification run, not worth nightly budget.
 tests/test_suites/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-mxfp8-nvfp4-mixed.sh
+
+# On-demand AutoModel SC streaming comparison. The nightly GPU-hour budget is full.
+tests/test_suites/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-streaming.sh

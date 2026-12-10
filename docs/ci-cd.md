@@ -100,7 +100,6 @@ All release workflows are manual (`workflow_dispatch`) with dry-run defaults:
 - **Merge queue retry** (`merge-queue-retry.yml`): auto-retries PRs dequeued due to CI timeout (max 3 retries before alerting).
 - **Stale cleanup** (`close-inactive-issue-pr.yml`): daily auto-close of inactive issues and PRs.
 - **Backports**: comment `/cherrypick to=<branch>` on the source PR; Autobot opens the backport PR (not a workflow in this repo).
-- **Community bot** (`community-bot.yml`): syncs issues and comments to a GitHub Project board for tracking.
 
 ## Workflow Reference
 
@@ -119,5 +118,4 @@ All release workflows are manual (`workflow_dispatch`) with dry-run defaults:
 | `automodel-submodule-checks.yml` | PR | Submodule validation |
 | `merge-queue-retry.yml` | PR dequeued (timeout) | Auto-retry merge queue |
 | `close-inactive-issue-pr.yml` | schedule (01:30 UTC) | Stale issue/PR cleanup |
-| `community-bot.yml` | issues, comments | Project board sync |
 | `pr-checks-comment.yml` | PR | Post submodule check results |

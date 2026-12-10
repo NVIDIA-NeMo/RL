@@ -18,6 +18,7 @@ ppo:
   val_at_start: true
   val_at_end: false
   overlong_filtering: false
+  masked_reward_policy: exclude
   max_val_samples: 256
   val_batch_size: 256
   seed: 42
@@ -40,6 +41,8 @@ ppo:
     overlong_buffer_penalty: 1
     max_response_length: 14336
     stop_properly_penalty_coef: null
+    clamp_overlong_penalty: false
+    combine_stop_properly_and_overlong: false
 
   adv_estimator:
     name: "gae"

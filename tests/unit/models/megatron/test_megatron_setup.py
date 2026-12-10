@@ -108,6 +108,21 @@ class _SerializableModelConfig:
 
 
 @pytest.mark.mcore
+def test_mcore_dcp_metadata_unpickler_accepts_this_pythons_posix_path():
+    """DCP ``.metadata`` with this Python's PosixPath loads through Megatron-core's restricted unpickler."""
+    import io
+
+    # Importing nemo_rl installs the allowlist extension for Megatron-core.
+    from megatron.core.safe_globals import SafeDCPUnpickler
+
+    payload = pickle.dumps({"path": Path("/ckpt/__0_0.distcp")})
+
+    assert SafeDCPUnpickler(io.BytesIO(payload)).load() == {
+        "path": Path("/ckpt/__0_0.distcp")
+    }
+
+
+@pytest.mark.mcore
 def test_resolve_optimizer_fp8_moment_dtypes():
     from nemo_rl.models.megatron.setup import _resolve_optimizer_dtype_kwargs
 
@@ -185,6 +200,14 @@ def test_load_checkpoint_checkpoint_state_migration_hook_dne():
 class TestValidateModelPaths:
     """Tests for validate_model_paths function."""
 
+    @pytest.fixture(autouse=True)
+    def _fixed_conversion_cache_tag(self):
+        with patch(
+            "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+            return_value="mbridge_test",
+        ):
+            yield
+
     def test_model_name_is_hf_model(self, tmp_path):
         """Test with a HuggingFace model name (not a local path)."""
         from nemo_rl.models.megatron.setup import validate_model_paths
@@ -200,7 +223,7 @@ class TestValidateModelPaths:
             )
 
         assert hf_model_name == "meta-llama/Llama-3.2-1B"
-        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B"
+        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B__mbridge_test"
         assert pt_checkpoint_exists is False
 
     def test_model_name_is_local_path(self, tmp_path):
@@ -251,6 +274,7 @@ class TestValidateModelPaths:
         assert alias_path == target_path
         assert target_path == (
             f"{tmp_path}/checkpoints/model_{str(target.resolve()).replace('/', '_')}"
+            "__mbridge_test"
         )
 
     @pytest.mark.parametrize("complete", [True, False])
@@ -259,7 +283,7 @@ class TestValidateModelPaths:
         from nemo_rl.models.megatron.setup import validate_model_paths
 
         # Create the checkpoint directory structure
-        checkpoint_dir = tmp_path / "checkpoints" / "test-model"
+        checkpoint_dir = tmp_path / "checkpoints" / "test-model__mbridge_test"
         iter_dir = checkpoint_dir / "iter_0000000"
         iter_dir.mkdir(parents=True)
         if complete:
@@ -310,14 +334,41 @@ class TestValidateModelPaths:
                 yarn_config
             )
 
-        assert base_pretrained_path == f"{tmp_path}/checkpoints/test-model"
+        assert (
+            base_pretrained_path == f"{tmp_path}/checkpoints/test-model__mbridge_test"
+        )
         assert "__hfovr_" not in base_pretrained_path
         assert yarn_pretrained_path.startswith(
             f"{tmp_path}/checkpoints/test-model__hfovr_"
         )
+        assert yarn_pretrained_path.endswith("__mbridge_test")
         assert yarn_pretrained_path != base_pretrained_path
         assert base_checkpoint_exists is False
         assert yarn_checkpoint_exists is False
+
+    def test_megatron_bridge_build_keys_the_conversion_cache(self, tmp_path):
+        """A conversion written by one Megatron-Bridge build is not reused by another."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        config = {"model_name": "test-model"}
+        paths = []
+        for tag in ("mbridge_0.9.0_aaaaaaa", "mbridge_0.9.0_bbbbbbb"):
+            with (
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
+                    return_value=str(tmp_path / "checkpoints"),
+                ),
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+                    return_value=tag,
+                ),
+            ):
+                paths.append(validate_model_paths(config)[1])
+
+        assert paths == [
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_aaaaaaa",
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_bbbbbbb",
+        ]
 
     def test_pretrained_checkpoint_megatron_bridge_valid(self, tmp_path):
         """megatron_bridge format: path must be an iter dir containing run_config.yaml."""
@@ -4830,6 +4881,8 @@ class TestSetupModelAndOptimizer:
 class TestSetupReferenceModelState:
     """Tests for setup_reference_model_state function."""
 
+    @pytest.mark.parametrize("peft_enabled", [False, True])
+    @patch("nemo_rl.models.megatron.setup._create_peft_pre_wrap_hook")
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
     @patch("nemo_rl.models.megatron.setup.GlobalState")
@@ -4847,6 +4900,8 @@ class TestSetupReferenceModelState:
         mock_global_state,
         mock_init_ckpt_context,
         mock_pg_collection,
+        mock_create_peft_pre_wrap_hook: MagicMock,
+        peft_enabled: bool,
         capsys,
     ):
         """Test setup_reference_model_state when checkpoint exists."""
@@ -4862,8 +4917,12 @@ class TestSetupReferenceModelState:
         # Create mock model with state dict
         mock_model = MagicMock()
         mock_model.state_dict.return_value = {
-            "layer1.weight": torch.tensor([1.0, 2.0]),
-            "layer1.bias": torch.tensor([0.1]),
+            "layer1.weight": torch.nn.Parameter(
+                torch.tensor([1.0, 2.0]), requires_grad=False
+            ),
+            "layer1.adapter.weight": torch.nn.Parameter(torch.tensor([3.0])),
+            "expert_bias": torch.tensor([0.1]),
+            "_extra_state": {"step": 4},
         }
         mock_get_model.return_value = [mock_model]
 
@@ -4872,6 +4931,17 @@ class TestSetupReferenceModelState:
         config = {
             "megatron_cfg": {
                 "freeze_moe_router": False,
+                "peft": {
+                    "enabled": peft_enabled,
+                    "dim": 8,
+                    "alpha": 16,
+                    "target_modules": [],
+                    "exclude_modules": [],
+                    "dropout": 0.0,
+                    "dropout_position": "pre",
+                    "a2a_experimental": False,
+                    "lora_dtype": None,
+                },
             }
         }
 
@@ -4882,18 +4952,28 @@ class TestSetupReferenceModelState:
         )
 
         # Verify checkpoint was loaded
-        mock_load_checkpoint.assert_called_once()
+        assert mock_load_checkpoint.call_count == int(not peft_enabled)
 
         # Verify model was set to eval mode
         mock_model.eval.assert_called_once()
 
         # Verify state dict is returned
         assert isinstance(result, dict)
-        assert "layer1.weight" in result
-        assert "layer1.bias" in result
+        assert ("layer1.weight" in result) == (not peft_enabled)
+        assert "layer1.adapter.weight" in result
+        assert "expert_bias" in result
+        assert result["_extra_state"] == {"step": 4}
+        mock_model.state_dict.assert_called_once_with(keep_vars=True)
 
         # Verify tensors are on CPU
-        assert result["layer1.weight"].device.type == "cpu"
+        adapter = result["layer1.adapter.weight"]
+        assert adapter.device.type == "cpu"
+        assert not adapter.requires_grad
+        torch.testing.assert_close(adapter, torch.tensor([3.0]))
+        assert (
+            adapter.data_ptr()
+            != mock_model.state_dict.return_value["layer1.adapter.weight"].data_ptr()
+        )
 
         captured = capsys.readouterr()
         assert "Reference model loaded" in captured.out
