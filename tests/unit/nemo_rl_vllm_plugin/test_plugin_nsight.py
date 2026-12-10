@@ -26,6 +26,7 @@ from nemo_rl_vllm_plugin.nsight import (
     set_worker_gpu_metrics_device,
     worker_gpu_metrics_flag,
 )
+from nemo_rl_vllm_plugin import versions
 from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
@@ -253,12 +254,8 @@ def test_real_executor_creates_workers_through_module_ray():
 
 @pytest.fixture
 def supported_vllm(monkeypatch):
-    """Report the supported vLLM version, so register() runs without the vllm extra."""
-    monkeypatch.setattr(
-        nemo_rl_vllm_plugin,
-        "version",
-        lambda _: nemo_rl_vllm_plugin.SUPPORTED_VLLM_VERSION,
-    )
+    """Report a vLLM the nsight change supports, so register() runs without vLLM."""
+    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.33.0")
 
 
 def test_register_skips_nsight_without_worker_patterns(

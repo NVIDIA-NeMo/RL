@@ -52,11 +52,9 @@ export VLLM_PRECOMPILED_WHEEL_LOCATION=https://wheels.vllm.ai/862f2ef893d9751db0
 export NRL_FORCE_REBUILD_VENVS=true
 # This isn't necessary if you only do `uv run foobar.py`, but may be needed if you switching between optional extras `uv run --extra vllm foobar.py`. If you are unsure if you need this, it's safer to include it.
 uv pip install setuptools_scm
-# NeMo RL's vLLM plugin refuses any vLLM version other than the one it was tested with.
-# A custom build reports its own version, so allow it; each plugin change still raises if
-# it cannot apply to your vLLM.
-export NRL_VLLM_PLUGIN_ALLOW_ANY_VLLM=1
 ```
+
+NeMo RL's vLLM plugin applies, for each change it makes to vLLM, the code for the version range your vLLM's version falls in, and refuses a version no range covers. A build from a vLLM checkout with its git tags reports a version like `0.33.1.dev5+g69d5add74`, which uses the ranges for 0.33. A checkout without tags reports `0.0.1.dev1+g…`, which no range covers: fetch the tags (`git fetch --tags`) before building, or set `SETUPTOOLS_SCM_PRETEND_VERSION` to the vLLM release your build is based on. If your build changed code a plugin change touches, run the plugin's check (`python -m nemo_rl_vllm_plugin.check`, see [vLLM Patches and Plugins](../vllm-patches-and-plugins.md#when-vllm-is-bumped)).
 
 Then run your application:
 ```sh

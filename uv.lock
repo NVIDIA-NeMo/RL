@@ -4265,7 +4265,7 @@ test = [
 
 [[package]]
 name = "nemo-rl-vllm-plugin"
-version = "0.8.0+vllm0.33.0"
+version = "0.8.0"
 source = { editable = "workspaces/nemo_rl_vllm_plugin" }
 
 [[package]]
