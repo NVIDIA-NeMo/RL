@@ -2158,11 +2158,8 @@ def _create_checkpoint_config(
         save_interval=100,
         save=weights_path,
         load=weights_path,
-        # ``load_optim: false`` resumes the weights with a fresh optimizer and LR
-        # scheduler. Megatron keys saved param groups by max_lr/min_lr, so a run
-        # that continues another run's weights at a different LR cannot load its
-        # optimizer state.
-        load_optim=optimizer_path is not None and cfg.get("load_optim", True),
+        # Saved param groups are keyed by max_lr/min_lr; false resumes with a fresh optimizer.
+        load_optim=optimizer_path is not None,
         pretrained_checkpoint=pretrained_path,
         fully_parallel_save=True,
         fully_parallel_load=True,
@@ -2186,6 +2183,9 @@ def _create_checkpoint_config(
     for field in _optional_ckpt_fields:
         if field in cfg:
             kwargs[field] = cfg[field]
+    # Without saved optimizer state there is nothing to load, whatever the YAML says.
+    if "load_optim" in cfg:
+        kwargs["load_optim"] = kwargs["load_optim"] and cfg["load_optim"]
 
     # Megatron-Bridge requires checkpoint.save != None when async_save is enabled.
     # On a fresh run (no prior checkpoint), weights_path is None, so fall back to
@@ -2866,21 +2866,24 @@ def setup_model_and_optimizer(
         # optimizer_cpu_offload=True so the first optimizer step does Adam on the
         # loaded HF weights instead of stale random init in the FP32 master copies.
         #
-        # Gate on finetune: this is only safe (and only needed) when the
-        # optimizer state was NOT loaded from the checkpoint, i.e. the FP32
-        # master copies are freshly-built random init. megatron-bridge loads
-        # optimizer state iff `not finetune` (checkpointing.py: "not finetune
-        # and load_optim"), and auto-sets finetune=True on an HF-import /
-        # pretrained load. On a genuine resume (finetune=False) the masters are
-        # restored from the checkpoint at full FP32 precision -- force-copying
-        # the BF16 model params over them would silently round-trip the masters
-        # through BF16 and lose precision, so we must skip the sync there.
+        # Gate on whether optimizer state was loaded: this is only safe (and only
+        # needed) when it was NOT, i.e. the FP32 master copies are freshly-built
+        # random init. megatron-bridge loads optimizer state iff
+        # `not finetune and load_optim` (checkpointing.py), and auto-sets
+        # finetune=True on an HF-import / pretrained load; load_optim is false on
+        # a fresh-optimizer resume or a checkpoint without optimizer state. When
+        # it was loaded, the masters are restored at full FP32 precision --
+        # force-copying the BF16 model params over them would silently round-trip
+        # the masters through BF16 and lose precision, so we must skip the sync.
         # state.cfg is megatron_cfg (set above), so this reads the value the
         # bridge may have just mutated during load_checkpoint.
         if optimizer is not None:
-            if megatron_cfg.checkpoint.finetune:
+            if (
+                megatron_cfg.checkpoint.finetune
+                or not megatron_cfg.checkpoint.load_optim
+            ):
                 _force_sync_optimizer_fp32_from_model(optimizer, model)
-            elif resume_checkpoint_exists and megatron_cfg.checkpoint.load_optim:
+            elif resume_checkpoint_exists:
                 _force_sync_model_from_optimizer_fp32(optimizer)
     torch.distributed.barrier()
 

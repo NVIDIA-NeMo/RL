@@ -182,7 +182,7 @@ policy:
 
 ### Resume with a Fresh Optimizer ###
 
-A Megatron resume loads the optimizer state and LR scheduler along with the weights. Megatron keys the saved optimizer param groups by their `max_lr`/`min_lr`, so resuming at a different `optimizer.lr` or `optimizer.min_lr` than the checkpoint was saved with fails with a `KeyError` in the distributed optimizer's `load_state_dict`. To continue from the saved weights with a fresh optimizer and LR scheduler (the warmup restarts), set:
+A Megatron resume loads the optimizer state and LR scheduler along with the weights. Megatron keys the saved optimizer param groups by their `max_lr`/`min_lr`, so resuming at a different `optimizer.lr` or `optimizer.min_lr` than the checkpoint was saved with fails in the distributed optimizer's `load_state_dict` with `ValueError: Could not find parameter group with key ... in loaded checkpoint`. To continue from the saved weights with a fresh optimizer and LR scheduler (the warmup restarts), set:
 
 ```yaml
 policy:
@@ -191,4 +191,4 @@ policy:
       load_optim: false  # Default: true
 ```
 
-Checkpoints saved after this resume carry the new param groups, so later resumes can set it back to `true`.
+Checkpoints saved after this resume carry the new param groups, so later resumes at the same LR settings can set it back to `true`.
