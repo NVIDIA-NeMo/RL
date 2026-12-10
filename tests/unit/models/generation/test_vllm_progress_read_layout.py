@@ -150,3 +150,18 @@ def test_full_generator_takes_the_arguments_a_restored_call_rewrites():
     )
 
     _full_generator_signature(OpenAIServingChat.chat_completion_full_generator)
+
+
+@pytest.mark.parametrize("renderer", ["NeMoRLOnlineRenderer", "FrontendRenderer"])
+def test_preprocess_chat_overrides_take_every_vllm_argument(renderer):
+    """vLLM calls our override with its own arguments (0.35 added ``tok_params``).
+
+    One the override does not take fails every chat call with a TypeError.
+    """
+    from vllm.renderers.online_renderer import OnlineRenderer
+
+    from nemo_rl.models.generation.vllm import chat_server
+
+    ours = inspect.signature(getattr(chat_server, renderer).preprocess_chat)
+    vllms = inspect.signature(OnlineRenderer.preprocess_chat)
+    assert set(vllms.parameters) <= set(ours.parameters)

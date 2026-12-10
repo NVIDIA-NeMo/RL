@@ -431,6 +431,8 @@ class NeMoRLOpenAIServingMixin:
     # OnlineRenderer.preprocess_chat (tool_parser/reasoning_parser were
     # folded into a single `parser`), so this override now applies via
     # the renderer subclass.
+    # vLLM 0.35 passes ``tok_params`` (None unless the caller built one);
+    # forwarding it lets vLLM build it after the budget change below.
     async def preprocess_chat(
         self,
         request,
@@ -442,6 +444,7 @@ class NeMoRLOpenAIServingMixin:
         parser=None,
         *,
         skip_mm_cache: bool = False,
+        tok_params=None,
     ):
         host = self._host
         admission = host._capture_admission(request)
@@ -460,6 +463,7 @@ class NeMoRLOpenAIServingMixin:
                 tool_dicts=tool_dicts,
                 parser=parser,
                 skip_mm_cache=skip_mm_cache,
+                tok_params=tok_params,
             ),
             admission=admission,
         )
@@ -562,6 +566,7 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
         parser=None,
         *,
         skip_mm_cache: bool = False,
+        tok_params=None,
     ):
         rendered = await self._render_chat_call(
             request,
@@ -573,6 +578,7 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
                 tool_dicts=tool_dicts,
                 parser=parser,
                 skip_mm_cache=True,
+                tok_params=tok_params,
             ),
             admission=request._frontend_admission,
         )
