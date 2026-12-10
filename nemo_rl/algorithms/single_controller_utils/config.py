@@ -98,7 +98,6 @@ from nemo_rl.experience.rollout_recovery import (
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
-    parse_nvfp4_pertoken_rollout,
     resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
@@ -1694,33 +1693,20 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "grpo.length_penalty."
         )
 
-    # Rejected here rather than at the first advantage call, which is a whole
-    # round of rollouts and logprobs later: gdpo needs one reward column per
-    # component and SC's payload writes a single total_reward, with
-    # AdvantageConfig.repeated_batch_fields never populated.
+    # Rejected at setup: the advantage stage never fetches the reward/<name>
+    # columns, and the first advantage call is a full round of rollouts later.
     if algo_cfg.adv_estimator.name == "gdpo":
         raise NotImplementedError(
             "adv_estimator 'gdpo' is not supported on the SingleController "
-            "path. It needs per-component reward columns (reward/<name>), and "
-            "the SC payload writes only total_reward, so the first advantage "
-            "call would raise 'GDPO requires multiple reward components' after "
-            "the run had already paid for a full step of rollouts. Set "
-            "adv_estimator.name to 'grpo'."
+            "path. The advantage stage does not fetch the per-component reward "
+            "columns (reward/<name>), so the first advantage call would raise "
+            "'GDPO requires multiple reward components' after the run had "
+            "already paid for a full step of rollouts. Set adv_estimator.name "
+            "to 'grpo'."
         )
 
     async_config = master_config.async_rl
     generation_config = master_config.policy["generation"]
-    if (
-        generation_config["backend"] == "vllm"
-        and parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_config))
-        is not None
-    ):
-        raise ValueError(
-            "SingleController does not support generation.nvfp4_pertoken_rollout: "
-            "the mode requires colocated vLLM rollout, while SingleController "
-            "requires non-colocated vLLM rollout. Disable nvfp4_pertoken_rollout "
-            "or use the supported GRPO entry point examples/run_grpo.py."
-        )
     if generation_config["colocated"]["enabled"]:
         if generation_config["backend"] != "megatron":
             raise ValueError(
