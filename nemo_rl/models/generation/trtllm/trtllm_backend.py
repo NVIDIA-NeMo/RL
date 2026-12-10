@@ -101,11 +101,8 @@ class NcclExtension(WorkerExtension):
     _reload_batch_bytes: int = 2 << 30
     # Receive streams across PP stages.
     _refit_num_streams: int = 2
-    # GLM-5.3-Flash (glm5_next): per-owner staging for non-expert weights so
-    # fused projections split across broadcast buckets reload together.
-    _glm5_next_staged: Optional[dict[Any, dict[str, torch.Tensor]]] = None
-    _glm5_next_seen: Optional[dict[Any, int]] = None
-    _glm5_next_owner_counts: Optional[dict[Any, int]] = None
+    # Cached Glm5NextForCausalLM submodule (False once checked and absent).
+    _glm5_next_lm: Any = None
     _GLM5_NEXT_LAYER_RE = re.compile(r"^model\.(?:language_model\.)?layers\.(\d+)\.")
     _GLM5_NEXT_EXPERT_PROJ_TO_MOE = {
         "gate_proj": "w1",
@@ -165,9 +162,6 @@ class NcclExtension(WorkerExtension):
         self.state_dict_info = state_dict_info
         model = self.engine.model_engine.model
         self._local_expert_lookup = None
-        self._glm5_next_owner_counts = None
-        if self._glm5_next_text_model() is not None:
-            self._glm5_next_prepare_plan(state_dict_info)
         if fp8_quantization.is_quantized_expert_refit(model.model_config.quant_config):
             fp8_quantization.validate_routed_experts(state_dict_info)
             _require_fp8_refit_hooks(self.engine.model_engine.model_loader)
@@ -223,8 +217,6 @@ class NcclExtension(WorkerExtension):
                 )
                 self._finish_refit(recompute_kv)
             except Exception:
-                self._glm5_next_staged = None
-                self._glm5_next_seen = None
                 self.engine.model_engine.model_loader.abort_update_weights()
                 raise
 
@@ -297,28 +289,7 @@ class NcclExtension(WorkerExtension):
                     "Likely stale state_dict_info (wrong shape/dtype for some key)."
                 )
 
-                if self._glm5_next_text_model() is not None:
-                    self._reload_bucket(list(weights.items()))
-                else:
-                    if fp8_quantization.is_quantized_expert_refit(
-                        model.model_config.quant_config
-                    ):
-                        weights = fp8_quantization.load_weights(
-                            weights.items(),
-                            is_mx=fp8_quantization.is_mxfp8_model(
-                                model.model_config.quant_config
-                            ),
-                            local_experts=self._local_expert_lookup,
-                        )
-                        # The mapper may retain split QKVZ/BA views across IPC chunks;
-                        # detach them before ACK lets the trainer reuse the buffer.
-                        weights = fp8_quantization.clone_mapper_staging_weights(weights)
-
-                    model_engine.model_loader.reload(
-                        model,
-                        weights,
-                        allow_partial_loading=True,
-                    )
+                self._reload_bucket(list(weights.items()), clone_mapper_staging=True)
                 torch.cuda.current_stream().synchronize()
 
                 # Drop views before ACK — trainer reuses the buffer on the
@@ -328,15 +299,12 @@ class NcclExtension(WorkerExtension):
                 buffer = None
                 self.zmq_socket.send(IPCProtocol.ACK.value.encode())
 
-            self._flush_glm5_next_staged()
             self.finalize_weight_update()
             self.finish_weight_update()
             gc.collect()
             torch.cuda.empty_cache()
             return True
         except Exception:
-            self._glm5_next_staged = None
-            self._glm5_next_seen = None
             model_engine.model_loader.abort_update_weights()
             raise
 
@@ -359,11 +327,10 @@ class NcclExtension(WorkerExtension):
         return get_device_uuid(self.device_id)
 
     # ------------------------------------------------------------------ #
-    #  Per-bucket reload shared by the collective and nccl_reshard paths
+    #  Per-bucket reload shared by collective, IPC-ZMQ, and nccl_reshard
     # ------------------------------------------------------------------ #
     def _finish_refit(self, recompute_kv: bool) -> None:
         """Finalize a refit inside control_action."""
-        self._flush_glm5_next_staged()
         self.finalize_weight_update()
         if recompute_kv:
             # Re-prefill in-flight requests under the new weights; this
@@ -371,13 +338,17 @@ class NcclExtension(WorkerExtension):
             self.engine.recompute_active_requests()
         self.finish_weight_update()
 
-    def _reload_bucket(self, weight_list) -> None:
+    def _reload_bucket(
+        self,
+        weight_list: list[tuple[str, torch.Tensor]],
+        *,
+        clone_mapper_staging: bool = False,
+    ) -> None:
         """Convert routed experts if the engine is FP8/MXFP8, then reload."""
         model_engine = self.engine.model_engine
         model = model_engine.model
         quant_config = model.model_config.quant_config
-        is_glm5_next = self._glm5_next_text_model() is not None
-        if is_glm5_next:
+        if self._glm5_next_text_model() is not None:
             weight_list = self._glm5_next_filter(weight_list)
             if not weight_list:
                 return
@@ -387,13 +358,12 @@ class NcclExtension(WorkerExtension):
                 is_mx=fp8_quantization.is_mxfp8_model(quant_config),
                 local_experts=self._local_expert_lookup,
             )
+            if clone_mapper_staging:
+                # The mapper may retain split QKVZ/BA views across IPC chunks;
+                # detach them before ACK lets the trainer reuse the buffer.
+                weights = fp8_quantization.clone_mapper_staging_weights(weights)
         else:
             weights = dict(weight_list)
-        if is_glm5_next:
-            self._glm5_next_reload_weights(
-                weights, raw_names=[n for n, _ in weight_list]
-            )
-            return
         model_engine.model_loader.reload(
             model,
             weights,
@@ -401,129 +371,47 @@ class NcclExtension(WorkerExtension):
         )
 
     # ------------------------------------------------------------------ #
-    #  GLM-5.3-Flash (glm5_next): filtering and per-owner non-expert reload
+    #  GLM-5.3-Flash (glm5_next): engine-side key filtering
     # ------------------------------------------------------------------ #
     def _glm5_next_text_model(self) -> Any:
         """Return the ``Glm5NextForCausalLM`` submodule on this engine, or None."""
-        model = self.engine.model_engine.model
-        cached = getattr(self, "_glm5_next_lm", None)
+        cached = self._glm5_next_lm
         if cached is not None:
             return cached if cached is not False else None
+        model = self.engine.model_engine.model
         found = None
         # Only inspect sys.modules: if this engine holds a Glm5NextForCausalLM,
         # its module is already loaded, avoiding heavy imports on other models.
         mod = sys.modules.get("tensorrt_llm._torch.models.modeling_glm5_next")
         glm5_cls = getattr(mod, "Glm5NextForCausalLM", None)
-        modules_fn = getattr(model, "modules", None)
-        if glm5_cls is not None and callable(modules_fn):
-            for module in modules_fn():
+        if glm5_cls is not None and callable(getattr(model, "modules", None)):
+            for module in model.modules():
                 if isinstance(module, glm5_cls):
                     found = module
                     break
         self._glm5_next_lm = found if found is not None else False
         return found
 
-    def _glm5_next_keeps_key(self, name: str) -> bool:
-        """Return whether this engine holds checkpoint tensor ``name``."""
-        if (
-            name.startswith("model.visual.")
-            and getattr(self.engine.model_engine.model, "mm_encoder", None) is None
-        ):
-            return False
-        lm = self._glm5_next_text_model()
-        num_layers = lm.schedule.num_layers + len(lm.mtp_layers)
-        match = self._GLM5_NEXT_LAYER_RE.match(name)
-        return match is None or int(match.group(1)) < num_layers
-
-    def _glm5_next_owner(self, name: str) -> Any:
-        """Map a non-expert GLM-5.3-Flash tensor name to its layer index or ``'global'``."""
-        match = self._GLM5_NEXT_LAYER_RE.match(name)
-        return int(match.group(1)) if match is not None else "global"
-
-    def _glm5_next_prepare_plan(self, names: Any) -> None:
-        """Count expected non-expert tensors per owner for per-owner flushing."""
-        counts: dict[Any, int] = {}
-        for name in names:
-            if ".mlp.experts." in name or not self._glm5_next_keeps_key(name):
-                continue
-            owner = self._glm5_next_owner(name)
-            counts[owner] = counts.get(owner, 0) + 1
-        self._glm5_next_owner_counts = counts
-
     def _glm5_next_filter(
         self, weight_list: list[tuple[str, torch.Tensor]]
     ) -> list[tuple[str, torch.Tensor]]:
         """Drop tensors the engine does not hold (vision when text-only, unconfigured MTP)."""
-        return [
-            (name, tensor)
-            for name, tensor in weight_list
-            if self._glm5_next_keeps_key(name)
-        ]
-
-    def _glm5_next_reload_weights(
-        self, weights: dict[str, torch.Tensor], *, raw_names: list[str]
-    ) -> None:
-        """Reload routed experts immediately and stage non-expert weights per owner."""
-        model_engine = self.engine.model_engine
-        model = model_engine.model
-        expert_weights: dict[str, torch.Tensor] = {}
-        staged = self._glm5_next_staged
-        seen = self._glm5_next_seen
-        if staged is None:
-            staged = self._glm5_next_staged = {}
-            seen = self._glm5_next_seen = {}
-        assert seen is not None
-
-        for name, tensor in weights.items():
-            if ".mlp.experts." in name:
-                expert_weights[name] = tensor
-            else:
-                owner = self._glm5_next_owner(name)
-                staged.setdefault(owner, {})[name] = tensor.detach().clone()
-
-        if expert_weights:
-            model_engine.model_loader.reload(
-                model,
-                expert_weights,
-                allow_partial_loading=True,
-            )
-
-        counts = self._glm5_next_owner_counts
-        if counts is None:
-            return
-        completed = []
-        for name in raw_names:
-            if ".mlp.experts." in name:
+        lm = self._glm5_next_text_model()
+        if lm is None:
+            return weight_list
+        drop_vision = (
+            getattr(self.engine.model_engine.model, "mm_encoder", None) is None
+        )
+        num_layers = lm.schedule.num_layers + len(lm.mtp_layers)
+        kept = []
+        for name, tensor in weight_list:
+            if drop_vision and name.startswith("model.visual."):
                 continue
-            owner = self._glm5_next_owner(name)
-            seen[owner] = seen.get(owner, 0) + 1
-            if owner in counts and seen[owner] == counts[owner]:
-                completed.append(owner)
-        for owner in completed:
-            owner_weights = staged.pop(owner, None)
-            if owner_weights:
-                model_engine.model_loader.reload(
-                    model,
-                    owner_weights,
-                    allow_partial_loading=True,
-                )
-
-    def _flush_glm5_next_staged(self) -> None:
-        """Flush any remaining staged GLM-5.3-Flash non-expert weights."""
-        staged, self._glm5_next_staged = self._glm5_next_staged, None
-        self._glm5_next_seen = None
-        if not staged:
-            return
-        model_engine = self.engine.model_engine
-        model = model_engine.model
-        for owner in sorted(staged, key=lambda k: (isinstance(k, str), k)):
-            owner_weights = staged[owner]
-            if owner_weights:
-                model_engine.model_loader.reload(
-                    model,
-                    owner_weights,
-                    allow_partial_loading=True,
-                )
+            match = self._GLM5_NEXT_LAYER_RE.match(name)
+            if match is not None and int(match.group(1)) >= num_layers:
+                continue
+            kept.append((name, tensor))
+        return kept
 
     # ------------------------------------------------------------------ #
     #  nccl_reshard (shard-to-shard) refit
@@ -615,9 +503,6 @@ class NcclExtension(WorkerExtension):
             name: (torch.Size(meta["shape"]), _STR_TO_DTYPE[meta["dtype"]])
             for name, meta in misc_meta.items()
         }
-        self._glm5_next_owner_counts = None
-        if self._glm5_next_text_model() is not None:
-            self._glm5_next_prepare_plan(self.misc_state_dict_info)
         if self.pp_comm_groups:
             self.hf_to_local_param_map = self._build_expert_local_param_map(
                 self.nccl_reshard_refit_info
@@ -803,31 +688,39 @@ class NcclExtension(WorkerExtension):
         that decoder only once ``load_weights`` has run.
         """
         owners = self._moe_weight_owners()
-        module = owners.get(prefix)
-        if module is not None:
-            return module
-        # GLM-5.3-Flash checkpoints name the text decoder model.language_model.layers.*,
-        # whereas the runtime decoder is nested as llm.model.layers.*.
-        original_prefix = prefix
+        # Try the wire prefix first (exact and dotted-suffix); only if that finds
+        # nothing, strip ``language_model.`` for VLM checkpoints whose text decoder
+        # is named ``model.language_model.layers.*`` while runtime nests ``llm.model.layers.*``.
+        candidates = [prefix]
         if prefix.startswith("model.language_model."):
-            prefix = "model." + prefix[len("model.language_model.") :]
-            module = owners.get(prefix)
+            candidates.append("model." + prefix.removeprefix("model.language_model."))
+        for candidate in candidates:
+            module = owners.get(candidate)
             if module is not None:
-                owners[original_prefix] = module
+                if candidate != prefix:
+                    owners[prefix] = module
                 return module
-        matches = [
-            owner for name, owner in owners.items() if name.endswith("." + prefix)
-        ]
-        if len(matches) != 1:
-            # Every queued weight is a routed expert: no single match means the
-            # owner names no longer line up with the weight names.
-            raise RuntimeError(
-                f"expected one TRT-LLM MoE weight owner for expert prefix "
-                f"{original_prefix!r}, found {len(matches)} (known owners: "
-                f"{sorted(owners)[:4]}...)"
-            )
-        owners[original_prefix] = matches[0]
-        return matches[0]
+            matches = [
+                owner
+                for name, owner in owners.items()
+                if name.endswith("." + candidate)
+            ]
+            if len(matches) == 1:
+                owners[prefix] = matches[0]
+                return matches[0]
+            if len(matches) > 1:
+                raise RuntimeError(
+                    f"expected one TRT-LLM MoE weight owner for expert prefix "
+                    f"{prefix!r}, found {len(matches)} (known owners: "
+                    f"{sorted(owners)[:4]}...)"
+                )
+        # Every queued weight is a routed expert: no single match means the
+        # owner names no longer line up with the weight names.
+        raise RuntimeError(
+            f"expected one TRT-LLM MoE weight owner for expert prefix "
+            f"{prefix!r}, found 0 (known owners: "
+            f"{sorted(owners)[:4]}...)"
+        )
 
     def _load_expert_weights_direct(self, weights: dict) -> dict:
         """Replay the loader's per-module MoE branch for the queued stacks.
@@ -841,8 +734,11 @@ class NcclExtension(WorkerExtension):
         it is skipped. It skips the
         ``params_map`` rename, ``should_skip_module``,
         ``does_require_special_handling`` and ``mark_consumed`` steps, which do
-        not apply to routed-expert stacks; re-check this copy on every TRT-LLM
-        bump.
+        not apply to routed-expert stacks; for ``Glm5NextForCausalLM`` (whose
+        ``Glm5NextHfWeightMapper`` leaves ``gate_proj``/``up_proj``/``down_proj``
+        unrenamed and relies on ``_fill_module``), it applies the same
+        ``w1``/``w3``/``w2`` rename before ``module.load_weights``. Re-check
+        this copy on every TRT-LLM bump.
 
         Returns the weights that no MoE module claimed: only entries the mapper
         filtered out of every owner's prefix (loaded by the generic loader
@@ -996,8 +892,6 @@ class NcclExtension(WorkerExtension):
             except Exception:
                 # Drop converted stacks of the failed refit; never reload them later.
                 self._pending_bulk_reload = None
-                self._glm5_next_staged = None
-                self._glm5_next_seen = None
                 self.engine.model_engine.model_loader.abort_update_weights()
                 raise
         return True

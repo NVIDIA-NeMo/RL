@@ -15,6 +15,7 @@
 # trtllm_backend imports tensorrt_llm eagerly, so import it only inside tests.
 
 import contextlib
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -397,15 +398,33 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
     assert all(sent[name] is incoming[name] for name in kept)
 
 
-def test_glm5_next_filter_drops_vision_and_unconfigured_mtp_layers():
+def test_glm5_next_filter_drops_vision_and_unconfigured_mtp_layers(monkeypatch):
     from nemo_rl.models.generation.trtllm import trtllm_backend as backend
+    from nemo_rl.models.policy.utils import IPCProtocol
 
-    extension, _, model, _, _ = _extension(backend)
+    extension, model_loader, _ = _ipc_extension(backend)
+    model = extension.engine.model_engine.model
+    model.model_config = SimpleNamespace(quant_config=None)
     model.mm_encoder = None
-    extension._glm5_next_lm = SimpleNamespace(
-        schedule=SimpleNamespace(num_layers=45),
-        mtp_layers=[],
+    # Non-glm5 models return None without importing modeling_glm5_next.
+    assert extension._glm5_next_text_model() is None
+
+    # Exercise sys.modules detection path with a fake Glm5NextForCausalLM submodule.
+    class _FakeGlm5Next:
+        def __init__(self):
+            self.schedule = SimpleNamespace(num_layers=45)
+            self.mtp_layers = []
+
+    fake_lm = _FakeGlm5Next()
+    extension._glm5_next_lm = None
+    model.modules.return_value = [model, fake_lm]
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.models.modeling_glm5_next",
+        SimpleNamespace(Glm5NextForCausalLM=_FakeGlm5Next),
     )
+    assert extension._glm5_next_text_model() is fake_lm
+
     t = torch.zeros(1)
     weights = [
         ("model.visual.patch_embed.weight", t),
@@ -421,106 +440,26 @@ def test_glm5_next_filter_drops_vision_and_unconfigured_mtp_layers():
         "lm_head.weight",
     ]
 
-    # When mm_encoder is present (multimodal engine), vision weights are preserved.
-    extension.engine.model_engine.model.mm_encoder = object()
+    # Multimodal engines preserve vision weights; configured MTP layers are kept.
+    model.mm_encoder = object()
+    fake_lm.mtp_layers = [object()]
     kept_vlm = [name for name, _ in extension._glm5_next_filter(weights)]
     assert "model.visual.patch_embed.weight" in kept_vlm
-    assert "model.language_model.layers.45.mlp.gate.weight" not in kept_vlm
+    assert "model.language_model.layers.45.mlp.gate.weight" in kept_vlm
 
-
-def test_glm5_next_stages_non_expert_owners_across_buckets(monkeypatch):
-    """Fused projections split across broadcast buckets reload together per owner."""
-    from nemo_rl.models.generation.trtllm import trtllm_backend as backend
-
-    extension, _, model, model_loader, _ = _extension(backend)
+    # IPC-ZMQ chunk containing only filtered-out vision keys skips reload but still ACKs.
     model.mm_encoder = None
-    extension._glm5_next_lm = SimpleNamespace(
-        schedule=SimpleNamespace(num_layers=2),
-        mtp_layers=[],
-    )
-    t = torch.ones(2, 2)
-    state_dict_info = {
-        "model.language_model.layers.0.mlp.gate_proj.weight": (t.shape, t.dtype),
-        "model.language_model.layers.0.mlp.up_proj.weight": (t.shape, t.dtype),
-        "model.language_model.layers.1.mlp.experts.0.gate_proj.weight": (
-            t.shape,
-            t.dtype,
-        ),
-        "lm_head.weight": (t.shape, t.dtype),
-        "model.visual.patch_embed.weight": (t.shape, t.dtype),
-    }
-    extension.prepare_refit_info(state_dict_info)
-    extension.model_update_group = object()
-
-    # Split layer 0's gate_proj and up_proj across two buckets.
-    buckets = [
-        [
-            ("model.language_model.layers.0.mlp.gate_proj.weight", t),
-            ("model.language_model.layers.1.mlp.experts.0.gate_proj.weight", t),
-            ("model.visual.patch_embed.weight", t),
-        ],
-        [
-            ("model.language_model.layers.0.mlp.up_proj.weight", t),
-            ("lm_head.weight", t),
-        ],
+    vis_key = "model.visual.patch_embed.weight"
+    extension.state_dict_info = {vis_key: (torch.Size([2]), torch.float32)}
+    buffer = torch.zeros(512, dtype=torch.uint8)
+    extension.zmq_socket.recv_pyobj.side_effect = [
+        ("ipc_handle", [vis_key], 512),
+        IPCProtocol.COMPLETE,
     ]
+    monkeypatch.setattr(backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: buffer)
+    monkeypatch.setattr(backend.torch.cuda, "current_stream", lambda: MagicMock())
+    monkeypatch.setattr(backend.torch.cuda, "empty_cache", lambda: None)
 
-    def packed_consumer(*, post_unpack_func, **_):
-        for bucket in buckets:
-            post_unpack_func(bucket)
-
-    monkeypatch.setattr(backend, "packed_broadcast_consumer", packed_consumer)
-    assert extension.update_weights_from_collective() is True
-
-    reloaded_key_sets = [
-        set(c.args[1].keys()) for c in model_loader.reload.call_args_list
-    ]
-    assert reloaded_key_sets == [
-        {"model.language_model.layers.1.mlp.experts.0.gate_proj.weight"},
-        {
-            "model.language_model.layers.0.mlp.gate_proj.weight",
-            "model.language_model.layers.0.mlp.up_proj.weight",
-        },
-        {"lm_head.weight"},
-    ]
-    assert extension._glm5_next_staged is None
-
-
-def test_moe_weight_owner_and_direct_load_remap_glm5_experts():
-    from nemo_rl.models.generation.trtllm import trtllm_backend as backend
-
-    extension, _, _, model_loader, _ = _extension(backend)
-    extension._glm5_next_lm = SimpleNamespace(
-        schedule=SimpleNamespace(num_layers=4),
-        mtp_layers=[],
-    )
-    owner = MagicMock()
-    extension._moe_weight_owner_map = {"llm.model.layers.3.mlp.experts": owner}
-    assert (
-        extension._moe_weight_owner("model.language_model.layers.3.mlp.experts")
-        is owner
-    )
-
-    def _filter_weights(prefix, weights):
-        pfx = prefix + "."
-        return {k[len(pfx) :]: v for k, v in weights.items() if k.startswith(pfx)}
-
-    mapper = SimpleNamespace(
-        preprocess_weights=lambda w: None,
-        filter_weights=_filter_weights,
-        is_special_instance_module=lambda _m: False,
-    )
-    model_loader.weight_mapper = mapper
-    t = torch.zeros(2, 2)
-    leftover = extension._load_expert_weights_direct(
-        {
-            "model.language_model.layers.3.mlp.experts.0.gate_proj.weight": t,
-            "model.language_model.layers.3.mlp.experts.0.up_proj.weight": t,
-            "model.language_model.layers.3.mlp.experts.0.down_proj.weight": t,
-        }
-    )
-    assert leftover == {}
-    owner.load_weights.assert_called_once_with(
-        weights=[{"0.w1.weight": t, "0.w3.weight": t, "0.w2.weight": t}],
-        allow_partial_loading=True,
-    )
+    assert extension.update_weights_via_ipc_zmq() is True
+    model_loader.reload.assert_not_called()
+    assert extension.zmq_socket.send.call_count == 2

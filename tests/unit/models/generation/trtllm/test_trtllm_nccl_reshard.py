@@ -399,10 +399,21 @@ def test_moe_weight_owner_matches_prefixes_under_a_vlm_wrapper(monkeypatch):
         weight_owner, "is_moe_weight_owner", lambda module: module in owners
     )
     assert ext._moe_weight_owner("model.layers.0.mlp.experts") is layer0
+    assert ext._moe_weight_owner("model.language_model.layers.0.mlp.experts") is layer0
     assert ext._moe_weight_owner("model.layers.1.mlp.experts") is layer1
     assert ext._moe_weight_owner("mtp.layers.0.mlp.experts") is mtp0
     with pytest.raises(RuntimeError, match="found 0"):
         ext._moe_weight_owner("model.layers.2.mlp.experts")
+
+    # Prefer direct dotted-suffix match over stripping language_model. when present.
+    lm_owner = SimpleNamespace()
+    ext._moe_weight_owner_map = {
+        "llm.model.language_model.layers.0.mlp.experts": lm_owner,
+        "llm.model.layers.0.mlp.experts": layer0,
+    }
+    assert (
+        ext._moe_weight_owner("model.language_model.layers.0.mlp.experts") is lm_owner
+    )
 
     # Two owners ending in the same prefix are ambiguous: fail, never guess.
     ext._moe_weight_owner_map = {
@@ -411,6 +422,46 @@ def test_moe_weight_owner_matches_prefixes_under_a_vlm_wrapper(monkeypatch):
     }
     with pytest.raises(RuntimeError, match="found 2"):
         ext._moe_weight_owner("model.layers.0.mlp.experts")
+
+
+def test_direct_expert_load_remaps_glm5_next_projections():
+    """Glm5Next direct expert load maps gate/up/down_proj (and scales) to w1/w3/w2."""
+    ext, model_loader = _extension(rank=0, local_ids_by_layer={})
+    owner = MagicMock()
+    ext._moe_weight_owner_map = {"llm.model.layers.3.mlp.experts": owner}
+    ext._glm5_next_lm = SimpleNamespace(
+        schedule=SimpleNamespace(num_layers=4),
+        mtp_layers=[],
+    )
+    model_loader.weight_mapper = SimpleNamespace(
+        preprocess_weights=lambda w: None,
+        filter_weights=lambda pfx, w: {
+            k[len(pfx) + 1 :]: v for k, v in w.items() if k.startswith(pfx + ".")
+        },
+        is_special_instance_module=lambda _m: False,
+    )
+    t = torch.zeros(2, 2)
+    s = torch.ones(1, 1)
+    leftover = ext._load_expert_weights_direct(
+        {
+            "model.language_model.layers.3.mlp.experts.0.gate_proj.weight": t,
+            "model.language_model.layers.3.mlp.experts.0.gate_proj.weight_scale_inv": s,
+            "model.language_model.layers.3.mlp.experts.0.up_proj.weight": t,
+            "model.language_model.layers.3.mlp.experts.0.down_proj.weight": t,
+        }
+    )
+    assert leftover == {}
+    owner.load_weights.assert_called_once_with(
+        weights=[
+            {
+                "0.w1.weight": t,
+                "0.w1.weight_scale_inv": s,
+                "0.w3.weight": t,
+                "0.w2.weight": t,
+            }
+        ],
+        allow_partial_loading=True,
+    )
 
 
 @pytest.mark.parametrize(
