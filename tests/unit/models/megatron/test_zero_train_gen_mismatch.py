@@ -624,15 +624,31 @@ def test_enable_batch_invariant_kernels_passes_the_recipe_settings(monkeypatch):
     monkeypatch.setattr(
         zgm, "_enable_mcore_deterministic_tuning", lambda: tuned.append(True)
     )
+    torch_swiglu: list[bool] = []
+    monkeypatch.setattr(zgm, "_use_torch_swiglu", lambda: torch_swiglu.append(True))
 
     zgm.enable_batch_invariant_kernels(_policy_config())
 
     assert shimmed == [True]
     assert tuned == [True]
+    assert torch_swiglu == [True]
     assert calls == [
         ("assert_te", (), {}),
         ("enable", (), {"backend": "te_native", "collective": "ordered"}),
     ]
+
+
+@pytest.mark.parametrize("has_triton_path", [True, False])
+def test_swiglu_leaves_the_triton_path(monkeypatch, has_triton_path):
+    fused_bias_swiglu = types.ModuleType("megatron.core.fusions.fused_bias_swiglu")
+    if has_triton_path:
+        fused_bias_swiglu.HAVE_TRITON = True  # type: ignore[attr-defined]
+    _install_fake_module(monkeypatch, fused_bias_swiglu.__name__, fused_bias_swiglu)
+
+    zgm._use_torch_swiglu()
+
+    assert getattr(fused_bias_swiglu, "HAVE_TRITON", False) is False
+    assert hasattr(fused_bias_swiglu, "HAVE_TRITON") == has_triton_path
 
 
 def _fake_tuning(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:

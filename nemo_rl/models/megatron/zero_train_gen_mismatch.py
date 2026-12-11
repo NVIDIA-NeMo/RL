@@ -418,6 +418,22 @@ def _use_full_vocab_log_softmax() -> None:
             setattr(model_utils, name, shim_cls(current))
 
 
+def _use_torch_swiglu() -> None:
+    """Keep Megatron-Core's bias-free SwiGLU on its torch path in batch-invariant mode.
+
+    Megatron-Core sends bias-free SwiGLU through Triton kernels whenever Triton is
+    installed, in batch-invariant mode too. They round differently from the
+    activation inside generation's fused MoE kernels, so MoE expert outputs, and
+    the train/generation KL of SwiGLU MoE models, stop matching bitwise. The torch
+    path matches generation. Older Megatron-Core has no Triton path and no flag.
+    """
+    # Deferred: Megatron-Core exists only in worker venvs.
+    from megatron.core.fusions import fused_bias_swiglu
+
+    if hasattr(fused_bias_swiglu, "HAVE_TRITON"):
+        fused_bias_swiglu.HAVE_TRITON = False
+
+
 def _enable_mcore_deterministic_tuning() -> None:
     """Pin Megatron-Core's Triton kernel configs when MAMBA_DETERMINISTIC=1 is set.
 
@@ -440,7 +456,7 @@ def _enable_mcore_deterministic_tuning() -> None:
 
 
 def enable_batch_invariant_kernels(config: PolicyConfig) -> None:
-    """Pin TE FA support and call MCore ``enable_batch_invariant_mode``."""
+    """Pin TE FA support, call MCore ``enable_batch_invariant_mode``, and keep SwiGLU on torch."""
     megatron_cfg = config["megatron_cfg"]
     collective = megatron_cfg["batch_invariant_collective"]
 
@@ -458,6 +474,7 @@ def enable_batch_invariant_kernels(config: PolicyConfig) -> None:
     )
     _enable_mcore_deterministic_tuning()
     _use_full_vocab_log_softmax()
+    _use_torch_swiglu()
     print(
         "[zero_train_gen_mismatch] batch-invariant kernels enabled: "
         f"backend={megatron_cfg['batch_invariant_backend']} "
