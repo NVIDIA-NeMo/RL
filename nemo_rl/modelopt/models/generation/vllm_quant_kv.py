@@ -128,19 +128,7 @@ def _sync_refit_status(
     return changed
 
 
-@contextmanager
-def refit_kv_scales(
-    model_runner: Any,
-    state_dict_info: Mapping[str, Any],
-    kv_format: str,
-    *,
-    on_scales_changed: Callable[[], None],
-) -> Iterator[None]:
-    """Validate native attention scales and notify when graphs need recapture.
-
-    vLLM owns scale storage and copy-back. The caller schedules recapture
-    with both weights and KV awake after the complete native reload.
-    """
+def _attention_layers(model_runner: Any) -> tuple[torch.nn.Module, dict[str, Any]]:
     model = model_runner.model
     if hasattr(model, "unwrap"):
         model = model.unwrap()
@@ -149,33 +137,56 @@ def refit_kv_scales(
         for name, layer in model.named_modules()
         if isinstance(layer, Attention)
     }
+    return model, layers
+
+
+def validate_kv_refit_plan(
+    model_runner: Any, state_dict_info: Mapping[str, Any], kv_format: str
+) -> None:
+    """Reject a KV refit plan at setup, before any transfer can wait on it.
+
+    Every standard attention layer needs Q/K/V scales: vLLM's KV-cache dtype
+    is global, so a layer without them would read vLLM's default scales.
+    """
+    model, layers = _attention_layers(model_runner)
+    if any(isinstance(layer, MLAAttention) for layer in model.modules()):
+        raise NotImplementedError("ModelOpt KV refit does not support MLA attention")
+    dtype_prefix = "fp8" if kv_format == "FP8" else "nvfp4"
+    if any(
+        not layer.kv_cache_dtype.startswith(dtype_prefix) for layer in layers.values()
+    ):
+        raise ValueError(
+            "Native KV-cache dtype does not match the policy's ModelOpt metadata"
+        )
+    mapper = model_runner.vllm_config.quant_config.get_cache_scale_mapper()
+    if (hf_mapper := getattr(model, "hf_to_vllm_mapper", None)) is not None:
+        mapper = hf_mapper | mapper
+    mapped_names = set(mapper.apply_list(list(state_dict_info)))
+    required = {f"{name}.{axis}_scale" for name in layers for axis in ("q", "k", "v")}
+    if missing := required - mapped_names:
+        raise ValueError(
+            "ModelOpt KV refit is missing attention scales; every standard "
+            f"attention layer needs K/V quantizers: {sorted(missing)}"
+        )
+
+
+@contextmanager
+def refit_kv_scales(
+    model_runner: Any,
+    *,
+    on_scales_changed: Callable[[], None],
+) -> Iterator[None]:
+    """Check native attention scales after a refit and notify when they change.
+
+    ``validate_kv_refit_plan`` checks the plan at setup. vLLM owns scale
+    storage and copy-back. The caller schedules recapture with both weights
+    and KV awake after the complete native reload.
+    """
+    _, layers = _attention_layers(model_runner)
     error = None
     original_pointers: list[int] = []
     before = torch.empty(0)
     try:
-        if any(isinstance(layer, MLAAttention) for layer in model.modules()):
-            raise NotImplementedError(
-                "ModelOpt KV refit does not support MLA attention"
-            )
-        dtype_prefix = "fp8" if kv_format == "FP8" else "nvfp4"
-        if any(
-            not layer.kv_cache_dtype.startswith(dtype_prefix)
-            for layer in layers.values()
-        ):
-            raise ValueError(
-                "Native KV-cache dtype does not match the policy's ModelOpt metadata"
-            )
-        mapper = model_runner.vllm_config.quant_config.get_cache_scale_mapper()
-        if (hf_mapper := getattr(model, "hf_to_vllm_mapper", None)) is not None:
-            mapper = hf_mapper | mapper
-        mapped_names = set(mapper.apply_list(list(state_dict_info)))
-        required = {
-            f"{name}.{axis}_scale" for name in layers for axis in ("q", "k", "v")
-        }
-        if missing := required - mapped_names:
-            raise ValueError(
-                f"ModelOpt KV refit is missing attention scales: {sorted(missing)}"
-            )
         buffers = [
             getattr(layer, f"_{axis}_scale")
             for layer in layers.values()

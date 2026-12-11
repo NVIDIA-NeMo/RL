@@ -329,7 +329,12 @@ def _preserve_moe_reload_scales(model: torch.nn.Module) -> None:
 
 
 class RealQuantWorker(NixlVllmWorker):
-    """vLLM worker with graph-safe native ModelOpt MoE reloads."""
+    """vLLM worker for native ModelOpt real-quant refits.
+
+    Keeps ModelOpt MoE scale storage graph-safe across native reloads, and
+    recaptures CUDA graphs after a refit changes attention scales, deferring
+    the recapture until the KV cache is awake.
+    """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # Each real-quant worker process owns its native loader registry.

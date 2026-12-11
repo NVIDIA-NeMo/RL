@@ -678,6 +678,29 @@ def test_kv_graph_recapture_waits_for_cache_wakeup(monkeypatch) -> None:
     assert captures == [worker.model_runner]
 
 
+@pytest.mark.vllm
+def test_failed_kv_graph_recapture_keeps_the_worker_unusable(monkeypatch) -> None:
+    from nemo_rl.modelopt.models.generation import vllm_quant_kv, vllm_quant_patch
+    from nemo_rl.models.generation.vllm.vllm_backend import NixlVllmWorker
+
+    worker = object.__new__(vllm_quant_patch.RealQuantWorker)
+    worker.model_runner = object()
+    worker._nrl_kv_cache_awake = False
+    worker._nrl_kv_graphs_need_recapture = True
+    failure = RuntimeError("capture failed")
+
+    def recapture_kv_graphs(runner: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(NixlVllmWorker, "wake_up", lambda self, tags: None)
+    monkeypatch.setattr(vllm_quant_kv, "recapture_kv_graphs", recapture_kv_graphs)
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        worker.wake_up(tags=["kv_cache"])
+    assert worker._nrl_kv_graphs_need_recapture
+    assert worker._nrl_layerwise_reload_failure is failure
+
+
 def test_configure_quant_engine_kwargs_for_real_quant(monkeypatch):
     worker_mod = pytest.importorskip(
         "nemo_rl.modelopt.models.generation.vllm_quant_worker"
@@ -1015,6 +1038,7 @@ def test_modelopt_refit_info_routes_legacy_fp8_config(
     base_backend = _base_vllm_backend()
     extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
     extension._is_real_quant_model = lambda: real_quant
+    extension._modelopt_kv_cache_format = lambda: None
     state_dict_info: dict[str, object] = {"decoder.weight": ([1], torch.float32)}
     serialized_fp8_config: dict[str, object] = {"is_mx": True}
     expected_names = ["decoder.weight"]
@@ -1038,6 +1062,39 @@ def test_modelopt_refit_info_routes_legacy_fp8_config(
 
     assert calls == [(state_dict_info, None if real_quant else serialized_fp8_config)]
     assert result is (None if real_quant else expected_names)
+
+
+def test_kv_refit_plan_is_validated_before_refit_state_is_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _import_vllm_quant_backend(monkeypatch)
+    base_backend = _base_vllm_backend()
+    failure = ValueError("ModelOpt KV refit is missing attention scales")
+    validated = []
+
+    def validate_kv_refit_plan(
+        model_runner: object, state_dict_info: dict[str, object], kv_format: str
+    ) -> None:
+        validated.append((model_runner, state_dict_info, kv_format))
+        raise failure
+
+    kv_module = types.ModuleType("nemo_rl.modelopt.models.generation.vllm_quant_kv")
+    kv_module.validate_kv_refit_plan = validate_kv_refit_plan
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    monkeypatch.setattr(
+        base_backend.VllmInternalWorkerExtension,
+        "prepare_refit_info",
+        lambda *_args: pytest.fail("an invalid plan must not store refit state"),
+    )
+    extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
+    extension._is_real_quant_model = lambda: True
+    extension._modelopt_kv_cache_format = lambda: "NVFP4"
+    extension.model_runner = object()
+    info: dict[str, object] = {"model.layers.0.self_attn.k_scale": ((), torch.float32)}
+
+    with pytest.raises(ValueError, match="missing attention scales"):
+        extension.prepare_refit_info(info)
+    assert validated == [(extension.model_runner, info, "NVFP4")]
 
 
 @pytest.mark.parametrize("quantization", ["modelopt_mxfp8", "modelopt_fp4", None])
@@ -1299,17 +1356,13 @@ def test_real_quant_kv_refit_wraps_transport_and_marks_failure(
 ) -> None:
     backend = _import_vllm_quant_backend(monkeypatch)
     failure = RuntimeError("kv scale validation failed")
-    formats: list[str] = []
+    entered: list[bool] = []
 
     @contextmanager
     def refit_kv_scales(
-        model_runner: object,
-        state_dict_info: dict[str, object],
-        kv_format: str,
-        *,
-        on_scales_changed: Callable[[], None],
+        model_runner: object, *, on_scales_changed: Callable[[], None]
     ) -> Iterator[None]:
-        formats.append(kv_format)
+        entered.append(True)
         yield
         raise failure
 
@@ -1326,12 +1379,11 @@ def test_real_quant_kv_refit_wraps_transport_and_marks_failure(
     )
     extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
     extension.model_runner = object()
-    extension.state_dict_info = {}
     extension._on_kv_scales_changed = lambda: None
 
     with pytest.raises(RuntimeError, match="kv scale validation failed"):
         getattr(extension, method)(*args)
-    assert formats == ["FP8"]
+    assert entered == [True]
     assert extension._nrl_layerwise_reload_failure is failure
 
 
