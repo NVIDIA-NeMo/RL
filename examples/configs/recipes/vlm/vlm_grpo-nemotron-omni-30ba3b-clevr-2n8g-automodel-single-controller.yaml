@@ -1,14 +1,12 @@
 defaults: ./vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml
 cluster:
   num_nodes: 2
-  gpus_per_node: 8
 grpo:
   num_prompts_per_step: 16
   num_generations_per_prompt: 8
   max_num_steps: 100
   val_period: 0
   val_at_start: false
-  val_at_end: false
   async_grpo: null
 policy:
   train_global_batch_size: 128
@@ -23,9 +21,7 @@ policy:
       tensor_parallel_size: 4
       async_engine: true
 checkpointing:
-  enabled: true
   metric_name: null
-  save_period: 10
   keep_top_k: 1
   save_data_plane: true
   checkpoint_dir: results/nemotron-omni-clevr-automodel-sc

@@ -409,6 +409,11 @@ def batched_message_log_to_flat_message(
         input_lengths.append(seq_len)
     input_lengths_tensor = torch.tensor(input_lengths, dtype=torch.int32)
 
+    preserve_image_segments = any(
+        isinstance(pixels := seq.get("pixel_values"), PackedTensor)
+        and pixels.preprocess_mode == "patchify"
+        for seq in sequenced_lists
+    )
     # Process each key
     result = BatchedDataDict()
     for key in all_keys:
@@ -427,7 +432,11 @@ def batched_message_log_to_flat_message(
                 )
                 for value in values
             ]
-            result[key] = PackedTensor.flattened_concat(aligned_values)
+            result[key] = PackedTensor.flattened_concat(
+                aligned_values,
+                preserve_segments=preserve_image_segments
+                and key in ("imgs_sizes", "num_frames"),
+            )
             continue
         if not values or not isinstance(values[0], Tensor):
             result[key] = values

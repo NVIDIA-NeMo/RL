@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import ray.cloudpickle as cloudpickle
@@ -23,6 +24,7 @@ from nemo_rl.data.multimodal_utils import (
     PER_TOKEN_MULTIMODAL_FIELDS,
     PackedTensor,
     encode_multimodal_for_wire,
+    extract_multimodal_model_inputs,
     get_preprocess,
     multimodal_row_tags,
     reassemble_packed_multimodal,
@@ -663,27 +665,48 @@ def test_patchify_survives_flattened_concat():
     )
 
 
-def test_omni_pixels_survive_grouping_and_wire_for_both_trainers():
-    # Two images in the first conversation and one in the second.
-    images = torch.arange(3 * 3 * 32 * 48).reshape(3, 3, 32, 48)
-    rows = [
-        PackedTensor(
-            segments,
-            dim_to_pack=0,
-            preprocess_mode="patchify",
-            preprocess_kwargs={"patch_dim": 16},
-        )
-        for segments in ([images[:1], images[1:2]], [images[2:]])
-    ]
-    grouped = PackedTensor.flattened_concat(rows)
-    tags = multimodal_row_tags({"pixel_values": grouped}, len(rows))
-    fields = {"pixel_values": encode_multimodal_for_wire("pixel_values", grouped)}
-    reassemble_packed_multimodal(fields, tags)
-    restored = fields["pixel_values"]
+@pytest.mark.parametrize("same_turn", [False, True])
+def test_omni_pixels_survive_grouping_and_wire_for_both_trainers(same_turn):
+    processor = type("NemotronH_Nano_Omni_Reasoning_V3Processor", (), {})()
+    processor.model_input_names = ["pixel_values"]
+    processor.tokenizer = SimpleNamespace(model_input_names=["input_ids"])
+    images = [torch.arange(3 * h * 32).reshape(1, 3, h, 32) for h in (16, 32)]
 
-    assert restored.logical_segment_counts_by_row() == [2, 1]
-    assert torch.equal(restored.as_tensor(mode="pad_to_max_shape"), images)
-    assert torch.equal(restored.as_tensor(), PackedTensor.concat(rows).as_tensor())
+    def turn(tiles):
+        model_inputs = extract_multimodal_model_inputs(
+            processor,
+            {
+                "input_ids": torch.tensor([[1]]),
+                "pixel_values": tiles if len(tiles) > 1 else tiles[0],
+                "imgs_sizes": torch.tensor([t.shape[-2:] for t in tiles]),
+            },
+        )
+        return {"role": "user", "token_ids": torch.tensor([1]), **model_inputs}
+
+    turns = [turn(images)] if same_turn else [turn([tile]) for tile in images]
+    grouped, _ = batched_message_log_to_flat_message(
+        [turns, [turn(images[:1])]], pad_value_dict={"token_ids": 0}
+    )
+    media = grouped.get_multimodal_dict(as_tensors=False)
+    fields = {k: encode_multimodal_for_wire(k, v) for k, v in media.items()}
+    reassemble_packed_multimodal(fields, multimodal_row_tags(media, 2))
+    batch = BatchedDataDict(fields)
+    result = batch.get_multimodal_dict(
+        as_tensors=True, pixel_preprocess_mode="pad_to_max_shape"
+    )
+    padded = torch.nn.functional.pad(images[0], (0, 0, 0, 16))
+    assert torch.equal(result["pixel_values"], torch.cat([padded, images[1], padded]))
+    assert result["imgs_sizes"].tolist() == [[16, 32], [32, 32], [16, 32]]
+    assert result["num_frames"].tolist() == [1, 1, 1]
+    patches = PackedTensor(
+        images + images[:1],
+        0,
+        preprocess_mode="patchify",
+        preprocess_kwargs={"patch_dim": 16},
+    )
+    assert torch.equal(
+        batch.get_multimodal_dict(as_tensors=True)["pixel_values"], patches.as_tensor()
+    )
 
 
 def test_patchify_rejects_indivisible_image_size():
