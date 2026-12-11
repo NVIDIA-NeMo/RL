@@ -3223,6 +3223,29 @@ def _make_capture_manager(
 
 
 class TestGenerateForFinalizationFlow:
+    @pytest.mark.parametrize(
+        ("extra_env_info", "expected"),
+        [
+            ({"task_source": "ifbench", "agent_ref": {"name": "agent"}}, "ifbench"),
+            ({"agent_ref": {"name": "agent"}}, "agent"),
+            ({}, "math"),
+        ],
+    )
+    def test_request_carries_prompt_category(self, extra_env_info, expected):
+        mgr = _make_capture_manager(_FakeCaptureBuffer())
+        request, _ = _run(
+            mgr.generate_for_finalization(
+                {
+                    "prompt": "p",
+                    "idx": 0,
+                    "extra_env_info": extra_env_info,
+                    "task_name": "math",
+                }
+            )
+        )
+        assert request is not None
+        assert request.rollout_category == expected
+
     def test_streamed_identity_and_routing_do_not_copy_sealed_receipts(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3270,6 +3293,9 @@ class TestGenerateForFinalizationFlow:
         )
         request, _ = _run(first.generate_for_finalization(prompt))
         assert request.attribution_key == attribution_key
+        assert request.rollout_category == (
+            "usersim:train" if materialized else "source-not-agent-name"
+        )
         assert request.resolved_agent_name == (
             None if materialized else "resolved-agent"
         )
@@ -3297,6 +3323,7 @@ class TestGenerateForFinalizationFlow:
             )
         )
         assert recovered.attribution_key == attribution_key
+        assert recovered.rollout_category == request.rollout_category
         assert recovered.resolved_agent_name == request.resolved_agent_name
         assert recovered.receipts == request.receipts
         assert restored._impl.seen_generation_indices is None

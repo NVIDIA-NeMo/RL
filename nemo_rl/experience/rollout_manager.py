@@ -103,7 +103,11 @@ from nemo_rl.experience.mask_sample_rules import (
     calculate_mask_rule_metrics,
     matching_rules,
 )
-from nemo_rl.experience.metric_utils import calculate_single_metric, pct
+from nemo_rl.experience.metric_utils import (
+    calculate_single_metric,
+    pct,
+    resolve_rollout_category,
+)
 from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
@@ -1324,7 +1328,9 @@ class AsyncNemoGymRolloutImpl:
             prompt_idx=input_sample["idx"],
             prompt=prompt_message_log,
             extra_env_info=record_extra_env_info,
-            metadata={"task_name": "nemo_gym"},
+            # Preserve dataset identity for prompt recycling and checkpoint resume.
+            # Gym dispatch uses task_to_env["nemo_gym"], independently of this label.
+            metadata={"task_name": input_sample.get("task_name")},
             completions=completions,
             rollout_metrics=rollout_metrics,
             loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
@@ -3759,6 +3765,10 @@ class RolloutManager:
                 mask_sample=tuple(mask_sample),
                 infra_failure=infra_failure,
                 loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
+                rollout_category=resolve_rollout_category(
+                    extra_env_info=input_sample.get("extra_env_info"),
+                    task_name=input_sample.get("task_name"),
+                ),
                 logical_selections=(
                     tuple(
                         sibling.current_attempt.logical_selection
