@@ -235,13 +235,9 @@ def test_scale_change_refreshes_coefficients_and_explicitly_recaptures(
     )
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: calls.append("sync"))
     runner.capture_model = lambda: calls.append("capture")
-    info = {f"self_attn.{axis}_scale": ((), torch.float32) for axis in ("q", "k", "v")}
     pointers = [getattr(layer, f"_{axis}_scale").data_ptr() for axis in ("q", "k", "v")]
     with module.refit_kv_scales(
-        runner,
-        info,
-        kv_format,
-        on_scales_changed=lambda: module.recapture_kv_graphs(runner),
+        runner, on_scales_changed=lambda: module.recapture_kv_graphs(runner)
     ):
         layer.quant_method.create_weights(layer)
         for axis, scale in zip(
@@ -265,23 +261,28 @@ def test_scale_change_refreshes_coefficients_and_explicitly_recaptures(
 
 
 @pytest.mark.vllm
-def test_missing_scale_is_rejected_before_native_default_can_mask_it() -> None:
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("missing-scale", "attn.q_scale"),
+        ("cache-dtype", "KV-cache dtype"),
+        ("mla", "MLA"),
+    ],
+)
+def test_kv_refit_plan_is_rejected_at_setup(case: str, error: str) -> None:
     module = _native_module()
-    runner, _layer = _runner(module, "FP8")
-    info = {
-        "self_attn.k_scale": ((), torch.float32),
-        "self_attn.v_scale": ((), torch.float32),
-    }
-    with pytest.raises(ValueError, match="attn.q_scale"):
-        with module.refit_kv_scales(
-            runner,
-            info,
-            "FP8",
-            on_scales_changed=lambda: pytest.fail(
-                "incomplete refit must not recapture"
-            ),
-        ):
-            pytest.fail("must reject before mutating weights")
+    runner, layer = _runner(module, "FP8")
+    info = {f"self_attn.{axis}_scale": ((), torch.float32) for axis in ("q", "k", "v")}
+    if case == "missing-scale":
+        # Without it, vLLM's native default query scale would mask the gap.
+        del info["self_attn.q_scale"]
+    elif case == "cache-dtype":
+        layer.kv_cache_dtype = "nvfp4"
+    else:
+        runner.model.add_module("mla", object.__new__(module.MLAAttention))
+        torch.nn.Module.__init__(runner.model.mla)
+    with pytest.raises((ValueError, NotImplementedError), match=error):
+        module.validate_kv_refit_plan(runner, info, "FP8")
 
 
 def _distributed_refit_worker(
@@ -303,18 +304,15 @@ def _distributed_refit_worker(
     try:
         runner, layer = _runner(module, "FP8")
         runner.device = torch.device("cpu")
-        info = {
-            f"self_attn.{axis}_scale": ((), torch.float32) for axis in ("q", "k", "v")
-        }
         if rank == 0 and case == "pre":
-            del info["self_attn.q_scale"]
+            del layer._q_scale
         entered = False
         callbacks = []
 
         def refit() -> None:
             nonlocal entered
             with module.refit_kv_scales(
-                runner, info, "FP8", on_scales_changed=lambda: callbacks.append(True)
+                runner, on_scales_changed=lambda: callbacks.append(True)
             ):
                 entered = True
                 if rank == 0 and case == "body":
@@ -332,7 +330,7 @@ def _distributed_refit_worker(
         else:
             # Rank 1 must receive the remote failure, not a Gloo timeout.
             with pytest.raises(
-                (RuntimeError, ValueError),
+                (AttributeError, RuntimeError, ValueError),
                 match=None if rank == 0 else "another rollout rank",
             ):
                 refit()

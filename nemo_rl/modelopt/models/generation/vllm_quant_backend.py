@@ -69,10 +69,7 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
 
         try:
             with refit_kv_scales(
-                self.model_runner,
-                self.state_dict_info,
-                kv_format,
-                on_scales_changed=self._on_kv_scales_changed,
+                self.model_runner, on_scales_changed=self._on_kv_scales_changed
             ):
                 yield
         except Exception as error:
@@ -142,6 +139,14 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
             raise RuntimeError(
                 "ModelOpt real-quant refit does not support draft finalization"
             )
+        if (kv_format := self._modelopt_kv_cache_format()) is not None:
+            # A plan error raised during a refit would leave the trainer
+            # waiting on a transfer the rollout never joins.
+            from nemo_rl.modelopt.models.generation.vllm_quant_kv import (
+                validate_kv_refit_plan,
+            )
+
+            validate_kv_refit_plan(self.model_runner, state_dict_info, kv_format)
         # Real ModelOpt refits must not enter legacy FP8 prequantization.
         return super().prepare_refit_info(
             state_dict_info,
