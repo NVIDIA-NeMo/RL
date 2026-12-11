@@ -75,9 +75,9 @@ PYTHONUNBUFFERED=1 uv run examples/run_grpo_single_controller.py \
     2>&1 | tee "$RUN_LOG"
 
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
-uv run tests/check_sc_validation.py "$LOG_DIR" "$JSON_METRICS" 2 1 0 "$MAX_STEPS"
-
 uv run tests/check_metrics.py "$JSON_METRICS" \
+    "set(data[\"validation/accuracy\"]) == {\"0\", \"$MAX_STEPS\"}" \
+    'all_finite(data["validation/accuracy"])' \
     'max(data["train/reward"]) > 0.1' \
     'median(data["train/gen_kl_error"]) < 0.002' \
     'all_finite(data["train/loss"])' \

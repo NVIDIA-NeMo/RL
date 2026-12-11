@@ -2203,38 +2203,55 @@ def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
     assert extra_env_info[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
 
 
-def test_nemo_gym_validation_reads_reward_without_capture(monkeypatch):
+def test_nemo_gym_validation_reads_reward_without_capture():
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 3
-    impl._task_to_env = {"nemo_gym": None}
     impl._next_nemo_gym_task_index = 0
-    monkeypatch.setattr(
-        "nemo_rl.experience.rollout_manager.as_nemo_gym_shard_set",
-        lambda _: SimpleNamespace(pick_handle_for_group=lambda _: None),
-    )
 
-    async def stream(_handle, rows, results, _shaping, count, _timer, **_kwargs):
-        assert count == 2
-        assert _kwargs["skip_postprocess"] is True
-        for i, row in enumerate(rows):
-            assert row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
-            assert row[NEMO_GYM_MODEL_SAMPLING_KEY]["temperature"] == 0.7
-            results[i] = {
-                "receipt": None,
-                "message_log": [],
-                "full_result": {
-                    "reward": i,
-                    "response": {
-                        "usage": {"output_tokens": i + 2},
-                        "output": [{"text": "scored"}],
+    class RunRollouts:
+        def options(self, *, num_returns):
+            assert num_returns == "streaming"
+            return self
+
+        def remote(self, rows, timer_prefix, *, per_prompt, skip_postprocess=False):
+            assert skip_postprocess is True
+            assert len(rows) == 2
+            for row in rows:
+                assert row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+                assert row[NEMO_GYM_MODEL_SAMPLING_KEY]["temperature"] == 0.7
+
+            async def result_ref(row_index):
+                return (
+                    row_index,
+                    None,
+                    {
+                        "receipt": None,
+                        "message_log": [],
+                        "full_result": {
+                            "reward": row_index,
+                            "response": {
+                                "usage": {"output_tokens": row_index + 2},
+                                "output": [{"text": "scored"}],
+                            },
+                        },
                     },
-                },
-            }
+                    None,
+                )
 
-    monkeypatch.setattr(impl, "_stream_rows", stream)
+            async def stream():
+                for row in rows:
+                    yield result_ref(row["_rowidx"])
+
+            return stream()
+
+    impl._task_to_env = {"nemo_gym": SimpleNamespace(run_rollouts=RunRollouts())}
     record = _run(
         impl.run_validation_rollout(
-            {"idx": 0, "message_log": [], "extra_env_info": {}},
+            {
+                "idx": 0,
+                "message_log": [],
+                "extra_env_info": {"agent_ref": {"name": "validation_agent"}},
+            },
             ValidationRollout(
                 task_to_env={},
                 num_generations_per_prompt=2,

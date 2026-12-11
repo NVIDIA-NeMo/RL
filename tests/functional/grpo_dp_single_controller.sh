@@ -23,6 +23,31 @@ rm -rf $EXP_DIR $LOG_DIR
 mkdir -p $EXP_DIR $LOG_DIR
 
 cd $PROJECT_ROOT
+
+validation_overrides=()
+metric_checks=()
+# Keep the recovery and refit wrappers on their own test schedules.
+if [[ "$EXP_NAME" == "grpo_dp_single_controller" && -z "${SC_TEST_ENTRYPOINT:-}" && "$*" != *generation.dynamo=true* ]]; then
+    validation_overrides=(
+        grpo.max_num_steps=3
+        grpo.val_at_start=true
+        grpo.val_period=2
+        grpo.val_at_end=true
+        grpo.max_val_samples=2
+        grpo.val_batch_size=2
+        grpo.val_num_generations_per_prompt=2
+        policy.generation.val_temperature=0.5
+        checkpointing.enabled=true
+        checkpointing.keep_top_k=null
+        checkpointing.metric_name=val:pass_k
+        checkpointing.save_optimizer=false
+    )
+    metric_checks+=(
+        'set(data["validation/accuracy"]) == {"0", "2", "3"}'
+        'all_finite(data["validation/accuracy"])'
+    )
+fi
+
 uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
     $SC_ENTRYPOINT \
     policy.model_name=Qwen/Qwen3-0.6B \
@@ -47,27 +72,25 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     async_rl.min_groups_for_streaming_train=2 \
     async_rl.max_inflight_prompts=2 \
     async_rl.max_buffered_rollouts=2 \
+    "${validation_overrides[@]}" \
     "$@" \
     2>&1 | tee $RUN_LOG
 
-if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" || "${SC_VALIDATION_SMOKE:-0}" == "1" ]]; then
-    uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
-fi
-
-if [[ "${SC_VALIDATION_SMOKE:-0}" == "1" ]]; then
-    uv run tests/check_sc_validation.py "$LOG_DIR" "$JSON_METRICS" 2 2 0 2 3 \
-        --checkpoints "$EXP_DIR/checkpoints"
-fi
-
 if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
-    uv run tests/check_metrics.py $JSON_METRICS \
-        'max(data["train/num_masked_seqs_by_logprob_error"]) == 0' \
-        'max(data["train/max_seq_mult_prob_error"]) < 1000' \
-        'max(data["train/gen_kl_error"]) < 0.002' \
-        'min(data["train/probs_ratio_clamped_min"]) > 0.79' \
-        'max(data["train/probs_ratio_clamped_min"]) < 1.21' \
-        'min(data["train/probs_ratio_clamped_max"]) > 0.79' \
+    metric_checks+=(
+        'max(data["train/num_masked_seqs_by_logprob_error"]) == 0'
+        'max(data["train/max_seq_mult_prob_error"]) < 1000'
+        'max(data["train/gen_kl_error"]) < 0.002'
+        'min(data["train/probs_ratio_clamped_min"]) > 0.79'
+        'max(data["train/probs_ratio_clamped_min"]) < 1.21'
+        'min(data["train/probs_ratio_clamped_max"]) > 0.79'
         'max(data["train/probs_ratio_clamped_max"]) < 1.21'
+    )
+fi
+
+if (( ${#metric_checks[@]} > 0 )); then
+    uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
+    uv run tests/check_metrics.py "$JSON_METRICS" "${metric_checks[@]}"
 fi
 
 if [[ "$*" == *generation.dynamo=true* ]]; then

@@ -62,7 +62,6 @@ uv run examples/run_grpo_single_controller.py \
     2>&1 | tee $RUN_LOG
 
 uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
-uv run tests/check_sc_validation.py "$LOG_DIR" "$JSON_METRICS" 2 1 0 "$MAX_STEPS"
 
 # length_penalty/* is the signal that the penalty ran on the no-capture rollout
 # path. Thresholds are set from a measured 100-step run (reward mean 0.15,
@@ -76,6 +75,8 @@ uv run tests/check_sc_validation.py "$LOG_DIR" "$JSON_METRICS" 2 1 0 "$MAX_STEPS
 #  - last-quartile vLLM decode length < first-quartile: the penalty shortened
 #    generations over the run (the point of the feature).
 uv run tests/check_metrics.py $JSON_METRICS \
+    "set(data[\"validation/accuracy\"]) == {\"0\", \"$MAX_STEPS\"}" \
+    'all_finite(data["validation/accuracy"])' \
     'median(data["train/gen_kl_error"]) < 0.002' \
     'mean(data["train/reward"]) > 0.14' \
     'max(data["train/length_penalty/adjusted_frac"]) >= 0.125' \

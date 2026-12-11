@@ -365,13 +365,18 @@ def _require_nemo_gym_response_without_capture(
 
 
 def _normalize_nemo_gym_episode_result(
-    row: dict, reply: Any, *, token_capture_enabled: bool = False
+    row: dict,
+    reply: Any,
+    *,
+    token_capture_enabled: bool = False,
+    skip_postprocess: bool = False,
 ) -> dict:
     """Validate an episode reply and retain its training result and IDs.
 
     Replies to flat rows and successful flat compatibility-server replies are
     opaque and must not be unwrapped just because a verifier returns a field
     called ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Validation skips the response requirement for reconstructing training tokens.
     """
     if not is_nemo_gym_task(row):
         return reply
@@ -399,9 +404,10 @@ def _normalize_nemo_gym_episode_result(
             if reply.get("_ng_failure_terminal"):
                 raise GymTerminalEpisodeFailure(detail)
             raise GymTransportError(detail)
-        _require_nemo_gym_response_without_capture(
-            row, reply, token_capture_enabled=token_capture_enabled
-        )
+        if not skip_postprocess:
+            _require_nemo_gym_response_without_capture(
+                row, reply, token_capture_enabled=token_capture_enabled
+            )
         return reply
 
     # Gym is only installed in the rollout worker's optional environment.
@@ -451,9 +457,10 @@ def _normalize_nemo_gym_episode_result(
         raise RolloutDataFailure(
             "NeMo-Gym episode training results must contain a finite scalar reward"
         )
-    _require_nemo_gym_response_without_capture(
-        row, result, token_capture_enabled=token_capture_enabled
-    )
+    if not skip_postprocess:
+        _require_nemo_gym_response_without_capture(
+            row, result, token_capture_enabled=token_capture_enabled
+        )
     return {
         **result,
         "_ng_episode_id": response.episode_id.model_dump(),
@@ -2123,6 +2130,7 @@ Depending on your data shape, you may want to change these values."""
                         nemo_gym_row,
                         nemo_gym_result,
                         token_capture_enabled=capture_mode,
+                        skip_postprocess=skip_postprocess,
                     )
                 except (GymTransportError, RolloutDataFailure) as error:
                     return nemo_gym_row, error
