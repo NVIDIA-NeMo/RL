@@ -2164,7 +2164,12 @@ class DistillationLossFn(LossFunction):
                 global_normalization_factor=global_valid_toks,
             )
         else:
-            kl_loss = per_token_kl.mean()
+            # get_distillation_topk_logprobs_from_logits' bf16 gather backward relies on
+            # the padded positions being masked out of the loss.
+            raise ValueError(
+                "DistillationLossFn requires 'token_mask' and 'sample_mask' in "
+                f"data; got keys: {sorted(data.keys())}"
+            )
 
         metrics = {
             "loss": float(kl_loss.item()) if kl_loss.ndim == 0 else kl_loss,
