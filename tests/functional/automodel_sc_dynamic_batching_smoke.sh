@@ -30,7 +30,7 @@ bash "$SCRIPT_DIR/automodel_sc_full_batch_smoke.sh" \
     policy.dynamic_batching.train_mb_tokens=1024 \
     policy.dynamic_batching.logprob_mb_tokens=2048 \
     grpo.num_prompts_per_step=3 grpo.num_generations_per_prompt=2 \
-    policy.train_micro_batch_size=2 policy.logprob_batch_size=2 \
+    policy.train_micro_batch_size=4 policy.logprob_batch_size=4 \
     "$@"
 
 echo "PASS: AutoModel dynamic batching, generation, refit and checkpoint/resume ($EXP_DIR)"

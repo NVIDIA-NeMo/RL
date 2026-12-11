@@ -641,6 +641,18 @@ def test_streaming_rejects_aux_before_forward(
     worker.abort_train_step()
 
 
+def test_dynamic_begin_rejects_aux_loss_before_opening_step(worker: Any) -> None:
+    worker.cfg["dynamic_batching"]["enabled"] = True
+    gate = object.__new__(Gate)
+    torch.nn.Module.__init__(gate)
+    gate._cumulative_expert_load = None
+    gate.aux_loss_coeff = 0.01
+    worker.model.add_module("gate", gate)
+    with pytest.raises(ValueError, match="auxiliary loss"):
+        worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    assert worker._train_step_state is None
+
+
 @pytest.mark.parametrize("activation_checkpointing", [False, True])
 def test_streaming_real_gate_bias_commits_once_and_abort_restores(
     worker: Any, monkeypatch: pytest.MonkeyPatch, activation_checkpointing: bool
