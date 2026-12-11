@@ -361,15 +361,10 @@ For `policy.generation.disaggregation` (`enabled`, `num_prefill_engines`, `num_d
 
 | Model | Policy Backend | Rollout Mode | Scale | Recipe |
 |---|---|---|---|---|
-| Qwen3.5-35B-A3B-Base | Megatron | Non-colocated, MXFP8 | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated.yaml`](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated.yaml) |
+| Qwen3-1.7B | Automodel | Colocated, Sync GRPO | 2n4g | [`grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml) |
 | Qwen3.5-35B-A3B-Base | Megatron | Non-colocated, MXFP8, `nccl_reshard` | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml) |
 | Qwen3-1.7B | Megatron | Async GRPO, PD Disagg, NeMo-Gym (SWE1) | 2n4g | [`grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml) |
 | Qwen3-30B-A3B-Thinking-2507 | Megatron | Async GRPO, PD Disagg, `nccl_reshard`, NeMo-Gym (SWE1) | 4n4g | [`grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml) |
-| Qwen3-30B-A3B-Thinking-2507 | Megatron | Non-colocated, Async GRPO, NeMo-Gym (SWE1) | 4n4g | [`grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-noncolocated-gym.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-noncolocated-gym.yaml) |
-| Qwen3-30B-A3B-Thinking-2507 | Megatron | Non-colocated, Async GRPO, SWE-bench Stage 2 | 16n8g | [`grpo_qwen3_30b_async_swe_trtllm.yaml`](../../examples/swe_bench/grpo_qwen3_30b_async_swe_trtllm.yaml) |
-| Qwen3-1.7B | Automodel | Colocated, Sync GRPO | 2n4g | [`grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml) |
-| Qwen2.5-0.5B | Megatron | Non-colocated, Async GRPO | 1n4g | [`grpo-qwen2.5-0.5b-1n4g-megatron-trtllm-noncolocated-async.yaml`](../../examples/configs/recipes/llm/grpo-qwen2.5-0.5b-1n4g-megatron-trtllm-noncolocated-async.yaml) |
-| Nemotron-3 Nano-30B-A3B | Megatron | Colocated, DAPO-Math-17k | 8n4g | [`grpo-dapomath17k-nanov3-30BA3B-8n4g-megatron-trtllm.yaml`](../../examples/configs/recipes/llm/grpo-dapomath17k-nanov3-30BA3B-8n4g-megatron-trtllm.yaml) |
 
 ## Usage Examples
 
