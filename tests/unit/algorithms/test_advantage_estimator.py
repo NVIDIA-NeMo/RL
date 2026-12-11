@@ -369,3 +369,28 @@ def test_flash_reinforce_rejects_active_kl_in_reward():
         ClippedPGLossConfig(use_kl_in_reward=True, reference_policy_kl_penalty=0.0),
     )
     assert isinstance(est, FlashREINFORCEAdvantageEstimator)
+
+
+@pytest.mark.parametrize("num_generations_per_prompt", [1, 4])
+def test_flash_reinforce_rejects_dynamic_sampling(num_generations_per_prompt):
+    from pydantic import ValidationError
+
+    from nemo_rl.algorithms.grpo import GRPOConfig
+
+    with pytest.raises(ValidationError, match="use_dynamic_sampling"):
+        GRPOConfig(
+            num_prompts_per_step=4,
+            num_generations_per_prompt=num_generations_per_prompt,
+            max_num_epochs=1,
+            max_num_steps=1,
+            normalize_rewards=False,
+            use_leave_one_out_baseline=False,
+            val_period=0,
+            val_at_start=False,
+            overlong_filtering=False,
+            max_val_samples=1,
+            val_batch_size=1,
+            seed=0,
+            use_dynamic_sampling=True,
+            adv_estimator=AdvEstimatorConfig(name="flash_reinforce"),
+        )

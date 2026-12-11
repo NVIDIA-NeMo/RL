@@ -496,6 +496,18 @@ class GRPOConfig(BaseModel, extra="allow"):
     length_penalty: Optional[LengthPenaltyConfig] = None
 
     @model_validator(mode="after")
+    def _validate_flash_reinforce_dynamic_sampling(self) -> "GRPOConfig":
+        if self.use_dynamic_sampling and self.adv_estimator.name == "flash_reinforce":
+            raise ValueError(
+                "grpo.use_dynamic_sampling=true is incompatible with "
+                "grpo.adv_estimator.name='flash_reinforce': dynamic sampling filters "
+                "prompt groups by within-group reward variance, whereas "
+                "flash_reinforce centers rewards across the full batch (including "
+                "num_generations_per_prompt=1 and homogeneous prompt groups)."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_agent_overrides(self) -> "GRPOConfig":
         overrides = self.agent_overrides
         if overrides is None:

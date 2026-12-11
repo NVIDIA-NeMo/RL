@@ -1133,17 +1133,24 @@ class ClippedPGLossFn(LossFunction):
                     finite_logprobs = torch.isfinite(
                         generation_logprobs
                     ) & torch.isfinite(prev_logprobs)
-                    rollout_prob = generation_logprobs.float().exp()
-                    train_prob = prev_logprobs.float().exp()
+                    rollout_logprob = generation_logprobs.float()
+                    train_logprob = prev_logprobs.float()
+                    rollout_prob = rollout_logprob.exp()
                     if self.is_correction_gating == "binary_kl":
-                        rollout_prob = rollout_prob.clamp(1e-6, 1.0 - 1e-6)
-                        train_prob = train_prob.clamp(1e-6, 1.0 - 1e-6)
-                        token_gate_stat = rollout_prob * (
-                            rollout_prob.log() - train_prob.log()
-                        ) + (1.0 - rollout_prob) * (
-                            torch.log1p(-rollout_prob) - torch.log1p(-train_prob)
+                        # Preserve tiny probabilities in log space (avoid probability
+                        # flooring that would understate extreme trainer-vs-rollout
+                        # divergence); xlogy handles zero complementary mass safely.
+                        rollout_complement = (-torch.expm1(rollout_logprob)).clamp_min(
+                            0.0
+                        )
+                        train_complement = (-torch.expm1(train_logprob)).clamp_min(0.0)
+                        token_gate_stat = (
+                            rollout_prob * (rollout_logprob - train_logprob)
+                            + torch.xlogy(rollout_complement, rollout_complement)
+                            - torch.xlogy(rollout_complement, train_complement)
                         )
                     else:
+                        train_prob = train_logprob.exp()
                         token_gate_stat = (rollout_prob - train_prob).abs()
                     # Clamp finite rounding noise (e.g. tiny negative Bernoulli KL
                     # from float32 cancellation on nearly identical policies) to

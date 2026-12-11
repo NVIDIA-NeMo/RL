@@ -912,11 +912,11 @@ Ideally, all KL divergence metrics should be close to 0, with values below 1e-3 
 ### Sampling Importance Ratio
 This feature is controlled by the parameter `sampling_importance_ratio`. It adjusts the weighting of samples based on the ratio between the target policy and the behavior policy, helping to correct for distributional shift in off-policy learning. Not to be confused with the clipped importance ratio in PPO/GRPO, this is the importance ratio between $\pi_{\text{training}}$ and $\pi_{\text{inference}}$.
 
-This is simply $\frac{1}{|T|}\sum_{t \in \text{tokens}}\text{exp}(\text{log}(\pi_{\text{training}}(t)) - \text{log}(\pi_{\text{inference}}(t)))$
+This is simply $\frac{1}{|T|}\sum_{t \in \text{tokens}}\text{exp}(\text{log}(\pi_{\text{training}}(t)) - \text{log}(\pi_{\text{inference}}(t)))$ when raw ratios are logged.
 
-Similar to [Multiplicative Token Probability Error](#multiplicative-token-probability-error), this is a measure of how far off your inference backend is from your training framework. However, this metric is meant to find the bias in that error, rather than the variance, as it does not take the absolute value of the error. With some noise, this should hover around 1.
+Similar to [Multiplicative Token Probability Error](#multiplicative-token-probability-error), the raw ratio measures the bias between your inference backend and training framework rather than the variance, since it does not take the absolute value of the error. With some noise, the raw ratio should hover around 1.
 
-This metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled. The per-token version (without the mean) is used in the loss function when [Importance Sampling Correction](#importance-sampling-correction) is enabled.
+This metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled. When [Importance Sampling Correction](#importance-sampling-correction) is enabled, the logged `sampling_importance_ratio` reports the mean of the effective actor importance weights after truncation, sequence/token filtering, and any `actor_importance_sampling_ratio_{min,max}` clamping. In particular, pinning both `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max` to `1.0` fixes the effective actor weights (and therefore this metric) to `1.0`, so use the KL or probability-error metrics rather than `sampling_importance_ratio` to diagnose raw inference/trainer mismatch under clamped bounds.
 
 ### Entropy
 This feature is controlled by the parameter `approx_entropy`. It estimates the entropy of the policy distribution, which can be used to encourage exploration and prevent premature convergence during training. We roughly approximate the entropy of the LLM's distribution throughout training by calculating:
@@ -1017,7 +1017,7 @@ where $V$ is the set of participating rollouts selected by `grpo.masked_reward_p
 
 Because `flash_reinforce` centers rewards over the full optimizer step rather than within per-prompt sibling groups, it works directly with single-rollout training (`num_generations_per_prompt: 1`) without a critic or standard-deviation whitening. In SingleController async training, `requires_global_batch` is `True`, so set `async_rl.min_groups_for_streaming_train == grpo.num_prompts_per_step`.
 
-To reproduce the exact FlashREINFORCE objective (pure sequence trust-region gating without per-token IS reweighting, i.e., $w_{i,t} = 1$):
+To reproduce the FlashREINFORCE objective from Equations 9–11 of the paper (batch-centered advantage, sequence-mean reduction, mean binary-KL sequence trust-region gate, and detached per-token importance ratios):
 
 ```yaml
 grpo:
@@ -1033,11 +1033,11 @@ loss_fn:
   truncated_importance_sampling_type: seq-mask-tis
   is_correction_gating: binary_kl
   truncated_importance_sampling_ratio: 0.01
-  actor_importance_sampling_ratio_min: 1.0
-  actor_importance_sampling_ratio_max: 1.0
+  actor_importance_sampling_ratio_min: 0.0
+  actor_importance_sampling_ratio_max: null
 ```
 
-Leave `actor_importance_sampling_ratio_min: 0.0` and `actor_importance_sampling_ratio_max: null` (or a finite cap such as `2.0`) to keep per-token generation-to-trainer IS reweighting inside the gated sequences.
+Optionally set a finite upper cap such as `actor_importance_sampling_ratio_max: 2.0` to bound per-token IS weights inside kept sequences, or set both `actor_importance_sampling_ratio_min: 1.0` and `actor_importance_sampling_ratio_max: 1.0` for a gating-only ablation that removes per-token IS reweighting ($w_{i,t} = 1$) while keeping the sequence trust-region gate.
 
 ## LoRA Configuration
 
