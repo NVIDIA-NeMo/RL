@@ -59,6 +59,8 @@ def test_patch_skips_vllm_without_lilicorr(monkeypatch):
         raise RuntimeError("not found")
 
     monkeypatch.setattr(patches, "_get_vllm_file", missing)
+    # Only a vLLM older than the drafters may lack the file; newer ones raise.
+    monkeypatch.setattr(patches.importlib.metadata, "version", lambda _pkg: "0.30.0")
     patches._patch_vllm_lilicorr_split_refit(logging.getLogger("test"))
 
 

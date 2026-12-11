@@ -150,6 +150,8 @@ def test_draft_loss_wrapper_hides_transient_provider_output_from_policy_loss(
 
     provider = MagicMock()
     provider.config.speculator_type = output_key.removesuffix("_output")
+    provider.config.plans_anchor_blocks = output_key != "eagle3_output"
+    provider.transient_output_keys = frozenset({output_key})
     provider.loss_stats.return_value = DraftLossStats(
         numerators=torch.tensor([2.0]),
         counts=torch.tensor([1.0]),
@@ -408,6 +410,7 @@ def _eagle3_draft_wrapper(d2t, *, defer_normalization=False):
             config=SimpleNamespace(
                 speculator_type="eagle3",
                 token_chunk_size=DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+                plans_anchor_blocks=False,
             )
         ),
     )

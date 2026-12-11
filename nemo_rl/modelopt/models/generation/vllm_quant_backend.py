@@ -131,14 +131,23 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
                 policy_weights, draft_weights = self._split_policy_and_draft_weights(
                     weights
                 )
-                result = self.model_runner.model.load_weights(policy_weights)
-                if coverage is not None:
-                    coverage.record_loaded(tuple(name for name, _ in policy_weights))
-                self._load_and_record_draft_weights(
-                    draft_weights,
-                    tuple(f"draft.{name}" for name, _ in draft_weights),
-                    coverage=coverage,
-                )
+                # Hand the policy loader the caller's own list: a native reload
+                # may retain it, and the caller clears it after a failed load or
+                # fence to free this owned storage.
+                weights[:] = policy_weights
+                del policy_weights
+                policy_names = tuple(name for name, _ in weights)
+                try:
+                    result = self.model_runner.model.load_weights(weights)
+                    if coverage is not None:
+                        coverage.record_loaded(policy_names)
+                    self._load_and_record_draft_weights(
+                        draft_weights,
+                        tuple(f"draft.{name}" for name, _ in draft_weights),
+                        coverage=coverage,
+                    )
+                finally:
+                    draft_weights.clear()
                 return result
 
             return buffer[:used_bytes].clone(), load_weights
