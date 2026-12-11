@@ -3,7 +3,7 @@
 Checkpoint engines are runtime refit transports for non-colocated generation.
 They let GRPO move policy weights directly from policy workers to generation workers without using the driver as a model-sized staging point.
 
-The first built-in backend is NIXL. The current implementation targets policy workers refitting non-colocated vLLM generation workers. Without checkpoint engines, vLLM uses ZMQ/CUDA IPC when colocated and NCCL when non-colocated.
+The first built-in backend is NIXL. The current implementation targets policy workers refitting non-colocated vLLM or SGLang generation workers. Without checkpoint engines, vLLM uses ZMQ/CUDA IPC when colocated and NCCL when non-colocated.
 SGLang uses Ray CUDA IPC when colocated and its own NCCL weight-update group with a Megatron policy when non-colocated.
 
 The user-facing guide is [Checkpoint-Engine Refit](../guides/checkpoint-engine-refit.md).
@@ -239,11 +239,12 @@ To add a backend:
 6. Yield vLLM-loadable `(name, tensor)` batches from `receive_weight_batches()`.
 7. Add backend-specific config under `refit_cfg.<backend>`.
 8. Use a `module:ClassName` `refit_transport` value, or add a short-name mapping in `create_checkpoint_engine()` if the backend should be built in.
-9. Run a non-colocated GRPO job and verify the `[vLLM refit]` timing line.
+9. Run a non-colocated GRPO job and verify the per-refit timing line for the generation backend under test (`[vLLM refit]` or `[SGLang refit]`).
 
 Current limitations:
 
-- Checkpoint-engine refit targets non-colocated policy-to-vLLM refit.
-- SGLang and Megatron generation do not implement checkpoint-engine refit; [issue #3288](https://github.com/NVIDIA-NeMo/RL/issues/3288) tracks generation-side support. Megatron and Automodel policy backends are supported when the generation backend is vLLM.
+- Checkpoint-engine refit targets non-colocated policy-to-generation refit, for the vLLM and SGLang generation backends.
+- Megatron generation does not implement checkpoint-engine refit; [issue #3288](https://github.com/NVIDIA-NeMo/RL/issues/3288) tracks the remaining generation-side support. Megatron and Automodel policy backends are supported for both vLLM and SGLang generation.
+- SGLang refit requires each logical engine to fit on a single node (`num_gpus_per_engine <= gpus_per_node`), `sglang_cfg.dp_size=1`, `sglang_cfg.pp_size=1`, and a `pause_generation_mode` other than `in_place`, and does not support `shard_expert_weights=true`. With `use_fault_tolerance: true` it supports only the built-in `nixl` backend. Each of these is rejected at setup with an explicit error.
 - The built-in NIXL backend uses paired policy-to-rollout transfer only.
 - Sharded vLLM EP refit supports static expert ownership and canonical unquantized Triton expert storage. Dynamic EPLB, redundant experts, and quantized or shuffled layouts require a destination layout adapter and are rejected during setup.
