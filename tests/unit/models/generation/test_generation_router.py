@@ -25,6 +25,7 @@ misbehave over an actual socket.
 """
 
 import asyncio
+import json
 from concurrent.futures import Future
 from typing import Any
 
@@ -237,7 +238,11 @@ class TestNoHealthyBackend:
                 status, body, _ = await harness.call("/v1/chat/completions")
                 assert status == 409
                 assert status not in gym_retry_codes
-                assert b"no healthy generation backend" in body
+                payload = json.loads(body)
+                assert payload["error"]["type"] == "server_error"
+                assert payload["error"]["code"] == "no_healthy_backend"
+                assert "no healthy generation backend" in payload["error"]["message"]
+                assert payload["backends"] == [backend.url]
                 assert backend.requests == [], "nothing should have been dispatched"
 
         asyncio.run(_main())
@@ -487,11 +492,17 @@ class TestBackendErrorHandling:
                 # Force the wedged one to be picked: least-outstanding breaks a tie by
                 # URL, and both are 127.0.0.1 on arbitrary ports.
                 harness.router._inflight[healthy.url] = 1
-                status, _, _ = await harness.call("/v1/chat/completions")
+                status, body, _ = await harness.call("/v1/chat/completions")
                 assert status != 504, "504 puts Gym in an unbounded retry loop"
                 # 500 is in Gym's *bounded* retry set, so Gym re-sends this one call and
                 # the next pick lands on a healthy shard -- the rollout keeps its turns.
                 assert status == 500
+                # OpenAI's envelope, so a harness client reads a retryable server error.
+                payload = json.loads(body)
+                assert payload["error"]["type"] == "server_error"
+                assert payload["error"]["code"] == "backend_failed"
+                assert payload["error"]["message"].startswith("backend failed: ")
+                assert payload["backend"] == wedged.url
 
         asyncio.run(_main())
 
@@ -555,8 +566,9 @@ class TestBackendErrorHandling:
 
         async def _main():
             async with _Harness([wedged], backend_timeout_s=0.5) as harness:
-                status, _, _ = await harness.call("/v1/chat/completions")
+                status, body, _ = await harness.call("/v1/chat/completions")
                 assert status == 409
+                assert json.loads(body)["error"]["code"] == "backend_failed"
 
         asyncio.run(_main())
 

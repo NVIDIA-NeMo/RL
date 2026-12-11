@@ -26,6 +26,9 @@ from nemo_automodel.components.distributed.tensor_utils import (
     get_cpu_state_dict,
     to_local_if_dtensor,
 )
+from nemo_automodel.components.distributed.tp_replicas import (
+    synchronize_tp_replica_gradients,
+)
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
@@ -87,7 +90,10 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
-from nemo_rl.models.automodel.utils import release_moe_dispatcher_state
+from nemo_rl.models.automodel.utils import (
+    reference_model_state_items,
+    release_moe_dispatcher_state,
+)
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import (
@@ -153,19 +159,30 @@ class _TrainStepState:
 def _refit_tensor_dtype(
     fqn: str, tensor: torch.Tensor, default_dtype: torch.dtype
 ) -> torch.dtype:
-    """Preserve the dtype of non-floating-point buffers and FP32 MoE router state.
+    """Preserve non-floating buffers and inference-critical FP32 state.
 
     Integer/bool buffers (e.g. the reduced-vocab draft's d2t index map) must
     keep their dtype — token ids are not representable in bf16. FP32
     ``e_score_correction_bias`` tensors are inference-critical MoE router
-    state and must also stay FP32.
+    state and must also stay FP32. SSM ``A_log`` parameters also remain FP32
+    in the inference model; downcasting their refit payload loses precision
+    before the inference loader copies them into FP32 storage.
+
+    Without optimizer-owned FP32 master weights, Automodel loads the model
+    in FP32. With optimizer-owned masters, it loads the model in the runtime
+    dtype, while individual parameters such as ``dt_bias`` may still be FP32.
+    In either case, the inference engine's storage dtype determines which
+    source FP32 tensors need to retain their precision. Add a leaf to the
+    allowlist only if the pinned inference engines store it in FP32 and
+    Automodel exports it in FP32 for every architecture in scope.
     """
     if not tensor.is_floating_point():
         return tensor.dtype
-    is_router_correction_bias = fqn.rsplit(".", maxsplit=1)[-1] == (
-        "e_score_correction_bias"
-    )
-    if is_router_correction_bias and tensor.dtype == torch.float32:
+    preserve_fp32 = fqn.rsplit(".", maxsplit=1)[-1] in {
+        "e_score_correction_bias",
+        "A_log",
+    }
+    if preserve_fp32 and tensor.dtype == torch.float32:
         return tensor.dtype
     return default_dtype
 
@@ -274,7 +291,7 @@ def _module_params_generator(
     Args:
         model: The model whose parameters to generate.
         target_dtype: The default dtype for refit tensors. Source-FP32
-            ``e_score_correction_bias`` tensors retain FP32.
+            ``e_score_correction_bias`` and ``A_log`` tensors retain FP32.
 
     Yields:
         Tuples of (fully_qualified_name, tensor) where tensors are converted to
@@ -686,7 +703,9 @@ class AutomodelPolicyWorkerImpl(
         # reference stays anchored to the same policy across resumes.
         self.reference_model_state_dict = None
         if init_reference_model:
-            self.reference_model_state_dict = setup_reference_model_state(self.model)
+            self.reference_model_state_dict = setup_reference_model_state(
+                self.model, lora_enabled=self.lora_enabled
+            )
 
         self._weight_exporter = (
             PipelineWeightExporter(
@@ -799,11 +818,12 @@ class AutomodelPolicyWorkerImpl(
         )
 
     def _clip_policy_grad_norm(self) -> torch.Tensor:
-        """Clip the policy's gradients and return the pre-clip norm on CPU.
+        """Sync TP-replicated gradients, clip, and return the pre-clip norm on CPU.
 
-        num_label_tokens=None avoids rescaling gradients already normalized by
-        the loss.
+        Call once per optimizer update. num_label_tokens=None avoids rescaling
+        gradients already normalized by the loss.
         """
+        synchronize_tp_replica_gradients([self.model], self.device_mesh)
         grad_norm = scale_grads_and_clip_grad_norm(
             self.max_grad_norm,
             [self.model],
@@ -983,6 +1003,9 @@ class AutomodelPolicyWorkerImpl(
                     # Independent draft clip with the same max norm; the
                     # returned pre-clip norm doubles as the reported metric.
                     if draft_runtime is not None:
+                        synchronize_tp_replica_gradients(
+                            [self.draft_model], self.device_mesh
+                        )
                         draft_grad_norm = float(
                             scale_grads_and_clip_grad_norm(
                                 self.max_grad_norm,
@@ -1772,11 +1795,14 @@ class AutomodelPolicyWorkerImpl(
         with torch.no_grad():
             # Save train model state_dict
             curr_state_dict = get_cpu_state_dict(
-                self.model.state_dict().items(), pin_memory=True
+                reference_model_state_items(self.model, lora_enabled=self.lora_enabled),
+                pin_memory=True,
             )
 
             # Swap reference model state_dict to self.model
-            for k, v in self.model.state_dict().items():
+            for k, v in reference_model_state_items(
+                self.model, lora_enabled=self.lora_enabled
+            ):
                 val = to_local_if_dtensor(v)
                 val.copy_(self.reference_model_state_dict[k])
 
@@ -1803,7 +1829,9 @@ class AutomodelPolicyWorkerImpl(
             self.sampling_params = saved_sampling_params
 
             # Restore train model state_dict
-            for k, v in self.model.state_dict().items():
+            for k, v in reference_model_state_items(
+                self.model, lora_enabled=self.lora_enabled
+            ):
                 val = to_local_if_dtensor(v)
                 val.copy_(curr_state_dict[k])
 
