@@ -197,7 +197,7 @@ uv run --no-sync examples/nemo_gym/launch_osworld_v2_cc.py \
 
 AgentENV-specific environment variables:
 
-- `AGENTENV_URL`, `AGENTENV_API_KEY`, `AGENTENV_TEMPLATE`: endpoint, credential, and OSWorld template for your AgentENV deployment (optional `AGENTENV_TLS_CA` and `AGENTENV_TEMPLATE_WEIGHTS`).
+- `AGENTENV_URL`, `AGENTENV_API_KEY`, `AGENTENV_TEMPLATE`: endpoint, credential, and OSWorld template for your AgentENV deployment (optional `AGENTENV_TEMPLATE_WEIGHTS`).
 - `OSWORLD_RLVR_FUNCTIONS_ROOT` *(optional)*: directory of frozen per-task evaluator modules (`<task_id>/getters/` and `<task_id>/metrics/`). Leave unset for standard OSWorld tasks.
 - `OSWORLD_CANONICAL_HARNESS_ROOT`, `OSWORLD_CANONICAL_AGENT_SHA256`, `OSWORLD_CANONICAL_FEEDBACK_SHA256` *(optional)*: leave unset to use Gym's bundled canonical harness; set all three to override with a verified external checkout.
 - `OSWORLD_TOP_P` *(optional)*: overrides `policy.generation.top_p` (default `1.0`).

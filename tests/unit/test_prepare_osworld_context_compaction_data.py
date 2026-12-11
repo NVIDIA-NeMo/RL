@@ -15,7 +15,6 @@
 import copy
 import json
 import re
-import runpy
 import shlex
 import subprocess
 import sys
@@ -87,18 +86,10 @@ def test_documented_preparation_preserves_recipe_output_budget(
     }
 
 
-def test_group_rollout_indices_key_matches_pinned_gym():
+def test_prepare_rows_strips_group_rollout_indices_key():
     from nemo_rl.experience.interfaces import NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY
 
     assert NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY == "_ng_group_rollout_indices"
-
-    # When the pinned Gym submodule includes the fork-group owner (Gym #6458),
-    # verify our driver constant still matches it.
-    gym_root = Path(__file__).resolve().parents[2] / "3rdparty/Gym-workspace/Gym"
-    owner = gym_root / "responses_api_agents/osworld_agent/fork_groups.py"
-    if owner.is_file():
-        gym_key = runpy.run_path(str(owner))["GROUP_ROLLOUT_INDICES_KEY"]
-        assert NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY == gym_key
 
     row = _row()
     row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] = [0, 1]

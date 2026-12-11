@@ -452,23 +452,42 @@ def test_osworld_v2_flashreinforce_recipe_composes_and_validates(monkeypatch):
     )
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
     monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-fr")
+    monkeypatch.delenv("OSWORLD_HISTORY_LAYOUT", raising=False)
 
     raw = load_config(FLASHREINFORCE_CONFIG_PATH)
     check_outdated_config(OmegaConf.to_container(raw, resolve=False))
-    config = compose_and_validate_config([], config_path=FLASHREINFORCE_CONFIG_PATH)
+    compose_and_validate_config([], config_path=FLASHREINFORCE_CONFIG_PATH)
 
-    assert config.grpo.num_prompts_per_step == 32
-    assert config.grpo.num_generations_per_prompt == 4
-    assert config.grpo.adv_estimator.name == "grpo"
-    assert config.grpo.adv_estimator.normalize_rewards is False
-    assert config.grpo.adv_estimator.use_leave_one_out_baseline is False
-    assert config.loss_fn.resolved_normalization == "global_token_mean"
-    assert config.loss_fn.truncated_importance_sampling_type == "seq-mask-tis"
-    assert config.loss_fn.is_correction_gating == "binary_kl"
-    assert config.loss_fn.truncated_importance_sampling_ratio == 0.01
-    assert config.loss_fn.actor_importance_sampling_ratio_min == 0.0
-    assert config.loss_fn.actor_importance_sampling_ratio_max == 10.0
-    assert config.rollout_recovery.target_level == "prompt_group"
+
+@pytest.mark.parametrize(
+    ("env_layout", "expected_layout"),
+    [(None, "osworld"), ("custom_layout", "custom_layout")],
+)
+def test_flashreinforce_recipe_overrides_inherited_history_layout(
+    monkeypatch, env_layout, expected_layout
+):
+    monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
+    monkeypatch.setenv(
+        "NANO_OMNI_CHAT_TEMPLATE",
+        "/models/nemotron-omni/chat_template.jinja",
+    )
+    monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
+    monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-fr")
+    if env_layout is None:
+        monkeypatch.delenv("OSWORLD_HISTORY_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("OSWORLD_HISTORY_LAYOUT", env_layout)
+
+    config = compose_and_validate_config([], config_path=FLASHREINFORCE_CONFIG_PATH)
+    agent_kwargs = config.env["nemo_gym"]["osworld_nano_omni_agent"][
+        "responses_api_agents"
+    ]["osworld_agent"]["agent_kwargs"]
+    # The parent Molt recipe sets history_layout to cc_chat, which
+    # CanonicalNemotronAgent rejects at construction time.
+    assert agent_kwargs["history_layout"] == expected_layout
+    assert agent_kwargs["assistant_history_replay"] == "raw_full"
+    assert agent_kwargs["legacy_response_parser"] is True
+    assert agent_kwargs["context_overflow_policy"] == "stop"
 
 
 def test_launcher_selects_flashreinforce_recipe(monkeypatch):

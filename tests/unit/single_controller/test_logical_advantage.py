@@ -1525,26 +1525,26 @@ def test_row_scope_filters_logprob_errors_per_segment(scope):
         torch.testing.assert_close(data["advantages"][:, 0], torch.zeros(3))
 
 
-def _divergence_gate_settings():
+def _divergence_gate_settings() -> tuple[GRPOConfig, ClippedPGLossConfig]:
     return (
-        {
-            "masked_reward_policy": "include",
-            "adv_estimator": {
-                "name": "grpo",
-                "normalize_rewards": False,
-                "use_leave_one_out_baseline": False,
-            },
-        },
-        {
-            "normalization": "global_token_mean",
-            "use_importance_sampling_correction": True,
-            "truncated_importance_sampling_type": "seq-mask-tis",
-            "is_correction_gating": "binary_kl",
-            "truncated_importance_sampling_ratio_min": 0.0,
-            "truncated_importance_sampling_ratio": 0.01,
-            "actor_importance_sampling_ratio_max": 10.0,
-            "force_on_policy_ratio": True,
-        },
+        GRPOConfig(
+            masked_reward_policy="include",
+            adv_estimator=AdvEstimatorConfig(
+                name="grpo",
+                normalize_rewards=False,
+                use_leave_one_out_baseline=False,
+            ),
+        ),
+        ClippedPGLossConfig(
+            normalization="global_token_mean",
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating="binary_kl",
+            truncated_importance_sampling_ratio_min=0.0,
+            truncated_importance_sampling_ratio=0.01,
+            actor_importance_sampling_ratio_max=10.0,
+            force_on_policy_ratio=True,
+        ),
     )
 
 
@@ -1555,16 +1555,22 @@ def test_divergence_gated_objective_is_a_supported_forest_objective(
     estimator, gating, ratio_min
 ):
     grpo, loss = _divergence_gate_settings()
-    grpo["adv_estimator"] = (
-        {"name": "reinforce_plus_plus", "minus_baseline": True}
-        if estimator == "reinforce_plus_plus"
-        else grpo["adv_estimator"]
+    if estimator == "reinforce_plus_plus":
+        grpo = grpo.model_copy(
+            update={
+                "adv_estimator": AdvEstimatorConfig(
+                    name="reinforce_plus_plus",
+                    minus_baseline=True,
+                )
+            }
+        )
+    loss = loss.model_copy(
+        update={
+            "is_correction_gating": gating,
+            "truncated_importance_sampling_ratio_min": ratio_min,
+        }
     )
-    loss |= {
-        "is_correction_gating": gating,
-        "truncated_importance_sampling_ratio_min": ratio_min,
-    }
-    validate_forest_objective(GRPOConfig(**grpo), ClippedPGLossConfig(**loss))
+    validate_forest_objective(grpo, loss)
 
 
 @pytest.mark.parametrize(
@@ -1596,15 +1602,20 @@ def test_divergence_gated_objective_rejects_unsupported_settings(
     grpo, loss = _divergence_gate_settings()
     with pytest.raises(ValueError, match=setting):
         validate_forest_objective(
-            GRPOConfig(**(grpo | grpo_update)),
-            ClippedPGLossConfig(**(loss | loss_update)),
+            grpo.model_copy(update=grpo_update),
+            loss.model_copy(update=loss_update),
         )
 
 
 def test_dr_grpo_forest_advantage_is_owner_reward_minus_group_mean():
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)]), ("b", [(1.0, 1), (1.0, 3)])])
     grpo, loss = _divergence_gate_settings()
-    ctrl = _controller(meta, data, grpo=grpo, loss=loss)
+    ctrl = _controller(
+        meta,
+        data,
+        grpo=grpo.model_dump(exclude_unset=True),
+        loss=loss.model_dump(exclude_unset=True),
+    )
 
     asyncio.run(ctrl._advantage_stage(meta))
 

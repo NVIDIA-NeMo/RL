@@ -92,6 +92,8 @@ env:
           # training on an RLVR task snapshot with frozen per-task evaluators.
           frozen_evaluator_root: ${oc.env:OSWORLD_RLVR_FUNCTIONS_ROOT,null}
           agent_kwargs:
+            # The selected agent renders its own history.
+            history_layout: ${oc.env:OSWORLD_HISTORY_LAYOUT,osworld}
             canonical_harness:
               # Omitted environment variables resolve to null and use Gym's
               # bundled harness. Paths and hashes must remain strings.
