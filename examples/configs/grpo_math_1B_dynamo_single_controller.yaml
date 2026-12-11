@@ -27,6 +27,9 @@ policy:
         session_affinity_ttl_secs: 300
         # Most sessions the frontends hold at once, across all of them.
         session_affinity_max_entries: 16777216
+        # Seconds a router remembers which engine it sent a prompt to, so it
+        # prefers that engine for the prompt's other samples (null disables it).
+        prompt_group_affinity_ttl_secs: null
         # Frontends, spread over the generation nodes; more than one syncs their
         # routers' in-flight load.
         num_frontends: 1

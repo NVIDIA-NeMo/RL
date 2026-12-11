@@ -52,6 +52,12 @@ class DynamoFrontendArgs(BaseModel, extra="forbid"):
     # Entries are allocated as sessions start and reaped after the TTL, so the cap
     # only bounds memory; a large run holds more sessions than Dynamo's own 65,536.
     session_affinity_max_entries: PositiveInt = 16_777_216
+    # Seconds a router remembers which engine it sent a prompt to, so it prefers
+    # that engine for the prompt's other samples, which can then share the
+    # prompt's KV blocks (Dynamo's --router-predicted-ttl-secs). A router
+    # remembers only its own decisions, so NeMo-Gym then sends every sample of a
+    # prompt to one frontend. None disables it.
+    prompt_group_affinity_ttl_secs: PositiveInt | None = None
     # Frontends, spread round-robin over the generation nodes, each with its own
     # router. More than one adds --router-replica-sync; with router_mode kv, every
     # router then sees the requests the others have in flight. NeMo-Gym keeps each
@@ -86,6 +92,16 @@ class DynamoFrontendArgs(BaseModel, extra="forbid"):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _prompt_group_affinity_routes_by_kv(self) -> "DynamoFrontendArgs":
+        if self.prompt_group_affinity_ttl_secs is not None and self.router_mode != "kv":
+            raise ValueError(
+                "dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs needs "
+                f"router_mode kv, not {self.router_mode}: only the KV router sends "
+                "a request to the engine that holds its prefix."
+            )
+        return self
+
 
 class DynamoCfg(BaseModel, extra="forbid"):
     """``policy.generation.dynamo_cfg``: the managed frontend."""
@@ -108,6 +124,15 @@ def dynamo_enabled(generation_config: Mapping[str, Any]) -> bool:
 def dynamo_cfg(generation_config: Mapping[str, Any]) -> DynamoCfg:
     """The validated ``dynamo_cfg`` block; an absent block means all defaults."""
     return DynamoCfg.model_validate(generation_config.get("dynamo_cfg") or {})
+
+
+def prompt_group_affinity_enabled(generation_config: Mapping[str, Any]) -> bool:
+    """Whether a Dynamo run sets ``frontend_args.prompt_group_affinity_ttl_secs``."""
+    return (
+        dynamo_enabled(generation_config)
+        and dynamo_cfg(generation_config).frontend_args.prompt_group_affinity_ttl_secs
+        is not None
+    )
 
 
 def trace_export_env() -> dict[str, str]:

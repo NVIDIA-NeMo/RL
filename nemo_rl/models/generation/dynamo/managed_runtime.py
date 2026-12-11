@@ -158,6 +158,11 @@ def frontend_argv(
             "--router-session-affinity-max-entries",
             str(dynamo_cfg.frontend_args.session_affinity_max_entries),
         ]
+    if dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs is not None:
+        argv += [
+            "--router-predicted-ttl-secs",
+            str(dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs),
+        ]
     extra = dynamo_cfg.frontend_args.extra_cli_args
     seen: set[str] = set()
     for token in extra:
