@@ -848,6 +848,20 @@ where $\sigma$ is the sample standard deviation (`correction=1`) of all valid re
 
 The option is rejected for other estimators, with `normalize_rewards: false`, and when set at all with `use_leave_one_out_baseline: false`, where $\sigma_i$ already covers the whole group. The default `null` keeps the per-rollout $\sigma_i$.
 
+### Reward-side reference KL
+
+By default, reference-policy KL (`loss_fn.reference_policy_kl_penalty`, estimated with `reference_policy_kl_type`) is added to the policy loss. With `loss_fn.use_kl_in_reward: true`, the loss zeroes its own KL term and the advantage estimator applies the penalty instead (`grpo`, `gdpo`, `reinforce_plus_plus`, and PPO's `gae`), so the penalty is applied once across the legacy and SingleController paths wherever the estimator is supported.
+
+For `grpo` and `gdpo` the penalty is subtracted token by token from the finished advantage:
+
+$$
+A_{i,t} = A_i - \beta \cdot \mathrm{KL}_{i,t}
+$$
+
+where $A_i$ is the usual sequence-level advantage and $\beta$ is `reference_policy_kl_penalty`. It is deliberately not folded into the group baseline or the normalization: the KL is a regularizer with an explicit coefficient, not a reward component, so rescaling it by a reward spread would make $\beta$ depend on the batch. For GDPO this means the per-component normalization, the weighted sum, and the final batch whitening act on the verifiable rewards only, and the KL is added after them.
+
+Tokens outside the loss mask, and tokens whose policy logprob is $-\infty$ (outside the top-k/top-p support), get no penalty. The estimator raises if either logprob tensor is missing instead of dropping the penalty, and a coefficient of `0` leaves the advantages unchanged. Unlike the loss-side term, the penalty is a constant reward: it carries no gradient through the sampled token's probability, and `use_on_policy_kl_approximation` does not apply to it.
+
 ## Metrics
 This feature is controlled by the parameters `wandb_name` and `tb_name`. We track a few metrics during training for scientific experimentation and to validate correctness as the run progresses.
 
