@@ -746,6 +746,7 @@ class NeMoRLOpenAIServingChatMixin:
                 logger=LOGGER,
                 routed_experts_dtype=host.routed_experts_dtype,
                 encode_for_wire=not capture_routes,
+                routed_experts_prompt_start=request.routed_experts_prompt_start,
             )
 
         return response

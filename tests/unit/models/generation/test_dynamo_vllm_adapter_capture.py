@@ -187,12 +187,13 @@ def _captured_call(
 
 
 def test_a_captured_token_in_call_is_staged_from_the_engine() -> None:
-    # vLLM routes every token but the last sampled one.
+    # vLLM routes every token but the last sampled one, and returns the routes
+    # from the call's routed_experts_prompt_start on: the prefix's last token.
     routes = np.arange(7 * 2 * 2, dtype=np.int16).reshape(7, 2, 2)
     final = _output(
         SPLICED,
         _completion([10, 11], "stop", routed_experts=routes[6:]),
-        prompt_routed_experts=routes[:6],
+        prompt_routed_experts=routes[len(PREFIX) - 1 : 6],
     )
     llm = _FakeLLM([final])
     host = _capturing_host(llm, vllm_kwargs={"enable_return_routed_experts": True})
@@ -211,6 +212,7 @@ def test_a_captured_token_in_call_is_staged_from_the_engine() -> None:
     ((prompt, params, _, _),) = llm.calls
     assert prompt["prompt_token_ids"] == SPLICED
     assert params.logprobs == 0
+    assert params.routed_experts_prompt_start == len(PREFIX) - 1
     # The model's own prefix, as the frontend spliced it, begins the call.
     assert host.token_capture.begun == [(TOKEN_IN, PREFIX, False)]
     (payload,) = host.token_capture.staged
@@ -218,8 +220,8 @@ def test_a_captured_token_in_call_is_staged_from_the_engine() -> None:
     message = payload["choices"][0]["message"]
     assert message["generation_token_ids"] == [10, 11]
     assert message["generation_log_probs"] == [-0.5, -0.5]
-    # As the native endpoint stages them: the full sequence's routes (none for
-    # the last token) from the boundary row, the prefix's last token, on.
+    # As the native endpoint stages them: the engine's routes (none for the
+    # last token) from the boundary row, the prefix's last token, on.
     (attachments,) = host.token_capture.attachments
     staged_routes = attachments["routed_experts"]
     expected = torch.full((5, 2, 2), R3_MISSING_ROUTE_SENTINEL, dtype=torch.int16)

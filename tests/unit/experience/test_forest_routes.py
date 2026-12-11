@@ -88,12 +88,13 @@ def _segment(
         prompt = prefix + [10, 11]
         VllmAsyncGenerationWorkerImpl._begin_request_capture(worker, request, prompt)
         payload = _served_content([12], [-0.25])
-        # Old prefix routes deliberately disagree everywhere. Only its last
-        # token may be overwritten; the new decode tail remains a sentinel.
+        # The engine returns a child's routes from the parent's last token on.
+        # That row overwrites the parent's sentinel; the new decode tail
+        # remains a sentinel.
         values = (
             [base + 1, base + 2, -1]
             if not ordinal
-            else [900, 901, base + 7, base + 3, base + 4, -1]
+            else [base + 7, base + 3, base + 4, -1]
         )
         if has_routes:
             payload["choices"][0]["message"]["routed_experts"] = torch.tensor(

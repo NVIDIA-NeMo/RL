@@ -59,11 +59,13 @@ def _routes(*rows: list[int]) -> torch.Tensor:
 def _assemble(calls: list[tuple[torch.Tensor, int, int]]) -> torch.Tensor:
     """Stage each call like the vLLM worker, then run the route executor.
 
-    Each call is ``(vllm_routes, prev_len, prompt_len)``.
+    Each call is ``(vllm_routes, prev_len, prompt_len)``, with the whole
+    sequence's routes: the engine returns them from the call's boundary row on.
     """
     spans, fragments = [], {}
     for index, (vllm_routes, prev_len, prompt_len) in enumerate(calls):
-        payload = {"choices": [{"message": {"routed_experts": vllm_routes}}]}
+        engine_routes = vllm_routes[prev_len - boundary_route_rows(prev_len) :]
+        payload = {"choices": [{"message": {"routed_experts": engine_routes}}]}
         staged = VllmAsyncGenerationWorkerImpl._delta_align_routed_experts(
             payload,
             prev_len=prev_len,

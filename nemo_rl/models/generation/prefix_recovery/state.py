@@ -45,7 +45,7 @@ class _CallProgress:
     # Set when the request's sampling settings would not carry across a cut,
     # so the call regenerates after a restore instead of resuming its prefix.
     uncuttable_reason: str | None
-    # Router replay: the full-sequence routes of the call's final output.
+    # Router replay: the routes of the call's final output.
     terminal_routed_experts: torch.Tensor | None
 
 
@@ -261,7 +261,7 @@ class _RequestCaptureState:
                 self._terminal_stop_reason = stop_reason
 
     def record_terminal_routes(self, routed_experts: torch.Tensor) -> None:
-        """Keep the full-sequence routes of the call's final output."""
+        """Keep the routes of the call's final output."""
         with self._lock:
             self._terminal_routed_experts = routed_experts
 
