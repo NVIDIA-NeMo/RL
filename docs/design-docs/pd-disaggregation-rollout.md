@@ -77,12 +77,9 @@ Which of the two boundaries actually costs depends on the platform:
 
 ## Refit safety
 
-With `in_flight_weight_updates: true`, engines update weights without draining active requests:
+**TODO — re-prefill a mid-decode request after an in-flight update.** With `in_flight_weight_updates`, a request that is already decoding keeps decoding against KV built under the old weights; the correct handling is to send it back to a prefill engine and re-prefill its prefix under the new ones. That is not implemented, so the tokens a request emits across an update boundary are produced from a mix of weights.
 
-- When `recompute_kv_cache_after_weight_updates: true`, NeMo RL invokes `engine.recompute_active_requests()` inside `control_action()` after loading the new weights. Active requests are freed and re-prefilled under the new weights, except disaggregated `transfer_bound` requests (in-flight KV transfers), which finish on the pre-update KV cache.
-- When `recompute_kv_cache_after_weight_updates: false`, requests already decoding finish their current turn against KV built under the pre-update weights.
-- In both cases, `reset_prefix_cache()` runs on every engine after the update so subsequent turns cannot reuse pre-update KV blocks and re-prefill cleanly under the new weights.
-- On TensorRT-LLM `v1.4.0rc6`, KV cache manager V2 asserts zero open KV caches in `clear_reusable_blocks()`. NeMo RL therefore defaults disaggregated in-flight / recompute engines to KV cache manager V1 (`use_kv_cache_manager_v2: false`) and `cache_transceiver_config.transceiver_runtime: "CPP"`, and rejects explicit `use_kv_cache_manager_v2: true`/`"auto"` or non-`"CPP"` transceiver runtimes at setup.
+Multi-turn bounds how far this propagates. `reset_prefix_cache()` runs on every engine after the update, so the next turn's prefill cannot reuse any pre-update block and re-prefills the whole conversation under the new weights — the staleness is confined to the turn that was in flight, rather than being carried forward by the prefix cache for the rest of the trajectory.
 
 ## Configuration
 
