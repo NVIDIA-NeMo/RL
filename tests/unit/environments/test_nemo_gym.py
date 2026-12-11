@@ -2656,6 +2656,51 @@ def test_spinup_hands_gym_the_policy_api_key_through_the_environment(monkeypatch
     assert "NEMO_RL_POLICY_API_KEY" not in os.environ
 
 
+@pytest.mark.nemo_gym
+def test_spinup_loads_gym_secrets_before_starting_gym_servers(tmp_path, monkeypatch):
+    """Secrets from $NEMO_GYM_SECRETS_ENV_FILE are in the actor's environment by the
+    time Gym starts its servers, which inherit it; the config carries no values."""
+    import os
+
+    import nemo_gym.cli as gym_cli
+    import nemo_gym.rollout_collection as gym_rollout_collection
+
+    import nemo_rl.environments.nemo_gym as nemo_gym_mod
+
+    started = _fake_gym_run_helper(
+        monkeypatch, nemo_gym_mod, gym_cli, gym_rollout_collection
+    )
+    env_at_start = []
+    fake_run_helper = gym_cli.RunHelper
+
+    class _RecordingRunHelper(fake_run_helper):
+        def start(self, *, global_config_dict_parser_config):
+            env_at_start.append(os.environ.get("NRL_TEST_JUDGE_KEY"))
+            super().start(
+                global_config_dict_parser_config=global_config_dict_parser_config
+            )
+
+    monkeypatch.setattr(gym_cli, "RunHelper", _RecordingRunHelper)
+    secrets_file = tmp_path / "secrets.env"
+    secrets_file.write_text("export NRL_TEST_JUDGE_KEY='sk-judge'\n")
+    monkeypatch.setenv(nemo_gym_mod.NEMO_GYM_SECRETS_ENV_FILE_VAR, str(secrets_file))
+    # Seed it so monkeypatch restores the environment after the test.
+    monkeypatch.setenv("NRL_TEST_JUDGE_KEY", "")
+
+    cfg = {
+        "initial_global_config_dict": {
+            "judge": {"api_key": "${oc.env:NRL_TEST_JUDGE_KEY}"}
+        },
+        "model_name": "policy",
+        "base_urls": ["http://127.0.0.1:1/v1"],
+    }
+    NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
+
+    assert env_at_start == ["sk-judge"]
+    # Gym must get the reference, not the value; each server resolves it itself.
+    assert started[-1]["judge"]["api_key"] == "${oc.env:NRL_TEST_JUDGE_KEY}"
+
+
 def _fake_gym_run_helper(monkeypatch, gym_mod, gym_cli, gym_rollout_collection):
     """Capture the global config `_spinup` hands to Gym, without starting one."""
     from unittest.mock import MagicMock

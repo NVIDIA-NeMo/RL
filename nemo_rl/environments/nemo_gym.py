@@ -779,6 +779,69 @@ _POLICY_SERVER_NAME = "policy_model"
 _NG_ROLLOUT_ID_BODY_KEY = "_ng_rollout_id"
 _TOKEN_CAPTURE_CONTROL_PREFIX = "/training-token-capture/control"
 _TOKEN_CAPTURE_CONTROL_ENV = "NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN"
+# Path to a KEY=VALUE file of secrets the Gym servers read through ${oc.env:...}.
+NEMO_GYM_SECRETS_ENV_FILE_VAR = "NEMO_GYM_SECRETS_ENV_FILE"
+
+
+def read_env_file(path: str) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` lines (optional ``export``, quotes, ``#`` comments) without a shell."""
+    values: dict[str, str] = {}
+    for lineno, raw in enumerate(Path(path).read_text().splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = line.removeprefix("export ").strip()
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not key.isidentifier():
+            # Name the line, never its text: a bad line in a secrets file is often a value.
+            raise ValueError(f"{path}:{lineno}: not a KEY=VALUE line")
+        if value[:1] in ("'", '"'):
+            # A quoted value must end with its own quote; anything after it is an error.
+            if len(value) < 2 or value[-1] != value[0]:
+                raise ValueError(
+                    f"{path}: {key}: unclosed quote or text after a quoted value"
+                )
+            value = value[1:-1]
+        else:
+            # As in a shell, a `#` after a space starts a comment.
+            value = value.split(" #", 1)[0].rstrip()
+        values[key] = value
+    return values
+
+
+def _load_gym_secrets_env_file() -> list[str]:
+    """Load ``$NEMO_GYM_SECRETS_ENV_FILE`` into this process's environment.
+
+    Only the file path is exported to the job; the values enter the NemoGym
+    actor's environment here and reach the Gym server processes it launches by
+    inheritance. Exported in the job instead, they would ride every Ray runtime
+    env, which Ray writes to runtime_env_agent.log.
+
+    Returns:
+        The names of the variables loaded (never their values).
+    """
+    secrets_file = os.environ.get(NEMO_GYM_SECRETS_ENV_FILE_VAR)
+    if not secrets_file:
+        return []
+    secrets_env = read_env_file(secrets_file)
+    # NeMo RL generates these per job; a copy in the file would silently replace them.
+    reserved = sorted(
+        secrets_env.keys()
+        & {
+            _POLICY_API_KEY_ENV,
+            _TOKEN_CAPTURE_CONTROL_ENV,
+            NEMO_GYM_SECRETS_ENV_FILE_VAR,
+        }
+    )
+    if reserved:
+        raise ValueError(
+            f"{secrets_file} sets {', '.join(reserved)}, which NeMo RL sets itself"
+        )
+    os.environ.update(secrets_env)
+    return sorted(secrets_env)
+
+
 # How long a terminal manifest read waits for an in-flight capture call to
 # resolve, and the poll interval. The bound must cover one full generation
 # (the engine finishes a disconnected call before its ledger row lands).
@@ -1542,6 +1605,14 @@ Depending on your data shape, you may want to change these values."""
             }
             self._control_timeout_s = float(
                 token_capture.get("control_timeout_s") or 60.0
+            )
+
+        # Secrets the Gym servers read through ${oc.env:...} (a judge key, say).
+        loaded_secrets = _load_gym_secrets_env_file()
+        if loaded_secrets:
+            print(
+                f"Loaded Gym secrets from ${NEMO_GYM_SECRETS_ENV_FILE_VAR}: "
+                f"{', '.join(loaded_secrets)}"
             )
 
         self.rh = RunHelper()
