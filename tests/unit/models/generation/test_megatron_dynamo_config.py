@@ -264,8 +264,8 @@ def test_experts_wider_than_tp_size_every_engine_and_its_nvlink_span() -> None:
 
 
 def test_each_role_builds_its_engines_with_its_own_expert_grid() -> None:
-    """Prefill at TP 1 / EP 4 / ETP 2 next to TP 1 / EP 1 decode engines: each
-    role's dedicated inference layout carries its own EP and ETP."""
+    """Shared TP 1 / EP 2; prefill overrides to EP 4 / ETP 2 and decode down to
+    EP 1: each role's dedicated inference layout carries its own EP and ETP."""
     generation = _megatron_config(
         prefill_engine={
             "expert_model_parallel_size": 4,
@@ -273,7 +273,9 @@ def test_each_role_builds_its_engines_with_its_own_expert_grid() -> None:
         },
         decode_engine={"expert_model_parallel_size": 1},
     )
-    generation["mcore_generation_config"]["tensor_model_parallel_size"] = 1
+    generation["mcore_generation_config"].update(
+        {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 2}
+    )
     policy = _policy(generation)
 
     for role, ep, etp in (("prefill", 4, 2), ("decode", 1, 1)):
@@ -347,25 +349,53 @@ def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> No
             {"prefill": 8, "decode": 8},
             id="etp_and_pp",
         ),
-        # Grids that do not nest: the smallest width both divide.
-        pytest.param(
-            {"tensor_model_parallel_size": 2, "expert_model_parallel_size": 3},
-            {},
-            {"prefill": 6, "decode": 6},
-            id="tp2_ep3",
-        ),
     ],
 )
 def test_engine_width_holds_the_dense_and_expert_grids(
     layout, decode, expected
 ) -> None:
-    """An engine spans the smallest rank count TP x PP x CP and ETP x EP x PP divide."""
+    """An engine spans the wider of TP x PP x CP and ETP x EP x PP."""
     generation = _megatron_config(decode_engine=decode)
     generation["mcore_generation_config"].update(layout)
     policy = _policy(generation)
 
     assert engine_width(policy, "prefill") == expected["prefill"]
     assert engine_widths(policy) == expected
+
+
+@pytest.mark.parametrize(
+    ("layout", "decode", "match"),
+    [
+        # A TP pair would span two expert groups: TP [2,3] vs EP [0,1,2] [3,4,5].
+        pytest.param(
+            {"tensor_model_parallel_size": 2, "expert_model_parallel_size": 3},
+            {},
+            r"prefill engines .*\(2\) .*\(3\) to divide the other",
+            id="tp2_ep3",
+        ),
+        pytest.param(
+            {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 3},
+            {},
+            r"prefill engines .*\(4\) .*\(3\) to divide the other",
+            id="tp4_ep3",
+        ),
+        # Checked per role: only the decode override breaks the nesting.
+        pytest.param(
+            {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 2},
+            {"expert_model_parallel_size": 3},
+            r"decode engines .*mcore_generation_config\.decode_engine",
+            id="decode_override_does_not_nest",
+        ),
+    ],
+)
+def test_engine_width_refuses_grids_that_do_not_nest(layout, decode, match) -> None:
+    """Grids that do not nest would split a TP group across expert groups and hang."""
+    generation = _megatron_config(decode_engine=decode)
+    generation["mcore_generation_config"].update(layout)
+    policy = _policy(generation)
+
+    with pytest.raises(ValueError, match=match):
+        engine_widths(policy)
 
 
 @pytest.mark.parametrize(

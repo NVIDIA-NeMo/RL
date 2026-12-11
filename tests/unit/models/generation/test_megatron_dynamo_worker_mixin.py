@@ -278,6 +278,21 @@ def test_dynamo_worker_builds_the_handoff_engine(engine_modules, role):
     plain.assert_not_called()
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_dummy_slot_override_matches_the_handoff_engine(role):
+    """MCore's engine_factory takes this flag from the engine class; the
+    override hard-codes it, so check the two still agree."""
+    from megatron.inference.integrations.dynamo.dynamic_engine import (
+        DynamoDynamicInferenceEngine,
+    )
+
+    overrides = _bare_worker(role)._inference_config_overrides()
+    assert (
+        overrides["reserve_recurrent_state_dummy_slot"]
+        == DynamoDynamicInferenceEngine.requires_recurrent_state_dummy_slot
+    )
+
+
 def test_engine_state_reset_clears_the_event_reporter_and_endpoint():
     worker = _bare_worker(role="prefill")
     worker._dynamo_event_reporter = MagicMock()

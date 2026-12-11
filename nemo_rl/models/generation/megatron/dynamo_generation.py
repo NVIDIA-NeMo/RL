@@ -271,7 +271,8 @@ class MegatronDynamoEngineHandle:
         node_ip: The node rank zero sits on: where the engine's coordinator
             listens.
         workers: Every worker of the engine, in rank order.
-        leader: The worker leading the engine's single DP shard.
+        leader: The worker leading DP shard 0, which hosts the engine's
+            coordinator and Dynamo endpoint.
     """
 
     role: Role
@@ -303,7 +304,8 @@ class MegatronDynamoEngineHandle:
                 coordinator listens.
 
         Returns:
-            A handle holding the workers in rank order and the single DP shard's leader.
+            A handle holding the workers in rank order and the leader of DP
+            shard 0.
         """
         group = generation.worker_group
         workers = tuple(group.workers)
