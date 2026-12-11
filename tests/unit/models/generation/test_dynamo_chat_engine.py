@@ -18,8 +18,12 @@ here they are replaced by what they return, so each test checks what the
 engine does between the render and the reply.
 """
 
+import ast
 import asyncio
+import importlib.util
 import json
+from collections.abc import Sequence
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +32,7 @@ pytestmark = pytest.mark.vllm
 pytest.importorskip("dynamo._core")
 pytest.importorskip("vllm")
 
+from dynamo._core import _convert_preprocessed_request  # noqa: E402
 from dynamo.llm.exceptions import (  # noqa: E402
     HttpError,
     InvalidArgument,
@@ -39,6 +44,7 @@ from nemo_rl.models.generation.dynamo.managed_runtime import (  # noqa: E402
 )
 from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.render_pool import (  # noqa: E402
+    MediaFeature,
     RenderedCall,
 )
 from nemo_rl.models.generation.gym_call import (  # noqa: E402
@@ -48,6 +54,8 @@ from nemo_rl.models.generation.gym_call import (  # noqa: E402
 
 EOS = 2
 MAX_MODEL_LEN = 16
+# The size of the blocks the engines' KV events are hashed in.
+KV_BLOCK = 2
 GENERATION = {
     "temperature": 0.7,
     "top_p": 0.9,
@@ -81,7 +89,9 @@ def _rendered(**fields) -> RenderedCall:
             "admission": None,
             "serving_admission": None,
             "verify_retained_media": False,
+            "rewritten_history": False,
             "has_media": False,
+            "media_features": {},
             "request": {"model": "model", "max_tokens": None},
             "request_max_tokens": None,
             "reasoning_ended": None,
@@ -221,6 +231,7 @@ def _serve(pool, router, request, capture=None, context=None) -> list[dict]:
         pool=pool,
         routed_engine=router,
         spec={"generation": GENERATION},
+        kv_block_size=KV_BLOCK,
         capture=capture or _Capture(),
     )
 
@@ -350,7 +361,130 @@ def test_a_media_call_forwards_the_request_it_rendered() -> None:
     assert routed["extra_args"][chat_engine.CALL_KEY]["multimodal"] == {
         "body": body,
         "template_token_ids": [1, 3, 4],
+        "mm_hashes": {},
     }
+
+
+@pytest.mark.parametrize("rewritten_history", [False, True])
+def test_a_root_forwards_rewritten_history(rewritten_history: bool) -> None:
+    pool = _Pool(_rendered(rewritten_history=rewritten_history))
+    router = _Router()
+    _serve(pool, router, _call({}), _Capture())
+    (routed,) = router.requests
+    plan = routed["extra_args"][chat_engine.CALL_KEY]["prepared_prompt"]
+    assert plan["rewritten_history"] is rewritten_history
+
+
+# Images as the render pool reports them, by vLLM's hash.
+CAT, DOG, BIRD = "0a" * 32, "0b" * 32, "0c" * 32
+CAT_ID, DOG_ID, BIRD_ID = (int(mm_hash[:16], 16) for mm_hash in (CAT, DOG, BIRD))
+
+
+def _dynamos_media_marker():
+    # Read from source: dynamo.vllm.multimodal_utils imports Dynamo's vLLM integration.
+    package = Path(importlib.util.find_spec("dynamo.vllm").origin).parent
+    tree = ast.parse((package / "multimodal_utils/request_processor.py").read_text())
+    (function,) = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "mark_forwarded_mm_hashes_for_routing"
+    ]
+    namespace: dict = {}
+    code = compile(ast.Module([function], []), "request_processor.py", "exec")
+    exec(code, {"Sequence": Sequence}, namespace)
+    return namespace["mark_forwarded_mm_hashes_for_routing"]
+
+
+def _named(*media_ids: int) -> dict:
+    """A block of the prompt, as the router is told it holds these images."""
+    return {"mm_objects": [{"mm_hash": i, "offsets": []} for i in media_ids]}
+
+
+def test_a_media_call_tells_the_router_which_blocks_hold_which_image() -> None:
+    # Images of one size render to the same placeholder ids (9).
+    template = [1, *[9] * 12]
+    # A caller's own id for an image is not one the router knows it by, even
+    # one that starts with 16 hex digits.
+    own_id = "0123456789abcdef-photo"
+    images = [
+        MediaFeature(own_id, offset=1, length=2),
+        # Ends on the last id of a block.
+        MediaFeature(CAT, offset=3, length=5),
+        MediaFeature(DOG, offset=8, length=1),
+        # Reaches the 13th id, which is in no whole block.
+        MediaFeature(BIRD, offset=9, length=4),
+    ]
+    pool = _Pool(
+        _rendered(
+            template_token_ids=template,
+            has_media=True,
+            media_features={"image": images},
+        )
+    )
+    router = _Router()
+
+    _serve(pool, router, _call({}))
+
+    (routed,) = router.requests
+    routing_info = {
+        # The prompt's own ids, in whole blocks of two.
+        "routing_token_ids": template,
+        "block_mm_infos": [
+            None,
+            _named(CAT_ID),
+            _named(CAT_ID),
+            _named(CAT_ID),
+            _named(DOG_ID, BIRD_ID),
+            _named(BIRD_ID),
+        ],
+        "expanded_prompt_len": len(template),
+    }
+    assert routed["mm_routing_info"] == routing_info
+    assert routed["token_ids"] == template
+    # Dynamo's own conversion of the request drops a key it does not know.
+    for fast_path in (False, True):
+        converted = _convert_preprocessed_request(routed, fast_path)
+        assert converted["mm_routing_info"] == routing_info
+    # The engine gives vLLM these keys, which carry the same IDs, marked as
+    # Dynamo's own code marks them.
+    media = routed["extra_args"][chat_engine.CALL_KEY]["multimodal"]
+    assert media["mm_hashes"] == {
+        "image": [own_id, *_dynamos_media_marker()([CAT, DOG, BIRD])]
+    }
+
+
+@pytest.mark.parametrize(
+    "offset,block_mm_infos",
+    [
+        # After the splice point the image moves with the template's tail.
+        (len(HISTORY), [None, None, _named(CAT_ID)]),
+        # A range the final prompt does not have: the engine fails this call.
+        (1, None),
+    ],
+)
+def test_a_spliced_media_call_tells_the_router_its_image_in_the_final_prompt(
+    offset, block_mm_infos
+) -> None:
+    pool = _Pool(
+        _rendered(
+            template_token_ids=TEMPLATE,
+            history_token_ids=HISTORY,
+            admission=_admission(TOKEN_IN),
+            serving_admission=_admission(TOKEN_IN),
+            has_media=True,
+            media_features={"image": [MediaFeature(CAT, offset=offset, length=1)]},
+        )
+    )
+    router = _Router()
+
+    _serve(pool, router, _call({"ng_capture": TOKEN_IN}), _Capture())
+
+    (routed,) = router.requests
+    assert routed["token_ids"] == SPLICED
+    assert (routed.get("mm_routing_info") or {}).get("block_mm_infos") == (
+        block_mm_infos
+    )
 
 
 def test_a_token_in_call_splices_the_prefix_staged_in_tq() -> None:
@@ -571,6 +705,7 @@ def test_render_workers_start_at_registration_only_where_chat_is_served(
         runtime_config=lambda: {"runtime_data": {chat_engine.RUNTIME_DATA_KEY: spec}},
         name=lambda: "model",
         local_dir=lambda: "/snapshots/model",
+        to_json_str=lambda: json.dumps({"kv_cache_block_size": KV_BLOCK}),
     )
 
     async def register() -> None:
@@ -640,6 +775,7 @@ def test_registration_keeps_render_workers_built_from_the_same_settings(
         runtime_config=lambda: {"runtime_data": {chat_engine.RUNTIME_DATA_KEY: spec}},
         name=lambda: "model",
         local_dir=lambda: "/snapshots/registered",
+        to_json_str=lambda: json.dumps({"kv_cache_block_size": KV_BLOCK}),
     )
 
     async def launch_then_register() -> None:

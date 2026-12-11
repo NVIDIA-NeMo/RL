@@ -37,6 +37,11 @@ tests/test_suites/llm/grpo-moonlight-16ba3b-4n8g-megatron-vllm-tp2ep16.sh
 
 # SingleController + Gym HTTP with multiple API servers and token capture.
 tests/test_suites/llm/grpo-qwen3-0.6b-1n8g-megatron-vllm-tp2-single-controller-gym-api8.sh
+tests/test_suites/llm/grpo-qwen3-0.6b-1n8g-megatron-vllm-tp2-single-controller-gym-mask-rules.sh
+
+# nsys profiling: the Megatron recipe with NRL_NSYS_* set and vLLM TP=2; asserts the
+# per-worker .nsys-rep counts (policy + inner vLLM TP workers), not just the exit code
+tests/test_suites/llm/grpo-llama3.2-1b-instruct-1n8g-megatron-nsys.sh
 
 # Functional 32b run
 tests/test_suites/llm/grpo-qwen2.5-32b-32n8g-automodel-tp8-actckpt.v3.sh
@@ -365,6 +370,8 @@ tests/test_suites/llm/ppo-qwen3-30ba3b-3n8g-megatron-cp2-r3-async-single-control
 
 # SingleController Forest PPO on context-compaction rows (Qwen3-0.6B, Gym BrowseComp), with checkpoint/resume
 tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest.sh
+tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-masked-whitening.sh
+tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged.sh
 tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-capped.sh
 
 ########
@@ -372,8 +379,11 @@ tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-
 ########
 
 # GDPO over the example_tool_call_multireward NeMo Gym env (correctness / format /
-# schema_valid), Qwen2.5-1.5B — exercises the multi-reward gym rollout path end to end:
-# reward_components -> reward/<name> bridge -> GDPO with per-reward weights. Replaces the
-# native-rollout reward-weights nightly (that path is already covered on main; the
-# reward_weights math itself is covered by unit tests).
-tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-gym-multireward.sh
+# schema_valid), Qwen2.5-1.5B, on the SingleController path — exercises the multi-reward gym
+# rollout path end to end:
+# reward_components -> reward/<name> bridge -> GDPO with per-reward weights.
+tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-megatron-vllm-gym-single-controller-multireward.sh
+
+# GDPO over the native math_multi_reward environment (GSM8K; correctness / integer /
+# format), Qwen2.5-1.5B-Instruct, on the SingleController path.
+tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-megatron-vllm-single-controller-multireward.sh

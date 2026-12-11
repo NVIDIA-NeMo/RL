@@ -29,6 +29,7 @@ from tensordict import TensorDict
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
+    GDPOAdvantageEstimator,
     GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
     create_advantage_estimator,
@@ -58,10 +59,25 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     row_group_ids,
     split_meta_by_prompt_group,
 )
-from nemo_rl.algorithms.single_controller_utils.config import AdvantageConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AdvantageConfig,
+    ForestConfig,
+    TokenCaptureConfig,
+)
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     DebugWriterConfig,
     JsonDebugWriter,
+)
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+    reduce_masking_stats,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    accumulate_rollout_stats,
+    merge_stats_accumulator,
+    new_rollout_stats_accumulator,
+    reduce_rollout_stats,
+    stats_accumulator_to_rpc,
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     AdvantagePartial,
@@ -70,7 +86,11 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
 )
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import GROUP_ID_TAG, GROUP_TOKEN_MEAN_WEIGHT
+from nemo_rl.data_plane.schema import (
+    GROUP_ID_TAG,
+    GROUP_TOKEN_MEAN_WEIGHT,
+    INPUT_LENGTHS,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.rpc_guard import assert_metadata_only
@@ -110,6 +130,7 @@ def test_from_master_config_uses_typed_logger(
             log_full_train_data=log_full_train_data,
             debug_writer=DebugWriterConfig(target="json"),
         ),
+        token_capture=TokenCaptureConfig(),
     )
 
     config = AdvantageStageConfig.from_master_config(master_config)
@@ -128,6 +149,7 @@ class TestInputFields:
             adv.sample_mask_field,
             adv.mask_sample_field,
             adv.truncated_field,
+            INPUT_LENGTHS,
         ]
 
     def test_policy_logprobs_pull_both_logprob_columns(self) -> None:
@@ -182,6 +204,32 @@ class TestRpcBoundaryStaysMetadataOnly:
             opd_stat_sum=2.0,
             opd_stat_sumsq=2.5,
             opd_stat_count=2,
+        )
+        assert_metadata_only(outcome)
+
+    def test_outcome_with_row_stats_carries_no_payload(self) -> None:
+        stats = new_rollout_stats_accumulator()
+        accumulate_rollout_stats(
+            stats,
+            prompt_ids=torch.tensor([0, 0, 1, 1]),
+            rewards=torch.tensor([1.0, 0.0, 1.0, 1.0]),
+            sample_mask=torch.ones(4),
+            token_mask=torch.tensor([[0, 1, 1], [0, 1, 0], [1, 1, 1], [0, 0, 1]]),
+            truncated=torch.zeros(4, dtype=torch.bool),
+            seq_lens=torch.tensor([3, 3, 3, 3]),
+        )
+        outcome = AdvantageOutcome(
+            meta=KVBatchMeta(
+                partition_id="rollout_data",
+                task_name="train",
+                sample_ids=["sample-0"],
+                fields=["advantages"],
+            ),
+            has_valid_training_tokens=True,
+            num_mask_sample_filtered=0,
+            reward_partial=RewardPartial.from_rows(torch.tensor([1.0])),
+            advantage_partial=AdvantagePartial.from_values(torch.tensor([0.5])),
+            rollout_stats=stats_accumulator_to_rpc(stats),
         )
         assert_metadata_only(outcome)
 
@@ -499,6 +547,11 @@ def test_rpc_dataclass_fields_are_classified() -> None:
         # disk shard-side.
         "train_data_dump_s",
         "train_data_dump_receipt",
+        # One scalar per row as plain lists (rewards, mask flags, generated
+        # tokens, turns, sequence length, group index), never per-token data:
+        # the step's percentiles and per-group stats need the rows.
+        "masking_stats",
+        "rollout_stats",
     }
 
 
@@ -573,6 +626,69 @@ def _pool_meta() -> KVBatchMeta:
             for i in range(NUM_GROUPS * GROUP_SIZE)
         ],
     )
+
+
+@pytest.mark.parametrize("scaling", [False, True])
+def test_gdpo_discovers_components_and_matches_legacy(scaling: bool) -> None:
+    rows = _rows()
+    for i, row in enumerate(rows.values()):
+        row["reward/a"] = torch.tensor(float(i % 3))
+        row["reward/b"] = torch.tensor(float(i % 4) / 3)
+        row["total_reward"] = row["reward/a"] + row["reward/b"]
+    store = _RowStore(rows)
+    algo = GRPOConfig(
+        seq_logprob_error_threshold=None,
+        adv_estimator=AdvEstimatorConfig(
+            name="gdpo", reward_weights={"a": 0.5, "b": 2.0}
+        ),
+        reward_scaling=RewardScalingConfig(
+            enabled=scaling,
+            source_min=0.0,
+            source_max=1.0,
+            target_min=-1.0,
+            target_max=1.0,
+        ),
+    )
+    estimator = GDPOAdvantageEstimator(algo.adv_estimator, ClippedPGLossConfig())
+    meta = _pool_meta().with_fields(["reward/b", "reward/a"])
+    batch = {
+        key: torch.stack([row[key] for row in rows.values()])
+        for key in ("total_reward", "reward/a", "reward/b")
+    }
+    if scaling:
+        batch = {key: value.clamp(0, 1) * 2 - 1 for key, value in batch.items()}
+    expected = estimator.compute_advantage(
+        prompt_ids=torch.arange(NUM_GROUPS).repeat_interleave(GROUP_SIZE).unsqueeze(-1),
+        rewards=batch["total_reward"],
+        mask=torch.ones(NUM_GROUPS * GROUP_SIZE, SEQ),
+        repeated_batch=batch,
+        valid_mask=torch.ones(NUM_GROUPS * GROUP_SIZE),
+    )
+    computer = AdvantageComputer(
+        store,
+        config=_config(algo=algo, shardable=False),
+        advantage_estimator=estimator,
+    )
+    asyncio.run(computer.run(AdvantageRequest(meta=meta)))
+    actual = torch.stack([row["advantages"] for row in rows.values()])
+    torch.testing.assert_close(actual, expected)
+    assert rows["s2"]["reward/a"].item() == 2.0
+
+
+def test_gdpo_rejects_a_single_reward_payload() -> None:
+    algo = GRPOConfig(
+        seq_logprob_error_threshold=None,
+        adv_estimator=AdvEstimatorConfig(name="gdpo"),
+    )
+    computer = AdvantageComputer(
+        _RowStore(_rows()),
+        config=_config(algo=algo, shardable=False),
+        advantage_estimator=GDPOAdvantageEstimator(
+            algo.adv_estimator, ClippedPGLossConfig()
+        ),
+    )
+    with pytest.raises(ValueError, match="multiple reward/<name> columns"):
+        asyncio.run(computer.run(AdvantageRequest(meta=_pool_meta())))
 
 
 class _InlineActor:
@@ -685,6 +801,8 @@ def _controller(
     ctrl._opd_stat_sum = ctrl._opd_stat_sumsq = 0.0
     ctrl._opd_stat_count = 0
     ctrl._opd_gap_sum = 0.0
+    ctrl._masking_stats_acc = new_masking_stats_accumulator()
+    ctrl._rollout_stats_acc = new_rollout_stats_accumulator()
     ctrl._step_log_dict = {
         "reward_partials": [],
         "advantage_partials": [],
@@ -712,7 +830,11 @@ def _run(estimator_name: str, num_actors: int):
         seq_logprob_error_metrics=ctrl._step_log_dict["seq_logprob_error_metrics"],
     )
     opd = (ctrl._opd_stat_sum, ctrl._opd_stat_sumsq, ctrl._opd_stat_count)
-    return ctrl, advantages, metrics, has_valid, opd
+    stats = (
+        reduce_masking_stats(ctrl._masking_stats_acc),
+        reduce_rollout_stats(ctrl._rollout_stats_acc),
+    )
+    return ctrl, advantages, metrics, has_valid, opd, stats
 
 
 @pytest.mark.parametrize("estimator_name", ["grpo", "opd"])
@@ -724,14 +846,23 @@ def test_sharded_pool_matches_in_process(estimator_name: str) -> None:
     that share prompt text too, now that the baseline keys on GROUP_ID_TAG
     rather than on the prompt tokens.
     """
-    _, adv_local, metrics_local, valid_local, opd_local = _run(estimator_name, 0)
-    ctrl, adv_pool, metrics_pool, valid_pool, opd_pool = _run(estimator_name, 3)
+    _, adv_local, metrics_local, valid_local, opd_local, stats_local = _run(
+        estimator_name, 0
+    )
+    ctrl, adv_pool, metrics_pool, valid_pool, opd_pool, stats_pool = _run(
+        estimator_name, 3
+    )
     # 6 groups over 3 actors: every actor got exactly 2 whole groups.
     assert [actor.calls for actor in ctrl._advantage_actors] == [[8], [8], [8]]
     torch.testing.assert_close(adv_pool, adv_local)
     assert metrics_pool == pytest.approx(metrics_local)
     assert valid_pool == valid_local
     assert opd_pool == pytest.approx(opd_local)
+    # Each shard numbers its groups from 0; the controller must re-base them.
+    assert stats_pool[1]["groups/count"] == NUM_GROUPS
+    assert stats_pool[0]["masking/groups"] == NUM_GROUPS
+    assert stats_pool[0] == pytest.approx(stats_local[0])
+    assert stats_pool[1] == pytest.approx(stats_local[1])
 
 
 def test_opd_global_baseline_pool_matches_full_batch() -> None:
@@ -750,6 +881,7 @@ def test_opd_global_baseline_pool_matches_full_batch() -> None:
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
+        token_capture=TokenCaptureConfig(),
     )
     config = AdvantageStageConfig.from_master_config(master_config)
     gaps = torch.tensor([1.0, 3.0, 5.0, 9.0, 11.0, 13.0]).repeat_interleave(GROUP_SIZE)
@@ -787,6 +919,7 @@ def test_ppo_pool_preserves_advantages_and_returns(normalize_advantages: bool) -
         async_rl=SimpleNamespace(
             log_full_train_data=False, debug_writer=DebugWriterConfig()
         ),
+        token_capture=TokenCaptureConfig(),
     )
     config = AdvantageStageConfig.from_master_config(master_config)
     rewards = torch.arange(NUM_GROUPS * GROUP_SIZE, dtype=torch.float32)
@@ -1432,6 +1565,122 @@ def test_request_override_applies_the_threshold_like_the_separate_pass(override)
     assert masks == expected
 
 
+# ── grpo.masked_reward_policy ──────────────────────────────────────────────
+
+
+def test_infra_timeout_is_not_counted_as_a_placeholder() -> None:
+    meta = _meta_for_group_sizes([2])
+    rows = {
+        sid: {
+            "total_reward": torch.tensor(0.0),
+            "token_mask": torch.zeros(SEQ) if index == 0 else torch.ones(SEQ),
+            "sample_mask": torch.tensor(0.0),
+            "is_placeholder": torch.tensor(index == 0),
+            "mask_sample": torch.tensor(index == 1),
+            "truncated": torch.tensor(False),
+            "input_lengths": torch.tensor(SEQ),
+        }
+        for index, sid in enumerate(meta.sample_ids)
+    }
+    meta = meta.with_fields(list(rows[meta.sample_ids[0]]))
+    computer = AdvantageComputer(
+        _RowStore(rows),
+        config=_config(
+            algo=GRPOConfig(
+                num_generations_per_prompt=2,
+                seq_logprob_error_threshold=None,
+                masked_reward_policy="exclude_infra",
+            )
+        ),
+        advantage_estimator=_RecordingEstimator(),
+    )
+    outcome = asyncio.run(computer.run(AdvantageRequest(meta=meta)))
+    assert not outcome.has_valid_training_tokens
+    assert outcome.masking_stats is not None
+    masking = new_masking_stats_accumulator()
+    merge_stats_accumulator(masking, outcome.masking_stats)
+    metrics = reduce_masking_stats(masking)
+    assert metrics["masking/placeholder_rows"] == 1
+    assert metrics["masking/env_flag_rows"] == 1
+    assert metrics["masking/masked_rows"] == 1
+    assert metrics["masking/masked_frac"] == 1.0
+
+
+class _RecordingEstimator:
+    """Records what the stage hands the estimator; returns zero advantages."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, torch.Tensor]] = []
+
+    def compute_advantage(self, prompt_ids, rewards, mask, valid_mask=None, **_):
+        self.calls.append({"mask": mask.clone(), "valid_mask": valid_mask.clone()})
+        return torch.zeros_like(mask)
+
+
+@pytest.mark.parametrize("policy", ["exclude", "include"])
+def test_masked_rows_enter_the_baseline_only_under_include(policy) -> None:
+    """An env-flagged row never trains; masked_reward_policy decides its baseline weight."""
+    keep_in_baseline = policy == "include"
+    meta = _meta_for_group_sizes([4])
+    rewards = [1.0, 1.0, 1.0, 0.0]
+    rows = {
+        sid: {
+            "total_reward": torch.tensor(rewards[i]),
+            "token_mask": torch.ones(SEQ),
+            "sample_mask": torch.tensor(1.0),
+            # The failing row is the one the env (or a mask_sample rule) flagged.
+            "mask_sample": torch.tensor(i == 3),
+            "truncated": torch.tensor(False),
+            "input_lengths": torch.tensor(SEQ),
+        }
+        for i, sid in enumerate(meta.sample_ids)
+    }
+    estimator = _RecordingEstimator()
+    computer = AdvantageComputer(
+        _RowStore(rows),
+        config=_config(
+            algo=GRPOConfig(
+                num_generations_per_prompt=4,
+                seq_logprob_error_threshold=None,
+                masked_reward_policy=policy,
+            )
+        ),
+        advantage_estimator=estimator,
+    )
+    outcome = asyncio.run(computer.run(AdvantageRequest(meta=meta)))
+
+    (call,) = estimator.calls
+    # The flagged row never contributes a gradient either way.
+    assert call["mask"][3].sum() == 0
+    assert call["mask"][:3].bool().all()
+    # Only the policy decides whether its reward counts in the group baseline.
+    expected = [1.0, 1.0, 1.0, 1.0 if keep_in_baseline else 0.0]
+    assert call["valid_mask"].tolist() == expected
+
+    masking = new_masking_stats_accumulator()
+    assert outcome.masking_stats is not None
+    merge_stats_accumulator(masking, outcome.masking_stats)
+    metrics = reduce_masking_stats(masking)
+    assert metrics["masking/env_flag_rows"] == 1.0
+    assert metrics["masking/trained_rows"] == 3.0
+    assert metrics["masking/baseline_rows"] == (4.0 if keep_in_baseline else 3.0)
+
+    # Group spread follows the baseline rows; per-sample stats stay on trained rows.
+    rollout = new_rollout_stats_accumulator()
+    assert outcome.rollout_stats is not None
+    merge_stats_accumulator(rollout, outcome.rollout_stats)
+    stats = reduce_rollout_stats(rollout)
+    assert stats["reward/pass_frac"] == 1.0
+    if keep_in_baseline:
+        assert stats["groups/mixed_count"] == 1.0
+        assert stats["groups/all_pass_frac"] == 0.0
+        assert stats["groups/zero_advantage_sample_frac"] == 0.0
+    else:
+        assert stats["groups/mixed_count"] == 0.0
+        assert stats["groups/all_pass_frac"] == 1.0
+        assert stats["groups/zero_advantage_sample_frac"] == 1.0
+
+
 class TestAgentOverrides:
     """grpo.agent_overrides: per-environment overlong filtering and normalization.
 
@@ -1522,6 +1771,13 @@ class TestAgentOverrides:
         assert f"num_masked_seqs_by_overlong_filtering/{self.OTHER}" not in metrics
         assert metrics["num_masked_seqs_by_overlong_filtering"] == 1
         assert metrics["num_rows_without_agent_tag"] == 0
+        # masking/* attributes the row to overlong filtering, not to the seq-logprob check.
+        masking = new_masking_stats_accumulator()
+        assert mixed_outcome.masking_stats is not None
+        merge_stats_accumulator(masking, mixed_outcome.masking_stats)
+        masking_metrics = reduce_masking_stats(masking)
+        assert masking_metrics["masking/truncated_masked_rows"] == 1.0
+        assert masking_metrics["masking/seq_logprob_error_rows"] == 0.0
 
     def test_overrides_with_the_opposite_run_wide_settings(self) -> None:
         """The reverse direction: the run filters and does not normalize; one agent
@@ -1593,3 +1849,36 @@ class TestAgentOverrides:
         metrics = outcome.sample_mask_metrics
         assert metrics["num_rows_without_agent_tag"] == NUM_GROUPS * GROUP_SIZE
         assert metrics[f"num_masked_seqs_by_overlong_filtering/{self.GRADED}"] == 0
+
+
+@pytest.mark.parametrize(
+    "forest,expected",
+    [
+        ({}, False),
+        ({"owner_failure_scope": "row"}, True),
+        ({"mask_uncontinued_roots": True}, True),
+    ],
+)
+def test_finalizer_masks_rows_follows_row_masking_options(
+    tmp_path: Path, forest: dict, expected: bool
+) -> None:
+    # Every Forest option that lets the finalizer mask single rows of a valid
+    # owner must set this flag, or those owners are voided whole.
+    master_config = SimpleNamespace(
+        grpo=GRPOConfig(num_generations_per_prompt=2),
+        ppo=None,
+        loss_fn=ClippedPGLossConfig(),
+        on_policy_distillation=None,
+        policy={"generation": {"top_k": None, "top_p": 1.0}},
+        logger=LoggerConfig(log_dir=str(tmp_path)),
+        token_capture=TokenCaptureConfig(
+            enabled=True, forest=ForestConfig(enabled=True, **forest)
+        ),
+        async_rl=SimpleNamespace(
+            log_full_train_data=False, debug_writer=DebugWriterConfig()
+        ),
+    )
+
+    config = AdvantageStageConfig.from_master_config(master_config)
+
+    assert config.finalizer_masks_rows is expected

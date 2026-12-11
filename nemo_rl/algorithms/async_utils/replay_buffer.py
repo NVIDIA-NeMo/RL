@@ -41,14 +41,18 @@ from typing import (
 )
 
 import ray
+import torch
+from tensordict import TensorDict
 
 from nemo_rl.algorithms.async_utils.interfaces import ReplayBufferProtocol
 from nemo_rl.algorithms.forest_utils.logical_advantage import (
     validate_logical_owner_metadata,
 )
+from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.schema import (
+    READY_WEIGHT_VERSION_TAG,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_FIELD,
@@ -60,7 +64,9 @@ from nemo_rl.experience.interfaces import (
     RETAINED_TASK_INDICES_KEY,
     PromptGroupRecord,
 )
+from nemo_rl.experience.metric_utils import resolve_rollout_category
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
+from nemo_rl.experience.rollout_recovery import PromptRef
 from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
 from nemo_rl.utils.r3_trace import trace_rollout_payload
 
@@ -70,6 +76,67 @@ LEGACY_REPLAY_BUFFER_FILENAME = "replay_buffer.pt"
 REPLACEMENT_RESERVE_FILENAME = "replacement_reserve.pt"
 REPLAY_BUFFER_METADATA_SCHEMA_VERSION = 1
 REPLAY_BUFFER_METADATA_STORAGE: Literal["tq_checkpoint"] = "tq_checkpoint"
+QUEUE_READY_SEQUENCE = "queue_ready_sequence"
+QUEUE_PROMPT_REF = "queue_prompt_ref"
+QUEUE_TRAIN_VERSION = "queue_train_version"
+QUEUE_DEQUEUE_VERSION = "queue_dequeue_version"
+
+
+class RecycledPromptState(TypedDict):
+    """Checkpoint representation of a discarded group's source prompt."""
+
+    group_id: str
+    sample_id: str
+    task_name: Optional[str]
+
+
+class QueueRecycleState(TypedDict):
+    """Next completion sequence and pending prompts in retry order."""
+
+    next_sequence: int
+    recycled_prompts: list[RecycledPromptState]
+
+
+@dataclass(frozen=True)
+class RecycledPrompt:
+    """Durable source identity of a discarded completed group."""
+
+    group_id: str
+    prompt_ref: PromptRef
+
+    def state_dict(self) -> RecycledPromptState:
+        return {
+            "group_id": self.group_id,
+            "sample_id": self.prompt_ref.sample_id,
+            "task_name": self.prompt_ref.task_name,
+        }
+
+    @classmethod
+    def from_state_dict(cls, state: Mapping[str, Any]) -> "RecycledPrompt":
+        """Rebuild the source identity of a discarded group.
+
+        Raises:
+            ValueError: If the fields differ from ``RecycledPromptState``, the
+                group ID is empty, the sample ID is not a canonical dataset
+                index, or the task name is neither a string nor None.
+        """
+        if set(state) != {"group_id", "sample_id", "task_name"}:
+            raise ValueError("Invalid recycled-prompt reference fields")
+        group_id, sample_id, task_name = (
+            state["group_id"],
+            state["sample_id"],
+            state["task_name"],
+        )
+        if not isinstance(group_id, str) or not group_id:
+            raise ValueError("Recycled prompt requires a nonempty group_id")
+        if not isinstance(sample_id, str) or not sample_id.isdecimal():
+            raise ValueError("Recycled prompt requires a positional dataset sample_id")
+        if str(int(sample_id)) != sample_id:
+            raise ValueError("Recycled prompt sample_id must be canonical")
+        if task_name is not None and not isinstance(task_name, str):
+            raise ValueError("Recycled prompt task_name must be a string or None")
+        return cls(group_id, PromptRef(sample_id=sample_id, task_name=task_name))
+
 
 CheckpointMutationKind = Literal[
     "advantage_writeback",
@@ -128,6 +195,7 @@ class TQReplayMetadataState(TypedDict):
     saved_capacity: int
     manifest_digest: str
     groups: list[TQReplayGroupMetadata]
+    queue_recycle: NotRequired[QueueRecycleState]
 
 
 class DataPlaneCheckpointMetadata(TypedDict):
@@ -250,8 +318,21 @@ def _canonical_manifest_extra_info(value: Any, *, path: str) -> Any:
     return _canonical_manifest_value(value, path=path)
 
 
-def replay_manifest_digest(groups: list[TQReplayGroupMetadata]) -> str:
-    """Return a stable digest binding replay metadata to a TQ checkpoint."""
+def is_queue_prefetch_for(group: TQReplayGroupMetadata, train_version: int) -> bool:
+    """Return whether this claim was prefetched one update before its train version."""
+    info = group["meta"].extra_info
+    return (
+        info.get(QUEUE_TRAIN_VERSION) == train_version
+        and info.get(QUEUE_DEQUEUE_VERSION) == train_version - 1
+    )
+
+
+def replay_manifest_digest(
+    groups: list[TQReplayGroupMetadata],
+    *,
+    queue_recycle: QueueRecycleState | None = None,
+) -> str:
+    """Bind the replay rows and any ordered retry FIFO to the native TQ checkpoint."""
     digest_input = [
         {
             "group_id": group["group_id"],
@@ -285,7 +366,9 @@ def replay_manifest_digest(groups: list[TQReplayGroupMetadata]) -> str:
         for group_index, group in enumerate(groups)
     ]
     encoded = json.dumps(
-        digest_input,
+        {"groups": digest_input, "queue_recycle": queue_recycle}
+        if queue_recycle is not None
+        else digest_input,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -1214,11 +1297,94 @@ class TQReplayBuffer:
         self._post_write_enrichers: list[
             Callable[[KVBatchMeta, Optional[dict[str, Any]]], Awaitable[KVBatchMeta]]
         ] = []
+        self._trainer_version_fn: Optional[Callable[[], int]] = None
         # Sampler selection removes ready slots from the live replay index but
         # deliberately leaves their rows in TQ until optimizer completion.
         # Retain their metadata here so a periodic checkpoint can make an open
         # streamed step replayable without depending on the sibling lineage.
         self._training_claims: dict[str, TQReplayGroupMetadata] = {}
+        self._queue_capacity: Optional[int] = None
+        self._queue_slots: Optional[asyncio.Semaphore] = None
+        self._queue_sequence = 0
+        self._recycled_prompts: deque[RecycledPrompt] = deque()
+
+    @property
+    def queue_recycle_enabled(self) -> bool:
+        """Whether the buffer owns a bounded completion queue and a retry FIFO."""
+        return self._queue_capacity is not None
+
+    def enable_queue_recycle(self, capacity: int) -> None:
+        """Bound completed groups, independently of generation and train claims."""
+        if capacity < 1 or self._queue_capacity is not None:
+            raise ValueError("Queue capacity must be positive and configured once")
+        if self.meta_list or self._training_claims:
+            raise RuntimeError(
+                "Configure queue recycling before loading or dispatching"
+            )
+        self._queue_capacity = capacity
+        self._queue_slots = asyncio.Semaphore(capacity)
+
+    def ready_queue_indices(self) -> list[int]:
+        """Return ready slots in publication order, not reservation order."""
+        ordered: list[tuple[int, int]] = []
+        for i, ready in enumerate(self.ready_list):
+            if ready:
+                meta = self.meta_list[i]
+                if meta is None:
+                    raise RuntimeError("Completed queue entry has no metadata")
+                ordered.append((meta.extra_info[QUEUE_READY_SEQUENCE], i))
+        return [i for _, i in sorted(ordered)]
+
+    @property
+    def recycled_prompt_group_ids(self) -> set[str]:
+        return {prompt.group_id for prompt in self._recycled_prompts}
+
+    def peek_recycled_prompt(self) -> Optional[RecycledPrompt]:
+        return self._recycled_prompts[0] if self._recycled_prompts else None
+
+    def pop_recycled_prompt(self, cut: DataPlaneMutationCut) -> RecycledPrompt:
+        """Transfer FIFO retry ownership under the dataloader/ledger barrier."""
+        cut.require_live()
+        return self._recycled_prompts.popleft()
+
+    async def recycle_queue_group(self, group_id: str) -> None:
+        """Atomically discard a completion and retain its original prompt."""
+        async with self.data_plane_checkpoint_barrier.mutation("group_removals") as cut:
+            idx = self._group_ids.index(group_id)
+            meta = self.meta_list[idx]
+            if meta is None or not self.ready_list[idx]:
+                raise ValueError("Only completed groups may enter the recycle queue")
+            prompt = RecycledPrompt.from_state_dict(meta.extra_info[QUEUE_PROMPT_REF])
+            if prompt.group_id != group_id:
+                raise ValueError("Recycled prompt and replay group IDs disagree")
+            await self._remove_groups_unlocked(cut, [group_id], clear_data_plane=True)
+            self._recycled_prompts.append(prompt)
+
+    async def claim_queue_group(
+        self, group_id: str, *, train_version: int, dequeue_version: int
+    ) -> None:
+        """Persist a prefetched batch assignment together with its train claim."""
+        async with self.data_plane_checkpoint_barrier.mutation("group_removals") as cut:
+            idx = self._group_ids.index(group_id)
+            meta = self.meta_list[idx]
+            if meta is None or not self.ready_list[idx]:
+                raise ValueError("Only completed groups may be prefetched")
+            meta.extra_info[QUEUE_TRAIN_VERSION] = train_version
+            meta.extra_info[QUEUE_DEQUEUE_VERSION] = dequeue_version
+            await self._remove_groups_unlocked(
+                cut, [group_id], clear_data_plane=False, retain_training_claims=True
+            )
+
+    def queue_training_groups(self, train_version: int) -> list[TQReplayGroupMetadata]:
+        """Return the checkpoint-visible FIFO prefix assigned to one update."""
+        return sorted(
+            (
+                group
+                for group in self._training_claims.values()
+                if group["meta"].extra_info.get(QUEUE_TRAIN_VERSION) == train_version
+            ),
+            key=lambda group: group["meta"].extra_info[QUEUE_READY_SEQUENCE],
+        )
 
     def set_data_plane_checkpoint_barrier(
         self, barrier: DataPlaneCheckpointBarrier
@@ -1248,6 +1414,34 @@ class TQReplayBuffer:
     ) -> None:
         """Append a required enrichment stage run, in order, before slots become ready."""
         self._post_write_enrichers.append(enricher)
+
+    def set_trainer_version_provider(
+        self, trainer_version_fn: Callable[[], int]
+    ) -> None:
+        """Enable ready-version telemetry using the controller's live clock.
+
+        SingleController binds this after initializing its restored trainer
+        version. Standalone callers without a trainer clock leave decomposition
+        unavailable rather than substituting the generation version.
+        """
+        self._trainer_version_fn = trainer_version_fn
+
+    def _stamp_ready_version(self, meta: KVBatchMeta) -> None:
+        """Stamp replay metadata immediately before publication, without awaits.
+
+        This clock is controller-owned: it is recorded after TQ writes and
+        enrichment/finalization finish, and persists in the replay checkpoint
+        index. It does not require another tensor-store write.
+        """
+        if self._trainer_version_fn is None:
+            return
+        version = self._trainer_version_fn()
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError(f"Invalid ready trainer version {version!r}")
+        if meta.tags is None:
+            meta.tags = [{} for _ in meta.sample_ids]
+        for tag in meta.tags:
+            tag[READY_WEIGHT_VERSION_TAG] = version
 
     @property
     def group_ids(self) -> tuple[str, ...]:
@@ -1294,6 +1488,25 @@ class TQReplayBuffer:
         return group_id
 
     async def commit(
+        self,
+        group_id: str,
+        record: PromptGroupRecord,
+        start_weight_version: int,
+        end_weight_version: int,
+    ) -> KVBatchMeta:
+        """Publish a completion, waiting outside the checkpoint cut for queue space."""
+        if self._queue_slots is not None:
+            await self._queue_slots.acquire()
+        try:
+            return await self._commit(
+                group_id, record, start_weight_version, end_weight_version
+            )
+        except BaseException:
+            if self._queue_slots is not None:
+                self._queue_slots.release()
+            raise
+
+    async def _commit(
         self,
         group_id: str,
         record: PromptGroupRecord,
@@ -1355,6 +1568,10 @@ class TQReplayBuffer:
             weight_version=start_weight_version,
             group_id=group_id,
             prompt_idx=record.prompt_idx,
+            rollout_category=resolve_rollout_category(
+                extra_env_info=record.extra_env_info,
+                task_name=record.metadata.get("task_name"),
+            ),
         )
         if self._require_routed_experts and ROUTED_EXPERTS_FIELD not in fields:
             raise RuntimeError(
@@ -1404,6 +1621,18 @@ class TQReplayBuffer:
                         f"TQReplayBuffer.commit: group {group_id} was evicted "
                         "during the write; rows cleared"
                     ) from None
+                self._stamp_ready_version(meta)
+                if self._queue_capacity is not None:
+                    prompt = RecycledPrompt(
+                        group_id,
+                        PromptRef(
+                            sample_id=str(record.prompt_idx),
+                            task_name=record.metadata.get("task_name"),
+                        ),
+                    )
+                    meta.extra_info[QUEUE_PROMPT_REF] = prompt.state_dict()
+                    meta.extra_info[QUEUE_READY_SEQUENCE] = self._queue_sequence
+                    self._queue_sequence += 1
                 self.meta_list[idx] = meta
                 self.end_weight_list[idx] = end_weight_version
                 self.ready_list[idx] = True
@@ -1560,6 +1789,7 @@ class TQReplayBuffer:
                     f"TQReplayBuffer.commit_finalized: group {group_id} was evicted "
                     "during enrichment"
                 ) from None
+        self._stamp_ready_version(meta)
         self.meta_list[idx] = meta
         self.start_weight_list[idx] = group_min_wv
         self.end_weight_list[idx] = group_max_wv
@@ -1592,6 +1822,8 @@ class TQReplayBuffer:
         return True
 
     def _delete_slot(self, idx: int) -> None:
+        if self._queue_slots is not None and self.ready_list[idx]:
+            self._queue_slots.release()
         del self.meta_list[idx]
         del self.start_weight_list[idx]
         del self.end_weight_list[idx]
@@ -1673,12 +1905,59 @@ class TQReplayBuffer:
         async with self._data_plane_checkpoint_barrier.mutation(
             "group_removals"
         ) as cut:
-            return await self._remove_groups_unlocked(
+            claimed = await self._remove_groups_unlocked(
                 cut,
                 claim_group_ids,
                 clear_data_plane=False,
                 retain_training_claims=True,
             )
+            await self._fill_missing_reward_components_unlocked(cut, claim_group_ids)
+            return claimed
+
+    async def _fill_missing_reward_components_unlocked(
+        self, cut: DataPlaneMutationCut, group_ids: list[str]
+    ) -> None:
+        """Give every group each ``reward/<name>`` column any of ``group_ids`` has.
+
+        A prompt group writes only the reward components its own completions
+        carry, while a train step fetches the columns of all its groups from
+        every row. This writes float32 zeros for the columns a group lacks and
+        adds them to that group's metadata. Columns a group already has keep
+        their values, and groups without any component column stay as they are.
+
+        Args:
+            cut: Live mutation cut owned by the caller.
+            group_ids: Stable IDs of the groups claimed together.
+        """
+        cut.require_live()
+        metas = {
+            group_id: self._training_claims[group_id]["meta"] for group_id in group_ids
+        }
+        component_fields = get_gdpo_reward_component_keys(
+            dict.fromkeys(
+                field for meta in metas.values() for field in (meta.fields or [])
+            )
+        )
+        for group_id, meta in metas.items():
+            missing = [
+                field for field in component_fields if field not in (meta.fields or [])
+            ]
+            if not missing:
+                continue
+            await call_data_plane(
+                self._dp_client,
+                "put_samples",
+                sample_ids=meta.sample_ids,
+                partition_id=meta.partition_id,
+                fields=TensorDict(
+                    {
+                        field: torch.zeros(meta.size, dtype=torch.float32)
+                        for field in missing
+                    },
+                    batch_size=[meta.size],
+                ),
+            )
+            self._training_claims[group_id]["meta"] = meta.with_fields(missing)
 
     def training_owned_replay_groups(self) -> list[TQReplayGroupMetadata]:
         """Return open-step canonical metadata in sampler selection order."""
@@ -1688,21 +1967,39 @@ class TQReplayBuffer:
         """Return stable IDs currently owned by the open train step."""
         return set(self._training_claims)
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
-        """Release checkpoint ownership after consumed TQ rows are cleared."""
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int | None = None
+    ) -> None:
+        """Release all claims except the completed step's next prefetched batch."""
         if len(group_ids) != len(set(group_ids)):
             raise ValueError("training claim release contains duplicate group IDs")
-        claimed_group_ids = set(self._training_claims)
+        expected = set(self._training_claims)
+        if self.queue_recycle_enabled and completed_version is not None:
+            expected.difference_update(
+                group_id
+                for group_id, group in self._training_claims.items()
+                if is_queue_prefetch_for(group, completed_version + 1)
+            )
         released_group_ids = set(group_ids)
-        unknown = sorted(released_group_ids - claimed_group_ids)
-        unreleased = sorted(claimed_group_ids - released_group_ids)
-        if unknown or unreleased:
+        if released_group_ids != expected:
             raise ValueError(
                 "training claim release does not match current ownership: "
-                f"unknown={unknown!r}, unreleased={unreleased!r}"
+                f"unknown={sorted(released_group_ids - expected)!r}, "
+                f"unreleased={sorted(expected - released_group_ids)!r}"
             )
         for group_id in group_ids:
             del self._training_claims[group_id]
+
+    async def discard_queue_training_claims(self) -> int:
+        """Discard prefetched canonical rows when resuming without replay."""
+        async with self.data_plane_checkpoint_barrier.mutation("sample_clears") as cut:
+            groups = self._training_claims
+            ids = [sid for group in groups.values() for sid in group["meta"].sample_ids]
+            if ids:
+                await self._clear_samples_unlocked(cut, sample_ids=ids)
+            count = len(groups)
+            self.release_training_claims(list(groups))
+            return count
 
     async def _remove_groups_unlocked(
         self,
@@ -1831,6 +2128,7 @@ class TQReplayBuffer:
         is used by periodic snapshots to re-index rows claimed by an unfinished
         streamed optimizer step. These groups are saved first, in selection
         order, ahead of the waiting ready groups.
+        Metadata is detached from live entries before selection can advance.
         """
         groups: list[TQReplayGroupMetadata] = []
         existing_group_ids: set[str] = set()
@@ -1863,21 +2161,32 @@ class TQReplayBuffer:
             assert meta is not None  # commit sets meta before ready=True
             append_group(
                 {
-                    "meta": meta,
+                    "meta": copy.deepcopy(meta),
                     "start_weight": self.start_weight_list[i],
                     "end_weight": self.end_weight_list[i],
                     "target_step": self.target_step_list[i],
                     "group_id": self._group_ids[i],
                 }
             )
-        return {
+        queue_state: QueueRecycleState | None = None
+        if self._queue_capacity is not None:
+            queue_state = {
+                "next_sequence": self._queue_sequence,
+                "recycled_prompts": [p.state_dict() for p in self._recycled_prompts],
+            }
+        state: TQReplayMetadataState = {
             "schema_version": REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
             "storage": REPLAY_BUFFER_METADATA_STORAGE,
             "partition_id": self._partition_id,
             "saved_capacity": saved_capacity,
-            "manifest_digest": replay_manifest_digest(groups),
+            "manifest_digest": replay_manifest_digest(
+                groups, queue_recycle=queue_state
+            ),
             "groups": groups,
         }
+        if queue_state is not None:
+            state["queue_recycle"] = queue_state
+        return state
 
     async def load_state_dict(
         self,
@@ -1921,7 +2230,12 @@ class TQReplayBuffer:
                 sample_ids), disagrees with the native TQ snapshot, or exceeds
                 ``max_groups``.
         """
-        if self.meta_list or self._group_ids or self._training_claims:
+        if (
+            self.meta_list
+            or self._group_ids
+            or self._training_claims
+            or self._recycled_prompts
+        ):
             raise RuntimeError(
                 "Replay-buffer checkpoint loading requires an empty local buffer"
             )
@@ -2010,7 +2324,8 @@ class TQReplayBuffer:
                     )
                 seen_sample_ids.add(sid)
 
-        actual_digest = replay_manifest_digest(groups)
+        queue_state = state.get("queue_recycle")
+        actual_digest = replay_manifest_digest(groups, queue_recycle=queue_state)
         if state["manifest_digest"] != actual_digest:
             raise ValueError(
                 "Replay-buffer metadata digest does not match its contents"
@@ -2026,7 +2341,7 @@ class TQReplayBuffer:
                 f"checkpoint={state['saved_capacity']}, current={max_groups}. "
                 "Using current config value."
             )
-        if len(groups) > max_groups:
+        if self._queue_capacity is None and len(groups) > max_groups:
             raise ValueError(
                 "Native TQ checkpoint contains more replay groups than the current "
                 f"buffer capacity: checkpoint={len(groups)}, current={max_groups}. "
@@ -2037,6 +2352,56 @@ class TQReplayBuffer:
                 "that produced them because the dataloader has already moved past "
                 "them."
             )
+
+        if (queue_state is not None) != (self._queue_capacity is not None):
+            raise ValueError("Checkpoint and current sampler disagree on queue_recycle")
+        if queue_state is not None:
+            next_sequence = queue_state["next_sequence"]
+            if type(next_sequence) is not int or next_sequence < 0:
+                raise ValueError("Invalid completion queue sequence")
+            sequences = []
+            ready_count = 0
+            for group in groups:
+                info = group["meta"].extra_info
+                sequence = info[QUEUE_READY_SEQUENCE]
+                if type(sequence) is not int or not 0 <= sequence < next_sequence:
+                    raise ValueError("Invalid completed-group queue order")
+                sequences.append(sequence)
+                prompt = RecycledPrompt.from_state_dict(info[QUEUE_PROMPT_REF])
+                if prompt.group_id != group["group_id"]:
+                    raise ValueError(
+                        "Checkpoint prompt reference belongs to another group"
+                    )
+                if QUEUE_TRAIN_VERSION in info:
+                    train, dequeue = (
+                        info[QUEUE_TRAIN_VERSION],
+                        info[QUEUE_DEQUEUE_VERSION],
+                    )
+                    if (
+                        type(train) is not int
+                        or type(dequeue) is not int
+                        or dequeue < 0
+                        or train - dequeue not in (0, 1)
+                    ):
+                        raise ValueError("Invalid prefetched batch version")
+                else:
+                    ready_count += 1
+            if len(sequences) != len(set(sequences)):
+                raise ValueError("Duplicate completion queue order")
+            if self._queue_capacity is None or ready_count > self._queue_capacity:
+                raise ValueError("Restored completed queue exceeds its capacity")
+            recycled = [
+                RecycledPrompt.from_state_dict(p)
+                for p in queue_state["recycled_prompts"]
+            ]
+            recycled_ids = [p.group_id for p in recycled]
+            if len(recycled_ids) != len(set(recycled_ids)) or set(
+                recycled_ids
+            ).intersection(group["group_id"] for group in groups):
+                raise ValueError("Checkpoint duplicates recycled-prompt ownership")
+            self._queue_sequence = next_sequence
+            self._queue_slots = asyncio.Semaphore(self._queue_capacity - ready_count)
+            self._recycled_prompts.extend(recycled)
 
         for group in groups:
             meta = group["meta"]
@@ -2050,6 +2415,22 @@ class TQReplayBuffer:
                 staging_keys.extend(
                     decode_route_plan(encoded_plan).cleanup_staging_keys
                 )
+            if "is_placeholder" not in (meta.fields or []):
+                await call_data_plane(
+                    self._dp_client,
+                    "put_samples",
+                    sample_ids=meta.sample_ids,
+                    partition_id=meta.partition_id,
+                    fields=TensorDict(
+                        {"is_placeholder": torch.zeros(meta.size, dtype=torch.bool)},
+                        batch_size=[meta.size],
+                    ),
+                    tags=meta.tags,
+                )
+                meta = meta.with_fields(["is_placeholder"])
+            if queue_state is not None and QUEUE_TRAIN_VERSION in meta.extra_info:
+                self._training_claims[group["group_id"]] = {**group, "meta": meta}
+                continue
             self.meta_list.append(meta)
             self.start_weight_list.append(group["start_weight"])
             self.end_weight_list.append(group["end_weight"])

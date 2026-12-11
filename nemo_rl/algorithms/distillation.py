@@ -25,7 +25,11 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoConfig, AutoTokenizer
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.grpo import aggregate_rollout_metrics, refit_policy_generation
+from nemo_rl.algorithms.grpo import (
+    _raise_if_single_controller_masking_options_set,
+    aggregate_rollout_metrics,
+    refit_policy_generation,
+)
 from nemo_rl.algorithms.loss import (
     DistillationLossConfig,
     DistillationLossDataDict,
@@ -260,6 +264,7 @@ def setup(
     loss_config = master_config.loss_fn
     data_config = master_config.data
     env_configs = getattr(master_config, "env", {}) or {}
+    _raise_if_single_controller_masking_options_set(env_configs)
     distillation_config = master_config.distillation
     logger_config = master_config.logger
     cluster_config = master_config.cluster

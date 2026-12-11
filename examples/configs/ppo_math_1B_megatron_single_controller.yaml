@@ -33,6 +33,8 @@ reward_penalties:
   # token_ids: {unwanted: [2], think_open: 12, think_close: 13}
 
 async_rl:
+  # Add detailed per-lag counts to the prompt-group staleness summaries.
+  log_staleness_buckets: false
   sampler:
     name: in_order
     # How far generation may run ahead of the trainer.
@@ -327,6 +329,13 @@ token_capture:
     max_rows_per_rollout: null
     # Segments the token penalties check: scored_segment or all_segments.
     penalty_scope: scored_segment
+    # What a failed segment masks: owner (the whole rollout) or row (only itself,
+    # unless it holds the scored call).
+    owner_failure_scope: owner
+    # Mask an uncontinued root when a continued root started from the same prompt.
+    mask_uncontinued_roots: false
+    # vLLM only. Mask a rollout whose later call rewrites assistant history.
+    invalidate_rewritten_history: false
   staging_partition: rollout_staging
 
 # Target recovery boundary for unfinished token-capture groups. "prefix" also
@@ -365,6 +374,11 @@ rollout_recovery:
   prefix_write_max_rows: 256
   # Tokens per TQ write at a checkpoint cut; a larger row is written alone.
   prefix_write_max_tokens: 4194304
+  # Writer actors per engine, or per HTTP frontend on native vLLM, that build
+  # and write a cut's rows in parallel, each on one free CPU of its generation
+  # node. Values above 1 need target_level: prefix and
+  # data_plane.impl: transfer_queue.
+  prefix_writers: 1
   # Rows per TQ read at restore. 1 = each restore reads on its own.
   prefix_read_max_rows: 256
 

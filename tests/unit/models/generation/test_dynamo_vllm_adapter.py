@@ -530,6 +530,7 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
         "admission": None,
         "serving_admission": None,
         "verify_retained_media": False,
+        "rewritten_history": False,
     }
     wire: ForwardedCall = {
         "prepared_prompt": plan,
@@ -541,7 +542,12 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
     # A media call's template ids are its own prompt's unless it was spliced.
     template_token_ids = fields.pop("template_token_ids", token_ids)
     if (body := fields.pop("multimodal", None)) is not None:
-        wire["multimodal"] = {"body": body, "template_token_ids": template_token_ids}
+        wire["multimodal"] = {
+            "body": body,
+            "template_token_ids": template_token_ids,
+            # The frontend's key for each media item.
+            "mm_hashes": fields.pop("mm_hashes", {}),
+        }
     for name, value in fields.items():
         if name in plan:
             plan[name] = value
@@ -792,6 +798,9 @@ def test_a_spliced_media_call_keeps_placeholders_on_their_tokens() -> None:
     template = [1, *image, 3, 7, EOS, *image, 4]
     prefix = [1, *image, 3, 5, 6, EOS]
     spliced = [*prefix, *image, 4]
+    # The frontend's key for each image, which vLLM gets in place of this
+    # engine's own hash and puts on the KV events of the image's blocks.
+    keys = {"image": ["0a" * 8 + "0" * 48, "the caller's id"]}
     llm = _FakeLLM([_output(spliced, _completion([10], "stop"))])
     engine = _media_adapter(
         _host(llm),
@@ -807,6 +816,7 @@ def test_a_spliced_media_call_keeps_placeholders_on_their_tokens() -> None:
             # Each side cut at its turn end: prefix[:7] + template[6:].
             splice=[7, 6],
             multimodal=MEDIA_BODY,
+            mm_hashes=keys,
         ),
     )
 
@@ -816,6 +826,7 @@ def test_a_spliced_media_call_keeps_placeholders_on_their_tokens() -> None:
     ((engine_input, params, _, _),) = llm.calls
     assert engine_input["prompt_token_ids"] == spliced
     assert engine_input["mm_kwargs"] == {"image": ["pixels-0", "pixels-1"]}
+    assert engine_input["mm_hashes"] == keys
     # The first image sits in the model's own prefix; the second moved with the
     # longer generated turn, as the native endpoint remaps them.
     assert [

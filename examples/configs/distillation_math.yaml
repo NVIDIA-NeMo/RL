@@ -258,7 +258,8 @@ policy: &POLICY_BASE
             kv_cache_dtype: "auto"
             logprobs_mode: processed_logprobs
             fp32_lm_head: ${...megatron_cfg.fp32_lm_head} # Compute vLLM logits with an fp32 LM head.
-            # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights.
+            # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights for generic refit.
+            # Per-token NVFP4 rollout uses native reload automatically over the default transport (CUDA IPC / NCCL).
             refit_with_reload_api: false
             tensor_parallel_size: 1
             pipeline_parallel_size: 1
@@ -271,11 +272,12 @@ policy: &POLICY_BASE
             num_first_layers_in_bf16: 0
             distributed_executor_backend: null
             flat_logprobs: false # Requires async_engine: true and expose_http_server: true. Store logprobs in vLLM's FlatLogprobs (not for requests asking for prompt logprobs); avoids long GC pauses on the generation actor under large backlogs
+            packed_capture_logprobs: false # Packs captured requests' logprobs, with or without top-k or media; requires flat_logprobs; each HTTP API server packs the requests it serves
             output_loop_yield_budget_ms: null # Requires async_engine: true. e.g. 20: make vLLM's output loops yield so refit/control calls are not starved under a backlog
             prioritize_later_turns: false # NeMo-Gym only. true: serve vLLM with vllm_kwargs.scheduling_policy=priority and have Gym's policy model server send each model call's priority from its turn, so later turns of rollouts in flight are scheduled before the first turns of new ones
             expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
-        # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
             turn_priority_aging_s: null # With prioritize_later_turns: a waiting request gains one turn of priority per this many seconds in the queue, so first turns of new rollouts are not starved. null keeps strict turn priority
+        # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
         vllm_kwargs: {}
 
         colocated:

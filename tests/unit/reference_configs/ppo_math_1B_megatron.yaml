@@ -18,6 +18,7 @@ ppo:
   val_at_start: true
   val_at_end: false
   overlong_filtering: false
+  masked_reward_policy: exclude
   max_val_samples: 256
   val_batch_size: 256
   seed: 42
@@ -40,6 +41,8 @@ ppo:
     overlong_buffer_penalty: 1
     max_response_length: 14336
     stop_properly_penalty_coef: null
+    clamp_overlong_penalty: false
+    combine_stop_properly_and_overlong: false
 
   adv_estimator:
     name: "gae"
@@ -330,11 +333,12 @@ policy:
       enable_vllm_metrics_logger: true
       vllm_metrics_logger_interval: 0.5
       flat_logprobs: false # Requires async_engine: true and expose_http_server: true. Store logprobs in vLLM's FlatLogprobs (not for requests asking for prompt logprobs); avoids long GC pauses on the generation actor under large backlogs
+      packed_capture_logprobs: false # Packs captured requests' logprobs, with or without top-k or media; requires flat_logprobs; each HTTP API server packs the requests it serves
       output_loop_yield_budget_ms: null # Requires async_engine: true. e.g. 20: make vLLM's output loops yield so refit/control calls are not starved under a backlog
       prioritize_later_turns: false # NeMo-Gym only. true: serve vLLM with vllm_kwargs.scheduling_policy=priority and have Gym's policy model server send each model call's priority from its turn, so later turns of rollouts in flight are scheduled before the first turns of new ones
       expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
-    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
       turn_priority_aging_s: null # With prioritize_later_turns: a waiting request gains one turn of priority per this many seconds in the queue, so first turns of new rollouts are not starved. null keeps strict turn priority
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
     vllm_kwargs: {}
     colocated:
       enabled: true

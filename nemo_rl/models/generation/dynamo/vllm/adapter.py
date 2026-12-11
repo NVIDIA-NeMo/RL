@@ -78,7 +78,7 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
 )
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
-    extract_score_centering_samples,
+    extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     held_acks,
@@ -385,7 +385,8 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
     async def _render_media(self, media: ForwardedMedia) -> dict[str, Any]:
         """This engine's render of a media call, which processes its media.
 
-        Returns the engine input, in the template's coordinates.
+        Returns the engine input, in the template's coordinates, with the
+        frontend's key for each media item.
         """
         # Deferred: chat_server imports vLLM's OpenAI server stack.
         from nemo_rl.models.generation.vllm.chat_server import (
@@ -421,6 +422,9 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 "processor cache can cause this; set "
                 "policy.generation.vllm_kwargs.mm_processor_cache_gb to 0."
             )
+        # vLLM puts an item's key on the KV events of its blocks; the frontend's
+        # carries the ID its request named the item by.
+        engine_prompt["mm_hashes"] = media["mm_hashes"]
         return engine_prompt
 
     async def _serve_gym_call(
@@ -631,7 +635,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             (
                 message["sampler_topk_token_ids"],
                 message["sampler_topk_logprobs"],
-            ) = extract_score_centering_samples(
+            ) = extract_output_score_centering_samples(
                 completion, num_candidates=self._host._capture_top_logprobs
             )
         return {
