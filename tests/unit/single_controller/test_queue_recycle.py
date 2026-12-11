@@ -770,15 +770,17 @@ async def test_controller_prefetches_before_refit_and_logs_training_gap_eight(
     versions = []
     dump_versions: list[tuple[int, int]] = []
 
-    def finish_dump(step: int, receipts: list) -> None:
+    def finish_dump(step: int, receipts: list, late_receipts: list) -> None:
         dump_versions.append((step, ctrl._trainer_version))
         assert receipts == []  # The no-op advantage stage writes no dump chunks.
+        assert late_receipts == []
         if step == 0:
             assert [g["group_id"] for g in buffer.queue_training_groups(18)] == ["next"]
 
     if dump_enabled:
         ctrl._train_data_dump = SimpleNamespace(finish_step=finish_dump)
         ctrl._train_data_dump_receipts = []
+        ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=False)
         ctrl._advantage_actors = []
         ctrl._advantage_computer = SimpleNamespace(flush_train_data_dump=lambda: None)
 
