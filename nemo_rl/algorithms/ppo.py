@@ -853,7 +853,9 @@ def setup(
     critic_ppo_epochs = ppo_config.critic_ppo_epochs
     async_config = ppo_config.async_ppo
     if async_config.enabled:
-        outer_training_steps = ppo_config.max_num_steps
+        outer_training_steps = _async_ppo_training_step_limit(
+            ppo_config, len(dataloader)
+        )
     else:
         outer_training_steps = min(
             ppo_config.max_num_steps,
@@ -2295,6 +2297,18 @@ def ppo_train(
     checkpointer.shutdown()
 
 
+def _async_ppo_training_step_limit(
+    ppo_config: PPOConfig, batches_per_epoch: int
+) -> int:
+    """Return the step async PPO trains to: ``max_num_steps``, capped at ``max_num_epochs`` epochs.
+
+    The collector cycles the dataloader, so ``max_num_epochs=-1`` sets no epoch limit.
+    """
+    if ppo_config.max_num_epochs == -1:
+        return ppo_config.max_num_steps
+    return min(ppo_config.max_num_steps, ppo_config.max_num_epochs * batches_per_epoch)
+
+
 def _async_ppo_generation_lead_steps(
     *,
     step: int,
@@ -2387,20 +2401,21 @@ def async_ppo_train(
 
     # ------------------------------------------------------------------
     # Training state. `step` is the global monotonic training step; it is what
-    # max_num_steps bounds and what the replay-buffer weight versioning tracks.
+    # max_training_steps bounds and what the replay-buffer weight versioning tracks.
     # ------------------------------------------------------------------
     step = ppo_save_state["total_steps"]
     weight_version = step
     consumed_samples = ppo_save_state["consumed_samples"]
     total_valid_tokens = ppo_save_state.get("total_valid_tokens", 0)
-    max_num_steps = master_config.ppo.max_num_steps
     ppo_epochs = master_config.ppo.ppo_epochs
     val_period = master_config.ppo.val_period
     val_at_start = master_config.ppo.val_at_start
     val_at_end = master_config.ppo.val_at_end
     num_prompts_per_step = master_config.ppo.num_prompts_per_step
     ft_save_period = master_config.checkpointing.ft_save_period
-    max_training_steps = max_num_steps
+    max_training_steps = _async_ppo_training_step_limit(
+        master_config.ppo, len(dataloader)
+    )
 
     replay_buffer: Any = None
     trajectory_collector: Any = None
