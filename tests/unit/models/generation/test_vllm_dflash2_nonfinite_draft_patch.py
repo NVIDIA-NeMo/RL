@@ -70,6 +70,7 @@ def test_patched_scores_replace_only_nonfinite_steps():
     assert torch.isinf(out[1, 2, :, 1:]).all()
 
 
+@pytest.mark.vllm
 def test_patch_applies_to_installed_vllm(tmp_path, monkeypatch):
     try:
         source = Path(patches._get_vllm_file(_REL))

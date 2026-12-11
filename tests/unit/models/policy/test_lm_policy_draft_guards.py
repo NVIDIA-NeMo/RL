@@ -130,19 +130,26 @@ def test_automodel_dspark_draft_config_passes_backend_guards():
         pass
 
 
-@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark", "lilicorr"])
 def test_megatron_block_draft_on_automodel_is_rejected(speculator_type):
-    """target_hidden_state_layer_ids selects the Megatron provider, which must
-    not reach the Automodel backend."""
+    """target_hidden_state_layer_ids (or lilicorr) selects the Megatron provider,
+    which must not reach the Automodel backend."""
     config = _automodel_dspark_config()
-    config["draft"] = {
-        "enabled": True,
-        "speculator_type": speculator_type,
-        "anchors_per_sample": 2,
-        "mask_token_id": 1,
-        "target_hidden_state_layer_ids": [1, 3],
-        **({"gamma": 5} if speculator_type == "dflash" else {"block_size": 6}),
-    }
+    if speculator_type == "lilicorr":
+        config["draft"] = {
+            "enabled": True,
+            "speculator_type": "lilicorr",
+            "model_name": "test/lilicorr",
+        }
+    else:
+        config["draft"] = {
+            "enabled": True,
+            "speculator_type": speculator_type,
+            "anchors_per_sample": 2,
+            "mask_token_id": 1,
+            "target_hidden_state_layer_ids": [1, 3],
+            **({"gamma": 5} if speculator_type == "dflash" else {"block_size": 6}),
+        }
     with pytest.raises(ValueError, match="selects the Megatron draft provider"):
         _init_policy(config)
 
@@ -157,4 +164,12 @@ def test_automodel_block_draft_on_megatron_is_rejected(speculator_type):
         "model_name": "test/draft",
     }
     with pytest.raises(ValueError, match="requires the Automodel backend"):
+        _init_policy(config)
+
+
+def test_draft_with_nccl_reshard_refit_is_rejected():
+    """Draft weights are not refit over nccl_reshard; setup must say so."""
+    config = _draft_config()
+    config["generation"] = {"backend": "vllm", "refit_transport": "nccl_reshard"}
+    with pytest.raises(ValueError, match="refit_transport='nccl_reshard'"):
         _init_policy(config)

@@ -20,13 +20,14 @@ startup config validation rather than at anything informative.
 """
 
 import json
+import typing
 
 import pytest
 
 from nemo_rl.models.policy.draft_config import (
     _DRAFT_CONFIG_ADAPTER,
-    BLOCK_DRAFT_ALGOS_NEEDING_SAMPLE_IDS,
     MEGATRON_BLOCK_DRAFT_ALGOS,
+    AnyDraftConfig,
     LiLiCorrDraftConfig,
 )
 
@@ -83,15 +84,33 @@ def test_geometry_comes_from_the_checkpoint(drafter_checkpoint):
     assert resolved.target_hidden_state_layer_ids == [1, 22, 43, 64, 85]
 
 
-def test_lilicorr_needs_sample_ids_without_joining_the_discriminator_set():
+def test_lilicorr_plans_anchor_blocks_without_joining_the_discriminator_set():
     """Both halves matter.
 
     lilicorr must get draft_sample_ids, or prepare_batch has no anchor schedule. It
     must NOT join MEGATRON_BLOCK_DRAFT_ALGOS, which selects a "megatron_<algo>" config
     variant that does not exist for lilicorr.
     """
-    assert "lilicorr" in BLOCK_DRAFT_ALGOS_NEEDING_SAMPLE_IDS
+    assert LiLiCorrDraftConfig.plans_anchor_blocks
+    assert not LiLiCorrDraftConfig.automodel_trainable
     assert "lilicorr" not in MEGATRON_BLOCK_DRAFT_ALGOS
+
+
+@pytest.mark.parametrize("cls", typing.get_args(AnyDraftConfig))
+def test_every_draft_config_states_its_family_facts(cls):
+    """A new draft family must declare its backend and anchor-planning facts."""
+    for fact in ("plans_anchor_blocks", "megatron_trainable", "automodel_trainable"):
+        assert isinstance(vars(cls)[fact], bool), (cls.__name__, fact)
+
+
+def test_a_draft_config_without_family_facts_is_rejected():
+    """Leaving a fact out fails at class creation, not deep inside training."""
+    from nemo_rl.models.policy.draft_config import DraftConfigBase
+
+    with pytest.raises(TypeError, match="must set"):
+
+        class NewDraftConfig(DraftConfigBase):  # noqa: F841
+            plans_anchor_blocks = True
 
 
 def test_a_genuine_typo_is_still_rejected(drafter_checkpoint):

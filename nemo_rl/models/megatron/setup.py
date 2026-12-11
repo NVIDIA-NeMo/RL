@@ -2342,6 +2342,19 @@ def _create_megatron_config(
     )
 
 
+def _should_hide_draft_from_load(
+    draft_enabled: bool,
+    resume_checkpoint_exists: bool,
+    preload_policy_from_pretrained_for_draft: bool,
+) -> bool:
+    """Hide the drafter only when the authoritative load reads a base policy checkpoint."""
+    return (
+        draft_enabled
+        and not resume_checkpoint_exists
+        and not preload_policy_from_pretrained_for_draft
+    )
+
+
 @contextmanager
 def _hide_draft_from_checkpoint_load(model, active):
     """Make attached draft modules contribute nothing to a checkpoint load.
@@ -2356,8 +2369,9 @@ def _hide_draft_from_checkpoint_load(model, active):
     Float16Module/DDP before building the sharded state dict, so patching the wrapper is
     not observed. Walking ``.module`` chains finds the attached drafter either way.
 
-    The drafter loads its own released weights in build_model, so contributing nothing
-    here loses nothing.
+    Use it only for a base-checkpoint load (see ``_should_hide_draft_from_load``): the
+    drafter then loads its own released weights in build_model. A resume checkpoint
+    holds the co-trained drafter, so a resume must not hide it.
     """
     if not active:
         yield
@@ -2675,17 +2689,8 @@ def setup_model_and_optimizer(
         megatron_cfg.checkpoint.pretrained_checkpoint is not None
         and checkpoint_exists(megatron_cfg.checkpoint.pretrained_checkpoint)
     )
-    # Under the ModelOpt quant worker the pretrained path is REDIRECTED to the quantized
-    # checkpoint cache (validate_model_paths appends _quant_checkpoint_cache_suffix and
-    # requires has_modelopt_state). The non-draft flow is consistent because its load runs
-    # after _restore_modelopt_state_pre_load has quantized the model. The draft preload
-    # runs at PRE-WRAP, before quantization, so it would load a quantized checkpoint into
-    # an unquantized model and fail on TE _extra_state:
-    #     Missing key in checkpoint state_dict:
-    #       ...layers.1.mlp.experts.experts.linear_fc1._extra_state/shard_192_512
-    # No strictness setting fixes that -- the two sides genuinely disagree. (strict= on
-    # _load_checkpoint_from_path only reaches torch.nn.Module.load_state_dict, not the
-    # dist-checkpoint load plan where this raises.)
+    # Under quantization the pretrained path points at the quantized cache, and the
+    # pre-wrap draft preload runs before the model is quantized, so skip it there.
     quantization_enabled = policy_cfg.get("quant_cfg") is not None
     preload_policy_from_pretrained_for_draft = (
         draft_enabled
@@ -2915,8 +2920,15 @@ def setup_model_and_optimizer(
         if pre_load_checkpoint_hook is not None:
             pre_load_checkpoint_hook(state, model)
         with (
+            # A resume checkpoint holds the co-trained drafter; only a base
+            # policy checkpoint lacks it.
             _hide_draft_from_checkpoint_load(
-                model, draft_enabled and not preload_policy_from_pretrained_for_draft
+                model,
+                _should_hide_draft_from_load(
+                    draft_enabled,
+                    resume_checkpoint_exists,
+                    preload_policy_from_pretrained_for_draft,
+                ),
             ),
             _sync_consumed_samples_on_scheduler_load(state, scheduler),
         ):

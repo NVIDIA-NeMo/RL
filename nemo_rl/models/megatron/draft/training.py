@@ -145,6 +145,27 @@ def _embed_draft_mask_tokens(
     return gathered_embeddings[:gamma].transpose(0, 1).contiguous()
 
 
+def _embed_lilicorr_candidates(
+    word_embeddings: torch.nn.Module,
+    token_ids: Tensor,
+    *,
+    tensor_parallel_group: torch.distributed.ProcessGroup | None,
+) -> Tensor:
+    """Embed reranker candidates of any shape, undoing target sequence parallelism.
+
+    A sequence-parallel target embedding reduce-scatters its output over TP, so the
+    ids are embedded as one ``[1, N]`` row and gathered back on every rank.
+    """
+    with torch.no_grad():
+        flat = _embed_draft_mask_tokens(
+            word_embeddings,
+            token_ids.reshape(1, -1),
+            tensor_parallel_group=tensor_parallel_group,
+        )
+    # Explicit width: an empty lattice cannot infer a -1 dimension.
+    return flat.reshape(*token_ids.shape, flat.shape[-1])
+
+
 def _check_cp_boundary_exclusion(
     plan: DFlashBatchPlan | DSparkBatchPlan,
     *,
@@ -233,7 +254,9 @@ class DraftTrainingProvider(Protocol):
     supports_context_parallel: bool
     supports_sequence_packing: bool
     supports_target_sequence_parallel: bool
-    requires_full_cp_local_capture: bool
+    # Keys forward() writes into ``data`` for loss_stats; the policy loss must not
+    # see them, since it slices every entry per sequence.
+    transient_output_keys: frozenset[str]
 
     def build_model(
         self,
@@ -312,6 +335,8 @@ DraftSpeculator = DraftTrainingProvider
 class Eagle3Speculator:
     """Current EAGLE-3 draft speculator."""
 
+    transient_output_keys: ClassVar[frozenset[str]] = frozenset({"eagle3_output"})
+
     supports_context_parallel: ClassVar[bool] = (
         Eagle3DraftConfig.supports_context_parallel
     )
@@ -321,7 +346,6 @@ class Eagle3Speculator:
     supports_target_sequence_parallel: ClassVar[bool] = (
         Eagle3DraftConfig.supports_target_sequence_parallel
     )
-    requires_full_cp_local_capture: ClassVar[bool] = False
     config: Eagle3DraftConfig
 
     def build_model(
@@ -488,6 +512,8 @@ class Eagle3Speculator:
 class DFlashSpeculator:
     """DFlash body provider sharing embeddings and output head with the target."""
 
+    transient_output_keys: ClassVar[frozenset[str]] = frozenset({"dflash_output"})
+
     supports_context_parallel: ClassVar[bool] = (
         MegatronDFlashDraftConfig.supports_context_parallel
     )
@@ -497,7 +523,6 @@ class DFlashSpeculator:
     supports_target_sequence_parallel: ClassVar[bool] = (
         MegatronDFlashDraftConfig.supports_target_sequence_parallel
     )
-    requires_full_cp_local_capture: ClassVar[bool] = True
     config: MegatronDFlashDraftConfig
 
     def build_model(
@@ -789,6 +814,8 @@ class DFlashSpeculator:
 class DSparkSpeculator:
     """DSpark provider reusing the DFlash body with Markov/confidence heads."""
 
+    transient_output_keys: ClassVar[frozenset[str]] = frozenset({"dspark_output"})
+
     supports_context_parallel: ClassVar[bool] = (
         MegatronDSparkDraftConfig.supports_context_parallel
     )
@@ -798,7 +825,6 @@ class DSparkSpeculator:
     supports_target_sequence_parallel: ClassVar[bool] = (
         MegatronDSparkDraftConfig.supports_target_sequence_parallel
     )
-    requires_full_cp_local_capture: ClassVar[bool] = True
     config: MegatronDSparkDraftConfig
 
     def build_model(
@@ -1134,6 +1160,10 @@ class LiLiCorrSpeculator(DFlashSpeculator):
     run on top of the backbone's proposals, and the lattice terms added to the loss.
     """
 
+    transient_output_keys: ClassVar[frozenset[str]] = (
+        DFlashSpeculator.transient_output_keys | {"lilicorr_output", "lilicorr_head"}
+    )
+
     config: Any
 
     def build_model(
@@ -1209,10 +1239,18 @@ class LiLiCorrSpeculator(DFlashSpeculator):
         anchor_hidden = output.hidden[:, :1]
         # loss_stats does not receive draft_model, so hand the head over here.
         data["lilicorr_head"] = draft_model.lilicorr
+        word_embeddings = policy.embedding.word_embeddings
+        tp_group = kwargs["tensor_parallel_group"]
+
+        def embed_candidates(token_ids: Tensor) -> Tensor:
+            return _embed_lilicorr_candidates(
+                word_embeddings, token_ids, tensor_parallel_group=tp_group
+            )
+
         data["lilicorr_output"] = draft_model.score_candidates(
             block_hidden=output.hidden,
             output_weight=output.output_weight,
-            embed_tokens=policy.embedding.word_embeddings,
+            embed_tokens=embed_candidates,
             anchor_hidden=anchor_hidden,
             anchor_valid=plan.slot_valid[:, :1],
         )

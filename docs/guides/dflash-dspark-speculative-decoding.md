@@ -24,10 +24,8 @@ training.
 | DFlash/DSpark body sequence parallelism | Disabled |
 | Generation topology | CP1 and PP1 |
 
-Set `use_fused_linear_logprobs: false`. For CP2 or CP4, use the split
-begin/microbatch/finish training path. Run `examples/run_grpo.py` with
-`data_plane.enabled=true` to select the synchronous TransferQueue trainer,
-which uses that path.
+Set `use_fused_linear_logprobs: false`. CP2 and CP4 need sequence packing.
+`examples/run_grpo.py` supports them with synchronous and async GRPO.
 
 ## Configure DFlash
 
@@ -36,7 +34,7 @@ Without this key, `speculator_type: dflash` or `dspark` selects the Automodel
 provider. Refer to [Automodel Speculative Decoding](automodel-speculative-decoding.md).
 
 The repository includes a one-node Qwen3-8B recipe at
-`examples/configs/recipes/llm/grpo-qwen3-8b-1n8g-megatron-dflash.yaml`.
+`examples/configs/recipes/llm/grpo-qwen3-8b-1n4g-megatron-tp2cp2-pack-dflash.yaml`.
 The core DFlash configuration is:
 
 ```yaml
@@ -49,7 +47,7 @@ policy:
     context_parallel_size: 1
     sequence_parallel: false
     use_fused_linear_logprobs: false
-  dtensor_cfg:
+  automodel_cfg:
     enabled: false
   sequence_packing:
     enabled: false
@@ -97,7 +95,7 @@ policy:
     context_parallel_size: 1
     sequence_parallel: false
     use_fused_linear_logprobs: false
-  dtensor_cfg:
+  automodel_cfg:
     enabled: false
   sequence_packing:
     enabled: false
@@ -136,6 +134,41 @@ embedding/output weights. Omit `draft_vocab_size`, or set it to exactly the
 target vocabulary size. A different draft vocabulary is rejected because the
 online remapping path is not supported.
 
+## Configure LiLiCorr
+
+LiLiCorr co-trains a pretrained LiLiCorr drafter: a DFlash backbone plus a
+candidate reranker. It runs on the Megatron backend only. Its keys differ from
+DFlash as follows (`LiLiCorrDraftConfig`):
+
+| Key | Meaning |
+|---|---|
+| `speculator_type` | `lilicorr` |
+| `model_name` | The released drafter checkpoint. `gamma`, `mask_token_id` and `target_hidden_state_layer_ids` are read from its `config.json` when unset. |
+| `num_layers` | Only checked against the checkpoint; the depth comes from the checkpoint. |
+| `learning_rate` | Sets the draft optimizer learning rate when `optimizer` is unset. |
+| `anchors_per_sample` | Anchor blocks per sample (default `64`). |
+| `reranker_ce_alpha` | Weight of the reranker lattice NLL added to the backbone loss (default `1.0`). |
+
+vLLM serves a LiLiCorr drafter under the `dflash` speculative method:
+
+```yaml
+policy:
+  draft:
+    speculator_type: lilicorr
+    enabled: true
+    model_name: /path/to/lilicorr-drafter
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dflash
+        model: ${policy.draft.model_name}
+        num_speculative_tokens: 7
+```
+
+With `policy.generation.real_quant: true` the policy can be NVFP4 while the
+drafter stays BF16: real-quant refit streams the drafter's BF16 weights after the
+ModelOpt groups.
+
 ## Enable Packed Context Parallel Training
 
 The following command runs the DFlash recipe with TP2 and CP4 on eight training
@@ -144,8 +177,7 @@ vLLM generation uses CP1 and PP1.
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3-8b-1n8g-megatron-dflash.yaml \
-  data_plane.enabled=true \
+  --config examples/configs/recipes/llm/grpo-qwen3-8b-1n4g-megatron-tp2cp2-pack-dflash.yaml \
   policy.megatron_cfg.tensor_model_parallel_size=2 \
   policy.megatron_cfg.pipeline_model_parallel_size=1 \
   policy.megatron_cfg.context_parallel_size=4 \
@@ -192,7 +224,7 @@ policy:
       weight_decay: 0.01
 ```
 
-If `optimizer` is `null`, draft parameters use the policy optimizer settings.
+If `optimizer` is `null`, DFlash and DSpark draft parameters use the policy optimizer settings. LiLiCorr instead uses `policy.draft.learning_rate` (default `1.0e-4`) as its draft learning rate.
 
 ## Checkpoint and Refit Behavior
 
@@ -209,8 +241,6 @@ If `optimizer` is `null`, draft parameters use the policy optimizer settings.
 ## Common Configuration Errors
 
 - `context_parallel_size > 1` with packing disabled
-- `context_parallel_size > 1` without `data_plane.enabled=true`, or with
-  `grpo.async_grpo.enabled=true`
 - target sequence parallelism with packing disabled
 - target TP that does not divide the draft dimensions (attention heads, KV
   heads, hidden size, intermediate size, and vocabulary), or training PP/virtual

@@ -672,12 +672,6 @@ class MegatronConfig(TypedDict):
     zero_train_gen_mismatch: NotRequired[bool]
 
 
-# Block drafters propose a whole anchored block per step and exist only on
-# the Automodel co-training path; eagle3 additionally runs on Megatron.
-BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
-DRAFT_ALGOS = ("eagle3", *BLOCK_DRAFT_ALGOS)
-
-
 class TokenizerConfig(TypedDict):
     name: str
     # None selects NeMo-RL's passthrough prompt/response template.

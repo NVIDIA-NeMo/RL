@@ -121,13 +121,6 @@
       "severity": "error"
     },
     {
-      "column": 55,
-      "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PolicyConfig` is not assignable to parameter `policy_cfg` with type `dict[Unknown, Unknown]` in function `nemo_rl.models.generation.draft_full_refit_enabled`",
-      "severity": "error"
-    },
-    {
       "column": 24,
       "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
       "name": "bad-index",
@@ -230,13 +223,6 @@
       "path": "examples/run_grpo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 63,
-      "path": "examples/run_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PolicyConfig` is not assignable to parameter `policy_cfg` with type `dict[Unknown, Unknown]` in function `nemo_rl.models.generation.draft_full_refit_enabled`",
       "severity": "error"
     },
     {

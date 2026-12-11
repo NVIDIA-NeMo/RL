@@ -310,10 +310,15 @@ def _validate_draft_training_setup(
     if draft_provider is None or draft_provider.config.speculator_type not in (
         "dflash",
         "dspark",
+        "lilicorr",
     ):
         return
-    method = draft_provider.config.speculator_type
-    display_method = "DFlash" if method == "dflash" else "DSpark"
+    speculator_type = draft_provider.config.speculator_type
+    # vLLM serves a LiLiCorr drafter under its "dflash" speculative method.
+    method = "dflash" if speculator_type == "lilicorr" else speculator_type
+    display_method = {"dflash": "DFlash", "dspark": "DSpark", "lilicorr": "LiLiCorr"}[
+        speculator_type
+    ]
 
     # Any TP size works here. The drafter build rejects TP sizes that do not
     # divide its heads, KV heads, hidden, intermediate, or draft vocab.
@@ -362,11 +367,7 @@ def _validate_draft_training_setup(
 
     invalid_taps = [
         layer_id
-        for layer_id in getattr(
-            draft_provider.config,
-            "target_hidden_state_layer_ids",
-            (),
-        )
+        for layer_id in draft_provider.capture_layer_ids() or ()
         if layer_id >= model_cfg.num_layers
     ]
     if invalid_taps:

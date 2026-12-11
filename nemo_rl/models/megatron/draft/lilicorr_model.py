@@ -291,17 +291,8 @@ class LiLiCorrDraftModel(MegatronModule):
         head: Any,
         config: Any,
     ) -> None:
-        # ModelOpt's Megatron plugin ASSIGNS onto the `.config` of every MegatronModule
-        # it walks (hetereogenous_dist_checkpoint, modelopt_output_layer_untied). The
-        # body's DFlashBodyConfig is frozen AND slots=True, so it rejects both: frozen
-        # blocks assignment, and slots blocks the new attribute even were it mutable.
-        #
-        #   FrozenInstanceError: cannot assign to field 'hetereogenous_dist_checkpoint'
-        #
-        # The failure surfaces deep inside ModelOpt state restore and names neither the
-        # drafter nor this class. Hand MegatronModule a mutable structural copy instead;
-        # readers of `.config` (draft_vocab_size in megatron/draft/utils.py) see the same
-        # values, and the body keeps its frozen config untouched.
+        # ModelOpt assigns new attributes onto every MegatronModule's `.config`, which
+        # the frozen, slotted body config rejects; hand MegatronModule a mutable copy.
         body_config = getattr(body, "config", None)
         if dataclasses.is_dataclass(body_config):
             config_for_megatron = SimpleNamespace(
@@ -493,18 +484,9 @@ def build_lilicorr_draft_model(
 
     head_cfg = LiLiCorrHeadConfig.from_checkpoint_config(ckpt_cfg)
 
-    # The backbone runs at the TARGET's width, not the reranker's. head_cfg.hidden_size
-    # (1024) is the reranker's internal width; the body consumes and emits the target's
-    # hidden (4096), which is also what the head's pass_hidden_proj expects. Building the
-    # body at 1024 fails with "mat1 and mat2 shapes cannot be multiplied (Nx1024 and
-    # 4096x1024)" the moment the head sees its output.
-    # A DEDICATED parallel config, not the policy's. DFlashBody is context-parallel
-    # unaware and rejects context_parallel_size > 1 outright; passing the policy's
-    # provider straight through therefore makes the drafter unusable on any recipe that
-    # runs CP, which is most 120B recipes. The body always runs CP=1 and the target's
-    # CP-sharded hidden states are gathered before they reach it, so copying only the
-    # fields the body actually needs -- and leaving context_parallel_size at its default
-    # of 1 -- is what lets the policy keep CP > 1. Mirrors the DFlash provider.
+    # The body runs at the target's hidden width (the reranker's width is internal).
+    # It gets its own CP=1 parallel config: the target gathers its CP-sharded hidden
+    # states before the body sees them, so the policy can keep CP > 1.
     from megatron.core.model_parallel_config import ModelParallelConfig
 
     parallel_config = ModelParallelConfig(
@@ -515,18 +497,8 @@ def build_lilicorr_draft_model(
         params_dtype=model_provider.params_dtype,
         sequence_parallel=False,
     )
-    # Body geometry comes from the DRAFTER CHECKPOINT's top-level config, not from
-    # head_cfg and not from DFlashBodyConfig's defaults.
-    #
-    # Two bugs lived here. head_cfg.num_heads is the RERANKER's head count (8 for Super
-    # 3.5) while the body has 32 -- that one fails loudly at the strict weight load. The
-    # other does not: DFlashBodyConfig's defaults pin the public Qwen3-8B-DFlash-b16
-    # artifact, whose rms_norm_eps is 1e-6, while this checkpoint trained at 1e-5. The
-    # weights load cleanly either way and the body just computes something slightly
-    # different for the rest of training.
-    #
-    # Anything the checkpoint does not name falls back to the dataclass default, so a
-    # drafter that genuinely matches the public artifact still works unchanged.
+    # Read body geometry from the drafter checkpoint. head_cfg holds the reranker's
+    # sizes, and DFlashBodyConfig's defaults (rms_norm_eps) fit only Qwen3-8B-DFlash.
     body_defaults = DFlashBodyConfig()
     body_config = DFlashBodyConfig(
         hidden_size=int(ckpt_cfg.get("hidden_size", head_cfg.model_hidden_size)),
@@ -628,8 +600,8 @@ def export_lilicorr_weights_to_hf(model: Any) -> list[tuple[str, Tensor]]:
     )
     own_lm_head = getattr(module, "lm_head_weight", None)
     if own_lm_head is not None:
-        # vLLM starts the drafter from dummy weights and fills it by refit, so the
-        # drafter-owned head must be streamed even though it is frozen here.
+        # vLLM starts the drafter from dummy weights and fills it by refit, and the
+        # drafter-owned head trains with the draft loss, so stream it every refit.
         shard = own_lm_head.detach()
         group = module.vocab_tp_group
         world = 1 if group is None else torch.distributed.get_world_size(group)

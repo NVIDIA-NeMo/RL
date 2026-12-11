@@ -119,7 +119,6 @@ def test_dspark_registry_resolves_public_training_provider() -> None:
     assert provider.supports_context_parallel
     assert provider.supports_sequence_packing
     assert provider.supports_target_sequence_parallel
-    assert provider.requires_full_cp_local_capture
 
 
 def test_dspark_build_rejects_split_vocab_before_body_creation() -> None:

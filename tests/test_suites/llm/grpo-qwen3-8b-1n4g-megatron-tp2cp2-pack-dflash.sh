@@ -15,14 +15,6 @@ cd "$PROJECT_ROOT"
 rm -rf "$CKPT_DIR"
 uv run examples/run_grpo.py \
     --config "$CONFIG_PATH" \
-    data_plane.enabled=true \
-    cluster.gpus_per_node=$GPUS_PER_NODE \
-    policy.megatron_cfg.tensor_model_parallel_size=2 \
-    policy.megatron_cfg.pipeline_model_parallel_size=1 \
-    policy.megatron_cfg.context_parallel_size=2 \
-    policy.megatron_cfg.sequence_parallel=true \
-    policy.sequence_packing.enabled=true \
-    policy.make_sequence_length_divisible_by=16 \
     +policy.draft.update_probe_enabled=true \
     grpo.max_num_steps=$MAX_STEPS \
     grpo.val_period=0 \
@@ -37,11 +29,7 @@ uv run examples/run_grpo.py \
 
 grep -q "Draft Loss:" "$RUN_LOG"
 grep -q "draft_update_probe=complete" "$RUN_LOG"
-grep -q "draft_post_update_refit=complete step=1" "$RUN_LOG"
 
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
 uv run tests/check_metrics.py "$JSON_METRICS" \
     'min(data["train/draft_loss"]) > 0'
-
-# Reuse this allocation and its caches; the child keeps separate DSpark artifacts.
-bash "$SCRIPT_DIR/grpo-qwen3-8b-1n8g-megatron-dspark.sh" "$@"

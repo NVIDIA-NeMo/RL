@@ -108,6 +108,7 @@ def _make_real_quant_worker():
             "backend": "vllm",
             "real_quant": True,
             "real_quant_export_cpu_offload": True,
+            "real_quant_refit_sync_every": 1,
             "vllm_cfg": {"kv_cache_dtype": "auto"},
         },
     }
@@ -541,7 +542,9 @@ def test_iter_params_with_optional_kv_scales_uses_real_quant_export(monkeypatch)
     monkeypatch.setattr(
         worker,
         "_iter_real_quant_refit_params",
-        lambda kv_scales=None: iter([("real.weight", torch.ones(1))]),
+        lambda kv_scales=None, *, include_draft=True: iter(
+            [("real.weight", torch.ones(1))]
+        ),
     )
 
     with pytest.raises(NotImplementedError, match="filtered conversion tasks"):
@@ -553,13 +556,16 @@ def test_iter_params_with_optional_kv_scales_uses_real_quant_export(monkeypatch)
     torch.testing.assert_close(output[0][1], torch.ones(1))
 
 
+@requires_weight_folding
 def test_real_quant_refit_yields_draft_weights_last(monkeypatch):
     worker = _make_real_quant_worker()
+    # Stub the export groups, not _iter_real_quant_refit_params: that helper is
+    # the one that appends the draft, so it is the code under test.
     monkeypatch.setattr(
         worker,
-        "_iter_real_quant_refit_params",
+        "_iter_real_quant_refit_groups",
         lambda kv_scales=None: iter(
-            [("real.weight", torch.ones(1)), ("k_scale", torch.ones(1))]
+            [(("real.weight", torch.ones(1)), ("k_scale", torch.ones(1)))]
         ),
     )
     monkeypatch.setattr(
@@ -660,11 +666,72 @@ def test_iter_params_with_optional_kv_scales_exports_input_amax(monkeypatch):
         "_draft_weights_for_refit",
         lambda metadata_only=False: iter([("draft.fc.weight", torch.zeros(1))]),
     )
-    assert [name for name, _ in worker._iter_params_with_optional_kv_scales()] == [
+    assert [
+        name
+        for name, _ in worker._iter_params_with_optional_kv_scales(
+            conversion_tasks=selected_tasks
+        )
+    ] == [
         "model.layers.0.mlp.down_proj.weight",
         "model.layers.0.mlp.down_proj.input_quantizer._amax",
         "draft.fc.weight",
     ]
+
+
+@requires_weight_folding
+def test_fake_quant_refit_stream_order_matches_prepared_metadata(monkeypatch):
+    """Collective refit unpacks in metadata order, so the live stream must match it."""
+    from nemo_rl.modelopt.models.policy.workers import megatron_quant_policy_worker
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    class FakeTensorQuantizer:
+        def __init__(self, amax):
+            self.is_enabled = True
+            self._amax = amax
+
+    class FakeQuantModule:
+        def __init__(self):
+            self.input_quantizer = FakeTensorQuantizer(torch.tensor([3.0]))
+
+    worker_cls = MegatronQuantPolicyWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.cfg = {"generation": {"backend": "vllm", "quant_cfg": "FP8_DEFAULT_CFG"}}
+    worker.rank = 0
+    worker._refit_prequant_names = set()
+    worker.refit_conversion_tasks = [
+        SimpleNamespace(
+            param_name="decoder.layers.0.mlp.linear_fc2.weight",
+            global_param_name="decoder.layers.0.mlp.linear_fc2.weight",
+            param_weight=torch.ones(2, 2),
+            megatron_module=FakeQuantModule(),
+            mapping=SimpleNamespace(hf_param="model.layers.0.mlp.down_proj.weight"),
+        )
+    ]
+    monkeypatch.setattr(
+        megatron_quant_policy_worker, "TensorQuantizer", FakeTensorQuantizer
+    )
+    monkeypatch.setattr(worker, "_calculate_refit_param_info", lambda: {})
+
+    def export(self, kv_scales=None, conversion_tasks=None, include_draft=True):
+        yield "model.layers.0.mlp.down_proj.weight", torch.ones(2, 2)
+        if include_draft:
+            yield from self._draft_weights_for_refit()
+
+    monkeypatch.setattr(
+        MegatronPolicyWorkerImpl, "_iter_params_with_optional_kv_scales", export
+    )
+    monkeypatch.setattr(
+        worker,
+        "_draft_weights_for_refit",
+        lambda metadata_only=False: iter([("draft.fc.weight", torch.zeros(5))]),
+    )
+
+    metadata = list(worker._prepare_source_refit_info())
+    live = [name for name, _ in worker._iter_params_with_optional_kv_scales()]
+
+    assert live == metadata
 
 
 @requires_weight_folding

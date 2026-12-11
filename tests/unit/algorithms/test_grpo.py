@@ -47,10 +47,8 @@ from nemo_rl.algorithms.grpo import (
     _apply_configured_message_level_advantage_penalties,
     _apply_mask_sample_filter,
     _apply_message_level_advantage_penalties,
-    _attach_grpo_draft_sample_ids,
     _baseline_valid_mask,
     _binary_participation,
-    _draft_needs_sample_ids,
     _dynamic_sampling_valid_mask,
     _get_grpo_save_state,
     _initial_grpo_save_state,
@@ -76,7 +74,9 @@ from nemo_rl.algorithms.grpo import (
     _validate_val_sampling,
     aggregate_rollout_metrics,
     async_grpo_train,
+    attach_grpo_draft_sample_ids,
     compute_and_apply_seq_logprob_error_masking,
+    draft_needs_sample_ids,
     dynamic_sampling,
     grpo_train,
     refit_policy_generation,
@@ -176,8 +176,8 @@ def test_grpo_dflash_sample_ids_are_stable_across_prompt_group_order() -> None:
         }
     )
 
-    _attach_grpo_draft_sample_ids(forward, num_generations_per_prompt=2)
-    _attach_grpo_draft_sample_ids(reverse, num_generations_per_prompt=2)
+    attach_grpo_draft_sample_ids(forward, num_generations_per_prompt=2)
+    attach_grpo_draft_sample_ids(reverse, num_generations_per_prompt=2)
 
     forward_ids = forward["draft_sample_ids"]
     reverse_ids = reverse["draft_sample_ids"]
@@ -192,8 +192,8 @@ def test_grpo_draft_sample_ids_match_for_list_and_tensor_idx() -> None:
         {"idx": torch.tensor([17, 17, 23, 23]), "task_name": ["math"] * 4}
     )
 
-    _attach_grpo_draft_sample_ids(as_list, num_generations_per_prompt=2)
-    _attach_grpo_draft_sample_ids(as_tensor, num_generations_per_prompt=2)
+    attach_grpo_draft_sample_ids(as_list, num_generations_per_prompt=2)
+    attach_grpo_draft_sample_ids(as_tensor, num_generations_per_prompt=2)
 
     assert torch.equal(as_list["draft_sample_ids"], as_tensor["draft_sample_ids"])
 
@@ -219,7 +219,7 @@ def test_preserve_draft_sample_ids_survives_nemo_gym_batch_rebuild() -> None:
             "task_name": ["math"] * 4,
         }
     )
-    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
+    attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
     gym_final_batch = _gym_style_rebuilt_batch(4)
     assert "draft_sample_ids" not in gym_final_batch
 
@@ -239,7 +239,7 @@ def test_preserve_draft_sample_ids_rejects_row_count_mismatch() -> None:
             "task_name": ["math"] * 4,
         }
     )
-    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
+    attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
 
     with pytest.raises(ValueError, match="draft_sample_ids carries 4 rows"):
         _preserve_draft_sample_ids(_gym_style_rebuilt_batch(3), repeated_batch)
@@ -1700,14 +1700,14 @@ def _block_draft_config(speculator_type: str) -> Any:
 
 @pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
 def test_draft_needs_sample_ids_for_block_drafts(speculator_type: str) -> None:
-    assert _draft_needs_sample_ids({"draft": _block_draft_config(speculator_type)})
+    assert draft_needs_sample_ids({"draft": _block_draft_config(speculator_type)})
 
 
 @pytest.mark.parametrize(
     "draft", [None, {"enabled": False}, Eagle3DraftConfig(enabled=True)]
 )
 def test_draft_needs_sample_ids_skips_other_drafts(draft: Any) -> None:
-    assert not _draft_needs_sample_ids({"draft": draft})
+    assert not draft_needs_sample_ids({"draft": draft})
 
 
 # ============================================================================

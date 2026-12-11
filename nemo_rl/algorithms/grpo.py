@@ -162,7 +162,6 @@ from nemo_rl.models.megatron.router_replay import (
 from nemo_rl.models.megatron.zero_train_gen_mismatch import validate_zero_train_gen_kl
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.draft_config import (
-    BLOCK_DRAFT_ALGOS_NEEDING_SAMPLE_IDS,
     coerce_draft_config,
 )
 from nemo_rl.models.policy.draft_sample_ids import stable_draft_sample_ids
@@ -2851,17 +2850,13 @@ def _preserve_router_replay_routed_experts(
         target["routed_experts"] = flat_messages["routed_experts"]
 
 
-def _draft_needs_sample_ids(policy_config: PolicyConfig) -> bool:
+def draft_needs_sample_ids(policy_config: PolicyConfig) -> bool:
     """Whether the draft trainer plans batches by stable rollout-row identity."""
     draft = coerce_draft_config(policy_config.get("draft"))
-    return (
-        draft is not None
-        and draft.enabled
-        and draft.speculator_type in BLOCK_DRAFT_ALGOS_NEEDING_SAMPLE_IDS
-    )
+    return draft is not None and draft.enabled and draft.plans_anchor_blocks
 
 
-def _attach_grpo_draft_sample_ids(
+def attach_grpo_draft_sample_ids(
     repeated_batch: BatchedDataDict,
     *,
     num_generations_per_prompt: int,
@@ -4041,8 +4036,8 @@ def _grpo_train_impl(
                             ),
                         )
                     )
-                    if _draft_needs_sample_ids(master_config.policy):
-                        _attach_grpo_draft_sample_ids(
+                    if draft_needs_sample_ids(master_config.policy):
+                        attach_grpo_draft_sample_ids(
                             repeated_batch,
                             num_generations_per_prompt=master_config.grpo.num_generations_per_prompt,
                         )

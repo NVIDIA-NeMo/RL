@@ -1477,6 +1477,26 @@ _LILICORR_INIT_NEW = """        self._rank_frac_col: torch.Tensor
 """
 
 
+# The release the LiLiCorr/DFlash2 patches were written for. It ships every file
+# they patch, so on this release or later a missing file means vLLM moved it.
+_DRAFT_PATCHES_VLLM_RELEASE = (0, 33)
+
+
+def _draft_patch_file_or_skip(relative_path: str, logger, what: str) -> str | None:
+    """Return the vLLM file to patch, or None on an older vLLM without it."""
+    try:
+        return _get_vllm_file(relative_path)
+    except RuntimeError:
+        try:
+            installed = Version(importlib.metadata.version("vllm")).release[:2]
+        except importlib.metadata.PackageNotFoundError:
+            installed = ()
+        if installed >= _DRAFT_PATCHES_VLLM_RELEASE:
+            raise
+        logger.info("vLLM %s has no %s; skipping its patch.", installed, what)
+        return None
+
+
 def _patch_vllm_lilicorr_split_refit(logger) -> None:
     """Make vLLM 0.33's LiLiCorr drafter work as an RL-refit speculator.
 
@@ -1494,11 +1514,10 @@ def _patch_vllm_lilicorr_split_refit(logger) -> None:
     #64692 to vLLM 0.33. Each call site still rebuilds after every load, which is
     a pure function of the head weights loaded so far.
     """
-    try:
-        file_to_patch = _get_vllm_file("model_executor/models/lilicorr.py")
-    except RuntimeError:
-        # vLLM builds without LiLiCorr (< 0.31) have nothing to patch.
-        logger.info("vLLM has no LiLiCorr drafter; skipping LiLiCorr refit patch.")
+    file_to_patch = _draft_patch_file_or_skip(
+        "model_executor/models/lilicorr.py", logger, "LiLiCorr drafter"
+    )
+    if file_to_patch is None:
         return
 
     replacements = (
@@ -1551,12 +1570,10 @@ def _patch_vllm_dflash2_nonfinite_draft_fallback(logger) -> None:
     with a one-hot on candidate 0 so the step degrades to a lossless greedy
     proposal.
     """
-    try:
-        file_to_patch = _get_vllm_file(
-            "v1/worker/gpu/spec_decode/dflash2/speculator.py"
-        )
-    except RuntimeError:
-        logger.info("vLLM has no DFlash2 speculator; skipping NaN-draft patch.")
+    file_to_patch = _draft_patch_file_or_skip(
+        "v1/worker/gpu/spec_decode/dflash2/speculator.py", logger, "DFlash2 speculator"
+    )
+    if file_to_patch is None:
         return
     with _locked_file_patch(file_to_patch) as (content, write_back):
         if _DFLASH2_SCORES_NEW in content:

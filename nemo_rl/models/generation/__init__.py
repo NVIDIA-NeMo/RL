@@ -272,7 +272,7 @@ def configure_generation_config(
                 raise ValueError(
                     "generation.real_quant_export_cpu_offload must be a boolean"
                 )
-            sync_every = config.get("real_quant_refit_sync_every", 1)
+            sync_every = config.get("real_quant_refit_sync_every")
             if (
                 isinstance(sync_every, bool)
                 or not isinstance(sync_every, int)

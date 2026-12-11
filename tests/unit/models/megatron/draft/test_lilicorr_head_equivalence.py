@@ -27,6 +27,9 @@ import torch
 
 from nemo_rl.models.megatron.draft.lilicorr_head import LiLiCorrHead as NativeHead
 
+# Only the mcore lane installs ModelOpt; the default lane skips at the importorskip.
+pytestmark = pytest.mark.mcore
+
 modelopt_lilicorr = pytest.importorskip(
     "modelopt.torch.speculative.plugins.modeling_lilicorr",
     reason="modelopt is not installed",

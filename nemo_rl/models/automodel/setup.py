@@ -1042,8 +1042,8 @@ def setup_model_and_optimizer(
     # join the optimizer (and any optimizer-state resume) from the start.
     # lm_policy.py's Policy.__init__ already coerced policy.draft into a
     # validated Eagle3DraftConfig/DSparkDraftConfig/DFlashDraftConfig
-    # instance (and validated speculator_type in DRAFT_ALGOS when
-    # enabled=true), so this reads it by attribute rather than re-validating.
+    # instance (and checked automodel_trainable when enabled=true), so this
+    # reads it by attribute rather than re-validating.
     draft_config = config.get("draft")
     draft_enabled = draft_config is not None and draft_config.enabled
     draft_model = None

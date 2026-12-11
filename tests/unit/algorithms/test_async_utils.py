@@ -45,9 +45,9 @@ from nemo_rl.algorithms.grpo import (
     AsyncGRPOConfig,
     GRPOConfig,
     MasterConfig,
-    _attach_grpo_draft_sample_ids,
     _startup_pipeline_ready,
     add_grpo_token_loss_masks_and_generation_logprobs,
+    attach_grpo_draft_sample_ids,
     extract_initial_prompt_messages,
 )
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
@@ -3227,7 +3227,7 @@ class TestAsyncTrajectoryCollector:
         batch = self.create_mock_batch(size=2)
         batch["idx"] = [17, 23]
         expected_ids = batch.repeat_interleave(3)
-        _attach_grpo_draft_sample_ids(expected_ids, num_generations_per_prompt=3)
+        attach_grpo_draft_sample_ids(expected_ids, num_generations_per_prompt=3)
 
         collector._process_batch(batch)
 

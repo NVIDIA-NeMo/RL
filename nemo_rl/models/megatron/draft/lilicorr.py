@@ -198,19 +198,15 @@ class LiLiCorrDraftOutput:
 
     * ``student_logits`` -- ``[B, S, V]`` next-token logits from the DFlash backbone, which
       the existing :class:`DraftCrossEntropyLossFn` consumes against the teacher.
-    * ``reranker_logits`` -- ``[B, S, K]`` per-candidate scores.
-    * ``gold_index`` -- ``[B, S]`` index of the target's token within each slot's
-      candidates, ``-100`` where it is absent.
+    * ``start_scores`` -- per-candidate scores for each block's first slot.
+    * ``pair_scores`` -- reranker scores for adjacent-slot candidate pairs.
+    * ``candidate_ids`` -- token ids of each slot's candidates.
     """
 
     student_logits: Tensor
     start_scores: Tensor
     pair_scores: Tensor
     candidate_ids: Tensor
-
-    def gold_index(self, target_ids: Tensor) -> Tensor:
-        """Resolve the target's token within each slot's candidates."""
-        return gold_index_from_candidates(self.candidate_ids, target_ids)
 
 
 def gold_index_from_candidates(candidate_ids: Tensor, target_ids: Tensor) -> Tensor:
@@ -227,30 +223,3 @@ def gold_index_from_candidates(candidate_ids: Tensor, target_ids: Tensor) -> Ten
     return torch.where(
         found, match.float().argmax(dim=-1), torch.full_like(target_ids, -100)
     )
-
-
-def lilicorr_draft_loss(
-    head: LiLiCorrHead,
-    output: LiLiCorrDraftOutput,
-    target_ids: Tensor,
-    *,
-    backbone_loss: Tensor,
-    lattice_alpha: float = 1.0,
-) -> tuple[Tensor, dict[str, float]]:
-    """Backbone draft loss plus the lattice NLL.
-
-    ``backbone_loss`` comes from the existing draft cross-entropy path, so the DFlash
-    objective is untouched and only the reranker term is added.
-    """
-    gold = output.gold_index(target_ids)
-    lattice = lilicorr_lattice_nll(head, output.start_scores, output.pair_scores, gold)
-    total = backbone_loss + lattice_alpha * lattice
-
-    complete = gold.ne(-100).all(dim=-1)
-    return total, {
-        "draft_backbone_loss": float(backbone_loss.detach()),
-        "draft_lattice_nll": float(lattice.detach()),
-        # Share of blocks whose target path was fully proposed. If this collapses, the
-        # lattice trains on almost nothing while the total loss keeps falling.
-        "draft_complete_path_rate": float(complete.float().mean()),
-    }
