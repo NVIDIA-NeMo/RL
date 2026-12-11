@@ -21,6 +21,7 @@ hour three of a run.
 """
 
 import warnings
+from contextlib import AbstractContextManager, nullcontext
 from typing import get_args
 from unittest.mock import MagicMock
 
@@ -30,6 +31,8 @@ from pydantic import ValidationError
 from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     CustomSamplerConfig,
+    QueueRecycleSampler,
+    QueueRecycleSamplerConfig,
     SamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
@@ -95,6 +98,108 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
             enabled=False, metric_name=None
         ),
     )
+
+
+class InheritedQueueRecycleSampler(QueueRecycleSampler):
+    """Custom sampler using the built-in FIFO selection and prefetch policy."""
+
+
+@pytest.fixture(
+    params=[
+        QueueRecycleSamplerConfig(),
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=8,
+        ),
+        CustomSamplerConfig(
+            target=f"{__name__}:InheritedQueueRecycleSampler", max_staleness_versions=8
+        ),
+    ],
+    ids=["built-in", "custom-target", "custom-subclass"],
+)
+def queue_sampler(request: pytest.FixtureRequest) -> SamplerConfig:
+    return request.param
+
+
+def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.use_dynamic_sampling = True
+    with pytest.raises(ValueError, match="queue_recycle.*use_dynamic_sampling"):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_cycling_and_full_batches(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = 1
+    with pytest.raises(ValueError, match="queue_recycle uses a cycling dataset"):
+        validate_single_controller_config(cfg)
+    cfg.grpo.max_num_epochs = None
+    validate_single_controller_config(cfg)
+    cfg.async_rl.min_groups_for_streaming_train = 1
+    with pytest.raises(
+        ValueError, match="queue_recycle requires complete prompt batches"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_space_for_one_waiting_group(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler, max_buffered_rollouts=0)
+    cfg.grpo.max_num_epochs = None
+    with pytest.raises(ValueError, match="max_buffered_rollouts.*required capacity"):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_rejects_colocated_megatron(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
+    with pytest.raises(
+        ValueError, match="queue_recycle prefetch requires non-colocated"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_positive_step_budget(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.max_num_steps = 0
+    with pytest.raises(
+        ValueError, match=r"queue_recycle requires a positive grpo\.max_num_steps"
+    ):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("groups_per_step", "inflight_prompts", "expectation"),
+    [
+        (4, 8, nullcontext()),
+        (3, 8, nullcontext()),  # Exactly 25% excess is accepted silently.
+        (4, 12, pytest.warns(UserWarning, match="max_inflight_prompts")),
+        (4, 16, pytest.warns(UserWarning, match="max_inflight_prompts")),  # 50%
+        (4, 20, pytest.raises(ValueError, match="max_inflight_prompts")),
+    ],
+)
+@pytest.mark.filterwarnings("error:.*max_inflight_prompts:UserWarning")
+def test_queue_recycle_inflight_limits(
+    groups_per_step: int,
+    inflight_prompts: int,
+    expectation: AbstractContextManager,
+) -> None:
+    cfg = _master_config(
+        sampler=QueueRecycleSamplerConfig(max_staleness_versions=2),
+        num_prompts_per_step=groups_per_step,
+        max_inflight_prompts=inflight_prompts,
+    )
+    cfg.grpo.max_num_epochs = None
+    with expectation:
+        validate_single_controller_config(cfg)
 
 
 def _single_forward_config() -> MasterConfig:
@@ -771,10 +876,23 @@ class TestADropBudgetIsAcceptedUnderEverySampler:
         with pytest.raises(ValueError, match="custom.*drop budget"):
             validate_single_controller_config(cfg)
 
-    def test_every_built_in_accepts_the_budget(self):
+    @pytest.mark.parametrize(
+        "budget", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
+    )
+    def test_queue_recycle_requires_fail_fast_rollout_failures(
+        self, budget, queue_sampler
+    ):
+        cfg = _master_config(sampler=queue_sampler, rollout_failure={budget: 1})
+        cfg.grpo.max_num_epochs = None
+        with pytest.raises(ValueError, match="queue_recycle requires fail-fast"):
+            validate_single_controller_config(cfg)
+
+    def test_every_remaining_built_in_accepts_the_budget(self):
         """Read off the union, so a sampler added later is covered by default."""
         built_ins = [
-            n for n in _all_sampler_names() if n not in ("custom", "weight_fifo")
+            n
+            for n in _all_sampler_names()
+            if n not in ("custom", "weight_fifo", "queue_recycle")
         ]
         assert built_ins, "the union should carry at least one built-in sampler"
         for sampler_name in built_ins:

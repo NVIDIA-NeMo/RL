@@ -51,9 +51,6 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import ROLLOUT_METRICS
 
-# No instance-side assertion for this leg (the config's target is never imported).
-_SKIP_INSTANCE = object()
-
 
 class FakeBuffer:
     """Minimal TQReplayBuffer surface the samplers read/mutate."""
@@ -436,13 +433,22 @@ class TestReadyFirstConfig:
                 3,
                 id="windowed_select_minimum",
             ),
-            # A custom sampler's bound is unknowable without importing the
-            # target, so the config side reports None, like BaseSampler does.
             pytest.param(
-                CustomSamplerConfig(target="not_a_real_module:NotARealClass"),
+                CustomSamplerConfig(
+                    target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+                    max_staleness_versions=2,
+                ),
+                1,
+                1,
+                id="custom_queue",
+            ),
+            pytest.param(
+                CustomSamplerConfig(
+                    target=f"{__name__}:EchoSampler", max_lookahead_versions=1
+                ),
                 None,
-                _SKIP_INSTANCE,
-                id="custom_unknown",
+                8,
+                id="custom_runtime_capacity",
             ),
         ],
     )
@@ -455,13 +461,8 @@ class TestReadyFirstConfig:
             )
             == expected
         )
-        if instance_expected is not _SKIP_INSTANCE:
-            sampler = create_sampler(
-                FakeBuffer(), cfg, min_groups_for_streaming_train=3
-            )
-            assert (
-                sampler.required_buffer_capacity(groups_per_step=4) == instance_expected
-            )
+        sampler = create_sampler(FakeBuffer(), cfg, min_groups_for_streaming_train=3)
+        assert sampler.required_buffer_capacity(groups_per_step=4) == instance_expected
 
 
 class TestWarmupLookaheadWindow:
