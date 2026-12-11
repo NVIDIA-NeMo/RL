@@ -323,39 +323,20 @@ The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements {py:cl
 policy:
   generation:
     backend: trtllm
+    refit_transport: null            # null (IPC / NCCL) or nccl_reshard
     trtllm_cfg:
       async_engine: true
       tensor_parallel_size: 2
-      precision: bfloat16
+      precision: bfloat16            # bfloat16 | float16 | fp8 (add is_mx: true for MXFP8)
       max_model_len: 4096
       max_batch_size: 64
       max_num_tokens: 16384
       gpu_memory_utilization: 0.7
+      expose_http_server: false      # true for NeMo-Gym and PD disaggregation
+    trtllm_kwargs: {}                # extra AsyncLLM kwargs (kv_cache_config, moe_config, ...)
 ```
 
-| Key | Scope | Description |
-|---|---|---|
-| `async_engine` | Shared (`trtllm_cfg`) | Must be `true`; selects `TrtllmAsyncGenerationWorker` (`AsyncLLM`). |
-| `tensor_parallel_size` | Shared or per-role | Tensor parallel width of one engine (`pp` is always 1). |
-| `moe_tensor_parallel_size` | Shared or per-role | MoE TP split; `moe_tp * moe_ep` must equal the engine's `tensor_parallel_size`. |
-| `moe_expert_parallel_size` | Shared or per-role | MoE EP split; for `refit_transport: nccl_reshard`, must equal `tensor_parallel_size`. |
-| `precision` | Shared (`trtllm_cfg`) | Engine dtype (`bfloat16`, `float16`, or `fp8` for online routed-expert FP8/MXFP8). |
-| `is_mx` | Shared (`trtllm_cfg`) | With `precision: fp8`, enables MXFP8 (UE8M0 1x32 scales) instead of 128x128 block-FP8. |
-| `load_format` | Shared (`trtllm_cfg`) | `dummy` (default for training) or `auto` (default for evaluation). |
-| `max_model_len` | Shared (`trtllm_cfg`) | Maximum sequence length (`max_seq_len` and `max_input_len`). |
-| `max_batch_size` | Shared or per-role | Maximum concurrent sequences per engine. |
-| `max_num_tokens` | Shared or per-role | Maximum batched tokens per step (bounds prefill chunk size when `enable_chunked_prefill: true`). |
-| `gpu_memory_utilization` | Shared or per-role | Maps to `kv_cache_config.free_gpu_memory_fraction` unless explicitly set in `kv_cache_config`. |
-| `expose_http_server` | Shared (`trtllm_cfg`) | Starts an OpenAI-compatible HTTP endpoint on each engine (required for NeMo-Gym and PD disaggregation). |
-| `in_flight_weight_updates` | Shared (`trtllm_cfg`) | Refit weights without draining active requests (typically interpolated from `grpo.async_grpo.in_flight_weight_updates`). |
-| `recompute_kv_cache_after_weight_updates` | Shared (`trtllm_cfg`) | Re-prefill in-flight requests under updated weights after refit (typically interpolated from `grpo.async_grpo.recompute_kv_cache_after_weight_updates`). |
-| `tool_parser`, `reasoning_parser` | Shared (`trtllm_cfg`) | TRT-LLM HTTP server parser names (`qwen3`, `qwen3_coder`, `deepseek-r1`, etc.). |
-| `chat_template`, `default_chat_template_kwargs` | Shared (`trtllm_cfg`) | Custom Jinja template override and template kwargs passed during chat rendering. |
-| `prefill_engine`, `decode_engine` | Disagg (`trtllm_cfg`) | Per-role engine overrides (`tensor_parallel_size`, `moe_tensor_parallel_size`, `moe_expert_parallel_size`, `gpu_memory_utilization`, `max_batch_size`, `max_num_tokens`, `trtllm_kwargs`). |
-| `disagg_server` | Disagg (`trtllm_cfg`) | Forwarded to `DisaggServerConfig`: `ctx_router` (`conversation` \| `kv_cache_aware`), `gen_router` (`load_balancing` \| `round_robin`), `gen_tokids_ctxbytes`, `gen_strip_message_history`. |
-| `trtllm_kwargs` | Shared (`generation`) or per-role | Escape hatch spread directly into `AsyncLLM(...)` (e.g. `kv_cache_config`, `moe_config`, `cuda_graph_config`, `cache_transceiver_config`, `model_kwargs`, `enable_chunked_prefill`). Role-level `trtllm_kwargs` deep-merge over shared `trtllm_kwargs`. |
-
-For `policy.generation.disaggregation` (`enabled`, `num_prefill_engines`, `num_decode_engines`, `num_frontend_workers`, `frontend_tokenize`, `frontend_base_port`), see [NemoRL<>TRTLLM Disaggregation Rollout](pd-disaggregation-rollout.md#configuration).
+All schema fields live in `nemo_rl/models/generation/trtllm/config.py`. For PD disaggregation settings (`policy.generation.disaggregation`, per-role `prefill_engine`/`decode_engine`, and `disagg_server`), see [NemoRL<>TRTLLM Disaggregation Rollout](pd-disaggregation-rollout.md#configuration).
 
 ### Example Recipes
 
