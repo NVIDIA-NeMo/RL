@@ -187,6 +187,43 @@ def extract_flat_score_centering_samples(
     logprobs = torch.tensor(flat.logprobs, dtype=torch.float32, device="cpu").view(
         num_generated, width
     )
+    return _sampler_head(token_ids, logprobs, output.token_ids)
+
+
+def extract_packed_score_centering_samples(
+    token_ids: Sequence[int], logprobs: Any, *, start: int, num_candidates: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``extract_flat_score_centering_samples`` for a packed vLLM history.
+
+    Reads the positions of ``token_ids``, from ``start`` on, out of a
+    ``PackedSelectedLogprobs`` (``packed_capture_logprobs``), which stores each
+    position's sampled token and top-k as one fixed-width row.
+
+    Returns:
+        CPU ``(sampler_ids, sampler_logprobs)`` tensors, both shaped
+        ``[len(token_ids), num_candidates]``, matching
+        ``extract_flat_score_centering_samples``.
+    """
+    if num_candidates <= 0:
+        raise ValueError("Score-centering candidate count must be positive")
+    if logprobs.width != num_candidates + 1:
+        raise RuntimeError(
+            "vLLM returned a log-prob row other than the sampled token plus top_k "
+            f"while extracting score-centering samples: top_k={num_candidates}, "
+            f"row_width={logprobs.width}."
+        )
+    ids, values = logprobs.rows(start, start + len(token_ids))
+    return _sampler_head(
+        torch.from_numpy(ids),
+        torch.from_numpy(values).to(torch.float32),
+        token_ids,
+    )
+
+
+def _sampler_head(
+    token_ids: torch.Tensor, logprobs: torch.Tensor, sampled_token_ids: Sequence[int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Check ``[n, top_k + 1]`` rows, sampled token first, and return their top-k head."""
     if (
         (token_ids < 0).any()
         or (token_ids > torch.iinfo(torch.int32).max).any()
@@ -196,9 +233,9 @@ def extract_flat_score_centering_samples(
         raise ValueError("Invalid sampler top-k token id or log probability")
     if not torch.equal(
         token_ids[:, 0],
-        torch.tensor(output.token_ids, dtype=torch.int64, device="cpu"),
+        torch.tensor(sampled_token_ids, dtype=torch.int64, device="cpu"),
     ):
-        raise RuntimeError("vLLM flat logprobs do not start with the sampled tokens")
+        raise RuntimeError("vLLM logprob rows do not start with the sampled tokens")
     head_ids = token_ids[:, 1:]
     head_logprobs = logprobs[:, 1:]
     sorted_ids = head_ids.sort(dim=1).values
@@ -209,13 +246,43 @@ def extract_flat_score_centering_samples(
     return head_ids.to(torch.int32), head_logprobs
 
 
+def extract_output_score_centering_samples(
+    output: Any, *, num_candidates: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score-centering samples from one finished output, whatever its container.
+
+    vLLM stores sample logprobs as a list of per-position mappings, as
+    ``FlatLogprobs`` (``flat_logprobs``), or packed (``packed_capture_logprobs``).
+    """
+    logprobs = output.logprobs
+    if logprobs is None or isinstance(logprobs, list):
+        return extract_score_centering_samples(output, num_candidates=num_candidates)
+    if isinstance(logprobs, _packed_logprobs_type()):
+        if len(logprobs) != len(output.token_ids):
+            raise RuntimeError(
+                "Sampler top-k rows must match the generated token count"
+            )
+        return extract_packed_score_centering_samples(
+            output.token_ids, logprobs, start=0, num_candidates=num_candidates
+        )
+    return extract_flat_score_centering_samples(output, num_candidates=num_candidates)
+
+
+def _packed_logprobs_type() -> type:
+    # Deferred to break a circular import: the vllm package imports this module.
+    from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+
+    return PackedSelectedLogprobs
+
+
 def extract_score_centering_slice(
     token_ids: Sequence[int], logprobs: Any, *, start: int, num_candidates: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Extract sampler candidates for the generated positions ``start`` onward.
 
     ``logprobs`` may be vLLM's live, append-only container for a request that
-    is still decoding: a list of per-position mappings, or ``FlatLogprobs``.
+    is still decoding: a list of per-position mappings, ``FlatLogprobs``, or a
+    packed history.
     Only the positions of ``token_ids`` are read, which the caller must have
     seen published. Both layouts go through the same extractor as a finished
     output, so a staged slice matches what the final response would carry.
@@ -229,6 +296,10 @@ def extract_score_centering_slice(
         raise RuntimeError(
             "vLLM has not published sampler top-k for every generated position: "
             f"need {end}, have {0 if logprobs is None else len(logprobs)}"
+        )
+    if isinstance(logprobs, _packed_logprobs_type()):
+        return extract_packed_score_centering_samples(
+            token_ids, logprobs, start=start, num_candidates=num_candidates
         )
     view = SimpleNamespace(
         index=0, token_ids=list(token_ids), logprobs=logprobs[start:end]
