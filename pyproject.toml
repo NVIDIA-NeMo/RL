@@ -63,7 +63,7 @@ dependencies = [
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   "nvidia-nvshmem-cu13>=3.6.5; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')", # for deep_ep build
   "swanlab",
   "pyzmq",
@@ -370,7 +370,7 @@ docs = [
   "sphinx-reredirects",        # Preserves URLs when documentation pages move
   "myst_parser",               # For our markdown docs
   "nvidia-sphinx-theme",       # Our NVIDIA theme
-  "gitpython>=3.1.45",         # To git-related information
+  "gitpython>=3.2.1",          # To git-related information
   "python-dotenv",             # For environment variable management
   "sphinxcontrib-mermaid",     # For Mermaid diagram support
   "swagger-plugin-for-sphinx", # For Swagger/OpenAPI documentation
@@ -565,7 +565,7 @@ override-dependencies = [
   # override would otherwise force an incompatible downgrade).
   "xgrammar>=0.2.1,<1.0.0",
   # Override dependencies to address CVEs
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   # Override langchain-core to address CVE GHSA-qh6h-p6c9-ff54 (path traversal in load_prompt)
   "langchain-core>=1.2.22",
   # Override outlines for Python 3.13 support
@@ -642,6 +642,10 @@ constraint-dependencies = [
   "prometheus-fastapi-instrumentator>=8.0.2",
   "av>=17.1.0",                               # Address CVE-2026-40962 (FFmpeg 8.0.1 bundled in av.libs; 17.1.0+ ships FFmpeg 8.1.x)
   "opencv-python-headless>=5.0.0",            # CVE floor: patches CVE-2025-9951, CVE-2025-1594, CVE-2024-31582 (bundled FFmpeg 5.1.6 in 4.x)
+  "virtualenv>=21.17.0",                      # Security fix floor (transitive)
+  "soupsieve>=4.1.3",                         # Security fix floor (transitive)
+  "dnspython>=2.9.2",                         # Security fix floor (transitive)
+  "msgpack>=1.2.4",                           # Security fix floor (transitive)
 ]
 
 # NOTE: do not exclude `nvidia-cutlass-dsl-libs-base` again. The 4.5.x workaround for
