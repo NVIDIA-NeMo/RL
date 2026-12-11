@@ -296,7 +296,8 @@ def _module_params_generator(
     Args:
         model: The model whose parameters to generate.
         target_dtype: The default dtype for refit tensors. Source-FP32
-            ``e_score_correction_bias`` and ``A_log`` tensors retain FP32.
+            ``e_score_correction_bias``, ``A_log``, and
+            ``hc_{attn,ffn}_{base,scale}`` tensors retain FP32.
 
     Yields:
         Tuples of (fully_qualified_name, tensor) where tensors are converted to
