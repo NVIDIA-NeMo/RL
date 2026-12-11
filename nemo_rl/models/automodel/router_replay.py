@@ -41,6 +41,15 @@ from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 
 
+@dataclass(frozen=True)
+class LoopedVisitSlots:
+    """Execution-order ``routed_experts`` rows of one looped-model gate, one per visit."""
+
+    decoder: tuple[int, ...]  # rows when vLLM emits one slot per decoder-layer visit
+    moe: tuple[int, ...]  # rows when vLLM emits one slot per MoE-layer visit
+    num_decoder_visits: int  # decoder-layer visits per token across the whole model
+
+
 @dataclass
 class ReplayGate:
     """A policy MoE gate whose expert selection nemo-rl can replay."""
@@ -49,11 +58,7 @@ class ReplayGate:
     layer: Optional[int]  # index i of the ``layers.<i>`` decoder block owning the gate
     num_experts: Optional[int]
     handle: RouterReplay
-    # Execution-order route slots for looped models (one entry per visit of this layer).
-    # None for non-looped models.
-    decoder_visit_slots: Optional[tuple[int, ...]] = None
-    moe_visit_slots: Optional[tuple[int, ...]] = None
-    num_decoder_visits: Optional[int] = None
+    looped: Optional[LoopedVisitSlots] = None  # None for non-looped models
 
 
 def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
@@ -198,7 +203,6 @@ def _replaying_apply(handle: RouterReplay, indices: torch.Tensor) -> torch.Tenso
             f"Replay indices shape {tuple(target.shape)} does not match the gate selection "
             f"shape {tuple(indices.shape)}; routed_experts must cover the same tokens and topk."
         )
-    handle._nrl_consulted = True
     handle._nrl_consulted_visits.add(visit)
     return torch.where(
         keep_live.to(indices.device),
@@ -223,7 +227,6 @@ def router_replay_gates(model: nn.Module, model_config: Any = None) -> list[Repl
         if handle is None or any(part.startswith("mtp") for part in name.split(".")):
             continue
         handle._nrl_replay = None
-        handle._nrl_consulted = False
         handle._nrl_consulted_visits = set()
         handle.apply = types.MethodType(_replaying_apply, handle)
         gates.append(
@@ -264,13 +267,13 @@ def router_replay_gates(model: nn.Module, model_config: Any = None) -> list[Repl
         moe_visits = [layer for layer in decoder_visits if layer in gate_layer_set]
         for gate in gates:
             gid = cast(int, gate.layer)
-            gate.decoder_visit_slots = tuple(
-                row for row, layer in enumerate(decoder_visits) if layer == gid
+            gate.looped = LoopedVisitSlots(
+                decoder=tuple(
+                    row for row, layer in enumerate(decoder_visits) if layer == gid
+                ),
+                moe=tuple(row for row, layer in enumerate(moe_visits) if layer == gid),
+                num_decoder_visits=len(decoder_visits),
             )
-            gate.moe_visit_slots = tuple(
-                row for row, layer in enumerate(moe_visits) if layer == gid
-            )
-            gate.num_decoder_visits = len(decoder_visits)
     return gates
 
 
@@ -283,27 +286,24 @@ def _payload_slots(
     models such as NemotronH also count Mamba/attention layers, and looped models such
     as Inkling 2 emit one row per visit of each core layer in execution order).
     """
-    if any(g.decoder_visit_slots is not None for g in gates):
-        if not all(
-            g.decoder_visit_slots is not None
-            and g.moe_visit_slots is not None
-            and g.num_decoder_visits is not None
-            for g in gates
-        ):
+    looped = [g.looped for g in gates if g.looped is not None]
+    if looped:
+        if len(looped) != len(gates):
             raise ValueError(
                 "Inconsistent looped ReplayGate metadata: all gates must carry visit slots."
             )
-        moe_slots = [cast(tuple[int, ...], g.moe_visit_slots) for g in gates]
-        decoder_slots = [cast(tuple[int, ...], g.decoder_visit_slots) for g in gates]
+        moe_slots = [slots.moe for slots in looped]
+        decoder_slots = [slots.decoder for slots in looped]
         num_moe_visits = sum(len(slots) for slots in moe_slots)
         if num_payload_layers == num_moe_visits:
             return moe_slots
-        min_decoder_visits = max(cast(int, g.num_decoder_visits) for g in gates)
-        if num_payload_layers >= min_decoder_visits:
+        # Extra rows would shift every slot after the core, so the count must be exact.
+        num_decoder_visits = looped[0].num_decoder_visits
+        if num_payload_layers == num_decoder_visits:
             return decoder_slots
         raise ValueError(
             f"routed_experts has {num_payload_layers} layer slots, which matches neither "
-            f"the {num_moe_visits} MoE layer visits nor the {min_decoder_visits} "
+            f"the {num_moe_visits} MoE layer visits nor the {num_decoder_visits} "
             f"decoder-layer visits (slots {decoder_slots})."
         )
     if num_payload_layers == len(gates):
@@ -450,12 +450,11 @@ def replay_routes(
     try:
         for gate, (target, keep_live) in zip(gates, per_gate):
             gate.handle._nrl_replay = (target, keep_live)
-            gate.handle._nrl_consulted = False
             gate.handle._nrl_consulted_visits = set()
         yield
         # A gate class that builds a RouterReplay handle but never calls
         # replay_selection would otherwise route live without any error.
-        skipped = [g.name for g in gates if not g.handle._nrl_consulted]
+        skipped = [g.name for g in gates if not g.handle._nrl_consulted_visits]
         if skipped:
             raise RuntimeError(
                 f"R3: MoE gates {skipped} own a RouterReplay handle but never consulted "

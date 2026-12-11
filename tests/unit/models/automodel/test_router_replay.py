@@ -488,18 +488,19 @@ def test_looped_gates_derive_visit_slots_and_validate_config():
         4, config=SimpleNamespace(loop_config=loop_cfg, num_hidden_layers=4)
     )
     gates = router_replay_gates(model)
-    assert [g.decoder_visit_slots for g in gates] == [
+    assert [g.looped.decoder for g in gates] == [
         (0,),
         (1, 3, 5),
         (2, 4, 6),
         (7,),
     ]
-    assert [g.moe_visit_slots for g in gates] == [
+    assert [g.looped.moe for g in gates] == [
         (0,),
         (1, 3, 5),
         (2, 4, 6),
         (7,),
     ]
+    assert all(g.looped.num_decoder_visits == 8 for g in gates)
 
     # Multimodal-style config exposing get_text_config() with object-style loop_config.
     text_cfg = SimpleNamespace(
@@ -509,7 +510,7 @@ def test_looped_gates_derive_visit_slots_and_validate_config():
     mm_cfg = SimpleNamespace(get_text_config=lambda: text_cfg)
     wrapped = _AllMoEModel(4)  # no .config attribute, passed via model_config=
     gates_mm = router_replay_gates(wrapped, model_config=mm_cfg)
-    assert [g.decoder_visit_slots for g in gates_mm] == [
+    assert [g.looped.decoder for g in gates_mm] == [
         (0,),
         (1, 3, 5),
         (2, 4, 6),
@@ -523,7 +524,7 @@ def test_looped_gates_derive_visit_slots_and_validate_config():
         SimpleNamespace(loop_config={"core_start": 1, "core_end": 3, "num_passes": 1}),
     ):
         noop_gates = router_replay_gates(_AllMoEModel(4), model_config=noop_cfg)
-        assert all(g.decoder_visit_slots is None for g in noop_gates)
+        assert all(g.looped is None for g in noop_gates)
 
     # Invalid loop_config values are rejected.
     for bad_loop in (
@@ -609,8 +610,8 @@ def test_replay_looped_model_hybrid_decoder_and_moe_layouts(layout):
         model,
         model_config=SimpleNamespace(loop_config=loop_cfg, num_hidden_layers=4),
     )
-    assert [g.decoder_visit_slots for g in gates] == [(1, 3, 5), (7,)]
-    assert [g.moe_visit_slots for g in gates] == [(0, 1, 2), (3,)]
+    assert [g.looped.decoder for g in gates] == [(1, 3, 5), (7,)]
+    assert [g.looped.moe for g in gates] == [(0, 1, 2), (3,)]
 
     n_rows = 8 if layout == "decoder_visits" else 4
     routed = torch.zeros(1, 3, n_rows, 2, dtype=torch.long)
@@ -655,10 +656,11 @@ def test_replay_looped_error_cases():
         with replay_routes(gates, routed):
             pass
 
-    # Unmatched payload width (only 4 physical layers instead of 8 visits).
-    with pytest.raises(ValueError, match="matches neither"):
-        with replay_routes(gates, torch.zeros(1, 3, 4, 2, dtype=torch.long)):
-            pass
+    # Unmatched payload width: 4 physical layers, or 10 rows (more than the 8 visits).
+    for n_rows in (4, 10):
+        with pytest.raises(ValueError, match="matches neither"):
+            with replay_routes(gates, torch.zeros(1, 3, n_rows, 2, dtype=torch.long)):
+                pass
 
     # Out-of-range visit index raises ValueError and resets handle state.
     routed[0, 0, 5] = torch.tensor([1, 2])
@@ -695,7 +697,7 @@ def test_replay_looped_error_cases():
             g3.router_replay.apply(_LIVE)
 
     # Inconsistent ReplayGate metadata (only one gate carrying visit slots) is rejected.
-    gates[0].decoder_visit_slots = None
+    gates[0].looped = None
     with pytest.raises(ValueError, match="Inconsistent looped ReplayGate metadata"):
         with replay_routes(gates, routed):
             pass
