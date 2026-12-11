@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import warnings
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast, get_args
@@ -85,6 +86,12 @@ class VllmSpecificArgs(TypedDict):
     # fits within max_model_len. This is needed when multimodal processing makes
     # the training prompt longer than its text-only representation.
     cap_max_tokens_to_context: NotRequired[bool]
+    # Media placeholder token that the learner prompt keeps as one token while
+    # vLLM expands it into a contiguous run (for example, one audio token that
+    # becomes an encoder-length run). When set, rollout prompt validation accepts
+    # exactly that one expansion; any other prompt difference still fails.
+    # Absent or null: generation and learner prompts must be token-identical.
+    expanded_placeholder_token: NotRequired[str | None]
     # Use ModelOpt MXFP8 quantization when precision is fp8.
     is_mx: NotRequired[bool]
     # With is_mx, quantize weights to MXFP8 on the trainer during refit and
@@ -113,6 +120,10 @@ class VllmSpecificArgs(TypedDict):
     # server that ask for logprobs but not prompt logprobs, so it requires
     # async_engine: true and expose_http_server: true. Default false.
     flat_logprobs: NotRequired[bool]
+    # Pack sample-logprob histories (sampled token plus top-k) for captured
+    # FINAL_ONLY HTTP requests; each HTTP frontend packs the requests it serves.
+    # Requires flat_logprobs; off when absent.
+    packed_capture_logprobs: NotRequired[bool]
     # Bound how long vLLM's front-end output loops may hold the generation actor's
     # event loop under a backlog: output_handler yields once per engine step and the
     # output-socket reader after this many ms of continuous work (20 is a good value).
@@ -157,9 +168,11 @@ class VllmSpecificArgs(TypedDict):
     # for per-recipe knobs (e.g. forcing a specific fused-MoE backend) without
     # affecting other test cases.
     env_vars: NotRequired[dict[str, str]]
-    # Opt into vLLM's native reload_weights API for refit. The default stays
-    # False so existing IPC/NCCL refit behavior keeps using NeMo-RL's legacy
-    # loader path.
+    # Opt into vLLM's native reload_weights API for generic refit. The default
+    # stays False so existing IPC/NCCL refit behavior keeps using NeMo-RL's
+    # legacy loader path. Per-token NVFP4 rollout (nvfp4_pertoken_rollout)
+    # uses native reload automatically over the default transport (CUDA IPC
+    # when colocated, NCCL otherwise) regardless of this flag.
     refit_with_reload_api: NotRequired[bool]
     # A filepath that can be imported to register a vLLM reasoning parser
     reasoning_parser_plugin: NotRequired[str]
@@ -175,6 +188,62 @@ def vllm_fp32_lm_head_enabled(
 ) -> bool:
     """Return whether vLLM should compute logits with an fp32 LM head."""
     return bool(vllm_cfg.get("fp32_lm_head"))
+
+
+def _merge_hf_overrides(
+    generation: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    path: str,
+    conflicts: list[str],
+) -> dict[str, Any]:
+    merged = dict(generation)
+    for key, value in policy.items():
+        existing = generation.get(key)
+        if isinstance(existing, Mapping) and isinstance(value, Mapping):
+            merged[key] = _merge_hf_overrides(
+                existing, value, f"{path}{key}.", conflicts
+            )
+        elif key in generation and existing != value:
+            conflicts.append(f"{path}{key}")
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def merge_vllm_hf_overrides(
+    vllm_kwargs: dict[str, Any], policy_config: Mapping[str, Any]
+) -> None:
+    """Sync ``vllm_kwargs["hf_overrides"]`` with ``policy.hf_config_overrides`` in place.
+
+    The trainer and vLLM must load the same HF config, so a leaf set to different
+    values in both dicts raises a ``ValueError`` naming its full path. Keys only set
+    under ``policy.generation.vllm_kwargs.hf_overrides`` survive, including sub-keys
+    of a nested config such as ``text_config``: they exist to correct the generation
+    engine's view of the HF config without touching the trainer.
+    """
+    generation_overrides = vllm_kwargs.get("hf_overrides") or {}
+    if not isinstance(generation_overrides, Mapping):
+        raise ValueError("policy.generation.vllm_kwargs.hf_overrides must be a mapping")
+
+    # Recurse into nested mappings: vLLM merges a nested PreTrainedConfig such as
+    # text_config key by key (ModelConfig._apply_dict_overrides), and so does
+    # AutoConfig.from_pretrained on the trainer side, so disjoint sub-keys agree.
+    conflicts: list[str] = []
+    merged = _merge_hf_overrides(
+        generation_overrides,
+        policy_config.get("hf_config_overrides") or {},
+        "",
+        conflicts,
+    )
+    if conflicts:
+        raise ValueError(
+            f"policy.generation.vllm_kwargs.hf_overrides sets {sorted(conflicts)} to "
+            "values that differ from policy.hf_config_overrides. The trainer and vLLM "
+            "must load the same HF config; remove these keys from "
+            "vllm_kwargs.hf_overrides or make both values equal."
+        )
+
+    vllm_kwargs["hf_overrides"] = merged
 
 
 class VllmDeltaCompressionConfig(BaseModel, extra="allow"):
@@ -261,21 +330,19 @@ class VllmConfig(GenerationConfig):
     # ``merged`` to opt into materializing and refitting full ``W + BA`` weights.
     lora_refit_mode: NotRequired[LoraRefitMode]
 
-    # quantization config
+    # ModelOpt recipe used for simulated quantization in vLLM.
     quant_cfg: NotRequired[str | None]
-    # When set with ``quant_cfg``, initialize rollout vLLM with real ModelOpt
-    # NVFP4 kernels and stream packed quantized weights instead of fake-quant
-    # modules. This is intended for ModelOpt NVFP4 rollout experiments.
+    # Initialize vLLM from the policy-produced ModelOpt deployment config and
+    # stream canonical packed weights instead of simulated-quant tensors.
     real_quant: NotRequired[bool]
-    # CPU offload remains the default. Disabling it is supported only for
-    # colocated CUDA-IPC refit, where packed export tensors can stay on GPU.
+    # Required when real_quant is true. Disabling CPU offload keeps packed export
+    # tensors on GPU for default CUDA-IPC or collective refit.
     real_quant_export_cpu_offload: NotRequired[bool]
-    real_quant_ignore: NotRequired[list[str]]
 
-    # FQN of a worker extension class to use instead of the resolved default
-    # generation worker. Must be a subclass of the resolved worker and cannot
-    # be combined with quant_cfg. Its runtime environment must already be in
-    # ACTOR_ENVIRONMENT_REGISTRY.
+    # FQN of a worker extension class to use instead of the backend default.
+    # Must subclass the backend worker and be in ACTOR_ENVIRONMENT_REGISTRY.
+    # With quant_cfg or real_quant, this must name the sync/async ModelOpt worker;
+    # when unset, it is filled automatically with a warning.
     worker_extension_cls_fqn: NotRequired[str | None]
 
     # Serve these same workers behind Dynamo's frontend (OpenAI API and KV-aware
@@ -392,6 +459,11 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
             "through the async engine's HTTP server; it requires async_engine: true "
             "and expose_http_server: true."
         )
+    if vllm_cfg.get("packed_capture_logprobs") and not vllm_cfg.get("flat_logprobs"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.packed_capture_logprobs requires "
+            f"flat_logprobs: true, got {vllm_cfg.get('flat_logprobs')!r}"
+        )
     budget_ms = vllm_cfg.get("output_loop_yield_budget_ms")
     if budget_ms is None:
         return
@@ -485,7 +557,7 @@ def materialize_vllm_video_config(
 # Entry points with end-to-end coverage for the per-token NVFP4 rollout.
 # Every other entry point shares the same Megatron training worker and vLLM
 # refit path, so the mode is expected to work there, but is unvalidated.
-NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS = frozenset({"grpo"})
+NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS = frozenset({"grpo", "single_controller"})
 
 
 def parse_nvfp4_pertoken_rollout(
@@ -609,10 +681,7 @@ def validate_nvfp4_pertoken_generation(
         raise ValueError(
             "generation.nvfp4_pertoken_rollout requires refit_transport=null"
         )
-    colocated = config.get("colocated") or {}
     vllm_cfg = config["vllm_cfg"]
-    if not colocated.get("enabled"):
-        raise ValueError("generation.nvfp4_pertoken_rollout requires colocated rollout")
     if vllm_cfg["pipeline_parallel_size"] > 1:
         raise ValueError(
             "generation.nvfp4_pertoken_rollout does not support vLLM PP>1 yet: "

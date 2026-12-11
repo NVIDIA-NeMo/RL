@@ -20,21 +20,62 @@ import pytest
 from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
-@pytest.mark.parametrize("value", [True, False, None])
-@pytest.mark.parametrize("new_key", [{}, {"forest_training": True}])
-def test_context_compaction_key_requires_explicit_migration(value, new_key):
-    with pytest.raises(ValueError, match="renamed to token_capture.forest_training"):
-        check_outdated_config(
-            {"token_capture": {"context_compaction": value, **new_key}}
-        )
+@pytest.mark.parametrize(
+    "old_key,new_key",
+    [
+        ("context_compaction", "enabled"),
+        ("forest_training", "enabled"),
+        ("selection_policy", "selection_policy"),
+    ],
+)
+@pytest.mark.parametrize("value", [True, False, None, "returned_history"])
+@pytest.mark.parametrize("forest", [{}, {"forest": {"enabled": True}}])
+def test_moved_forest_keys_require_explicit_migration(old_key, new_key, value, forest):
+    with pytest.raises(
+        ValueError,
+        match=rf"token_capture\.{old_key} -> token_capture\.forest\.{new_key}",
+    ):
+        check_outdated_config({"token_capture": {old_key: value, **forest}})
 
 
 @pytest.mark.parametrize(
     "config",
-    [{}, {"token_capture": {}}, {"token_capture": {"forest_training": True}}],
+    [
+        {},
+        {"token_capture": {}},
+        {"token_capture": {"forest": {"enabled": False}}},
+        {
+            "token_capture": {
+                "forest": {"enabled": True, "selection_policy": "all_captured"}
+            }
+        },
+    ],
 )
-def test_forest_config_has_no_obsolete_switch(config):
+def test_forest_block_has_no_moved_keys(config):
     check_outdated_config(config)
+
+
+@pytest.mark.parametrize("legacy", [True, False, None])
+def test_token_level_loss_requires_explicit_migration(legacy: bool | None) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"loss_fn\.token_level_loss was removed.*global_token_mean.*sequence_mean",
+    ):
+        check_outdated_config(
+            {
+                "loss_fn": {
+                    "token_level_loss": legacy,
+                    "normalization": "global_token_mean",
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "normalization", [None, "global_token_mean", "sequence_mean", "group_token_mean"]
+)
+def test_current_loss_normalization_is_accepted(normalization: str | None) -> None:
+    check_outdated_config({"loss_fn": {"normalization": normalization}})
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -42,7 +83,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # The entrypoints under test are every file under ENTRYPOINTS_DIRS that imports
 # MasterConfig, plus ENTRYPOINTS_EXTRA_FILES.
 ENTRYPOINTS_DIRS = ["examples", "research"]
-ENTRYPOINTS_EXTRA_FILES = [REPO_ROOT / "tools" / "refit_verifier.py"]
+ENTRYPOINTS_EXTRA_FILES = [
+    REPO_ROOT / "tools" / "refit_verifier.py",
+    # The SingleController launchers under examples/ resolve their config here.
+    REPO_ROOT / "nemo_rl/algorithms/single_controller_utils/entrypoint_utils.py",
+]
 
 
 def _entrypoints() -> list[Path]:
@@ -373,6 +418,53 @@ def test_removed_mcore_generation_keys_report_the_first_and_current_keys_pass():
 
 
 # ============================================================================
+# reject_outdated_real_quant_ignore
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    ("ignore", "real_quant"), [(None, False), ([], True), (["*.layers.0.*"], True)]
+)
+def test_removed_real_quant_ignore_is_rejected(
+    ignore: list[str] | None, real_quant: bool
+) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"policy\.generation\.real_quant_ignore was removed.*policy\.quant_cfg",
+    ):
+        check_outdated_config(
+            {
+                "policy": {
+                    "quant_cfg": "W4A16_NVFP4_CFG",
+                    "generation": {
+                        "real_quant": real_quant,
+                        "real_quant_ignore": ignore,
+                    },
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"policy": None}, {"policy": {"generation": None}}],
+)
+def test_absent_real_quant_ignore_passes(config: dict[str, Any]) -> None:
+    check_outdated_config(config)
+
+
+def test_policy_quant_recipe_replaces_generation_ignore_list() -> None:
+    check_outdated_config(
+        {
+            "policy": {
+                "quant_cfg": "examples/modelopt/quant_configs/nvfp4_experts.yaml",
+                "generation": {"real_quant": True},
+            }
+        }
+    )
+
+
+# ============================================================================
 # reject_outdated_dynamo_router_reset_states
 # ============================================================================
 
@@ -507,3 +599,28 @@ def test_current_rollout_recovery_keys_pass():
 
 def test_absent_rollout_recovery_passes():
     check_outdated_config({"policy": {}})
+
+
+# ============================================================================
+# reject_outdated_gdpo_reward_weights
+# ============================================================================
+
+
+def test_list_gdpo_reward_weights_is_rejected():
+    with pytest.raises(ValueError, match=r"grpo\.adv_estimator\.reward_weights"):
+        check_outdated_config(
+            {"grpo": {"adv_estimator": {"name": "gdpo", "reward_weights": [1.0, 0.5]}}}
+        )
+
+
+@pytest.mark.parametrize(
+    "adv_estimator",
+    [
+        {"name": "gdpo", "reward_weights": {"correctness": 1.0, "format": 0.5}},
+        {"name": "gdpo", "reward_weights": None},
+        {"name": "gdpo"},
+    ],
+    ids=["dict", "null", "absent"],
+)
+def test_dict_or_absent_gdpo_reward_weights_passes(adv_estimator):
+    check_outdated_config({"grpo": {"adv_estimator": adv_estimator}})

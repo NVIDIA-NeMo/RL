@@ -31,10 +31,13 @@ from nemo_rl.models.generation.vllm.config import (
     VllmSpecificArgs,
     vllm_fp32_lm_head_enabled,
 )
+from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.cuda_ipc import normalize_cuda_ipc_handle
 
 if TYPE_CHECKING:
-    from nemo_rl.models.policy import PolicyConfig
+    from transformers import PretrainedConfig
+
+    from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 
 # Environment for bitwise-reproducible policy workers. These are read when the
 # worker creates its cuBLAS handles and selects Transformer Engine kernels, so
@@ -84,6 +87,13 @@ def is_lora_enabled(policy_config: "PolicyConfig") -> bool:
     return bool(
         (automodel_config.get("enabled") and automodel_lora.get("enabled"))
         or (megatron_config.get("enabled") and megatron_lora.get("enabled"))
+    )
+
+
+def is_shared_frozen_lora_param(item: object, lora_enabled: bool) -> bool:
+    """Return whether LoRA shares a frozen base parameter between policy and reference."""
+    return (
+        lora_enabled and isinstance(item, torch.nn.Parameter) and not item.requires_grad
     )
 
 
@@ -162,16 +172,113 @@ def configure_lora_refit(policy_config: "PolicyConfig") -> None:
     configure_vllm_lora_refit(policy_config)
 
 
-def resolve_policy_worker_cls(default_cls: str, config: dict) -> str:
-    """Return the quantized policy worker FQN if ``quant_cfg`` is set, else ``default_cls``.
+def validate_automodel_pipeline_config(
+    config: "PolicyConfig",
+    *,
+    is_vlm: bool,
+    model_config: "PretrainedConfig",
+) -> None:
+    """Reject unsupported PP settings on the driver before creating workers."""
+    from nemo_rl.models.policy import AutomodelPipelineConfig
+    from nemo_rl.models.policy.draft_config import draft_refit_enabled
 
-    Safe to call even when ModelOpt is not installed — returns ``default_cls``
-    unchanged whenever ``quant_cfg`` is ``None``, so the core policy path stays
-    import-free of ModelOpt.
-    """
-    if config.get("quant_cfg") is None:
-        return default_cls
-    return POLICY_WORKER_OVERRIDES.get(default_cls, default_cls)
+    automodel_cfg = cast("AutomodelConfig", config["automodel_cfg"])
+    pp_size = automodel_cfg["pipeline_parallel_size"]
+    if pp_size < 1:
+        raise ValueError(
+            f"policy.automodel_cfg.pipeline_parallel_size must be >= 1, got {pp_size}."
+        )
+    if pp_size == 1:
+        return
+
+    if "pipeline" not in automodel_cfg:
+        raise ValueError(
+            "PP > 1 requires policy.automodel_cfg.pipeline.microbatches_per_step."
+        )
+    pipeline_cfg = AutomodelPipelineConfig.model_validate(automodel_cfg["pipeline"])
+    if pipeline_cfg.microbatches_per_step < pp_size:
+        raise ValueError(
+            "policy.automodel_cfg.pipeline.microbatches_per_step="
+            f"{pipeline_cfg.microbatches_per_step} must be >= "
+            f"pipeline_parallel_size={pp_size}."
+        )
+
+    if "defer_fsdp_grad_sync" not in automodel_cfg:
+        raise ValueError(
+            "PP > 1 requires policy.automodel_cfg.defer_fsdp_grad_sync to be set "
+            "explicitly (false is recommended)."
+        )
+
+    if (
+        "logprob_batch_size" in config
+        and config["logprob_batch_size"] != config["train_micro_batch_size"]
+    ):
+        raise ValueError(
+            "PP > 1 requires policy.logprob_batch_size "
+            f"({config['logprob_batch_size']}) to equal "
+            f"policy.train_micro_batch_size ({config['train_micro_batch_size']})."
+        )
+
+    generation_cfg = config.get("generation")
+    unsupported = {
+        "sequence_packing.enabled": "sequence_packing" in config
+        and config["sequence_packing"]["enabled"],
+        "dynamic_batching.enabled": config["dynamic_batching"]["enabled"],
+        "automodel_cfg.sequence_parallel": automodel_cfg["sequence_parallel"],
+        "automodel_cfg.cpu_offload": automodel_cfg["cpu_offload"],
+        "automodel_cfg.clear_cache_every_n_steps": automodel_cfg.get(
+            "clear_cache_every_n_steps"
+        ),
+        "automodel_cfg.lora_cfg.enabled": "lora_cfg" in automodel_cfg
+        and automodel_cfg["lora_cfg"]["enabled"],
+        "draft.enabled": draft_refit_enabled(config.get("draft")),
+        "router_replay.enabled": "router_replay" in config
+        and config["router_replay"]["enabled"],
+        "reward_model_cfg.enabled": "reward_model_cfg" in config
+        and config["reward_model_cfg"]["enabled"],
+        "quant_cfg": config.get("quant_cfg") is not None,
+        "multimodal (VLM) models": is_vlm,
+        "generation.colocated.enabled=false": generation_cfg is not None
+        and not generation_cfg["colocated"]["enabled"],
+        "generation.refit_transport": generation_cfg is not None
+        and generation_cfg.get("refit_transport") is not None,
+    }
+    enabled_unsupported = [name for name, enabled in unsupported.items() if enabled]
+    if enabled_unsupported:
+        raise ValueError(f"PP > 1 does not support: {', '.join(enabled_unsupported)}.")
+
+    text_config = getattr(model_config, "text_config", None) or model_config
+    if getattr(text_config, "tie_word_embeddings", False):
+        raise ValueError(
+            f"PP > 1 does not support tied embeddings ({config['model_name']} "
+            "sets tie_word_embeddings=true)."
+        )
+    # Read the MTP depth the way Automodel does: Qwen3.5 has no
+    # num_nextn_predict_layers and falls back to mtp_num_hidden_layers.
+    mtp_field = "num_nextn_predict_layers"
+    if getattr(text_config, mtp_field, None) is None:
+        mtp_field = "mtp_num_hidden_layers"
+    if getattr(text_config, mtp_field, None):
+        override = (
+            f"text_config.{mtp_field}" if text_config is not model_config else mtp_field
+        )
+        raise ValueError(
+            f"PP > 1 does not support MTP ({config['model_name']} sets "
+            f"{mtp_field} > 0). Set policy.hf_config_overrides.{override}: 0."
+        )
+
+
+def resolve_policy_worker_cls(default_cls: str, config: "PolicyConfig") -> str:
+    """Resolve the configured policy worker without importing ModelOpt."""
+    return resolve_worker_cls(
+        default_cls,
+        config,
+        quantized_cls=(
+            POLICY_WORKER_OVERRIDES[default_cls]
+            if config.get("quant_cfg") is not None
+            else None
+        ),
+    )
 
 
 def validate_fp32_lm_head_config(
@@ -520,6 +627,8 @@ def stream_weights_via_ipc_zmq_impl(
     zmq_socket,
     rank: int,
     worker_name: str,
+    *,
+    drain_between_groups: bool = False,
 ) -> None:
     """Shared implementation for streaming weights via IPC ZMQ with improved memory management.
 
@@ -527,14 +636,18 @@ def stream_weights_via_ipc_zmq_impl(
     to reduce memory allocation overhead and improve stability.
 
     Args:
-        params_generator: Generator yielding (name, tensor) pairs
+        params_generator: Generator yielding (name, tensor) pairs. When
+            ``drain_between_groups`` is true, yields groups of those pairs.
         buffer_size_bytes: total size of buffer in bytes for batching parameters
         zmq_socket: ZMQ socket for communication
         rank: Worker rank for logging
         worker_name: Name of the worker for logging
+        drain_between_groups: Drain buffered tensors and acknowledgements before
+            requesting the next parameter group. Used by real-quant grouped export.
     """
     # Divide total buffer size by 2 because we use two individual buffers (ping-pong) for overlapping communication.
     buffer_size_bytes = buffer_size_bytes // 2
+    buffer_capacity = 0 if drain_between_groups else buffer_size_bytes
 
     def send_buffer_group_overlap(buffer, param_names, used_bytes, await_recv) -> bool:
         """Send a group of parameters and return new pending_recv state."""
@@ -552,7 +665,7 @@ def stream_weights_via_ipc_zmq_impl(
 
     def allocate_buffer(device):
         """Allocate a new aligned buffer with proper memory alignment."""
-        aligned_size = calculate_aligned_size(buffer_size_bytes)
+        aligned_size = calculate_aligned_size(buffer_capacity)
         return torch.empty(
             aligned_size,
             device=device,
@@ -592,118 +705,142 @@ def stream_weights_via_ipc_zmq_impl(
     await_recv = False
     count_of_groups = 0
 
-    try:
-        for name, tensor in params_generator:
-            aligned_size = calculate_aligned_size(tensor.nbytes)
-            # Resolve the transfer device without allocating staging storage.
-            # CPU exports still need CUDA storage for the IPC reducer.
-            buffer_device = (
-                current_buffer.device if current_buffer is not None else tensor.device
-            )
-            if buffer_device.type == "cpu" and torch.cuda.is_available():
-                buffer_device = torch.device("cuda", torch.cuda.current_device())
-
-            # A parameter larger than a single staging buffer cannot be packed
-            # with ordinary parameters. Ship it on its own rather than failing
-            # the refit. The staging buffers are sized from *free
-            # memory* (NRL_REFIT_BUFFER_MEMORY_RATIO, default 0.3, halved again
-            # for ping-pong) with no floor at the largest parameter, so a big
-            # embedding can exceed one: DeepSeek-V3's model.embed_tokens.weight
-            # is 1.73 GiB against a 1.65 GiB buffer.
-            if aligned_size > buffer_size_bytes:
-                if param_names:
-                    await_recv = send_buffer_group_overlap(
-                        current_buffer, param_names, used_bytes, await_recv
-                    )
-                    count_of_groups += 1
-                    used_bytes, param_names = 0, []
-
-                # The regular staging pair is no longer needed for this
-                # transfer. Wait for its last consumer before releasing it;
-                # keeping both buffers alive can consume the only headroom
-                # available for a multi-GiB expert parameter.
-                if await_recv:
-                    zmq_socket.recv()
-                    await_recv = False
-                release_staging_buffers()
-
-                # The policy generators already yield contiguous tensors. A
-                # uint8 view can therefore be exported through CUDA IPC
-                # directly, avoiding a second allocation as large as the
-                # parameter. Retain the copy fallback for other callers that
-                # may yield a non-contiguous oversized tensor.
-                direct_ipc_buffer = None
-                oversized_buffer = None
-                transfer_buffer = None
-                try:
-                    # Only CUDA storage has a CUDA IPC reducer. A contiguous
-                    # CPU tensor (notably grouped-expert fallback output) must
-                    # still be copied to CUDA, but do so only after releasing
-                    # the regular ping-pong pair to recover enough headroom.
-                    if tensor.is_cuda and tensor.is_contiguous():
-                        direct_ipc_buffer = tensor.reshape(-1).view(torch.uint8)
-                        transfer_buffer = direct_ipc_buffer
-                    else:
-                        oversized_buffer = torch.empty(
-                            aligned_size,
-                            device=buffer_device,
-                            dtype=torch.uint8,
-                            requires_grad=False,
-                        )
-                        pack_tensor(oversized_buffer, tensor, 0)
-                        transfer_buffer = oversized_buffer
-
-                    await_recv = send_buffer_group_overlap(
-                        transfer_buffer, [name], aligned_size, await_recv=False
-                    )
-                    count_of_groups += 1
-                    # The exported tensor or fallback buffer is not kept alive
-                    # across the next send, so consume its ACK before releasing
-                    # the last reference to its CUDA storage.
-                    zmq_socket.recv()
-                    await_recv = False
-                finally:
-                    del transfer_buffer, direct_ipc_buffer, oversized_buffer
-                    torch.cuda.ipc_collect()
-                    torch.cuda.empty_cache()
-                # Drop the caller-side reference before requesting the next
-                # generator item; otherwise the next bridge conversion can
-                # overlap with this multi-GiB tensor after its consumer ACKed.
-                del tensor
-                continue
-
-            # Oversized exports never use the regular pair. Allocate it only
-            # when an ordinary parameter arrives, including after oversized ones.
-            if buffer_a is None:
-                buffer_a = allocate_buffer(buffer_device)
-                buffer_b = allocate_buffer(buffer_device)
-                current_buffer = buffer_a
-
-            # Check if we need to send current buffer and switch to the other one
-            if used_bytes + aligned_size > buffer_size_bytes:
-                await_recv = send_buffer_group_overlap(
-                    current_buffer, param_names, used_bytes, await_recv
-                )
-                count_of_groups += 1
-
-                # Switch buffers for ping-pong double buffering
-                current_buffer = buffer_b if current_buffer is buffer_a else buffer_a
-                used_bytes, param_names = 0, []
-
-            # Pack tensor into current buffer
-            param_names.append(name)
-            used_bytes = pack_tensor(current_buffer, tensor, used_bytes)
-
-        # Send remaining tensors
+    def send_current() -> None:
+        """Send the tensors packed into the current buffer, if any."""
+        nonlocal await_recv, count_of_groups, used_bytes, param_names
         if param_names:
             await_recv = send_buffer_group_overlap(
                 current_buffer, param_names, used_bytes, await_recv
             )
             count_of_groups += 1
+            used_bytes, param_names = 0, []
 
-        # Complete transmission
+    def drain() -> None:
+        """Send the remaining tensors and consume the pending acknowledgement."""
+        nonlocal await_recv
+        send_current()
         if await_recv:
             zmq_socket.recv()
+            await_recv = False
+
+    def pack_or_send(name, tensor) -> None:
+        """Pack one tensor into the staging pair, or ship an oversized one alone."""
+        nonlocal buffer_a, buffer_b, current_buffer, used_bytes, await_recv
+        nonlocal count_of_groups
+        aligned_size = calculate_aligned_size(tensor.nbytes)
+        # Resolve the transfer device without allocating staging storage.
+        # CPU exports still need CUDA storage for the IPC reducer.
+        buffer_device = (
+            current_buffer.device if current_buffer is not None else tensor.device
+        )
+        if buffer_device.type == "cpu" and torch.cuda.is_available():
+            buffer_device = torch.device("cuda", torch.cuda.current_device())
+
+        # A parameter larger than a single staging buffer cannot be packed
+        # with ordinary parameters. Ship it on its own rather than failing
+        # the refit. The staging buffers are sized from *free
+        # memory* (NRL_REFIT_BUFFER_MEMORY_RATIO, default 0.3, halved again
+        # for ping-pong) with no floor at the largest parameter, so a big
+        # embedding can exceed one: DeepSeek-V3's model.embed_tokens.weight
+        # is 1.73 GiB against a 1.65 GiB buffer.
+        if aligned_size > buffer_size_bytes:
+            send_current()
+
+            # The regular staging pair is no longer needed for this
+            # transfer. Wait for its last consumer before releasing it;
+            # keeping both buffers alive can consume the only headroom
+            # available for a multi-GiB expert parameter.
+            if await_recv:
+                zmq_socket.recv()
+                await_recv = False
+            release_staging_buffers()
+
+            # The policy generators already yield contiguous tensors. A
+            # uint8 view can therefore be exported through CUDA IPC
+            # directly, avoiding a second allocation as large as the
+            # parameter. Retain the copy fallback for other callers that
+            # may yield a non-contiguous oversized tensor.
+            direct_ipc_buffer = None
+            oversized_buffer = None
+            transfer_buffer = None
+            try:
+                # Only CUDA storage has a CUDA IPC reducer. A contiguous
+                # CPU tensor (notably grouped-expert fallback output) must
+                # still be copied to CUDA, but do so only after releasing
+                # the regular ping-pong pair to recover enough headroom.
+                if tensor.is_cuda and tensor.is_contiguous():
+                    direct_ipc_buffer = tensor.reshape(-1).view(torch.uint8)
+                    transfer_buffer = direct_ipc_buffer
+                else:
+                    oversized_buffer = torch.empty(
+                        aligned_size,
+                        device=buffer_device,
+                        dtype=torch.uint8,
+                        requires_grad=False,
+                    )
+                    pack_tensor(oversized_buffer, tensor, 0)
+                    transfer_buffer = oversized_buffer
+
+                await_recv = send_buffer_group_overlap(
+                    transfer_buffer, [name], aligned_size, await_recv=False
+                )
+                count_of_groups += 1
+                # The exported tensor or fallback buffer is not kept alive
+                # across the next send, so consume its ACK before releasing
+                # the last reference to its CUDA storage.
+                zmq_socket.recv()
+                await_recv = False
+            finally:
+                del transfer_buffer, direct_ipc_buffer, oversized_buffer
+                torch.cuda.ipc_collect()
+                torch.cuda.empty_cache()
+            return
+
+        # Oversized exports never use the regular pair. Allocate it only
+        # when an ordinary parameter arrives, including after oversized ones.
+        if buffer_a is None:
+            buffer_a = allocate_buffer(buffer_device)
+            buffer_b = allocate_buffer(buffer_device)
+            current_buffer = buffer_a
+
+        # Send the current buffer and switch to the other one when full.
+        if used_bytes + aligned_size > buffer_capacity:
+            send_current()
+            current_buffer = buffer_b if current_buffer is buffer_a else buffer_a
+
+        param_names.append(name)
+        used_bytes = pack_tensor(current_buffer, tensor, used_bytes)
+
+    try:
+        if drain_between_groups:
+            for group in params_generator:
+                group = tuple(group)
+                # Zero-sized tensors still need storage for a CUDA IPC handle.
+                required_capacity = min(
+                    buffer_size_bytes,
+                    max(1, sum(calculate_aligned_size(t.nbytes) for _, t in group)),
+                )
+                if required_capacity > buffer_capacity:
+                    # The previous group's ACKs have drained. Release the old
+                    # pair before growing; retain capacity for reuse.
+                    torch.cuda.current_stream().synchronize()
+                    release_staging_buffers()
+                    buffer_capacity = required_capacity
+                for name, tensor in group:
+                    pack_or_send(name, tensor)
+                    del name, tensor
+                del group
+                # Drain before the producer's next-group sync so the two sides
+                # never wait on opposite sides of it.
+                drain()
+        else:
+            for name, tensor in params_generator:
+                pack_or_send(name, tensor)
+                # Drop this reference before requesting the next tensor so the
+                # next export cannot overlap a large tensor already ACKed.
+                del name, tensor
+
+        drain()
 
         # The receiver synchronizes and drops every IPC view before ACKing a
         # group, so the final data ACK is the staging buffers' safe lifetime

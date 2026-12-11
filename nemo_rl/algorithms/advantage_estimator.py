@@ -25,9 +25,10 @@ This module provides different advantage estimation strategies:
 Every group-relative estimator (GRPO, GDPO, Reinforce++) accepts a binary
 ``valid_mask`` and must honor it. GRPO training selects this mask with
 ``grpo.masked_reward_policy`` independently of the sample loss mask: ``include``
-(the default) lets every row with a nonzero dataset weight vote in the group
-statistics and the batch normalization, masked rewards too; ``exclude`` lets
-only rows with a nonzero loss weight vote. Token-capture placeholder rows and
+lets every row with a nonzero dataset weight vote in the group statistics and
+the batch normalization, masked rewards too; ``exclude_infra`` (the default)
+does the same after ingestion gives infrastructure-masked rows a dataset weight
+of 0; ``exclude`` lets only rows with a nonzero loss weight vote. Token-capture placeholder rows and
 over-length prompts (dataset weight 0) never vote. Reinforce++ also
 receives a ``normalization_mask`` for its token-level statistics; the loss mask
 is unchanged.
@@ -46,7 +47,7 @@ from abc import ABC, abstractmethod
 from typing import Annotated, Callable, ClassVar, Literal, Optional
 
 import torch
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.utils import (
@@ -63,9 +64,11 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
     # GRPO specific
     normalize_rewards: bool = True
+    # Full valid-group sample SD; only valid with use_leave_one_out_baseline=true.
+    full_group_std: Optional[bool] = None
     use_leave_one_out_baseline: bool = True
     # GDPO specific: optional per-component weights w_n for the aggregation.
-    reward_weights: list[float] | None = None
+    reward_weights: dict[str, float] | None = None
     # Reinforce++ specific
     minus_baseline: bool = True
     # OPD specific: TROPD proximal-teacher weight alpha in (0, 1]. The advantage
@@ -75,6 +78,25 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     # OPD specific: subtract the mean advantage over every valid token in the
     # batch the estimator sees (a whole step; see OPDAdvantageEstimator).
     subtract_global_baseline: bool = False
+
+    @model_validator(mode="after")
+    def validate_full_group_std(self) -> "AdvEstimatorConfig":
+        """Reject full_group_std where it would be ignored."""
+        if self.full_group_std and self.name != "grpo":
+            raise ValueError(
+                f"adv_estimator.full_group_std is only supported for name='grpo', got {self.name!r}."
+            )
+        if self.full_group_std and not self.normalize_rewards:
+            raise ValueError(
+                "adv_estimator.full_group_std requires normalize_rewards=true; "
+                "without normalization the group std is never applied."
+            )
+        if self.full_group_std is not None and not self.use_leave_one_out_baseline:
+            raise ValueError(
+                "adv_estimator.full_group_std requires use_leave_one_out_baseline=true; "
+                "without it the std already covers the whole group."
+            )
+        return self
 
 
 class GAEConfig(BaseModel, extra="allow"):
@@ -121,6 +143,7 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
     ):
         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
         self.normalize_rewards = estimator_config.normalize_rewards
+        self.full_group_std = bool(estimator_config.full_group_std)
 
     @property
     def requires_global_batch(self) -> bool:
@@ -166,6 +189,7 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
             rewards,
             torch.ones_like(rewards) if valid_mask is None else valid_mask.float(),
             leave_one_out_baseline=self.use_leave_one_out_baseline,
+            full_group_std=self.full_group_std,
         )
         advantages = (rewards - baseline).unsqueeze(-1)
 
@@ -187,6 +211,17 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
                 std.unsqueeze(-1)[normalize_mask] + epsilon
             )
 
+        if self.full_group_std:
+            valid = (
+                torch.ones_like(rewards, dtype=torch.bool)
+                if valid_mask is None
+                else valid_mask.bool()
+            )
+            advantages = torch.where(
+                (valid & (std > 0)).unsqueeze(-1),
+                advantages,
+                torch.zeros_like(advantages),
+            )
         return advantages.expand(mask.shape)
 
 
@@ -208,6 +243,16 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
     @property
     def requires_global_batch(self) -> bool:
         return True
+
+    def _component_weights(self, keys: list[str]) -> list[float]:
+        weights = self.reward_weights
+        if weights is None:
+            return [1.0] * len(keys)
+        names = [key.removeprefix("reward/") for key in keys]
+        missing = [name for name in names if name not in weights]
+        if missing:
+            raise ValueError(f"reward_weights is missing weights for {missing}")
+        return [weights[name] for name in names]
 
     def compute_advantage(
         self,
@@ -240,18 +285,7 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
                 f"This batch has {len(reward_component_keys)} component(s): {reward_component_keys}. "
                 "Switch to GRPO by setting grpo.adv_estimator.name to 'grpo' in your config."
             )
-        # Resolve per-reward weights (ordered to match the reward/<name> components,
-        # sorted alphabetically by name — same order as reward_component_keys).
-        weights = self.reward_weights
-        if weights is None:
-            weights = [1.0] * len(reward_component_keys)
-        elif len(weights) != len(reward_component_keys):
-            raise ValueError(
-                f"reward_weights has {len(weights)} entries but this batch has "
-                f"{len(reward_component_keys)} reward components ({reward_component_keys}). "
-                "Provide exactly one weight per component, ordered alphabetically by "
-                "component name (matching the sorted reward/<name> keys)."
-            )
+        weights = self._component_weights(reward_component_keys)
         reference = repeated_batch[reward_component_keys[0]]
         valid = torch.ones_like(reference) if valid_mask is None else valid_mask.float()
         leave_one_out = self.use_leave_one_out_baseline
@@ -432,6 +466,7 @@ class RawRewardAdvantageEstimator(AdvantageEstimator):
             adv_rstd = adv_var.clamp(min=1e-8).rsqrt()
             adv = (adv - adv_mean) * adv_rstd
 
+        adv = adv.masked_fill(~mask.bool(), 0.0)
         return adv, None
 
 

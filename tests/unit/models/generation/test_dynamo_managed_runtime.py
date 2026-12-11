@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import http.client
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -30,7 +32,11 @@ from nemo_rl.models.generation.dynamo.managed_runtime import (
     ManagedDynamoRuntime,
     _managed_namespace,
     _service_executable,
+    frontend_argv,
+    wait_for_engine_registrations,
 )
+
+_MODULE = "nemo_rl.models.generation.dynamo.managed_runtime"
 
 FRONTEND_URLS = ["http://10.0.0.2:3000/v1", "http://10.0.0.3:3000/v1"]
 
@@ -406,11 +412,14 @@ def test_frontends_spread_over_the_nodes_with_the_extra_environment(
     runtime = _runtime(
         True,
         num_frontends=3,
-        extra_env={"DYN_TCP_LISTEN_BACKLOG": "8192"},
+        extra_env={"DYN_TCP_LISTEN_BACKLOG": "8192", "POD_NAME": "extra-env-pod"},
     )
     runtime._manager_env = {"DYN_NAMESPACE": "nemo-rl-test"}
     # What the driver sets after init_ray() is only in its own environment.
     monkeypatch.setenv("VLLM_USE_FASTOKENS", "1")
+    # An excluded name stays out of the frontends' environment, even from extra_env.
+    monkeypatch.setenv("POD_NAME", "driver-pod")
+    monkeypatch.setenv("NRL_WORKER_ENV_EXCLUDE", "POD_NAME")
 
     node_a, node_b = "a" * 56, "b" * 56  # Ray node IDs are hex
     runtime._start_frontends([node_a, node_b])
@@ -431,6 +440,7 @@ def test_frontends_spread_over_the_nodes_with_the_extra_environment(
         assert started["env"]["DYN_NAMESPACE"] == "nemo-rl-test"
         assert started["env"]["VIRTUAL_ENV"] == "/venvs/vllm"
         assert started["env"]["VLLM_USE_FASTOKENS"] == "1"
+        assert "POD_NAME" not in started["env"]
         # The open-file limit a frontend had as the driver's child.
         assert started["env"]["DYN_FRONTEND_FD_LIMIT_TARGET"] == "65536"
         # The Ray cluster its chat engine reads token-capture prefixes through.
@@ -604,20 +614,268 @@ def test_shutdown_logs_the_kv_events_the_router_applied(
             return metrics.encode()
 
     urls = []
-    monkeypatch.setattr(
-        "urllib.request.urlopen",
-        lambda url, timeout: urls.append(url) or _Metrics(None),
-    )
 
-    # Calls waiting in a frontend are in no engine's counts.
-    assert runtime.frontend_load() == {
+    def _urlopen(url, timeout):
+        urls.append(url)
+        if url.startswith("http://10.0.0.3"):
+            raise http.client.IncompleteRead(b"dynamo_frontend_queued")
+        return _Metrics(None)
+
+    monkeypatch.setattr("urllib.request.urlopen", _urlopen)
+
+    # Calls waiting in a frontend are in no engine's counts. The second frontend
+    # cuts its answer off and is left out.
+    assert managed_runtime.frontend_load(FRONTEND_URLS) == {
         "dynamo_frontend_queued_requests": {0: [7.0]},
         "dynamo_frontend_inflight_requests": {0: [9.0]},
     }
     runtime.shutdown()
 
-    assert urls == 2 * ["http://10.0.0.2:3000/metrics"]
+    assert urls == [
+        "http://10.0.0.2:3000/metrics",
+        "http://10.0.0.3:3000/metrics",
+        "http://10.0.0.2:3000/metrics",
+    ]
     assert (
         '[Dynamo] router applied KV events: {"ok": 42.0, "parent_block_not_found": 3.0}'
         in capsys.readouterr().out
     )
+
+
+def _instance(component: str, instance_id: str, namespace: str = "ns") -> dict:
+    return {
+        "namespace": namespace,
+        "component": component,
+        "endpoint": "generate",
+        "instance_id": instance_id,
+    }
+
+
+_CHAT_OPTIONS = ChatProcessorOptions(
+    render_workers=8,
+    ray_address="10.0.0.1:6379",
+    capture_file="/tmp/capture.pkl",
+    chat_settings_file=None,
+)
+
+
+def _argv(cfg: DynamoCfg) -> list[str]:
+    return frontend_argv(
+        host="0.0.0.0",
+        port=1313,
+        namespace="ns",
+        dynamo_cfg=cfg,
+        chat_options=_CHAT_OPTIONS,
+    )
+
+
+def test_frontend_argv_rejects_repeated_options() -> None:
+    cfg = DynamoCfg(
+        frontend_args=DynamoFrontendArgs(extra_cli_args=["--kv-overlap-score-weight=2"])
+    )
+    argv = _argv(cfg)
+    assert argv[:4] == ["--http-host", "0.0.0.0", "--http-port", "1313"]
+    assert "--router-mode" in argv and argv[-1] == "--kv-overlap-score-weight=2"
+    cfg = DynamoCfg(
+        frontend_args=DynamoFrontendArgs(extra_cli_args=["--router_mode=kv"])
+    )
+    with pytest.raises(ValueError, match="--router-mode is set by both"):
+        _argv(cfg)
+    # Spellings that differ only in "_" vs "-" are the same option.
+    cfg = DynamoCfg(
+        frontend_args=DynamoFrontendArgs(
+            extra_cli_args=[
+                "--kv-overlap-score-weight=1",
+                "--kv_overlap_score_weight=2",
+            ]
+        )
+    )
+    with pytest.raises(ValueError, match="--kv-overlap-score-weight is repeated"):
+        _argv(cfg)
+
+
+def test_wait_counts_every_component_then_the_model(monkeypatch, capsys) -> None:
+    """Both roles must register and the model must be routable before success."""
+    prefill_only = {"instances": [_instance("prefill", "p0")]}
+    both = {
+        "instances": [
+            _instance("prefill", "p0"),
+            _instance("backend", "d0"),
+            _instance("backend", "d1"),
+            # Another namespace's engine does not count.
+            _instance("backend", "x", namespace="other"),
+        ]
+    }
+    responses = iter(
+        [
+            prefill_only,
+            {"data": [{"id": "model"}]},
+            both,
+            {"data": []},
+            both,
+            {"data": [{"id": "model"}]},
+        ]
+    )
+    urls: list[str] = []
+
+    def fake_urlopen(url, timeout):
+        urls.append(url)
+        return _FakeHttpResponse(next(responses))
+
+    monkeypatch.setattr(f"{_MODULE}.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(f"{_MODULE}.time.sleep", lambda _: None)
+    probes = []
+
+    wait_for_engine_registrations(
+        frontend_urls=["http://127.0.0.1:1313/v1/"],
+        namespace="ns",
+        expected_components={"prefill": 1, "backend": 2},
+        model_name="model",
+        timeout_s=5,
+        check_alive=lambda: probes.append(True),
+    )
+
+    assert (
+        urls
+        == [
+            "http://127.0.0.1:1313/health?instances=true",
+            "http://127.0.0.1:1313/v1/models",
+        ]
+        * 3
+    )
+    assert len(probes) == 3
+    # tests/functional/check_dynamo_overlay.sh greps for this line.
+    assert re.search(
+        r"\[Dynamo\] frontend .* routes to 3 engine\(s\) ", capsys.readouterr().out
+    )
+
+
+def test_wait_fails_at_once_when_an_engine_died(monkeypatch) -> None:
+    def dead():
+        raise RuntimeError("Megatron engines died: decode-0")
+
+    monkeypatch.setattr(f"{_MODULE}.time.sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="died: decode-0"):
+        wait_for_engine_registrations(
+            frontend_urls=["http://127.0.0.1:1313/v1"],
+            namespace="ns",
+            expected_components={"prefill": 1, "backend": 1},
+            model_name="model",
+            timeout_s=5,
+            check_alive=dead,
+        )
+
+
+def test_wait_checks_every_frontend_in_turn(monkeypatch) -> None:
+    """Each frontend has its own router, so each must see the whole fleet."""
+    fleet = {"instances": [_instance("prefill", "p0"), _instance("backend", "d0")]}
+    seen = {
+        "http://10.0.0.2:1313": iter([fleet]),
+        # The second frontend's watcher lags: it lists the decode engine late.
+        "http://10.0.0.3:1313": iter(
+            [{"instances": [_instance("prefill", "p0")]}, fleet]
+        ),
+    }
+    urls: list[str] = []
+
+    def fake_urlopen(url, timeout):
+        urls.append(url)
+        root = url.split("/health")[0].split("/v1")[0]
+        if "/health" in url:
+            return _FakeHttpResponse(next(seen[root]))
+        return _FakeHttpResponse({"data": [{"id": "model"}]})
+
+    monkeypatch.setattr(f"{_MODULE}.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(f"{_MODULE}.time.sleep", lambda _: None)
+
+    wait_for_engine_registrations(
+        frontend_urls=["http://10.0.0.2:1313/v1", "http://10.0.0.3:1313/v1"],
+        namespace="ns",
+        expected_components={"prefill": 1, "backend": 1},
+        model_name="model",
+        timeout_s=5,
+        check_alive=lambda: None,
+    )
+
+    assert [url.split("/")[2] for url in urls if "/health" in url] == [
+        "10.0.0.2:1313",
+        "10.0.0.3:1313",
+        "10.0.0.3:1313",
+    ]
+
+
+def test_wait_times_out_naming_what_is_missing(monkeypatch) -> None:
+    health = {"instances": [_instance("prefill", "p0")]}
+    monkeypatch.setattr(
+        f"{_MODULE}.urllib.request.urlopen",
+        lambda url, timeout: _FakeHttpResponse(
+            health if "health" in url else {"data": []}
+        ),
+    )
+    monkeypatch.setattr(f"{_MODULE}.time.sleep", lambda _: None)
+    clock = iter([0.0, 0.0, 10.0])
+    monkeypatch.setattr(f"{_MODULE}.time.monotonic", lambda: next(clock))
+    with pytest.raises(
+        RuntimeError, match=r"registered=\{'prefill': 1, 'backend': 0\}"
+    ):
+        wait_for_engine_registrations(
+            frontend_urls=["http://127.0.0.1:1313/v1"],
+            namespace="ns",
+            expected_components={"prefill": 1, "backend": 1},
+            model_name="model",
+            timeout_s=5,
+            check_alive=lambda: None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("expected_engines", "components"),
+    [
+        # vLLM: one count, every engine under the backend component.
+        pytest.param(2, {"backend": 2}, id="engine_count"),
+        # Megatron prefill/decode: a count per component.
+        pytest.param(
+            {"prefill": 1, "backend": 1}, {"prefill": 1, "backend": 1}, id="per_role"
+        ),
+    ],
+)
+def test_runtime_wait_takes_a_count_or_one_per_component(
+    monkeypatch, expected_engines, components
+) -> None:
+    runtime = _runtime()
+    runtime._frontend_urls = ["http://10.0.0.2:1313/v1", "http://10.0.0.3:1313/v1"]
+    runtime._namespace = "ns"
+    monkeypatch.setattr(runtime, "_assert_services_alive", lambda: None)
+    waits = []
+    monkeypatch.setattr(
+        managed_runtime,
+        "wait_for_engine_registrations",
+        lambda **kwargs: waits.append(kwargs),
+    )
+    probes = []
+
+    runtime.wait_for_engines(expected_engines, check_engines=lambda: probes.append(1))
+
+    (wait,) = waits
+    wait.pop("check_alive")()
+    assert probes == [1]
+    assert wait == {
+        "frontend_urls": ["http://10.0.0.2:1313/v1", "http://10.0.0.3:1313/v1"],
+        "namespace": "ns",
+        "expected_components": components,
+        "model_name": "model",
+        "timeout_s": 5,
+    }
+
+
+def test_runtime_wait_checks_its_own_processes(monkeypatch) -> None:
+    runtime = _runtime()
+    runtime._frontend_urls = ["http://10.0.0.2:1313/v1"]
+    runtime._namespace = "ns"
+    # No service process was started: the probe says so before any HTTP call.
+    monkeypatch.setattr(
+        f"{_MODULE}.urllib.request.urlopen",
+        lambda url, timeout: pytest.fail("no HTTP before the liveness probe"),
+    )
+    with pytest.raises(RuntimeError, match="etcd is not alive"):
+        runtime.wait_for_engines({"prefill": 1}, check_engines=lambda: None)

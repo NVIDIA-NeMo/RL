@@ -24,21 +24,20 @@ NeMo-Gym's chat calls, whose prompt NeMo RL's chat engine in the frontend
 rendered, prepared and routed (``chat_engine``). For those the adapter runs the
 native server's steps after that (``prompt_and_capture``): ``start_capture``, the
 generation with the SamplingParams the native server would build, and
-``save_capture``'s one TQ write.
+``save_capture``'s one TQ write. A call with media is rendered again here first,
+so the engine processes its media.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import dataclasses
+import functools
 import json
 import logging
 import math
 import os
-import pickle
-import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -54,6 +53,7 @@ from dynamo.llm.exceptions import InvalidArgument
 from pydantic_core import to_jsonable_python
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import TokensPrompt
+from vllm.sampling_params import RequestOutputKind
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.metrics.loggers import StatLoggerBase
 
@@ -68,23 +68,28 @@ from nemo_rl.models.generation.dynamo.vllm.chat_engine import (
     GYM_CALL_ANNOTATION,
     RUNTIME_DATA_KEY,
     ForwardedCall,
+    ForwardedMedia,
     GymEngineReply,
 )
 from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
     CUT_PREFIXES_KEY,
-    CUT_REPLY_MARGIN_S,
     DEADLINE_KEY,
     GENERATION_CUT_ANNOTATION,
     INVENTORY_KEY,
 )
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
-    extract_score_centering_samples,
+    extract_output_score_centering_samples,
+)
+from nemo_rl.models.generation.vllm.generation_cut_route import (
+    held_acks,
+    local_deadline,
 )
 from nemo_rl.models.generation.vllm.prompt_and_capture import (
     PreparedPrompt,
     abort_capture,
     abort_request_capture,
+    error_reply,
     save_capture,
     start_capture,
 )
@@ -96,6 +101,7 @@ from nemo_rl.models.generation.vllm.utils import (
 LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from nemo_rl.models.generation.vllm.chat_server import FrontendRenderer
     from nemo_rl.models.generation.vllm.vllm_worker_async import (
         VllmAsyncGenerationWorkerImpl,
     )
@@ -109,22 +115,35 @@ _MAIN_ATTENTION_KINDS = (
     KVCacheSpecKind.SINK_FULL_ATTENTION,
 )
 
+# Output tokens between the pieces of a Gym call the engine sends the frontend
+# while the call runs. The frontend's router stops counting a call 300 to 600 s
+# after its last piece.
+PROGRESS_INTERVAL_TOKENS = 256
+
 
 def dynamo_kv_events_config(
-    cfg: DynamoCfg, *, prefix_caching: bool
+    cfg: DynamoCfg, llm_kwargs: dict[str, Any]
 ) -> Optional[dict[str, Any]]:
     """The ``kv_events_config`` that feeds Dynamo's KV router.
 
-    None unless the frontend routes by KV and the engine caches prefixes: vLLM
-    publishes block events only for the blocks its prefix cache stores.
+    None unless the frontend routes by KV and the engine, built from
+    ``llm_kwargs``, caches prefixes: vLLM publishes block events only for the
+    blocks its prefix cache stores.
     """
-    if cfg.frontend_args.router_mode != "kv" or not prefix_caching:
+    if cfg.frontend_args.router_mode != "kv" or not llm_kwargs["enable_prefix_caching"]:
         return None
+    if llm_kwargs.get("data_parallel_size", 1) > 1:
+        # One rank of a vLLM data-parallel group. vLLM offsets the endpoint by the
+        # rank and takes only tcp there; port 0 binds a free port on the node's IP.
+        # TODO: back to ipc once the pinned vLLM has vllm-project/vllm#58339.
+        endpoint = "tcp://*:0"
+    else:
+        # A random abstract-namespace socket per engine (dynamo-integration.md).
+        endpoint = f"ipc://@nemo-rl-kv-events-{os.urandom(8).hex()}"
     return {
         "enable_kv_cache_events": True,
         "publisher": "zmq",
-        # A random abstract-namespace socket per engine (dynamo-integration.md).
-        "endpoint": f"ipc://@nemo-rl-kv-events-{os.urandom(8).hex()}",
+        "endpoint": endpoint,
     }
 
 
@@ -209,7 +228,18 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         super().__init__(leader_worker_idx=leader_worker_idx)
         self._host = host
         self._llm = host.llm
-        self._max_model_len = self._llm.vllm_config.model_config.max_model_len
+        model_config = self._llm.vllm_config.model_config
+        self._max_model_len = model_config.max_model_len
+        # Above 0 only for a later rank of a vLLM data-parallel group.
+        self._dp_rank = self._llm.vllm_config.parallel_config.data_parallel_rank
+        mm_config = model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_processor_cache_gb > 0:
+            LOGGER.warning(
+                "vLLM's processor cache is on (%s GiB). Under Dynamo a media call "
+                "whose frontend and engine renders differ fails with HTTP 500; set "
+                "policy.generation.vllm_kwargs.mm_processor_cache_gb to 0.",
+                mm_config.mm_processor_cache_gb,
+            )
 
     def _handlers(self) -> dict[str, RequestHandler]:
         return {
@@ -225,7 +255,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
 
         The frontend sends every engine the whole inventory
         (:mod:`~nemo_rl.models.generation.dynamo.vllm.generation_cut`), so the
-        answer names only the calls cut here.
+        answer names only the calls held here, cut or not.
         """
         del annotation, context
         # Deferred: Gym is optional outside framework-owned capture.
@@ -233,25 +263,16 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
 
         extra_args = request.get("extra_args") or {}
         inventory = GenerationCutInventory.model_validate(extra_args[INVENTORY_KEY])
-        deadline = extra_args.get(DEADLINE_KEY)
-        if deadline is not None:
-            # The frontend's wall-clock deadline on this host's monotonic clock,
-            # less the time the answer needs to get back.
-            deadline = time.monotonic() + (deadline - time.time()) - CUT_REPLY_MARGIN_S
         receipt = await self._host._prefix_recovery.run_cut(
-            inventory, deadline=deadline
+            inventory,
+            deadline=local_deadline(extra_args.get(DEADLINE_KEY)),
+            held_only=True,
         )
         yield {
             "token_ids": [],
             "index": 0,
             "finish_reason": "stop",
-            "engine_data": {
-                CUT_PREFIXES_KEY: [
-                    ack.model_dump(mode="json")
-                    for ack in receipt.prefixes
-                    if ack.disposition == "durable_prefix"
-                ]
-            },
+            "engine_data": {CUT_PREFIXES_KEY: held_acks(receipt)},
         }
 
     async def serve_rollout(
@@ -304,6 +325,9 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 total_kv_blocks=cache.num_gpu_blocks,
                 max_num_seqs=scheduler.max_num_seqs,
                 max_num_batched_tokens=scheduler.max_num_batched_tokens,
+                # The router keys this engine's KV events and load by its rank.
+                data_parallel_start_rank=self._dp_rank,
+                data_parallel_size=1,
             ),
         )
 
@@ -329,32 +353,133 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             parse_admission=host._parse_capture_admission,
         )
         chat = chat_request_from_render(wire["request"])
+        # The tokens the call has generated, in pieces, then the finished call.
+        events: asyncio.Queue[Any] = asyncio.Queue()
+        call = asyncio.ensure_future(
+            self._answer_gym_call(chat, plan, wire, context, events.put_nowait)
+        )
+        call.add_done_callback(events.put_nowait)
+        sent = 0
         try:
-            chunk = await self._serve_gym_call(chat, plan, wire, context)
+            while (event := await events.get()) is not call:
+                sent += len(event)
+                # The frontend's router ends a request's prefill load, and renews
+                # its lease, only on an item that carries output tokens.
+                yield {"token_ids": event, "index": 0}
+            chunk = call.result()
+        finally:
+            if not call.done():
+                # The frontend stopped reading: end the call as a disconnect does.
+                call.cancel()
+                await asyncio.wait({call})
+        if chunk is not None:
+            # The tokens sent ahead are not sent twice.
+            yield {**chunk, "token_ids": chunk["token_ids"][sent:]}
+
+    async def _answer_gym_call(
+        self,
+        chat: Any,
+        plan: PreparedPrompt,
+        wire: ForwardedCall,
+        context: Context,
+        on_tokens: Callable[[list[int]], None],
+    ) -> Optional[GenerateChunk]:
+        """A Gym call's last chunk: its result, or the refusal that answers it."""
+        try:
+            return await self._serve_gym_call(chat, plan, wire, context, on_tokens)
         except BaseException as error:
-            failure = await abort_capture(host, chat, error)
+            failure = await abort_capture(self._host, chat, error)
             if failure is None:
                 raise
             message = failure.message
             if failure.code != failure.status:
                 # The frontend forwards only a status and a message.
                 message = f"{message} ({failure.code})"
-            chunk = _refusal(failure.status, message, acknowledge=failure.acknowledge)
-        if chunk is not None:
-            yield chunk
+            return _refusal(failure.status, message, acknowledge=failure.acknowledge)
+
+    @functools.cached_property
+    def _media_renderer(self) -> "FrontendRenderer":
+        """The frontend's renderer, over this engine's own vLLM renderer."""
+        # Deferred: chat_server imports vLLM's OpenAI server stack.
+        from nemo_rl.models.generation.vllm.chat_server import (
+            FrontendRenderer,
+            register_parser_plugins,
+            serving_chat_settings,
+        )
+
+        cfg = self._host.cfg
+        register_parser_plugins(cfg)
+        _, renderer_kwargs = serving_chat_settings(cfg)
+        return FrontendRenderer(
+            model_config=self._llm.model_config,
+            renderer=self._llm.renderer,
+            **renderer_kwargs,
+        )
+
+    async def _render_media(self, media: ForwardedMedia) -> dict[str, Any]:
+        """This engine's render of a media call, which processes its media.
+
+        Returns the engine input, in the template's coordinates, with the
+        frontend's key for each media item.
+        """
+        # Deferred: chat_server imports vLLM's OpenAI server stack.
+        from nemo_rl.models.generation.vllm.chat_server import (
+            NeMoRLChatCompletionRequest,
+        )
+
+        request = NeMoRLChatCompletionRequest.model_validate(media["body"])
+        # The frontend planned the splice from the request's own prefix; left
+        # set, this render would process the history's media a second time.
+        request.required_prefix_token_ids = None
+        try:
+            rendered = await self._media_renderer.render_for_frontend(
+                request, admission=None
+            )
+        except ValueError as error:
+            if error_reply(error) is not None:
+                # A refusal: answered with the native status and text.
+                raise
+            # Dynamo passes a RuntimeError's text on to the frontend's log, but
+            # not a ValueError's.
+            raise RuntimeError(
+                "The engine could not render a media call the frontend rendered: "
+                f"{error}"
+            ) from error
+        engine_prompt = rendered.engine_prompt
+        engine_ids = engine_prompt["prompt_token_ids"]
+        frontend_ids = media["template_token_ids"]
+        if engine_ids != frontend_ids:
+            raise RuntimeError(
+                f"The engine's render of a media call ({len(engine_ids)} prompt "
+                f"tokens) differs from the frontend's ({len(frontend_ids)}), which "
+                "routed and spliced the call: both must render alike. vLLM's "
+                "processor cache can cause this; set "
+                "policy.generation.vllm_kwargs.mm_processor_cache_gb to 0."
+            )
+        # vLLM puts an item's key on the KV events of its blocks; the frontend's
+        # carries the ID its request named the item by.
+        engine_prompt["mm_hashes"] = media["mm_hashes"]
+        return engine_prompt
 
     async def _serve_gym_call(
-        self, chat: Any, plan: PreparedPrompt, wire: ForwardedCall, context: Context
+        self,
+        chat: Any,
+        plan: PreparedPrompt,
+        wire: ForwardedCall,
+        context: Context,
+        on_tokens: Callable[[list[int]], None],
     ) -> Optional[GenerateChunk]:
         """One NeMo-Gym chat call, after the frontend prepared its prompt.
 
         The native server's steps after the plan, in its order: the queue
-        check vLLM's serving runs first, :func:`start_capture` (a restore
+        check vLLM's serving runs first, a media call's processing
+        (:meth:`_render_media`), :func:`start_capture` (a restore
         from a checkpoint cut, and ``begin_call``, which stamps the weight
         version), the generation, and :func:`save_capture`'s one TQ write.
         Returns one chunk whose ``engine_data`` carries the output the
         frontend builds the reply from and the call's :class:`GymCallResult`;
-        None for a captured call whose client went away.
+        None for a call whose client went away: a media call while it
+        rendered, a captured call after it ran.
         """
         host = self._host
         # The worker's own engine client, as the native server uses it, with
@@ -364,11 +489,11 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         engine_prompt: dict[str, Any]
         media = wire["multimodal"]
         if media is not None:
-            # The processed media, in the template's coordinates.
-            engine_prompt = {
-                **pickle.loads(base64.b64decode(media["inputs"])),
-                "prompt_token_ids": list(media["template_token_ids"]),
-            }
+            engine_prompt = await self._render_media(media)
+            if context.is_stopped():
+                # Dynamo calls abort() once, and vLLM had no request to cancel
+                # while this call rendered.
+                return None
         else:
             engine_prompt = TokensPrompt(prompt_token_ids=plan.prompt_token_ids)
             if chat.cache_salt is not None:
@@ -379,7 +504,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         )
         captured = chat in host._capture_registry
         final_output = await self._generate(
-            chat, engine_prompt, wire, engine_client, context
+            chat, engine_prompt, wire, engine_client, context, on_tokens
         )
         if plan.admission is not None and context.is_stopped():
             # Dynamo aborts the vLLM request on a disconnect but never cancels
@@ -436,8 +561,14 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         wire: ForwardedCall,
         engine_client: Any,
         context: Context,
+        on_tokens: Callable[[list[int]], None],
     ) -> Any:
-        """Generate as the native server does, with the SamplingParams it builds."""
+        """Generate with the SamplingParams the native server builds.
+
+        One difference: vLLM is asked for the call's tokens in pieces, each
+        handed to ``on_tokens`` but the last. The output returned is the whole
+        call's.
+        """
         model_config = self._llm.model_config
         default_sampling_params = model_config.get_diff_sampling_param()
         override_max_tokens = (
@@ -458,6 +589,10 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             truncate_prompt_tokens=chat.truncate_prompt_tokens,
         )
         params = chat.to_sampling_params(max_tokens, default_sampling_params)
+        # vLLM then emits the first token, and after that a piece per interval,
+        # with no work per token in between.
+        params.output_kind = RequestOutputKind.DELTA
+        params.stream_interval = PROGRESS_INTERVAL_TOKENS
         if chat.ng_capture is not None:
             # As the native request does: a cut needs the call's resolved budget.
             self._host._prefix_recovery.on_sampling_params(chat, params)
@@ -472,10 +607,26 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             # span joins the caller's trace.
             trace_headers=context.trace_headers(),
         ):
+            new_token_ids = list(output.outputs[0].token_ids)
+            running = output.outputs[0].finish_reason is None
+            if final_output is not None:
+                if running and len(new_token_ids) < PROGRESS_INTERVAL_TOKENS:
+                    raise RuntimeError(
+                        f"vLLM emitted {len(new_token_ids)} tokens of request "
+                        f"{context.id()} at once: it ignores "
+                        "SamplingParams.stream_interval."
+                    )
+                # vLLM's own join of the pieces' completions; the last output
+                # keeps its request-level fields.
+                final_output.add(output, aggregate=True)
+                output.outputs = final_output.outputs
+            final_output = output
+            if running:
+                on_tokens(new_token_ids)
+                continue
             # Recorded before asking for the next output, which releases
             # vLLM's finished state for this request.
-            self._host._prefix_recovery.observe(chat, output)
-            final_output = output
+            self._host._prefix_recovery.observe(chat, final_output)
         if final_output is None:
             raise RuntimeError(f"No output received for request {context.id()}")
         return final_output
@@ -548,7 +699,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             (
                 message["sampler_topk_token_ids"],
                 message["sampler_topk_logprobs"],
-            ) = extract_score_centering_samples(
+            ) = extract_output_score_centering_samples(
                 completion, num_candidates=self._host._capture_top_logprobs
             )
         return {
@@ -565,15 +716,15 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         await self._llm.abort(context.id())
 
     async def kv_event_sources(self) -> list[KvEventSource]:
-        kv_events = self._llm.vllm_config.kv_events_config
-        if kv_events is None or not kv_events.enable_kv_cache_events:
-            return []
-        # A user's own kv_events_config can keep vLLM's wildcard default
-        # (tcp://*:5557): vLLM binds it, but a subscriber cannot connect to "*".
-        return [ZmqSource(endpoint=kv_events.endpoint.replace("*", "127.0.0.1"))]
+        # The endpoint vLLM bound, under the rank it stamps on its events. A user's own
+        # kv_events_config can keep a wildcard host, which no subscriber can connect to.
+        return [
+            ZmqSource(endpoint=source.endpoint.replace("*", "127.0.0.1"), dp_rank=rank)
+            for rank, source in self._llm.get_kv_event_sources().items()
+        ]
 
     def component_metrics_dp_ranks(self) -> list[int]:
-        return [0]
+        return [self._dp_rank]
 
     def attach_snapshot_publisher(self, publisher: Any) -> None:
         SnapshotStatLogger.publisher = publisher

@@ -55,6 +55,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneMutationCut,
     TQReplayGroupMetadata,
     TQReplayMetadataState,
+    is_queue_prefetch_for,
 )
 from nemo_rl.algorithms.metric_utils import (
     ROLLOUT_CHECKPOINT_ATTEMPT_DURATION_KEY,
@@ -66,6 +67,7 @@ from nemo_rl.algorithms.metric_utils import (
     RolloutCheckpointAttemptReason,
     rollout_checkpoint_reason_key,
 )
+from nemo_rl.algorithms.ppo_utils.privileged_value import PRIVILEGE_PREFIXES_FILENAME
 from nemo_rl.algorithms.rollout_checkpointing.inventory import (
     capture_reward_settings,
     list_staging_keys,
@@ -83,6 +85,7 @@ from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     prepare_snapshot_paths,
     prepare_staged_snapshot_path,
     prune_bootstrap_snapshots,
+    published_snapshot_dirs,
 )
 from nemo_rl.algorithms.rollout_checkpointing.state import (
     CapturedRolloutState,
@@ -202,6 +205,7 @@ async def write_controller_sidecars(
     objects = {
         REPLACEMENT_RESERVE_FILENAME: captured.replacement_reserve,
         REPLAY_BUFFER_METADATA_FILENAME: captured.replay_metadata,
+        PRIVILEGE_PREFIXES_FILENAME: captured.privilege_state,
     }
     for filename, value in objects.items():
         if value is not None:
@@ -363,11 +367,10 @@ class RolloutSnapshotter(_UsesRolloutParts):
             "sampler_name": self._async_cfg.sampler.name,
             "loss_normalization": self._master_config.loss_fn.resolved_normalization,
             "mode": "authoritative" if replay_metadata is not None else "shadow",
-            "forest_training": self._master_config.token_capture.forest_training,
+            "forest_training": self._master_config.token_capture.forest.enabled,
+            # Forest groups publish unpadded; restore rejects a saved multiple > 1.
             "forest_execution_row_multiple": (
-                self._rollout_manager.execution_row_multiple
-                if self._master_config.token_capture.forest_training
-                else None
+                1 if self._master_config.token_capture.forest.enabled else None
             ),
         }
         if replay_metadata is not None:
@@ -606,7 +609,14 @@ class RolloutSnapshotter(_UsesRolloutParts):
         data_plane_capture: CheckpointCapture | None = None
         if snapshot or self._master_config.checkpointing.save_data_plane:
             training_owned_groups = self._buffer.training_owned_replay_groups()
-            if training_owned_groups and not snapshot:
+            progress = self._read_progress()
+            # A full save follows the version increment. Only the batch
+            # prefetched before that update can still own canonical rows.
+            if not snapshot and any(
+                not self._buffer.queue_recycle_enabled
+                or not is_queue_prefetch_for(group, progress.trainer_version)
+                for group in training_owned_groups
+            ):
                 raise RuntimeError(
                     "full trainer checkpoint still owns streamed training rows: "
                     f"groups={[group['group_id'] for group in training_owned_groups]!r}"
@@ -614,27 +624,41 @@ class RolloutSnapshotter(_UsesRolloutParts):
             if snapshot or self._sampler.supports_buffer_checkpoint:
                 replay_metadata = self._buffer.metadata_state_dict(
                     saved_capacity=self._async_cfg.max_buffered_rollouts,
-                    additional_groups=training_owned_groups,
+                    already_claimed_groups=training_owned_groups,
                 )
             data_plane_metadata: dict[str, Any] = dict(
                 self._data_plane_checkpoint_metadata(
-                    train_steps=self._read_progress().train_steps,
-                    trainer_version=self._read_progress().trainer_version,
-                    current_epoch=self._read_progress().current_epoch,
+                    train_steps=progress.train_steps,
+                    trainer_version=progress.trainer_version,
+                    current_epoch=progress.current_epoch,
                     replay_metadata=replay_metadata,
                 )
             )
             phases: dict[str, Awaitable[Any]] = {}
             if replay_metadata is not None:
+                # Only a mid-step snapshot may hold step padding copies;
+                # restore deletes them.
                 phases["replay_inventory"] = validate_replay_inventory(
                     replay_metadata,
                     dp_client=self._dp_client,
                     partition_id=self._partition_id,
+                    step_padding=(
+                        "allow"
+                        if snapshot and self._master_config.token_capture.forest.enabled
+                        else "reject"
+                    ),
                 )
             if snapshot or self._records_prompt_groups():
                 runtime = self._rollout_runtime
                 # The build runs in a thread. Every ledger mutation needs the
                 # barrier, but these controller maps are copied here on the loop.
+                canonical_group_ids = (
+                    {group["group_id"] for group in replay_metadata["groups"]}
+                    if replay_metadata is not None
+                    else set()
+                )
+                if self._buffer.queue_recycle_enabled:
+                    canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
                 phases["recovery_state"] = asyncio.to_thread(
                     build_rollout_recovery_state,
                     self._rollout_manager.recovery_ledger,
@@ -650,11 +674,8 @@ class RolloutSnapshotter(_UsesRolloutParts):
                         for group_id, rewards in runtime.finalizer_rewards_by_group.items()
                     },
                     reward_settings=capture_reward_settings(self._master_config),
-                    canonical_group_ids={
-                        group["group_id"] for group in replay_metadata["groups"]
-                    }
-                    if replay_metadata is not None
-                    else set(),
+                    multi_harness_routes=self._rollout_manager.multi_harness_routes_state(),
+                    canonical_group_ids=canonical_group_ids,
                 )
             if (
                 self._master_config.token_capture.enabled
@@ -718,6 +739,12 @@ class RolloutSnapshotter(_UsesRolloutParts):
             next_nemo_gym_task_index=next_nemo_gym_task_index,
             replacement_reserve=replacement_reserve,
             replay_metadata=replay_metadata,
+            # The prefixes travel with the replay groups that reference them.
+            privilege_state=(
+                self._privilege_store.state_dict()
+                if self._privilege_store is not None and replay_metadata is not None
+                else None
+            ),
             rollout_recovery_payload=recovery_payload,
             rollout_recovery_group_count=recovery_group_count,
             replay_row_count=sum(
@@ -899,6 +926,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 step_N to be published and move the snapshot in; skip it if
                 step_N never appears.
         """
+        # Outside the save lock: a trainer checkpoint never waits for the
+        # environment's deletes, only the snapshot that would queue behind them.
+        await self._environment_checkpoint.wait_released()
         async with self._save_lock:
             if self._rollout_runtime.shortfall_reconciliation_pending:
                 return RolloutCheckpointSaveResult(
@@ -1167,7 +1197,41 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 + ")",
                 flush=True,
             )
+            await self._release_environment_state()
             return RolloutCheckpointSaveResult(saved=True, reason="completed")
+
+    async def release_environment_state(self) -> None:
+        """Let the environment delete outside state no published snapshot uses.
+
+        Called once at the end of the run, after the last trainer checkpoint's
+        old checkpoints are pruned; each published snapshot already releases.
+        Returns once the environment finished deleting.
+        """
+        async with self._save_lock:
+            await self._release_environment_state()
+        await self._environment_checkpoint.wait_released()
+
+    async def _release_environment_state(self) -> None:
+        """Release with every published snapshot as kept.
+
+        Callers hold the save lock, so no snapshot can start between listing
+        the published ones and the environment deciding which checkpoint the
+        release names. Its deletes run after the lock is released.
+        """
+        if not self._environment_checkpoint.holds_rollout_state:
+            return
+        try:
+            snapshot_dirs = await asyncio.to_thread(
+                published_snapshot_dirs, self._checkpointer.checkpoint_dir
+            )
+        except OSError as error:
+            warnings.warn(
+                "Skipping the environment release: cannot list the published "
+                f"rollout snapshots: {type(error).__name__}: {error}",
+                stacklevel=2,
+            )
+            return
+        await self._environment_checkpoint.release(snapshot_dirs)
 
     def _warn_if_snapshots_keep_losing_to_train_steps(
         self, consecutive_discards: int
